@@ -114,6 +114,9 @@ struct SessionGate {
     /// Framed stdout is the delivery channel (no session dir): a failed stdout write
     /// means no human will ever see a request.
     stdout_delivery: bool,
+    /// chela#1075: masks the operator-visible copy of an approval (known secrets and
+    /// credential shapes); the raw action and its hash are not touched.
+    redactor: chela_context::redactor::SecretRedactor,
 }
 
 impl SessionGate {
@@ -121,6 +124,19 @@ impl SessionGate {
     /// or the request could not reach a framed-stdout client.
     fn session_over(&self) -> bool {
         self.emitter.spool_failed() || (self.stdout_delivery && self.emitter.delivery_failed())
+    }
+
+    /// The masked copy of `text` and how many parts it hides; `None` when nothing was masked.
+    fn display_copy(&self, text: &str) -> (Option<String>, u32) {
+        let shown = self.redactor.redact_for_display(text);
+        if shown == text {
+            return (None, 0);
+        }
+        let parts = shown
+            .matches("[REDACTED:")
+            .count()
+            .saturating_sub(text.matches("[REDACTED:").count());
+        (Some(shown), u32::try_from(parts).unwrap_or(u32::MAX).max(1))
     }
 
     /// Session-dir mode before any attach: no human exists to answer.
@@ -181,6 +197,9 @@ impl ApprovalGate for SessionGate {
             .get("command")
             .is_some_and(serde_json::Value::is_string);
         let answers = self.approvals.register(&request.id, &hash, editable);
+        let (action_display, action_hidden) = self.display_copy(&request.action);
+        let (reason_display, reason_hidden) = self.display_copy(&request.reason);
+        let hidden = action_hidden + reason_hidden;
         self.emitter.emit_lossy(&Event::ApprovalRequest {
             id: request.id.clone(),
             tool: request.tool.clone(),
@@ -189,6 +208,9 @@ impl ApprovalGate for SessionGate {
             tier: "require_approval".to_string(),
             rule: request.rule.clone(),
             reason: request.reason.clone(),
+            action_display,
+            reason_display,
+            hidden_parts: (hidden > 0).then_some(hidden),
         });
         let decision = match self.wait(&answers) {
             Ok(decision) => decision,
@@ -852,6 +874,7 @@ fn run_framed_loop(
             // Session-dir mode: a human exists only once an attach opened an epoch.
             verifier: session_dir.as_ref().map(|_| verifier.clone()),
             stdout_delivery: session_dir.is_none(),
+            redactor: bundle.secret_redactor.clone(),
         }));
     }
 
@@ -2078,6 +2101,7 @@ mod tests {
                 timeout,
                 verifier,
                 stdout_delivery: false,
+                redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             };
             (gate, sink)
         }
@@ -2117,6 +2141,88 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             })
+        }
+
+        /// chela#1075 B21 3a: the emitted event carries a masked display copy next to the raw
+        /// `action`, and the hash is still over the raw input, so the human approves what ran.
+        #[test]
+        fn a_secret_in_the_action_is_masked_in_the_display_copy_only() {
+            let fake = format!("ghp_{}", "F".repeat(36));
+            let command =
+                format!("curl -H \"Authorization: Bearer {fake}\" https://example.invalid");
+            let (mut gate, sink) = gate(Duration::from_secs(30), None);
+            let helper = answer_later(gate.approvals.clone(), sink.clone(), "allow", None);
+            let req = request(&command);
+            assert_eq!(gate.ask(&req), ApprovalAnswer::Allow);
+            helper.join().unwrap();
+            let event = &sink.events()[0];
+            let input: serde_json::Value = serde_json::from_str(&req.input).unwrap();
+            assert_eq!(
+                event["action_hash"],
+                action_hash("bash", &input),
+                "hash over the raw input"
+            );
+            assert!(
+                event["action"].as_str().unwrap().contains(&fake),
+                "raw action kept"
+            );
+            let display = event["action_display"].as_str().expect("display copy");
+            assert!(
+                !display.contains(&fake) && display.contains("[REDACTED:"),
+                "{display}"
+            );
+            assert!(event["hidden_parts"].as_u64().unwrap() >= 1, "{event}");
+            assert!(
+                event.get("reason_display").is_none(),
+                "clean reason: {event}"
+            );
+        }
+
+        /// B21 round 1 (Critical): a masked display copy never hides command text. The text
+        /// after an unquoted auth-header value stays visible, so the approver sees `rm -rf ~`.
+        #[test]
+        fn the_display_copy_keeps_the_command_text_after_a_masked_header() {
+            let fake = "Zq8".repeat(8);
+            let command = format!("curl -H Authorization:{fake} https://h.invalid; rm -rf ~");
+            let (mut gate, sink) = gate(Duration::from_secs(30), None);
+            let helper = answer_later(gate.approvals.clone(), sink.clone(), "allow", None);
+            assert_eq!(gate.ask(&request(&command)), ApprovalAnswer::Allow);
+            helper.join().unwrap();
+            let event = &sink.events()[0];
+            let display = event["action_display"].as_str().expect("display copy");
+            assert!(display.contains("rm -rf ~"), "{display}");
+            assert!(display.contains("https://h.invalid"), "{display}");
+            assert!(!display.contains(&fake), "{display}");
+        }
+
+        /// A clean command carries no display fields; a secret in the reason alone is masked.
+        #[test]
+        fn clean_requests_carry_no_display_fields_and_a_reason_secret_is_masked() {
+            let (mut first, sink) = gate(Duration::from_secs(30), None);
+            let helper = answer_later(first.approvals.clone(), sink.clone(), "allow", None);
+            assert_eq!(first.ask(&request("ls")), ApprovalAnswer::Allow);
+            helper.join().unwrap();
+            let event = &sink.events()[0];
+            for key in ["action_display", "reason_display", "hidden_parts"] {
+                assert!(event.get(key).is_none(), "{key}: {event}");
+            }
+            let fake = format!("ghp_{}", "G".repeat(36));
+            let (mut second, sink) = gate(Duration::from_secs(30), None);
+            let helper = answer_later(second.approvals.clone(), sink.clone(), "allow", None);
+            let req = ApprovalRequest::new(
+                "t1.0".to_string(),
+                "bash",
+                &serde_json::json!({ "command": "ls" }),
+                "tier.approval-required",
+                &format!("token {fake} seen"),
+            );
+            assert_eq!(second.ask(&req), ApprovalAnswer::Allow);
+            helper.join().unwrap();
+            let event = &sink.events()[0];
+            let shown = event["reason_display"].as_str().expect("reason display");
+            assert!(!shown.contains(&fake), "{shown}");
+            assert!(event.get("action_display").is_none(), "{event}");
+            assert_eq!(event["hidden_parts"], 1);
         }
 
         #[test]
@@ -2316,6 +2422,7 @@ mod tests {
                 timeout: Duration::from_secs(600),
                 verifier: None,
                 stdout_delivery: true,
+                redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             };
             let started = Instant::now();
             assert_eq!(

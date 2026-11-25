@@ -1763,18 +1763,28 @@ fn redact_json_leaves(
 /// and credential shapes redacted. An input with nothing to redact is returned byte-identical
 /// (no re-serialisation); valid JSON in gives valid JSON out (the TUI and other clients parse
 /// `input`); anything else is redacted as text. Fail-closed: when redaction changed anything,
-/// neither the raw input nor an un-re-redacted rewrite is returned; text that is not JSON is
-/// wrapped as a JSON string.
+/// neither the raw input nor an un-re-redacted rewrite is returned. Text that is not JSON
+/// (a truncated object, say) comes back as the text-pass result, not wrapped as a JSON string.
 fn redact_tool_input(redactor: &chela_context::redactor::SecretRedactor, input: &str) -> String {
-    let text_pass = redactor.redact_for_display(input);
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(input) else {
-        return text_pass;
+        return redactor.redact_for_display(input);
     };
-    let walked = redact_json_leaves(redactor, &parsed);
-    if walked == parsed && text_pass == input {
+    // chela#1075: a null under an auth-header key holds no secret, but the text pass flags the
+    // key and would turn the object into invalid JSON. The text pass therefore sees the input
+    // without null-valued auth keys; a result that changed anything is built from that same
+    // probe (those keys are dropped, a redacted result is not byte-identical anyway).
+    let probe = strip_null_auth(&parsed);
+    let probe_text = if probe == parsed {
+        input.to_string()
+    } else {
+        probe.to_string()
+    };
+    let text_pass = redactor.redact_for_display(&probe_text);
+    let walked = redact_json_leaves(redactor, &probe);
+    if walked == probe && text_pass == probe_text {
         return input.to_string();
     }
-    let candidate = if walked == parsed {
+    let candidate = if walked == probe {
         text_pass
     } else {
         redactor.redact_for_display(&walked.to_string())
@@ -1783,6 +1793,23 @@ fn redact_tool_input(redactor: &chela_context::redactor::SecretRedactor, input: 
         candidate
     } else {
         serde_json::Value::String(candidate).to_string()
+    }
+}
+
+/// `value` without the object entries whose key is an auth-header key and whose value is null.
+fn strip_null_auth(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(strip_null_auth).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, v)| {
+                    !(v.is_null() && AUTH_HEADER_KEYS.iter().any(|h| k.eq_ignore_ascii_case(h)))
+                })
+                .map(|(k, v)| (k.clone(), strip_null_auth(v)))
+                .collect(),
+        ),
+        other => other.clone(),
     }
 }
 
@@ -8050,14 +8077,53 @@ mod tests {
             let (_, val) = v.as_object().unwrap().iter().next().unwrap();
             assert_eq!(val, "[REDACTED:auth-header]", "{out}");
         }
-        // The leaf walk keeps null; the text pass may still flag `authorization":null` as a
-        // header shape, in which case the whole result is a redacted JSON string.
+        // The leaf walk keeps null (the shape-preserving result is pinned below).
         let null: serde_json::Value = serde_json::from_str(r#"{"authorization":null}"#).unwrap();
         assert_eq!(super::redact_json_leaves(&red, &null), null);
-        let out = super::redact_tool_input(&red, r#"{"authorization":null}"#);
+    }
+
+    /// B21 gap 4 (chela#1075): a null under an auth-header key holds no secret, so the input
+    /// is returned byte-identical (still a JSON object, never a JSON string of redacted text).
+    #[test]
+    fn redact_tool_input_null_auth_value_keeps_the_object_shape() {
+        let red = chela_context::redactor::SecretRedactor::new(&Default::default());
+        for input in [
+            r#"{"authorization":null}"#,
+            r#"{"headers":{"Authorization":null,"x":"y"}}"#,
+            r#"{"x-api-key": null, "private-token": null}"#,
+        ] {
+            let out = super::redact_tool_input(&red, input);
+            assert_eq!(out, input, "byte-identical");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert!(v.is_object(), "{out}");
+        }
+        // A real secret next to a null auth key is still redacted and the result is an object.
+        let ghp = format!("ghp_{}", "F".repeat(36));
+        let out = super::redact_tool_input(
+            &red,
+            &format!(r#"{{"authorization":null,"cmd":"echo {ghp}"}}"#),
+        );
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert!(v.is_object(), "{out}");
+        assert!(!out.contains(&ghp), "{out}");
+        // A real value under an auth key is still replaced whole, as an object.
+        let out = super::redact_tool_input(&red, &format!(r#"{{"authorization":"{ghp}"}}"#));
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert_eq!(v["authorization"], "[REDACTED:auth-header]", "{out}");
+    }
+
+    /// B21 round 1: input that is not JSON (here a truncated object) is redacted as text,
+    /// never wrapped, and a secret in it is hidden.
+    #[test]
+    fn redact_tool_input_truncated_json_is_redacted_as_text() {
+        let red = chela_context::redactor::SecretRedactor::new(&Default::default());
+        let ghp = format!("ghp_{}", "F".repeat(36));
+        let input = format!(r#"{{"authorization":null,"cmd":"echo {ghp}"#);
+        let out = super::redact_tool_input(&red, &input);
+        assert!(!out.contains(&ghp), "{out}");
         assert!(
-            serde_json::from_str::<serde_json::Value>(&out).is_ok(),
-            "{out}"
+            serde_json::from_str::<serde_json::Value>(&out).is_err(),
+            "text, not a JSON string: {out}"
         );
     }
 

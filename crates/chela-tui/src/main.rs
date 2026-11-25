@@ -9,6 +9,7 @@ mod approval;
 mod events;
 mod input;
 mod plain;
+mod scrub;
 mod thai;
 mod thai_words;
 mod wrap;
@@ -1292,12 +1293,18 @@ fn draw_approval(
             Line::from(fit_spans(
                 vec![
                     ("why   ".to_string(), dim),
-                    (one_line(&appr.reason), Style::new()),
-                ],
+                    (one_line(appr.shown_reason()), Style::new()),
+                ]
+                .into_iter()
+                .chain(
+                    (appr.hidden_parts > 0)
+                        .then(|| (format!("  {}", events::hidden_note(appr.hidden_parts)), dim)),
+                )
+                .collect(),
                 w,
             )),
         ];
-        lines.extend(action_rows(&appr.action, w));
+        lines.extend(action_rows(appr.shown_action(), w));
         // A terminal shorter than VIEWPORT_ROWS shrinks the inline viewport, and
         // `Paragraph` would drop the trailing rows — action lines, the "+N more" count,
         // the hint row — with no sign. Show that the card does not fit instead, and
@@ -1305,7 +1312,7 @@ fn draw_approval(
         // Too narrow is the same failure in the other direction: each row would be cut
         // to its label and an ellipsis, so the card is refused there too.
         let tall = inner.height as usize >= lines.len() && status.height > 0;
-        let readable = action_readable(&appr.action, w);
+        let readable = action_readable(appr.shown_action(), w);
         let fits = tall && readable;
         if fits {
             f.render_widget(Paragraph::new(lines), inner);
@@ -1365,6 +1372,13 @@ fn draw_approval(
             Span::styled("esc", dim),
             Span::styled(" back to the card", dim),
         ];
+        if appr.hidden_parts > 0 {
+            // The seed is the raw command, so the card's masked parts are in the buffer.
+            hints.push(Span::styled(
+                "  editing the raw command: it includes the hidden parts",
+                dim,
+            ));
+        }
     } else if !appr.malformed.is_empty() {
         hints = vec![
             Span::styled("n/d", events::fg(Color::Red).add_modifier(Modifier::BOLD)),
@@ -1505,6 +1519,29 @@ mod approval_card_tests {
         assert!(
             text.contains("rm -rf /tmp/definitely-not-clipped"),
             "action line was clipped out of the rendered buffer:\n{text}"
+        );
+    }
+
+    /// chela#1075 B21: the card shows the masked copy and `[N parts hidden]`; the raw action
+    /// (what y/a approve) is not on screen.
+    #[test]
+    fn approval_card_shows_the_masked_copy_with_a_hidden_note() {
+        let fake = format!("ghp_{}", "F".repeat(36));
+        let mut app = app_with_pending(&format!("curl -H Authorization: {fake}"));
+        {
+            let appr = app.live.pending_approval.as_mut().unwrap();
+            appr.display_action = Some("curl -H Authorization: [REDACTED:auth-header]".into());
+            appr.display_reason = Some("seen [REDACTED:github-token]".into());
+            appr.hidden_parts = 2;
+        }
+        let text = rendered_text(&mut app);
+        assert!(!text.contains(&fake), "{text}");
+        assert!(text.contains("[REDACTED:auth-header]"), "{text}");
+        assert!(text.contains("[2 parts hidden]"), "{text}");
+        let appr = app.live.pending_approval.as_ref().unwrap();
+        assert!(
+            appr.action.contains(&fake),
+            "raw action kept for the answer"
         );
     }
 
@@ -1947,6 +1984,21 @@ mod approval_card_tests {
             let text = rendered_text(&mut app);
             assert!(text.contains("send edited action"), "{text}");
             assert!(!text.contains(" allow "), "{text}");
+        });
+    }
+
+    /// B21 round 1: editing starts from the raw command, so when parts of the card are
+    /// hidden the hint row says the edit includes them.
+    #[test]
+    fn edit_mode_says_the_raw_command_includes_the_hidden_parts() {
+        with_ascii(false, || {
+            let note = "editing the raw command: it includes the hidden parts";
+            let mut app = app_with_pending("echo hi");
+            app.live.pending_approval.as_mut().unwrap().editing = true;
+            assert!(!rendered_text_at(&mut app, 120, VIEWPORT_ROWS).contains(note));
+            app.live.pending_approval.as_mut().unwrap().hidden_parts = 1;
+            let text = rendered_text_at(&mut app, 120, VIEWPORT_ROWS);
+            assert!(text.contains(note), "{text}");
         });
     }
 

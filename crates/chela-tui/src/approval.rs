@@ -45,6 +45,14 @@ pub struct PendingApproval {
     /// y/a use the raw `action`, escaped where shown (#984); the edit cannot, since
     /// the edit refuses any char that needs an escape.
     pub edit_seed: String,
+    /// chela#1075 B21: `action` with credential shapes masked (the producer's `action_display`
+    /// or the light scrub of `action`); `None` when nothing was masked. What the card and the
+    /// transcript show. `action`, `action_hash` and `edit_seed` stay as sent.
+    pub display_action: Option<String>,
+    /// Like `display_action`, for `reason`.
+    pub display_reason: Option<String>,
+    /// How many parts the display copies hide (the producer's count, else the scrub's).
+    pub hidden_parts: usize,
 }
 
 impl PendingApproval {
@@ -74,7 +82,20 @@ impl PendingApproval {
             saved_draft: None,
             malformed: Vec::new(),
             seed_changed: false,
+            display_action: None,
+            display_reason: None,
+            hidden_parts: 0,
         }
+    }
+
+    /// The action as the card and transcript show it: the masked copy when there is one.
+    pub fn shown_action(&self) -> &str {
+        self.display_action.as_deref().unwrap_or(&self.action)
+    }
+
+    /// The reason as the card shows it.
+    pub fn shown_reason(&self) -> &str {
+        self.display_reason.as_deref().unwrap_or(&self.reason)
     }
 
     /// The `approval_answer` frame body this decision would send, per DESIGN §7:
@@ -107,6 +128,22 @@ mod tests {
             "r1".into(),
             "destructive".into(),
         )
+    }
+
+    /// B21: the shown copy is the masked one when set; the raw action and the answer's hash
+    /// are untouched.
+    #[test]
+    fn shown_copy_prefers_the_masked_display_and_leaves_the_answer_alone() {
+        let mut a = pending("bash");
+        assert_eq!(a.shown_action(), "rm -rf /tmp/x");
+        assert_eq!(a.shown_reason(), "destructive");
+        a.display_action = Some("rm [REDACTED:x]".into());
+        a.display_reason = Some("masked".into());
+        assert_eq!(a.shown_action(), "rm [REDACTED:x]");
+        assert_eq!(a.shown_reason(), "masked");
+        assert_eq!(a.action, "rm -rf /tmp/x");
+        let v: serde_json::Value = serde_json::from_str(&a.answer_json("allow", None)).unwrap();
+        assert_eq!(v["action_hash"], "deadbeef");
     }
 
     #[test]

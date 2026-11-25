@@ -167,6 +167,7 @@ traceability.
 | crates/chela-tui/src/wrap.rs | Thai-aware width wrapping (from the chela#649 spike). No vendored source |
 | crates/chela-tui/src/approval.rs | pending `approval_request` state and the `approval_answer` JSON shape it would send (epic chela#651 T2, AC-649-K). No vendored source |
 | crates/chela-tui/src/thai_words.rs | Thai word-boundary dictionary segmentation for the transcript wrap (AC-651-I, spike F4); ICU (`icu_segmenter`) measured at +2.29 MiB over the plan's 1.5 MB budget, so a longest-match dictionary is used instead. No vendored source |
+| crates/chela-tui/src/scrub.rs | light credential-shape scrub for text the TUI renders (auth header values, Bearer runs, token prefixes), a second layer behind the producer's scrub with no chela-transport dependency; checked against the shared corpus ci/fixtures/scrub-corpus.tsv (chela#1075). Written fresh. No claw-code counterpart |
 | crates/chela-tools/src/agent_defs.rs | agent definition discovery and frontmatter parsing for the agent tool (chela#750). No claw-code counterpart |
 | crates/chela-tools/src/subagent.rs | blocking subagent runner for the agent tool: child chela process, watchdog, lifecycle notes (chela#750). No claw-code counterpart |
 | crates/chela-policy/src/lib.rs | v1 policy engine — placeholder |

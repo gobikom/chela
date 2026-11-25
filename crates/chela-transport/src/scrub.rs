@@ -28,7 +28,7 @@ pub struct Span {
 /// heuristic is deliberately absent: it matches source code and fixtures far more than
 /// secrets. The GitHub/GitLab/Slack/AWS prefixes are distinctive enough to match mid-word,
 /// so a token glued to the surrounding text does not escape.
-const PATTERNS: [(&str, &str); 17] = [
+const PATTERNS: [(&str, &str); 19] = [
     // `_` in the run (B11 r2, N3): back-to-back tokens become one span.
     (r"gh[pousr]_[A-Za-z0-9_]{20,}", "github-token"),
     (r"github_pat_[A-Za-z0-9_]{20,}", "github-token"),
@@ -48,8 +48,11 @@ const PATTERNS: [(&str, &str); 17] = [
     // An optional quote closes the name and opens the value (JSON, a Python dict,
     // `name="v"`), and whitespace may precede the separator. A quote may be
     // backslash-escaped (JSON inside a JSON string), so the value also ends at a backslash.
+    // A QUOTED value (group `q`) ends at its closing quote; an unquoted one is bounded by
+    // [`unquoted_header_len`] to a scheme word plus one token, so the mask never hides the
+    // command text that follows it (B21 round 1).
     (
-        r#"(?i)\b(?:authorization|proxy-authorization|x-api-key|private-token)\\?["']?\s*(?:=>|[:=])\s*\\?["']?(?P<s>[^\s"'\\][^"'\\\r\n]*)"#,
+        r#"(?i)\b(?:authorization|proxy-authorization|x-api-key|private-token)\\?["']?\s*(?:=>|[:=])\s*\\?(?P<q>["'])?(?P<s>[^\s"'\\][^"'\\\r\n]*)"#,
         "auth-header",
     ),
     // `[ \t]+`, not `\s+`: a value on the next line is not this keyword's value. A quote
@@ -85,12 +88,26 @@ const PATTERNS: [(&str, &str); 17] = [
         r"PuTTY-User-Key-File-\d+:(?s:.*?)(?:Private-MAC:[^\r\n]*|\z)",
         "private-key",
     ),
+    // B21 (chela#1075): a header name and its value as two elements of an array or tuple
+    // (`["Authorization", "v"]`); only the value goes.
+    (
+        r#"(?i)[\[(]\s*\\?["'](?:authorization|proxy-authorization|x-api-key|private-token)\\?["']\s*,\s*\\?["'](?P<s>[^"'\\\r\n]+)"#,
+        "auth-header",
+    ),
+    // B21: `token` with an explicit separator (`token=v`, `"token": "v"`) is a strong signal,
+    // so an all lower-case value goes too. `\b` keeps `tokenizer` and `max_token` out.
+    (
+        r#"(?i)\btoken\\?["']?[ \t]*[:=][ \t]*\\?["']?(?P<s>[A-Za-z0-9._~+/=\-]{16,})"#,
+        "auth",
+    ),
 ];
 
 /// Index of the bare glued `sk-` pattern in [`PATTERNS`].
 const GLUED_SK: usize = 5;
 /// Index of the `(?:AKIA|ASIA)` key-id pattern in [`PATTERNS`].
 const AWS_KEY_ID: usize = 7;
+/// Index of the auth-header pattern in [`PATTERNS`].
+const AUTH_HEADER: usize = 8;
 /// Index of the `bearer|basic|token` pattern in [`PATTERNS`].
 const AUTH_WORD: usize = 9;
 
@@ -138,6 +155,39 @@ fn token_value_is_key(value: &str) -> bool {
         .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
 }
 
+/// Length of an UNQUOTED auth-header value `s`: an optional scheme word (`Bearer`, `Basic`, …)
+/// and whitespace, then one token with no whitespace. Whatever follows is command text.
+fn unquoted_header_len(s: &str) -> usize {
+    const SCHEMES: [&str; 7] = [
+        "bearer",
+        "basic",
+        "token",
+        "digest",
+        "bot",
+        "apikey",
+        "negotiate",
+    ];
+    // A token ends at whitespace or a shell metacharacter: credential tokens never hold one,
+    // and the text after it is command text that must stay visible.
+    let end = |s: &str| s.find(is_token_end).unwrap_or(s.len());
+    let first = end(s);
+    if !SCHEMES.iter().any(|w| s[..first].eq_ignore_ascii_case(w)) {
+        return first;
+    }
+    let rest = &s[first..];
+    let token = rest.trim_start_matches([' ', '\t']);
+    let skipped = rest.len() - token.len();
+    match end(token) {
+        0 => first,
+        n => first + skipped + n,
+    }
+}
+
+/// Whitespace or a shell metacharacter: where an unquoted header token stops.
+fn is_token_end(c: char) -> bool {
+    c.is_whitespace() || ";|&<>()$`".contains(c)
+}
+
 /// Every credential-shape span in `text`, on the original bytes.
 #[must_use]
 pub fn pattern_spans(text: &str) -> Vec<Span> {
@@ -147,6 +197,19 @@ pub fn pattern_spans(text: &str) -> Vec<Span> {
             let m = caps
                 .name("s")
                 .unwrap_or_else(|| caps.get(0).expect("group 0"));
+            let mut range = m.range();
+            if i == AUTH_HEADER {
+                // An already-masked value is not a value; an unquoted one is bounded.
+                if m.as_str().starts_with("[REDACTED:") {
+                    continue;
+                }
+                if caps.name("q").is_none() {
+                    range.end = range.start + unquoted_header_len(m.as_str());
+                    if range.end == range.start {
+                        continue;
+                    }
+                }
+            }
             if i == GLUED_SK && !glued_sk_is_key(text, &m) {
                 continue;
             }
@@ -163,7 +226,7 @@ pub fn pattern_spans(text: &str) -> Vec<Span> {
                 continue;
             }
             spans.push(Span {
-                range: m.range(),
+                range,
                 label: (*label).to_string(),
                 known: false,
             });
@@ -502,5 +565,90 @@ mod tests {
         let out = pattern_scrub(&format!("x PuTTY-User-Key-File-2: ssh-rsa\n{v}"));
         assert_eq!(out, "x [REDACTED:private-key]");
         stays("PuTTY-User-Key-File is a format name");
+    }
+
+    /// chela#1075 B21: the shared corpus. Every `both` and `full` row is hidden by the
+    /// producer scrub, every `stays` row is unchanged; the light TUI scrub reads the same file.
+    #[test]
+    fn corpus_rows_hold_for_the_producer_scrub() {
+        let corpus = include_str!("../../../ci/fixtures/scrub-corpus.tsv");
+        let mut rows = 0;
+        for line in corpus
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            let mut cols = line.splitn(4, '\t');
+            let (kind, input, secret, tail) = (
+                cols.next().unwrap(),
+                cols.next().expect("input column"),
+                cols.next().unwrap_or(""),
+                cols.next().unwrap_or(""),
+            );
+            rows += 1;
+            match kind {
+                "both" | "full" => {
+                    assert!(!secret.is_empty(), "{line}");
+                    goes(input, secret);
+                }
+                "tail" => {
+                    let out = pattern_scrub(input);
+                    assert!(!out.contains(secret), "{input} -> {out}");
+                    assert!(out.contains("[REDACTED:"), "{input} -> {out}");
+                    assert!(out.contains(tail), "tail kept: {input} -> {out}");
+                }
+                "stays" => stays(input),
+                other => panic!("unknown corpus kind {other:?}"),
+            }
+        }
+        assert!(rows >= 20, "corpus too small: {rows}");
+    }
+
+    /// B21 3c: a header name and its value as two elements of an array or tuple.
+    #[test]
+    fn s6_header_name_value_pair_shapes() {
+        let v = "Zq8".repeat(12);
+        goes(&format!(r#"["Authorization", "{v}"]"#), &v);
+        goes(&format!(r#"["authorization","Bearer {v}"]"#), &v);
+        goes(&format!("('X-Api-Key', '{v}')"), &v);
+        goes(&format!(r#"{{\"cmd\": [\"Authorization\", \"{v}\"]}}"#), &v);
+        // The `-H` argv form and the plain header form.
+        goes(&format!(r#"curl -H "Authorization: Bearer {v}" u"#), &v);
+        goes(&format!(r#"["-H", "Authorization: Bearer {v}"]"#), &v);
+        // The name stays readable; a non-credential name or prose list is untouched.
+        let out = pattern_scrub(&format!(r#"["Authorization", "{v}"]"#));
+        assert!(out.starts_with(r#"["Authorization", ""#), "{out}");
+        stays(r#"["Content-Type", "application/json-with-a-long-value"]"#);
+    }
+
+    /// B21 3c: `token` with an explicit separator is a strong signal, so an all lower-case
+    /// value goes; the space form and longer words keep the old rule.
+    #[test]
+    fn s7_token_with_a_separator() {
+        let low = "abcdefghijklmnopqrstuvwxyz";
+        goes(&format!("token={low}"), low);
+        goes(&format!("token: {low}"), low);
+        goes(&format!(r#"{{"token":"{low}"}}"#), low);
+        goes(&format!(r#"{{\"token\": \"{low}\"}}"#), low);
+        goes(&format!("TOKEN = {low}"), low);
+        let out = pattern_scrub(&format!("token={low}"));
+        assert!(out.starts_with("token="), "name stays: {out}");
+        stays("token authentication-flow");
+        stays("invalid token");
+        stays("token=short");
+        stays("tokenizer=some-long-lowercase-identifier-name");
+        stays("max_token: reached-the-limit-of-the-model");
+        stays("token_limit=1000000000000000");
+        stays("tokens=abcdefghijklmnopqrstuvwxyz");
+    }
+
+    /// B21 3c: the upper-case env form of the AWS secret, a glued `xapp-`, and a value one
+    /// character short.
+    #[test]
+    fn s8_prefix_variants() {
+        let v = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        goes(&format!("export AWS_SECRET_ACCESS_KEY={v}"), "wJalrXUtnF");
+        stays(&format!("aws_secret_access_key={}", &v[..39]));
+        goes("tokxapp-1-FAKEFAKEFAKE", "FAKEFAKEFAKE");
+        goes("xapp-1-FAKEFAKEFAKE", "FAKEFAKEFAKE");
     }
 }

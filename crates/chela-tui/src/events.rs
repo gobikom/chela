@@ -197,7 +197,7 @@ fn str_of(v: &Value, key: &str) -> String {
         Some(other) if !other.is_null() => other.to_string(),
         _ => String::new(),
     };
-    sanitize(raw)
+    crate::scrub::scrub(&sanitize(raw))
 }
 
 /// A string field as sent, not through `sanitize`: for every `approval_request`
@@ -289,7 +289,7 @@ fn tool_summary(input: Option<&Value>) -> String {
         if let Some(Value::String(x)) = parsed.get(key) {
             // Only the first line fits a summary row; the rest is counted, not
             // dropped without a sign (#977).
-            let text = sanitize(x.clone());
+            let text = crate::scrub::scrub(&sanitize(x.clone()));
             // A trailing newline hides nothing, so it is not counted.
             let mut lines = text.strip_suffix('\n').unwrap_or(&text).split('\n');
             let first = lines.next().unwrap_or("").to_string();
@@ -345,7 +345,28 @@ fn diff_lines(out: &str) -> Vec<Logical> {
 /// than truncate, so this is where the whole command can always be read; the card in
 /// `main.rs` is a bounded summary that points here whenever it has to cut a line or
 /// leave lines out. Written once, when the request arrives.
+#[cfg(test)]
 pub(crate) fn approval_transcript(tool: &str, action: &str) -> Vec<Logical> {
+    approval_transcript_hidden(tool, action, 0)
+}
+
+/// `[N part(s) hidden]`: the dim marker that some credential was masked in what is shown.
+pub(crate) fn hidden_note(n: usize) -> String {
+    format!("[{n} part{} hidden]", if n == 1 { "" } else { "s" })
+}
+
+/// The masked copy of an approval field and how many parts it hides: the producer's
+/// `key` when it sent a string, else the light scrub of `raw`. `None` when nothing changed.
+fn display_copy(v: &Value, key: &str, raw: &str) -> (Option<String>, usize) {
+    let (shown, n) = match v.get(key) {
+        Some(Value::String(x)) => crate::scrub::scrub_counted(x),
+        _ => crate::scrub::scrub_counted(raw),
+    };
+    ((shown != raw).then_some(shown), n)
+}
+
+/// [`approval_transcript`] with the hidden-parts marker on its header when `hidden > 0`.
+pub(crate) fn approval_transcript_hidden(tool: &str, action: &str, hidden: usize) -> Vec<Logical> {
     let lines: Vec<&str> = action.split('\n').collect();
     let digits = lines.len().to_string().len();
     let mut out = vec![vec![
@@ -363,6 +384,9 @@ pub(crate) fn approval_transcript(tool: &str, action: &str) -> Vec<Logical> {
             dim(),
         ),
     ]];
+    if hidden > 0 {
+        out[0].push(s(format!(" {}", hidden_note(hidden)), dim()));
+    }
     for (i, line) in lines.iter().enumerate() {
         out.push(vec![
             s(format!("  {:>digits$}{} ", i + 1, glyph("│", "|")), dim()),
@@ -409,7 +433,10 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         Ok(v) => v,
         Err(_) => {
             return vec![vec![s(
-                format!("[non-json] {}", sanitize(line.to_string())),
+                format!(
+                    "[non-json] {}",
+                    crate::scrub::scrub(&sanitize(line.to_string()))
+                ),
                 fg(Color::Red),
             )]]
         }
@@ -594,7 +621,28 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             let tool = raw_of(&v, "tool");
             // Raw (#984): the transcript and the card show the action y/a approve.
             let action = raw_of(&v, "action");
-            lines.extend(approval_transcript(&tool, &action));
+            let reason = raw_of(&v, "reason");
+            // chela#1075 B21: the producer's masked copy when it sent one, else a light scrub
+            // of the raw text (an older producer). The raw values stay for the answer.
+            let (display_action, hidden_action) = display_copy(&v, "action_display", &action);
+            let (display_reason, hidden_reason) = display_copy(&v, "reason_display", &reason);
+            // The producer's count plus what the light scrub masked on top of it (a marker
+            // is never scrubbed again, so the local count is only the extra parts). The
+            // producer's count means nothing without a masked copy to show.
+            let masked = display_action.is_some() || display_reason.is_some();
+            let producer = v
+                .get("hidden_parts")
+                .and_then(Value::as_u64)
+                .filter(|_| masked)
+                .map_or(0, |n| n as usize);
+            let hidden = producer + hidden_action + hidden_reason;
+            // A masked copy with no count at all still says something is hidden.
+            let hidden = if hidden == 0 && masked { 1 } else { hidden };
+            lines.extend(approval_transcript_hidden(
+                &tool,
+                display_action.as_deref().unwrap_or(&action),
+                hidden,
+            ));
             if !malformed.is_empty() {
                 lines.push(vec![s(
                     format!(
@@ -612,10 +660,13 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 raw_of(&v, "action_hash"),
                 raw_of(&v, "tier"),
                 raw_of(&v, "rule"),
-                raw_of(&v, "reason"),
+                reason,
             );
+            pending.display_action = display_action;
+            pending.display_reason = display_reason;
+            pending.hidden_parts = hidden;
             pending.malformed = malformed;
-            pending.edit_seed = str_of(&v, "action");
+            pending.edit_seed = sanitize(pending.action.clone());
             pending.seed_changed = pending.edit_seed != pending.action;
             live.pending_approval = Some(pending);
             lines
@@ -995,6 +1046,109 @@ mod tests {
         let header = plain(&out);
         assert!(header.contains("ba⟨U+001B⟩sh · 1 line"), "{header}");
         assert!(!header.contains('\u{1b}'), "{header}");
+    }
+
+    /// chela#1075 B21 3a/3b: a producer's masked copy is what the transcript and card show,
+    /// with `[N parts hidden]`; the raw action, the hash and the edit seed stay as sent. An
+    /// old frame with no display fields is light-scrubbed instead, and a clean one is
+    /// unchanged with no marker.
+    #[test]
+    fn approval_request_shows_the_masked_copy_and_keeps_the_raw_action_and_hash() {
+        let _guard = display_test_lock();
+        let fake = format!("ghp_{}", "F".repeat(36));
+        let raw = format!("curl -H Authorization: Bearer {fake} x");
+        // New producer: display fields + count.
+        let mut live = Live::default();
+        let out = line(
+            &format!(
+                r#"{{"type":"approval_request","id":"r1","tool":"bash","action":"{raw}","action_hash":"h1","tier":"t","rule":"r","reason":"saw {fake}","action_display":"curl -H Authorization: [REDACTED:auth-header] x","reason_display":"saw [REDACTED:github-token]","hidden_parts":2}}"#
+            ),
+            &mut live,
+        );
+        let appr = live.pending_approval.as_ref().expect("pending");
+        assert_eq!(appr.action, raw, "raw action kept");
+        assert_eq!(appr.edit_seed, raw, "edit starts from the approved bytes");
+        assert_eq!(appr.shown_reason(), "saw [REDACTED:github-token]");
+        assert_eq!(appr.hidden_parts, 2);
+        let text = plain(&out);
+        assert!(!text.contains(&fake), "{text}");
+        assert!(text.contains("[REDACTED:auth-header]"), "{text}");
+        assert!(text.contains("[2 parts hidden]"), "{text}");
+        let answer: Value = serde_json::from_str(&appr.answer_json("allow", None)).unwrap();
+        assert_eq!(answer["action_hash"], "h1");
+
+        // Old producer: no display fields, the raw text carries the secret.
+        let mut live = Live::default();
+        let out = line(
+            &format!(
+                r#"{{"type":"approval_request","id":"r1","tool":"bash","action":"{raw}","action_hash":"h1","tier":"t","rule":"r","reason":"x"}}"#
+            ),
+            &mut live,
+        );
+        let appr = live.pending_approval.as_ref().expect("pending");
+        assert_eq!(appr.action, raw, "raw action kept");
+        assert!(
+            !appr.shown_action().contains(&fake),
+            "{}",
+            appr.shown_action()
+        );
+        assert_eq!(appr.hidden_parts, 1);
+        let text = plain(&out);
+        assert!(
+            !text.contains(&fake) && text.contains("[1 part hidden]"),
+            "{text}"
+        );
+
+        // Clean frame: no display copy, no marker.
+        let mut live = Live::default();
+        let out = line(
+            r#"{"type":"approval_request","id":"r1","tool":"bash","action":"ls -l","action_hash":"h","tier":"t","rule":"r","reason":"x"}"#,
+            &mut live,
+        );
+        let appr = live.pending_approval.as_ref().expect("pending");
+        assert!(appr.display_action.is_none() && appr.hidden_parts == 0);
+        assert!(!plain(&out).contains("hidden"), "{}", plain(&out));
+    }
+
+    /// B21 round 1: the hidden count is the producer's plus what the light scrub masks
+    /// additionally (a secret only the TUI scrub knows, here in the reason).
+    #[test]
+    fn hidden_count_adds_the_producers_and_the_extra_light_scrub_parts() {
+        let _guard = display_test_lock();
+        let fake = format!("ghp_{}", "F".repeat(36));
+        let mut live = Live::default();
+        let out = line(
+            &format!(
+                r#"{{"type":"approval_request","id":"r1","tool":"bash","action":"curl -H Authorization:Zq8Zq8Zq8Zq8 x","action_hash":"h","tier":"t","rule":"r","reason":"saw {fake}","action_display":"curl -H Authorization:[REDACTED:auth-header] x","hidden_parts":1}}"#
+            ),
+            &mut live,
+        );
+        let appr = live.pending_approval.as_ref().expect("pending");
+        assert_eq!(appr.hidden_parts, 2);
+        assert!(!appr.shown_reason().contains(&fake));
+        assert!(plain(&out).contains("[2 parts hidden]"), "{}", plain(&out));
+        // A producer count with no display copy shows no note.
+        let mut live = Live::default();
+        let out = line(
+            r#"{"type":"approval_request","id":"r1","tool":"bash","action":"ls","action_hash":"h","tier":"t","rule":"r","reason":"x","hidden_parts":3}"#,
+            &mut live,
+        );
+        assert!(!plain(&out).contains("hidden"), "{}", plain(&out));
+    }
+
+    /// B21 3b: other producer text (a message) passes through the light scrub.
+    #[test]
+    fn producer_text_is_light_scrubbed() {
+        let _guard = display_test_lock();
+        let fake = format!("ghp_{}", "F".repeat(36));
+        let mut live = Live::default();
+        let out = line(
+            &format!(r#"{{"type":"error","code":"x","fatal":false,"message":"bad {fake} here"}}"#),
+            &mut live,
+        );
+        assert!(!plain(&out).contains(&fake), "{}", plain(&out));
+        let out = line(&format!("not json {fake}"), &mut live);
+        assert!(!plain(&out).contains(&fake), "{}", plain(&out));
     }
 
     /// #987 R2 L2: `id` and `action_hash` are echoed in the answer, so they are kept
@@ -1528,14 +1682,13 @@ mod tests {
         assert!(plain(&b).contains("pwd"));
     }
 
-    /// B16 T6 (chela#1042, deviation recorded in the plan report): the TUI renders what the
-    /// wire carries. chela-tui has no runtime dependency on chela-transport (unix-only
-    /// dev-dependency, see Cargo.toml), so it cannot call `pattern_scrub`; redaction is the
-    /// PRODUCER's job (`StreamObserver` redacts `tool_call.input` and `tool_result.output`).
-    /// This pins both halves: a redacted event renders its marker, and an event that still
-    /// carried a token would render it, which is why the producer test T1/T3 exists.
+    /// B16 T6 (chela#1042) + B21 3b (chela#1075): the producer redacts (`StreamObserver`
+    /// redacts `tool_call.input` and `tool_result.output`); the TUI has no runtime dependency
+    /// on chela-transport, so it renders what the wire carries through only a light,
+    /// self-contained scrub (`scrub.rs`). A redacted event renders its marker, and an event
+    /// that still carried a token renders it masked.
     #[test]
-    fn tui_renders_tool_events_verbatim_so_redaction_is_the_producers_job() {
+    fn tui_renders_tool_events_with_only_a_light_scrub_as_the_second_layer() {
         let ghp = format!("ghp_{}", "A".repeat(36));
         let mut live = Live::default();
         let redacted_call = line(
@@ -1553,7 +1706,8 @@ mod tests {
                 .to_string(),
             &mut live,
         );
-        assert!(plain(&raw).contains(&ghp), "documents current behaviour");
+        assert!(!plain(&raw).contains(&ghp), "{}", plain(&raw));
+        assert!(plain(&raw).contains("[REDACTED:github-token]"));
     }
 
     #[test]
