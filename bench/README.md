@@ -4,6 +4,12 @@ Benchmark harness (Plan A T4, design §8.1). Caps and isolation are enforced in 
 flags, no retries, disposable cred-scrubbed workdirs inside a bwrap sandbox (the OS-sandbox
 issue #3 is closed), a verify_cmd allowlist and 600 s stall detection. Tasks live in tasks/.
 
+**Verifiers.** `run.py` still grades with the regex verifiers in `verify/`. AST verifiers
+(tree-sitter, `verify_ast/`, design in `DESIGN-ast-verifiers.md`) are built for f1, s3 and b4 and run
+only in tests and in `python3 -m verify_ast.compare` (regex vs AST over every case, every
+disagreement explained in `verify_ast/explained.toml`); they are not wired into `run.py`. Remaining:
+the `run.py` wiring and the removal of each regex verifier once its disagreements are explained.
+
 ## Arms
 
 Every arm gets a byte-identical prompt, fixture, sandbox layout, task timeout and turn cap.

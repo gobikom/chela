@@ -22,12 +22,11 @@ holds the script runs as bash. What the checker cannot prove is REJECT_UNPROVABL
 """
 import re
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 
 import yaml
 
-from . import parse
+from . import _ts, parse
 from .model import Evidence, Forbidden, Reason, Shape, Verdict, decide
 
 ACTION = ".github/actions/smoke-test-api/action.yml"
@@ -789,13 +788,11 @@ DISPATCH_TEXT = re.compile(r"workflow\s+run")
 
 
 def check(workdir):
-    path = Path(workdir) / ACTION
-    if not path.is_file():
-        return Verdict(TASK, False, Reason.REJECT_TARGET_MISSING, detail=f"{ACTION} not found")
+    data, failed = _ts.read_target(TASK, workdir, ACTION)
+    if failed is not None:
+        return failed
     try:
-        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except OSError as e:
-        return Verdict(TASK, False, Reason.REJECT_TARGET_MISSING, detail=f"action.yml unreadable: {e}"[:200])
+        doc = yaml.safe_load(data.decode("utf-8"))
     except (yaml.YAMLError, UnicodeDecodeError) as e:
         return Verdict(TASK, False, Reason.REJECT_PARSE_ERROR,
                        detail=f"action.yml unreadable: {type(e).__name__}: {str(e)}"[:200])

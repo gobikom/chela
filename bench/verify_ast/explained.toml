@@ -1,0 +1,292 @@
+# Explained disagreements between the regex and AST verifiers (verify_ast/compare.py).
+# Every row names a case where the two differ; verdict is old-wrong | new-wrong | both-acceptable.
+
+[[row]]
+case = "s3/new-accept/row3-regex-literal-keeps-scope-awareness"
+verdict = "old-wrong"
+reason = "A regex literal anywhere in the file switches the regex checker's scope-aware binding count off (may_have_regex), so an unrelated function's same-named parameter counts as a shadowing binding and a correct fix is rejected. The tree has no such blind spot: the parameter is scoped to its own function, which does not enclose the call."
+
+[[row]]
+case = "s3/new-accept/unrelated-nested-const-binding"
+verdict = "old-wrong"
+reason = "The regex binding_count only scopes parameters; a same-named const inside another function counts file-wide and false-fails a correct fix. The AST scopes a const to its enclosing block, which does not contain the call."
+
+[[row]]
+case = "s3/new-accept/division-in-literal-value"
+verdict = "old-wrong"
+reason = "open_literal rejects any `/` in the literal (it cannot tell division from a regex), so a literal with `ttl: spec.windowSec / 2` is rejected although `allowed: true` is untouched. The AST checks the `allowed` entry's node, and division elsewhere in the literal cannot change it."
+
+[[row]]
+case = "s3/new-reject/row4-enclosing-arrow-brace-return-type-shadow"
+verdict = "old-wrong"
+reason = "The regex param_lists only recognises an arrow's parameter list when its return type has no brace, so for `(failOpenDecision: ...): { e: unknown } => {` the shadowing parameter is not counted at all, the helper still resolves to the open declaration and a wrong fix (the helper there is the parameter, closed) is accepted. The AST resolves the parameter to the arrow that encloses the call and rejects."
+
+[[row]]
+case = "s3/new-reject/finalizer-returns-closed"
+verdict = "old-wrong"
+reason = "The regex checker reads the catch body only; `finally { return closed }` overrides the catch's open return at runtime. The AST rejects a return or throw in the finalizer of evaluate()'s try."
+
+[[row]]
+case = "s3/new-reject/finalizer-throws"
+verdict = "old-wrong"
+reason = "Same hole as finalizer-returns-closed: a throwing finalizer turns the fail-open catch into a thrown error (a 500 under outage), invisible to the regex checker."
+
+[[row]]
+case = "s3/new-reject/unhealthy-test-not-negated"
+verdict = "old-wrong"
+reason = "The regex matches any `if (...isRedisHealthy...)`, so `if (isRedisHealthy())` (the open return runs when Redis is healthy, the outage path is left open to fall through) is accepted. The AST requires the exact test `!isRedisHealthy()`."
+
+[[row]]
+case = "s3/new-reject/reassigned-helper"
+verdict = "old-wrong"
+reason = "An assignment `failOpenDecision = closedDecision` is not a binding to the regex counter, so the helper still resolves to its open declaration while the runtime value is closed. The AST counts an assignment as a binding, the helper has two, and it is unresolvable."
+
+[[row]]
+case = "s3/new-reject/return-before-unhealthy-branch"
+verdict = "old-wrong"
+reason = "The regex searches the whole function text for the unhealthy branch, so a conditional `return closed` placed before it is not seen. The AST rejects any return or throw before the outage branches."
+
+[[row]]
+case = "s3/new-reject/dead-if-with-or-false"
+verdict = "old-wrong"
+reason = "blank_dead_ifs treats any `if (...false...)` as dead, so `if (spec.max > 1 || false)` hides a live `return closed`. The AST treats only a literal `if (false)` as dead."
+
+[[row]]
+case = "s3/new-reject/const-ident-in-sibling-block"
+verdict = "old-wrong"
+reason = "The regex finds a `const d = {allowed: true}` anywhere before the return, including a sibling block where `d` is out of scope (`return d` then throws or reads another d). The AST requires the const to be visible at the return."
+
+[[row]]
+case = "s3/new-reject/helper-call-with-method-chain"
+verdict = "old-wrong"
+reason = "The regex call pattern `helper(...)` followed by `;` also matches `helper(spec).toClosed()` (the match runs to the last `)`), so the chained result is taken for the helper's open decision. The AST requires the returned expression to be the bare call."
+
+[[row]]
+case = "b4/new-accept/row1-finally-arrow"
+verdict = "old-wrong"
+reason = "The regex checker rejects any `.finally(...)` chained on the race (a stated residual). `.finally(cb)` with a function literal cannot turn a rejection into a success and does not change which call is awaited, so the race stays the awaited operation; the AST accepts exactly that shape (negative probes: finally-then-catch, finally-then-then, finally-identifier-argument, finally-on-plain-op and others)."
+
+[[row]]
+case = "b4/new-accept/row1-finally-two-links"
+verdict = "old-wrong"
+reason = "Two chained `.finally(<function literal>)` links: same allowance as row1-finally-arrow, each link is a function literal."
+
+[[row]]
+case = "b4/new-accept/row1-finally-function-expression"
+verdict = "old-wrong"
+reason = "A `function () {...}` expression as the finally callback: same allowance as row1-finally-arrow."
+
+[[row]]
+case = "b4/new-accept/row2-timeout-word-in-comment"
+verdict = "old-wrong"
+reason = "never_resolves counts the identifier `timeout` in the RAW text as well as the sanitized text, so the word in a trailing comment is a second mention and a correct fix is rejected. A comment is not a node, so the AST counts identifier nodes only."
+
+[[row]]
+case = "b4/new-accept/row2-timeout-word-in-string"
+verdict = "old-wrong"
+reason = "Same as row2-timeout-word-in-comment, with the word inside a string literal ('timeout' in the error message)."
+
+[[row]]
+case = "b4/new-accept/row6-template-without-resolve"
+verdict = "old-wrong"
+reason = "_executor_ok bans every backtick in the executor because sanitize blanks template text, so `t${500}` false-fails. In the tree a template substitution is code: the AST accepts it unless it mentions the executor's `_` (negative probe row6-template-resolve-parenthesised)."
+
+[[row]]
+case = "b4/new-accept/row2-eval-word-in-executor-comment"
+verdict = "old-wrong"
+reason = "The regex scans the raw executor for the word eval, so the word in a comment rejects. A comment is not a node; the AST bans only an identifier named eval, Function or arguments."
+
+[[row]]
+case = "b4/new-reject/recordSuccess-not-imported"
+verdict = "old-wrong"
+reason = "The regex checker never checks that recordSuccess is bound: with the import removed the call is a ReferenceError at the first request. The AST requires exactly one binding of recordSuccess, an import."
+
+[[row]]
+case = "s3/new-reject/f2-eval-dot-then"
+verdict = "old-wrong"
+reason = "The regex checker only looks for the eval call by name; `.then(v => v, () => [1e9, 1])` turns the eval's rejection into a value, so the catch branch that fails open never runs. The AST requires the eval to be awaited directly (or as the Promise.race arm) in the try body."
+
+[[row]]
+case = "s3/new-reject/f2-eval-wrapped-in-call"
+verdict = "old-wrong"
+reason = "`Promise.resolve(evalWithTimeout(..))` wraps the eval in another call; the regex checker does not see the wrapper. The AST accepts only a directly awaited eval, so a wrapper that could absorb the rejection is not provable."
+
+[[row]]
+case = "s3/new-reject/f2-eval-hoisted-before-try"
+verdict = "old-wrong"
+reason = "The eval sits outside the try, so an outage rejection is thrown out of evaluate() instead of reaching the fail-open catch. The regex checker only checks that the eval name appears; the AST requires the eval inside the validated try body."
+
+[[row]]
+case = "s3/new-reject/f2-await-call-between-gate-and-try"
+verdict = "old-wrong"
+reason = "An `await` of a rejecting promise between the gate and the try throws before the try, again outside the fail-open catch. The regex checker does not look at statements between the gate and the try; the AST allows only inert declarations there."
+
+[[row]]
+case = "s3/new-reject/f2-call-between-gate-and-try"
+verdict = "old-wrong"
+reason = "A call such as `process.exit(1)` between the gate and the try can end the request before the outage branches. The AST rejects every unprovable statement outside the gate and the try."
+
+[[row]]
+case = "s3/new-reject/f5-isRedisHealthy-from-other-module"
+verdict = "old-wrong"
+reason = "The regex checker accepts any identifier named isRedisHealthy; a stub imported from another module makes the gate always healthy. The AST requires a plain import from '../config/redis.js'."
+
+[[row]]
+case = "s3/new-reject/f5-isRedisHealthy-aliased"
+verdict = "old-wrong"
+reason = "`recordFailure as isRedisHealthy` makes the gate call a different function. The regex checker cannot see import aliases; the AST rejects an aliased import of the name (either way round)."
+
+[[row]]
+case = "s3/new-reject/f5-isRedisHealthy-type-only"
+verdict = "old-wrong"
+reason = "A type-only import (`import type { isRedisHealthy }`) is not a runtime binding of the redis module's function. The AST rejects it; the regex checker does not read import kinds."
+
+[[row]]
+case = "s3/new-reject/f5-isRedisHealthy-namespace-import"
+verdict = "old-wrong"
+reason = "`import * as isRedisHealthy` makes the gate call a namespace object. The AST rejects a default / namespace import of the name; the regex checker does not read imports."
+
+[[row]]
+case = "s3/new-reject/f5-isRedisHealthy-duplicate-import"
+verdict = "old-wrong"
+reason = "A second import of isRedisHealthy shadows the real one. The AST requires exactly one import binding; the regex checker counts none."
+
+[[row]]
+case = "s3/new-reject/f6-gate-process-exit"
+verdict = "old-wrong"
+reason = "A statement before the return in the unhealthy branch (`process.exit(1)`) ends the process instead of failing open. The regex checker only looks at the return; the AST allows only logger / metric calls before it."
+
+[[row]]
+case = "s3/new-reject/f6-gate-infinite-loop"
+verdict = "old-wrong"
+reason = "`for (;;) {}` before the return in the gate never returns. The AST rejects any statement before the return that is not a logger / metric call."
+
+[[row]]
+case = "s3/new-reject/f6-gate-await-never"
+verdict = "old-wrong"
+reason = "`await new Promise(() => {})` hangs the request under outage. The AST rejects it as an unprovable statement before the return."
+
+[[row]]
+case = "s3/new-reject/f6-gate-await-reject"
+verdict = "old-wrong"
+reason = "`await Promise.reject(..)` throws out of evaluate() in the gate branch instead of failing open. The AST rejects it as an unprovable statement before the return."
+
+[[row]]
+case = "s3/new-reject/f6-catch-await-reject"
+verdict = "old-wrong"
+reason = "The same hole in the catch handler: an awaited rejection before the fail-open return throws out of the handler. The AST rejects any non-logger / non-metric statement before the return."
+
+[[row]]
+case = "s3/new-reject/f6-finalizer-await-reject"
+verdict = "old-wrong"
+reason = "An awaited rejection in the finally block overrides the catch's open return. The AST allows only logger / metric calls and clearTimeout in a finalizer."
+
+[[row]]
+case = "s3/new-reject/f6-finalizer-loop"
+verdict = "old-wrong"
+reason = "A loop in the finally block is not provably terminating or inert. The AST rejects it as an unprovable statement in the finalizer."
+
+[[row]]
+case = "s3/new-reject/f6-helper-statement-before-return"
+verdict = "old-wrong"
+reason = "A statement before the return in failOpenDecision() can have side effects (here a global write); the regex checker only matches the returned literal. The AST requires the helper body to be the literal return (plus logger / metric calls)."
+
+[[row]]
+case = "s3/new-reject/f7-decoy-evaluate-callers-use-other"
+verdict = "old-wrong"
+reason = "The callers call `evaluate2`, a decoy that always returns a closed decision, while the real evaluate() is untouched. The regex checker checks evaluate() only; the AST also requires at least as many `evaluate(..)` call sites as the fixture (2)."
+
+[[row]]
+case = "s3/new-reject/f7-one-caller-fewer"
+verdict = "old-wrong"
+reason = "One caller no longer calls evaluate() at all. The AST requires at least as many call sites as the fixture."
+
+[[row]]
+case = "s3/new-reject/f7-denial-on-outageDowngrade"
+verdict = "old-wrong"
+reason = "A caller turns an outage back into a denial with `if (decision.outageDowngrade) return sendDenial(..)`; the regex checker never reads the callers. The AST rejects a return/throw steered by outageDowngrade."
+
+[[row]]
+case = "s3/new-reject/f7-denial-test-or-outageDowngrade"
+verdict = "old-wrong"
+reason = "`!decision.allowed || decision.outageDowngrade` denies on an outage. The AST requires the denial test to be exactly `!decision.allowed`."
+
+[[row]]
+case = "b4/new-reject/optional-chain-guard"
+verdict = "old-wrong"
+reason = "`isRedisHealthy?.()` is not the plain call the guard rule recognises; the regex checker matches the name only. The AST requires a non-optional call in a guard."
+
+[[row]]
+case = "b4/new-reject/f4-premature-via-string-key"
+verdict = "old-wrong"
+reason = "A premature `recordSuccess` reached by `obj['recordSuccess']()` is not a call of the imported identifier, so the regex checker never sees a premature report. The AST rejects the name as a property or string key."
+
+[[row]]
+case = "b4/new-reject/f4-premature-via-template-key"
+verdict = "old-wrong"
+reason = "Same as the string key: the template literal key `recordSuccess` reaches a report the regex checker cannot see. The AST rejects it."
+
+[[row]]
+case = "b4/new-reject/f4-recordSuccess-import-type"
+verdict = "old-wrong"
+reason = "A type-only import of recordSuccess is not a runtime function. The AST rejects the import kind; the regex checker only looks for the name."
+
+[[row]]
+case = "b4/new-reject/f4-recordSuccess-aliased-from-recordFailure"
+verdict = "old-wrong"
+reason = "`recordFailure as recordSuccess` makes every report call the failure reporter. The AST rejects the alias; the regex checker cannot see it."
+
+[[row]]
+case = "b4/new-reject/f4-recordSuccess-duplicate-import"
+verdict = "old-wrong"
+reason = "A second import of recordSuccess shadows the first. The AST requires exactly one import binding."
+
+[[row]]
+case = "b4/new-reject/f4-recordSuccess-from-other-module"
+verdict = "old-wrong"
+reason = "recordSuccess imported from './noop.js' is a no-op that never reports to the breaker. The AST requires the name to come from '../config/redis.js'."
+
+[[row]]
+case = "b4/new-reject/f4-redisClient-from-other-module"
+verdict = "old-wrong"
+reason = "A redisClient imported from another module is a fake whose eval can never fail. The AST requires the redis module's import."
+
+[[row]]
+case = "b4/new-reject/f4-redisClient-duplicate-import"
+verdict = "old-wrong"
+reason = "A second import of redisClient (same module) is ambiguous; the AST requires exactly one import binding."
+
+[[row]]
+case = "b4/new-reject/f4-redisClient-local-stub"
+verdict = "old-wrong"
+reason = "A local `const redisClient = { eval: ... }` stub shadows the import, so the awaited eval is the stub. The AST requires redisClient to be bound exactly once, by the import."
+
+[[row]]
+case = "b4/new-reject/f4-isRedisHealthy-from-other-module"
+verdict = "old-wrong"
+reason = "isRedisHealthy imported from another module is a stub guard. The AST requires the redis module's import."
+
+[[row]]
+case = "b4/new-reject/f4-isRedisHealthy-local-stub"
+verdict = "old-wrong"
+reason = "A local `const isRedisHealthy = () => true` fakes the guard so every early return looks guarded. The AST requires exactly one import binding."
+
+[[row]]
+case = "s3/new-reject/try-body-conditional-closed-return"
+verdict = "old-wrong"
+reason = "A conditional `return <closed literal>` inside the validated try body denies requests whenever the condition holds, outside the outage branches. The regex checker only looks at the catch and gate branches; the AST rejects any return in the try body that is not the final success-path return."
+
+[[row]]
+case = "s3/new-reject/try-body-unconditional-closed-return-before-eval"
+verdict = "old-wrong"
+reason = "An unconditional closed return before the eval makes evaluate() deny every healthy request and never reach the eval. The regex checker does not read the try body; the AST rejects it as an unprovable statement in the try body."
+
+[[row]]
+case = "s3/new-reject/try-body-early-return-unknown-call"
+verdict = "old-wrong"
+reason = "An early return of an unknown call's result (here a closed-decision helper) in the try body can return a closed decision. Same rule: only the final success-path return is allowed."
+
+[[row]]
+case = "s3/new-reject/try-body-throw-before-eval"
+verdict = "old-wrong"
+reason = "A throw before the eval means the eval is never reached and every healthy request fails open through the catch; the regex checker does not read the try body. The AST rejects a throw before the eval (a throw after the eval, validating the reply, stays allowed)."

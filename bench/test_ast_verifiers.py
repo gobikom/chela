@@ -1,4 +1,4 @@
-"""AST verifier tests, f1 part (B22, chela#1060). s3 and b4 follow in later batches.
+"""AST verifier tests, f1 part (B22, chela#1060). s3 and b4 are in test_ast_s3.py / test_ast_b4.py (B24).
 
 Reuses the case tables of test_verifiers.py (read-only) and runs each case through
 verify_ast.check; the old regex checker is only called for the case 7 pin and the
@@ -200,7 +200,7 @@ def test_duplicate_helper_definition_is_unprovable(tmp_path):
 
 def test_unknown_task_has_no_ast_checker(tmp_path):
     with pytest.raises(ValueError):
-        verify_ast.check("s3", tmp_path)
+        verify_ast.check("b3", tmp_path)
 
 
 def test_ast_deep_nesting_stays_fast():
@@ -484,13 +484,14 @@ def test_shape_of_the_action_is_checked_explicitly(tmp_path, text, reason, word)
 
 def test_unreadable_action_file_is_target_missing_with_the_error(tmp_path, monkeypatch):
     d = write_action(tmp_path, "runs: {}\n")
-    real = Path.read_text
+    real = open
 
-    def deny(self, *a, **k):
-        if self.name == "action.yml":
+    def deny(path, *a, **k):
+        if str(path).endswith("action.yml"):
             raise PermissionError(13, "Permission denied")
-        return real(self, *a, **k)
-    monkeypatch.setattr(Path, "read_text", deny)
+        return real(path, *a, **k)
+    from verify_ast import _ts
+    monkeypatch.setattr(_ts, "open", deny, raising=False)
     v = ast_check(d)
     assert not v.ok and v.reason is Reason.REJECT_TARGET_MISSING and "Permission denied" in v.detail
 
@@ -573,3 +574,24 @@ def test_round2_correct_forms_still_accept(body):
 def test_round2_helper_call_forms(tmp_path):
     assert ast_check(mutated(tmp_path / "a")).ok  # `if reset_smoke_account; then … retry`
     reject(tmp_path / "b", U, ("          if reset_smoke_account; then", "          if ! reset_smoke_account; then"), detail="retry")
+
+
+def test_f1_symlinked_action_is_rejected(tmp_path):
+    """F9: a symlinked target could present a file the fix never wrote."""
+    task, d = base_dir(tmp_path, "f1")
+    p = d / check_f1.ACTION
+    real = tmp_path / "elsewhere.yml"
+    real.write_bytes(p.read_bytes())
+    p.unlink()
+    p.symlink_to(real)
+    v = ast_check(d)
+    assert not v.ok and v.reason is Reason.REJECT_UNPROVABLE and "target is a symlink" in v.detail
+
+
+def test_f1_oversized_action_is_rejected(tmp_path):
+    from verify_ast import _ts
+    task, d = base_dir(tmp_path, "f1")
+    p = d / check_f1.ACTION
+    p.write_text(p.read_text() + "\n# " + "x" * (_ts.MAX_BYTES + 10) + "\n")
+    v = ast_check(d)
+    assert not v.ok and v.reason is Reason.REJECT_UNPROVABLE and "file too large" in v.detail

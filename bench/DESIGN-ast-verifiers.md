@@ -1,6 +1,11 @@
 # Design: AST-based task verifiers (#1060)
 
-Status: proposal for the bench owner's decision. No verifier code changes in this document's PR.
+Status (B24, 2026-11-25): built, side by side with the regex verifiers, not wired in. `bench/verify_ast/`
+holds the AST verifiers for f1 (B22), s3 and b4 (B24), the compare tool (`compare.py`) and its
+explained-disagreements file (`explained.toml`; `test_ast_compare.py` requires 0 unexplained rows).
+Remaining: wire the AST verifiers into `run.py`, then remove each regex verifier in `bench/verify/`
+once its disagreement list holds no unexplained row (3.3 step 4); b3 and the other tasks have no AST
+verifier yet.
 Refs #1060 (split out of #1029). Written 2026-11-25 against main f40b391.
 
 ## 1. Problem
