@@ -19,7 +19,7 @@
 # Locally, branch-name defaults to the current branch. In CI (ci.yml, a pull_request run)
 # the gate is called with --no-branch-rule: rule B keys on PR metadata (the branch name),
 # and merger-policy GATE-INTEGRITY-VERIFIED forbids PR metadata steering a pull_request
-# check. Rule B is enforced instead by .github/workflows/bench-branch-guard.yml, a
+# check. Rule B is enforced instead by .github/workflows/gate-rules-guard.yml, a
 # pull_request_target workflow that runs base-branch code only (chela#647).
 # Operates on the git repository in the CURRENT directory (unlike loc-gate.sh, which reads
 # repo files and so cd's to its own root) — run it from the repo root you mean to check.
@@ -64,7 +64,7 @@ fi
 # pipefail (this bit vendor-audit.sh) — match against a here-string instead.
 if [ "$BRANCH_RULE" -eq 0 ]; then
   echo "BENCH-SEPARATION NOTE: rule B (bench/** only from a bench/* branch) not checked here —"
-  echo "  enforced by the bench-branch-guard workflow (pull_request_target)."
+  echo "  enforced by the gate-rules-guard workflow (pull_request_target)."
 elif [ "$TOUCHES_BENCH" -gt 0 ] && ! grep -qE '^bench/' <<<"$BRANCH"; then
   echo "BENCH-SEPARATION FAIL: bench/ touched from branch '$BRANCH', which is not bench/*."
   echo "  Benchmark changes ship in a PSak-authored PR on a bench/* branch with devlead-codex review."

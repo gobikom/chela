@@ -136,6 +136,8 @@ jobs:
       # none of them degrades to a pass when a dependency goes missing.
       - name: gates-wired self-test
         run: ci/test-gates-wired.sh
+      - name: PR-guard workflow shape self-test (Actions-cost batch)
+        run: ci/test-guard-workflow.sh
       - name: gate-dependency self-test
         run: ci/test-gate-dependencies.sh
       - name: claim-drift gate
@@ -336,7 +338,7 @@ jobs:
       - name: executor/bench separation gate
         # Refs arrive as env values, never as interpolated code. See the note above.
         # chela#647: rule B (branch-name) is NOT applied here — PR metadata must not steer a
-        # pull_request check (merger-policy GATE-INTEGRITY-VERIFIED). bench-branch-guard.yml
+        # pull_request check (merger-policy GATE-INTEGRITY-VERIFIED). gate-rules-guard.yml
         # (pull_request_target, base-branch code) enforces it instead.
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}

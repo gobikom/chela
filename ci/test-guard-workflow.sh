@@ -21,7 +21,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 python3 - <<'PY'
-import copy, difflib, json, re, sys
+import copy, difflib, json, os, re, subprocess, sys
 
 try:
     import yaml
@@ -250,7 +250,17 @@ if survivors:
     sys.exit(1)
 
 fails = []
-# (PR-A of the cost batch keeps the old two workflows; the 'gone and unreferenced' check lands with PR-B.)
+# --- B5: the two old workflows are gone and nothing live refers to them ----------------------
+for old in (".github/workflows/ci-integrity-guard.yml", ".github/workflows/bench-branch-guard.yml"):
+    if os.path.exists(old):
+        fails.append(f"B5: {old} still exists")
+gr = subprocess.run(["git", "grep", "-n", "-E", r"ci-integrity-guard\.yml|bench-branch-guard",
+                     "--", ".", ":!.prp-output", ":!ci/test-guard-workflow.sh"],
+                    capture_output=True, text=True)
+if gr.returncode not in (0, 1):
+    fails.append(f"B5: git grep failed (rc {gr.returncode}): {gr.stderr.strip()}")
+for line in gr.stdout.splitlines():
+    fails.append(f"B5: live reference to a deleted workflow: {line}")
 
 # --- B6: tui-matrix is weekly; its push/pull_request triggers are untouched -------------------
 tmd = load_text(open(".github/workflows/tui-matrix.yml").read())
@@ -268,5 +278,5 @@ if fails:
         print("  -", f)
     sys.exit(1)
 
-print(f"SELF-TEST ok: gate-rules-guard.yml equals the golden document (one hosted job, all three guards, union of triggers); {len(MUTANTS)} mutations rejected; tui-matrix is weekly")
+print(f"SELF-TEST ok: gate-rules-guard.yml equals the golden document (one hosted job, all three guards, union of triggers); {len(MUTANTS)} mutations rejected; the two old workflows are gone and unreferenced; tui-matrix is weekly")
 PY
