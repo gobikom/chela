@@ -341,7 +341,9 @@
 # 11285 -> 11540 (B6b chela#894/#965/#705, loc_bump): exact +255, the CommonMark fence lexer shared by parse_skill and the unrun count (only a provably top-level fence runs: column 0, or 1-3 spaces before any list or quote, never after HTML or an indented fence a container may have ended), skill_scan_note naming every unrun run opener by line (nested, in a container, unclosed, not a ``` fence), the prepare-failure error result, and READ_FILE_BLOCK_IDS. Measured 11285 at base 369c200, 11540 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11540 -> 11554 (B19 chela#1062, loc_bump, 2026-11-26): exact +14, compact.rs redacts a provider warning before printing it (provider_warning_line, +8) and the verify command site says why it is not tracked (+3), plus a rustfmt-wrapped import. Measured 11540 at base e31a58c, 11554 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11554 -> 11556 (B19 fix round 1 chela#1062, loc_bump, 2026-11-26): exact +2, provider_warning_line strips, then redacts, then truncates. Measured 11554 at the previous head, 11556 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 11556
+# 11556 -> 11592 (B35 chela#1126, loc_bump, 2026-11-26): exact +36, the TurnObserver default for a provider warning writes the redacted stderr line (provider_warning_stderr_line, provider_warning_text split out of provider_warning_line) and the verify command registers its group with the process registry (track_std_child). Measured 11556 at base 8d6b76e, 11592 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 11592 -> 11600 (B35 fix round 1 chela#1126, loc_bump, 2026-11-26): exact +8, a refused verify spawn reports cancelled and the registration is dropped once the leader is reaped. Measured 11592 at the previous head 7ceaa56, 11600 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 11600
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -639,7 +641,9 @@ chela-kernel = 11556
 # 14956 -> 14961 (B28 chela#1110, loc_bump): exact +5, AnthropicRuntimeClient forwards credential_fingerprint so the unchanged-credential short-circuit fires for subscription clients. Measured 14956 at base e31a58c, 14961 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 14961 -> 14970 (B28 fix round 1 chela#1110, loc_bump): exact +9, codex_reload_error keeps a rate limit with its Retry-After and a retryable error transient. Measured 14961 at the previous head 9902a6a, 14970 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 14970 -> 15060 (B19 chela#760 and chela#1062 incl. fix round 1, merged onto B28 main, loc_bump, 2026-11-26): exact +90 on top of main (B19 measured +64 then +26 from 14956: built-in general-purpose and Explore definitions, malformed built-in-named files no longer fall back, shadow source path, monitor/user_read_gate/probe group registration, in-band codex truncation warning). No cap lowered.
-chela-tools = 15060
+# 15060 -> 15114 (B35 chela#1126, loc_bump, 2026-11-26): exact +54, AgentRegistry::resolve accepts a unique case-insensitive match and its error carries a sanitised name list and a did-you-mean hint (printable, edit_distance, did_you_mean). Measured 15060 at base 8d6b76e, 15114 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 15114 -> 15145 (B35 fix round 1 chela#1126, loc_bump, 2026-11-26): exact +31, resolve does not fold onto a built-in when a file of that name failed to load, names an ambiguous fold, and sanitises load errors and paths; printable drops invisible format characters. Measured 15114 at the previous head 7ceaa56, 15145 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 15145
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1476,7 +1480,9 @@ chela-tui = 4500
 # 11041 -> 11050 (B27 chela#1088, loc_bump, 2026-11-25): exact +9, the primary Anthropic client is given its subscription reload origin. Measured 11041 at base f184ba9, 11050 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11050 -> 11048 (B27 fix round 1 chela#1088, 2026-11-25): the startup subscription warning moved into the shared subscription_token_warning helper (-2). Measured 11050 at the previous head, 11048 at this head, via scripts/loc-gate.sh; the cap follows the measurement.
 # 11048 -> 11077 (B30 chela#1075 + fix round 1, loc_bump): exact +29, tool names, policy ids and verdicts are sanitised and redacted before printing (label_safe, policy_evaluated_line), plus the approval request decision comment. Fix round 1: label_safe names an empty label and caps a long one, and the text observer sanitises tool names and policy-block reasons. Measured 11048 at base e31a58c, 11077 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela = 11077
+# 11077 -> 11098 (B35 chela#1126, loc_bump, 2026-11-26): exact +21, a stream-json provider warning that cannot be delivered as an event falls back to a scrubbed stderr line (provider_warning_fallback). Measured 11077 at base 8d6b76e, 11098 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 11098 -> 11109 (B35 fix round 1 chela#1126, loc_bump, 2026-11-26): exact +11, VerboseObserver no-ops provider warnings and the stream fallback names a non-broken-pipe emit error. Measured 11098 at the previous head 7ceaa56, 11109 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela = 11109
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1795,7 +1801,9 @@ chela = 11077
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 66584
+max = 66790
+# 66741 -> 66790 (B35 fix round 1 chela#1126, loc_bump, 2026-11-26): exactly kernel +8, tools +31, chela +11 and policy -1 (doc comments merged). Measured 66741 at the previous head 7ceaa56, 66790 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 66584 -> 66741 (B35 chela#1126, loc_bump, 2026-11-26): exactly the production growth of kernel +36, tools +54, chela +21, rpc +12 and policy +174 less providers -140: the live-process-group registry moved from chela-providers to chela-policy (a leaf crate) so the kernel and the MCP client can register their spawns with it. Measured 66584 at base 8d6b76e, 66741 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 66458 + 126 -> 66584 (merge of B30 chela#1075 onto B19 main, loc_bump): B30 grew the total by 126 from 66132 (chela-context +33, chela-providers +10, chela-transport +54, chela +29), summed onto main 66458. No cap lowered.
 # 66278 -> 66458 (merge of B19 onto B28 main, loc_bump, 2026-11-26): B19 grew the total by 180 from 66132 (kernel +16, tools +90, providers +70, rpc +3 comment-only under its own cap; measured 66132 -> 66312 on its own base), B28 by 146; 66278 + 180 = 66458. No cap lowered.
 # 66278 + 66258 -> 66404 (merge of B30 chela#1075 onto B28, loc_bump): B30 grew the total by 126 from 66132 (chela-context +33, chela-providers +10, chela-transport +54, chela +29), summed onto B28 66278. No cap lowered.

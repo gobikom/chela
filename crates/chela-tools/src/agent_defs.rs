@@ -162,20 +162,108 @@ impl AgentRegistry {
         &self.errors
     }
 
+    /// An exact name always wins. Failing that, a name that matches exactly one definition
+    /// ignoring case resolves to it (chela#1126: `explore` for `Explore`), unless a
+    /// definition file of that name (any case) failed to load: that is an error naming the
+    /// file, never a silent fold onto the built-in.
+    ///
     /// # Errors
-    /// Unknown name: the message lists the known names. There is no fallback agent.
+    /// Unknown name, a case-insensitive match that is not unique, or a broken file of that
+    /// name: the message lists the known names and the load errors (all sanitised) and,
+    /// when one is close, a "did you mean" hint. There is no fallback agent.
     pub fn resolve(&self, name: &str) -> Result<&AgentDef, String> {
-        self.defs.get(name).ok_or_else(|| {
-            let mut message = format!(
-                "unknown subagent_type \"{name}\"; known: {}",
-                self.names().join(", ")
-            );
-            for (path, why) in &self.errors {
-                message.push_str(&format!("; {} did not load: {why}", path.display()));
-            }
-            message
-        })
+        if let Some(def) = self.defs.get(name) {
+            return Ok(def);
+        }
+        let folded = name.to_lowercase();
+        let broken_file = self.errors.iter().any(|(path, _)| {
+            path.file_stem()
+                .is_some_and(|stem| stem.to_string_lossy().to_lowercase() == folded)
+        });
+        let mut same = self.defs.iter().filter(|(k, _)| k.to_lowercase() == folded);
+        let first = if broken_file { None } else { same.next() };
+        if let (Some((_, def)), None) = (first, same.next()) {
+            return Ok(def);
+        }
+        let ambiguous = first.is_some();
+        let known: Vec<String> = self.names().into_iter().map(printable).collect();
+        let mut message = if ambiguous {
+            format!(
+                "subagent_type \"{}\" matches more than one definition when case is ignored; known: {}",
+                printable(name),
+                known.join(", ")
+            )
+        } else {
+            format!(
+                "unknown subagent_type \"{}\"; known: {}",
+                printable(name),
+                known.join(", ")
+            )
+        };
+        if let Some(close) = self.did_you_mean(&folded, ambiguous) {
+            message.push_str(&format!("; did you mean \"{}\"?", printable(&close)));
+        }
+        for (path, why) in &self.errors {
+            message.push_str(&format!(
+                "; {} did not load: {}",
+                printable(&path.display().to_string()),
+                printable(why)
+            ));
+        }
+        Err(message)
     }
+
+    /// The known name closest to `folded` (edit distance 2 or less), as a hint. `None` when
+    /// the match is `ambiguous` (the name already matches several definitions; naming one
+    /// would be arbitrary) or when nothing is close.
+    fn did_you_mean(&self, folded: &str, ambiguous: bool) -> Option<String> {
+        if ambiguous {
+            return None;
+        }
+        self.defs
+            .keys()
+            .map(|k| (edit_distance(folded, &k.to_lowercase()), k))
+            .filter(|(distance, _)| *distance <= 2)
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, k)| k.clone())
+    }
+}
+
+/// A string for an error message: control, bidi and invisible format characters (zero-width
+/// space and joiners, word joiner and invisible operators, BOM) removed, so a definition
+/// file's name, a load error or the model's text cannot rewrite the terminal or hide a
+/// character (chela#1126). Capped at 80 characters.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{feff}'
+                )
+        })
+        .take(80)
+        .collect()
+}
+
+/// Levenshtein distance over chars; names are short, so the quadratic table is fine.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
 }
 
 fn project_root(cwd: &Path) -> PathBuf {
@@ -445,6 +533,105 @@ mod tests {
             assert!(error.contains(name), "{error}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // chela#1126: case-insensitive resolve.
+    #[test]
+    fn a_unique_case_insensitive_match_resolves_and_an_exact_one_wins() {
+        let builtin_root = scratch("fold-builtin");
+        let reg = AgentRegistry::discover(&builtin_root, Some(&builtin_root.join("home")));
+        assert_eq!(reg.resolve("explore").expect("folded").name, "Explore");
+        assert_eq!(reg.resolve("EXPLORE").expect("folded").name, "Explore");
+        assert_eq!(reg.resolve("Explore").expect("exact").name, "Explore");
+
+        let root = scratch("fold");
+        write(&root.join(".git"), "keep", "");
+        let agents = root.join(".claude/agents");
+        write(&agents, "a1.md", "---\nname: Rev\n---\nupper");
+        write(&agents, "a2.md", "---\nname: rev\n---\nlower");
+        let reg = AgentRegistry::discover(&root, None);
+        assert_eq!(reg.resolve("rev").expect("exact").body, "lower");
+        assert_eq!(reg.resolve("Rev").expect("exact").body, "upper");
+        let error = reg.resolve("REV").expect_err("two folded matches");
+        assert!(
+            error.contains("known:") && error.contains("Rev") && error.contains("rev"),
+            "{error}"
+        );
+        assert!(!error.contains("did you mean"), "{error}");
+        assert!(
+            error.contains("matches more than one definition"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// chela#1126 review: a project file that fails to parse is not masked by the
+    /// built-in of the same name in another case.
+    #[test]
+    fn a_broken_file_is_not_folded_onto_the_builtin() {
+        let root = scratch("broken-fold");
+        write(&root.join(".git"), "keep", "");
+        write(
+            &root.join(".claude/agents"),
+            "explore.md",
+            "no frontmatter at all",
+        );
+        let reg = AgentRegistry::discover(&root, Some(&root.join("home")));
+        assert_eq!(reg.errors().len(), 1, "the file did not load");
+        let error = reg.resolve("explore").expect_err("must not fold");
+        assert!(
+            error.contains("did not load") && error.contains("explore.md"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// chela#1126 review: file names and load errors in the message are sanitised too, and
+    /// zero-width characters do not survive.
+    #[test]
+    fn load_errors_and_zero_width_characters_are_sanitised() {
+        let root = scratch("sanitise-err");
+        write(&root.join(".git"), "keep", "");
+        write(
+            &root.join(".claude/agents"),
+            "bad\u{1b}[2J\u{202e}name.md",
+            "no frontmatter",
+        );
+        let reg = AgentRegistry::discover(&root, Some(&root.join("home")));
+        let error = reg.resolve("zzzz\u{200b}zzzz").expect_err("unknown");
+        assert!(error.contains("did not load"), "{error}");
+        assert!(
+            !error
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{200b}')),
+            "{error:?}"
+        );
+        assert_eq!(printable("a\u{200b}b\u{feff}c\u{2060}d"), "abcd");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_near_miss_gets_a_hint_and_a_far_miss_does_not() {
+        let root = scratch("near");
+        let reg = AgentRegistry::discover(&root, Some(&root.join("home")));
+        let error = reg.resolve("explor").expect_err("near miss");
+        assert!(error.contains("did you mean \"Explore\"?"), "{error}");
+        let error = reg.resolve("zzzzzzzz").expect_err("far miss");
+        assert!(!error.contains("did you mean"), "{error}");
+        assert!(error.contains("known:"), "{error}");
+    }
+
+    #[test]
+    fn the_unknown_name_and_the_listed_names_are_sanitised() {
+        let reg = AgentRegistry::default();
+        let error = reg
+            .resolve("x\u{1b}[2J\u{202e}evil\nline")
+            .expect_err("unknown");
+        assert!(
+            !error.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{error:?}"
+        );
+        assert_eq!(printable("a\u{1b}b\u{202e}c"), "abc");
     }
 
     #[test]

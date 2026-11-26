@@ -280,6 +280,7 @@ dependencies = [
  "base64 0.22.1",
  "chela-context",
  "chela-kernel",
+ "chela-policy",
  "chela-rpc",
  "chela-transport",
  "futures-util",

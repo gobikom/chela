@@ -29,6 +29,7 @@ time = "0.3"
 libc = { workspace = true }
 
 [dev-dependencies]
+chela-policy = { workspace = true, features = ["test-support"] }
 rusqlite = { workspace = true }
 
 [[bin]]

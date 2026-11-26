@@ -2064,11 +2064,10 @@ impl TurnObserver for StreamObserver {
     /// chela#957: a non-fatal provider diagnostic becomes a structured,
     /// non-fatal `error` event (stream-json NDJSON, or the log in text mode).
     fn on_provider_warning(&mut self, message: &str) {
-        self.emitter.emit_lossy(&Event::Error {
-            code: "provider_warning".to_string(),
-            fatal: false,
-            message: self.redactor.redact_for_display(message),
-        });
+        let redacted = self.redactor.redact_for_display(message);
+        for line in provider_warning_fallback(&self.emitter, redacted) {
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
     }
     fn on_memory_error(&mut self, event: &chela_kernel::conversation::MemoryErrorEvent) {
         // chela#560 review round 1 (Important): memory failures were
@@ -2449,6 +2448,12 @@ fn terminal_width() -> Option<usize> {
 }
 
 impl TurnObserver for VerboseObserver {
+    /// chela#1126: a no-op on purpose. `VerboseObserver` is only ever composed with the
+    /// stream observer (`session_observer`), which owns provider warnings (event, or the
+    /// redacted stderr fallback); the trait default would print them a second time and
+    /// without the session's known-value redactor.
+    fn on_provider_warning(&mut self, _message: &str) {}
+
     fn on_turn_start(&mut self, turn: u32) {
         eprintln!("{}", self.dim(&format!("[turn {turn}]")));
     }
@@ -2610,6 +2615,35 @@ fn provider_warning_line(message: &str) -> String {
         "[chela] provider warning: {}",
         chela_transport::scrub::scrub_one_line(message)
     )
+}
+
+/// chela#1126: emits a provider warning as a non-fatal `error` event; when the event
+/// cannot be delivered (the sink is closed or failing) the warning must not vanish, so the
+/// stderr line is returned for the caller to print. `redacted` is already redacted; the line
+/// is scrubbed to one control-free line like the text-mode path. A broken pipe is the
+/// consumer going away, not a delivery failure, as in `emit_lossy`; any other error is
+/// named first (`chela: failed to emit event: ...`, as `emit_lossy` prints it) and recorded.
+fn provider_warning_fallback(emitter: &StreamEmitter, redacted: String) -> Vec<String> {
+    let line = provider_warning_line(&redacted);
+    let event = Event::Error {
+        code: "provider_warning".to_string(),
+        fatal: false,
+        message: redacted,
+    };
+    match emitter.emit(&event) {
+        Ok(()) => Vec::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => vec![line],
+        Err(error) => {
+            emitter.note_delivery_failure();
+            vec![
+                format!(
+                    "chela: failed to emit event: {}",
+                    chela_transport::scrub::scrub_one_line(&error.to_string())
+                ),
+                line,
+            ]
+        }
+    }
 }
 
 struct TextObserver {
@@ -7907,6 +7941,148 @@ mod tests {
         chela_kernel::TurnObserver::on_provider_warning(&mut composite, "dropped delta");
         assert_eq!(*a.lock().unwrap(), ["dropped delta"]);
         assert_eq!(*b.lock().unwrap(), ["dropped delta"]);
+    }
+
+    struct ClosedSink(std::io::ErrorKind);
+    impl std::io::Write for ClosedSink {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(self.0, "sink closed"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(self.0, "sink closed"))
+        }
+    }
+
+    /// chela#1126: a warning that cannot be delivered as an event falls back to a scrubbed
+    /// stderr line, naming the I/O error unless the pipe merely broke; a delivered one
+    /// prints nothing.
+    #[test]
+    fn an_undeliverable_provider_warning_falls_back_to_a_scrubbed_stderr_line() {
+        let failing = chela_transport::StreamEmitter::new(
+            Box::new(ClosedSink(std::io::ErrorKind::Other)),
+            "test-agent",
+        );
+        let lines = super::provider_warning_fallback(&failing, "slow\u{1b}[2J down".to_string());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with("chela: failed to emit event:")
+                && lines[0].contains("sink closed"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("provider warning") && lines[1].contains("slow"),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains('\u{1b}')), "{lines:?}");
+        assert!(failing.delivery_failed(), "the loss is also recorded");
+
+        let broken = chela_transport::StreamEmitter::new(
+            Box::new(ClosedSink(std::io::ErrorKind::BrokenPipe)),
+            "test-agent",
+        );
+        let lines = super::provider_warning_fallback(&broken, "gone".to_string());
+        assert_eq!(
+            lines.len(),
+            1,
+            "a broken pipe prints only the warning: {lines:?}"
+        );
+        assert!(lines[0].contains("provider warning") && lines[0].contains("gone"));
+        assert!(
+            !broken.delivery_failed(),
+            "a broken pipe is not a delivery failure"
+        );
+
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let working = chela_transport::StreamEmitter::new(
+            Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+            "test-agent",
+        );
+        assert!(super::provider_warning_fallback(&working, "ok".to_string()).is_empty());
+    }
+
+    /// Runs `f` with fd 2 pointing at a temp file and returns what was written to it.
+    /// Only direct `io::stderr()` writes land there (the harness captures `eprintln!`), which
+    /// is what the warning paths use; callers filter by a unique marker.
+    fn capture_fd2(f: impl FnOnce()) -> String {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = std::env::temp_dir().join(format!(
+            "chela-1126-fd2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let file = std::fs::File::create(&path).expect("capture file");
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        // SAFETY: dup/dup2 on this process's own descriptors; fd 2 is restored below.
+        let saved = unsafe { libc::dup(2) };
+        assert!(saved >= 0);
+        unsafe { libc::dup2(fd, 2) };
+        f();
+        unsafe {
+            libc::dup2(saved, 2);
+            libc::close(saved);
+        }
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        text
+    }
+
+    /// chela#1126 review: under `-v` with stream-json the session observer is the stream
+    /// observer plus `VerboseObserver`. A delivered warning prints nothing; an undelivered
+    /// one prints exactly once, and a known value that is not credential-shaped is redacted.
+    #[test]
+    fn a_verbose_stream_session_prints_an_undelivered_warning_once_and_redacted() {
+        let secret = format!("plain{}", "q".repeat(20));
+        let secrets: std::collections::HashMap<String, String> =
+            [("MY_SECRET".to_string(), secret.clone())].into();
+        let redactor = chela_context::redactor::SecretRedactor::new(&secrets);
+        let composite = |emitter: chela_transport::StreamEmitter| {
+            let stream = super::StreamObserver {
+                emitter,
+                context_gauge: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                usage: UsageLedger::default(),
+                redactor: redactor.clone(),
+            };
+            let out: super::SharedWriter =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            super::CompositeObserver {
+                a: Box::new(stream),
+                b: Box::new(super::VerboseObserver::new(redactor.clone(), out)),
+            }
+        };
+        let message = format!("B35MARK slow {secret}");
+
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let mut delivered = composite(chela_transport::StreamEmitter::new(
+            Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+            "test-agent",
+        ));
+        let text = capture_fd2(|| {
+            chela_kernel::TurnObserver::on_provider_warning(&mut delivered, &message);
+        });
+        assert!(
+            !text.lines().any(|l| l.contains("B35MARK")),
+            "delivered: no stderr line: {text:?}"
+        );
+        assert_eq!(recorder.events().count(), 1);
+
+        let mut failed = composite(chela_transport::StreamEmitter::new(
+            Box::new(ClosedSink(std::io::ErrorKind::Other)),
+            "test-agent",
+        ));
+        let text = capture_fd2(|| {
+            chela_kernel::TurnObserver::on_provider_warning(&mut failed, &message);
+        });
+        let marked: Vec<&str> = text.lines().filter(|l| l.contains("B35MARK")).collect();
+        assert_eq!(marked.len(), 1, "{text:?}");
+        assert!(
+            !text.contains(&secret) && marked[0].contains("[REDACTED:MY_SECRET]"),
+            "{text:?}"
+        );
     }
 
     /// chela#957: StreamObserver emits a provider warning as a non-fatal

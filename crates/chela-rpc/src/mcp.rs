@@ -128,6 +128,9 @@ struct StdioIo {
     stdout: BufReader<tokio::process::ChildStdout>,
     #[allow(dead_code)]
     stderr_task: JoinHandle<()>,
+    /// chela#1126: registers the server's process group with the forced-exit sweep until
+    /// the connection is dropped.
+    _group: chela_policy::process_registry::TrackedGroup,
 }
 
 /// Streamable HTTP transport state (chela#516).
@@ -214,16 +217,25 @@ impl StdioIo {
             cmd.env(k, v);
         }
 
-        // chela#1062: deliberately not registered with `chela_providers::process_group`:
-        // that crate depends on this one, so the tracker is unreachable from here. The
-        // server is therefore NOT covered by the forced-exit sweep: `kill_on_drop` signals
-        // only the leader, so a grandchild of the server can outlive a forced exit.
+        // chela#1126: the group is registered below with `chela_policy::process_registry`
+        // (the tracker `chela_providers::process_group` re-exports), so a forced exit
+        // SIGKILLs the whole tree and not only the leader `kill_on_drop` reaches.
         #[cfg(unix)]
         cmd.process_group(0);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| McpError::Spawn(format!("failed to start '{command}': {e}")))?;
+
+        // Refused once shutdown has begun: the registration SIGKILLs the group, and the
+        // dropped `child` (kill_on_drop) reaps the leader.
+        let group = child
+            .id()
+            .ok_or_else(|| McpError::Spawn("server exited before it could be tracked".into()))
+            .and_then(|pid| {
+                chela_policy::process_registry::TrackedGroup::new(pid)
+                    .map_err(|e| McpError::Spawn(format!("failed to start '{command}': {e}")))
+            })?;
 
         let child_stdin = child
             .stdin
@@ -297,6 +309,7 @@ impl StdioIo {
             stdin: tokio::io::BufWriter::new(child_stdin),
             stdout: BufReader::new(child_stdout),
             stderr_task,
+            _group: group,
         })
     }
 }
@@ -1559,6 +1572,36 @@ for line in sys.stdin:
                 "request {i} must NOT carry Authorization header when no token"
             );
         }
+    }
+
+    /// chela#1126: a stdio server's process group is registered with the forced-exit sweep
+    /// while the connection lives, and unregistered when it is dropped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stdio_server_group_is_tracked_until_the_connection_drops() {
+        let config = McpServerConfig {
+            command: Some("bash".to_string()),
+            url: None,
+            auth_token: None,
+            args: vec!["-c".to_string(), "sleep 30".to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            timeout_secs: Some(5),
+            verbose: false,
+        };
+        let io = StdioIo::spawn("tracked", &config, "bash")
+            .await
+            .expect("spawn");
+        let pgid = io.child.id().expect("pid") as i32;
+        assert!(
+            chela_policy::process_registry::is_tracked_for_tests(pgid),
+            "the server's group is registered"
+        );
+        drop(io);
+        assert!(
+            !chela_policy::process_registry::is_tracked_for_tests(pgid),
+            "and unregistered on drop"
+        );
     }
 
     /// Spawn `bash -c <script>` (bash, not sh: dash clears the mask itself) through the MCP stdio path on a thread whose mask blocks

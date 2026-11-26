@@ -8,6 +8,7 @@ license.workspace = true
 base64 = "0.22"
 chela-context = { workspace = true }
 chela-kernel = { workspace = true }
+chela-policy = { workspace = true }
 chela-rpc = { workspace = true }
 chela-transport = { workspace = true }
 futures-util = "0.3"
@@ -19,3 +20,6 @@ serde_yaml_ng = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
+
+[dev-dependencies]
+chela-policy = { workspace = true, features = ["test-support"] }

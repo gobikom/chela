@@ -814,7 +814,7 @@ mod tests {
         }
         // The sweep marks the shutdown; clear it so later spawns in this test binary are
         // not refused (chela#1010).
-        chela_providers::process_group::reset_shutdown_for_tests();
+        chela_policy::process_registry::reset_shutdown_for_tests();
         let group = group.expect("registered before the sweep");
         drop(group);
         let status = child.wait().expect("wait on SIGKILLed child");

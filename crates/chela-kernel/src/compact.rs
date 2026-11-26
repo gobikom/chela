@@ -699,7 +699,8 @@ fn summarise<C: ApiClient>(
             AssistantEvent::MessageStop => saw_stop = true,
             AssistantEvent::SubprocessToolCall { .. } => {}
             AssistantEvent::SubprocessPolicyBlock { .. } => {}
-            // chela#957: compaction has no observer; best-effort stderr.
+            // chela#957: compaction has no observer, so stderr is the channel (best-effort:
+            // a stderr that cannot be written must not panic a compaction).
             AssistantEvent::ProviderWarning(message) => {
                 let _ = std::io::Write::write_all(
                     &mut std::io::stderr(),
@@ -785,17 +786,33 @@ fn sanitise_for_terminal(text: &str) -> String {
     strip_terminal_unsafe(text).take(512).collect()
 }
 
-/// chela#1062: the stderr line for a provider warning during compaction. The text is
-/// server-supplied, so it is redacted (credential patterns) and stripped of terminal
-/// control characters before printing.
+/// chela#1062: the stderr line for a provider warning during compaction.
 fn provider_warning_line(message: &str) -> String {
+    format!(
+        "[compact] provider warning: {}\n",
+        provider_warning_text(message)
+    )
+}
+
+/// chela#1126: the stderr line for a provider warning no observer handles (the
+/// [`crate::TurnObserver::on_provider_warning`] default). Same text rules as compaction.
+#[must_use]
+pub fn provider_warning_stderr_line(message: &str) -> String {
+    format!(
+        "[chela] provider warning: {}\n",
+        provider_warning_text(message)
+    )
+}
+
+/// A provider warning's text for a terminal. It is server-supplied, so it is redacted
+/// (credential patterns) and stripped of terminal control characters.
+fn provider_warning_text(message: &str) -> String {
     // Order matters: strip first, so a token split by a zero-width character is whole when
     // redacted, and truncate last, so no prefix of a secret survives a cut.
     let stripped: String = strip_terminal_unsafe(message).collect();
     let redacted = chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
         .redact_for_display(&stripped);
-    let shown: String = redacted.chars().take(512).collect();
-    format!("[compact] provider warning: {shown}\n")
+    redacted.chars().take(512).collect()
 }
 
 /// Header of the appended manual-instructions block. An authority marker —
@@ -898,6 +915,20 @@ mod tests {
         assert!(!line.contains(&token), "{line}");
         assert!(!line.contains('\u{1b}'), "{line}");
         assert!(line.starts_with("[compact] provider warning: ") && line.ends_with('\n'));
+    }
+
+    /// chela#1126: the fallback line for an observer that does not handle warnings is
+    /// redacted and control-free like compaction's, and says it is not compaction.
+    #[test]
+    fn provider_warning_stderr_line_is_redacted_and_control_free() {
+        let token = format!("ghp_{}", "a".repeat(36));
+        let line = super::provider_warning_stderr_line(&format!("bad {token} \u{1b}[2Jend"));
+        assert!(line.starts_with("[chela] provider warning: "), "{line}");
+        assert!(
+            !line.contains(&token) && !line.contains('\u{1b}'),
+            "{line:?}"
+        );
+        assert!(line.ends_with('\n'));
     }
 
     #[test]

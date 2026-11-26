@@ -1776,10 +1776,9 @@ fn run_verify_command(
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    // chela#1062: deliberately not registered with `chela_providers::process_group`: that
-    // crate depends on this one, so the tracker is unreachable from here. It is therefore
-    // NOT covered by the forced-exit sweep: it is bounded (120 s) and torn down on its own
-    // deadline and on the cancellation token only, so a forced exit can leave it running.
+    // chela#1126: the group is registered below with `chela_policy::process_registry` (the
+    // tracker `chela_providers::process_group` re-exports), so a forced exit reaches it
+    // as well as its own 120 s deadline and the cancellation token.
     let mut cmd = Command::new("bash");
     cmd.arg("-c")
         .arg(command)
@@ -1797,6 +1796,23 @@ fn run_verify_command(
                 return_code: Some(-1),
                 timed_out: false,
                 cancelled: false,
+                notes: String::new(),
+            };
+        }
+    };
+    // Refused only once shutdown has begun: the group is killed by the registration. That
+    // is reported as `cancelled`, so the caller stops at the first refused command like it
+    // does for an interrupt. The registration is dropped as soon as the leader is reaped
+    // (`group` below), so a sweep cannot hit a recycled pgid while the pipes are collected.
+    let group = match chela_policy::process_registry::track_std_child(&mut child) {
+        Ok(group) => std::cell::Cell::new(Some(group)),
+        Err(e) => {
+            return VerifyCommandResult {
+                stdout: String::new(),
+                stderr: e.to_string(),
+                return_code: Some(-1),
+                timed_out: false,
+                cancelled: true,
                 notes: String::new(),
             };
         }
@@ -1831,6 +1847,7 @@ fn run_verify_command(
         }
         let _ = child.kill();
         let reaped = reap_bounded(child, VERIFY_REAP_GRACE);
+        drop(group.take());
         let stdout = collect_drain(&stdout_rx, VERIFY_DRAIN_BOUND, &stdout_drain);
         let stderr = collect_drain(&stderr_rx, VERIFY_DRAIN_BOUND, &stderr_drain);
         let notes = teardown_notes([&stdout_drain.status, &stderr_drain.status], reaped);
@@ -1840,6 +1857,7 @@ fn run_verify_command(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                drop(group.take());
                 let stdout = collect_drain(&stdout_rx, VERIFY_DRAIN_BOUND, &stdout_drain);
                 let stderr = collect_drain(&stderr_rx, VERIFY_DRAIN_BOUND, &stderr_drain);
                 let return_code = if status.success() {
@@ -2273,9 +2291,20 @@ pub trait TurnObserver {
     /// `is_error` tool_result the model receives. This is the operator/stream
     /// signal; the tool_result is the model-facing one — both fire on a denial.
     fn on_policy_block(&mut self, _policy_id: &str, _reason: &str) {}
-    /// chela#957: a non-fatal provider diagnostic from this response. The
-    /// provider also wrote it to stderr best-effort, so the default is a no-op.
-    fn on_provider_warning(&mut self, _message: &str) {}
+    /// chela#957: a non-fatal provider diagnostic from this response. Since chela#1000
+    /// the provider writes nothing itself, so an observer that does not override this
+    /// would drop it: the default is the stderr fallback (credential shapes redacted, control
+    /// bytes stripped), chela#1126. It is the right behaviour for [`NoopObserver`] and for an
+    /// embedded host with no observer of its own. An observer composed with another that
+    /// already reports warnings must override this with a no-op, or the warning prints
+    /// twice and, with no known-value redactor here, a secret that is not pattern-shaped
+    /// would reach stderr unredacted.
+    fn on_provider_warning(&mut self, message: &str) {
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            crate::compact::provider_warning_stderr_line(message).as_bytes(),
+        );
+    }
     /// chela#651 P1b: a tier `Ask` is about to be put to the human.
     fn on_approval_request(&mut self, _request: &ApprovalRequest) {}
     /// chela#286: every tool-call policy outcome (allow AND deny) for audit.
@@ -8649,6 +8678,43 @@ mod tests {
             !output.contains("investigate the error"),
             "no retry hint under an interrupt: {output:?}"
         );
+    }
+
+    /// chela#1126: a verify command's process group is registered with the forced-exit
+    /// sweep while it runs, and unregistered once it has finished.
+    #[test]
+    fn a_verify_command_group_is_tracked_while_it_runs() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "chela-1126-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        // bash is its own group leader (`process_group(0)`), so `$$` is the pgid.
+        let command = format!("echo $$ > '{}'; sleep 2; true", pid_file.display());
+        let runner = std::thread::spawn(move || super::run_verify_command(&command, None));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pgid = loop {
+            if let Some(pgid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+            {
+                break pgid;
+            }
+            assert!(std::time::Instant::now() < deadline, "no pid written");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(
+            chela_policy::process_registry::is_tracked_for_tests(pgid),
+            "the verify command's group is registered while it runs"
+        );
+        runner.join().expect("runner");
+        assert!(
+            !chela_policy::process_registry::is_tracked_for_tests(pgid),
+            "and unregistered when it finishes"
+        );
+        let _ = std::fs::remove_file(&pid_file);
     }
 
     /// chela#675: a kernel verification subprocess is bound by the interrupt —
