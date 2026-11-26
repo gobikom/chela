@@ -1665,27 +1665,57 @@ fn sanitize_line(line: &str) -> String {
 /// reorder nothing. Other non-ASCII text is kept.
 #[must_use]
 pub fn sanitize_one_line(text: &str) -> String {
-    sanitize_line(text)
-        .chars()
-        .filter(|c| !is_bidi_or_invisible(*c))
-        .map(|c| match c {
-            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => ' ',
-            c => c,
-        })
-        .collect()
+    let chars: Vec<char> = sanitize_line(text).chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        match c {
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            // chela#1075 (N8): a subdivision-flag emoji tag sequence is kept whole; any other
+            // tag character is dropped below, as it can smuggle hidden ASCII.
+            '\u{1F3F4}' => {
+                out.push(c);
+                if let Some(n) = emoji_tag_len(&chars[i..]) {
+                    out.extend(&chars[i..i + n]);
+                    i += n;
+                }
+            }
+            c if is_bidi_or_invisible(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// chela#1075 (N8): length of an emoji tag sequence body at the start of `rest` — the tag
+/// characters then the cancel tag (U+E007F) — when it spells one of the three RGI subdivision
+/// flags (England, Scotland, Wales), else `None`. Any other tag run is a hidden-ASCII
+/// channel and is dropped. The lookahead is 8 characters, so a long run of black flags with no
+/// cancel tag stays linear.
+fn emoji_tag_len(rest: &[char]) -> Option<usize> {
+    const RGI: [&str; 3] = ["gbeng", "gbsct", "gbwls"];
+    let head = &rest[..rest.len().min(8)];
+    let end = head.iter().position(|&c| c == '\u{E007F}')?;
+    let payload: String = head[..end]
+        .iter()
+        .map(|&c| char::from_u32(c as u32 - 0xE0000).unwrap_or('?'))
+        .collect();
+    RGI.contains(&payload.as_str()).then_some(end + 1)
 }
 
 /// chela#1014: the Unicode Cf (format) category — bidi embeddings, overrides, isolates
 /// and marks, zero-width and invisible operators, the soft hyphen, the BOM, tag
-/// characters — plus the combining grapheme joiner (U+034F), minus ZWNJ/ZWJ.
+/// characters — plus the combining grapheme joiner (U+034F), minus ZWNJ/ZWJ. The Arabic
+/// number signs (U+0600-0605, U+06DD) are Cf but visible and meaningful (they enclose the
+/// digits after them), so they stay (chela#1075, N8).
 fn is_bidi_or_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
             | '\u{034F}'
-            | '\u{0600}'..='\u{0605}'
             | '\u{061C}'
-            | '\u{06DD}'
             | '\u{070F}'
             | '\u{0890}'..='\u{0891}'
             | '\u{08E2}'
@@ -2708,7 +2738,50 @@ second line",
         assert_eq!(out, "xy");
         // Addendum D: U+2028/9 fold to a space; the rest of Cf goes, ZWNJ/ZWJ stay.
         let cf = "a\u{2028}b\u{2029}c\u{00AD}\u{034F}\u{180E}\u{2065}\u{E0041}\u{0600}d\u{200C}e";
-        assert_eq!(sanitize_one_line(cf), "a b cd\u{200C}e");
+        assert_eq!(sanitize_one_line(cf), "a b c\u{0600}d\u{200C}e");
+    }
+
+    /// chela#1075 (N8): Arabic number signs survive; a well-formed emoji tag sequence is kept
+    /// but a stray or hidden-ASCII tag run is still dropped.
+    #[test]
+    fn sanitize_one_line_n8_arabic_signs_and_emoji_tag_sequences() {
+        let ar = "\u{0600}123 \u{06DD}\u{0661}";
+        assert_eq!(sanitize_one_line(ar), ar);
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        assert_eq!(
+            sanitize_one_line(&format!("a{england}b")),
+            format!("a{england}b")
+        );
+        // Tags with no black-flag base, a run that never ends, or a non-subdivision payload
+        // (an upper-case tag, a space tag) are dropped; the flag itself stays.
+        assert_eq!(sanitize_one_line("a\u{E0067}\u{E0062}\u{E007F}b"), "ab");
+        assert_eq!(
+            sanitize_one_line("\u{1F3F4}\u{E0067}\u{E0062}"),
+            "\u{1F3F4}"
+        );
+        assert_eq!(
+            sanitize_one_line("\u{1F3F4}\u{E0041}\u{E0042}\u{E007F}"),
+            "\u{1F3F4}"
+        );
+        let long = format!("\u{1F3F4}{}\u{E007F}", "\u{E0061}".repeat(8));
+        assert_eq!(sanitize_one_line(&long), "\u{1F3F4}");
+        // I1: only the three RGI payloads are kept; another well-formed run is dropped.
+        let tags = |s: &str| {
+            s.chars()
+                .map(|c| char::from_u32(c as u32 + 0xE0000).unwrap())
+                .collect::<String>()
+        };
+        for ok in ["gbeng", "gbsct", "gbwls"] {
+            let flag = format!("\u{1F3F4}{}\u{E007F}", tags(ok));
+            assert_eq!(sanitize_one_line(&flag), flag, "{ok}");
+        }
+        for bad in ["usca", "hi", "gbxyz", "gbeng1"] {
+            let flag = format!("\u{1F3F4}{}\u{E007F}", tags(bad));
+            assert_eq!(sanitize_one_line(&flag), "\u{1F3F4}", "{bad}");
+        }
+        // A long run of black flags with no cancel tag is linear and keeps each flag.
+        let many = "\u{1F3F4}".repeat(50_000);
+        assert_eq!(sanitize_one_line(&many), many);
     }
 
     #[test]

@@ -756,14 +756,24 @@ fn parse_sse_frame_with_warnings(
                 .or_else(|| value.pointer("/error/code"))
                 .and_then(Value::as_str)
                 .unwrap_or(event_type);
+            // chela#1075: a `code` that is empty or prints as nothing is no label; the event
+            // type names the line instead of an `(<unprintable error text>)` placeholder.
+            let label = if chela_transport::scrub::scrub_one_line(code)
+                .trim()
+                .is_empty()
+            {
+                event_type
+            } else {
+                code
+            };
             let _ = writeln!(
                 warnings,
                 "[chatgpt-codex] stream error event ({}): {}",
-                one_line(code),
+                one_line(label),
                 one_line(reason)
             );
             if stream_error.is_none() {
-                *stream_error = Some(format!("{event_type} ({code}): {reason}"));
+                *stream_error = Some(format!("{event_type} ({label}): {reason}"));
             }
         }
         "response.completed" => {
@@ -1376,7 +1386,23 @@ mod tests {
         let line = String::from_utf8(warnings).unwrap();
         assert_eq!(
             line,
-            "[chatgpt-codex] stream error event (<unprintable error text>): <unprintable error text>\n"
+            "[chatgpt-codex] stream error event (error): <unprintable error text>\n"
+        );
+        // An empty `code` gets the same label (chela#1075).
+        let mut warnings = Vec::new();
+        let mut stream_error = None;
+        parse_sse_frame_with_warnings(
+            "event: error\ndata: {\"error\":{\"code\":\"\",\"message\":\"boom\"}}\n\n",
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut false,
+            &mut stream_error,
+            &mut warnings,
+        );
+        assert_eq!(stream_error.as_deref(), Some("error (error): boom"));
+        assert_eq!(
+            String::from_utf8(warnings).unwrap(),
+            "[chatgpt-codex] stream error event (error): boom\n"
         );
         // Ordinary text is kept, scrubbed and folded as before.
         let mut events = Vec::new();

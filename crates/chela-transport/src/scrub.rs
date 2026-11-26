@@ -43,7 +43,10 @@ const PATTERNS: [(&str, &str); 19] = [
     (r"sk-[A-Za-z0-9]{20,}", "api-key"),
     (r"xox[abposr]-[A-Za-z0-9\-]{10,}", "slack-token"),
     // One optional extra character: a 17th upper-case/digit means the run is a longer word
-    // (`ASIAPACIFIC…`), not a key id ([`pattern_spans`] drops that match).
+    // (`ASIAPACIFIC…`), not a key id ([`pattern_spans`] drops that match). Known trade-off
+    // (chela#1075, documented not fixed): a real 20-character key id glued to a further
+    // upper-case/digit run is read as a longer word and left visible; the id alone is not a
+    // secret (it needs the secret key), and masking it would hide ordinary upper-case words.
     (r"(?:AKIA|ASIA)[A-Z0-9]{16}[A-Z0-9]?", "aws-key-id"),
     // An optional quote closes the name and opens the value (JSON, a Python dict,
     // `name="v"`), and whitespace may precede the separator. A quote may be
@@ -101,6 +104,12 @@ const PATTERNS: [(&str, &str); 19] = [
         "auth",
     ),
 ];
+
+/// chela#1075: whether `label` is one of the labels [`pattern_spans`] emits.
+#[must_use]
+pub fn is_pattern_label(label: &str) -> bool {
+    PATTERNS.iter().any(|(_, l)| *l == label)
+}
 
 /// Index of the bare glued `sk-` pattern in [`PATTERNS`].
 const GLUED_SK: usize = 5;
@@ -183,6 +192,24 @@ fn unquoted_header_len(s: &str) -> usize {
     }
 }
 
+/// chela#1075: a bare status word after an auth-header name (`Authorization: required`,
+/// `x-api-key: missing`) is a diagnostic, not a credential. Only an unquoted value that is
+/// exactly one of these words is kept; any scheme or longer value is still masked.
+fn is_benign_header_value(value: &str) -> bool {
+    const BENIGN: [&str; 9] = [
+        "required",
+        "missing",
+        "invalid",
+        "none",
+        "null",
+        "denied",
+        "expired",
+        "unauthorized",
+        "forbidden",
+    ];
+    BENIGN.iter().any(|w| value.eq_ignore_ascii_case(w))
+}
+
 /// Whitespace or a shell metacharacter: where an unquoted header token stops.
 fn is_token_end(c: char) -> bool {
     c.is_whitespace() || ";|&<>()$`".contains(c)
@@ -205,7 +232,7 @@ pub fn pattern_spans(text: &str) -> Vec<Span> {
                 }
                 if caps.name("q").is_none() {
                     range.end = range.start + unquoted_header_len(m.as_str());
-                    if range.end == range.start {
+                    if range.end == range.start || is_benign_header_value(&text[range.clone()]) {
                         continue;
                     }
                 }
@@ -639,6 +666,41 @@ mod tests {
         stays("max_token: reached-the-limit-of-the-model");
         stays("token_limit=1000000000000000");
         stays("tokens=abcdefghijklmnopqrstuvwxyz");
+    }
+
+    /// B30 (chela#1075): benign status words and `token` false positives stay readable.
+    #[test]
+    fn s9_benign_header_words_stay_and_token_false_positives_stay() {
+        // B30 (chela#1075): a status word after an auth-header name is not a credential.
+        stays("Authorization: required");
+        stays("authorization: Missing");
+        stays("x-api-key: none");
+        // The same words as part of a real value, or a real value, still go.
+        let v = "Zq8".repeat(12);
+        goes(&format!("Authorization: {v}"), &v);
+        goes(&format!("Authorization: Bearer {v}"), &v);
+        goes("Authorization: requiredsecret99", "requiredsecret99");
+        // A scheme before a status-looking word is still a credential.
+        goes("Authorization: Bearer none", "none");
+        goes("Authorization: Bearer required", "required");
+        // `token` with a separator: short or status values stay, a long lower-case one goes.
+        stays("token: required");
+        stays("token=none");
+        goes(
+            "token=abcdefghijklmnopqrstuvwxyz",
+            "abcdefghijklmnopqrstuvwxyz",
+        );
+        // Header lists and argv shapes (re-checked: covered by the B21 patterns).
+        goes(&format!(r#"["-H","Authorization: Bearer {v}"]"#), &v);
+        goes(&format!(r#"curl -H "Authorization: Bearer {v}" u"#), &v);
+        goes(&format!(r#"["Authorization","Bearer {v}"]"#), &v);
+        // Re-check of the #1050 prefixes against the merged patterns.
+        let t = "A1b2C3d4E5".repeat(2);
+        for pre in ["xapp-1-", "glptt-", "gldt-", "glrt-"] {
+            goes(&format!("x {pre}{t}"), &t);
+        }
+        let k = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        goes(&format!("aws_secret_access_key = \"{k}\""), k);
     }
 
     /// B21 3c: the upper-case env form of the AWS secret, a glued `xapp-`, and a value one

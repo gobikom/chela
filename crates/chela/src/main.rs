@@ -2291,6 +2291,20 @@ fn display_safe(redactor: &chela_context::redactor::SecretRedactor, output: &str
     redactor.redact_for_display(&lines.join("\n"))
 }
 
+/// chela#1075: a tool name, policy id or verdict as a one-line label — an id can come from
+/// config or an MCP server, so it is made control/bidi-free and redacted like any other text.
+fn label_safe(redactor: &chela_context::redactor::SecretRedactor, label: &str) -> String {
+    const MAX: usize = 128;
+    let shown = display_safe(redactor, &chela_transport::text::sanitize_one_line(label));
+    if shown.trim().is_empty() {
+        return "<unprintable>".to_string();
+    }
+    match shown.char_indices().nth(MAX) {
+        Some((at, _)) => format!("{}…", &shown[..at]),
+        None => shown,
+    }
+}
+
 /// chela#1012 review: the observer a session runs with. `-v` (non-text output) adds a
 /// `VerboseObserver` writing to `verbose_out`, holding the SESSION's redactor.
 fn session_observer(
@@ -2356,7 +2370,7 @@ impl VerboseObserver {
 
     /// The `[tool:NAME] ` prefix and body of a tool-call line.
     fn tool_line(&self, name: &str, input: &str) -> (String, String) {
-        let prefix = format!("[tool:{name}] ");
+        let prefix = format!("[tool:{}] ", label_safe(&self.redactor, name));
         let summary = display_safe(
             &self.redactor,
             &summarize_tool_input(&redact_tool_input(&self.redactor, input)),
@@ -2367,10 +2381,21 @@ impl VerboseObserver {
 
     /// The `[blocked:ID] ` prefix and body of a policy-block line.
     fn blocked_line(&self, policy_id: &str, reason: &str) -> (String, String) {
-        let prefix = format!("[blocked:{policy_id}] ");
+        let prefix = format!("[blocked:{}] ", label_safe(&self.redactor, policy_id));
         let shown = display_safe(&self.redactor, reason);
         let body = self.truncate(&shown, prefix.len()).into_owned();
         (prefix, body)
+    }
+
+    /// The `[policy] TOOL: VERDICT (ID)` line of a policy evaluation.
+    fn policy_evaluated_line(&self, tool_name: &str, verdict: &str, policy_id: &str) -> String {
+        let r = &self.redactor;
+        let (tool, verdict, id) = (
+            label_safe(r, tool_name),
+            label_safe(r, verdict),
+            label_safe(r, policy_id),
+        );
+        format!("[policy] {tool}: {verdict} ({id})")
     }
 
     /// The `[verify:cmd] ` prefix and body of a verify-command line.
@@ -2462,7 +2487,7 @@ impl TurnObserver for VerboseObserver {
         _reason: Option<&str>,
         _input_summary: Option<&str>,
     ) {
-        let prefix = format!("[policy] {tool_name}: {verdict} ({policy_id})");
+        let prefix = self.policy_evaluated_line(tool_name, verdict, policy_id);
         eprintln!("{}", self.dim(&prefix));
     }
     fn on_compact(&mut self, before: usize, after: usize) {
@@ -2611,7 +2636,7 @@ impl TurnObserver for TextObserver {
         self.tool_starts
             .insert(id.to_string(), std::time::Instant::now());
         let shown = redact_tool_input(&self.redactor, input);
-        lock_renderer(&self.renderer).render_tool_call(name, &shown);
+        lock_renderer(&self.renderer).render_tool_call(&label_safe(&self.redactor, name), &shown);
     }
     fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
         let elapsed = self
@@ -2662,8 +2687,10 @@ impl TurnObserver for TextObserver {
         });
     }
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
-        lock_renderer(&self.renderer)
-            .render_policy_block(policy_id, &self.redactor.redact_for_display(reason));
+        lock_renderer(&self.renderer).render_policy_block(
+            &label_safe(&self.redactor, policy_id),
+            &display_safe(&self.redactor, reason),
+        );
     }
     /// chela#936: a compaction outcome (a blocked `/compact` and its reason,
     /// an overridden veto, injected resume context) reaches the pane, not
@@ -8234,6 +8261,63 @@ mod tests {
             assert!(!leaks(&body), "{what}: {body}");
             assert!(body.contains("[REDACTED:"), "{what}: {body}");
         }
+    }
+
+    /// chela#1075: a tool name, policy id and verdict are one-line, control/bidi-free and
+    /// redacted wherever the verbose observer prints them.
+    #[test]
+    fn verbose_labels_are_sanitised_and_redacted() {
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        let observer = super::VerboseObserver::new(
+            chela_context::redactor::SecretRedactor::new(&Default::default()),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new())),
+        );
+        let hostile = "x\u{1b}[2J\u{202E}y\nz";
+        let (tool, _) = observer.tool_line(hostile, "{}");
+        let (blocked, _) = observer.blocked_line(hostile, "r");
+        let policy = observer.policy_evaluated_line(hostile, hostile, &format!("id-{ghp}"));
+        for line in [&tool, &blocked, &policy] {
+            assert!(
+                !line.contains('\u{1b}') && !line.contains('\u{202E}'),
+                "{line:?}"
+            );
+            assert!(!line.contains('\n'), "{line:?}");
+            assert!(!line.contains(&ghp), "{line:?}");
+        }
+        assert_eq!(tool, "[tool:x[2Jy z] ");
+        assert!(policy.contains("[REDACTED:github-token]"), "{policy}");
+    }
+
+    /// chela#1075 I2: empty labels name themselves, long ones are capped, and the text
+    /// observer's tool-call and policy-block paths sanitise like the verbose ones.
+    #[test]
+    fn label_safe_caps_names_empty_and_the_text_observer_sanitises() {
+        let red = chela_context::redactor::SecretRedactor::new(&Default::default());
+        assert_eq!(super::label_safe(&red, "\u{1b}\u{202E}"), "<unprintable>");
+        let long = super::label_safe(&red, &"a".repeat(500));
+        assert_eq!(long.chars().count(), 129, "{long}");
+        assert!(long.ends_with('…'));
+        assert_eq!(super::label_safe(&red, "bash"), "bash");
+
+        let renderer = std::sync::Arc::new(std::sync::Mutex::new(
+            chela_transport::text::TextRenderer::new(),
+        ));
+        renderer.lock().unwrap().record_lines();
+        let mut obs = super::TextObserver {
+            renderer: renderer.clone(),
+            tool_starts: std::collections::HashMap::new(),
+            redactor: red,
+        };
+        use chela_kernel::TurnObserver;
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        obs.on_tool_call("1", &format!("ba\u{1b}[2Jsh{ghp}"), "{}");
+        obs.on_policy_block("P\u{202E}1", &format!("no\u{1b}[2J {ghp}"));
+        let lines = renderer.lock().unwrap().recorded_lines().join("\n");
+        assert!(
+            !lines.contains('\u{1b}') && !lines.contains('\u{202E}'),
+            "{lines:?}"
+        );
+        assert!(!lines.contains(&ghp), "{lines:?}");
     }
 
     /// chela#651 P1b: `--approval-channel` needs a framed, authenticated session and

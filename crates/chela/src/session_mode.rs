@@ -200,6 +200,10 @@ impl ApprovalGate for SessionGate {
         let (action_display, action_hidden) = self.display_copy(&request.action);
         let (reason_display, reason_hidden) = self.display_copy(&request.reason);
         let hidden = action_hidden + reason_hidden;
+        // chela#1075 (decision): `action` and `reason` stay exact and unredacted here. The
+        // approver decides on the hashed command, so they must see precisely that text; a
+        // redacted copy would differ from what `action_hash` covers. `action_display` /
+        // `reason_display` carry the display copy for sinks that must not show secrets.
         self.emitter.emit_lossy(&Event::ApprovalRequest {
             id: request.id.clone(),
             tool: request.tool.clone(),

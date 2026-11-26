@@ -1,5 +1,5 @@
 pub use chela_transport::scrub::pattern_scrub;
-use chela_transport::scrub::{pattern_spans, replace_spans, Span};
+use chela_transport::scrub::{is_pattern_label, pattern_spans, replace_spans, Span};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -15,6 +15,29 @@ const INCOMPLETE_GUARD_NOTICE: &str = "[output truncated — potential secret bo
 #[derive(Clone)]
 pub struct SecretRedactor {
     entries: Arc<Vec<(String, String)>>,
+}
+
+/// Byte ranges of the `[REDACTED:<label>]` markers in `text` whose label `is_label` accepts
+/// (a label this redactor emits). Anything else — a forged prefix, a label holding a known
+/// value, a prefix with no `]` — is not a marker, so it can never shield a value from the
+/// known-value pass (chela#1075 C1).
+fn marker_ranges(text: &str, is_label: impl Fn(&str) -> bool) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find(REDACTION_MARKER_PREFIX) {
+        let start = from + at;
+        let body = start + REDACTION_MARKER_PREFIX.len();
+        from = body;
+        let Some(len) = text[body..].find(REDACTION_MARKER_SUFFIX) else {
+            break;
+        };
+        if is_label(&text[body..body + len]) {
+            let end = body + len + REDACTION_MARKER_SUFFIX.len();
+            out.push(start..end);
+            from = end;
+        }
+    }
+    out
 }
 
 impl SecretRedactor {
@@ -59,12 +82,23 @@ impl SecretRedactor {
     #[must_use]
     pub fn redact_for_display(&self, text: &str) -> String {
         let mut spans = pattern_spans(text);
+        let markers = marker_ranges(text, |label| {
+            is_pattern_label(label) || self.entries.iter().any(|(k, _)| k == label)
+        });
         for (key, value) in self.entries.iter() {
-            spans.extend(text.match_indices(value.as_str()).map(|(at, _)| Span {
-                range: at..at + value.len(),
-                label: key.clone(),
-                known: true,
-            }));
+            spans.extend(
+                text.match_indices(value.as_str())
+                    .map(|(at, _)| at..at + value.len())
+                    // chela#1075: a known value lying ENTIRELY inside a genuine marker (a
+                    // value containing "REDACTED") must not nest a second marker in it.
+                    // Partial overlap is not enough: that would let a forged marker hide it.
+                    .filter(|r| !markers.iter().any(|m| m.start <= r.start && r.end <= m.end))
+                    .map(|range| Span {
+                        range,
+                        label: key.clone(),
+                        known: true,
+                    }),
+            );
         }
         replace_spans(text, spans)
     }
@@ -260,6 +294,41 @@ mod tests {
         let once = r.redact("value abc123");
         let twice = r.redact(&once);
         assert_eq!(once, twice);
+    }
+
+    /// chela#1075: a known value that is, or sits inside, the marker text must not nest a
+    /// second marker in one already printed.
+    #[test]
+    fn known_value_containing_redacted_does_not_nest() {
+        let r = SecretRedactor::new(&secrets(&[("K", "REDACTED"), ("G", "ghp_x")]));
+        let once = r.redact_for_display("a [REDACTED:G] b");
+        assert_eq!(once, "a [REDACTED:G] b");
+        assert_eq!(r.redact_for_display(&once), once);
+        // Outside a marker the value is still found.
+        assert_eq!(
+            r.redact_for_display("say REDACTED now"),
+            "say [REDACTED:K] now"
+        );
+    }
+
+    /// chela#1075 C1: a forged `[REDACTED:` never unmasks a known value.
+    #[test]
+    fn forged_marker_does_not_unmask_a_known_value() {
+        let r = SecretRedactor::new(&secrets(&[
+            ("DB", "hunter2value"),
+            ("G", "]hunter2"),
+            ("P", "SECRET"),
+        ]));
+        for (input, leaked) in [
+            ("[REDACTED:hunter2value]", "hunter2value"),
+            ("[REDACTED:x SECRET ]", "SECRET"),
+            ("PR=[REDACTED:\nDB=hunter2value\nFOO=[1,2]", "hunter2value"),
+            ("[REDACTED:G]hunter2", "]hunter2"),
+            ("[REDACTED:G]hunter2 [REDACTED:", "]hunter2"),
+        ] {
+            let out = r.redact_for_display(input);
+            assert!(!out.contains(leaked), "{input:?} -> {out:?}");
+        }
     }
 
     #[test]
