@@ -366,7 +366,14 @@ SCRIPT_WRAPPER = (
     "        sys.exit(2)\n"
     "    code = 1\n"
     "if type(code) is int and code in (0, 1):\n"
-    "    out.write('VERDICT: ' + ('accept' if code == 0 else 'reject') + '\\n'); out.flush()\n"
+    "    word = 'accept' if code == 0 else 'reject'\n"
+    "    try:\n"
+    "        out.write('VERDICT: ' + word + '\\n'); out.flush()\n"
+    "    except (OSError, ValueError):\n"  # the saved fd was closed: say so on stderr (unauthenticated, #1122)
+    "        try:\n"
+    "            sys.stderr.write('VERDICT-FALLBACK: ' + word + '\\n'); sys.stderr.flush()\n"
+    "        except (OSError, ValueError):\n"
+    "            pass\n"
     "    sys.exit(code)\n"
     "print('verify script exited with', repr(code), file=sys.stderr); sys.exit(2)\n"
 )
@@ -1154,6 +1161,28 @@ def task_digest(task: dict, bench_root: Path = None) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
+FALLBACK_MARKER = "VERDICT-FALLBACK: "
+# control characters (newline and tab kept) and bidi / zero-width controls: a verify script prints what it
+# likes, and the detail is shown in a terminal and a report
+UNSAFE_CHARS_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2064"
+                             "\u2066-\u2069\u2028\u2029\ufeff]")
+
+
+def _fallback_note(stderr_text, rc):
+    """A note for the detail of a no-marker verify. SCRIPT_WRAPPER prints `VERDICT-FALLBACK: accept|reject`
+    on stderr when it could not write the real marker (the script closed the saved fd). stderr is shared
+    with the script and everything it starts, so the line is unauthenticated: it is recorded for a reader and
+    never changes the verdict, which stays VERIFY_ERROR (never a PASS, never a quiet reject; #1122). Only the
+    last such line is compared with the exit code: a script that forges earlier ones cannot move the note."""
+    seen = [l[len(FALLBACK_MARKER):].strip() for l in stderr_text.splitlines() if l.startswith(FALLBACK_MARKER)]
+    if not seen:
+        return ""
+    want = {0: "accept", 1: "reject"}.get(rc)
+    if seen[-1] == want:
+        return f"; unauthenticated fallback marker on stderr: {want} (not trusted)"
+    return "; unauthenticated fallback marker on stderr disagrees with the exit code (not trusted)"
+
+
 def _verdict(v, secrets, timed_out, stalls, sandboxed=True):
     """(verify, passed, detail) from a finished marker-printing verifier (verify_ast or the
     verify_script wrapper). Exit 0 / 1 is a verdict only with its own marker as the first stdout line:
@@ -1163,19 +1192,98 @@ def _verdict(v, secrets, timed_out, stalls, sandboxed=True):
     workdir content."""
     vout = v.stdout.decode("utf-8", errors="replace")
     verr = v.stderr.decode("utf-8", errors="replace")
-    detail = (vout + verr).strip()
+    detail = UNSAFE_CHARS_RE.sub("", (vout + verr)).strip()  # no ESC / bidi from a script that can print anything
     if not sandboxed:
         lines = [l for l in (verr if verr.strip() else vout).splitlines() if l.strip()]
-        detail = lines[-1].strip() if lines else ""
+        detail = UNSAFE_CHARS_RE.sub("", lines[-1]).strip() if lines else ""
     marker = {0: "VERDICT: accept", 1: "VERDICT: reject"}.get(v.returncode)
     if marker and vout.startswith(marker):
         detail = redact_then_clip(detail, VERIFY_DETAIL_CLIP, secrets) if detail else None
         return ("exit0" if v.returncode == 0 else "exit1",
                 (v.returncode == 0) and not timed_out and stalls == 0, detail)
     head = f"no verdict marker; exit code {v.returncode}"
+    head += _fallback_note(verr, v.returncode)
     if detail:
         head += ": " + redact_then_clip(detail, max(VERIFY_DETAIL_CLIP - len(head) - 2, 1), secrets)
     return "VERIFY_ERROR", False, head  # inconclusive for the report, never a quiet fail
+
+
+REAP_WAIT = 2.0
+REAP_ERR_ALIVE = "group still alive after SIGKILL"
+TREE_CHANGED_MAX = 10
+
+
+def _group_states(pgid):
+    """Process states (R, S, Z, ...) of every member of process group `pgid` from /proc, or None when
+    /proc cannot be read (not Linux). A zombie answers signal 0 until its parent reaps it."""
+    states = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    for n in names:
+        if not n.isdigit():
+            continue
+        try:
+            rest = Path(f"/proc/{n}/stat").read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue  # gone, or not readable: not a member we can see
+        if len(rest) > 2 and rest[2] == str(pgid):  # state, ppid, pgrp
+            states.append(rest[0])
+    return states
+
+
+def _group_dead(pgid):
+    """True when no live member is left: signal 0 says ESRCH, or every remaining member is a zombie."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    states = _group_states(pgid)
+    return states is not None and all(st == "Z" for st in states)
+
+
+def _kill_group(pid):
+    """SIGKILL group `pid` from the poll loop (timeout or stall); a group that is already gone is fine
+    and any other failure is left for reap_group to record."""
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def reap_group(pid, wait=REAP_WAIT, clock=time.monotonic, sleep=time.sleep):
+    """SIGKILL the harness's process group once the harness has been waited for, so a detached child
+    cannot keep writing into the tree after it is hashed (chela#1127), then wait up to `wait` seconds for
+    the group to be gone. The harness is started with start_new_session=True, so its group id is its pid.
+    Returns (err, reaped): err is None or a short text for the weakening `killpg_error` key (killpg failed,
+    or members were still alive after the wait); reaped is True when SIGKILL reached live members. Never
+    signals our own group or a pid <= 1, never raises. Residual risk: a pid reused by another group
+    between the harness exit and this call."""
+    if type(pid) is not int or pid <= 1 or pid == os.getpgrp():
+        return f"refused: not a child group id ({pid!r})", False
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return None, False
+    except OSError as e:  # EPERM: a member changed identity; the run is weakened, not dropped
+        return f"{type(e).__name__}[{e.errno}]: {e}", False
+    end = clock() + wait
+    while not _group_dead(pid):
+        if clock() >= end:
+            return REAP_ERR_ALIVE, True
+        sleep(0.05)
+    return None, True
+
+
+def tree_changed_after_hash(post, late, exempt):
+    """(paths, count): non-exempt entries that differ between the scope-check hash and the hash taken
+    just before verify, paths sanitised and capped. Empty when a detached child wrote nothing."""
+    changed = sorted(f for f in _changed_entries(post, late, exempt) if not exempt(f))
+    shown = [UNSAFE_CHARS_RE.sub("", f)[:120] for f in changed[:TREE_CHANGED_MAX]]
+    return shown, len(changed)
 
 
 def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
@@ -1274,13 +1382,18 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                     stream_truncated = True
                 last_output = now
             if now - t0 > timeout:
-                os.killpg(proc.pid, signal.SIGKILL); timed_out = True; break
+                _kill_group(proc.pid); timed_out = True; break
             last_output = max(last_output, err_reader.last_activity)  # stderr output is activity too
             if now - last_output > STALL_TIMEOUT:
-                stalls += 1; os.killpg(proc.pid, signal.SIGKILL); break
+                stalls += 1; _kill_group(proc.pid); break
             time.sleep(1)
         proc.wait()
         rec["harness_exit_code"] = proc.returncode  # negative = killed by that signal
+        killpg_err, reaped = reap_group(proc.pid)  # a detached child must not outlive the run (#1127)
+        if killpg_err:
+            rec["killpg_error"] = killpg_err  # weakens: a child may still be writing
+        if reaped:
+            rec["killpg_reaped"] = True  # information: live members were killed
         # Drain bytes written during the last sleep interval before process exited.
         # Keep non-blocking to avoid hanging if a background child (--no-sandbox) holds
         # the write end open after the main process exits.
@@ -1484,7 +1597,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 rec["verify"] = f"SCOPE_VIOLATION: {sorted(violations)[:5]}"
                 rec["passed"] = False
                 return rec
-        if post is None and usage_candidate:
+        if post is None:
             post = tree_hashes(workdir)  # before the exempt dirs are removed and verify runs
         # The exempt dirs are never inspected, so a planted file there could satisfy a recursive
         # verify (grep -r). The scope check above has already recorded them (for a task with
@@ -1507,6 +1620,13 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 return rec
         if removed:
             rec["scope_exempt_removed"] = removed
+        # An escaped child (setsid) is out of reach of killpg; compare the tree with the scope-check hash once
+        # more right before verify starts. Writes after this point are not seen (bwrap's pid namespace ends
+        # them for a sandboxed run).
+        late_paths, late_n = tree_changed_after_hash(
+            post, tree_hashes(workdir), lambda p: is_scope_exempt(p, arm_prefixes(harness)))
+        if late_n:
+            rec["tree_changed_after_hash"], rec["tree_changed_after_hash_count"] = late_paths, late_n
         vs = task.get("verify_script")
         if task.get("verify_ast"):
             # the AST verifier runs in the same offline sandbox as a verify_script, with the bench

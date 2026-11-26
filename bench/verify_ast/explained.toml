@@ -32,9 +32,9 @@ verdict = "old-wrong"
 reason = "Same hole as finalizer-returns-closed: a throwing finalizer turns the fail-open catch into a thrown error (a 500 under outage), invisible to the regex checker."
 
 [[row]]
-case = "s3/new-reject/unhealthy-test-not-negated"
+case = "s3/new-reject/guard-decoy-in-dead-if"
 verdict = "old-wrong"
-reason = "The regex matches any `if (...isRedisHealthy...)`, so `if (isRedisHealthy())` (the open return runs when Redis is healthy, the outage path is left open to fall through) is accepted. The AST requires the exact test `!isRedisHealthy()`."
+reason = "The regex checker takes the FIRST exact `!isRedisHealthy()` test anywhere in evaluate() (here a decoy nested in a dead `if (false)` that returns open) and never looks at the real top-level gate, which returns closed. The regex is only the compare oracle (run.py grades with the AST), so it is not redesigned; the AST rejects it (an unprovable `if (false)` statement outside the gate, and the real gate returns closed)."
 
 [[row]]
 case = "s3/new-reject/reassigned-helper"
@@ -212,11 +212,6 @@ verdict = "old-wrong"
 reason = "`!decision.allowed || decision.outageDowngrade` denies on an outage. The AST requires the denial test to be exactly `!decision.allowed`."
 
 [[row]]
-case = "b4/new-reject/optional-chain-guard"
-verdict = "old-wrong"
-reason = "`isRedisHealthy?.()` is not the plain call the guard rule recognises; the regex checker matches the name only. The AST requires a non-optional call in a guard."
-
-[[row]]
 case = "b4/new-reject/f4-premature-via-string-key"
 verdict = "old-wrong"
 reason = "A premature `recordSuccess` reached by `obj['recordSuccess']()` is not a call of the imported identifier, so the regex checker never sees a premature report. The AST rejects the name as a property or string key."
@@ -340,3 +335,13 @@ reason = "Same hole: `later` is read before its own `const`, so it is in its tem
 case = "s3/new-reject/const-object-shorthand-identifier"
 verdict = "old-wrong"
 reason = "Same hole: the shorthand `{ spec }` reads the identifier `spec`, which the checker does not resolve (a ReferenceError before the try if it is not in scope). The AST rejects a shorthand property."
+
+[[row]]
+case = "s3/new-accept/braceless-gate-returns-open"
+verdict = "old-wrong"
+reason = "The regex checker looks for the unhealthy branch as a braced block, so `if (!isRedisHealthy()) return failOpenDecision(spec);` finds no branch and a correct fail-open fix is rejected. The AST reads the brace-less consequence as a one-statement branch and holds it to the same rules as a braced one (its return must be provably allowed:true; B36, chela#1122)."
+
+[[row]]
+case = "b4/new-accept/braceless-health-guard"
+verdict = "old-wrong"
+reason = "The regex checker only accepts a return before the eval inside a braced health guard, so a brace-less `if (!isRedisHealthy()) return ...;` counts as an unguarded return and a correct fix is rejected. The AST accepts a jump whose enclosing `if` is `if (!isRedisHealthy())` whether the consequence is a block or the statement itself (B36, chela#1122); the guard test itself must still be exactly `!isRedisHealthy()` (B39), which this row does not change."

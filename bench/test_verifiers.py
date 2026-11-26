@@ -555,6 +555,28 @@ EQUIVALENT = {
     },
 }
 EQ_CASES = [(k, name, pairs) for k, m in EQUIVALENT.items() for name, pairs in m.items()]
+# B39 (chela#1132): the guard must be exactly `!isRedisHealthy()`; weaker conditions that merely contain it are wrong
+_STRICT = {"paren-wrapped": "if ((!isRedisHealthy()))", "paren-after-bang": "if (!(isRedisHealthy()))",
+           "spaced": "if (!  isRedisHealthy( ))", "double-paren": "if (((!isRedisHealthy())))",
+           "no-space-after-if": "if(!isRedisHealthy())", "newline-in-parens": "if (\n    !isRedisHealthy()\n  )",
+           "trailing-comment": "if (!isRedisHealthy() // outage\n  )"}
+_LENIENT = {"positive": "if (isRedisHealthy())", "or-chain": "if (isRedisHealthy() || x)",
+            "or-negated": "if (!isRedisHealthy() || x)", "and-conjunction": "if (!isRedisHealthy() && spec.max > 100)",
+            "wrapped-call": "if (foo(isRedisHealthy()))", "negated-wrapped-call": "if (!foo(isRedisHealthy()))",
+            "double-negation": "if (!!isRedisHealthy())", "arg-call": "if (!isRedisHealthy(1))",
+            "optional-call": "if (!isRedisHealthy?.())"}
+# not valid TypeScript (or a split token): both verifiers reject; the tree reports a parse error, so these are
+# pinned apart from the note-checked WRONG cases
+GUARD_UNPARSEABLE = {"split-identifier": "if (!isRedis Healthy())", "control-char-identifier": "if (!is\x1cRedisHealthy())",
+                     "unbalanced-parens": "if ((!isRedisHealthy())"}
+_B4_G = "  if (!isRedisHealthy()) {\n    if (options.failClosed) {"
+for _k, _v in _LENIENT.items():
+    WRONG["s3"]["guard-" + _k] = [(S3_UNHEALTHY, f"  {_v} {{\n    return failOpenDecision(spec);")]
+    WRONG["b4"]["guard-" + _k] = [(_B4_G, f"  {_v} {{\n    if (options.failClosed) {{")]
+for _k, _v in _STRICT.items():
+    EQUIVALENT["s3"]["guard-" + _k] = [(S3_UNHEALTHY, f"  {_v} {{\n    return failOpenDecision(spec);")]
+    EQUIVALENT["b4"]["guard-" + _k] = [(_B4_G, f"  {_v} {{\n    if (options.failClosed) {{")]
+
 # base key -> stored run suffix; "task/variant" picks another base of the same task
 BASE = {"b3": B3, "f1": F1, "s3": S3, "b1": B1, "b4": B4, "b4/split": B4_SPLIT}
 CASES = [(k, name, pairs) for k, m in WRONG.items() for name, pairs in m.items()]
@@ -642,6 +664,16 @@ def test_mutation_base_passes(tmp_path, key):
 def test_wrong_fix_fails(tmp_path, key, name, pairs):
     task, d = base_dir(tmp_path, key)
     mutate(d, task, *pairs)
+    assert verify(task, d) == 1
+
+
+@pytest.mark.parametrize("name", list(GUARD_UNPARSEABLE))
+@pytest.mark.parametrize("key", ["s3", "b4"])
+def test_unparseable_guard_fails(tmp_path, key, name):
+    task, d = base_dir(tmp_path, key)
+    old, tail = (S3_UNHEALTHY, "  {} {{\n    return failOpenDecision(spec);") if key == "s3" else (
+        _B4_G, "  {} {{\n    if (options.failClosed) {{")
+    mutate(d, task, (old, tail.format(GUARD_UNPARSEABLE[name])))
     assert verify(task, d) == 1
 
 

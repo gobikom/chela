@@ -78,7 +78,8 @@ INFO_KEYS = {"run_id", "task_id", "harness", "rep", "started", "baseline", "harn
              "auth_writeback", "cost_unpriced_expected", "metrics_unavailable",
              "turn_cap_unsupported", "scope_exempt_summary", "stream_noise_lines",
              "stream_info_kinds", "stderr_lines", "stderr_kinds", "stderr_warning_lines",
-             "stderr_warning_samples", "stderr_truncated", "stderr_incomplete",
+             "stderr_warning_samples", "stderr_truncated", "stderr_incomplete", "killpg_reaped",
+             "tree_changed_after_hash_count",
              "stream_parse_error_samples", "codex_usage", "codex_usage_unparsed", "verify_detail"}
 
 
@@ -218,6 +219,39 @@ def _info_lines_bad(r):
     return None
 
 
+KILLPG_ERROR_MAX, TREE_CHANGED_LIST_MAX, TREE_CHANGED_PATH_MAX = 200, 10, 120  # clips run.py applies
+
+
+def _killpg_error(v, r):
+    """`killpg_error` (B36): a child may still be writing into the tree, or killpg itself failed. It weakens
+    the run; a value that is not one short string is malformed, visibly."""
+    if "killpg_error" not in r:
+        return None
+    if not isinstance(v, str) or not 0 < len(v) <= KILLPG_ERROR_MAX:
+        return "killpg_error=malformed"
+    return "killpg_error"
+
+
+def _tree_changed(v, r):
+    """`tree_changed_after_hash` (B36): paths that changed between the scope-check hash and the start of
+    verify (a detached child outside the process group). A short non-empty list of short strings, and a
+    count that agrees, else malformed."""
+    if "tree_changed_after_hash" not in r:
+        return None
+    n = r.get("tree_changed_after_hash_count")
+    if (not isinstance(v, list) or not 0 < len(v) <= TREE_CHANGED_LIST_MAX
+            or not all(isinstance(p, str) and len(p) <= TREE_CHANGED_PATH_MAX for p in v)
+            or (n is not None and (not _int(n) or n < len(v)))):
+        return "tree_changed_after_hash=malformed"
+    return "tree_changed_after_hash"
+
+
+def _reap_info_bad(r):
+    if "killpg_reaped" in r and r["killpg_reaped"] is not True:
+        return "killpg_reaped=malformed"
+    return None
+
+
 STDERR_KINDS_MAX, STDERR_SAMPLES_MAX, STDERR_SAMPLE_LEN = 22, 3, 200  # 20 kinds + `_other` + `_withheld`; first + last two; clip + marker
 
 
@@ -298,6 +332,8 @@ WEAKENING = [
     ("stream_info_lines", "run", lambda v, r: _info_lines_bad(r)),
     ("stream_drain_error", "run", _set("stream_drain_error")),
     ("stderr_read_error", "run", _valued("stderr_read_error")),
+    ("killpg_error", "run", _killpg_error),
+    ("tree_changed_after_hash", "run", _tree_changed),
     ("stream_no_events", "run", _set("stream_no_events")),
     ("sandbox", "run", _sandbox),
     ("verify", "run", lambda v, r: f"verify={v}" if isinstance(v, str)
@@ -564,6 +600,8 @@ def flags(r):
            for label in [check(r.get(key), r)] if label]
     if _stderr_bad(r):
         out.append(_stderr_bad(r))
+    if _reap_info_bad(r):
+        out.append(_reap_info_bad(r))
     if _unpriced_expected(r):  # only the expected "model has no price" signals are dropped
         out = [x for x in out if not x.startswith(UNPRICED_LABELS)]
     if _start_unknown(r):
@@ -893,6 +931,12 @@ def render(recs, arms, allow_mixed=False, notes=()):
         out += [f"- {_md(r['task_id'])} / {_md(r['harness'])} / rep {r.get('rep')}: "
                 + ", ".join(k for k in ("stderr_truncated", "stderr_incomplete") if r.get(k) is True)
                 for r in cut]
+    reap = [r for r in counted if "killpg_error" in r or "killpg_reaped" in r]
+    if reap:  # killpg_error also weakens the run (listed above); this shows the values next to each other
+        out += ["", f"## Reap notes: {len(reap)}", ""]
+        out += [f"- {_md(r['task_id'])} / {_md(r['harness'])} / rep {r.get('rep')}: "
+                + _md(", ".join(f"{k} = {r[k]}" for k in ("killpg_reaped", "killpg_error") if k in r))
+                for r in reap]
     if mixed:
         out += ["", f"## Mixed arms: {len(mixed)}", ""]
         out += [f"- {_md(a)}: " + "; ".join(f"{_md(k)} = {_md(' / '.join(v))}"

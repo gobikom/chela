@@ -741,6 +741,7 @@ WEAK_SAMPLES = {
     "fixture_hash_incomplete": "size_cap",
     "scope_exempt_changes": [".sandbox-home/.npm/x"], "skill_count": 2,
     "scope_unreadable": ["x"],
+    "killpg_error": "group still alive after SIGKILL", "tree_changed_after_hash": ["late.txt"],
 }
 
 

@@ -70,6 +70,15 @@ def balanced_span(text, open_idx, open_ch="{", close_ch="}"):
     return -1
 
 
+def unhealthy_cond(cond):
+    """`cond` (the text inside the if parens) is exactly `!isRedisHealthy()`: whitespace between tokens and
+    redundant parentheses allowed; the positive test, `||`/`&&`, a wrapping call, `?.()` and a split or
+    control-character-joined identifier are not (B39, chela#1132)."""
+    w = "[ \\t\\r\\n]*"
+    m = re.fullmatch(w + "((?:\\(" + w + ")*)!" + w + "((?:\\(" + w + ")*)isRedisHealthy" + w + "\\(" + w + "\\)((?:" + w + "\\))*)" + w, cond)
+    return bool(m) and m.group(1).count("(") + m.group(2).count("(") == m.group(3).count(")")
+
+
 def func_body(san, name):
     m = re.search(r"\bfunction\s+" + re.escape(name) + r"\s*\([^)]*\)[^{]*\{", san)
     if not m:
@@ -377,16 +386,18 @@ if not span:
     sys.exit(1)
 body = san[span[0]:span[1]]
 
-# unhealthy branch: if (...isRedisHealthy()...) { ... }
+# unhealthy branch: if (!isRedisHealthy()) { ... } (exactly the negated test)
 unhealthy_open = False
-hm = re.search(r"\bif\s*\([^)]*isRedisHealthy", body)
-if hm:
-    co = body.find("(", hm.start())
+for hm in re.finditer(r"\bif\s*\(", body):
+    co = hm.end() - 1
     cc = balanced_span(body, co, "(", ")")
+    if cc == -1 or not unhealthy_cond(body[co + 1:cc]):
+        continue
     bo = body.find("{", cc)
     bc = balanced_span(body, bo)
     if bc != -1:
         unhealthy_open = branch_fails_open(body[bo + 1:bc], 0, span[0] + bo + 1)
+    break
 
 # catch branch: catch (...) { ... }
 catch_open = False

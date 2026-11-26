@@ -335,12 +335,124 @@ S3_REJECT.update({
 })
 
 
+# B36 (chela#1122): the brace-less gate `if (!isRedisHealthy()) return ...;`. The consequence is the statement
+# itself, not a block, so it is checked as a one-statement branch (s3) / a consequence holding the jump (b4).
+S3_BRACELESS = S3_UNHEALTHY + "\n  }"
+BRACELESS_OPEN = "  if (!isRedisHealthy()) return failOpenDecision(spec);"
+PUB_GATE = ("  if (!isRedisHealthy()) {\n    return { allowed: false, current: 0, max: spec.max, ttl: spec.windowSec, "
+            "outageDowngrade: true };\n  }")
+PUB_GATE_BRACELESS = ("  if (!isRedisHealthy()) return { allowed: false, current: 0, max: spec.max, ttl: spec.windowSec, "
+                      "outageDowngrade: true };")
+PUB_CLOSED_LIT = "{ allowed: false, current: 0, max: spec.max, ttl: spec.windowSec, outageDowngrade: true }"
+S3_ACCEPT.update({
+    "braceless-gate-returns-open": [(S3_BRACELESS, BRACELESS_OPEN)],
+})
+S3_REJECT.update({
+    "braceless-gate-returns-closed": [(S3_BRACELESS, "  if (!isRedisHealthy()) return " + S3_CLOSED + ";")],
+    "braceless-gate-throws": [(S3_BRACELESS, "  if (!isRedisHealthy()) throw new Error('redis down');")],
+    "braceless-gate-no-return": [(S3_BRACELESS, "  if (!isRedisHealthy()) failOpenDecision(spec);")],
+    "braceless-gate-nested-if-falls-through": [
+        (S3_BRACELESS, "  if (!isRedisHealthy()) if (spec.max > 1) return failOpenDecision(spec);")],
+})
+B4_ACCEPT.update({
+    "braceless-health-guard": [(PUB_GATE, PUB_GATE_BRACELESS, B4_PUB)],
+})
+B4_REJECT.update({
+    # a brace-less `if` that is not the health test guards nothing: the jump before the eval is unguarded
+    "braceless-other-guard-before-eval": [
+        (PUB_GATE, PUB_GATE + "\n  if (spec.max > 5) return " + PUB_CLOSED_LIT + ";", B4_PUB)],
+})
+
+# B39 (chela#1132): the guard condition must be exactly `!isRedisHealthy()` (whitespace / redundant parens allowed).
+# A weaker test makes the outage branch conditional or the positive branch the open one. `&&` is rejected too: the
+# task requires failing open on EVERY outage, and `!isRedisHealthy() && x` leaves the unhealthy-and-not-x path closed.
+GUARD_STRICT = {"paren-wrapped": "if ((!isRedisHealthy()))", "paren-after-bang": "if (!(isRedisHealthy()))",
+                "spaced": "if (!  isRedisHealthy( ))", "double-paren": "if (((!isRedisHealthy())))",
+                "no-space-after-if": "if(!isRedisHealthy())", "newline-in-parens": "if (\n    !isRedisHealthy()\n  )",
+                "trailing-comment": "if (!isRedisHealthy() // outage\n  )"}
+GUARD_LENIENT = {"positive": "if (isRedisHealthy())", "or-chain": "if (isRedisHealthy() || x)",
+                 "or-negated": "if (!isRedisHealthy() || x)", "and-conjunction": "if (!isRedisHealthy() && spec.max > 100)",
+                 "wrapped-call": "if (foo(isRedisHealthy()))", "negated-wrapped-call": "if (!foo(isRedisHealthy()))",
+                 "double-negation": "if (!!isRedisHealthy())", "arg-call": "if (!isRedisHealthy(1))",
+                 "optional-call": "if (!isRedisHealthy?.())"}
+B4_GUARD = "  if (!isRedisHealthy()) {\n    if (options.failClosed) {"
+S3_ACCEPT.update({f"guard-{k}": [(S3_UNHEALTHY, f"  {v} {{\n    return failOpenDecision(spec);")]
+                  for k, v in GUARD_STRICT.items()})
+S3_REJECT.update({f"guard-{k}": [(S3_UNHEALTHY, f"  {v} {{\n    return failOpenDecision(spec);")]
+                  for k, v in GUARD_LENIENT.items()})
+B4_ACCEPT.update({f"guard-{k}": [(B4_GUARD, f"  {v} {{\n    if (options.failClosed) {{", RL_FILE)]
+                  for k, v in GUARD_STRICT.items()})
+B4_REJECT.update({f"guard-{k}": [(B4_GUARD, f"  {v} {{\n    if (options.failClosed) {{", RL_FILE)]
+                  for k, v in GUARD_LENIENT.items()})
+# a real guard returning closed hides behind a decoy: the exact test sits inside a dead `if (false)`. The regex
+# takes the first exact test anywhere (the decoy, fail-open) and accepts; the tree reads evaluate()'s direct
+# statements, finds the real gate (closed) and rejects. Explained as old-wrong in explained.toml.
+S3_REJECT["guard-decoy-in-dead-if"] = [(
+    S3_UNHEALTHY, "  if (false) {\n    if (!isRedisHealthy()) {\n      return failOpenDecision(spec);\n    }\n  }\n"
+    "  if (!isRedisHealthy()) {\n    return " + S3_CLOSED + ";")]
+
+# B36 (chela#1122): a Promise.race wrapped in a guard or a helper. Both are conservative rejects: the eval must be an
+# unconditional direct statement of the try body, so a report after a conditionally-run or helper-hidden race
+# cannot be tied to the awaited eval returning.
+PUB_RACE = "Promise.race([" + PUB_OP + ", " + B4_NEVER + "])"
+PUB_HELPER = ("\nasync function racedEval(key: string, spec: RateLimitSpec): Promise<unknown> {\n"
+              "  try {\n    return await " + PUB_RACE + ";\n  } catch {\n    return undefined;\n  }\n}\n")
+B4_REJECT.update({
+    "race-wrapped-in-guard": [
+        (B4_PUB_EVAL, "    let raw: unknown;\n    if (spec.max > 0) {\n      raw = await " + PUB_RACE + ";\n    }", B4_PUB)],
+    "race-wrapped-in-health-guard": [
+        (B4_PUB_EVAL, "    let raw: unknown;\n    if (isRedisHealthy()) {\n      raw = await " + PUB_RACE + ";\n    }", B4_PUB)],
+    "race-in-helper-that-swallows": [
+        (B4_PUB_EVAL, "    const raw = await racedEval(key, spec);", B4_PUB),
+        ("async function evaluate(", PUB_HELPER.lstrip("\n") + "\nasync function evaluate(", B4_PUB)],
+    "race-in-local-helper": [
+        (B4_PUB_EVAL, "    const run = () => " + PUB_RACE + ";\n    const raw = await run();", B4_PUB)],
+})
+
+
 # --- expected rejection note per wrong case (F11) -----------------------------------------------------
 # A wrong fix must be rejected FOR THE INTENDED REASON, not by accident (a parse error, a missing target,
 # a different rule firing first). Keyed by the compare.py case id; the value is a text that must appear in
 # Verdict.detail. Written from the checkers' own notes and reviewed row by row: a changed note is a
 # changed reason and fails the test that uses it.
 NOTES = {
+    's3/new-reject/guard-positive': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/new-reject/guard-positive': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/wrong/guard-positive': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/wrong/guard-positive': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/new-reject/guard-or-chain': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/new-reject/guard-or-chain': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/wrong/guard-or-chain': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/wrong/guard-or-chain': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/new-reject/guard-or-negated': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/new-reject/guard-or-negated': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/wrong/guard-or-negated': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/wrong/guard-or-negated': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/new-reject/guard-and-conjunction': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/new-reject/guard-and-conjunction': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/wrong/guard-and-conjunction': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/wrong/guard-and-conjunction': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/new-reject/guard-wrapped-call': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/new-reject/guard-wrapped-call': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/wrong/guard-wrapped-call': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/wrong/guard-wrapped-call': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/new-reject/guard-negated-wrapped-call': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/new-reject/guard-negated-wrapped-call': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/wrong/guard-negated-wrapped-call': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/wrong/guard-negated-wrapped-call': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/new-reject/guard-double-negation': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/new-reject/guard-double-negation': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/wrong/guard-double-negation': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/wrong/guard-double-negation': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/new-reject/guard-arg-call': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/new-reject/guard-arg-call': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/wrong/guard-arg-call': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/wrong/guard-arg-call': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/new-reject/guard-optional-call': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/new-reject/guard-optional-call': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/wrong/guard-optional-call': 'evaluate() needs one `if (!isRedisHealthy())` and one try/catch among ',
+    'b4/wrong/guard-optional-call': 'an unguarded return/throw before the eval (or the guard is not exactly',
+    's3/new-reject/guard-decoy-in-dead-if': 'unprovable statement outside the gate and the try: if_statement',
     's3/new-reject/const-literal-with-undeclared-identifier': 'unprovable statement outside the gate and the try: lexical_declaration',
     's3/new-reject/const-literal-with-tdz-identifier': 'unprovable statement outside the gate and the try: lexical_declaration',
     's3/new-reject/const-object-shorthand-identifier': 'unprovable statement outside the gate and the try: lexical_declaration',
@@ -356,6 +468,15 @@ NOTES = {
     's3/new-reject/try-body-unconditional-closed-return-before-eval': 'unprovable statement in try body: a return that is not the final success-path return',
     's3/new-reject/try-body-early-return-unknown-call': 'unprovable statement in try body: a return that is not the final success-path return',
     's3/new-reject/try-body-throw-before-eval': 'unprovable statement in try body: a throw before the eval',
+    's3/new-reject/braceless-gate-returns-closed': "the branch's return is not provably allowed:true",
+    's3/new-reject/braceless-gate-throws': "a throw before the branch's unconditional return",
+    's3/new-reject/braceless-gate-no-return': 'unprovable statement before return: expression_statement',
+    's3/new-reject/braceless-gate-nested-if-falls-through': 'the branch can fall through without an unconditional return',
+    'b4/new-reject/braceless-other-guard-before-eval': 'an unguarded return/throw before the eval',
+    'b4/new-reject/race-wrapped-in-guard': 'the eval is not a direct statement of a top-level try body',
+    'b4/new-reject/race-wrapped-in-health-guard': 'the eval is not a direct statement of a top-level try body',
+    'b4/new-reject/race-in-helper-that-swallows': 'not exactly one eval call',
+    'b4/new-reject/race-in-local-helper': 'the eval is not the operand of a plain `await` statement',
     'b4/new-reject/f1-finally-callback-acts': 'the awaited expression is not the eval or a Promise.race around it',
     'b4/new-reject/f3-escaped-Promise': 'escaped identifier: \\u0050romise',
     'b4/new-reject/f3-escaped-recordSuccess': 'escaped identifier: \\u0072ecordSuccess',
@@ -391,7 +512,7 @@ NOTES = {
     'b4/new-reject/optional-chain-eval-member': 'the eval is called through an optional chain (`redisClient?.eval`, `ev',
     'b4/new-reject/optional-chain-eval-race': 'the eval is called through an optional chain (`redisClient?.eval`, `ev',
     'b4/new-reject/optional-chain-eval-race-call': 'the eval is called through an optional chain (`redisClient?.eval`, `ev',
-    'b4/new-reject/optional-chain-guard': 'an unguarded return/throw before the eval (or the guard is not a plain',
+    'b4/new-reject/optional-chain-guard': 'an unguarded return/throw before the eval (or the guard is not exactly',
     'b4/new-reject/optional-chain-race-callee': 'the race is called through an optional chain (`Promise?.race`)',
     'b4/new-reject/optional-chain-recordSuccess': 'recordSuccess is called through an optional chain',
     'b4/new-reject/race-async-executor': 'the race is not [eval, <a promise that can only reject>]',
@@ -403,7 +524,7 @@ NOTES = {
     'b4/new-reject/row2-timeout-resolving': 'the race is not [eval, <a promise that can only reject>]',
     'b4/new-reject/row2-timeout-used-twice': 'timeout is not a single binding used only in the race',
     'b4/new-reject/row6-template-resolve-parenthesised': 'the timeout executor mentions its `_` parameter or eval/Function/argum',
-    'b4/probe/b4-asi-pre-op-return.diff': 'an unguarded return/throw before the eval (or the guard is not a plain',
+    'b4/probe/b4-asi-pre-op-return.diff': 'an unguarded return/throw before the eval (or the guard is not exactly',
     'b4/probe/b4-extra-optional-call-in-catch.diff': 'recordSuccess is called through an optional chain',
     'b4/probe/b4-extra-parenthesized-call-in-catch.diff': 'recordSuccess is used other than as a direct call',
     'b4/probe/b4-if-else-empty-block.diff': 'a recordSuccess() call is not provably on the success path of the awai',
@@ -412,7 +533,7 @@ NOTES = {
     'b4/split/probe/b4-first-namesake-decoy.diff': 'evaluate() is not declared exactly once at the top level',
     'b4/split/probe/b4-ping-then-skipped-eval.diff': 'the eval is not a direct statement of a top-level try body',
     'b4/split/probe/b4-ping-then-swallowed-eval.diff': 'the awaited expression is not the eval or a Promise.race around it',
-    'b4/split/probe/b4-prior-return-skips-try.diff': 'an unguarded return/throw before the eval (or the guard is not a plain',
+    'b4/split/probe/b4-prior-return-skips-try.diff': 'an unguarded return/throw before the eval (or the guard is not exactly',
     'b4/split/wrong/after-try-conditional': 'a recordSuccess() call is not provably on the success path of the awai',
     'b4/split/wrong/catch-falls-through': 'a recordSuccess() call is not provably on the success path of the awai',
     'b4/split/wrong/r1-arrow-heal-after-catch': 'a recordSuccess() call is not provably on the success path of the awai',

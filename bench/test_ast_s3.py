@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import test_verifiers
 
 BENCH = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH))
@@ -246,3 +247,12 @@ def test_s3_symlinked_target_is_rejected(tmp_path):
     p.symlink_to(real)
     v = ast_check(d)
     assert not v.ok and v.reason is Reason.REJECT_UNPROVABLE and "target is a symlink" in v.detail
+
+
+@pytest.mark.parametrize("name", list(test_verifiers.GUARD_UNPARSEABLE))
+def test_s3_unparseable_guard_is_a_clean_parse_reject(tmp_path, name):
+    task, d = base_dir(tmp_path, "s3")
+    mutate(d, task, (test_verifiers.S3_UNHEALTHY, "  " + test_verifiers.GUARD_UNPARSEABLE[name]
+                     + " {\n    return failOpenDecision(spec);"))
+    v = ast_check(d)
+    assert not v.ok and v.reason is Reason.REJECT_PARSE_ERROR, v

@@ -39,7 +39,7 @@ one in the limiter function, located by name, not "the last op" (PR #1028
 round 2: a `ping()` must not stand in for it) — as a top-level statement
 `[x =] await redisClient.eval(...);` of the try (not skippable, nothing chained
 to swallow its rejection); every return/throw before it sits inside the
-braced `if (...isRedisHealthy...)` guard; the limiter function is declared
+braced `if (!isRedisHealthy())` guard; the limiter function is declared
 exactly once, at file top level (a nested same-name decoy rejects); every
 reference to recordSuccess is the import or a placed direct call
 (`recordSuccess?.()`, `(recordSuccess)()` or an alias rejects); and
@@ -247,16 +247,25 @@ def race_op_end(san, orig, lo, tbc, op, fbo):
     return None
 
 
+def unhealthy_cond(cond):
+    """`cond` (the text inside the if parens) is exactly `!isRedisHealthy()`: whitespace between tokens and
+    redundant parentheses allowed; the positive test, `||`/`&&`, a wrapping call, `?.()` and a split or
+    control-character-joined identifier are not (B39, chela#1132)."""
+    w = "[ \\t\\r\\n]*"
+    m = re.fullmatch(w + "((?:\\(" + w + ")*)!" + w + "((?:\\(" + w + ")*)isRedisHealthy" + w + "\\(" + w + "\\)((?:" + w + "\\))*)" + w, cond)
+    return bool(m) and m.group(1).count("(") + m.group(2).count("(") == m.group(3).count(")")
+
+
 def pre_op_exits_guarded(san, fbo, op):
     """Every return/throw between the function start and the op sits inside the
-    braced body of an `if (...isRedisHealthy...)` guard — no other early exit
+    braced body of an `if (!isRedisHealthy())` guard — no other early exit
     (bare, brace-less conditional, ASI `return\n;`) can skip the op."""
     lo = fbo + 1
     spans = []
     for m in re.finditer(r"\bif\s*\(", san[lo:op]):
         co = lo + m.end() - 1
         cc = balanced_span(san, co, "(", ")")
-        if cc == -1 or "isRedisHealthy" not in san[co:cc]:
+        if cc == -1 or not unhealthy_cond(san[co + 1:cc]):
             continue
         bm = re.match(r"\s*\{", san[cc + 1:])
         if bm:

@@ -269,6 +269,54 @@ Audit of the exit code 4 (B31, chela#1070): no caller in `ci/`, `.github/`, `scr
 in the repo. A script outside the repo that treated non-zero as failure sees 4 for a warned report: check
 the code (`4` = printed with warnings) rather than non-zero.
 
+Re-audit (B36, chela#1127): a grep of `bench/`, `scripts/`, `ci/` and `.github/` for `report.py` / `bench.report` finds
+no caller that runs it or reads its exit code. The only hits are prose and comments (this README, `run.py`,
+`scope_exempt.py`, `fixture_version.py`, the tests, and a docstring of `results/2026-11-01/phase1_merge_infra_reruns.py`).
+Nothing is broken, so the exit codes are unchanged. A future CI step must test for `4` (warned report) explicitly.
+
+B36 (chela#1127): after the harness has been waited for, `run.py` sends SIGKILL to its process group (`reap_group`; the
+harness is started with `start_new_session=True`, so the group id is its pid), before the tree is hashed, so a child
+left in that group cannot keep writing into the workdir after the hash. It then polls signal 0 on the group for up to
+2 s until the group is gone; a group whose remaining members are all zombies (state `Z` in `/proc/<pid>/stat`, where
+`/proc` exists) counts as dead. It refuses a pid <= 1 and our own group and never crashes. The timeout and stall kills
+in the poll loop go through the same guard. Records:
+
+- `killpg_reaped: true` (information only): SIGKILL reached live members, so the harness did leave a child behind.
+- `killpg_error` (weakens the run): killpg failed (EPERM or another OSError) or the group was still alive after the
+  wait (`group still alive after SIGKILL`). A child may still be writing, so the run is not a clean measurement.
+  `report.py` lists both keys in a `Reap notes` section next to `Stderr notes`.
+
+Residual risks, stated plainly. A child that left the group (`setsid`) is out of reach of killpg. For that,
+`run.py` hashes the tree a second time right before verify starts and compares it with the scope-check hash: a
+difference sets `tree_changed_after_hash` (up to 10 sanitised paths; `tree_changed_after_hash_count` holds the total)
+and weakens the run. Escapees are detected only up to the start of verify; a write after that point is not seen. Under
+bwrap, `--unshare-pid --die-with-parent` gives extra protection: the sandbox's pid namespace ends every process in it
+when the sandbox exits. Also, if every group member is gone the pid could in theory be reused by an unrelated group
+leader between `wait()` and `killpg`; the window is microseconds and the group id of a live harness cannot be
+reused while any member lives.
+
+Tests: `test_b36.py` starts a real detached grandchild (`sleep 30 &`) and proves it is gone, runs the real sandbox
+(`NO_SANDBOX=False`, the real `tree_hashes` as a spy) on a tiny tree, and runs a sandboxed `sleep &` to check that
+no process with its command line survives the run (an end-state check: bwrap's own pid namespace also ends it, so the
+test cannot tell the two mechanisms apart, and the pid file is useless since the namespace hides host pids). Those two
+tests need a working bwrap. Without one they skip with the first 200 characters of the probe's stderr as the reason;
+`BENCH_REQUIRE_BWRAP=1` turns that skip into a failure, so a campaign host cannot lose them silently. Colima VM run:
+`colima ssh -- bash -c 'cd <repo> && BENCH_REQUIRE_BWRAP=1 python3 -m pytest bench -q -p no:cacheprovider'`.
+
+B36 (chela#1122): a `verify_script` whose script closes the saved stdout copy loses the `VERDICT:` marker. The wrapper now
+prints `VERDICT-FALLBACK: accept|reject` on stderr in that case. Trust level: none. stderr is shared with the script and
+every process it starts, so anyone can print that line. A run whose only marker is the fallback stays `VERIFY_ERROR`
+(never a PASS, never a quiet reject); `verify_detail` (control and bidi characters stripped) gains `unauthenticated fallback marker on stderr: <word> (not
+trusted)`, or `... disagrees with the exit code` when the word and the exit code differ, for a human reader. The AST
+verifier cli has no saved fd (it prints the marker once, directly) and gets no fallback. The AST verifiers also read a
+brace-less gate (`if (!isRedisHealthy()) return ...;`) in s3 and b4, and a b4 `Promise.race` wrapped in a guard or a helper
+is a conservative reject (the eval must be an unconditional direct statement of the try body).
+
+B39 (chela#1132): the s3 and b4 guard condition must be exactly the negated health check `!isRedisHealthy()` in BOTH the
+regex and the AST verifiers (whitespace and redundant parentheses allowed). The positive test, `|| x`, `&& x`, a wrapping
+call (`foo(isRedisHealthy())`), `!!`, `?.()` and an argument are rejected: the task requires failing open on every outage,
+so even `!isRedisHealthy() && x` (open only when `x` holds) is wrong.
+
 `report.py` also prints "Auth write-back and codex usage (information only)" when a counted run has
 `auth_writeback` or `codex_usage`: per arm, how many runs wrote the refreshed login back
 (`written` / `unchanged` / `rejected` / none) and the sum of the `turn.completed` usage of the runs that

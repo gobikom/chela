@@ -1,6 +1,8 @@
 """B34 tests (chela#1123): the harness's stderr is captured apart from stdout. Fake data only, no
 model, no network, no real harness. Run in the Colima VM: python3 -m pytest bench/test_b34.py"""
 import json
+import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -181,12 +183,22 @@ def test_timeout_still_kills_and_records_stderr(tmp_path, monkeypatch, ctx):
     assert r["stderr_lines"] == 2 and r["stderr_warning_lines"] == 1
 
 
-def test_a_background_child_holding_stderr_does_not_hang_the_run(tmp_path, monkeypatch, ctx):
+def test_an_escaped_child_holding_stderr_does_not_hang_the_run(tmp_path, monkeypatch, ctx):
+    pidfile = tmp_path / "escaped.pid"
     t0 = time.time()
-    r = _go(tmp_path, monkeypatch, ctx,
-            f"printf '%s\\n' '{END}'; echo 'warning: early' >&2; sleep 12 & exit 0")
-    assert time.time() - t0 < 10
-    assert r["stderr_lines"] == 1 and r["stderr_incomplete"] is True
+    try:
+        # B36: killpg ends a child left in the harness's group, so only one that escaped it (its own
+        # session) can still hold the pipe when the join ends
+        r = _go(tmp_path, monkeypatch, ctx,
+                f"printf '%s\\n' '{END}'; echo 'warning: early' >&2; "
+                f"python3 -c 'import os,time; os.setsid(); time.sleep(12)' & echo $! > {pidfile}; exit 0")
+        assert time.time() - t0 < 10
+        assert r["stderr_lines"] == 1 and r["stderr_incomplete"] is True
+    finally:
+        try:
+            os.kill(int(pidfile.read_text()), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
     r = _go(tmp_path, monkeypatch, ctx, f"printf '%s\\n' '{END}'; echo 'x' >&2")
     assert "stderr_incomplete" not in r
 

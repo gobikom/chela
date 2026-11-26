@@ -5,7 +5,7 @@ Graded by run.py since B26 (task key `verify_ast: s3`); bench/verify/check_s3.py
   sanitize / balanced_span / func_body   -> the tree: a comment, a string, a regex literal, a template
         interpolation or a brace in a return type is one node, so none can end a scope early (rows 3, 4)
   unhealthy branch `if (...isRedisHealthy`    -> a direct statement of evaluate() whose condition is
-        exactly `!isRedisHealthy()` (the regex accepted the un-negated test and any text around it)
+        exactly `!isRedisHealthy()` (B39: the regex now requires the same exact test)
   catch branch (first `catch` in the text)    -> the one direct `try` statement's handler; its finalizer
         must hold no return / throw (a `finally { return closed }` overrides the catch)
   blank_dead_ifs                              -> only a literal `if (false)` is dead (`|| false` is not)
@@ -26,8 +26,8 @@ B24 review round 1 (PR #1097) added, each with its own negative probes in cases.
   isRedisHealthy identity     -> _ts.import_issues(): a plain, non-type, un-aliased import from '../config/redis.js' (F5)
   callers of evaluate()       -> check_callers(): at least the fixture's two call sites, each `const d = await evaluate(..)`,
         the decision read only as `!d.allowed` in an `if` or passed to the outcome helpers (F7)
-A brace-less gate (`if (!isRedisHealthy()) return ...;`) is a conservative reject: only a block's statements are checked
-(PR #1097 S1, deferred).
+A brace-less gate (`if (!isRedisHealthy()) return ...;`) is read as a one-statement branch and held to the same
+rules as a braced one (B36, chela#1122).
 A rule that cannot be shown on the tree rejects (never accepts), with the reason in `detail`.
 """
 from dataclasses import dataclass, field
@@ -310,17 +310,8 @@ def branch_fails_open(stmts, pr, depth=0):
 
 
 def is_unhealthy_test(node):
-    """The if condition is exactly `!isRedisHealthy()`: negated, no argument, a plain call."""
-    c = _ts.unparen(node.child_by_field_name("condition"))
-    if c is None or c.type != "unary_expression" or c.child_by_field_name("operator") is None \
-            or _ts.text(c.child_by_field_name("operator")) != "!":
-        return False
-    call = _ts.unparen(c.child_by_field_name("argument"))
-    if call is None or call.type != "call_expression" or _ts.is_optional(call):
-        return False
-    fn, args = call.child_by_field_name("function"), call.child_by_field_name("arguments")
-    return (fn is not None and fn.type == "identifier" and _ts.text(fn) == HEALTH_FN
-            and args is not None and not _ts.kids(args))
+    """The if condition is exactly `!isRedisHealthy()` (shared with b4's guard test)."""
+    return check_b4.health_test(node.child_by_field_name("condition"))
 
 
 def same(a, b):
@@ -636,7 +627,11 @@ def match(pr):
             pr.notes.append(f"unprovable statement outside the gate and the try: {st.type}")
             return ()
     cons = gate.child_by_field_name("consequence")
-    if cons is None or cons.type != "statement_block" or not branch_fails_open(_stmts(cons), pr):
+    if cons is None:
+        pr.notes.append("the gate `if` has no consequence")
+        return ()
+    # a brace-less gate (`if (!isRedisHealthy()) return ...;`) has the one statement as its consequence (B36, #1122)
+    if not branch_fails_open(_stmts(cons) if cons.type == "statement_block" else [cons], pr):
         return ()
     stmt = stmts[t]
     fin = stmt.child_by_field_name("finalizer")

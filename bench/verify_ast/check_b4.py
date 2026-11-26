@@ -9,7 +9,7 @@ Side by side with bench/verify/check_b4.py (regex); nothing is wired to run.py. 
   func_body (declared once, top level)    -> _ts.bindings: exactly one binding of the limiter's name in
         the file, a function declaration whose scope is the program
   pre_op_exits_guarded                    -> guarded(): every return/throw before the op is inside the
-        consequence block of an `if` that tests isRedisHealthy
+        consequence (block or brace-less statement) of an `if (!isRedisHealthy())` (exactly the negated test)
   awaited_op_end / race_op_end            -> op_statement(): `[x =] await <eval>` or
         `[x =] await Promise.race([<eval>, T])` as a direct statement of a top-level try body, with
         `.finally(<function literal>)` links allowed on the race (row 1) and nothing else chained
@@ -86,17 +86,22 @@ def eval_calls(fn):
 
 
 def health_test(cond):
-    """The condition holds a plain, non-optional `isRedisHealthy()` call (`isRedisHealthy?.()` is not one)."""
-    for n in parse.walk(cond):
-        if n.type == "call_expression":
-            f = n.child_by_field_name("function")
-            if f is not None and f.type == "identifier" and _ts.text(f) == HEALTH_FN and not _ts.is_optional(n):
-                return True
-    return False
+    """The condition is exactly the negated health check `!isRedisHealthy()`: no argument, a plain call, redundant
+    parentheses allowed. The positive test, `||`/`&&` chains, a wrapping call and `isRedisHealthy?.()` all fail (B39)."""
+    c = _ts.unparen(cond)
+    if c is None or c.type != "unary_expression" or c.child_by_field_name("operator") is None \
+            or _ts.text(c.child_by_field_name("operator")) != "!":
+        return False
+    call = _ts.unparen(c.child_by_field_name("argument"))
+    if call is None or call.type != "call_expression" or _ts.is_optional(call):
+        return False
+    fn, args = call.child_by_field_name("function"), call.child_by_field_name("arguments")
+    return (fn is not None and fn.type == "identifier" and _ts.text(fn) == HEALTH_FN
+            and args is not None and not _ts.kids(args))
 
 
 def guarded(fn_body, op):
-    """Every return/throw before the op sits in the consequence block of an `if` testing isRedisHealthy."""
+    """Every return/throw before the op sits in the consequence of an `if (!isRedisHealthy())`."""
     for n in parse.walk(fn_body):
         if n.type not in JUMPS or n.start_byte >= op.start_byte:
             continue
@@ -106,8 +111,8 @@ def guarded(fn_body, op):
                 break
             if a.type == "if_statement":
                 cons, cond = a.child_by_field_name("consequence"), a.child_by_field_name("condition")
-                if cons is not None and cons.type == "statement_block" and _ts.contains(cons, n) \
-                        and cond is not None and health_test(cond):
+                # the consequence may be a block or, brace-less, the jump statement itself (B36, chela#1122)
+                if cons is not None and _ts.contains(cons, n) and cond is not None and health_test(cond):
                     ok = True
                     break
         if not ok:
@@ -310,7 +315,7 @@ def valid_reports(fn, pr):
         pr.notes.append("the eval is called through an optional chain (`redisClient?.eval`, `eval?.()`)")
         return []
     if not guarded(body, ops[0]):
-        pr.notes.append("an unguarded return/throw before the eval (or the guard is not a plain `isRedisHealthy()` test)")
+        pr.notes.append("an unguarded return/throw before the eval (or the guard is not exactly `!isRedisHealthy()`)")
         return []
     found = op_statement(body, ops[0], pr)
     if found is None:
