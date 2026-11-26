@@ -281,6 +281,14 @@ fn close_inherited_fds() -> std::io::Result<()> {
 fn close_inherited_fds() {}
 
 fn main() -> ProcessExitCode {
+    let code = run_main();
+    // chela#1120: a credential warning no stream carried (a fallback candidate that never
+    // ran, a failed login) still reaches the user before exit.
+    chela_providers::codex_auth::flush_pending_warnings_to_stderr();
+    code
+}
+
+fn run_main() -> ProcessExitCode {
     #[cfg(not(target_os = "macos"))]
     close_inherited_fds();
     #[cfg(target_os = "macos")]
@@ -1689,10 +1697,15 @@ fn run_login_codex_command() -> Result<(), ExitCode> {
         }
     };
 
-    chela_providers::codex_auth_store::save_for_profile("default", &auth).map_err(|error| {
-        eprintln!("chela: could not save codex auth: {error}");
-        ExitCode::Internal
-    })?;
+    // chela#1120: no turn observer here, so the queued warn-once lines go to stderr (the
+    // failure paths are covered by the flush at process exit in `main`).
+    chela_providers::codex_auth::flush_pending_warnings_to_stderr();
+    chela_providers::codex_auth_store::save_login_for_profile("default", &auth).map_err(
+        |error| {
+            eprintln!("chela: could not save codex auth: {error}");
+            ExitCode::Internal
+        },
+    )?;
     println!("Codex login successful.");
     Ok(())
 }

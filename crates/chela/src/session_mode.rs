@@ -558,6 +558,7 @@ fn detach_bootstrap(
     drop(write_end);
     write_status_best_effort(dir, SessionStatus::Running);
     let code = run_framed_loop(options, key, &signals, token, home, true);
+    chela_providers::codex_auth::flush_pending_warnings_to_stderr();
     std::process::exit(code.code());
 }
 

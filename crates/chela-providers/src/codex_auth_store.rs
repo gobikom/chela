@@ -190,6 +190,135 @@ pub fn clear_for_profile(profile: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// chela#1120: a lock lasting longer than this is a crashed holder's; it is taken over.
+const LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a writer waits for the lock before going on without it. The sections it guards
+/// are one small file read and write, so a live holder lets go in milliseconds; the wait is
+/// short because the callers are async and this poll is a blocking sleep (a worker is held
+/// at most this long, and only when a holder crashed or stalled).
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Held for the read-compare-write of one profile. Holds a unique token, and removes the
+/// lock file on drop only while the file still carries it.
+struct ProfileLock {
+    path: Option<PathBuf>,
+    token: String,
+}
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            if std::fs::read_to_string(&path).is_ok_and(|held| held == self.token) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// A token unique to this acquisition: process id, clock and a per-process counter.
+fn lock_token() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{nanos}-{n}", std::process::id())
+}
+
+fn lock_age(path: &Path) -> Option<std::time::Duration> {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()?
+        .elapsed()
+        .ok()
+}
+
+/// Takes the lock file at `path` (0600, holding our token), waiting up to `wait`. A lock older
+/// than `stale` is taken over by renaming it to a unique sibling: only one renamer wins. If
+/// the renamed file turns out fresh (a live holder took the path in between), it is put back.
+fn acquire_lock(
+    path: &Path,
+    stale: std::time::Duration,
+    wait: std::time::Duration,
+) -> Result<ProfileLock, String> {
+    use std::io::Write;
+    let token = lock_token();
+    let started = std::time::Instant::now();
+    loop {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(path) {
+            Ok(mut file) => {
+                if file.write_all(token.as_bytes()).is_err() {
+                    let _ = std::fs::remove_file(path);
+                    return Err("the lock token could not be written".to_string());
+                }
+                return Ok(ProfileLock {
+                    path: Some(path.to_path_buf()),
+                    token,
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if lock_age(path).is_some_and(|age| age > stale) {
+                    let aside = path.with_extension(format!("taken-{token}"));
+                    if std::fs::rename(path, &aside).is_ok() {
+                        if !lock_age(&aside).is_some_and(|age| age > stale) {
+                            let _ = std::fs::hard_link(&aside, path);
+                        }
+                        let _ = std::fs::remove_file(&aside);
+                    }
+                } else if started.elapsed() > wait {
+                    return Err("the wait for another holder expired".to_string());
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            Err(error) => {
+                return Err(format!(
+                    "the lock file could not be created: {:?}",
+                    error.kind()
+                ))
+            }
+        }
+    }
+}
+
+/// chela#1120: serialises the compare-and-clear / compare-and-save of `profile` across
+/// threads and processes, so a rotation landing between the read and the write is not lost.
+/// Best effort: when the lock cannot be taken the caller proceeds unlocked, as before, rather
+/// than failing a refresh, and one warn-once line names the reason and the profile.
+fn lock_profile(profile: &str) -> ProfileLock {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let reason = match profile_path(profile) {
+        Ok(path) => match acquire_lock(&path.with_extension("lock"), LOCK_STALE, LOCK_WAIT) {
+            Ok(lock) => return lock,
+            Err(reason) => reason,
+        },
+        Err(_) => "the profile path could not be resolved".to_string(),
+    };
+    crate::codex_auth::warn_once(
+        &WARNED,
+        &format!(
+            "codex credential profile `{profile}` was not locked ({reason}); continuing \
+             unlocked, so a concurrent refresh could overwrite it"
+        ),
+    );
+    ProfileLock {
+        path: None,
+        token: String::new(),
+    }
+}
+
+/// Saves a freshly logged-in credential under the profile lock, so it cannot interleave with
+/// a refresh's compare-and-save.
+pub fn save_login_for_profile(profile: &str, auth: &CodexAuth) -> Result<(), ApiError> {
+    let _lock = lock_profile(profile);
+    save_for_profile(profile, auth)
+}
+
 /// Compare-and-clear (chela#1088): re-reads the store and removes it only while it still
 /// holds `sent`, the refresh token that was just rejected. A different non-empty token means
 /// another process rotated it: the file is left alone and the fresh credential is returned.
@@ -205,6 +334,7 @@ fn clear_if_unchanged_with(
     sent: &str,
     clear: impl FnOnce(&str) -> Result<(), ApiError>,
 ) -> Result<Option<CodexAuth>, ApiError> {
+    let _lock = lock_profile(profile);
     match load_for_profile(profile) {
         Err(error) => Err(ApiError::Auth(format!(
             "the refresh token was rejected (401) and the stored credential could not be \
@@ -229,6 +359,7 @@ fn clear_if_unchanged_with(
 /// Persists a refreshed credential unless the store was rotated by another process since
 /// `sent` was read, so a kept or older credential never overwrites a newer one.
 fn save_refreshed(profile: &str, sent: &str, auth: &CodexAuth) -> Result<(), ApiError> {
+    let _lock = lock_profile(profile);
     if let Some(stored) = load_for_profile(profile)? {
         if stored.refresh_token != sent {
             return Ok(());
@@ -957,6 +1088,134 @@ mod tests {
             load_for_profile("same").unwrap().unwrap().refresh_token,
             "network-rt"
         );
+    }
+
+    /// chela#1120: a writer that lands between the clear's read and its delete is not lost.
+    /// The hook plays that other process: it starts a `save_refreshed` of a newer credential
+    /// and gives it time to run mid-clear. The lock makes the save wait for the clear, so
+    /// the newer credential is written after it and survives; unlocked, the save would land
+    /// first and the delete would remove it.
+    #[test]
+    fn a_save_racing_a_clear_is_not_lost() {
+        let _guard = crate::test_env_lock();
+        let _home = ChelaHome::new("chela-codex-race");
+        stage_profile("race", "fake-old-rt");
+        let mut newer = fake_auth();
+        newer.refresh_token = "newer-rt".to_string();
+        let mut writer = None;
+        let cleared = clear_if_unchanged_with("race", "fake-old-rt", |profile| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let newer = newer.clone();
+            writer = Some(std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                save_refreshed("race", "fake-old-rt", &newer).unwrap();
+            }));
+            started_rx.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            clear_for_profile(profile)
+        })
+        .expect("clear");
+        assert!(cleared.is_none());
+        writer.unwrap().join().unwrap();
+        assert_eq!(
+            load_for_profile("race").unwrap().map(|a| a.refresh_token),
+            Some("newer-rt".to_string()),
+            "the racing save survived the clear"
+        );
+    }
+
+    /// chela#1120: concurrent compare-and-saves leave a whole credential and no lock behind.
+    /// Which writer wins is not pinned: the invariant is that the file is never torn.
+    #[test]
+    fn concurrent_saves_leave_one_coherent_credential() {
+        let _guard = crate::test_env_lock();
+        let _home = ChelaHome::new("chela-codex-race-saves");
+        stage_profile("many", "fake-old-rt");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut auth = fake_auth();
+                    auth.refresh_token = format!("rt-{i}");
+                    barrier.wait();
+                    save_refreshed("many", "fake-old-rt", &auth).unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let stored = load_for_profile("many").unwrap().unwrap();
+        assert!(stored.refresh_token.starts_with("rt-"), "{stored:?}");
+        assert!(!profile_path("many")
+            .unwrap()
+            .with_extension("lock")
+            .exists());
+    }
+
+    fn lock_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("chela-{name}-{}", lock_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// chela#1120: a lock taken over from us is not deleted by our drop.
+    #[test]
+    fn dropping_a_lock_does_not_delete_one_it_does_not_own() {
+        let dir = lock_test_dir("lock-own");
+        let path = dir.join("p.lock");
+        let wait = std::time::Duration::from_millis(50);
+        let ours = acquire_lock(&path, LOCK_STALE, wait).expect("take");
+        std::fs::write(&path, "another-holder-token").unwrap();
+        drop(ours);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "another-holder-token"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// chela#1120: two takers of one stale lock leave exactly one holder; the loser waits out
+    /// its (shorter than stale) wait against the winner's fresh lock and is refused.
+    #[test]
+    fn two_takers_of_one_stale_lock_leave_one_holder() {
+        let dir = lock_test_dir("lock-stale");
+        let path = dir.join("p.lock");
+        std::fs::write(&path, "crashed-holder").unwrap();
+        let stale = std::time::Duration::from_millis(200);
+        std::thread::sleep(stale + std::time::Duration::from_millis(50));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let (barrier, path) = (barrier.clone(), path.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let got = acquire_lock(&path, stale, std::time::Duration::from_millis(60));
+                    // Hold the guard until the other taker has finished.
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    got.is_ok()
+                })
+            })
+            .collect();
+        let holders = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|held| *held)
+            .count();
+        assert_eq!(holders, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// chela#1120: a lock that cannot be created says why, without leaking the path.
+    #[test]
+    fn an_unusable_lock_directory_reports_a_reason_without_the_path() {
+        let missing = std::env::temp_dir().join(format!("chela-nolock-{}/p.lock", lock_token()));
+        let error = acquire_lock(&missing, LOCK_STALE, LOCK_WAIT)
+            .err()
+            .expect("no dir");
+        assert!(error.contains("could not be created"), "{error}");
+        assert!(!error.contains("chela-nolock"), "{error}");
     }
 
     #[test]

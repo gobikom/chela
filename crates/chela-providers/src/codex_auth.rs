@@ -32,14 +32,83 @@ pub(crate) fn parse_expires_in(json: &serde_json::Value) -> Option<i64> {
     (1..=MAX_EXPIRES_IN_SECS).contains(&secs).then_some(secs)
 }
 
-/// Emits `message` to stderr the first time `flag` is set, and says whether it did, so a
-/// condition that repeats on every refresh warns once per process.
-pub(crate) fn warn_once(flag: &std::sync::atomic::AtomicBool, message: &str) -> bool {
+/// The queued lines and how many were dropped at the cap.
+type WarnQueue = std::sync::Mutex<(Vec<String>, usize)>;
+
+/// chela#1120: warn-once lines waiting to be delivered. Producers (token refresh, login,
+/// the profile lock) run with no turn observer in reach, so they queue here. The codex
+/// runtime client prepends the queue to its next stream as in-band `ProviderWarning`
+/// events (reaching stream-json); where no stream will run (login, a failed stream, process
+/// exit) [`flush_pending_warnings_to_stderr`] writes it, so a queued line never vanishes.
+static PENDING_WARNINGS: WarnQueue = std::sync::Mutex::new((Vec::new(), 0));
+/// Cap on queued lines: each producer is warn-once, so this only guards a future producer.
+const MAX_PENDING_WARNINGS: usize = 16;
+
+fn lock_queue(queue: &WarnQueue) -> std::sync::MutexGuard<'_, (Vec<String>, usize)> {
+    queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Queues `message` into `queue` the first time `flag` is set, and says whether it did, so a
+/// condition that repeats on every refresh warns once per process. Past the cap lines are
+/// counted, and [`take_from`] reports the count.
+pub(crate) fn warn_once_into(
+    flag: &std::sync::atomic::AtomicBool,
+    queue: &WarnQueue,
+    message: &str,
+) -> bool {
     let first = !flag.swap(true, std::sync::atomic::Ordering::Relaxed);
     if first {
-        eprintln!("[chela] WARNING: {message}");
+        let mut queue = lock_queue(queue);
+        if queue.0.len() < MAX_PENDING_WARNINGS {
+            queue.0.push(message.to_string());
+        } else {
+            queue.1 += 1;
+        }
     }
     first
+}
+
+/// Drains `queue`, ending with one "N more warnings suppressed" line when the cap dropped any.
+pub(crate) fn take_from(queue: &WarnQueue) -> Vec<String> {
+    let (mut lines, dropped) = std::mem::take(&mut *lock_queue(queue));
+    if dropped > 0 {
+        lines.push(format!("{dropped} more warnings suppressed"));
+    }
+    lines
+}
+
+/// [`warn_once_into`] on the process-wide queue. Never writes stderr itself.
+pub(crate) fn warn_once(flag: &std::sync::atomic::AtomicBool, message: &str) -> bool {
+    warn_once_into(flag, &PENDING_WARNINGS, message)
+}
+
+/// Drains the queued warn-once lines (see [`warn_once`]).
+pub fn take_pending_warnings() -> Vec<String> {
+    take_from(&PENDING_WARNINGS)
+}
+
+/// Writes and drains `queue` to `out`, best effort.
+pub(crate) fn flush_queue_to(queue: &WarnQueue, out: &mut impl std::io::Write) {
+    for message in take_from(queue) {
+        let _lost = chela_kernel::compact::write_warning_best_effort(
+            out,
+            &chela_kernel::compact::provider_warning_stderr_line(&message),
+        );
+    }
+}
+
+/// Best-effort stderr fallback for callers with no event path: the login command (success
+/// and failure), a stream that fails, and the process exit.
+pub fn flush_pending_warnings_to_stderr() {
+    flush_queue_to(&PENDING_WARNINGS, &mut std::io::stderr());
+}
+
+/// Test hook: empties the process-wide queue.
+#[cfg(test)]
+pub(crate) fn reset_pending_warnings() {
+    *lock_queue(&PENDING_WARNINGS) = (Vec::new(), 0);
 }
 
 /// Unix expiry for a token response: `expires_in` when usable, else the access token's own
@@ -155,6 +224,59 @@ impl CodexAuth {
 #[cfg(test)]
 mod tests {
     use super::CodexAuth;
+
+    fn queue() -> super::WarnQueue {
+        std::sync::Mutex::new((Vec::new(), 0))
+    }
+
+    /// chela#1120: a warning is queued once per flag for the in-band path.
+    #[test]
+    fn warn_once_queues_a_single_line() {
+        let (flag, queue) = (std::sync::atomic::AtomicBool::new(false), queue());
+        assert!(super::warn_once_into(&flag, &queue, "fake warning"));
+        assert!(!super::warn_once_into(&flag, &queue, "fake warning"));
+        assert_eq!(super::take_from(&queue), vec!["fake warning".to_string()]);
+    }
+
+    /// chela#1120: the stderr fallback (login failure, failed stream, process exit) writes
+    /// the line, redacted, and leaves the queue empty: nothing is left to vanish.
+    #[test]
+    fn the_fallback_flush_writes_and_empties_the_queue() {
+        let (flag, queue) = (std::sync::atomic::AtomicBool::new(false), queue());
+        let token = format!("ghp_{}", "a".repeat(36));
+        super::warn_once_into(&flag, &queue, &format!("lock trouble {token}"));
+        let mut out = Vec::new();
+        super::flush_queue_to(&queue, &mut out);
+        let written = String::from_utf8(out).unwrap();
+        assert!(written.contains("lock trouble"), "{written}");
+        assert!(!written.contains(&token), "{written}");
+        assert!(super::take_from(&queue).is_empty());
+    }
+
+    /// chela#1120: past the cap the queue says how many lines it dropped.
+    #[test]
+    fn the_cap_reports_a_suppressed_count() {
+        let queue = queue();
+        for i in 0..super::MAX_PENDING_WARNINGS + 3 {
+            let flag = std::sync::atomic::AtomicBool::new(false);
+            super::warn_once_into(&flag, &queue, &format!("fake warning {i}"));
+        }
+        let lines = super::take_from(&queue);
+        assert_eq!(lines.len(), super::MAX_PENDING_WARNINGS + 1);
+        assert_eq!(lines.last().unwrap(), "3 more warnings suppressed");
+    }
+
+    /// chela#1120: the process-wide queue is reset by the test hook and drained by the flush.
+    #[test]
+    fn the_process_queue_is_drained_by_the_flush() {
+        super::reset_pending_warnings();
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        assert!(super::warn_once(&flag, "fake process warning"));
+        super::flush_queue_to(&super::PENDING_WARNINGS, &mut Vec::new());
+        assert!(!super::take_pending_warnings()
+            .iter()
+            .any(|line| line == "fake process warning"));
+    }
 
     fn now() -> i64 {
         std::time::SystemTime::now()

@@ -4428,22 +4428,44 @@ impl ApiClient for ChatGptCodexRuntimeClient {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         let responses_request = self.build_request(&request);
 
+        // chela#1120: a failed stream has no events to carry the credential warnings, so
+        // they go to stderr here rather than waiting in the queue.
+        let flush =
+            |_: &RuntimeError| chela_providers::codex_auth::flush_pending_warnings_to_stderr();
         let streamed = block_on_counted(
             &self.runtime,
             &mut self.failed_calls,
             self.client.stream(&responses_request),
-        )?;
-        let (mut events, provider_finished) =
-            count_failed_call(&mut self.failed_calls, streamed).map_err(map_provider_error)?;
+        )
+        .inspect_err(flush)?;
+        let (mut events, provider_finished) = count_failed_call(&mut self.failed_calls, streamed)
+            .map_err(map_provider_error)
+            .inspect_err(flush)?;
 
         // chela#1062: through the in-band provider warning, so the turn observer is the one
         // writer (redacted, once, and in the JSON event stream too), not a raw stderr write.
         warn_if_unfinished(&mut events, provider_finished);
+        prepend_codex_auth_warnings(&mut events);
 
         Ok(StreamOutcome {
             events,
             provider_finished,
         })
+    }
+}
+
+/// chela#1120: the credential refresh's warn-once lines (expiry, account id) ride in-band on
+/// the next stream, ahead of its own events, so they reach the observer and stream-json.
+fn prepend_codex_auth_warnings(events: &mut Vec<AssistantEvent>) {
+    prepend_warnings(events, chela_providers::codex_auth::take_pending_warnings());
+}
+
+fn prepend_warnings(events: &mut Vec<AssistantEvent>, warnings: Vec<String>) {
+    if !warnings.is_empty() {
+        events.splice(
+            0..0,
+            warnings.into_iter().map(AssistantEvent::ProviderWarning),
+        );
     }
 }
 
@@ -4482,6 +4504,20 @@ mod unfinished_warning_tests {
             [AssistantEvent::ProviderWarning(m)]
                 if m.contains("without finish_reason") && m.contains("may be truncated")
         ));
+    }
+
+    /// chela#1120: queued credential warnings lead the stream's events, in-band.
+    #[test]
+    fn codex_auth_warnings_are_prepended_in_band() {
+        let mut events = vec![AssistantEvent::TextDelta("hi".to_string())];
+        prepend_warnings(&mut events, vec!["fake warning".to_string()]);
+        assert!(matches!(
+            events.as_slice(),
+            [AssistantEvent::ProviderWarning(w), AssistantEvent::TextDelta(_)] if w == "fake warning"
+        ));
+        let mut none = vec![AssistantEvent::TextDelta("hi".to_string())];
+        prepend_warnings(&mut none, Vec::new());
+        assert_eq!(none.len(), 1);
     }
 
     #[test]

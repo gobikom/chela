@@ -102,6 +102,9 @@ pub async fn start_device_flow() -> Result<
     Ok((info, poll))
 }
 
+/// chela#1120: consecutive 5xx poll answers tolerated before the login fails naming the status.
+const MAX_CONSECUTIVE_5XX: u32 = 5;
+
 /// A poll failure that only means "try again": a timeout or a connect error.
 fn poll_error_is_transient(error: &reqwest::Error) -> bool {
     error.is_timeout() || error.is_connect()
@@ -147,6 +150,7 @@ async fn poll_for_auth_at(
     let deadline = std::time::Instant::now() + timeout;
     // chela#1110: the last "try again" answer, named in the timeout error.
     let mut last_transient: Option<String> = None;
+    let mut consecutive_5xx = 0_u32;
 
     let mut wait = std::time::Duration::from_secs(interval);
 
@@ -178,6 +182,7 @@ async fn poll_for_auth_at(
         let response = match response {
             Ok(response) => response,
             Err(error) if poll_error_is_transient(&error) => {
+                consecutive_5xx = 0;
                 last_transient = Some(error.without_url().to_string());
                 continue;
             }
@@ -185,6 +190,22 @@ async fn poll_for_auth_at(
         };
 
         let status = response.status();
+        // chela#1120: 5xx is transient (a bounded run of them is waited out); any other
+        // answer ends the run.
+        if status.is_server_error() {
+            consecutive_5xx += 1;
+            if consecutive_5xx >= MAX_CONSECUTIVE_5XX {
+                // The shared status error: sanitised and redacted body, same classification.
+                return Err(crate::codex_auth::codex_status_error(
+                    response,
+                    &[device_auth_id.as_str(), user_code.as_str()],
+                )
+                .await);
+            }
+            last_transient = Some(format!("HTTP {status}"));
+            continue;
+        }
+        consecutive_5xx = 0;
         if status.is_success() {
             let json: serde_json::Value = response.json().await.map_err(ApiError::Http)?;
             let authorization_code = json
@@ -589,6 +610,89 @@ mod tests {
         assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
     }
 
+    /// chela#1120: a few 5xx answers are waited out; the login still completes.
+    #[test]
+    fn poll_waits_out_a_short_run_of_5xx_answers() {
+        let jwt = jwt_with_claims(serde_json::json!({
+            JWT_CLAIM_NS: { "chatgpt_account_id": "acct-from-jwt" }
+        }));
+        let exchange = serde_json::json!({
+            "access_token": jwt, "refresh_token": "fake-refresh", "expires_in": 600
+        })
+        .to_string();
+        let issuer = serve_script(vec![
+            ("503 Service Unavailable", "{}".to_string()),
+            ("502 Bad Gateway", "{}".to_string()),
+            ("403 Forbidden", "{}".to_string()),
+            ("500 Internal Server Error", "{}".to_string()),
+            (
+                "200 OK",
+                r#"{"authorization_code":"fake-code","code_verifier":"fake-verifier"}"#.to_string(),
+            ),
+            ("200 OK", exchange),
+        ]);
+        let (result, _) = poll_for(&issuer, 5000);
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// chela#1120: the final 5xx error carries the sanitised body (a fake secret in it is
+    /// masked).
+    #[test]
+    fn the_exhausted_5xx_error_keeps_a_sanitised_body() {
+        let token = format!("ghp_{}", "a".repeat(36));
+        let issuer = serve_script(
+            (0..MAX_CONSECUTIVE_5XX)
+                .map(|_| ("502 Bad Gateway", format!("upstream broke {token}")))
+                .collect(),
+        );
+        let message = poll_for(&issuer, 5000)
+            .0
+            .expect_err("exhausted")
+            .to_string();
+        assert!(message.contains("upstream broke"), "{message}");
+        assert!(!message.contains(&token), "{message}");
+    }
+
+    /// chela#1120: "in a row" is true: a 403 between two runs of four 5xx resets the count.
+    #[test]
+    fn a_non_5xx_answer_resets_the_5xx_run() {
+        let jwt = jwt_with_claims(serde_json::json!({
+            JWT_CLAIM_NS: { "chatgpt_account_id": "acct-from-jwt" }
+        }));
+        let exchange = serde_json::json!({
+            "access_token": jwt, "refresh_token": "fake-refresh", "expires_in": 600
+        })
+        .to_string();
+        let mut script = Vec::new();
+        for _ in 0..4 {
+            script.push(("503 Service Unavailable", "{}".to_string()));
+        }
+        script.push(("403 Forbidden", "{}".to_string()));
+        for _ in 0..4 {
+            script.push(("503 Service Unavailable", "{}".to_string()));
+        }
+        script.push((
+            "200 OK",
+            r#"{"authorization_code":"fake-code","code_verifier":"fake-verifier"}"#.to_string(),
+        ));
+        script.push(("200 OK", exchange));
+        let (result, _) = poll_for(&serve_script(script), 5000);
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// chela#1120: a bounded run of consecutive 5xx fails fast, naming the status.
+    #[test]
+    fn poll_fails_after_consecutive_5xx_naming_the_status() {
+        let issuer = serve_repeating(vec!["503 Service Unavailable"]);
+        let (result, elapsed) = poll_for(&issuer, 5000);
+        let error = result.expect_err("persistent 5xx");
+        assert!(error.is_retryable(), "classified like any 5xx: {error:?}");
+        let message = error.to_string();
+        assert!(message.contains("503"), "{message}");
+        assert!(!message.contains("timed out"), "{message}");
+        assert!(elapsed < std::time::Duration::from_secs(4), "{elapsed:?}");
+    }
+
     /// chela#1110 review: a server `interval` of 0 cannot make the poll a hot loop.
     #[test]
     fn the_poll_interval_has_a_floor() {
@@ -599,7 +703,7 @@ mod tests {
     /// chela#1088: a hard error from the poll endpoint (not 403/404) ends the login.
     #[test]
     fn poll_for_auth_stops_on_a_hard_error() {
-        let issuer = serve_script(vec![("500 Internal Server Error", "boom".to_string())]);
+        let issuer = serve_script(vec![("400 Bad Request", "boom".to_string())]);
         let client = login_http_client().expect("client");
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let result = runtime.block_on(poll_for_auth_at(
@@ -614,7 +718,7 @@ mod tests {
             matches!(
                 result,
                 Err(ApiError::Api {
-                    retryable: true,
+                    retryable: false,
                     ..
                 })
             ),
