@@ -607,9 +607,14 @@ impl FallbackApiClient {
                         );
                     }
                     Ok(()) if rejected.is_some() && client.credential_fingerprint() == rejected => {
+                        let login = match provider_name_for_model(&name) {
+                            "codex" => "run `chela login codex`",
+                            "anthropic" => "run `chela login` (or set a fresh ANTHROPIC_API_KEY)",
+                            _ => "refresh the provider credential",
+                        };
                         return Err(RuntimeError::auth_token_expired(format!(
                             "{error} — the reloaded credential is unchanged, so retrying \
-                             cannot help; run `chela login codex`"
+                             cannot help; {login}"
                         )));
                     }
                     Ok(()) => {}
@@ -2237,7 +2242,8 @@ mod tests {
     #[test]
     fn token_expired_with_unchanged_credential_fails_after_first_wait() {
         let sleeper = RecordingSleeper::default();
-        let codex = ScriptedClient::new("codex", vec![expired_err()]).with_credential("fp-a", None);
+        let codex = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![expired_err()])
+            .with_credential("fp-a", None);
         let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone());
         let error = fb.stream(request()).expect_err("cannot recover");
         assert!(
@@ -2253,12 +2259,37 @@ mod tests {
         assert_eq!((codex.attempts(), codex.reloads()), (1, 1));
     }
 
+    /// chela#1110: the remediation names the login that fits the provider, so an Anthropic
+    /// subscription is not told to run the Codex login.
+    #[test]
+    fn unchanged_credential_hint_names_the_providers_own_login() {
+        for (model, wanted, unwanted) in [
+            ("claude-sonnet-5", "run `chela login`", "chela login codex"),
+            (
+                "chatgpt-codex/gpt-5.5",
+                "run `chela login codex`",
+                "run `chela login`",
+            ),
+        ] {
+            let client =
+                ScriptedClient::new(model, vec![expired_err()]).with_credential("fp-a", None);
+            let mut fb = wrapper(vec![client], vec![1], RecordingSleeper::default());
+            let text = fb
+                .stream(request())
+                .expect_err("cannot recover")
+                .to_string();
+            assert!(text.contains(wanted), "{model}: {text}");
+            assert!(!text.contains(unwanted), "{model}: {text}");
+        }
+    }
+
     /// Pin: expired → reload changes → retry → expired → reload unchanged → fail fast.
     #[test]
     fn token_expired_fails_fast_once_a_later_reload_is_unchanged() {
         let sleeper = RecordingSleeper::default();
-        let codex = ScriptedClient::new("codex", vec![expired_err(), expired_err()])
-            .with_credential("fp-a", Some("fp-b"));
+        let codex =
+            ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![expired_err(), expired_err()])
+                .with_credential("fp-a", Some("fp-b"));
         let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone());
         let error = fb.stream(request()).expect_err("cannot recover");
         assert!(
@@ -2297,7 +2328,8 @@ mod tests {
         assert_eq!(codex.attempts(), 4);
 
         let sleeper = RecordingSleeper::default();
-        let codex = ScriptedClient::new("codex", vec![expired_err()]).with_credential("fp-a", None);
+        let codex = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![expired_err()])
+            .with_credential("fp-a", None);
         codex.fail_reload("store unreadable");
         let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone());
         assert!(fb.stream(request()).is_err());
@@ -2312,7 +2344,8 @@ mod tests {
     #[test]
     fn token_expired_honours_backoff_override() {
         let sleeper = RecordingSleeper::default();
-        let codex = ScriptedClient::new("codex", vec![expired_err()]).with_credential("fp-a", None);
+        let codex = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![expired_err()])
+            .with_credential("fp-a", None);
         let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone())
             .with_auth_backoff_override(Some("0,0".to_string()));
         assert!(fb

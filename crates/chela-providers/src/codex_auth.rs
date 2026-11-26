@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::{ApiError, RateLimitInfo};
+
 /// OAuth client id shared by the login flow and the refresh path. Public
 /// ChatGPT desktop app id — the same one the official Codex CLI uses, which
 /// is what lets chela import `~/.codex/auth.json` written by it.
@@ -15,6 +17,99 @@ pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
 /// OAuth issuer for the ChatGPT/Codex device flow and token refresh.
 pub const CODEX_ISSUER: &str = "https://auth.openai.com";
+
+/// chela#1110: expiry assumed when a token response has no usable `expires_in` and the token
+/// carries no `exp` claim. Deliberately short, not the old invented hour: the access token
+/// then gets re-refreshed soon. Failing instead would drop the (possibly rotated) refresh
+/// token that came with the response.
+pub(crate) const MISSING_EXPIRES_IN_SECS: i64 = 300;
+/// An `expires_in` past this is treated as missing (a server bug, not a 30 day token).
+const MAX_EXPIRES_IN_SECS: i64 = 30 * 24 * 3600;
+
+/// `expires_in` as seconds; `None` when missing, not an integer, not positive or absurdly large.
+pub(crate) fn parse_expires_in(json: &serde_json::Value) -> Option<i64> {
+    let secs = json.get("expires_in").and_then(serde_json::Value::as_i64)?;
+    (1..=MAX_EXPIRES_IN_SECS).contains(&secs).then_some(secs)
+}
+
+/// Emits `message` to stderr the first time `flag` is set, and says whether it did, so a
+/// condition that repeats on every refresh warns once per process.
+pub(crate) fn warn_once(flag: &std::sync::atomic::AtomicBool, message: &str) -> bool {
+    let first = !flag.swap(true, std::sync::atomic::Ordering::Relaxed);
+    if first {
+        eprintln!("[chela] WARNING: {message}");
+    }
+    first
+}
+
+/// Unix expiry for a token response: `expires_in` when usable, else the access token's own
+/// `exp` claim, else [`MISSING_EXPIRES_IN_SECS`] from now. Never silent (warned once).
+pub(crate) fn expires_at_from(json: &serde_json::Value, access_token: &str) -> i64 {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    if let Some(secs) = parse_expires_in(json) {
+        return now + secs;
+    }
+    let exp = crate::codex_auth_store::extract_jwt_exp(access_token);
+    warn_once(
+        &WARNED,
+        &format!(
+            "the token response had no usable `expires_in`; using {}",
+            if exp.is_some() {
+                "the token's own exp claim".to_string()
+            } else {
+                format!("{MISSING_EXPIRES_IN_SECS}s, so the token will be refreshed again soon")
+            }
+        ),
+    );
+    exp.unwrap_or(now + MISSING_EXPIRES_IN_SECS)
+}
+
+/// Longest error body kept in an [`ApiError`] (chars), after redaction.
+const MAX_ERROR_BODY_CHARS: usize = 512;
+
+/// `body` with every value in `secrets` and any well-known credential shape redacted, cut to
+/// [`MAX_ERROR_BODY_CHARS`] AFTER redacting so no prefix of a secret survives the cut.
+fn scrub_body(body: &str, secrets: &[&str]) -> String {
+    let named: std::collections::HashMap<String, String> = secrets
+        .iter()
+        .enumerate()
+        .map(|(i, value)| (format!("codex-secret-{i}"), (*value).to_string()))
+        .collect();
+    let redacted = chela_context::redactor::SecretRedactor::new(&named).redact_for_display(body);
+    redacted.chars().take(MAX_ERROR_BODY_CHARS).collect()
+}
+
+/// chela#1110: the `ApiError` for a non-2xx answer from the ChatGPT/Codex auth endpoints. 5xx,
+/// 408 and a non-quota 429 are retryable; a `Retry-After` header is read BEFORE the body
+/// consumes the response, so `is_rate_limited()` callers can honor it. `secrets` are the
+/// credentials this request carried: a server that echoes one back does not get it into the
+/// error text.
+pub(crate) async fn codex_status_error(response: reqwest::Response, secrets: &[&str]) -> ApiError {
+    use reqwest::StatusCode;
+    let status = response.status();
+    let retry_after = crate::error::retry_after_from_headers(response.headers());
+    let body = scrub_body(&crate::error::read_error_body(response).await, secrets);
+    let retryable = status.is_server_error()
+        || status == StatusCode::REQUEST_TIMEOUT
+        || (status == StatusCode::TOO_MANY_REQUESTS
+            && !crate::error::is_quota_or_balance(None, Some(&body), &body));
+    ApiError::Api {
+        status,
+        error_type: None,
+        message: Some(body.clone()),
+        body,
+        retryable,
+        provider: Some("codex".to_string()),
+        rate_limit: Box::new(RateLimitInfo {
+            code: None,
+            retry_after,
+        }),
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CodexAuth {

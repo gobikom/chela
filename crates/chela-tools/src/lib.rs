@@ -3313,6 +3313,12 @@ impl ApiClient for AnthropicRuntimeClient {
         Ok(())
     }
 
+    /// chela#1110: lets `try_active` see whether a reload changed the token, so a revoked but
+    /// unexpired stored token does not spend the whole backoff budget.
+    fn credential_fingerprint(&self) -> Option<String> {
+        self.client.credential_fingerprint()
+    }
+
     fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
         &self.extra_tools
     }
@@ -4354,6 +4360,15 @@ fn codex_reload_error(error: chela_providers::ApiError) -> RuntimeError {
         chela_providers::ApiError::Http(_) => RuntimeError::new(format!(
             "credential reload: could not reach the ChatGPT/Codex token endpoint — check connectivity: {error}"
         )),
+        // chela#1110: a rate limit keeps its Retry-After and a retryable error stays
+        // transient; only the rest is an auth failure.
+        other if other.is_rate_limited() => RuntimeError::rate_limited(
+            format!("credential reload: {other}"),
+            other.retry_after(),
+        ),
+        other if other.is_retryable() => {
+            RuntimeError::transient(format!("credential reload: {other}"))
+        }
         other => RuntimeError::auth(format!("credential reload: {other}")),
     }
 }
@@ -4643,6 +4658,48 @@ mod tests {
         assert!(auth.is_auth_failure());
     }
 
+    /// chela#1110: a Codex reload error keeps its class: a rate limit keeps its Retry-After, a
+    /// retryable one is transient, and only a real auth failure stays auth.
+    #[test]
+    fn codex_reload_error_keeps_rate_limit_transient_and_auth_classes() {
+        use chela_providers::ApiError;
+        let api = |status: u16, retryable: bool, retry_after: Option<u64>| ApiError::Api {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            error_type: None,
+            message: None,
+            body: String::new(),
+            retryable,
+            provider: Some("codex".to_string()),
+            rate_limit: Box::new(chela_providers::RateLimitInfo {
+                code: None,
+                retry_after: retry_after.map(std::time::Duration::from_secs),
+            }),
+        };
+        let limited = super::codex_reload_error(api(429, true, Some(7)));
+        assert!(
+            limited.is_rate_limited() && !limited.is_auth_failure(),
+            "{limited}"
+        );
+        assert_eq!(
+            limited.retry_after(),
+            Some(std::time::Duration::from_secs(7))
+        );
+        assert!(limited.to_string().contains("credential reload"));
+        let down = super::codex_reload_error(api(503, true, None));
+        assert!(down.is_transient() && !down.is_auth_failure(), "{down}");
+        let rejected = super::codex_reload_error(api(400, false, None));
+        assert!(
+            !rejected.is_transient() && !rejected.is_rate_limited(),
+            "{rejected}"
+        );
+        for auth in [
+            chela_providers::ApiError::MissingCodexAuth,
+            chela_providers::ApiError::Auth("x".to_string()),
+        ] {
+            assert!(super::codex_reload_error(auth).is_auth_failure());
+        }
+    }
+
     /// chela#927: the real Codex client's fingerprint follows its auth
     /// store across `reload_credentials` — unchanged store, same
     /// fingerprint; a rewritten access token, a different one. Hermetic: a
@@ -4761,6 +4818,38 @@ mod tests {
             chela_providers::AuthSource::BearerToken(chela_providers::Credential::new(
                 "fake-oat-stored"
             ))
+        );
+    }
+
+    /// chela#1110: the Anthropic runtime client reports a non-secret fingerprint that follows
+    /// its token, so the unchanged-credential short-circuit in `try_active` can fire for
+    /// subscription clients. It never contains the token.
+    #[test]
+    fn anthropic_credential_fingerprint_follows_the_token_without_exposing_it() {
+        use super::ApiClient as _;
+        let _guard = super::test_env_lock();
+        let tmp = std::env::temp_dir().join(format!("chela-sub-fp-{}", std::process::id()));
+        let _env = subscription_env(&tmp, Some("fake-oat-stored"));
+        let mut client = anthropic_client(chela_providers::AuthSource::BearerToken(
+            chela_providers::Credential::new("fake-oat-old"),
+        ))
+        .with_subscription_reload(chela_providers::anthropic_oauth_config());
+        let before = client.credential_fingerprint();
+        let reloaded = client.reload_credentials();
+        let after = client.credential_fingerprint();
+        std::fs::remove_dir_all(&tmp).ok();
+        reloaded.expect("reload from the stored token");
+        let (before, after) = (before.expect("some"), after.expect("some"));
+        assert_ne!(before, after, "a reload that changed the token changes it");
+        assert!(!before.contains("fake-oat") && !after.contains("fake-oat"));
+        let same = anthropic_client(chela_providers::AuthSource::BearerToken(
+            chela_providers::Credential::new("fake-oat-old"),
+        ))
+        .credential_fingerprint();
+        assert_eq!(same, Some(before), "same token, same fingerprint");
+        assert_eq!(
+            anthropic_client(chela_providers::AuthSource::None).credential_fingerprint(),
+            None
         );
     }
 

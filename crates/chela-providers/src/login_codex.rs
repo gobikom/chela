@@ -68,17 +68,7 @@ pub async fn start_device_flow() -> Result<
 
     let status = response.status();
     if !status.is_success() {
-        // chela#901: a decode failure is surfaced, never an empty body.
-        let body = crate::error::read_error_body(response).await;
-        return Err(ApiError::Api {
-            status,
-            error_type: None,
-            message: Some(body.clone()),
-            body,
-            retryable: status.is_server_error(),
-            provider: Some("codex".to_string()),
-            rate_limit: Box::new(crate::error::RateLimitInfo::default()),
-        });
+        return Err(crate::codex_auth::codex_status_error(response, &[]).await);
     }
 
     let json: serde_json::Value = response.json().await.map_err(ApiError::Http)?;
@@ -125,7 +115,23 @@ async fn poll_for_auth(
     user_code: String,
     interval: u64,
 ) -> Result<CodexAuth, ApiError> {
-    poll_for_auth_at(CODEX_ISSUER, client, device_auth_id, user_code, interval).await
+    let timeout = std::time::Duration::from_secs(POLL_TIMEOUT_SECS);
+    poll_for_auth_at(
+        CODEX_ISSUER,
+        client,
+        device_auth_id,
+        user_code,
+        clamp_interval(interval),
+        timeout,
+    )
+    .await
+}
+
+/// chela#1110: the server-supplied poll interval, floored at one second so a `0` cannot turn
+/// the poll into a hot loop. Applied by [`poll_for_auth`] only: the private
+/// [`poll_for_auth_at`] seam stays unclamped so tests can poll with no delay.
+fn clamp_interval(interval: u64) -> u64 {
+    interval.max(1)
 }
 
 /// Issuer-injectable body of [`poll_for_auth`] (tests point it at a local listener).
@@ -135,17 +141,26 @@ async fn poll_for_auth_at(
     device_auth_id: String,
     user_code: String,
     interval: u64,
+    timeout: std::time::Duration,
 ) -> Result<CodexAuth, ApiError> {
     let token_url = format!("{issuer}/api/accounts/deviceauth/token");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(POLL_TIMEOUT_SECS);
+    let deadline = std::time::Instant::now() + timeout;
+    // chela#1110: the last "try again" answer, named in the timeout error.
+    let mut last_transient: Option<String> = None;
+
+    let mut wait = std::time::Duration::from_secs(interval);
 
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+        tokio::time::sleep(wait).await;
+        wait = std::time::Duration::from_secs(interval);
 
         if std::time::Instant::now() >= deadline {
+            let last = last_transient
+                .map(|last| format!(" (last error: {last})"))
+                .unwrap_or_default();
             return Err(err(format!(
-                "device code login timed out after {} minutes",
-                POLL_TIMEOUT_SECS / 60
+                "device code login timed out after {} minutes{last}",
+                timeout.as_secs() / 60
             )));
         }
 
@@ -162,7 +177,10 @@ async fn poll_for_auth_at(
         // the deadline above still bounds the whole loop.
         let response = match response {
             Ok(response) => response,
-            Err(error) if poll_error_is_transient(&error) => continue,
+            Err(error) if poll_error_is_transient(&error) => {
+                last_transient = Some(error.without_url().to_string());
+                continue;
+            }
             Err(error) => return Err(ApiError::Http(error)),
         };
 
@@ -184,20 +202,26 @@ async fn poll_for_auth_at(
 
         // 403/404 = the user has not completed the browser step yet.
         if status.as_u16() == 403 || status.as_u16() == 404 {
+            last_transient = None;
+            continue;
+        }
+        // chela#1110: 408/429 = try again later, not a failed login; the deadline bounds it.
+        if matches!(status.as_u16(), 408 | 429) {
+            last_transient = Some(format!("HTTP {status}"));
+            // Honor Retry-After, but never sleep past the deadline.
+            if let Some(retry_after) = crate::error::retry_after_from_headers(response.headers()) {
+                wait = wait
+                    .max(retry_after)
+                    .min(deadline.saturating_duration_since(std::time::Instant::now()));
+            }
             continue;
         }
 
-        // chela#901: a decode failure is surfaced, never an empty body.
-        let body = crate::error::read_error_body(response).await;
-        return Err(ApiError::Api {
-            status,
-            error_type: None,
-            message: Some(body.clone()),
-            body,
-            retryable: status.is_server_error(),
-            provider: Some("codex".to_string()),
-            rate_limit: Box::new(crate::error::RateLimitInfo::default()),
-        });
+        return Err(crate::codex_auth::codex_status_error(
+            response,
+            &[device_auth_id.as_str(), user_code.as_str()],
+        )
+        .await);
     }
 }
 
@@ -226,17 +250,11 @@ async fn exchange_code(
 
     let status = response.status();
     if !status.is_success() {
-        // chela#901: a decode failure is surfaced, never an empty body.
-        let body = crate::error::read_error_body(response).await;
-        return Err(ApiError::Api {
-            status,
-            error_type: None,
-            message: Some(body.clone()),
-            body,
-            retryable: status.is_server_error(),
-            provider: Some("codex".to_string()),
-            rate_limit: Box::new(crate::error::RateLimitInfo::default()),
-        });
+        return Err(crate::codex_auth::codex_status_error(
+            response,
+            &[authorization_code.as_str(), code_verifier.as_str()],
+        )
+        .await);
     }
 
     let json: serde_json::Value = response.json().await.map_err(ApiError::Http)?;
@@ -250,14 +268,7 @@ async fn exchange_code(
         .and_then(|v| v.as_str())
         .ok_or_else(|| err("token exchange response missing refresh_token"))?
         .to_string();
-    let expires_in = json
-        .get("expires_in")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(3600);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+    let expires_at = crate::codex_auth::expires_at_from(&json, &access_token);
 
     // Step 5: account_id from the access_token JWT, falling back to id_token.
     let account_id = extract_account_id(&access_token).or_else(|_| {
@@ -270,7 +281,7 @@ async fn exchange_code(
     Ok(CodexAuth {
         access_token,
         refresh_token,
-        expires_at: now + expires_in,
+        expires_at,
         account_id,
     })
 }
@@ -417,11 +428,172 @@ mod tests {
                 "dev-id".to_string(),
                 "USER-CODE".to_string(),
                 0,
+                std::time::Duration::from_secs(60),
             ))
             .expect("poll succeeds");
         assert_eq!(auth.refresh_token, "fake-refresh");
         assert_eq!(auth.account_id, "acct-from-jwt");
         assert!(auth.expires_at > 0);
+    }
+
+    /// chela#1110: 429 and 408 on the poll mean "slow down / try again", not "login failed".
+    #[test]
+    fn poll_for_auth_keeps_polling_through_429_and_408() {
+        let jwt = jwt_with_claims(serde_json::json!({
+            JWT_CLAIM_NS: { "chatgpt_account_id": "acct-from-jwt" }
+        }));
+        let exchange = serde_json::json!({
+            "access_token": jwt,
+            "refresh_token": "fake-refresh",
+            "expires_in": 600
+        })
+        .to_string();
+        let issuer = serve_script(vec![
+            ("429 Too Many Requests", "{}".to_string()),
+            ("408 Request Timeout", "{}".to_string()),
+            (
+                "200 OK",
+                r#"{"authorization_code":"fake-code","code_verifier":"fake-verifier"}"#.to_string(),
+            ),
+            ("200 OK", exchange),
+        ]);
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let result = runtime.block_on(poll_for_auth_at(
+            &issuer,
+            login_http_client().expect("client"),
+            "dev-id".to_string(),
+            "USER-CODE".to_string(),
+            0,
+            std::time::Duration::from_secs(60),
+        ));
+        assert_eq!(result.expect("poll succeeds").refresh_token, "fake-refresh");
+    }
+
+    /// chela#1110: the code exchange and user-code request classify 429/408 like the refresh.
+    #[test]
+    fn exchange_429_is_a_retryable_rate_limit_with_retry_after() {
+        let issuer = serve_script(vec![(
+            "429 Too Many Requests\r\nretry-after: 9",
+            "{}".to_string(),
+        )]);
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let error = runtime
+            .block_on(exchange_code(
+                &issuer,
+                login_http_client().expect("client"),
+                "fake-code".to_string(),
+                "fake-verifier".to_string(),
+            ))
+            .expect_err("429");
+        assert!(error.is_retryable() && error.is_rate_limited(), "{error:?}");
+        assert_eq!(error.retry_after(), Some(std::time::Duration::from_secs(9)));
+    }
+
+    /// Answers every connection with the next scripted status line, repeating the last one.
+    fn serve_repeating(statuses: Vec<&'static str>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            let mut next = 0;
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let status = statuses[next.min(statuses.len() - 1)];
+                next += 1;
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn poll_for(
+        issuer: &str,
+        timeout_ms: u64,
+    ) -> (Result<CodexAuth, ApiError>, std::time::Duration) {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let started = std::time::Instant::now();
+        let result = runtime.block_on(poll_for_auth_at(
+            issuer,
+            login_http_client().expect("client"),
+            "dev-id".to_string(),
+            "USER-CODE".to_string(),
+            0,
+            std::time::Duration::from_millis(timeout_ms),
+        ));
+        (result, started.elapsed())
+    }
+
+    /// chela#1110: the deadline error names the last transient error instead of hiding it.
+    #[test]
+    fn poll_timeout_reports_the_last_transient_error() {
+        let issuer = serve_repeating(vec!["429 Too Many Requests"]);
+        let message = poll_for(&issuer, 300)
+            .0
+            .expect_err("never approved")
+            .to_string();
+        assert!(message.contains("timed out"), "{message}");
+        assert!(message.contains("429"), "last error named: {message}");
+    }
+
+    /// chela#1110 review: an old transient error is dropped once the endpoint is merely
+    /// "pending" again, so the timeout does not blame a stale 429.
+    #[test]
+    fn a_pending_answer_clears_the_stale_transient_error() {
+        let issuer = serve_repeating(vec!["429 Too Many Requests", "403 Forbidden"]);
+        let message = poll_for(&issuer, 300)
+            .0
+            .expect_err("never approved")
+            .to_string();
+        assert!(
+            message.contains("timed out") && !message.contains("429"),
+            "{message}"
+        );
+    }
+
+    /// chela#1110 review: a 429 with Retry-After is waited out (the interval here is 0), and
+    /// the wait never runs past the deadline.
+    #[test]
+    fn poll_honors_retry_after_but_never_past_the_deadline() {
+        let jwt = jwt_with_claims(serde_json::json!({
+            JWT_CLAIM_NS: { "chatgpt_account_id": "acct-from-jwt" }
+        }));
+        let exchange = serde_json::json!({
+            "access_token": jwt, "refresh_token": "fake-refresh", "expires_in": 600
+        })
+        .to_string();
+        let issuer = serve_script(vec![
+            ("429 Too Many Requests\r\nretry-after: 1", "{}".to_string()),
+            (
+                "200 OK",
+                r#"{"authorization_code":"fake-code","code_verifier":"fake-verifier"}"#.to_string(),
+            ),
+            ("200 OK", exchange),
+        ]);
+        let started = std::time::Instant::now();
+        let (result, _) = poll_for(&issuer, 5000);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(900),
+            "Retry-After not honored: {:?}",
+            started.elapsed()
+        );
+        let issuer = serve_repeating(vec!["429 Too Many Requests\r\nretry-after: 3600"]);
+        let (result, elapsed) = poll_for(&issuer, 400);
+        assert!(result.is_err());
+        assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+    }
+
+    /// chela#1110 review: a server `interval` of 0 cannot make the poll a hot loop.
+    #[test]
+    fn the_poll_interval_has_a_floor() {
+        assert_eq!(clamp_interval(0), 1);
+        assert_eq!(clamp_interval(7), 7);
     }
 
     /// chela#1088: a hard error from the poll endpoint (not 403/404) ends the login.
@@ -436,6 +608,7 @@ mod tests {
             "dev-id".to_string(),
             "USER-CODE".to_string(),
             0,
+            std::time::Duration::from_secs(60),
         ));
         assert!(
             matches!(

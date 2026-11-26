@@ -196,6 +196,15 @@ pub fn clear_for_profile(profile: &str) -> Result<(), ApiError> {
 /// An unreadable store is an error and is never deleted, since it may hold a credential
 /// another process just wrote.
 fn clear_if_unchanged(profile: &str, sent: &str) -> Result<Option<CodexAuth>, ApiError> {
+    clear_if_unchanged_with(profile, sent, clear_for_profile)
+}
+
+/// [`clear_if_unchanged`] with the delete injected (a test seam for a delete that fails).
+fn clear_if_unchanged_with(
+    profile: &str,
+    sent: &str,
+    clear: impl FnOnce(&str) -> Result<(), ApiError>,
+) -> Result<Option<CodexAuth>, ApiError> {
     match load_for_profile(profile) {
         Err(error) => Err(ApiError::Auth(format!(
             "the refresh token was rejected (401) and the stored credential could not be \
@@ -205,7 +214,13 @@ fn clear_if_unchanged(profile: &str, sent: &str) -> Result<Option<CodexAuth>, Ap
             Ok(Some(stored))
         }
         Ok(_) => {
-            let _ = clear_for_profile(profile);
+            // chela#1110: a dead token left on disk is reported, not ignored.
+            clear(profile).map_err(|error| {
+                ApiError::Auth(format!(
+                    "the refresh token was rejected (401) but the stored credential could not be \
+                     deleted ({error}); remove it by hand, then run `chela login codex`"
+                ))
+            })?;
             Ok(None)
         }
     }
@@ -387,17 +402,8 @@ async fn refresh_with(
         return Err(ApiError::MissingCodexAuth);
     }
     if !status.is_success() {
-        // chela#901: a decode failure is surfaced, never an empty body.
-        let body = crate::error::read_error_body(response).await;
-        return Err(ApiError::Api {
-            status,
-            error_type: None,
-            message: Some(body.clone()),
-            body,
-            retryable: status.is_server_error(),
-            provider: Some("codex".to_string()),
-            rate_limit: Box::new(crate::error::RateLimitInfo::default()),
-        });
+        let secrets = [auth.refresh_token.as_str(), auth.access_token.as_str()];
+        return Err(crate::codex_auth::codex_status_error(response, &secrets).await);
     }
 
     let json: serde_json::Value = response.json().await.map_err(|error| {
@@ -416,20 +422,35 @@ async fn refresh_with(
         .and_then(|v| v.as_str())
         .unwrap_or(&auth.refresh_token)
         .to_string();
-    let expires_in = json
-        .get("expires_in")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(3600);
+    let expires_at = crate::codex_auth::expires_at_from(&json, &access_token);
     // account_id may change when the account switches teams; re-extract.
-    let account_id = crate::login_codex::extract_account_id(&access_token)
-        .unwrap_or_else(|_| auth.account_id.clone());
+    let (account_id, warning) = resolve_account_id(&access_token, &auth.account_id);
+    if let Some(warning) = warning {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        crate::codex_auth::warn_once(&WARNED, &warning);
+    }
 
     Ok(CodexAuth {
         access_token,
         refresh_token,
-        expires_at: now_unix() + expires_in,
+        expires_at,
         account_id,
     })
+}
+
+/// chela#1110: the account id for a refreshed token. A JWT that does not parse keeps the stored
+/// id, but the second value says so, so the caller can warn instead of hiding the failure.
+fn resolve_account_id(access_token: &str, kept: &str) -> (String, Option<String>) {
+    match crate::login_codex::extract_account_id(access_token) {
+        Ok(id) => (id, None),
+        Err(error) => (
+            kept.to_string(),
+            Some(format!(
+                "could not read the account id from the refreshed token ({error}); keeping the \
+                 stored one — if the account changed, run `chela login codex`"
+            )),
+        ),
+    }
 }
 
 /// Auth-resolution chain for the `chatgpt-codex/` provider:
@@ -577,7 +598,7 @@ mod tests {
             .block_on(refresh_with(&http, issuer, profile, auth))
     }
 
-    /// chela#1088: a non-2xx refresh answer is an `Api` error; only a 5xx is retryable.
+    /// chela#1088: a non-2xx refresh answer is an `Api` error; 5xx (and, chela#1110, 408/429) is retryable.
     #[test]
     fn refresh_non_2xx_is_an_api_error_and_only_5xx_is_retryable() {
         for (line, body, retryable) in [
@@ -600,6 +621,160 @@ mod tests {
                 other => panic!("{line}: expected ApiError::Api, got {other:?}"),
             }
         }
+    }
+
+    /// chela#1110: 429 and 408 are retryable too, and a `Retry-After` header reaches
+    /// `RateLimitInfo` so `is_rate_limited()` callers can honor it.
+    #[test]
+    fn refresh_429_and_408_are_retryable_and_carry_retry_after() {
+        for line in [
+            "429 Too Many Requests\r\nretry-after: 7",
+            "408 Request Timeout\r\nretry-after: 7",
+        ] {
+            let issuer = serve_once(line, "slow down");
+            let error =
+                refresh_against(&issuer, "throwaway-profile", &fake_auth()).expect_err("non-2xx");
+            assert!(error.is_retryable(), "{line}: {error:?}");
+            assert_eq!(error.retry_after(), Some(Duration::from_secs(7)), "{line}");
+            assert_eq!(error.is_rate_limited(), line.starts_with("429"), "{line}");
+        }
+    }
+
+    /// chela#1110: a missing `expires_in` must not invent the old one-hour expiry.
+    #[test]
+    fn refresh_without_expires_in_gets_a_short_expiry() {
+        let issuer = serve_once("200 OK", r#"{"access_token":"fake-at"}"#);
+        let refreshed = refresh_against(&issuer, "throwaway-profile", &fake_auth()).expect("ok");
+        let left = refreshed.expires_at - now_unix();
+        assert!((0..=300).contains(&left), "{left}");
+    }
+
+    /// chela#1110: an unparseable token keeps the stored account id WITH a warning; a good
+    /// one replaces it silently.
+    #[test]
+    fn a_jwt_parse_failure_keeps_the_account_id_but_returns_a_warning() {
+        let (kept, warning) = resolve_account_id("fake-at-not-a-jwt", "fake-acct");
+        assert_eq!(kept, "fake-acct");
+        assert!(warning
+            .expect("warned")
+            .contains("could not read the account id"));
+        let jwt = jwt_with_payload(&serde_json::json!({
+            "https://api.openai.com/auth": { "chatgpt_account_id": "acct-new" }
+        }));
+        assert_eq!(
+            resolve_account_id(&jwt, "fake-acct"),
+            ("acct-new".to_string(), None)
+        );
+    }
+
+    /// chela#1110: only an integer `expires_in` counts; anything else is the short default.
+    #[test]
+    fn expires_in_missing_or_non_integer_is_short_and_flagged() {
+        use crate::codex_auth::{expires_at_from, parse_expires_in, MISSING_EXPIRES_IN_SECS};
+        assert_eq!(
+            parse_expires_in(&serde_json::json!({ "expires_in": 600 })),
+            Some(600)
+        );
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "expires_in": "3600" }),
+            serde_json::json!({ "expires_in": 12.5 }),
+            serde_json::json!({ "expires_in": null }),
+            serde_json::json!({ "expires_in": 0 }),
+            serde_json::json!({ "expires_in": -1 }),
+            serde_json::json!({ "expires_in": 31 * 24 * 3600 }),
+        ] {
+            assert_eq!(parse_expires_in(&bad), None, "{bad}");
+            let left = expires_at_from(&bad, "fake-at") - now_unix();
+            assert!(
+                (MISSING_EXPIRES_IN_SECS - 1..=MISSING_EXPIRES_IN_SECS).contains(&left),
+                "{bad}"
+            );
+        }
+    }
+
+    /// chela#1110: a failed delete of a dead credential is reported, not swallowed. The delete
+    /// is injected, so this holds for any user (root included) and any filesystem.
+    #[test]
+    fn a_failed_delete_of_a_dead_credential_is_reported() {
+        let _guard = crate::test_env_lock();
+        let _home = ChelaHome::new("chela-codex-delete-fails");
+        stage_profile("stuck", "fake-old-rt");
+        let result = clear_if_unchanged_with("stuck", "fake-old-rt", |_| {
+            Err(ApiError::Io(std::io::Error::other("fake delete failure")))
+        });
+        assert!(
+            matches!(result, Err(ApiError::Auth(ref m))
+                if m.contains("could not be deleted") && m.contains("fake delete failure")),
+            "{result:?}"
+        );
+    }
+
+    /// chela#1110 review: a 429 whose body says quota or usage limit is not retryable.
+    #[test]
+    fn a_quota_429_is_not_retryable_but_a_plain_429_is() {
+        let issuer = serve_once("429 Too Many Requests", "You exceeded your current quota");
+        let quota = refresh_against(&issuer, "throwaway-profile", &fake_auth()).expect_err("429");
+        assert!(
+            !quota.is_retryable() && !quota.is_rate_limited(),
+            "{quota:?}"
+        );
+        let issuer = serve_once("429 Too Many Requests", "slow down");
+        let plain = refresh_against(&issuer, "throwaway-profile", &fake_auth()).expect_err("429");
+        assert!(plain.is_retryable() && plain.is_rate_limited(), "{plain:?}");
+    }
+
+    /// chela#1110 review: an error body that echoes the refresh token is redacted, and a
+    /// long body is capped.
+    #[test]
+    fn an_error_body_is_redacted_and_capped() {
+        let issuer = serve_once("400 Bad Request", "bad grant for fake-old-rt, try again");
+        let error = refresh_against(&issuer, "throwaway-profile", &fake_auth()).expect_err("400");
+        let text = format!("{error:?}");
+        assert!(!text.contains("fake-old-rt"), "{text}");
+        assert!(text.contains("REDACTED"), "{text}");
+        let long: &'static str = Box::leak("x".repeat(5000).into_boxed_str());
+        let issuer = serve_once("400 Bad Request", long);
+        let ApiError::Api { body, message, .. } =
+            refresh_against(&issuer, "throwaway-profile", &fake_auth()).expect_err("400")
+        else {
+            panic!("expected an Api error");
+        };
+        assert!(body.chars().count() <= 600 && message.is_some_and(|m| m.chars().count() <= 600));
+    }
+
+    /// chela#1110 review: an `expires_in` that is zero, negative or absurdly large is treated
+    /// as missing; a missing one falls back to the token's own `exp`, then to 300s.
+    #[test]
+    fn a_bad_expires_in_falls_back_to_the_jwt_exp_then_300s() {
+        for bad in ["0", "-5", "99999999999"] {
+            let body: &'static str = Box::leak(
+                format!(r#"{{"access_token":"fake-at","expires_in":{bad}}}"#).into_boxed_str(),
+            );
+            let issuer = serve_once("200 OK", body);
+            let refreshed =
+                refresh_against(&issuer, "throwaway-profile", &fake_auth()).expect("ok");
+            let left = refreshed.expires_at - now_unix();
+            assert!((0..=300).contains(&left), "{bad}: {left}");
+        }
+        let exp = now_unix() + 1800;
+        let jwt = jwt_with_payload(&serde_json::json!({ "exp": exp }));
+        let body: &'static str =
+            Box::leak(format!(r#"{{"access_token":"{jwt}"}}"#).into_boxed_str());
+        let issuer = serve_once("200 OK", body);
+        let refreshed = refresh_against(&issuer, "throwaway-profile", &fake_auth()).expect("ok");
+        assert_eq!(
+            refreshed.expires_at, exp,
+            "the JWT exp wins over the 300s default"
+        );
+    }
+
+    /// chela#1110 review: a warning is emitted once per process, not per refresh.
+    #[test]
+    fn warn_once_emits_only_the_first_time() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        assert!(crate::codex_auth::warn_once(&flag, "fake warning"));
+        assert!(!crate::codex_auth::warn_once(&flag, "fake warning"));
     }
 
     /// chela#1088: a 200 with a body that is not JSON, or has no `access_token`, is an
