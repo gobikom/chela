@@ -2613,6 +2613,9 @@ def test_fixture_digest_hashes_whole_files(tmp_path, monkeypatch):
     for d, tail in ((a, b"A"), (b, b"B")):
         d.mkdir()
         (d / "fixture.bin").write_bytes(b"x" * 70000 + tail)  # past the 64 KiB head
+        # tree_hashes mixes mtime_ns into an over-cap file's hash; pin it, or the two writes
+        # land in different nanoseconds on a slower host and the hashes differ (goko, PR #1147)
+        os.utime(d / "fixture.bin", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
     assert run.tree_hashes(a) == run.tree_hashes(b)  # the bounded scope hash collides
     assert run.fixture_digest(a)[0] != run.fixture_digest(b)[0]
     assert run.fixture_digest(a) == run.fixture_digest(a) and len(run.fixture_digest(a)[0]) == 64

@@ -23,7 +23,7 @@ sys.path.insert(0, str(BENCH))
 import report  # noqa: E402
 import run  # noqa: E402
 from scope_exempt import is_scope_exempt  # noqa: E402
-from test_ast_deps import BASH_WHEEL, replace_bash_pin, staged  # noqa: E402,F401
+from test_ast_deps import bash_pin, replace_bash_pin, staged  # noqa: E402,F401
 from test_run import CC_INIT, CC_RESULT, ctx, rec, needs_bwrap  # noqa: E402,F401
 from verify_ast import _deps  # noqa: E402
 from verify_ast._deps import DepsError  # noqa: E402
@@ -256,9 +256,9 @@ def test_check_f1_without_a_loadable_yaml_is_a_loader_failure_not_a_system_fallb
 
 # --- #1096 wheel members that overwrite each other ------------------------------------------------------
 
-def _evil_bash(staged, members):
+def _evil_bash(staged, bash_pin, members):
     wheels, pins = staged
-    evil = wheels / BASH_WHEEL
+    evil = wheels / bash_pin.filename
     with zipfile.ZipFile(evil, "w") as z:
         for name, data in members:
             z.writestr(name, data)
@@ -266,27 +266,27 @@ def _evil_bash(staged, members):
     return wheels, pins
 
 
-def test_duplicate_member_in_one_wheel_is_rejected(staged):
-    wheels, pins = _evil_bash(staged, [("pkg/a.py", "1"), ("pkg/a.py", "2")])
+def test_duplicate_member_in_one_wheel_is_rejected(staged, bash_pin):
+    wheels, pins = _evil_bash(staged, bash_pin, [("pkg/a.py", "1"), ("pkg/a.py", "2")])
     with pytest.raises(DepsError, match="more than once"):
         _deps.load(wheels, pins)
 
 
-def test_a_member_that_another_wheel_already_wrote_is_rejected(staged):
+def test_a_member_that_another_wheel_already_wrote_is_rejected(staged, bash_pin):
     # tree_sitter's own wheel ships tree_sitter/__init__.py
-    wheels, pins = _evil_bash(staged, [("tree_sitter/__init__.py", "evil = 1")])
+    wheels, pins = _evil_bash(staged, bash_pin, [("tree_sitter/__init__.py", "evil = 1")])
     with pytest.raises(DepsError, match="more than once|overwrite"):
         _deps.load(wheels, pins)
 
 
-def test_file_and_directory_of_the_same_path_are_rejected(staged):
-    wheels, pins = _evil_bash(staged, [("pkg/x", "file"), ("pkg/x/y.py", "under a file")])
+def test_file_and_directory_of_the_same_path_are_rejected(staged, bash_pin):
+    wheels, pins = _evil_bash(staged, bash_pin, [("pkg/x", "file"), ("pkg/x/y.py", "under a file")])
     with pytest.raises(DepsError, match="more than once|overwrite|file and a directory"):
         _deps.load(wheels, pins)
 
 
-def test_a_failed_overwrite_check_leaves_nothing_behind(staged):
-    wheels, pins = _evil_bash(staged, [("pkg/a.py", "1"), ("pkg/a.py", "2")])
+def test_a_failed_overwrite_check_leaves_nothing_behind(staged, bash_pin):
+    wheels, pins = _evil_bash(staged, bash_pin, [("pkg/a.py", "1"), ("pkg/a.py", "2")])
     before = set(Path(tempfile.gettempdir()).glob("chela-bench-ast-*"))
     with pytest.raises(DepsError):
         _deps.load(wheels, pins)
@@ -305,10 +305,13 @@ def test_unsupported_platform_message_names_the_host(monkeypatch):
 
 
 def test_unsupported_machine_message_names_the_host(monkeypatch):
-    monkeypatch.setattr(_deps.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(_deps.sys, "platform", "linux")
+    monkeypatch.setattr(_deps.platform, "machine", lambda: "riscv64")
     with pytest.raises(DepsError) as e:
         _deps.load()
-    assert "linux/x86_64" in str(e.value) and "CPython 3." in str(e.value)
+    m = str(e.value)
+    assert "linux/riscv64" in m and "CPython 3." in m
+    assert "linux/aarch64" in m and "linux/x86_64" in m  # the pinned hosts are named
 
 
 # --- #1096 the task digest covers the whole verify_ast package ----------------------------------------------

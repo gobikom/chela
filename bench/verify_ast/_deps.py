@@ -1,7 +1,9 @@
 """Hash-verified, stdlib-only loader for the vendored tree-sitter wheels (B22, chela#1060).
 
-The bench host has no network and no pip, so the four wheels (tree-sitter x3, PyYAML) are committed under
-bench/vendor-wheels/ and pinned by sha256 in bench/ast-wheels.sha256.
+The bench host has no network and no pip, so the wheels (4 packages, tree-sitter x3 and PyYAML, on 2
+platforms: linux aarch64 and linux x86_64, 8 files) are committed under bench/vendor-wheels/ and pinned by
+sha256 in bench/ast-wheels.sha256. One wheel per package is chosen by the host's machine and CPython. The CI
+runner has network, but the loader never fetches anything.
 
 `load()` fails closed. Every wheel is read as bytes, its sha256 is compared with the
 pin BEFORE the bytes are opened as a zip, every member name is checked (no absolute
@@ -60,7 +62,7 @@ def _host(machine=None, pyver=None):
     return f"{sys.platform}/{m} CPython {v[0]}.{v[1]}"
 
 
-PINNED_HOST = "linux/aarch64 CPython 3.12 (cp312)"
+PINNED_HOST = "linux/aarch64 or linux/x86_64, CPython 3.12 (cp312)"
 
 
 def _rmtree(path):

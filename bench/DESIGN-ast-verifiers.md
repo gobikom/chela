@@ -50,6 +50,9 @@ behaviour and wall time are **not verified**):
 | tree-sitter-typescript | 0.23.2 | `cp39-abi3 manylinux aarch64` wheel | 351,987 |
 | tree-sitter-bash | 0.25.1 | `cp310-abi3 manylinux aarch64` wheel (requires Python >= 3.10) | 230,596 |
 | bashlex | 0.18 | `py2.py3-none-any` wheel (pure Python) | 69,539 |
+| tree-sitter | 0.27.0 | `cp312 manylinux x86_64` wheel (added by B44 for the CI runner) | 707,246 |
+| tree-sitter-typescript | 0.23.2 | `cp39-abi3 manylinux x86_64` wheel (B44) | 344,960 |
+| tree-sitter-bash | 0.25.1 | `cp310-abi3 manylinux x86_64` wheel (B44) | 231,981 |
 | typescript (npm) | 5.9.3 | unpacked package, no dependencies | 23,625,066 |
 | typescript (npm) | 7.0.2 ("latest" today) | 2,497,498 unpacked, plus one native package per platform as dependencies | whether `require('typescript')` still exposes the compiler API in 7.x: not verified |
 
@@ -61,7 +64,7 @@ ones.)
 
 Wheels are platform-specific (tree-sitter and its grammars are compiled), so vendoring means one
 wheel per bench-host platform; the bashlex wheel is pure Python. The TypeScript npm package is
-about 23.6 MB (5.x) versus about 1.2 MB for the three tree-sitter wheels together.
+about 23.6 MB (5.x) versus about 1.2 MB for the three tree-sitter wheels together (per platform; the repo now carries aarch64 and x86_64, plus PyYAML for each).
 
 ## 3. Items to decide
 

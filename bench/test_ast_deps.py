@@ -4,6 +4,7 @@ Tamper tests copy the vendored wheels and pin file into tmp_path first, so the r
 are never touched. Run in the Colima VM: python3 -m pytest bench/test_ast_deps.py
 """
 import hashlib
+import io
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,15 @@ sys.path.insert(0, str(BENCH))
 from verify_ast import _deps  # noqa: E402
 from verify_ast._deps import DepsError  # noqa: E402
 
-BASH_WHEEL = "tree_sitter_bash-0.25.1-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl"
+@pytest.fixture
+def bash_pin():
+    """The tree-sitter-bash pin this host selects (aarch64 and x86_64 are both pinned, B44), so the
+    tamper tests target the wheel the loader will really open on whichever host runs them. A host
+    with no single pin fails each test that needs it, naming the host, instead of failing collection."""
+    hits = [p for p in _deps.read_pins()
+            if p.dist == "tree_sitter_bash" and _deps._wheel_applies(p, _deps._machine(), _deps._pyver())]
+    assert len(hits) == 1, f"no single pinned tree_sitter_bash wheel for host {_deps._host()}"
+    return hits[0]
 
 
 @pytest.fixture
@@ -40,7 +49,7 @@ def pin_line(wheel: Path):
 
 
 def replace_bash_pin(pins, wheel):
-    lines = [l for l in pins.read_text().splitlines(True) if "tree_sitter_bash" not in l]
+    lines = [l for l in pins.read_text().splitlines(True) if wheel.name not in l]
     pins.write_text("".join(lines) + pin_line(wheel))
 
 
@@ -66,17 +75,17 @@ def test_good_copy_loads(staged):
     assert len(_deps.load(wheels, pins)) == 4
 
 
-def test_flipped_byte_raises_with_both_hashes(staged):
+def test_flipped_byte_raises_with_both_hashes(staged, bash_pin):
     wheels, pins = staged
-    w = wheels / BASH_WHEEL
+    w = wheels / bash_pin.filename
     data = bytearray(w.read_bytes())
     data[len(data) // 2] ^= 0xFF
     w.write_bytes(bytes(data))
     with pytest.raises(DepsError) as e:
         _deps.load(wheels, pins)
     msg = str(e.value)
-    assert BASH_WHEEL in msg
-    assert "e76c4cfb20b076552406782b7f8c2a3946835993df0a44df006de54b7030c7dc" in msg
+    assert bash_pin.filename in msg
+    assert bash_pin.sha256 in msg
     assert hashlib.sha256(bytes(data)).hexdigest() in msg
 
 
@@ -94,9 +103,9 @@ def test_unpinned_extra_wheel_in_directory_raises(staged):
         _deps.load(wheels, pins)
 
 
-def test_missing_wheel_raises(staged):
+def test_missing_wheel_raises(staged, bash_pin):
     wheels, pins = staged
-    (wheels / BASH_WHEEL).unlink()
+    (wheels / bash_pin.filename).unlink()
     with pytest.raises(DepsError, match="tree_sitter_bash"):
         _deps.load(wheels, pins)
 
@@ -107,9 +116,49 @@ def test_missing_wheel_directory_raises(tmp_path):
 
 
 def test_unsupported_machine_raises_never_falls_back(monkeypatch):
-    monkeypatch.setattr(_deps.platform, "machine", lambda: "x86_64")
-    with pytest.raises(DepsError, match="no pinned wheel for"):
+    monkeypatch.setattr(_deps.sys, "platform", "linux")
+    monkeypatch.setattr(_deps.platform, "machine", lambda: "riscv64")
+    with pytest.raises(DepsError, match="no pinned wheel for .*linux/riscv64"):
         _deps.load()
+
+
+@pytest.mark.parametrize("machine,elf_machine", [("aarch64", 0xB7), ("x86_64", 0x3E)])
+def test_one_pinned_wheel_per_package_per_platform(machine, elf_machine):
+    """B44 (chela#1122): both Linux platforms are pinned. For each, the selector picks exactly one
+    wheel per package, it is that machine's wheel, its sha256 matches the pin, and the native
+    library inside is an ELF for that machine (e_machine), so a wheel pinned under the wrong tag fails."""
+    chosen = {}
+    for p in _deps.read_pins():
+        if p.dist in _deps.REQUIRED and _deps._wheel_applies(p, machine, (3, 12)):
+            assert p.dist not in chosen, f"two wheels for {p.dist} on {machine}"
+            chosen[p.dist] = p
+    assert set(chosen) == set(_deps.REQUIRED)
+    for p in chosen.values():
+        assert machine in p.filename and ("aarch64" if machine == "x86_64" else "x86_64") not in p.filename
+        data = (_deps.WHEEL_DIR / p.filename).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == p.sha256
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            elfs = [n for n in z.namelist() if n.endswith(".so")]
+            assert elfs, f"{p.filename} holds no native library"
+            for n in elfs:
+                head = z.read(n)[:20]
+                assert head[:4] == b"\x7fELF" and head[4] == 2 and head[5] == 1, n  # ELF64, little-endian
+                assert int.from_bytes(head[18:20], "little") == elf_machine, n
+
+
+def test_x86_64_host_with_only_aarch64_pins_raises(staged, monkeypatch):
+    monkeypatch.setattr(_deps.sys, "platform", "linux")
+    """A pin file that lacks the host's platform must raise, never borrow the other platform's wheel."""
+    wheels, pins = staged
+    pins.write_text("".join(l for l in pins.read_text().splitlines(True) if "x86_64" not in l))
+    monkeypatch.setattr(_deps.platform, "machine", lambda: "x86_64")
+    with pytest.raises(DepsError, match="no pinned wheel for .*linux/x86_64"):
+        _deps.load(wheels, pins)
+
+
+def test_amd64_machine_name_is_normalised(monkeypatch):
+    monkeypatch.setattr(_deps.platform, "machine", lambda: "AMD64")
+    assert _deps._machine() == "x86_64"
 
 
 def test_unsupported_python_raises(monkeypatch):
@@ -125,9 +174,9 @@ def test_non_linux_raises(monkeypatch):
 
 
 @pytest.mark.parametrize("member", ["../escape.py", "/abs/escape.py", "pkg/../../escape.py", "a\\b.py"])
-def test_zip_slip_member_raises(staged, tmp_path, member):
+def test_zip_slip_member_raises(staged, tmp_path, member, bash_pin):
     wheels, pins = staged
-    evil = wheels / BASH_WHEEL
+    evil = wheels / bash_pin.filename
     with zipfile.ZipFile(evil, "w") as z:
         z.writestr(member, "boom")
     replace_bash_pin(pins, evil)
@@ -136,9 +185,9 @@ def test_zip_slip_member_raises(staged, tmp_path, member):
     assert not (tmp_path / "escape.py").exists() and not Path("/abs/escape.py").exists()
 
 
-def test_symlink_member_raises(staged):
+def test_symlink_member_raises(staged, bash_pin):
     wheels, pins = staged
-    evil = wheels / BASH_WHEEL
+    evil = wheels / bash_pin.filename
     with zipfile.ZipFile(evil, "w") as z:
         info = zipfile.ZipInfo("link")
         info.external_attr = 0o120777 << 16
@@ -148,9 +197,9 @@ def test_symlink_member_raises(staged):
         _deps.load(wheels, pins)
 
 
-def test_hash_is_checked_before_the_zip_is_opened(staged, monkeypatch):
+def test_hash_is_checked_before_the_zip_is_opened(staged, monkeypatch, bash_pin):
     wheels, pins = staged
-    (wheels / BASH_WHEEL).write_bytes(b"not a zip at all")
+    (wheels / bash_pin.filename).write_bytes(b"not a zip at all")
     opened = []
     monkeypatch.setattr(_deps.zipfile, "ZipFile", lambda *a, **k: opened.append(a))
     with pytest.raises(DepsError, match="sha256 mismatch"):
@@ -187,9 +236,9 @@ def test_duplicate_pin_is_rejected(staged):
         _deps.load(wheels, pins)
 
 
-def test_wrong_hash_in_pin_file_is_a_mismatch(staged):
+def test_wrong_hash_in_pin_file_is_a_mismatch(staged, bash_pin):
     wheels, pins = staged
-    pins.write_text(pins.read_text().replace("e76c4cfb", "e76c4cfa"))
+    pins.write_text(pins.read_text().replace(bash_pin.sha256[:8], "0" * 8 if bash_pin.sha256[:8] != "0" * 8 else "1" * 8))
     with pytest.raises(DepsError, match="sha256 mismatch"):
         _deps.load(wheels, pins)
 
@@ -234,9 +283,9 @@ def test_mkdtemp_oserror_is_a_deps_error(monkeypatch):
     assert isinstance(e.value.__cause__, OSError)
 
 
-def test_corrupt_zip_is_a_deps_error_and_is_cleaned_up(staged, fresh):
+def test_corrupt_zip_is_a_deps_error_and_is_cleaned_up(staged, fresh, bash_pin):
     wheels, pins = staged
-    evil = wheels / BASH_WHEEL
+    evil = wheels / bash_pin.filename
     evil.write_bytes(b"this is not a zip file")
     replace_bash_pin(pins, evil)
     with pytest.raises(DepsError, match="BadZipFile") as e:
@@ -260,9 +309,9 @@ def test_extraction_errors_are_deps_errors(staged, fresh, monkeypatch, exc):
     assert_left_nothing(fresh)
 
 
-def test_zip_slip_failure_removes_the_directory_now(staged, fresh):
+def test_zip_slip_failure_removes_the_directory_now(staged, fresh, bash_pin):
     wheels, pins = staged
-    evil = wheels / BASH_WHEEL
+    evil = wheels / bash_pin.filename
     with zipfile.ZipFile(evil, "w") as z:
         z.writestr("../escape.py", "boom")
     replace_bash_pin(pins, evil)

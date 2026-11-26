@@ -9,6 +9,19 @@ issue #3 is closed), a verify_cmd allowlist and 600 s stall detection. Tasks liv
 `python3 -m verify_ast.compare` runs regex vs AST over every case, every disagreement explained in
 `verify_ast/explained.toml`. Remaining: the removal of the regex verifiers once that is decided.
 
+**CI (B44, chela#1122, #1127, #1096).** `.github/workflows/bench.yml` runs on a PR or a push to main that touches
+`bench/**`, `ci/**`, `scripts/**`, `tools/**` or `.github/workflows/**` (`test_b31` scans the last four for `report.py`
+callers), on `[self-hosted, goko]`. Three steps: install gate dependencies (PyYAML is pip-installed, hash-pinned, only when
+the runner lacks it; there is no pip install of the AST wheels), `BENCH_REQUIRE_BWRAP=1 BENCH_MAX_SKIPS=0 python3 -m pytest bench -q -rs -p no:cacheprovider --durations=25`
+(the bwrap tests must run, and any skip fails the session: `bench/conftest.py` reads `BENCH_MAX_SKIPS`; unset, a local
+run is unaffected), and `cd bench && python3 -m verify_ast.compare` (exit 1 on an unexplained or stale disagreement or
+an empty result; there is no floor on the case count). The AST wheels are pinned for linux aarch64 (Colima VM) and linux
+x86_64 (the runner); see `vendor-wheels/README.md`.
+
+**Required check.** A path-filtered workflow cannot be a required branch-protection check (a PR that does not touch
+those paths never gets a run). A red `bench` run does not block a merge by itself: whoever merges a PR that triggered it
+must check that the `bench` check is green.
+
 ## Arms
 
 Every arm gets a byte-identical prompt, fixture, sandbox layout, task timeout and turn cap.
