@@ -2064,7 +2064,7 @@ impl TurnObserver for StreamObserver {
     /// chela#957: a non-fatal provider diagnostic becomes a structured,
     /// non-fatal `error` event (stream-json NDJSON, or the log in text mode).
     fn on_provider_warning(&mut self, message: &str) {
-        let redacted = self.redactor.redact_for_display(message);
+        let redacted = redacted_warning(&self.redactor, message);
         for line in provider_warning_fallback(&self.emitter, redacted) {
             let _ = writeln!(std::io::stderr(), "{line}");
         }
@@ -2617,6 +2617,12 @@ fn provider_warning_line(message: &str) -> String {
     )
 }
 
+/// A provider warning made one control/bidi-free line FIRST, then redacted, so a known value
+/// split by an escape or bidi character is rejoined before the redactor looks for it.
+fn redacted_warning(redactor: &chela_context::redactor::SecretRedactor, message: &str) -> String {
+    redactor.redact_for_display(&chela_transport::text::sanitize_one_line(message))
+}
+
 /// chela#1126: emits a provider warning as a non-fatal `error` event; when the event
 /// cannot be delivered (the sink is closed or failing) the warning must not vanish, so the
 /// stderr line is returned for the caller to print. `redacted` is already redacted; the line
@@ -2655,10 +2661,10 @@ struct TextObserver {
 }
 
 impl TextObserver {
-    /// The stderr line for a provider warning, redacted first (known values + shapes).
-    /// Pure so a test can read it (stderr is not captured).
+    /// The stderr line for a provider warning: sanitised, redacted (known values + shapes),
+    /// then scrubbed again. Pure, so a test can read it without a stderr capture.
     fn provider_warning_text(&self, message: &str) -> String {
-        provider_warning_line(&self.redactor.redact_for_display(message))
+        provider_warning_line(&redacted_warning(&self.redactor, message))
     }
 }
 
@@ -8005,30 +8011,103 @@ mod tests {
     /// is what the warning paths use; callers filter by a unique marker.
     fn capture_fd2(f: impl FnOnce()) -> String {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        /// Puts fd 2 back when dropped, also when `f` panics.
+        struct Restore(libc::c_int);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: dup2/close on this process's own descriptors.
+                unsafe {
+                    libc::dup2(self.0, 2);
+                    libc::close(self.0);
+                }
+            }
+        }
         let _guard = LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let path = std::env::temp_dir().join(format!(
-            "chela-1126-fd2-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let file = std::fs::File::create(&path).expect("capture file");
-        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
-        // SAFETY: dup/dup2 on this process's own descriptors; fd 2 is restored below.
+        // A private (0600), uniquely named file, removed on drop.
+        let file = tempfile::NamedTempFile::new().expect("capture file");
+        let fd = std::os::fd::AsRawFd::as_raw_fd(file.as_file());
+        // SAFETY: dup/dup2 on this process's own descriptors; the guard restores fd 2.
         let saved = unsafe { libc::dup(2) };
         assert!(saved >= 0);
-        unsafe { libc::dup2(fd, 2) };
-        f();
-        unsafe {
-            libc::dup2(saved, 2);
-            libc::close(saved);
+        {
+            let _restore = Restore(saved);
+            unsafe { libc::dup2(fd, 2) };
+            f();
         }
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let _ = std::fs::remove_file(&path);
-        text
+        std::fs::read_to_string(file.path()).unwrap_or_default()
+    }
+
+    /// B37 review: a known value split by a bidi or escape character is rejoined by the
+    /// sanitiser before the redactor runs, so it is redacted on the text-mode warning line.
+    #[test]
+    fn a_known_value_split_by_bidi_is_redacted_in_a_provider_warning() {
+        let known = format!("vk{}", "u".repeat(20));
+        let secrets: std::collections::HashMap<String, String> =
+            [("VK".to_string(), known.clone())].into();
+        let observer = super::TextObserver {
+            renderer: std::sync::Arc::new(std::sync::Mutex::new(
+                chela_transport::text::TextRenderer::new(),
+            )),
+            tool_starts: std::collections::HashMap::new(),
+            redactor: chela_context::redactor::SecretRedactor::new(&secrets),
+        };
+        let (head, tail) = known.split_at(10);
+        for mid in ['\u{202E}', '\u{200B}'] {
+            let line = observer.provider_warning_text(&format!("x {head}{mid}{tail} y"));
+            assert!(!line.contains(&known) && !line.contains(head), "{line:?}");
+            assert!(line.contains("[REDACTED:VK]"), "{line:?}");
+        }
+    }
+
+    /// B37 (#1075): the text-mode provider-warning line, through a real fd-2 write: one
+    /// line, prefixed, redacted (known value + credential shape) and control-free.
+    #[test]
+    fn the_text_observer_provider_warning_reaches_stderr_redacted() {
+        use chela_kernel::TurnObserver;
+        let known = format!("vk{}", "t".repeat(20));
+        let ghp = format!("ghp_{}", "N".repeat(36));
+        let secrets: std::collections::HashMap<String, String> =
+            [("VK".to_string(), known.clone())].into();
+        let mut observer = super::TextObserver {
+            renderer: std::sync::Arc::new(std::sync::Mutex::new(
+                chela_transport::text::TextRenderer::new(),
+            )),
+            tool_starts: std::collections::HashMap::new(),
+            redactor: chela_context::redactor::SecretRedactor::new(&secrets),
+        };
+        let message = format!("B37MARK slow\u{1b}[2J\u{202E} {known} {ghp}");
+        let text = capture_fd2(|| observer.on_provider_warning(&message));
+        let marked: Vec<&str> = text.lines().filter(|l| l.contains("B37MARK")).collect();
+        assert_eq!(marked.len(), 1, "{text:?}");
+        assert!(
+            marked[0].starts_with("[chela] provider warning: B37MARK"),
+            "{text:?}"
+        );
+        assert!(
+            !text.contains(&known) && !text.contains(&ghp) && !text.contains('\u{1b}'),
+            "{text:?}"
+        );
+        assert!(!text.contains('\u{202E}'), "{text:?}");
+        assert!(marked[0].contains("[REDACTED:"), "{text:?}");
+    }
+
+    /// B37 (#1129): a null auth key nested in an array or object keeps the structure when a
+    /// sibling secret is redacted.
+    #[test]
+    fn redact_tool_input_null_auth_nested_keeps_structure() {
+        let red = chela_context::redactor::SecretRedactor::new(&Default::default());
+        let ghp = format!("ghp_{}", "G".repeat(36));
+        for input in [
+            format!(r#"[{{"authorization":null,"cmd":"echo {ghp}"}}]"#),
+            format!(r#"{{"a":{{"x-api-key":null,"c":"{ghp}"}}}}"#),
+        ] {
+            let out = super::redact_tool_input(&red, &input);
+            let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+            assert_eq!(v.is_array(), input.starts_with('['), "{out}");
+            assert!(!v.is_string() && !out.contains(&ghp), "{out}");
+        }
     }
 
     /// chela#1126 review: under `-v` with stream-json the session observer is the stream

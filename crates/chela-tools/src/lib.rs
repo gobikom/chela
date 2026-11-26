@@ -4248,15 +4248,12 @@ impl ApiClient for OpenAIRuntimeClient {
             &mut self.failed_calls,
             self.client.stream_chat(&chat_request),
         )?;
-        let (events, provider_finished) =
+        let (mut events, provider_finished) =
             count_failed_call(&mut self.failed_calls, streamed).map_err(map_provider_error)?;
 
-        if !provider_finished {
-            eprintln!(
-                "[openai] warning: stream ended without finish_reason — \
-                 response may be truncated"
-            );
-        }
+        // chela#1126: in-band like the codex adapter, so the turn observer is the one
+        // writer (redacted, once, and in the JSON event stream), not a raw `eprintln!`.
+        warn_if_unfinished_after(&mut events, provider_finished, "finish_reason");
 
         Ok(StreamOutcome {
             events,
@@ -4452,17 +4449,40 @@ impl ApiClient for ChatGptCodexRuntimeClient {
 
 /// chela#1062: the codex adapter's truncated-stream warning, in-band.
 fn warn_if_unfinished(events: &mut Vec<AssistantEvent>, provider_finished: bool) {
+    warn_if_unfinished_after(events, provider_finished, "response.completed");
+}
+
+/// The truncated-stream warning for a stream that ended without its `terminal` marker.
+fn warn_if_unfinished_after(
+    events: &mut Vec<AssistantEvent>,
+    provider_finished: bool,
+    terminal: &str,
+) {
     if !provider_finished {
-        events.push(AssistantEvent::ProviderWarning(
-            "stream ended without response.completed \u{2014} response may be truncated"
-                .to_string(),
-        ));
+        events.push(AssistantEvent::ProviderWarning(format!(
+            "stream ended without {terminal} \u{2014} response may be truncated"
+        )));
     }
 }
 
 #[cfg(test)]
 mod unfinished_warning_tests {
     use super::*;
+
+    /// chela#1126 (B37): the OpenAI client's truncation warning is in-band too, named for
+    /// its own terminal marker, never a raw stderr write.
+    #[test]
+    fn the_openai_truncation_warning_is_in_band_and_names_finish_reason() {
+        let mut events = Vec::new();
+        warn_if_unfinished_after(&mut events, true, "finish_reason");
+        assert!(events.is_empty());
+        warn_if_unfinished_after(&mut events, false, "finish_reason");
+        assert!(matches!(
+            events.as_slice(),
+            [AssistantEvent::ProviderWarning(m)]
+                if m.contains("without finish_reason") && m.contains("may be truncated")
+        ));
+    }
 
     #[test]
     fn an_unfinished_stream_warns_in_band_and_a_finished_one_does_not() {

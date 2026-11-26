@@ -5584,12 +5584,8 @@ where
                 } else {
                     vec![ContentBlock::Text { text: full_text }]
                 };
-                if !outcome.provider_finished {
-                    eprintln!(
-                        "[run_turn] warning: subprocess stream ended without \
-                         provider_finished — response may be truncated"
-                    );
-                }
+                // chela#1126: a truncated stream's warning is an in-band `ProviderWarning`
+                // event (agent_sdk), already delivered by the loop above for both branches.
 
                 let assistant_message = ConversationMessage::assistant(blocks);
                 self.session.push(assistant_message.clone());
@@ -7842,6 +7838,59 @@ mod tests {
                 "policy denies work".to_string()
             )]
         );
+    }
+
+    /// chela#1126 (B37): an unfinished agent/ stream's in-band warning reaches the observer
+    /// exactly once, with or without a subprocess tool call (no second, kernel-side line).
+    #[test]
+    fn unfinished_subprocess_stream_warns_the_observer_exactly_once() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Warnings(Rc<RefCell<Vec<String>>>);
+        impl super::TurnObserver for Warnings {
+            fn on_provider_warning(&mut self, message: &str) {
+                self.0.borrow_mut().push(message.to_string());
+            }
+        }
+        struct Unfinished(bool);
+        impl ApiClient for Unfinished {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                let mut events = vec![AssistantEvent::TextDelta("partial".to_string())];
+                if self.0 {
+                    events.push(AssistantEvent::SubprocessToolCall {
+                        name: "set_task_goal".to_string(),
+                        input: r#"{"goal":"g","acceptance_criteria":[]}"#.to_string(),
+                    });
+                }
+                events.push(AssistantEvent::ProviderWarning(
+                    "claude exited without result event".to_string(),
+                ));
+                events.push(AssistantEvent::MessageStop);
+                Ok(StreamOutcome {
+                    events,
+                    provider_finished: false,
+                })
+            }
+        }
+        for with_tool in [false, true] {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                Unfinished(with_tool),
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_observer(Box::new(Warnings(seen.clone())));
+            let _ = runtime.run_turn("go");
+            assert_eq!(
+                seen.borrow().len(),
+                1,
+                "with_tool={with_tool}: {:?}",
+                seen.borrow()
+            );
+        }
     }
 
     /// chela#957: an in-band provider warning reaches the observer, in order,

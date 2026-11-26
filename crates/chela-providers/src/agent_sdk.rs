@@ -101,6 +101,10 @@ impl StderrLines {
         let mut out = Vec::new();
         if let Some(n) = self.withheld {
             let end = key_marker(raw, "END").is_some();
+            if !end && is_prose_word(raw) {
+                out.push(format!("[claude] {}", sanitize_diag(raw)));
+                return out;
+            }
             if end || is_key_body(raw) {
                 self.withheld = Some(n + 1);
                 if end {
@@ -124,6 +128,21 @@ impl StderrLines {
             .take()
             .map(|n| format!("[claude] [REDACTED:private-key] ({n} lines withheld)\n"))
     }
+}
+
+/// B37 (#1075): the one-word diagnostics the subprocess prints right after a key body. Such a
+/// line is printed WITHOUT ending the withheld run (body lines after it stay withheld), so
+/// a narrow-folded key cannot reopen the stream by chance. Exact match, case-insensitive; no
+/// shape heuristic. Trade-off: a key body line that happens to spell one of these words
+/// prints (a few characters of key); every other line keeps the old behaviour, so a short
+/// all-lowercase key tail such as `abcd` stays withheld.
+const PROSE_WORDS: [&str; 10] = [
+    "error", "done", "failed", "ok", "warning", "fatal", "killed", "aborted", "timeout", "eof",
+];
+
+fn is_prose_word(line: &str) -> bool {
+    let t = line.trim();
+    PROSE_WORDS.iter().any(|w| t.eq_ignore_ascii_case(w))
 }
 
 /// The end of the first `-----<kind> … PRIVATE KEY[ BLOCK]-----` marker in `line`.
@@ -163,6 +182,14 @@ fn unsupported_subtype_line(subtype: &str) -> String {
         "[agent_sdk] unsupported control_request subtype: {} — sending error",
         chela_transport::scrub::scrub_one_line(subtype)
     )
+}
+
+/// chela#1126: the warning for a stream that ended without a result event.
+fn no_result_warning(collected: usize) -> AssistantEvent {
+    AssistantEvent::ProviderWarning(format!(
+        "claude exited without result event \u{2014} synthesizing MessageStop \
+         (events collected: {collected}); response may be truncated"
+    ))
 }
 
 /// Env vars that must not be inherited by the subprocess.
@@ -794,11 +821,8 @@ pub async fn stream(
             .iter()
             .any(|e| matches!(e, AssistantEvent::MessageStop))
         {
-            eprintln!(
-                "[agent_sdk] warning: claude exited without result event — \
-             synthesizing MessageStop (events collected: {})",
-                events.len()
-            );
+            // chela#1126: in-band, so the turn observer is the one writer.
+            events.push(no_result_warning(events.len()));
             events.push(AssistantEvent::MessageStop);
         }
 
@@ -1981,11 +2005,8 @@ impl AgentSession {
             .iter()
             .any(|e| matches!(e, AssistantEvent::MessageStop))
         {
-            eprintln!(
-                "[agent_sdk] warning: claude exited without result event — \
-                 synthesizing MessageStop (events collected: {})",
-                events.len()
-            );
+            // chela#1126: in-band, so the turn observer is the one writer.
+            events.push(no_result_warning(events.len()));
             events.push(AssistantEvent::MessageStop);
         }
 
@@ -2083,6 +2104,65 @@ mod tests {
                 "[claude] [REDACTED:private-key] (2 lines withheld)\n",
             ]
         );
+    }
+
+    /// B37 (#1075): a prose word among the key lines is printed and does NOT end the
+    /// run, so every body line after it stays withheld (counted in the same run).
+    #[test]
+    fn drain_stderr_prose_word_is_printed_without_ending_the_key_run() {
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkw";
+        let out = stderr_out(&[
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            &format!("{body}\n"),
+            "ok\n",
+            &format!("{body}x\n"),
+            &format!("{body}y\n"),
+            "-----END OPENSSH PRIVATE KEY-----\n",
+        ]);
+        assert_eq!(
+            out,
+            [
+                "[claude] [REDACTED:private-key]\n",
+                "[claude] ok\n",
+                "[claude] [REDACTED:private-key] (4 lines withheld)\n",
+            ]
+        );
+        assert!(!out.join("").contains("QUJD"));
+        for word in ["ERROR", "Done", "failed", "Eof"] {
+            let out = stderr_out(&[
+                "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+                &format!("{body}\n"),
+                &format!("{word}\n"),
+            ]);
+            assert!(
+                out.contains(&format!("[claude] {word}\n")),
+                "{word}: {out:?}"
+            );
+        }
+        // A short lowercase tail is not a prose word: it stays withheld.
+        let out = stderr_out(&[
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            &format!("{body}\n"),
+            "abcd\n",
+            "-----END OPENSSH PRIVATE KEY-----\n",
+        ]);
+        assert_eq!(
+            out,
+            [
+                "[claude] [REDACTED:private-key]\n",
+                "[claude] [REDACTED:private-key] (3 lines withheld)\n",
+            ]
+        );
+    }
+
+    /// chela#1126: no result event is an in-band warning that names the truncation.
+    #[test]
+    fn no_result_event_warns_in_band() {
+        assert!(matches!(
+            super::no_result_warning(3),
+            chela_kernel::AssistantEvent::ProviderWarning(m)
+                if m.contains("without result event") && m.contains("(events collected: 3)")
+        ));
     }
 
     /// chela#1014 addendum E: an invalid UTF-8 stderr line neither ends the drain nor drops
