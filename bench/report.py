@@ -44,7 +44,7 @@ import sys
 from pathlib import Path
 
 from fixture_version import FIXTURE_DIGEST_VERSION
-from scope_exempt import arm_prefixes, exempt_categories, is_scope_exempt
+from scope_exempt import EXEMPT_SAMPLE_MAX, arm_prefixes, exempt_categories, is_scope_exempt
 
 DEFAULT_ARMS = ["claude-code", "chela-native", "chela-glm"]
 # A delta is labelled only for a pair that differs in exactly one known thing.
@@ -180,13 +180,24 @@ def _exempt_changes(v, r):
 def _removed_before_verify(v, r):
     """run.py deletes the arm's own state dirs before verify (chela#779); verify runs with HOME at
     the workdir and never reads them, so the deletion can only matter for a change nobody can
-    account for. It weakens the run only while the exempt set is not fully accounted for (B26)."""
+    account for. It weakens the run while the exempt set is not fully accounted for (B26), and, even
+    when the summary accounts for it, while a removed dir held more than the sample cap or has no
+    integer summary entry: the summary proves how the changes are categorised, not that verify did not
+    need that much removed state (B29)."""
     if not v:
         return None
+    flag = "scope_exempt_removed_before_verify"
     if r.get("scope_exempt_count") is None and not r.get("scope_exempt_changes"):
-        return "scope_exempt_removed_before_verify"  # no record of what was removed
-    return "scope_exempt_removed_before_verify" if _exempt_unaccounted(
-        r.get("scope_exempt_changes"), r) else None
+        return flag  # no record of what was removed
+    if _exempt_unaccounted(r.get("scope_exempt_changes"), r):
+        return flag
+    summary = r.get("scope_exempt_summary")
+    if isinstance(summary, dict) and isinstance(v, dict):
+        for d in v.get("dirs") or ():
+            n = summary.get(d)
+            if not _int(n) or n > EXEMPT_SAMPLE_MAX:  # no usable count for a removed dir: not proven
+                return flag
+    return None
 
 
 def _scope_unreadable(v, r):

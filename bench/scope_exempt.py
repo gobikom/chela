@@ -2,6 +2,9 @@
 run.py (its scope check skips them and records them in scope_exempt_changes) and report.py (a
 recorded change outside it weakens the run), so the two cannot drift (chela#777, #779, #795)."""
 
+# run.py records at most this many exempt paths in scope_exempt_changes (a sample of scope_exempt_count).
+EXEMPT_SAMPLE_MAX = 20
+
 # Each arm's own state dirs. chela's bash tool sets HOME/TMPDIR to <cwd>/.sandbox-home and
 # <cwd>/.sandbox-tmp, and a third dir <cwd>/.sandbox-root (crates/chela-tools/src/sandbox.rs; bash.rs
 # lists all three), so npm/node caches land there. An empty one is recorded by tree_hashes as a bare

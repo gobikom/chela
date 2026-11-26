@@ -17,7 +17,7 @@ import re, stat, traceback
 from pathlib import Path
 
 from fixture_version import FIXTURE_DIGEST_VERSION
-from scope_exempt import (ALL_EXEMPT_PREFIXES, arm_prefixes, is_bare_state_dir, is_scope_exempt,
+from scope_exempt import (ALL_EXEMPT_PREFIXES, EXEMPT_SAMPLE_MAX, arm_prefixes, is_bare_state_dir, is_scope_exempt,
                           summarize_exempt)
 
 try:
@@ -132,6 +132,57 @@ def verify_env(workdir):
     env["GIT_CONFIG_GLOBAL"] = "/nonexistent"
     env["GIT_CONFIG_SYSTEM"] = "/dev/null"
     return env
+
+# Runs a verify_script and gives its exit code the verdict marker verify_ast prints (B29, chela#1112).
+# fd 1 is pointed at fd 2 for the whole run, so neither the script nor a child process can write to the
+# marker's channel: the marker goes to a saved copy of the real stdout. Only a failure caused by what the
+# agent left in the workdir is a reject: a missing/unreadable/non-regular file under the cwd, malformed
+# YAML, undecodable text, runaway recursion. Anything else (a bare missing executable, a path outside the
+# workdir, an ImportError, a bug in the verifier) and any exit other than 0 / 1 prints no marker, so
+# run.py records VERIFY_ERROR. bwrap or interpreter failure never reaches this code.
+SCRIPT_WRAPPER = (
+    "import os, runpy, sys\n"
+    "p = sys.argv[1]\n"
+    "sys.argv = [p]\n"
+    "out = os.fdopen(os.dup(1), 'w')\n"
+    "os.dup2(2, 1)\n"
+    "cwd = os.path.realpath(os.getcwd())\n"
+    "try:\n"
+    "    import yaml\n"
+    "    YE = (yaml.YAMLError,)\n"
+    "except Exception:\n"
+    "    YE = ()\n"
+    "def from_workdir(e):\n"
+    "    if isinstance(e, (UnicodeDecodeError, RecursionError) + YE):\n"
+    "        return True\n"
+    "    if not isinstance(e, (FileNotFoundError, NotADirectoryError, IsADirectoryError, PermissionError)):\n"
+    "        return False\n"
+    "    tb = e.__traceback__\n"
+    "    while tb:\n"
+    "        if tb.tb_frame.f_code.co_name == '_execute_child':\n"  # subprocess: a missing executable
+    "            return False\n"
+    "        tb = tb.tb_next\n"
+    "    for f in (e.filename, e.filename2):\n"
+    "        if f is not None:\n"
+    "            q = os.path.normpath(os.path.join(cwd, os.fsdecode(f)))\n"
+    "            if q == cwd or q.startswith(cwd + os.sep):\n"
+    "                return True\n"
+    "    return False\n"
+    "try:\n"
+    "    runpy.run_path(p, run_name='__main__')\n"
+    "    code = 0\n"
+    "except SystemExit as e:\n"
+    "    code = e.code if e.code is not None else 0\n"
+    "except BaseException as e:\n"
+    "    import traceback; traceback.print_exc()\n"
+    "    if not from_workdir(e):\n"
+    "        sys.exit(2)\n"
+    "    code = 1\n"
+    "if type(code) is int and code in (0, 1):\n"
+    "    out.write('VERDICT: ' + ('accept' if code == 0 else 'reject') + '\\n'); out.flush()\n"
+    "    sys.exit(code)\n"
+    "print('verify script exited with', repr(code), file=sys.stderr); sys.exit(2)\n"
+)
 
 # Tasks graded by the tree-sitter verifiers in bench/verify_ast (B26, chela#1100). Listed here, not
 # imported: importing verify_ast is cheap but the wheels must not load in the driver process.
@@ -854,12 +905,14 @@ def ast_sources_sha256(root: Path) -> str:
     """sha256 over the AST verifier package (every .py, path and bytes) and the wheel pin file: a
     changed rule or a changed parser changes the task identity, as a changed verify_script does."""
     h = hashlib.sha256()
-    try:
-        files = sorted((root / "verify_ast").glob("*.py")) + [root / "ast-wheels.sha256"]
-        for f in files:
-            h.update(f.name.encode() + b"\0" + f.read_bytes() + b"\0")
-    except OSError as e:
-        return f"unreadable:{type(e).__name__}"
+    # an OSError propagates: run_one fails the run (infra error), as for an unreadable verify_script;
+    # the error name is never hashed into the identity (B29, chela#1112). A missing package or one with
+    # no .py file is the same failure, not an empty hash.
+    srcs = sorted((root / "verify_ast").glob("*.py"))
+    if not srcs:
+        raise FileNotFoundError(f"no verifier sources under {root / 'verify_ast'}")
+    for f in srcs + [root / "ast-wheels.sha256"]:
+        h.update(f.name.encode() + b"\0" + f.read_bytes() + b"\0")
     return h.hexdigest()
 
 
@@ -879,6 +932,30 @@ def task_digest(task: dict, bench_root: Path = None) -> str:
         ident["verify_ast_sha256"] = ast_sources_sha256(bench_root or Path(__file__).resolve().parent)
     blob = json.dumps(ident, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def _verdict(v, secrets, timed_out, stalls, sandboxed=True):
+    """(verify, passed, detail) from a finished marker-printing verifier (verify_ast or the
+    verify_script wrapper). Exit 0 / 1 is a verdict only with its own marker as the first stdout line:
+    a bwrap or interpreter failure that exits 1 is no verdict, never a quiet reject (B26, B29). A
+    VERIFY_ERROR always carries `no verdict marker; exit code <rc>` in its detail. An unsandboxed run
+    keeps only the last output line (the exception class and message): the full stderr could hold
+    workdir content."""
+    vout = v.stdout.decode("utf-8", errors="replace")
+    verr = v.stderr.decode("utf-8", errors="replace")
+    detail = (vout + verr).strip()
+    if not sandboxed:
+        lines = [l for l in (verr if verr.strip() else vout).splitlines() if l.strip()]
+        detail = lines[-1].strip() if lines else ""
+    marker = {0: "VERDICT: accept", 1: "VERDICT: reject"}.get(v.returncode)
+    if marker and vout.startswith(marker):
+        detail = redact_then_clip(detail, VERIFY_DETAIL_CLIP, secrets) if detail else None
+        return ("exit0" if v.returncode == 0 else "exit1",
+                (v.returncode == 0) and not timed_out and stalls == 0, detail)
+    head = f"no verdict marker; exit code {v.returncode}"
+    if detail:
+        head += ": " + redact_then_clip(detail, max(VERIFY_DETAIL_CLIP - len(head) - 2, 1), secrets)
+    return "VERIFY_ERROR", False, head  # inconclusive for the report, never a quiet fail
 
 
 def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
@@ -1150,7 +1227,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             if exempted:
                 # the list is a 20-entry sample; the count keeps the total visible
                 # (chela's .sandbox-home/ npm cache alone often holds more than 20)
-                rec["scope_exempt_changes"] = exempted[:20]
+                rec["scope_exempt_changes"] = exempted[:EXEMPT_SAMPLE_MAX]
                 rec["scope_exempt_count"] = len(exempted)
                 # per-category totals, so a set the sample truncates is still accounted for (B26)
                 rec["scope_exempt_summary"] = summarize_exempt(exempted, exempt)
@@ -1193,23 +1270,15 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             # tree (verifier code and wheels) bound read-only; exit 0 accept, 1 reject, 2 no verdict
             bench_root = AST_CLI.resolve().parent.parent
             vcmd = [sys.executable, "-I", str(AST_CLI), task["verify_ast"]]
-            if sandbox_available() and harness != "dummy":
+            _sb = sandbox_available() and harness != "dummy"
+            if _sb:
                 vcmd = sandbox_cmd(vcmd, workdir, net=False, extra_ro=[bench_root] + ([] if sys.prefix.startswith("/usr") else [sys.prefix]))
             try:
                 v = subprocess.run(vcmd, cwd=workdir, env=verify_env(workdir),
                                    capture_output=True, timeout=300)
-                vout = v.stdout.decode("utf-8", errors="replace")
-                detail = (vout + v.stderr.decode("utf-8", errors="replace")).strip()
+                rec["verify"], rec["passed"], detail = _verdict(v, secrets, timed_out, stalls, sandboxed=_sb)
                 if detail:
-                    rec["verify_detail"] = redact_then_clip(detail, VERIFY_DETAIL_CLIP, secrets)
-                # exit 0 / 1 is a verdict only with its own marker as the first stdout line: a
-                # bwrap or interpreter failure that exits 1 is no verdict (B26 review)
-                marker = {0: "VERDICT: accept", 1: "VERDICT: reject"}.get(v.returncode)
-                if marker and vout.startswith(marker):
-                    rec["verify"] = "exit0" if v.returncode == 0 else "exit1"
-                    rec["passed"] = (v.returncode == 0) and not timed_out and stalls == 0
-                else:  # no verdict: inconclusive for the report, never a quiet fail
-                    rec["verify"], rec["passed"] = "VERIFY_ERROR", False
+                    rec["verify_detail"] = detail
             except subprocess.TimeoutExpired:
                 rec["verify"] = "VERIFY_TIMEOUT"; rec["passed"] = False
         elif vs:
@@ -1221,13 +1290,16 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
                 tf.write(script.read_text()); private = tf.name
             try:
-                vcmd = ["python3", private]
-                if sandbox_available():
-                    vcmd = sandbox_cmd(["python3", private], workdir, net=False, extra_ro=[private])
+                # -I: the wrapper runs in the task workdir; no cwd or user site on sys.path
+                vcmd = ["python3", "-I", "-c", SCRIPT_WRAPPER, private]
+                _sb = sandbox_available()
+                if _sb:
+                    vcmd = sandbox_cmd(vcmd, workdir, net=False, extra_ro=[private])
                 v = subprocess.run(vcmd, cwd=workdir,
                                    env=verify_env(workdir), capture_output=True, timeout=300)
-                rec["verify"] = "exit0" if v.returncode == 0 else f"exit{v.returncode}"
-                rec["passed"] = (v.returncode == 0) and not timed_out and stalls == 0
+                rec["verify"], rec["passed"], detail = _verdict(v, secrets, timed_out, stalls, sandboxed=_sb)
+                if detail:
+                    rec["verify_detail"] = detail
             except subprocess.TimeoutExpired:
                 rec["verify"] = "VERIFY_TIMEOUT"; rec["passed"] = False
             finally:
