@@ -339,7 +339,9 @@
 # 11238 -> 11280 (B1 R7 chela#868/#869, loc_bump): exact +42, the turn loop reports each agent/ model call at its own serving model with its own usage (direct and subprocess paths, compaction summariser). Measured 11238 at R6 head 9e78cb8, 11280 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11280 -> 11285 (B6a chela#912/#792/#1004, loc_bump): exact +5, a turn snapshot carries the edit-without-plan and nudge latches and a rollback restores them, so a retried turn is warned again. Measured 11280 at base 8da1d28, 11285 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11285 -> 11540 (B6b chela#894/#965/#705, loc_bump): exact +255, the CommonMark fence lexer shared by parse_skill and the unrun count (only a provably top-level fence runs: column 0, or 1-3 spaces before any list or quote, never after HTML or an indented fence a container may have ended), skill_scan_note naming every unrun run opener by line (nested, in a container, unclosed, not a ``` fence), the prepare-failure error result, and READ_FILE_BLOCK_IDS. Measured 11285 at base 369c200, 11540 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 11540
+# 11540 -> 11554 (B19 chela#1062, loc_bump, 2026-11-26): exact +14, compact.rs redacts a provider warning before printing it (provider_warning_line, +8) and the verify command site says why it is not tracked (+3), plus a rustfmt-wrapped import. Measured 11540 at base e31a58c, 11554 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 11554 -> 11556 (B19 fix round 1 chela#1062, loc_bump, 2026-11-26): exact +2, provider_warning_line strips, then redacts, then truncates. Measured 11554 at the previous head, 11556 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 11556
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -636,7 +638,8 @@ chela-kernel = 11540
 # 14942 -> 14956 (B27 fix round 1 chela#1088, loc_bump, 2026-11-25): exact +14, the reload path warns on a non-oauth stored token through the shared subscription_token_warning (chela#247). Measured 14942 at the previous head, 14956 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 14956 -> 14961 (B28 chela#1110, loc_bump): exact +5, AnthropicRuntimeClient forwards credential_fingerprint so the unchanged-credential short-circuit fires for subscription clients. Measured 14956 at base e31a58c, 14961 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 14961 -> 14970 (B28 fix round 1 chela#1110, loc_bump): exact +9, codex_reload_error keeps a rate limit with its Retry-After and a retryable error transient. Measured 14961 at the previous head 9902a6a, 14970 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 14970
+# 14970 -> 15060 (B19 chela#760 and chela#1062 incl. fix round 1, merged onto B28 main, loc_bump, 2026-11-26): exact +90 on top of main (B19 measured +64 then +26 from 14956: built-in general-purpose and Explore definitions, malformed built-in-named files no longer fall back, shadow source path, monitor/user_read_gate/probe group registration, in-band codex truncation warning). No cap lowered.
+chela-tools = 15060
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -790,7 +793,8 @@ chela-tools = 14970
 # 9487 -> 9526 (B27 fix round 1 chela#1088, loc_bump, 2026-11-25): exact +39, the 401 path becomes compare-and-clear (clear_if_unchanged), an unreadable store or an expired rotated credential is an error, a refresh save never overwrites a newer store (save_refreshed), and a malformed refresh body is an Auth error. Measured 9487 at the previous head, 9526 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 9526 -> 9580 (B28 chela#1110, loc_bump): exact +54, one codex_status_error helper replaces four copies of the Codex auth error build and now marks 408/429 retryable with the Retry-After hint, a missing or non-integer expires_in becomes a warned 300s expiry, a refresh JWT parse failure warns, the poll loop retries 408/429 and names its last transient error at the deadline, a failed delete of a dead credential is an error, and AnthropicClient gains credential_fingerprint. Measured 9526 at base e31a58c, 9580 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 9580 -> 9658 (B28 fix round 1 chela#1110, loc_bump): exact +78, the unchanged-credential hint names the provider's own login, a quota 429 is not retryable, error bodies are redacted and capped, a bad expires_in falls back to the JWT exp claim, the warnings are once per process, and the poll honors Retry-After within the deadline, floors the server interval and drops a stale transient error. Measured 9580 at the previous head 9902a6a, 9658 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-providers = 9658
+# 9658 -> 9728 (B19 chela#1062 incl. fix round 1, merged onto B28 main, loc_bump, 2026-11-26): exact +70 on top of main (B19 measured +35 then +35 from 9526: kill_failure, track_std_child, bounded reap after refusal, kill_all logs non-ESRCH failures). No cap lowered.
+chela-providers = 9728
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1787,7 +1791,8 @@ chela = 11048
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 66278
+max = 66458
+# 66278 -> 66458 (merge of B19 onto B28 main, loc_bump, 2026-11-26): B19 grew the total by 180 from 66132 (kernel +16, tools +90, providers +70, rpc +3 comment-only under its own cap; measured 66132 -> 66312 on its own base), B28 by 146; 66278 + 180 = 66458. No cap lowered.
 # 66191 -> 66278 (B28 fix round 1 chela#1110, loc_bump): exactly the chela-providers +78 and chela-tools +9 production growth. Measured 66191 at the previous head 9902a6a, 66278 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 66132 -> 66191 (B28 chela#1110, loc_bump): exactly the chela-providers +54 and chela-tools +5 production growth. Measured 66132 at base e31a58c, 66191 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 66081 -> 66132 (B27 fix round 1 chela#1088, loc_bump): exactly the chela-tools +14, chela-providers +39 and chela -2 production growth. Measured 66081 at the previous head, 66132 at this head, via scripts/loc-gate.sh. No cap lowered.

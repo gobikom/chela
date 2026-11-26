@@ -65,11 +65,27 @@ impl TrackedGroup {
     /// SIGKILLed here — the signal the sweep it raced would have sent — and the caller
     /// must reap the leader and report a refused spawn.
     pub fn new(leader_pid: u32) -> io::Result<Self> {
+        Self::register(leader_pid).map_err(|(error, _killed)| error)
+    }
+
+    /// As [`Self::new`]; a refusal also says whether the group's SIGKILL was delivered
+    /// (or the group was already gone), i.e. whether the leader will exit and can be
+    /// waited for without blocking.
+    fn register(leader_pid: u32) -> Result<Self, (io::Error, bool)> {
         let pgid = leader_pid as i32;
         let mut registry = live();
         if registry.shutting_down {
-            signal(pgid, libc::SIGKILL);
-            return Err(shutdown_refusal());
+            // A SIGKILL that failed for a reason other than "already gone" is said in the
+            // error (chela#1062), not dropped.
+            let failure = kill_failure(signal(pgid, libc::SIGKILL), last_errno());
+            let killed = failure.is_none();
+            return Err((
+                match failure {
+                    Some(why) => io::Error::other(format!("{}; {why}", shutdown_refusal())),
+                    None => shutdown_refusal(),
+                },
+                killed,
+            ));
         }
         registry.groups.push(pgid);
         Ok(Self { pgid })
@@ -80,6 +96,65 @@ impl Drop for TrackedGroup {
     fn drop(&mut self) {
         live().groups.retain(|pgid| *pgid != self.pgid);
     }
+}
+
+fn last_errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// `None` when the SIGKILL landed or the group was already gone (ESRCH); otherwise the
+/// reason the group may still be running.
+fn kill_failure(delivered: bool, errno: i32) -> Option<String> {
+    if delivered || errno == libc::ESRCH {
+        return None;
+    }
+    Some(format!(
+        "SIGKILL of the refused group failed (errno {errno}); it may still be running"
+    ))
+}
+
+/// Registers a `std` child that leads its own group (`process_group(0)`). Refused once
+/// shutdown has begun: the group was killed by the registration. The leader is reaped
+/// here without ever blocking on a leader that may still run (chela#1062).
+///
+/// # Errors
+/// Shutdown has begun; the message adds what could not be done to the leader.
+pub fn track_std_child(child: &mut std::process::Child) -> io::Result<TrackedGroup> {
+    TrackedGroup::register(child.id()).map_err(|(error, killed)| {
+        match reap_after_refusal(child, killed) {
+            Some(why) => io::Error::other(format!("{error}; {why}")),
+            None => error,
+        }
+    })
+}
+
+/// `None` once the leader is reaped. `killed`: the SIGKILL landed, so a plain `wait` is
+/// bounded; otherwise poll for at most [`REFUSAL_REAP_BOUND`].
+fn reap_after_refusal(child: &mut std::process::Child, killed: bool) -> Option<String> {
+    if killed {
+        return child
+            .wait()
+            .err()
+            .map(|e| format!("leader wait failed: {e}"));
+    }
+    let deadline = Instant::now() + REFUSAL_REAP_BOUND;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return None,
+            Ok(None) if Instant::now() >= deadline => return Some("leader not reaped".to_string()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Some(format!("leader wait failed: {e}")),
+        }
+    }
+}
+
+const REFUSAL_REAP_BOUND: Duration = Duration::from_secs(1);
+
+/// Test support: whether `pgid` is currently registered.
+#[doc(hidden)]
+#[must_use]
+pub fn is_tracked_for_tests(pgid: i32) -> bool {
+    live().groups.contains(&pgid)
 }
 
 fn signal(pgid: i32, signal: libc::c_int) -> bool {
@@ -94,7 +169,9 @@ pub fn kill_all() {
     let mut registry = live();
     registry.shutting_down = true;
     for pgid in &registry.groups {
-        signal(*pgid, libc::SIGKILL);
+        if let Some(why) = kill_failure(signal(*pgid, libc::SIGKILL), last_errno()) {
+            eprintln!("[chela] exit sweep, group {pgid}: {why}");
+        }
     }
 }
 
@@ -196,6 +273,57 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         true
+    }
+
+    /// chela#1062: only a SIGKILL that failed for a reason other than "gone" is reported.
+    #[test]
+    fn kill_failure_reports_everything_but_delivery_and_esrch() {
+        assert!(kill_failure(true, 0).is_none());
+        assert!(kill_failure(false, libc::ESRCH).is_none());
+        let why = kill_failure(false, libc::EPERM).expect("EPERM is a failure");
+        assert!(why.contains(&libc::EPERM.to_string()), "{why}");
+    }
+
+    /// chela#1062 review I1: a refusal whose SIGKILL did not land must not block on a
+    /// leader that is still running.
+    #[test]
+    fn refusal_with_an_undelivered_kill_returns_promptly_and_says_so() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn");
+        let start = Instant::now();
+        let why = reap_after_refusal(&mut child, false).expect("still running");
+        assert!(why.contains("leader not reaped"), "{why}");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        let _ = child.kill();
+        assert!(
+            reap_after_refusal(&mut child, true).is_none(),
+            "reaped once killed"
+        );
+    }
+
+    /// chela#1062: a `std` child registers, and unregisters when the guard drops.
+    #[test]
+    fn track_std_child_registers_until_dropped() {
+        use std::os::unix::process::CommandExt as _;
+        let _serial = serial();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn");
+        let pgid = child.id() as i32;
+        let group = track_std_child(&mut child).expect("registered");
+        assert!(is_tracked_for_tests(pgid));
+        drop(group);
+        assert!(!is_tracked_for_tests(pgid));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// chela#1010 (T-S1a): once the exit sweep has begun, registering a live group is

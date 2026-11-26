@@ -1332,8 +1332,7 @@ fn b4_an_inherited_fd_is_closed_before_main_does_any_work() {
     // kept file by the path used below; else the leak check could never match.
     let own = child_fds(std::process::id()).expect("harness: cannot list this process's fds");
     assert!(
-        own.iter()
-            .any(|fd| fd.fd == raw && fd.target == path.to_string_lossy()),
+        holds_fd(&own, raw, &path),
         "the fd matcher cannot see the file this test holds as fd {raw} ({path:?}); \
          the leak check below would pass without the sweep"
     );
@@ -1365,6 +1364,34 @@ fn b4_an_inherited_fd_is_closed_before_main_does_any_work() {
         leaked.is_empty(),
         "chela must close an fd >= 3 inherited at launch (it was fd {raw}) before main \
          does any work; still open as {leaked:?}"
+    );
+}
+
+/// The matcher control of the b4 test: whether `fds` lists `path` as fd `raw`.
+fn holds_fd(fds: &[ChildFd], raw: i32, path: &std::path::Path) -> bool {
+    fds.iter()
+        .any(|fd| fd.fd == raw && fd.target == path.to_string_lossy())
+}
+
+/// AC-F3 (chela#1062): the negative case — a matcher that cannot see the held file is
+/// reported as blind, so the b4 control fails instead of letting the leak check pass.
+#[test]
+fn b4_matcher_control_is_false_when_the_file_is_not_listed() {
+    let path = std::path::Path::new("/tmp/held-file");
+    let listed = |fd: i32, target: &str| ChildFd {
+        fd,
+        target: target.to_string(),
+        access: 0,
+    };
+    assert!(holds_fd(&[listed(7, "/tmp/held-file")], 7, path));
+    assert!(!holds_fd(&[], 7, path), "empty listing");
+    assert!(
+        !holds_fd(&[listed(8, "/tmp/held-file")], 7, path),
+        "wrong fd"
+    );
+    assert!(
+        !holds_fd(&[listed(7, "/tmp/other")], 7, path),
+        "wrong target"
     );
 }
 

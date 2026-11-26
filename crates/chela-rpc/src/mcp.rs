@@ -214,6 +214,10 @@ impl StdioIo {
             cmd.env(k, v);
         }
 
+        // chela#1062: deliberately not registered with `chela_providers::process_group`:
+        // that crate depends on this one, so the tracker is unreachable from here. The
+        // server is therefore NOT covered by the forced-exit sweep: `kill_on_drop` signals
+        // only the leader, so a grandchild of the server can outlive a forced exit.
         #[cfg(unix)]
         cmd.process_group(0);
 

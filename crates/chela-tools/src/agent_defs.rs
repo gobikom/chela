@@ -2,7 +2,8 @@
 //!
 //! Definitions are `.claude/agents/*.md` files: a `---` frontmatter block with `name`,
 //! `description`, optional `tools` and `model`, then the body, which becomes the
-//! subagent's system prompt. Project definitions shadow user ones of the same name.
+//! subagent's system prompt. Project definitions shadow user ones of the same name, and
+//! both shadow the built-in `general-purpose` and `Explore`.
 //! There is no YAML crate in the workspace, so the frontmatter scan is hand-rolled
 //! like `chela_kernel::skills`.
 
@@ -11,6 +12,31 @@ use std::path::{Path, PathBuf};
 
 /// The tool a subagent never receives, so subagents cannot spawn subagents.
 pub const AGENT_TOOL: &str = "agent";
+
+type Builtin = (
+    &'static str,
+    &'static str,
+    Option<&'static [&'static str]>,
+    &'static str,
+);
+
+/// Built-in types (chela#760). `tools: None` inherits the parent's set; either way
+/// `allowed_for` intersects with the parent's and strips `agent`, so a built-in can never
+/// widen a child's tools.
+const BUILTINS: &[Builtin] = &[
+    (
+        "general-purpose",
+        "General-purpose agent for multi-step tasks and searches; inherits the parent's tools.",
+        None,
+        "Complete the task in the prompt. Return a concise final report of what you found or did.",
+    ),
+    (
+        "Explore",
+        "Search agent, intended read-only (bash follows the parent's policy; not enforced by the type).",
+        Some(&["read_file", "grep_search", "glob_search", "bash"]),
+        "Search and read only; never modify files. Return a concise report with file paths and line numbers.",
+    ),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentDef {
@@ -22,6 +48,16 @@ pub struct AgentDef {
     pub body: String,
     pub file_path: PathBuf,
 }
+
+impl AgentDef {
+    /// A file definition that takes the place of a built-in of the same name.
+    #[must_use]
+    pub fn overrides_builtin(&self) -> bool {
+        self.file_path != Path::new(BUILTIN_PATH) && BUILTINS.iter().any(|b| b.0 == self.name)
+    }
+}
+
+const BUILTIN_PATH: &str = "<built-in>";
 
 #[derive(Debug, Default)]
 pub struct AgentRegistry {
@@ -48,7 +84,33 @@ impl AgentRegistry {
         if let Some(home) = home {
             reg.load_dir(&home.join(".claude/agents"), None);
         }
+        reg.add_builtins();
         reg
+    }
+
+    /// chela#760: built-ins come last, so a project or user file of the same name wins.
+    fn add_builtins(&mut self) {
+        for (name, description, tools, body) in BUILTINS {
+            // A file named after a built-in that failed to load must not be replaced
+            // silently by it: the name stays unresolved and the error names the file.
+            if self
+                .errors
+                .iter()
+                .any(|(path, _)| path.file_stem().is_some_and(|stem| stem == *name))
+            {
+                continue;
+            }
+            self.defs
+                .entry((*name).to_string())
+                .or_insert_with(|| AgentDef {
+                    name: (*name).to_string(),
+                    description: (*description).to_string(),
+                    tools: tools.map(|t| t.iter().map(ToString::to_string).collect()),
+                    model: None,
+                    body: (*body).to_string(),
+                    file_path: PathBuf::from(BUILTIN_PATH),
+                });
+        }
     }
 
     fn load_dir(&mut self, dir: &Path, confine_to: Option<&Path>) {
@@ -297,6 +359,94 @@ mod tests {
         dir
     }
 
+    // chela#760: built-in definitions.
+    #[test]
+    fn builtin_general_purpose_resolves_with_no_agents_dir() {
+        let root = scratch("builtin");
+        let reg = AgentRegistry::discover(&root, Some(&root.join("home")));
+        let def = reg.resolve("general-purpose").expect("built-in");
+        assert!(def.tools.is_none(), "inherits the parent's set");
+        assert!(!def.body.is_empty());
+        assert!(reg.resolve("Explore").is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_definition_overrides_builtin_project_then_user() {
+        let root = scratch("override");
+        let home = root.join("home");
+        write(
+            &home.join(".claude/agents"),
+            "g.md",
+            "---\nname: general-purpose\n---\nuser",
+        );
+        let proj = root.join("proj");
+        let reg = AgentRegistry::discover(&proj, Some(&home));
+        assert_eq!(reg.resolve("general-purpose").expect("u").body, "user");
+        write(
+            &proj.join(".claude/agents"),
+            "g.md",
+            "---\nname: general-purpose\n---\nproject",
+        );
+        let reg = AgentRegistry::discover(&proj, Some(&home));
+        assert_eq!(reg.resolve("general-purpose").expect("p").body, "project");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builtins_never_widen_tools_and_never_get_agent() {
+        let root = scratch("widen");
+        let reg = AgentRegistry::discover(&root, None);
+        let parent = set(&["read_file", "write_file", "agent", "bash"]);
+        for name in ["general-purpose", "Explore"] {
+            let (allowed, _) = allowed_for(reg.resolve(name).expect(name), &parent);
+            assert!(allowed.is_subset(&parent), "{name}");
+            assert!(!allowed.contains(AGENT_TOOL), "{name}");
+        }
+        let (gp, _) = allowed_for(reg.resolve("general-purpose").expect("gp"), &parent);
+        assert_eq!(gp, set(&["read_file", "write_file", "bash"]));
+        let (explore, _) = allowed_for(reg.resolve("Explore").expect("e"), &parent);
+        assert!(!explore.contains("write_file"), "{explore:?}");
+        let (explore, dropped) = allowed_for(reg.resolve("Explore").expect("e"), &set(&["bash"]));
+        assert_eq!(explore, set(&["bash"]));
+        assert!(dropped.contains(&"read_file".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_malformed_file_named_after_a_builtin_does_not_fall_back_to_it() {
+        let root = scratch("badbuiltin");
+        write(
+            &root.join(".claude/agents"),
+            "general-purpose.md",
+            "just text, no frontmatter",
+        );
+        let reg = AgentRegistry::discover(&root, None);
+        let error = reg
+            .resolve("general-purpose")
+            .expect_err("not the built-in");
+        assert!(error.contains("general-purpose.md"), "{error}");
+        assert!(error.contains("did not load"), "{error}");
+        assert!(reg.resolve("Explore").is_ok(), "other built-ins stay");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unknown_type_error_lists_builtins_and_files() {
+        let root = scratch("unknownlist");
+        write(
+            &root.join(".claude/agents"),
+            "a.md",
+            "---\nname: alpha\n---\nb",
+        );
+        let reg = AgentRegistry::discover(&root, None);
+        let error = reg.resolve("nope").expect_err("unknown");
+        for name in ["alpha", "general-purpose", "Explore"] {
+            assert!(error.contains(name), "{error}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn unknown_subagent_type_is_refused() {
         let reg = AgentRegistry::default();
@@ -313,7 +463,10 @@ mod tests {
             "---\nname: alpha\n---\nbody",
         );
         let reg = AgentRegistry::discover(&root, None);
-        assert!(reg.resolve("beta").expect_err("x").contains("known: alpha"));
+        assert!(reg
+            .resolve("beta")
+            .expect_err("x")
+            .contains("known: Explore, alpha, general-purpose"));
         assert_eq!(reg.resolve("alpha").expect("alpha").body, "body");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -386,7 +539,7 @@ mod tests {
         write(&agents, "noname.md", "---\ndescription: d\n---\nb");
         write(&agents, "badtools.md", "---\nname: bt\ntools: \"\"\n---\nb");
         let reg = AgentRegistry::discover(&root, None);
-        assert!(reg.is_empty());
+        assert_eq!(reg.names(), ["Explore", "general-purpose"]);
         assert_eq!(reg.errors().len(), 3);
         let error = reg.resolve("bt").expect_err("bt");
         assert!(error.contains("badtools.md"), "{error}");

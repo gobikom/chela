@@ -701,9 +701,9 @@ fn summarise<C: ApiClient>(
             AssistantEvent::SubprocessPolicyBlock { .. } => {}
             // chela#957: compaction has no observer; best-effort stderr.
             AssistantEvent::ProviderWarning(message) => {
-                let _ = std::io::Write::write_fmt(
+                let _ = std::io::Write::write_all(
                     &mut std::io::stderr(),
-                    format_args!("[compact] provider warning: {message}\n"),
+                    provider_warning_line(&message).as_bytes(),
                 );
             }
         }
@@ -785,6 +785,19 @@ fn sanitise_for_terminal(text: &str) -> String {
     strip_terminal_unsafe(text).take(512).collect()
 }
 
+/// chela#1062: the stderr line for a provider warning during compaction. The text is
+/// server-supplied, so it is redacted (credential patterns) and stripped of terminal
+/// control characters before printing.
+fn provider_warning_line(message: &str) -> String {
+    // Order matters: strip first, so a token split by a zero-width character is whole when
+    // redacted, and truncate last, so no prefix of a secret survives a cut.
+    let stripped: String = strip_terminal_unsafe(message).collect();
+    let redacted = chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
+        .redact_for_display(&stripped);
+    let shown: String = redacted.chars().take(512).collect();
+    format!("[compact] provider warning: {shown}\n")
+}
+
 /// Header of the appended manual-instructions block. An authority marker —
 /// "from the user" — so the transcript is swept for it before the genuine
 /// block is appended (round 1 review, security pass).
@@ -811,8 +824,8 @@ fn neutralise_forged_instruction_markers(rendered: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        compact_session, estimate_session_tokens, is_context_exhausted, CompactTrigger,
-        CompactionConfig, CompactionOutcome, SUMMARY_SYSTEM,
+        compact_session, estimate_session_tokens, is_context_exhausted, provider_warning_line,
+        CompactTrigger, CompactionConfig, CompactionOutcome, SUMMARY_SYSTEM,
     };
     use crate::conversation::{ApiClient, ApiRequest, AssistantEvent, RuntimeError, StreamOutcome};
     use chela_context::{
@@ -876,6 +889,23 @@ mod tests {
             session.push(ConversationMessage::user_text("x".repeat(text_len)));
         }
         session
+    }
+
+    #[test]
+    fn provider_warning_line_redacts_credentials_and_control_bytes() {
+        let token = format!("ghp_{}", "a".repeat(36));
+        let line = provider_warning_line(&format!("bad {token} \u{1b}[2Jend"));
+        assert!(!line.contains(&token), "{line}");
+        assert!(!line.contains('\u{1b}'), "{line}");
+        assert!(line.starts_with("[compact] provider warning: ") && line.ends_with('\n'));
+    }
+
+    #[test]
+    fn provider_warning_line_redacts_a_token_split_by_a_zero_width_character() {
+        let token = format!("ghp_{}\u{200B}{}", "a".repeat(18), "b".repeat(18));
+        let line = provider_warning_line(&format!("bad {token}"));
+        assert!(!line.contains("ghp_aaaa"), "{line}");
+        assert!(!line.contains('\u{200B}'), "{line}");
     }
 
     #[test]

@@ -1323,6 +1323,20 @@ mod tests {
     }
 
     #[test]
+    fn general_purpose_runs_without_a_definition_file_and_never_gets_agent() {
+        let f = Fixture::new("gp", &writes("done"));
+        std::fs::remove_dir_all(f.dir.join("proj/.claude")).expect("no agents dir");
+        let input = r#"{"subagent_type":"general-purpose","description":"d","prompt":"p"}"#;
+        let out = f.ctx().run_blocking("c", input).expect("built-in runs");
+        assert!(out.contains("done"), "{out}");
+        let argv = f.argv();
+        assert!(
+            argv.contains("--tools bash,read_file --system-prompt-file"),
+            "{argv}"
+        );
+    }
+
+    #[test]
     fn unknown_type_and_background_and_extra_fields_are_refused() {
         let f = Fixture::new("refuse", &writes("x"));
         let unknown = r#"{"subagent_type":"nope","description":"d","prompt":"p"}"#;

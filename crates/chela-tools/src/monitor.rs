@@ -560,6 +560,9 @@ struct MonitorHandle {
     /// cleanup worker has been joined (its reap already happened).
     armed: bool,
     pgid: i32,
+    /// chela#1062: registered so a forced exit's `kill_all` reaches the monitor too.
+    /// Dropped after `Drop::drop` has killed the group.
+    group: Option<chela_providers::process_group::TrackedGroup>,
     child: Option<Child>,
     stdout: Option<ReaderHandle>,
     stderr: Option<ReaderHandle>,
@@ -721,6 +724,10 @@ impl MonitorSupervisor {
             .spawn()
             .map_err(|e| format!("monitor_start failed to spawn `{}`: {e}", input.command))?;
         let pgid = child.id() as i32;
+        // chela#1062: refused once shutdown has begun (the registration killed the group
+        // and reaped the leader), so no monitor starts behind the exit sweep.
+        let group = chela_providers::process_group::track_std_child(&mut child)
+            .map_err(|e| format!("monitor_start refused: {e}"))?;
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -760,6 +767,7 @@ impl MonitorSupervisor {
             state: MonitorState::Running,
             armed: true,
             pgid,
+            group: Some(group),
             child: Some(child),
             stdout: stdout_reader,
             stderr: stderr_reader,
@@ -897,6 +905,8 @@ impl MonitorSupervisor {
         let redactor = handle.redactor.clone();
         let description = handle.description.clone();
         handle.armed = false; // this path reaps child + joins readers itself
+                              // chela#1062: stays registered until the final SIGKILL below.
+        let group = handle.group.take();
         drop(handle);
 
         let result = terminate_with_grace(
@@ -914,6 +924,7 @@ impl MonitorSupervisor {
             TERM_GRACE,
             shared,
         );
+        drop(group);
         let mut inner = self.shared.inner.lock().unwrap_or_else(poisoned);
         push_finished(&mut inner, result.clone());
         Ok(result)
@@ -1744,6 +1755,33 @@ mod tests {
         let _ = sup.stop(&id);
     }
 
+    /// chela#1062: a running monitor's group is registered for the exit sweep and is
+    /// unregistered once the monitor is stopped.
+    #[test]
+    fn a_running_monitor_group_is_tracked_until_stopped() {
+        use chela_providers::process_group::is_tracked_for_tests;
+        let mut sup = MonitorSupervisor::new();
+        let id = sup
+            .start(&start_input("sleep 30", 60), None)
+            .expect("start");
+        let pgid = sup
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(poisoned)
+            .active
+            .get(&id)
+            .expect("active")
+            .pgid;
+        assert!(is_tracked_for_tests(pgid), "monitor group not registered");
+        let _ = sup.stop(&id).expect("stop");
+        let start = Instant::now();
+        while is_tracked_for_tests(pgid) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!is_tracked_for_tests(pgid), "group still registered");
+    }
+
     #[test]
     fn ac3_stop_returns_final_output_and_status() {
         let mut sup = MonitorSupervisor::new();
@@ -2398,6 +2436,7 @@ mod tests_isolation {
             state: MonitorState::Running,
             armed: false,
             pgid: 0,
+            group: None,
             child: None,
             stdout: None,
             stderr: None,

@@ -2526,8 +2526,8 @@ pub fn skill_tool_spec(registry: Option<&SkillRegistry>, has_builtins: bool) -> 
     })
 }
 
-/// chela#750: the `agent` tool spec; `None` while no definition resolves, so a host
-/// with no `.claude/agents` never advertises a tool that could only fail.
+/// chela#750: the `agent` tool spec; `None` while no definition resolves (an empty
+/// registry; `discover` always includes the built-ins, chela#760).
 #[must_use]
 pub fn agent_tool_spec(reg: &agent_defs::AgentRegistry) -> Option<ToolSpec> {
     if reg.is_empty() {
@@ -2540,10 +2540,16 @@ pub fn agent_tool_spec(reg: &agent_defs::AgentRegistry) -> Option<ToolSpec> {
     for def in reg.defs() {
         let first = def.description.lines().next().unwrap_or("");
         let short: String = first.chars().take(90).collect();
-        let line = if listing.len() < 3072 && !short.is_empty() {
-            format!("\n- {}: {short}", def.name)
+        // chela#760 review S2: a file standing in for a built-in names its source.
+        let name = if def.overrides_builtin() {
+            format!("{} (from {})", def.name, def.file_path.display())
         } else {
-            format!("\n- {}", def.name)
+            def.name.clone()
+        };
+        let line = if listing.len() < 3072 && !short.is_empty() {
+            format!("\n- {name}: {short}")
+        } else {
+            format!("\n- {name}")
         };
         listing.push_str(&line);
     }
@@ -4430,21 +4436,44 @@ impl ApiClient for ChatGptCodexRuntimeClient {
             &mut self.failed_calls,
             self.client.stream(&responses_request),
         )?;
-        let (events, provider_finished) =
+        let (mut events, provider_finished) =
             count_failed_call(&mut self.failed_calls, streamed).map_err(map_provider_error)?;
 
-        if !provider_finished {
-            let _ = std::io::Write::write_all(
-                &mut std::io::stderr(),
-                b"[chatgpt-codex] warning: stream ended without response.completed \
-                  \xe2\x80\x94 response may be truncated\n",
-            );
-        }
+        // chela#1062: through the in-band provider warning, so the turn observer is the one
+        // writer (redacted, once, and in the JSON event stream too), not a raw stderr write.
+        warn_if_unfinished(&mut events, provider_finished);
 
         Ok(StreamOutcome {
             events,
             provider_finished,
         })
+    }
+}
+
+/// chela#1062: the codex adapter's truncated-stream warning, in-band.
+fn warn_if_unfinished(events: &mut Vec<AssistantEvent>, provider_finished: bool) {
+    if !provider_finished {
+        events.push(AssistantEvent::ProviderWarning(
+            "stream ended without response.completed \u{2014} response may be truncated"
+                .to_string(),
+        ));
+    }
+}
+
+#[cfg(test)]
+mod unfinished_warning_tests {
+    use super::*;
+
+    #[test]
+    fn an_unfinished_stream_warns_in_band_and_a_finished_one_does_not() {
+        let mut events = Vec::new();
+        warn_if_unfinished(&mut events, true);
+        assert!(events.is_empty());
+        warn_if_unfinished(&mut events, false);
+        assert!(matches!(
+            events.as_slice(),
+            [AssistantEvent::ProviderWarning(m)] if m.contains("may be truncated")
+        ));
     }
 }
 
@@ -8946,6 +8975,49 @@ mod agent_spec_tests {
         }
         assert!(spec.description.len() < 6000, "{}", spec.description.len());
         assert!(agent_tool_spec(&agent_defs::AgentRegistry::default()).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_overriding_a_builtin_shows_its_source_path() {
+        let root = std::env::temp_dir().join(format!("chela-760-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let agents = root.join(".claude/agents");
+        std::fs::create_dir_all(&agents).expect("dirs");
+        std::fs::write(
+            agents.join("general-purpose.md"),
+            "---\nname: general-purpose\ndescription: mine\n---\nbody",
+        )
+        .expect("def");
+        let reg = agent_defs::AgentRegistry::discover(&root, None);
+        let spec = agent_tool_spec(&reg).expect("spec");
+        assert!(
+            spec.description.contains("general-purpose (from ")
+                && spec.description.contains("general-purpose.md"),
+            "{}",
+            spec.description
+        );
+        assert!(
+            !spec.description.contains("Explore (from"),
+            "{}",
+            spec.description
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_tool_spec_is_offered_with_no_files_and_lists_builtins() {
+        let root = std::env::temp_dir().join(format!("chela-760-spec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dirs");
+        let reg = agent_defs::AgentRegistry::discover(&root, None);
+        let spec = agent_tool_spec(&reg).expect("offered without any definition file");
+        assert!(
+            spec.description.contains("general-purpose"),
+            "{}",
+            spec.description
+        );
+        assert!(spec.description.contains("Explore"), "{}", spec.description);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

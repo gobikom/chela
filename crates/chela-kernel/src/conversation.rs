@@ -1776,6 +1776,10 @@ fn run_verify_command(
     use std::process::Command;
     use std::time::{Duration, Instant};
 
+    // chela#1062: deliberately not registered with `chela_providers::process_group`: that
+    // crate depends on this one, so the tracker is unreachable from here. It is therefore
+    // NOT covered by the forced-exit sweep: it is bounded (120 s) and torn down on its own
+    // deadline and on the cancellation token only, so a forced exit can leave it running.
     let mut cmd = Command::new("bash");
     cmd.arg("-c")
         .arg(command)
