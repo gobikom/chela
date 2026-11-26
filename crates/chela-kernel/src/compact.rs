@@ -702,9 +702,9 @@ fn summarise<C: ApiClient>(
             // chela#957: compaction has no observer, so stderr is the channel (best-effort:
             // a stderr that cannot be written must not panic a compaction).
             AssistantEvent::ProviderWarning(message) => {
-                let _ = std::io::Write::write_all(
+                let _lost = write_warning_best_effort(
                     &mut std::io::stderr(),
-                    provider_warning_line(&message).as_bytes(),
+                    &provider_warning_line(&message),
                 );
             }
         }
@@ -794,6 +794,39 @@ fn provider_warning_line(message: &str) -> String {
     )
 }
 
+/// chela#1132: set once a provider warning could not be written to stderr (broken or closed
+/// stderr). Process-wide because the writers (the [`crate::TurnObserver`] default, compaction)
+/// have no handle to the emitter; the binary reads it at turn end and folds it into its
+/// existing delivery-failed exit path. Never `eprintln!` here: it panics on a broken stderr.
+static WARNING_DELIVERY_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Writes a warning line best-effort and returns whether it was LOST. A broken pipe is the
+/// consumer going away, not a loss (as in the binary's `provider_warning_fallback`); any other
+/// error is recorded in the flag. Never panics, never retries.
+pub fn write_warning_best_effort(out: &mut impl std::io::Write, line: &str) -> bool {
+    match out.write_all(line.as_bytes()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            WARNING_DELIVERY_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Clears the process-wide flag so a test can assert it from a known state.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn reset_warning_delivery_failed_for_tests() {
+    WARNING_DELIVERY_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether any provider warning was lost to a failing stderr (see [`write_warning_best_effort`]).
+#[must_use]
+pub fn warning_delivery_failed() -> bool {
+    WARNING_DELIVERY_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// chela#1126: the stderr line for a provider warning no observer handles (the
 /// [`crate::TurnObserver::on_provider_warning`] default). Same text rules as compaction.
 #[must_use]
@@ -840,6 +873,37 @@ fn neutralise_forged_instruction_markers(rendered: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// chela#1132: a failing stderr is recorded, never a panic; a broken pipe is not a loss.
+    #[test]
+    fn warning_write_failure_is_recorded_except_a_broken_pipe() {
+        struct Failing(std::io::ErrorKind);
+        impl std::io::Write for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        super::reset_warning_delivery_failed_for_tests();
+        assert!(!super::warning_delivery_failed());
+        assert!(!super::write_warning_best_effort(
+            &mut Failing(std::io::ErrorKind::BrokenPipe),
+            "gone\n"
+        ));
+        assert!(
+            !super::warning_delivery_failed(),
+            "a broken pipe is not a loss"
+        );
+        assert!(super::write_warning_best_effort(
+            &mut Failing(std::io::ErrorKind::StorageFull),
+            "lost\n"
+        ));
+        assert!(super::warning_delivery_failed());
+        super::reset_warning_delivery_failed_for_tests();
+        assert!(!super::warning_delivery_failed());
+    }
+
     use super::{
         compact_session, estimate_session_tokens, is_context_exhausted, provider_warning_line,
         CompactTrigger, CompactionConfig, CompactionOutcome, SUMMARY_SYSTEM,

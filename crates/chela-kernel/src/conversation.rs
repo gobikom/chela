@@ -2300,9 +2300,9 @@ pub trait TurnObserver {
     /// twice and, with no known-value redactor here, a secret that is not pattern-shaped
     /// would reach stderr unredacted.
     fn on_provider_warning(&mut self, message: &str) {
-        let _ = std::io::Write::write_all(
+        let _lost = crate::compact::write_warning_best_effort(
             &mut std::io::stderr(),
-            crate::compact::provider_warning_stderr_line(message).as_bytes(),
+            &crate::compact::provider_warning_stderr_line(message),
         );
     }
     /// chela#651 P1b: a tier `Ask` is about to be put to the human.

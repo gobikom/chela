@@ -344,7 +344,9 @@
 # 11556 -> 11592 (B35 chela#1126, loc_bump, 2026-11-26): exact +36, the TurnObserver default for a provider warning writes the redacted stderr line (provider_warning_stderr_line, provider_warning_text split out of provider_warning_line) and the verify command registers its group with the process registry (track_std_child). Measured 11556 at base 8d6b76e, 11592 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11592 -> 11600 (B35 fix round 1 chela#1126, loc_bump, 2026-11-26): exact +8, a refused verify spawn reports cancelled and the registration is dropped once the leader is reaped. Measured 11592 at the previous head 7ceaa56, 11600 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11600 -> 11605 (B37 chela#1126, loc_bump, 2026-11-26): exact +5, the subprocess truncation warning goes through the turn observer (warn_subprocess_unfinished). Measured 11600 at base 13cc8b0, 11605 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 11605
+# 11605 -> 11610 (B38 chela#1132, loc_bump, 2026-11-26): exact +5, WARNING_DELIVERY_FAILED and write_warning_best_effort record a provider warning lost to a broken stderr. Measured 11605 at base 5be54a7, 11610 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 11610 -> 11625 (B38 fix round 1 chela#1132, loc_bump, 2026-11-26): exact +15, write_warning_best_effort returns the loss and spares a broken pipe; test reset hook. Measured 11610 at the previous head 11d7e56, 11625 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 11625
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1485,7 +1487,9 @@ chela-tui = 4500
 # 11077 -> 11098 (B35 chela#1126, loc_bump, 2026-11-26): exact +21, a stream-json provider warning that cannot be delivered as an event falls back to a scrubbed stderr line (provider_warning_fallback). Measured 11077 at base 8d6b76e, 11098 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11098 -> 11109 (B35 fix round 1 chela#1126, loc_bump, 2026-11-26): exact +11, VerboseObserver no-ops provider warnings and the stream fallback names a non-broken-pipe emit error. Measured 11098 at the previous head 7ceaa56, 11109 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11109 -> 11114 (B37 fix round 1 chela#1126, loc_bump, 2026-11-26): exact +5, provider warnings are sanitised before they are redacted (redacted_warning). Measured 11109 at the previous head ec4c418, 11114 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela = 11114
+# 11114 -> 11119 (B38 chela#1132, loc_bump, 2026-11-26): exact +5, the stream/text observer notes a lost warning as a delivery failure and the one-shot exit code reads the kernel flag. Measured 11114 at base 5be54a7, 11119 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 11119 -> 11149 (B38 fix round 1 chela#1132, loc_bump, 2026-11-26): exact +30, warn_to on the stream and text observers, final_exit_code and delivery_failed_any. Measured 11119 at the previous head 11d7e56, 11149 at this head, via scripts/loc-gate.sh. No cap lowered.
+chela = 11149
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1804,7 +1808,9 @@ chela = 11114
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 66814
+max = 66919
+# 66855 -> 66919 (B38 fix round 1 chela#1132, loc_bump, 2026-11-26): exactly kernel +15, chela +30 and providers +19 (capped key run stays withheld, checked stderr writes); providers stays under its own cap. Measured 66855 at the previous head 11d7e56, 66919 at this head, via scripts/loc-gate.sh. No cap lowered.
+# 66814 -> 66855 (B38 chela#1132, loc_bump, 2026-11-26): exactly kernel +5, chela +5 and providers +31 (key-run line cap and base64-dense withholding; providers stays under its own cap). Measured 66814 at base 5be54a7, 66855 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 66790 -> 66814 (B37 chela#1126, loc_bump, 2026-11-26): exactly kernel +5, tools +4 and providers +15 (is_key_body prose rule and its trade-off note). Measured 66790 at base 13cc8b0, 66814 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 66741 -> 66790 (B35 fix round 1 chela#1126, loc_bump, 2026-11-26): exactly kernel +8, tools +31, chela +11 and policy -1 (doc comments merged). Measured 66741 at the previous head 7ceaa56, 66790 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 66584 -> 66741 (B35 chela#1126, loc_bump, 2026-11-26): exactly the production growth of kernel +36, tools +54, chela +21, rpc +12 and policy +174 less providers -140: the live-process-group registry moved from chela-providers to chela-policy (a leaf crate) so the kernel and the MCP client can register their spawns with it. Measured 66584 at base 8d6b76e, 66741 at this head, via scripts/loc-gate.sh. No cap lowered.
@@ -1938,13 +1944,15 @@ max = 66814
 # 2682 -> 2685 (chela#624, PR #643 review r1): work_acs_passed assertions.
 # 2685 -> 2765 (agent-devops#1382): glm_flash_and_gpt_6_1_terra_exact_pricing, +80, measured via loc-gate.sh.
 # 2765 -> 2779 (agent-devops#1382 review round 1): unpriced-variant assertions, +14, via loc-gate.sh.
-chela-context = 2779
+# 2779 -> 3555 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
+chela-context = 3555
 # 215 -> 251 (chela#651 P1b): hook layer forwards an approval Ask; a hook deny wins.
 # 251 -> 495 (chela#844 W3-4, PR #851 review round 1, via ci/update-loc-baselines.sh --apply):
 # strip_unsafe_chars unit tests (control/bidi/zero-width incl. the multi-line \n
 # fix), PostCompactRun text/failure split tests, post_compact_stdout_is_sanitized,
 # validate_post_compact_hooks_rejects_fail_mode. +244, measured via loc-gate.sh.
-chela-hooks = 495
+# 495 -> 770 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
+chela-hooks = 770
 # chela#412 Phase 2: migrate tests (should_migrate, progress_guard, wip_commit).
 # 92 -> 231 -> 233 (chela#412 Phase 2b+3 + #438 + #453): run_log events, supervise kill-9 recovery, orchestrate + passthrough_without tests.
 # 233 -> 280 (chela#468): parse_decision error-variant tests (NoFile, BadJson, MissingSummary, NonceMismatch, UnrecognizedVerdict).
@@ -1952,7 +1960,8 @@ chela-hooks = 495
 # 312 -> 400 (chela#469): llm_decide fresh/0700/unpredictable result-dir test (fake chela).
 # 400 -> 412 (chela#469 part 2): fake chela records argv and checks the 0600 prompt file; argv-leak assertion.
 # 412 -> 484 (chela#469 part 2 review r1): prompt-write failure under ulimit -f 0 aborts, never spawns, leaves no dir.
-chela-orchestrate = 484
+# 484 -> 479 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
+chela-orchestrate = 479
 # NEW (chela#440): content store tests — put/peek/load/gc lifecycle, blob dedup,
 # concurrent writes, degraded mode, ref_id uniqueness, GC 2-step, SHA verify.
 chela-store = 414
@@ -2085,7 +2094,9 @@ chela-store = 414
 # --apply): post_compact_failure_emits_notice, post_compact_stdout_is_sanitized_before_injection,
 # plus the Invariant O (chela#844 W3-3) and Invariant P (W3-4) matrix tests accumulated
 # on this branch since the last baseline sync. +1017, measured via loc-gate.sh.
-chela-kernel = 13715
+# 13715 -> 15775 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
+# 15775 -> 15790 (chela#1132): stale baseline re-synced to the measured test LOC (B38 fix round 1: the new tests).
+chela-kernel = 15790
 # 9726 -> 9794 (chela#651 P1c 2/N): read_file runs the chain and the secret path rules (mutant: drop secret_path_reason).
 # 9794 -> 9818 (chela#651 P1c 2/N review r1): only policy refusals are policy blocks (an absent file is not).
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
@@ -2099,7 +2110,8 @@ chela-kernel = 13715
 # 1777 -> 1808 (chela#651 P1c 2/N): secret_path_reason: name markers, .env, configured credential/source/dir paths.
 # 1808 -> 1809 (chela#651 P1d C): propose_plan is in the exact planning allow-list.
 # 1809 -> 1810 (chela#651 P1d-2): plan_step is in the exact planning allow-list.
-chela-policy = 1810
+# 1810 -> 2055 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
+chela-policy = 2055
 # 3935 -> 4349 (chela#222): codex_auth/codex_auth_store/login_codex/responses_api tests
 # (token model, persistence roundtrip, JWT extraction, device-flow JWT claims, flat tool
 # schema, 3-turn tool loop fixture, SSE event parsing).
@@ -2139,11 +2151,14 @@ chela-policy = 1810
 # 7176 -> 7180 (chela#904 review B10 fix): named StreamProbe type alias for the
 # ScriptedClient.stream_probe tuple to satisfy clippy::type_complexity (-D warnings),
 # caught by CI with --locked after a stale local clippy cache missed it.
-chela-providers = 7180
+# 7180 -> 9806 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
+# 9806 -> 9818 (chela#1132): stale baseline re-synced to the measured test LOC (B38 fix round 1: the new tests).
+chela-providers = 9818
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 # 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.
-chela-rpc = 1012
+# 1012 -> 1166 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
+chela-rpc = 1166
 # 2694 -> 2952 (chela#290): write_file create/update/parents/outside/dotdot/
 # symlink-leaf tests, glob_search find/cap/symlink-outside/absolute/dotdot
 # tests, http_validate_url suite (scheme, private v4+v6, allow_private,
@@ -2221,7 +2236,8 @@ chela-rpc = 1012
 # 9355 -> 9395 (chela#651 P1d-2): the Scripted gate answers plan_step and take_plan_notes; a plan note after tool results is its own user message (Anthropic).
 # 10033 -> 10082 (chela#750 child policy): child policy-inheritance argv tests + RequireApproval denied without waiting.
 # chela#945: measured 13152 at base and 13192 at head (+40 excluded lines for timeout-floor tests).
-chela-tools = 13192
+# 13192 -> 16739 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
+chela-tools = 16739
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -2275,9 +2291,11 @@ chela-tools = 13192
 # --apply): Event::CompactNotice trigger/reason round-trip tests accumulated since
 # the last sync (Invariant O matrix, W3-3) plus this PR's doc-comment update carries
 # no new transport tests itself. +248, measured via loc-gate.sh.
-chela-transport = 5328
+# 5328 -> 6120 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
+chela-transport = 6120
 # 0 -> 96 (epic chela#651 T1): chela-tui plain-args and input tests.
-chela-tui = 96
+# 96 -> 3149 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
+chela-tui = 3149
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -2358,4 +2376,6 @@ chela-tui = 96
 # delivery_watchdog_cancels_on_write_failure unit tests, plus boundary tests
 # b1 (stdin writer closing mid-turn), b3 (idle stdin EOF) and b4 (inherited
 # fd closed before main runs) in tests/interactive_signals.rs.
-chela = 4397
+# 4397 -> 7702 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
+# 7702 -> 7733 (chela#1132): stale baseline re-synced to the measured test LOC (B38 fix round 1: the new tests).
+chela = 7733

@@ -1929,6 +1929,19 @@ fn cost_summary(
     }
 }
 
+impl StreamObserver {
+    /// chela#1132: the fallback lines to `out`; a warning lost on both channels (not a broken
+    /// pipe) fails the delivery, not silently.
+    fn warn_to(&mut self, out: &mut impl std::io::Write, message: &str) {
+        let redacted = redacted_warning(&self.redactor, message);
+        for line in provider_warning_fallback(&self.emitter, redacted) {
+            if chela_kernel::compact::write_warning_best_effort(out, &format!("{line}\n")) {
+                self.emitter.note_delivery_failure();
+            }
+        }
+    }
+}
+
 impl TurnObserver for StreamObserver {
     fn on_provider_usage(
         &mut self,
@@ -2064,10 +2077,7 @@ impl TurnObserver for StreamObserver {
     /// chela#957: a non-fatal provider diagnostic becomes a structured,
     /// non-fatal `error` event (stream-json NDJSON, or the log in text mode).
     fn on_provider_warning(&mut self, message: &str) {
-        let redacted = redacted_warning(&self.redactor, message);
-        for line in provider_warning_fallback(&self.emitter, redacted) {
-            let _ = writeln!(std::io::stderr(), "{line}");
-        }
+        self.warn_to(&mut std::io::stderr(), message);
     }
     fn on_memory_error(&mut self, event: &chela_kernel::conversation::MemoryErrorEvent) {
         // chela#560 review round 1 (Important): memory failures were
@@ -2661,6 +2671,15 @@ struct TextObserver {
 }
 
 impl TextObserver {
+    /// chela#1132: the warning's stderr line to `out`; a lost write (not a broken pipe) is a
+    /// delivery failure on the renderer, not silence.
+    fn warn_to(&mut self, out: &mut impl std::io::Write, message: &str) {
+        let line = format!("{}\n", self.provider_warning_text(message));
+        if chela_kernel::compact::write_warning_best_effort(out, &line) {
+            lock_renderer(&self.renderer).note_delivery_failure();
+        }
+    }
+
     /// The stderr line for a provider warning: sanitised, redacted (known values + shapes),
     /// then scrubbed again. Pure, so a test can read it without a stderr capture.
     fn provider_warning_text(&self, message: &str) -> String {
@@ -2759,7 +2778,7 @@ impl TurnObserver for TextObserver {
     /// chela#957: text mode's emitter is log-only, so the warning also gets
     /// a best-effort stderr line here.
     fn on_provider_warning(&mut self, message: &str) {
-        let _ = writeln!(std::io::stderr(), "{}", self.provider_warning_text(message));
+        self.warn_to(&mut std::io::stderr(), message);
     }
     fn on_verify_started(&mut self, attempt: u32) {
         eprintln!("[verify] starting verification (attempt {attempt})");
@@ -4807,11 +4826,11 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             let text_failed = text_renderer
                 .as_ref()
                 .is_some_and(|r| lock_renderer(r).delivery_failed());
-            let final_code = if emitter.delivery_failed() || text_failed {
-                ExitCode::Internal
-            } else {
-                exit_code_for_completed_turn(summary.ended)
-            };
+            let final_code = final_exit_code(
+                exit_code_for_completed_turn(summary.ended),
+                emitter.delivery_failed() || text_failed,
+                chela_kernel::compact::warning_delivery_failed(),
+            );
 
             // chela#412: migration decision when context is exhausted.
             // Must run BEFORE TaskEnd/ProcessEnd so the events carry the
@@ -6931,6 +6950,26 @@ fn exit_code_for_completed_turn(ended: TurnEnd) -> ExitCode {
     }
 }
 
+/// chela#1132: whether the event stream or the text renderer lost a write. Deliberately NOT the
+/// stderr-warning flag, which only [`final_exit_code`] may fold in (success only).
+fn delivery_failed_any(
+    emitter: &StreamEmitter,
+    text_renderer: Option<&Arc<Mutex<TextRenderer>>>,
+) -> bool {
+    emitter.delivery_failed() || text_renderer.is_some_and(|r| lock_renderer(r).delivery_failed())
+}
+
+/// chela#1132: the one-shot exit code. A lost event/renderer write outranks every outcome (as
+/// before). A warning lost to a broken stderr only turns a would-be success into Internal: it
+/// never rewrites a Migrated, ContextExhausted or other already-reported outcome.
+fn final_exit_code(base: ExitCode, stream_failed: bool, warning_lost: bool) -> ExitCode {
+    if stream_failed || (warning_lost && base == ExitCode::Clean) {
+        ExitCode::Internal
+    } else {
+        base
+    }
+}
+
 fn task_outcome_for(ended: TurnEnd) -> TaskOutcome {
     match ended {
         TurnEnd::Done => TaskOutcome::Done,
@@ -7078,9 +7117,9 @@ fn fail_aware(
         }
     }
     // Delivery outranks the reported outcome — same check as run_one_shot / run_interactive.
-    let text_failed = text_renderer.is_some_and(|r| lock_renderer(r).delivery_failed());
+    let failed_before = delivery_failed_any(emitter, text_renderer);
     let base = fail_turn(emitter, code, error_code, message, turn);
-    if emitter.delivery_failed() || text_failed {
+    if failed_before || emitter.delivery_failed() {
         ExitCode::Internal
     } else {
         base
@@ -7957,6 +7996,39 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Err(std::io::Error::new(self.0, "sink closed"))
         }
+    }
+
+    /// chela#1132: only a would-be success is turned Internal by a lost warning.
+    #[test]
+    fn a_lost_warning_only_turns_success_into_internal() {
+        use chela_transport::ExitCode as E;
+        assert_eq!(super::final_exit_code(E::Clean, false, true), E::Internal);
+        assert_eq!(super::final_exit_code(E::Clean, false, false), E::Clean);
+        for kept in [E::ContextExhausted, E::Migrated, E::TaskFailed] {
+            assert_eq!(super::final_exit_code(kept, false, true), kept);
+            assert_eq!(super::final_exit_code(kept, true, true), E::Internal);
+        }
+    }
+
+    /// chela#1132: a stderr write that fails is recorded on the emitter, not dropped; a
+    /// broken pipe is not a loss.
+    #[test]
+    fn stream_observer_records_a_lost_warning_write() {
+        let mk = || super::StreamObserver {
+            emitter: chela_transport::StreamEmitter::new(
+                Box::new(ClosedSink(std::io::ErrorKind::BrokenPipe)),
+                "test-agent",
+            ),
+            context_gauge: Default::default(),
+            usage: Default::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+        };
+        let mut broken_pipe = mk();
+        broken_pipe.warn_to(&mut ClosedSink(std::io::ErrorKind::BrokenPipe), "w");
+        assert!(!broken_pipe.emitter.delivery_failed());
+        let mut lost = mk();
+        lost.warn_to(&mut ClosedSink(std::io::ErrorKind::StorageFull), "w");
+        assert!(lost.emitter.delivery_failed());
     }
 
     /// chela#1126: a warning that cannot be delivered as an event falls back to a scrubbed

@@ -71,17 +71,25 @@ async fn drain_stderr(stderr: impl tokio::io::AsyncRead + Unpin, flag: Arc<Atomi
                     flag.store(true, Ordering::Release);
                 }
                 for out in lines.line(&line) {
-                    eprint!("{out}");
+                    // A checked write: `eprint!` panics on EPIPE/ENOSPC, which would end this
+                    // task and let the child block on a full pipe. Keep draining either way.
+                    let _lost = chela_kernel::compact::write_warning_best_effort(
+                        &mut std::io::stderr(),
+                        &out,
+                    );
                 }
             }
             Err(e) => {
-                eprintln!("[agent_sdk] stderr drain error: {e}");
+                let _lost = chela_kernel::compact::write_warning_best_effort(
+                    &mut std::io::stderr(),
+                    &format!("[agent_sdk] stderr drain error: {e}\n"),
+                );
                 break;
             }
         }
     }
     if let Some(out) = lines.finish() {
-        eprint!("{out}");
+        let _lost = chela_kernel::compact::write_warning_best_effort(&mut std::io::stderr(), &out);
     }
 }
 
@@ -94,6 +102,9 @@ async fn drain_stderr(stderr: impl tokio::io::AsyncRead + Unpin, flag: Arc<Atomi
 struct StderrLines {
     /// `Some(n)` inside a key, `n` lines withheld so far.
     withheld: Option<usize>,
+    /// chela#1132: the cap was reached and its notice printed. The run stays open (saturated,
+    /// no longer counted) so the key's tail is still withheld; only END or a non-key line ends it.
+    capped: bool,
 }
 
 impl StderrLines {
@@ -105,10 +116,20 @@ impl StderrLines {
                 out.push(format!("[claude] {}", sanitize_diag(raw)));
                 return out;
             }
-            if end || is_key_body(raw) {
-                self.withheld = Some(n + 1);
+            if end || is_key_body(raw) || is_base64_dense(raw) {
+                if !self.capped {
+                    self.withheld = Some(n + 1);
+                }
                 if end {
                     out.extend(self.finish());
+                } else if !self.capped && n + 1 >= KEY_RUN_LINE_CAP {
+                    // chela#1132: stop counting and say so ONCE (count only); every further
+                    // key-like line stays withheld without a line of its own.
+                    self.capped = true;
+                    out.push(format!(
+                        "[claude] [REDACTED:private-key] (line cap {KEY_RUN_LINE_CAP} reached; \
+                         further key lines withheld)\n"
+                    ));
                 }
                 return out;
             }
@@ -124,11 +145,24 @@ impl StderrLines {
     }
 
     fn finish(&mut self) -> Option<String> {
+        if std::mem::take(&mut self.capped) {
+            self.withheld = None;
+            return None; // the cap notice already stood for this run
+        }
         self.withheld
             .take()
             .map(|n| format!("[claude] [REDACTED:private-key] ({n} lines withheld)\n"))
     }
 }
+
+/// chela#1132: the most lines one key run counts before its cap notice. Past it the run stays
+/// open and uncounted, so the tail of a long or END-less key is still withheld.
+const KEY_RUN_LINE_CAP: usize = 64;
+
+/// chela#1132: a line this long and at least 90% base64 alphabet is key material even if one
+/// stray character keeps it from being pure body. Trade-off: a long hash, URL or JWT that
+/// appears inside a run is withheld too.
+const BASE64_DENSE_MIN_LEN: usize = 40;
 
 /// B37 (#1075): the one-word diagnostics the subprocess prints right after a key body. Such a
 /// line is printed WITHOUT ending the withheld run (body lines after it stay withheld), so
@@ -163,6 +197,17 @@ fn key_marker(line: &str, kind: &str) -> Option<usize> {
         from = label_start;
     }
     None
+}
+
+/// chela#1132: at least [`BASE64_DENSE_MIN_LEN`] chars, at least 90% of them base64 alphabet.
+fn is_base64_dense(line: &str) -> bool {
+    let t = line.trim();
+    let total = t.chars().count();
+    let b64 = t
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        .count();
+    total >= BASE64_DENSE_MIN_LEN && b64 * 10 >= total * 9
 }
 
 /// A line inside a key: empty, base64 only, or an armor header.
@@ -2153,6 +2198,77 @@ mod tests {
                 "[claude] [REDACTED:private-key] (3 lines withheld)\n",
             ]
         );
+    }
+
+    /// chela#1132: the END line ends the run and is itself withheld; prose after it prints.
+    #[test]
+    fn key_run_ends_at_end_marker_and_withholds_it() {
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkw";
+        let out = stderr_out(&[
+            "-----BEGIN PRIVATE KEY-----\n",
+            &format!("{body}\n"),
+            "-----END PRIVATE KEY-----\n",
+            &format!("{body}\n"),
+        ]);
+        assert_eq!(
+            out[1],
+            "[claude] [REDACTED:private-key] (2 lines withheld)\n"
+        );
+        assert_eq!(out[2], format!("[claude] {body}\n"));
+        assert!(!out[..2].join("").contains("END PRIVATE"));
+    }
+
+    /// chela#1132: past the cap the notice prints ONCE and the run stays open: every later key
+    /// line (and the END line) is withheld; prose after the run still prints.
+    #[test]
+    fn key_run_cap_keeps_withholding_the_tail() {
+        assert_eq!(super::KEY_RUN_LINE_CAP, 64);
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkw";
+        let mut input = vec!["-----BEGIN PRIVATE KEY-----\n".to_string()];
+        input.extend((0..70).map(|_| format!("{body}\n")));
+        input.push("-----END PRIVATE KEY-----\n".to_string());
+        input.push("after the key\n".to_string());
+        let refs: Vec<&str> = input.iter().map(String::as_str).collect();
+        let out = stderr_out(&refs);
+        assert_eq!(
+            out,
+            [
+                "[claude] [REDACTED:private-key]\n",
+                "[claude] [REDACTED:private-key] (line cap 64 reached; further key lines withheld)\n",
+                "[claude] after the key\n",
+            ]
+        );
+        assert!(!out.join("").contains("QUJD"));
+        // An END-less capped run ends at a non-key line, which prints.
+        let mut input = vec!["-----BEGIN PRIVATE KEY-----\n".to_string()];
+        input.extend((0..70).map(|_| format!("{body}\n")));
+        input.push("error: cannot load key\n".to_string());
+        let refs: Vec<&str> = input.iter().map(String::as_str).collect();
+        let out = stderr_out(&refs);
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(out[2], "[claude] error: cannot load key\n");
+    }
+
+    /// chela#1132: a long, almost-all-base64 line with a stray character stays withheld.
+    #[test]
+    fn key_run_withholds_dense_base64_line_with_stray_char() {
+        let dense = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkw error";
+        assert!(!super::is_key_body(dense));
+        let out = stderr_out(&[
+            "-----BEGIN PRIVATE KEY-----\n",
+            &format!("{dense}\n"),
+            "-----END PRIVATE KEY-----\n",
+        ]);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(!out.join("").contains("QUJD"));
+        // Prose of the same length is not dense: it prints and ends the run.
+        let out = stderr_out(&[
+            "-----BEGIN PRIVATE KEY-----\n",
+            "the subprocess could not load that key file at all\n",
+        ]);
+        assert!(out.contains(
+            &"[claude] the subprocess could not load that key file at all\n".to_string()
+        ));
     }
 
     /// chela#1126: no result event is an in-band warning that names the truncation.
