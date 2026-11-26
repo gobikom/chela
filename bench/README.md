@@ -4,11 +4,10 @@ Benchmark harness (Plan A T4, design §8.1). Caps and isolation are enforced in 
 flags, no retries, disposable cred-scrubbed workdirs inside a bwrap sandbox (the OS-sandbox
 issue #3 is closed), a verify_cmd allowlist and 600 s stall detection. Tasks live in tasks/.
 
-**Verifiers.** `run.py` still grades with the regex verifiers in `verify/`. AST verifiers
-(tree-sitter, `verify_ast/`, design in `DESIGN-ast-verifiers.md`) are built for f1, s3 and b4 and run
-only in tests and in `python3 -m verify_ast.compare` (regex vs AST over every case, every
-disagreement explained in `verify_ast/explained.toml`); they are not wired into `run.py`. Remaining:
-the `run.py` wiring and the removal of each regex verifier once its disagreements are explained.
+**Verifiers.** `run.py` grades s3, b4 and f1 with the AST verifiers (tree-sitter, `verify_ast/`, design in
+`DESIGN-ast-verifiers.md`) and the other tasks with the regex verifiers in `verify/`.
+`python3 -m verify_ast.compare` runs regex vs AST over every case, every disagreement explained in
+`verify_ast/explained.toml`. Remaining: the removal of the regex verifiers once that is decided.
 
 ## Arms
 
@@ -213,8 +212,8 @@ fair-comparison invariant holds for the counted runs of the reported arms, one a
   the exempt set is not accounted for that way, and also when a removed state dir held more than the
   sample cap (`EXEMPT_SAMPLE_MAX`, 20) of changes per `scope_exempt_summary`: the summary proves how the
   changes are categorised, not that verify did not need that much removed state (B29, chela#1112). A
-  removed dir with no integer entry in the summary also keeps the flag. A removed dir at or under the cap, beside a larger one that was not removed, does not weaken the run.
-- s3 and b4 are graded by the AST verifiers (`verify_ast:` in the task YAML), f1 by regex (#1100).
+  removed dir with no integer entry in the summary also keeps the flag. A removed dir at or under the cap, beside a larger one that was not removed, does not weaken the run. Since B41 `run.py` writes the record for a passing run too when a removed dir's summary entry is above the cap (it used to write it on a failure only), so a pass cannot read as if the removed state had been fully seen; a pass with every removed dir at or under the cap carries no record, as before. Records from before B41 load and are judged by the same rules.
+- s3, b4 and f1 are graded by the AST verifiers (`verify_ast:` in the task YAML); f1 joined in B41 (#1122), when `compare.py` came to cover it. The regex `verify/check_*.py` files stay as the compare oracle.
 - no run carries a weakening signal (a non-zero or unknown exit, a timeout or stall, partial or
   missing metrics, stream parse errors, no sandbox, a reported model that is not the configured
   one, an inconclusive verify, an error after the harness ran, a scope-exempt change that is
@@ -325,14 +324,16 @@ usage shape (`input_tokens`, `cached_input_tokens`, `output_tokens`, codex-cli 0
 against a live run in this repo (no recorded stream): an absent or odd value leaves the run unpriced and
 unchanged, as before.
 
-**`task_sha256` changed in B31 for `verify_ast:` tasks (s3, b4, f1).** The digest now covers every file
+**`task_sha256` changed in B31 for `verify_ast:` tasks (s3, b4).** The digest now covers every file
 under `verify_ast/` (by relative path, so the PyYAML pin and any data file count) instead of the `*.py`
 file names and bytes only, so a `verify_ast:` task has a different `task_sha256` after B31 than before. Do
 not compare or merge records from before and after B31 for those tasks (the fairness gate would report the
 task identity as differing): re-run them. Campaign A (`bench/results/2026-11-26`, run at 7bfc6d6) is
-pre-B31. Tasks with no `verify_ast` keep their digest. Also new: an oversize file (above `TREE_HASH_MAX`)
+pre-B31. Tasks with no `verify_ast` keep their digest (f1 had none until B41, see below). Also new: an oversize file (above `TREE_HASH_MAX`)
 is hashed by head, size and mtime, and a loader failure of the AST verifier (a wheel that does not load,
 PyYAML included) is `VERIFY_ERROR`, never a reject.
+
+**`task_sha256` of f1 changed in B41.** f1 gained `verify_ast:` (and the `verify_ast/` digest covers the f1 checker), so a pre-B41 f1 record fails the fairness gate against a B41 one: re-run f1 rather than merge it.
 
 **Open audit (chela#1070): which empty directories do the real arms create?** `tree_hashes` records an
 empty directory as `dir:empty`, and one outside an arm's exempt prefixes is a `SCOPE_VIOLATION`; a

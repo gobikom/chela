@@ -183,13 +183,14 @@ def test_new_keys_are_info_classified():
 
 # --- #1100 AST verifiers wired into run.py -------------------------------------------------------
 
-def test_s3_and_b4_tasks_grade_by_the_ast_verifier_and_f1_stays_regex():
+def test_s3_b4_and_f1_tasks_grade_by_the_ast_verifier():
     import yaml
     t = {n: yaml.safe_load((BENCH / p).read_text()) for n, p in
          (("s3", "tasks/batch4/s3.yaml"), ("b4", "tasks/batch1/b4.yaml"), ("f1", "tasks/batch2/f1.yaml"))}
     assert t["s3"]["verify_ast"] == "s3" and "verify_script" not in t["s3"]
     assert t["b4"]["verify_ast"] == "b4" and "verify_script" not in t["b4"]
-    assert t["f1"]["verify_script"] == "verify/check_f1.py" and "verify_ast" not in t["f1"]
+    assert t["f1"]["verify_ast"] == "f1" and "verify_script" not in t["f1"]  # B41, chela#1122
+    assert set(run.AST_TASKS) == {"s3", "b4", "f1"}
 
 
 def test_load_task_accepts_verify_ast_and_rejects_an_unknown_checker(tmp_path):

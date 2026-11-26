@@ -77,3 +77,26 @@ def summarize_exempt(files, prefixes):
         assert c is not None, f"exempt path {f!r} has no category (exempt_category drifted from is_scope_exempt)"
         out[c] = out.get(c, 0) + 1
     return dict(sorted(out.items()))
+
+
+def removed_unproven(summary, dirs, count, shown, scope_checked=False):
+    """True when a passing verify does not show that the removed state dirs were fully seen (B41, chela#1112):
+    a dir without an integer entry, a dir above the sample cap, or a sample (`shown`, cut globally at
+    EXEMPT_SAMPLE_MAX by path) shorter than the whole `count` (20 + 15 over two dirs: each dir is within the
+    cap, 15 changes are still not shown). When the scope check ran (`scope_checked`, the task has
+    allowed_edits) a missing summary or entry means 0 changes: proven. Without the scope check nothing
+    proves what the dirs held, so a missing summary or entry is unproven. run.py keeps
+    scope_exempt_removed_before_verify for the unproven cases even when verify passed."""
+    if not dirs:
+        return False
+    if scope_checked and not isinstance(summary, dict):
+        summary = {}
+    if not isinstance(summary, dict):
+        return True
+    for d in dirs:
+        v = summary.get(d, 0 if scope_checked else None)
+        if type(v) is not int or v > EXEMPT_SAMPLE_MAX:
+            return True
+    if scope_checked and count is None:
+        count = 0
+    return type(count) is not int or count > len(shown or ())

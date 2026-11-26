@@ -22,8 +22,8 @@ silently skipped); an empty result list exits 1; per-category counts are printed
 Exit status is nonzero on: an unexplained disagreement, an explained row that no longer applies or
 names no case (stale; a `--task` run still reports rows that name no known task), a verdict contradicting
 the label, a row without a reason, an AST accept of a wrong fix, an AST reject of a valid fix with no
-known-conservative row, or no cases at all. s3 and b4 are wired to run.py (B26); f1 is not covered here yet. Run in the Colima VM (the wheels load on Linux only):
-    cd bench && python3 -m verify_ast.compare [--task s3 --task b4] [--table]
+known-conservative row, or no cases at all. s3, b4 (B26) and f1 (B41) are wired to run.py. Run in the Colima VM (the wheels load on Linux only):
+    cd bench && python3 -m verify_ast.compare [--task s3 --task b4 --task f1] [--table]
 """
 import argparse
 import json
@@ -45,7 +45,7 @@ import test_verifiers as tv  # noqa: E402
 EXPLAINED = Path(__file__).resolve().parent / "explained.toml"
 VERDICTS = ("old-wrong", "known-conservative", "both-acceptable")
 CATEGORIES = ("unfixed", "run", "base", "wrong", "equivalent", "probe", "new-accept", "new-reject")
-TASKS = ("s3", "b4")
+TASKS = ("s3", "b4", "f1")
 
 
 @dataclass(frozen=True)
@@ -130,7 +130,8 @@ def collect(tasks=TASKS) -> List[Case]:
         key = _probe_key(p)
         if key.split("/")[0] in tasks:
             out.append(Case(f"{key}/probe/{p.name}", key.split("/")[0], "wrong", _probe(key, p)))
-    for t, acc, rej in (("s3", cases.S3_ACCEPT, cases.S3_REJECT), ("b4", cases.B4_ACCEPT, cases.B4_REJECT)):
+    for t, acc, rej in (("s3", cases.S3_ACCEPT, cases.S3_REJECT), ("b4", cases.B4_ACCEPT, cases.B4_REJECT),
+                        ("f1", cases.F1_ACCEPT, cases.F1_REJECT)):
         if t in tasks:
             out += [Case(f"{t}/new-accept/{n}", t, "valid", _applied(t, p)) for n, p in acc.items()]
             out += [Case(f"{t}/new-reject/{n}", t, "wrong", _applied(t, p)) for n, p in rej.items()]

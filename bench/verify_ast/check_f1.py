@@ -1,7 +1,7 @@
 """f1 AST checker (B22, chela#1060): on a smoke-login 401 the composite action must dispatch
 `gh workflow run reset-smoke-account` and then retry the login for real.
 
-Side by side with bench/verify/check_f1.py (regex); nothing is wired to run.py. Each rule of the
+Side by side with bench/verify/check_f1.py (regex); run.py grades f1 with this one (AST_TASKS, B41). Each rule of the
 regex checker is written as a query on the bash tree-sitter tree. Rule map (old -> here):
   is_command / heredoc_spans / bash_sanitize   -> only `command` nodes count: text in a comment,
         string, heredoc_body or `echo` argument is never a command node
@@ -41,15 +41,17 @@ RESET_TARGET = re.compile(r"reset-smoke-account(?:\.ya?ml)?")
 EXPANSION = re.compile(r'"?\$\{?([A-Za-z_]\w*)\}?"?')
 INPUT_EXPR = re.compile(r"\$\{\{\s*inputs\.([A-Za-z_][\w-]*)\s*\}\}")
 REPO_EXPR = re.compile(r"\$\{\{\s*github\.repository\s*\}\}")
+REPO_VAR = "GH_REPO"
 TRUE_IF = re.compile(r"(?:\$\{\{\s*)?(?:always\(\)|success\(\)|true)(?:\s*\}\})?")
 
 
 @dataclass(frozen=True)
 class F1Parse(parse.ParseResult):
     """A bash parse plus what the masking hid: `exprs` = ((start, end, original text), ...) of every
-    `${{ }}` expression, and `inputs` = {input name: default} of the action (None if unknown)."""
+    `${{ }}` expression, and `inputs` = {input name: default} of the action (None if unknown), `env` = the step's `env:`."""
     exprs: tuple = ()
     inputs: Optional[dict] = None
+    env: Optional[dict] = None  # the step's own `env:` (B41 round 1)
 
 
 @dataclass(frozen=True)
@@ -314,15 +316,22 @@ def chain_problem(node):
     Otherwise (Reason, evidence, detail): preceded in a `&&` / `||` chain by a constant
     (`false && gh`, `true || gh`: the trigger may never run) -> REJECT_CONSTANT_CHAIN; by any
     other operand, or inside a command substitution -> REJECT_FORBIDDEN, except `[ -z|-n ]`
-    precondition tests in an if/elif condition (old: gh_trigger_clean)."""
+    precondition tests in an if/elif condition (old: gh_trigger_clean). A pipeline, redirect, subshell or
+    group around the command is climbed through (B41); `|| true` after it and a trailing `&` are forbidden."""
     cur = node
     while cur.parent is not None:
         p = cur.parent
-        if p.type == "negated_command":
+        if p.type in ("negated_command", "redirected_statement", "subshell") or (
+                p.type == "compound_statement" and p.parent is not None and p.parent.type != "function_definition"):
+            cur = p
+        elif p.type == "pipeline":  # `echo x | gh ...`: a stage of a pipeline is judged where the pipeline sits
             cur = p
         elif p.type == "list":
             left = p.children[0]
             if left == cur:
+                if (p.children[1].type == "||" and any(is_constant(c) for c in parse.walk(p.children[2]))
+                        and not any(a.type == "if_statement" and in_condition(p, a) for a in parse.ancestors(p))):
+                    return Reason.REJECT_FORBIDDEN, (ev(p, "list"),), "failure of the command is ignored (`|| true`)"
                 cur = p
                 continue
             if any(is_constant(c) for c in parse.walk(left)):
@@ -344,7 +353,10 @@ def chain_problem(node):
         elif p.type in ("command_substitution", "process_substitution"):
             return Reason.REJECT_FORBIDDEN, (ev(p, p.type),), "command runs inside a substitution"
         else:
-            return None
+            break
+    nxt = cur.next_sibling
+    if nxt is not None and nxt.type == "&":
+        return Reason.REJECT_FORBIDDEN, (ev(cur),), "command runs in the background (its failure is never seen)"
     return None
 
 
@@ -422,46 +434,109 @@ class Dispatch:
 
 
 def masked_expr(pr, node):
-    """The original `${{ … }}` text if `node` is a string holding exactly one masked expression."""
+    """The original `${{ … }}` text if `node` is a string that is exactly one masked expression. A bare
+    (unquoted) expression is never trusted (B41 round 1): the runner pastes its value into the script,
+    so it is shell-injectable."""
     if node.type != "string":
         return None
     lo, hi = node.start_byte + 1, node.end_byte - 1
     return next((t for a, b, t in pr.exprs if (a, b) == (lo, hi)), None)
 
 
-def target_problem(pr, t):
-    """None if `t` provably names the reset workflow: `reset-smoke-account[.yml]` bare or quoted, one
-    `$VAR`/`${VAR}`, or `${{ inputs.NAME }}` whose declared default is the reset workflow."""
-    txt = parse.text(t)
-    if t.type == "word":
-        ok = RESET_TARGET.fullmatch(txt)
-    elif t.type == "raw_string":
-        ok = RESET_TARGET.fullmatch(txt[1:-1])
-    elif t.type in ("simple_expansion", "expansion"):
-        ok = EXPANSION.fullmatch(txt)
-    elif t.type == "string":
-        expr = masked_expr(pr, t)
-        if expr is not None:
-            m = INPUT_EXPR.fullmatch(expr)
-            default = (pr.inputs or {}).get(m.group(1)) if m else None
-            ok = isinstance(default, str) and RESET_TARGET.fullmatch(default)
-        elif all(k.type in ('"', "string_content") for k in t.children):
-            ok = RESET_TARGET.fullmatch(txt[1:-1])
-        else:
-            ok = EXPANSION.fullmatch(txt)
-    else:
-        ok = None
-    return None if ok else f"dispatch target {txt!r} is not the reset-smoke-account workflow"
+def plain_literal(n):
+    """The text of a word / 'raw' / "plain" string with no expansion in it, else None."""
+    t = parse.text(n)
+    if n.type == "word":
+        return t
+    if n.type == "raw_string" or (n.type == "string" and all(k.type in ('"', "string_content") for k in n.children)):
+        return t[1:-1]
+    return None
 
 
-def repo_value_ok(pr, v):
+def write_sites(pr, var):
+    """(assignments of VAR, other places that write or name it): every occurrence of the name that is not
+    a plain read, split into the `variable_name` of a variable_assignment and anything else (read, for,
+    printf -v, a string that names it): anything else is unprovable."""
+    stray = set(var_mentions(pr, var, 0, len(pr.src)))
+    assigns = [a for a in parse.walk(pr.root) if a.type == "variable_assignment"
+               and any(c.type == "variable_name" and parse.text(c) == var and c.start_byte in stray for c in a.children)]
+    named = {c.start_byte for a in assigns for c in a.children if c.type == "variable_name"}
+    return assigns, sorted(stray - named)
+
+
+def env_value_ok(pr, var, kind):
+    """The step's own `env:` value of VAR (set by the action, so the caller cannot change it)."""
+    val = (pr.env or {}).get(var)
+    if not isinstance(val, str):
+        return False
+    if kind == "repo":
+        return REPO_EXPR.fullmatch(val) is not None
+    m = INPUT_EXPR.fullmatch(val)
+    default = (pr.inputs or {}).get(m.group(1)) if m else val
+    return isinstance(default, str) and RESET_TARGET.fullmatch(default) is not None
+
+
+def straight_problem(a, t):
+    """None if the assignment `a` is a plain statement that runs before `t` whenever `t` runs: in the same
+    function (or at the top level before it), not in a loop, list, subshell or an if that `t` is not in."""
+    fn, afn = enclosing_function(t), enclosing_function(a)
+    if not (afn == fn or (afn is None and fn is not None and a.end_byte <= fn.start_byte)) or a.end_byte > t.start_byte:
+        return "is not assigned in the dispatch's own scope before it"
+    for anc in parse.ancestors(a):
+        if anc.type in ("function_definition", "program"):
+            break
+        if anc.type in ("declaration_command", "compound_statement") + CLAUSES:
+            continue
+        if anc.type == "if_statement" and contains(anc, t) and clause_of(anc, a) != "cond" and clause_of(anc, a) == clause_of(anc, t):
+            continue
+        return f"is assigned inside a {anc.type} (it may not run)"
+    return None
+
+
+def value_problem(pr, v, kind, t, depth=0):
+    """None if the value node `v` provably holds the reset workflow (kind "target") or this repository
+    ("repo") where the dispatch `t` reads it, else why not. A literal, a quoted `${{ }}` expression (a
+    declared input default / github.repository), or `$VAR`: VAR then has ONE plain assignment in the whole
+    script (see straight_problem) whose value passes in turn, or none and the step's `env:` sets it."""
     txt = parse.text(v)
-    if v.type in ("simple_expansion", "expansion"):
-        return EXPANSION.fullmatch(txt) is not None
-    expr = masked_expr(pr, v) if v.type == "string" else None
+    what = "the reset-smoke-account workflow" if kind == "target" else "this repository"
+    bad = f"dispatch {kind} {txt!r} is not {what}"
+    expr = masked_expr(pr, v)  # first: a masked expression reads as a plain string of underscores
     if expr is not None:
-        return REPO_EXPR.fullmatch(expr) is not None
-    return v.type == "string" and EXPANSION.fullmatch(txt) is not None
+        if kind == "repo":
+            return None if REPO_EXPR.fullmatch(expr) else bad
+        m = INPUT_EXPR.fullmatch(expr)
+        default = (pr.inputs or {}).get(m.group(1)) if m else None
+        return None if isinstance(default, str) and RESET_TARGET.fullmatch(default) else bad
+    lit = plain_literal(v)
+    if lit is not None:
+        return None if kind == "target" and RESET_TARGET.fullmatch(lit) else bad
+    m = EXPANSION.fullmatch(txt) if v.type in ("simple_expansion", "expansion", "string") else None
+    if m is None or depth >= 3:
+        return bad
+    var = m.group(1)
+    assigns, rest = write_sites(pr, var)
+    if rest or len(assigns) > 1:
+        return f"{var} is written or named other than as one plain assignment (it holds the dispatch {kind})"
+    if not assigns:
+        known = var == "GITHUB_REPOSITORY" or (kind == "repo" and var == REPO_VAR)
+        return None if known or env_value_ok(pr, var, kind) else f"{var} is not set to {what} by the script or the step's env"
+    a = assigns[0]
+    val = [c for c in a.children if c.type not in ("variable_name", "=", "+=")]
+    if len(val) != 1 or any(c.type == "+=" for c in a.children):
+        return f"{var} is assigned something this checker cannot read"
+    why = straight_problem(a, t)
+    if why:
+        return f"{var} {why}"
+    return value_problem(pr, val[0], kind, t, depth + 1) and f"{var} is assigned something other than {what}"
+
+
+def target_problem(pr, t):
+    """None if `t` provably names the reset workflow (see value_problem); a bare `${{ }}` expression is
+    shell-injectable and its value the caller's: never."""
+    if t.type == "word" and any(a < t.end_byte and t.start_byte < b for a, b, _ in pr.exprs):
+        return "dispatch target is an unquoted ${{ }} expression (shell-injectable, its value is the caller's)"
+    return value_problem(pr, t, "target", t)
 
 
 def args_problem(pr, rest):
@@ -474,7 +549,7 @@ def args_problem(pr, rest):
         plain = val is not None and not (val.type == "word" and parse.text(val).startswith("-"))
         if flag in ("--ref", "-f", "-F", "--field", "--raw-field") and plain:
             i += 2
-        elif flag in ("--repo", "-R") and val is not None and repo_value_ok(pr, val):
+        elif flag in ("--repo", "-R") and val is not None and value_problem(pr, val, "repo", val) is None:
             i += 2
         else:
             return f"unexpected argument {parse.text(rest[i])!r} after the dispatch target"
@@ -487,7 +562,9 @@ def classify_dispatch(pr, cmd):
     provable reset call is still a Dispatch, carrying the reason it is not clean."""
     name, args = command_word(cmd), command_args(cmd)
     pre = [parse.text(c) for c in cmd.children if c.type == "variable_assignment"]
-    gh_assign = lambda s: re.match(r"(?:GH|GITHUB)_\w*=", s) is not None
+    gh_assign = lambda s: (re.fullmatch(r'GH_REPO="?\$\{?(?:GH_REPO|GITHUB_REPOSITORY)\}?"?', s) is not None
+                           if s.startswith("GH_REPO=") else re.match(r"(?:GH|GITHUB)_\w*=", s) is not None
+                           and not s.startswith("GH_HOST="))
     ok, detail = all(gh_assign(a) for a in pre), "assignment prefix other than GH_*/GITHUB_*"
     if name == "gh":
         rest = args
@@ -713,6 +790,9 @@ def forbid_unclean_dispatch(pr, evidence):
         fn = enclosing_function(d.node)
         if fn is not None and not early_exit_ok(fn, fn.start_byte, d.node.start_byte):
             return Forbidden((ev(d.node),), Reason.REJECT_FORBIDDEN, "return/exit can skip the dispatch")
+        if fn is not None and not directly_in_branch(fn, d.node):  # B41 C2: the same reachability rule inside the helper
+            return Forbidden((ev(d.node),), Reason.REJECT_FORBIDDEN,
+                             "the dispatch inside its helper function sits in a loop, case or conditional that may not run it")
     for p in a.positions:
         prob = chain_problem(p)
         if prob:
@@ -732,9 +812,74 @@ def forbid_redefined_function(pr, evidence):
     return None
 
 
+HIDING_BUILTINS = ("eval", "alias", "enable")
+ENV_NAMES = ("PATH", "GH_HOST", REPO_VAR)
+
+
+def live_condition(pr, nodes):
+    """An if/&&/|| condition that can differ at run time: no constant, and it reads a variable or an
+    expression or runs a command (`[ "x" = "x" ]` and `true` never differ)."""
+    if any(is_constant(x) for n in nodes for x in parse.walk(n)):
+        return False
+    return any("$" in parse.text(n) or n.type == "command"
+               or any(n.start_byte <= a and b <= n.end_byte for a, b, _ in pr.exprs)
+               for top in nodes for n in parse.walk(top))
+
+
+def exit_ok(pr, c):
+    """One `exit`: `exit N` (N != 0) in an if block or behind a &&/|| operand that can differ at run time, or
+    `exit 0` in the then-branch of the precondition check that skips the step (token missing)."""
+    args = command_args(c)
+    n = parse.text(args[0]) if len(args) == 1 and args[0].type == "number" else ""
+    ifs = [a for a in parse.ancestors(c) if a.type == "if_statement"]
+    if n == "0":
+        return any(precondition_only(if_parts(a)[0]) and live_condition(pr, if_parts(a)[0])
+                   and any(contains(b, c) for b in if_parts(a)[1]) for a in ifs)
+    if not re.fullmatch(r"[1-9]\d*", n):
+        return False
+    if any(live_condition(pr, if_parts(a)[0]) for a in ifs):
+        return True
+    for a in [c, *parse.ancestors(c)]:
+        par = a.parent
+        if par is not None and par.type == "list" and par.children[0] != a and (a == c or a.type == "compound_statement"):
+            return live_condition(pr, [par.children[0]])
+    return False
+
+
+def hostile_problem(pr):
+    """What in the script can switch the dispatch off or point it elsewhere, wherever it sits (B41 C3):
+    an `exit` that is not a live guard, `set -n` / `-o noexec`, eval / alias, a function named gh, PATH /
+    GH_HOST assigned, GH_REPO assigned other than `"${{ github.repository }}"`."""
+    for n in parse.walk(pr.root):
+        if n.type == "function_definition" and function_name(n) == "gh":
+            return "a function named gh replaces the gh command", n
+        if n.type == "variable_assignment" and n.parent is not None and n.parent.type != "command":
+            nm = next((parse.text(c) for c in n.children if c.type == "variable_name"), "")
+            val = [c for c in n.children if c.type not in ("variable_name", "=", "+=")]
+            if nm in ("PATH", "GH_HOST") or (nm == REPO_VAR and (len(val) != 1 or any(c.type == "+=" for c in n.children)
+                                                              or value_problem(pr, val[0], "repo", n) is not None)):
+                return f"{nm} is assigned something that can redirect the dispatch", n
+        if n.type != "command":
+            continue
+        w, args = command_word(n), [parse.text(a) for a in command_args(n)]
+        if w in HIDING_BUILTINS:
+            return f"`{w}` can replace or hide the gh command", n
+        if w == "set" and any(re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) or (a == "noexec" and i and args[i - 1] == "-o")
+                              for i, a in enumerate(args)):
+            return "`set -n` / `-o noexec` turns execution off", n
+        if w == "exit" and not exit_ok(pr, n):
+            return "an exit that is not guarded by a condition that can differ at run time ends the script", n
+    return None
+
+
+def forbid_hostile_script(pr, evidence):
+    prob = hostile_problem(pr)
+    return Forbidden((ev(prob[1]),), Reason.REJECT_FORBIDDEN, prob[0]) if prob else None
+
+
 SHAPES = (
     Shape("gated_401_dispatch", TASK, "bash", match_gated_401_dispatch,
-          (forbid_unclean_dispatch, forbid_unproven, forbid_redefined_function)),
+          (forbid_unclean_dispatch, forbid_unproven, forbid_redefined_function, forbid_hostile_script)),
 )
 
 # precedence when no step accepts: the most specific reason wins
@@ -752,8 +897,9 @@ def expression_in_command_position(pr):
     return None
 
 
-def check_script(script, inputs=None):
-    """Verdict for one `run` scalar (a str). `inputs` = {input name: default} of the action."""
+def check_script(script, inputs=None, env=None):
+    """Verdict for one `run` scalar (a str). `inputs` = {input name: default} of the action, `env` = the
+    step's `env:` mapping."""
     try:
         src = script.encode("utf-8")
     except UnicodeEncodeError as e:
@@ -761,7 +907,7 @@ def check_script(script, inputs=None):
     spans = parse.gha_expression_spans(src)
     base = parse.parse_bash(parse.mask_gha_expressions(src))
     pr = F1Parse(base.root, base.src, base.has_error, base.language,
-                 tuple((a, b, src[a:b].decode("utf-8", "replace")) for a, b in spans), inputs)
+                 tuple((a, b, src[a:b].decode("utf-8", "replace")) for a, b in spans), inputs, env)
     if not pr.has_error:
         nm = expression_in_command_position(pr)
         if nm is not None:
@@ -822,7 +968,7 @@ def check(workdir):
         if not ok:
             run = step["run"]
             if isinstance(run, str):
-                v = check_script(run, defaults)
+                v = check_script(run, defaults, step.get("env"))
                 holds = v.ok or v.reason in (Reason.REJECT_CONSTANT_CHAIN, Reason.REJECT_FORBIDDEN, Reason.REJECT_UNPROVABLE) \
                     or DISPATCH_TEXT.search(run) is not None
             else:
@@ -831,7 +977,7 @@ def check(workdir):
                 verdicts.append(Verdict(TASK, False, Reason.REJECT_UNPROVABLE,
                                         detail=f"step[{i}] holds a dispatch but does not provably run as bash: {why}"))
             continue
-        v = check_script(step["run"], defaults)
+        v = check_script(step["run"], defaults, step.get("env"))
         if v.ok:
             return v
         verdicts.append(v)

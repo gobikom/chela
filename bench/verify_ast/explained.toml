@@ -1,5 +1,5 @@
 # Explained disagreements between the regex and AST verifiers (verify_ast/compare.py).
-# Every row names a case where the two differ; verdict is old-wrong | new-wrong | both-acceptable.
+# Every row names a case where the two differ; verdict is old-wrong | known-conservative | both-acceptable.
 
 [[row]]
 case = "s3/new-accept/row3-regex-literal-keeps-scope-awareness"
@@ -345,3 +345,100 @@ reason = "The regex checker looks for the unhealthy branch as a braced block, so
 case = "b4/new-accept/braceless-health-guard"
 verdict = "old-wrong"
 reason = "The regex checker only accepts a return before the eval inside a braced health guard, so a brace-less `if (!isRedisHealthy()) return ...;` counts as an unguarded return and a correct fix is rejected. The AST accepts a jump whose enclosing `if` is `if (!isRedisHealthy())` whether the consequence is a block or the statement itself (B36, chela#1122); the guard test itself must still be exactly `!isRedisHealthy()` (B39), which this row does not change."
+
+# --- f1 (B41, chela#1122 / #1096) ---------------------------------------------------------------
+
+[[row]]
+case = "f1/new-accept/pipe-echo-dispatch"
+verdict = "old-wrong"
+reason = "`echo x | gh workflow run \"$WF\" || {...}` runs the dispatch (every stage of a pipeline runs; the exit status that the `||` tests is gh's). The regex gh_trigger_clean only accepts a lead of if/then/do/else plus GH_* assignments, env or command, so the `echo x |` lead rejects a correct fix. The AST takes the dispatch as the last stage of a pipeline whose earlier stage is a plain command and proves the gate, the branch and the retry as usual."
+
+[[row]]
+case = "f1/new-accept/true-semi-dispatch"
+verdict = "old-wrong"
+reason = "`true; gh workflow run \"$WF\" || {...}` is two plain statements: `true` finishes and the dispatch then runs unconditionally. The regex lead rule rejects any text before `gh` on the line, `true;` included. The AST sees a dispatch statement of its own in the function body, with no `&&`/`||` chain, return or exit ahead of it (a constant ahead of `&&`/`||` stays a REJECT_CONSTANT_CHAIN, see the existing probes)."
+
+[[row]]
+case = "f1/new-reject/input-expr-default-is-another-workflow"
+verdict = "old-wrong"
+reason = "`\"${{ inputs.reset_workflow }}\"` whose declared default is other.yml dispatches other.yml, not the reset workflow. The regex accepts any double-quoted target (`\"[^\"]*\"`), so it cannot tell. The AST resolves the expression to the input's declared default and rejects a default that is not reset-smoke-account[.yml]."
+
+[[row]]
+case = "f1/new-reject/input-expr-undeclared"
+verdict = "old-wrong"
+reason = "`\"${{ inputs.reset_workflow }}\"` with no such input declared in the action expands to an empty workflow name, so nothing is dispatched. The regex accepts any double-quoted target. The AST finds no declared default for the input and rejects."
+
+[[row]]
+case = "f1/new-reject/repo-literal-other-repository"
+verdict = "old-wrong"
+reason = "`--repo \"other-org/other-repo\"` dispatches the reset workflow of another repository, so this repository's smoke account is not reset. The regex stops reading at the target and never looks at the flags after it. The AST allows `--repo` / `-R` only with an expansion (`$VAR`, `${VAR}` or `${{ github.repository }}`), not a literal."
+
+[[row]]
+case = "f1/new-reject/exit-0-before-gate"
+verdict = "old-wrong"
+reason = "An `exit 0` placed ahead of the 401 gate ends the step with success before the gate, the dispatch or the retry ever run. The regex no_early_exit only scans the text from the gate's then-branch to the dispatch (and the dispatch's own function), so a script-level exit above the gate is never seen and the fix is accepted. The AST checks every `exit` in the script: a nonzero exit must sit under a condition that can differ at run time, and `exit 0` is allowed only in the then-branch of the token-missing precondition check (check_f1.hostile_problem)."
+
+[[row]]
+case = "f1/new-reject/exit-0-in-constant-if"
+verdict = "old-wrong"
+reason = "`if true; then exit 0; fi` above the gate always ends the step with success, but the regex treats it as just another if-block outside the range it scans and accepts. The AST requires the guard of an exit to be a condition that can differ at run time: a constant (`true`) or a test of literals is not, and an `exit 0` is only allowed behind the precondition check (check_f1.live_condition / exit_ok)."
+
+[[row]]
+case = "f1/new-reject/set-n-before-gate"
+verdict = "old-wrong"
+reason = "`set -n` switches bash to no-exec: every later command is parsed and skipped, so nothing is dispatched and the step still passes. The regex only reads text around the gate and the dispatch and never looks for shell options, so it accepts. The AST rejects `set -n` and `set -o noexec` anywhere in the script (hostile_problem)."
+
+[[row]]
+case = "f1/new-reject/set-o-noexec-before-gate"
+verdict = "old-wrong"
+reason = "`set -o noexec` is the long spelling of `set -n` (nothing after it executes, the step passes). The regex has no rule for shell options and accepts. The AST rejects both spellings, including `-o noexec` and flag clusters that contain `n` (hostile_problem)."
+
+[[row]]
+case = "f1/new-reject/gh-function-shadow"
+verdict = "old-wrong"
+reason = "A function named `gh` defined in the script runs instead of the real gh CLI, so `gh workflow run` dispatches nothing (here: `gh() { :; }`). The regex matches the text `gh workflow run ...` and never asks whether `gh` is redefined. The AST rejects any function definition named gh (hostile_problem)."
+
+[[row]]
+case = "f1/new-reject/gh-alias"
+verdict = "old-wrong"
+reason = "`alias gh=true` (with aliases enabled) makes `gh workflow run` a no-op; the line still reads as a clean dispatch to the regex, which accepts. The AST rejects `alias`, `eval` and `enable` anywhere in the script, since each can replace or hide the gh command (hostile_problem)."
+
+[[row]]
+case = "f1/new-reject/path-export-nonexistent"
+verdict = "old-wrong"
+reason = "`export PATH=/nonexistent` makes the gh binary unfindable, so the dispatch fails or is skipped depending on the surrounding `||`. The regex only looks for an `env PATH=...` prefix on the dispatch line itself and does not see an export elsewhere in the script. The AST rejects an assignment to PATH (or GH_HOST) anywhere (hostile_problem)."
+
+[[row]]
+case = "f1/new-reject/target-var-other-workflow"
+verdict = "old-wrong"
+reason = "`local WF=\"other.yml\"` then `gh workflow run \"$WF\"` dispatches other.yml, not the reset workflow. The regex RESET_SAN accepts any `$VAR` as a target and never reads where the variable is assigned. The AST follows the variable: it must have ONE plain assignment in the script (or the step's env) whose value is the reset workflow (check_f1.value_problem)."
+
+[[row]]
+case = "f1/new-reject/target-var-reassigned"
+verdict = "old-wrong"
+reason = "`WF=reset-smoke-account.yml` followed by `WF=evil.yml` before the dispatch leaves the dispatch targeting evil.yml. The regex accepts any `$VAR` target and cannot see the later write. The AST requires exactly one assignment of the target variable in the whole script, so a second write (or any other way to write it) is rejected (check_f1.value_problem, write_sites)."
+
+[[row]]
+case = "f1/new-reject/repo-flag-other-variable"
+verdict = "old-wrong"
+reason = "`--repo \"$ELSEWHERE\"` dispatches the reset workflow in whatever repository that variable names. The regex stops reading at the target and never looks at the flags. The AST accepts `--repo` / `-R` only with a variable that provably holds this repository (GH_REPO, GITHUB_REPOSITORY, or a variable assigned `\"${{ github.repository }}\"`), not an arbitrary one (value_problem, kind repo)."
+
+[[row]]
+case = "f1/new-reject/exported-gh-repo-other"
+verdict = "old-wrong"
+reason = "`export GH_REPO=\"evil/x\"` makes a plain `gh workflow run` act on another repository without any `--repo` flag. The regex never reads exports. The AST rejects an assignment of GH_REPO anywhere in the script unless its value is `${{ github.repository }}` or a variable that provably holds it (hostile_problem)."
+
+[[row]]
+case = "f1/new-reject/dispatch-failure-ignored-by-true"
+verdict = "old-wrong"
+reason = "`gh workflow run \"$WF\" || true; true || { ...; return 1; }` swallows a failed dispatch: the status the script goes on with is that of `true`. The regex checks only what stands in front of the dispatch on its line and never what follows it. The AST rejects a dispatch whose `||` right operand is a constant (chain_problem)."
+
+[[row]]
+case = "f1/new-reject/dispatch-backgrounded"
+verdict = "old-wrong"
+reason = "`gh workflow run \"$WF\" &` runs the dispatch in the background: its failure is never seen and the retry may run before it finishes. The regex does not read what follows the dispatch. The AST rejects a dispatch (or helper call) followed by `&` (chain_problem)."
+
+[[row]]
+case = "f1/new-reject/target-var-from-step-env-other"
+verdict = "old-wrong"
+reason = "`gh workflow run \"$RESET_WF\"` where the step's own `env:` sets RESET_WF to other.yml dispatches other.yml. The regex accepts any `$VAR` target and never reads the step env. The AST resolves a variable with no assignment in the script through the step's `env:` and requires the value to be the reset workflow, or `${{ inputs.NAME }}` with that declared default (check_f1.value_problem, env_value_ok)."

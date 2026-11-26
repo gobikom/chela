@@ -18,10 +18,18 @@ def results():
     return compare.run_all()
 
 
+def test_f1_is_covered_by_compare(results):
+    """B41 (chela#1122): f1 is graded by the AST verifier, so compare covers it like s3 and b4."""
+    assert "f1" in compare.TASKS and {r.case.task for r in results} == {"s3", "b4", "f1"}
+    cats = {compare.category(r.case.id) for r in results if r.case.task == "f1"}
+    assert cats == set(compare.CATEGORIES)
+    assert compare.main(["--task", "f1"]) == 0
+
+
 def test_every_case_is_compared(results):
     ids = [r.case.id for r in results]
     assert len(ids) == len(set(ids)) and len(ids) >= 150
-    for task in ("s3", "b4"):
+    for task in ("s3", "b4", "f1"):
         assert any(i.startswith(f"{task}/probe/") for i in ids) and any(i.startswith(f"{task}/new-accept/") for i in ids)
     assert any(i.startswith("b4/split/probe/") for i in ids) and any("/run/" in i for i in ids)
 

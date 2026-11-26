@@ -4,8 +4,8 @@ Status (B26, 2026-11-25): s3 and b4 are wired into `run.py` (task YAML key `veri
 `verify_ast/cli.py` in the offline bwrap sandbox, bench tree bound read-only; exit 2 = no verdict, recorded as
 `VERIFY_ERROR`, which the report treats as inconclusive). Their regex verifiers (`bench/verify/check_s3.py`,
 `check_b4.py`) no longer grade; the files stay only as the oracle `compare.py` and `test_verifiers.py` run
-against (deleting them also deletes those comparisons, so that is a separate decision). f1 is still graded by
-its regex verifier: `compare.py` does not cover f1 yet, and DESIGN 3.3 step 4 needs that first. b3 and the
+against (deleting them also deletes those comparisons, so that is a separate decision). f1 is graded by the AST
+verifier too since B41 (chela#1122): `compare.py` covers it (DESIGN 3.3 step 4). b3 and the
 other tasks have no AST verifier. `bench/verify_ast/` holds the AST verifiers for f1 (B22), s3 and b4 (B24),
 the compare tool (`compare.py`) and `explained.toml` (`test_ast_compare.py` requires 0 unexplained rows).
 Refs #1060 (split out of #1029). Written 2026-11-25 against main f40b391.

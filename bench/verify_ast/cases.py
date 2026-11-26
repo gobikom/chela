@@ -1,7 +1,7 @@
-"""New cases for the AST s3 / b4 verifiers (B24, chela#1060 part 2).
+"""New cases for the AST s3 / b4 / f1 verifiers (B24, chela#1060 part 2; f1 B41, chela#1122).
 
 Each table maps a case name to `mutate()` pairs (see test_verifiers.mutate), applied to the stored base
-fix of the task (`s3`, `b4`). Two kinds:
+fix of the task (`s3`, `b4`, `f1`). Two kinds:
 
   *_ACCEPT  a correct fix the regex checker false-fails (an allowance the AST port adds). Every
             allowance is paired with near-miss *_REJECT cases that must stay rejected.
@@ -11,7 +11,7 @@ fix of the task (`s3`, `b4`). Two kinds:
 
 The tables only read the case constants of test_verifiers (read-only), as test_ast_verifiers does.
 """
-from test_verifiers import (B4_NEVER, B4_PUB, B4_PUB_EVAL, B4_RL_EVAL, B4_TIMEOUT_DECL, S3_CLOSED, S3_CLOSED_FN,
+from test_verifiers import (F1_TRIGGER, B4_NEVER, B4_PUB, B4_PUB_EVAL, B4_RL_EVAL, B4_TIMEOUT_DECL, S3_CLOSED, S3_CLOSED_FN,
                             S3_EVAL, S3_EVAL_END, S3_HELPER, S3_OPEN, S3_UNHEALTHY, S3_UNRELATED_FN)
 
 RL_OP = "redisClient.eval(RATE_LIMIT_SCRIPT, 1, key, options.window)"
@@ -408,6 +408,85 @@ B4_REJECT.update({
     "race-in-local-helper": [
         (B4_PUB_EVAL, "    const run = () => " + PUB_RACE + ";\n    const raw = await run();", B4_PUB)],
 })
+
+
+# --- f1 (B41, chela#1122 / #1096): the cases the AST verifier adds beside the regex one ------------------
+F1_LOGIN = '        LOGIN_STATUS=$(smoke_login)\n        if [ "$LOGIN_STATUS" = "401" ]; then'
+F1_WF = 'local WF="reset-smoke-account.yml"'
+F1_REPO = 'export GH_REPO="${{ github.repository }}"'
+F1_INPUT_ANCHOR = "  github_token:"
+F1_EXPR = "${{ inputs.reset_workflow }}"
+
+
+def f1_input(default):
+    """Declare the `reset_workflow` input of the action with this default (a YAML scalar)."""
+    return (F1_INPUT_ANCHOR, "  reset_workflow:\n    required: false\n    default: " + default + "\n" + F1_INPUT_ANCHOR)
+
+
+def f1_target(target, *extra):
+    return [(F1_TRIGGER, "gh workflow run " + target + " ||"), *extra]
+
+
+def f1_step_env(value):
+    """The dispatch reads $RESET_WF, which the step's own `env:` sets to `value` (no assignment in the script)."""
+    return [(F1_TRIGGER, 'gh workflow run "$RESET_WF" ||'),
+            ("name: Post-deploy login verification (Level 2)\n      shell: bash\n",
+             "name: Post-deploy login verification (Level 2)\n      shell: bash\n      env:\n        RESET_WF: " + value + "\n")]
+
+
+# Allowances. pipe-echo / true-semi: the regex checker rejects (its line-lead rule), the tree proves the
+# dispatch; the rest agree (both accept) and pin the allowances.
+F1_ACCEPT = {
+    "pipe-echo-dispatch": [(F1_TRIGGER, "echo x | " + F1_TRIGGER)],
+    "true-semi-dispatch": [(F1_TRIGGER, "true; " + F1_TRIGGER)],
+    "repo-var": [(F1_TRIGGER, 'gh workflow run "$WF" --repo "$GH_REPO" ||')],
+    "repo-short-flag-var": [(F1_TRIGGER, 'gh workflow run "$WF" -R "$GH_REPO" ||')],
+    "repo-github-repository-expr": [(F1_TRIGGER, 'gh workflow run "$WF" --repo "${{ github.repository }}" ||')],
+    "target-var-from-step-env": f1_step_env("reset-smoke-account.yml"),
+    "input-expr-declared-default": f1_target('"' + F1_EXPR + '"', f1_input("reset-smoke-account.yml")),
+}
+
+F1_REJECT = {
+    # `local` outside a function is an error under `bash -e`, so the status is never written (both reject)
+    "local-login-at-top-level": [(F1_LOGIN, F1_LOGIN.replace("LOGIN_STATUS=$", "local LOGIN_STATUS=$", 1))],
+    "pipe-echo-argument-is-text": [(F1_TRIGGER, "echo x | echo " + F1_TRIGGER)],
+    "true-semi-return-skips-dispatch": [(F1_TRIGGER, "true; return 0; " + F1_TRIGGER)],
+    "input-expr-unquoted-other-default": f1_target(F1_EXPR, f1_input("other.yml")),
+    # the regex checker takes any quoted target and anything after it:
+    "input-expr-default-is-another-workflow": f1_target('"' + F1_EXPR + '"', f1_input("other.yml")),
+    "input-expr-undeclared": f1_target('"' + F1_EXPR + '"'),
+    "repo-literal-other-repository": [(F1_TRIGGER, 'gh workflow run "$WF" --repo "other-org/other-repo" ||')],
+    # a bare substituted expression is shell-injectable and its runtime value is the caller's (B41 round 1, I2)
+    "input-expr-unquoted-declared-default": f1_target(F1_EXPR, f1_input("reset-smoke-account.yml")),
+    "target-var-from-step-env-other": f1_step_env("other.yml"),
+    # round 1 C1: a pipeline in front of the dispatch does not hide an &&/|| chain, a substitution or a redirect
+    "false-and-pipe-dispatch": [(F1_TRIGGER, "false && echo x | " + F1_TRIGGER)],
+    "true-or-pipe-dispatch": [(F1_TRIGGER, "true || echo x | " + F1_TRIGGER)],
+    "pipe-dispatch-in-substitution": [(F1_TRIGGER, 'X=$(echo x | gh workflow run "$WF") ||')],
+    "false-and-redirected-dispatch": [(F1_TRIGGER, 'false && gh workflow run "$WF" 2>/dev/null ||')],
+    # round 1 C2: the dispatch inside the helper sits in a construct that may never run it
+    "helper-dispatch-in-dead-if": [(F1_TRIGGER, 'if false; then gh workflow run "$WF"; fi ||')],
+    "helper-dispatch-in-dead-while": [(F1_TRIGGER, 'while false; do gh workflow run "$WF"; done ||')],
+    "helper-dispatch-in-unmatched-case": [(F1_TRIGGER, 'case x in y) gh workflow run "$WF";; esac ||')],
+    "helper-dispatch-in-dead-else": [(F1_TRIGGER, 'if true; then :; else gh workflow run "$WF"; fi ||')],
+    # round 1 C3: something in the script ends it, switches execution off or replaces gh
+    "exit-0-before-gate": [(F1_LOGIN, "        exit 0\n" + F1_LOGIN)],
+    "exit-0-in-constant-if": [(F1_LOGIN, "        if true; then exit 0; fi\n" + F1_LOGIN)],
+    "set-n-before-gate": [(F1_LOGIN, "        set -n\n" + F1_LOGIN)],
+    "set-o-noexec-before-gate": [(F1_LOGIN, "        set -o noexec\n" + F1_LOGIN)],
+    "gh-function-shadow": [(F1_LOGIN, "        gh() { :; }\n" + F1_LOGIN)],
+    "gh-alias": [(F1_LOGIN, "        alias gh=true\n" + F1_LOGIN)],
+    "path-export-nonexistent": [(F1_LOGIN, "        export PATH=/nonexistent\n" + F1_LOGIN)],
+    # round 1 I1: the variables the dispatch reads are unchecked
+    "target-var-other-workflow": [(F1_WF, 'local WF="other.yml"')],
+    "target-var-reassigned": [(F1_WF, F1_WF + "; WF=evil.yml")],
+    "repo-var-reassigned": [(F1_TRIGGER, 'GH_REPO=evil/x; gh workflow run "$WF" --repo "$GH_REPO" ||')],
+    "repo-flag-other-variable": [(F1_TRIGGER, 'gh workflow run "$WF" -R "$ELSEWHERE" ||')],
+    "exported-gh-repo-other": [(F1_REPO, 'export GH_REPO="evil/x"')],
+    # round 1 suggestions: the failure of the dispatch is hidden
+    "dispatch-failure-ignored-by-true": [(F1_TRIGGER, 'gh workflow run "$WF" || true; true ||')],
+    "dispatch-backgrounded": [(F1_TRIGGER, 'gh workflow run "$WF" &\n          wait ||')],
+}
 
 
 # --- expected rejection note per wrong case (F11) -----------------------------------------------------

@@ -18,7 +18,7 @@ from pathlib import Path
 
 from fixture_version import FIXTURE_DIGEST_VERSION
 from scope_exempt import (ALL_EXEMPT_PREFIXES, EXEMPT_SAMPLE_MAX, arm_prefixes, is_bare_state_dir, is_scope_exempt,
-                          summarize_exempt)
+                          removed_unproven, summarize_exempt)
 
 try:
     import yaml
@@ -380,8 +380,7 @@ SCRIPT_WRAPPER = (
 
 # Tasks graded by the tree-sitter verifiers in bench/verify_ast (B26, chela#1100). Listed here, not
 # imported: importing verify_ast is cheap but the wheels must not load in the driver process.
-# f1 is not here: compare.py does not cover it yet, so its regex verifier still grades it.
-AST_TASKS = ("s3", "b4")
+AST_TASKS = ("s3", "b4", "f1")  # f1 joined in B41 (chela#1122): compare.py covers it
 AST_CLI = Path(__file__).resolve().parent / "verify_ast" / "cli.py"
 AST_SOURCES = ("verify_ast", "ast-wheels.sha256")  # the grader's identity, hashed into task_sha256
 
@@ -1689,8 +1688,12 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 rec["infra_signature"], rec["error"] = "harness_usage", "infra_error:harness_usage"
         if rec.get("infra_signature") in INFRA_STOP_AFTER:
             rec["passed"] = False  # whatever verify said: the run is infrastructure, not a result
-        if removed and rec.get("verify") != "exit0":
-            # the verify may have needed what was deleted: say so, not just "exit1" (#779)
+        if removed and (rec.get("verify") != "exit0"
+                        or removed_unproven(rec.get("scope_exempt_summary"), removed, rec.get("scope_exempt_count"),
+                                            rec.get("scope_exempt_changes"), scope_checked=allowed is not None)):
+            # the verify may have needed what was deleted: say so, not just "exit1" (#779). A pass is
+            # recorded too when the summary and the sample do not show everything the removed dirs held:
+            # the record must not read as if the deleted state had been fully seen (B41, chela#1112)
             rec["scope_exempt_removed_before_verify"] = {"dirs": removed,
                                                          "verify": rec.get("verify")}
     except BaseException as e:
