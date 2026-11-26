@@ -99,6 +99,76 @@ ARM_META = {
 #   plain  `codex exec`: declares no JSON stream, nothing is parsed or counted
 STREAM_KIND = {"codex": "plain", "codex-sol": "jsonl"}
 PARSE_SAMPLES_MAX, PARSE_SAMPLE_CLIP = 3, 120
+# chela's own human-readable info lines on a chela-* stream-json arm (B32, chela#1123): `[tag] text`
+# where the text fully matches one benign message shape chela prints (strict allowlist, from the print
+# sites in crates/). Anything else under a listed tag, and any line holding `{"`, stays a parse error.
+# Left out on purpose, as signals: [skills] warning (skills.rs:205), [prompt] WARNING (prompt.rs:89),
+# [compact] lines other than the two below (the "summary covers only part" line, compact.rs:595, is lossy
+# context), [agents] (subagent.rs:205/486, main.rs:3616/3905: errors, or a raised timeout), [chela], [git],
+# [agent_sdk], [mcp:..], and the CHELA_PROMPT_DEBUG section lines (prompt.rs:639: prompt text as label).
+_M = r"[\w./:@+-]+"
+INFO_SHAPES = {
+    "skills": [r"discovered \d+ skills: [\w .,:/-]*",                                # main.rs:3582
+               r"no filesystem skills; built-in fallback active: [\w, -]*"],          # main.rs:3593
+    "cost": [rf"no pricing for model={_M}; cost is reported as n/a",                  # main.rs:6911
+             rf"model={_M} pricing_source=[\w-]+"],                                   # main.rs:6938
+    "prompt": [r"system prompt: \d+ chars \(~\d+ tokens, \d+ sections\)",             # prompt.rs:632
+               r"override loaded: '[^']*' from \S.*"],                                # prompt.rs:101
+    "compact": [r"trigger=[\w-]+ occupancy \d+%: [\w -]+ — \d+ -> \d+ est\. tokens, "
+                r"exhausted=false, ratio=[\d.]+",                                     # conversation.rs:4588
+                r"\d+ → \d+ tokens"],                                                # main.rs:2471
+}
+INFO_SHAPES = {t: [re.compile(x) for x in xs] for t, xs in INFO_SHAPES.items()}
+INFO_TAGS = frozenset(INFO_SHAPES)
+INFO_LINE_RE = re.compile(r"\[([a-z][a-z0-9_-]{0,23})\] ([ -~\u00a0-\U0010ffff]+)\Z")
+# Second guard, searched anywhere in the text: it wins over the allowlist (the safer side: a false
+# parse error only weakens a run, a false info line hides a failure).
+INFO_BAD_RE = re.compile(r"warn|error|fail|panic|fatal|exception|traceback|cannot|could not|unable|"
+                         r"denied|timeout|abort|did not load|unavailable|must be", re.I)
+INFO_EVENT_RE = re.compile(r'\{\s*"')  # an event fused onto an info prefix is never info
+INFO_STRIP_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
+INFO_KINDS_MAX, INFO_KEY_CLIP = 20, 40
+
+
+def classify_info_line(line):
+    """The (tag, text) of a chela info line, else None. `line` is already stripped. Run before any
+    bucketing, so a flagged line never reaches stream_info_kinds."""
+    hit = INFO_LINE_RE.match(line)
+    if not hit or hit.group(1) not in INFO_TAGS:
+        return None
+    tag, text = hit.groups()
+    if INFO_EVENT_RE.search(text) or INFO_BAD_RE.search(text):
+        return None
+    return (tag, text) if any(x.fullmatch(text) for x in INFO_SHAPES[tag]) else None
+
+
+def _key_leaks(key, secrets):
+    """True when the (digit-folded) key holds an 8+ char fragment of a digit-folded secret value: a fold
+    makes a value no longer a substring, so the serializer's own check cannot see it (B32 round 2)."""
+    k = INFO_STRIP_RE.sub("", key)
+    for v in _live(secrets).values():
+        f = re.sub(r"\d+", "#", _squash(v))
+        if len(f) >= 8 and any(f[i:i + 8] in k for i in range(len(f) - 7)):
+            return True
+    return False
+
+
+def note_info_line(kinds, line, secrets):
+    """Count one info line under its normalised kind (digits folded, redacted, clipped to
+    INFO_KEY_CLIP); the first line of a kind is kept as its sample. At most INFO_KINDS_MAX kinds:
+    later new kinds are counted under `_other`, so a flood cannot grow the record. Invisible
+    characters are stripped BEFORE the scrub (a secret with a zero-width character inside is then
+    recognised), the key is built from the scrubbed text, and a key that still holds a folded
+    secret fragment is counted under `_withheld` with no sample."""
+    safe = redact_then_clip(INFO_STRIP_RE.sub("", line), PARSE_SAMPLE_CLIP, secrets)
+    key = re.sub(r"\d+", "#", safe)[:INFO_KEY_CLIP]
+    if _key_leaks(key, secrets) or _key_leaks(safe, secrets):
+        key, safe = "_withheld", WITHHELD
+    elif key not in kinds and len(kinds) >= INFO_KINDS_MAX:
+        key = "_other"
+    if key not in kinds:
+        kinds[key] = {"count": 0, "sample": safe}
+    kinds[key]["count"] += 1
 VERIFY_DETAIL_CLIP = 400
 PINNED_CHELA_ARMS = {"chela-native", "chela-glm", "chela-codex"}
 # The pair that differs only in harness. Not FAIR_ARMS: codex has no turn cap, no env_pass and
@@ -1151,6 +1221,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         metric_events = []  # only the few event types extract_metrics reads
         stream_parse_errors = 0
         noise_lines, parse_samples, codex_turns, parsed_events = 0, [], [], 0
+        info_lines, info_kinds = 0, {}
         stream_kind = STREAM_KIND.get(harness, "json")
         for line in ([] if stream_kind == "plain"
                      else raw_stream.decode("utf-8", errors="replace").splitlines()):
@@ -1180,6 +1251,10 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 if stream_kind == "jsonl" and not line.startswith("{") and '{"type"' not in line:
                     noise_lines += 1  # merged stderr, not a broken event
                     continue
+                if stream_kind == "json" and harness.startswith("chela-") and classify_info_line(line):
+                    info_lines += 1  # chela's own info line, not a malformed event (B32)
+                    note_info_line(info_kinds, line, secrets)
+                    continue
                 stream_parse_errors += 1
                 if len(parse_samples) < PARSE_SAMPLES_MAX:  # which lines fail, redacted and clipped
                     parse_samples.append(redact_then_clip(line, PARSE_SAMPLE_CLIP, secrets))
@@ -1190,7 +1265,10 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             rec["stream_parse_error_samples"] = parse_samples
         if noise_lines:
             rec["stream_noise_lines"] = noise_lines
-        if stream_kind == "jsonl" and not parsed_events:
+        if info_lines:
+            rec["stream_info_lines"] = info_lines
+            rec["stream_info_kinds"] = info_kinds
+        if (stream_kind == "jsonl" or (stream_kind == "json" and info_lines)) and not parsed_events:
             rec["stream_no_events"] = True  # a declared JSON stream that yielded no event
         usage = codex_usage(codex_turns)
         if usage:
@@ -1390,7 +1468,8 @@ def _live(secrets):
     return {n: v for n, v in (SECRETS if secrets is None else secrets).items() if v}
 
 def _squash(s):
-    return re.sub(r"\s+", "", s)
+    # whitespace and invisible/bidi characters: a value split by either is still that value (B32)
+    return INFO_STRIP_RE.sub("", re.sub(r"\s+", "", s))
 
 def _redact_text(s, secrets, hits=None, edges=True):
     """Every env_pass value in s replaced, longest first, so a value inside another cannot leave

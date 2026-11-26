@@ -77,6 +77,7 @@ INFO_KEYS = {"run_id", "task_id", "harness", "rep", "started", "baseline", "harn
              "withheld_fields", "redacted_env", "infra_attempt", "infra_rerun_of", "rerun_of_rep",
              "auth_writeback", "cost_unpriced_expected", "metrics_unavailable",
              "turn_cap_unsupported", "scope_exempt_summary", "stream_noise_lines",
+             "stream_info_kinds",
              "stream_parse_error_samples", "codex_usage", "codex_usage_unparsed", "verify_detail"}
 
 
@@ -200,6 +201,22 @@ def _removed_before_verify(v, r):
     return None
 
 
+def _info_lines_bad(r):
+    """stream_info_lines is a non-negative int and stream_info_kinds a dict of {count: int >= 0,
+    sample: str} whose counts add up to it; a malformed value weakens the run, visibly (B32)."""
+    n, kinds = r.get("stream_info_lines"), r.get("stream_info_kinds")
+    if n is None and kinds is None:
+        return None
+    if not _int(n) or n < 0 or n > NUM_MAX:
+        return "stream_info_lines=malformed"
+    if (not isinstance(kinds, dict) or not all(
+            isinstance(k, dict) and _int(k.get("count")) and 0 <= k["count"] <= NUM_MAX
+            and isinstance(k.get("sample"), str) for k in kinds.values())
+            or sum(k["count"] for k in kinds.values()) != n):
+        return "stream_info_kinds=malformed"
+    return None
+
+
 def _scope_unreadable(v, r):
     # paths the scope check could not read before or after the run (so it could not compare
     # them): the run's scope is not fully verified. v is a sample; the count is the total. A count
@@ -245,6 +262,7 @@ WEAKENING = [
     ("harness_sha256", "run", _sha),
     ("stream_data_complete", "run", lambda v, r: "stream_incomplete" if v is False else None),
     ("stream_parse_errors", "run", _valued("stream_parse_errors")),
+    ("stream_info_lines", "run", lambda v, r: _info_lines_bad(r)),
     ("stream_drain_error", "run", _set("stream_drain_error")),
     ("stream_no_events", "run", _set("stream_no_events")),
     ("sandbox", "run", _sandbox),
