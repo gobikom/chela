@@ -13,7 +13,7 @@ Safety contract (peer-review R2):
   non-zero when no run was counted, and env_pass values are redacted from every record.
 """
 import argparse, difflib, hashlib, json, math, os, shlex, shutil, signal, subprocess, sys, tempfile, time
-import errno, re, stat, traceback
+import errno, re, stat, threading, traceback
 from pathlib import Path
 
 from fixture_version import FIXTURE_DIGEST_VERSION
@@ -94,12 +94,13 @@ ARM_META = {
 # (the record has no metrics keys); `codex_usage` is recorded as information only (B26).
 # What each arm's stdout is declared to be, which decides what a non-JSON line means (B26):
 #   json   (default) a stream-json arm: every non-JSON line is a stream_parse_error
-#   jsonl  `codex exec --json`: stderr is merged into the stream, so a plain line is noise
-#          (stream_noise_lines); only a line that opens a JSON object and does not parse is an error
+#   jsonl  `codex exec --json`: stderr is captured apart (B34), so a plain stdout line is noise
+#          (stream_noise_lines), a defense in depth; only a line that opens a JSON object and does not parse is an error
 #   plain  `codex exec`: declares no JSON stream, nothing is parsed or counted
-STREAM_KIND = {"codex": "plain", "codex-sol": "jsonl"}
+STREAM_KIND = {"codex": "plain", "codex-sol": "jsonl", "dummy": "plain"}  # dummy prints no stream
 PARSE_SAMPLES_MAX, PARSE_SAMPLE_CLIP = 3, 120
-# chela's own human-readable info lines on a chela-* stream-json arm (B32, chela#1123): `[tag] text`
+# chela's own info lines (B32, chela#1123) normally arrive on stderr, captured apart since B34; this
+# classifier is the fallback for one that still lands on a chela-* stdout: `[tag] text`
 # where the text fully matches one benign message shape chela prints (strict allowlist, from the print
 # sites in crates/). Anything else under a listed tag, and any line holding `{"`, stays a parse error.
 # Left out on purpose, as signals: [skills] warning (skills.rs:205), [prompt] WARNING (prompt.rs:89),
@@ -169,6 +170,122 @@ def note_info_line(kinds, line, secrets):
     if key not in kinds:
         kinds[key] = {"count": 0, "sample": safe}
     kinds[key]["count"] += 1
+
+
+STDERR_DETAIL_MAX, STDERR_JOIN_SECS = 2000, 2
+
+
+class _StderrReader(threading.Thread):
+    """Drains the harness's stderr pipe so it can never fill and block the harness (B34, chela#1123).
+    Keeps the first `cap` bytes (the rest is discarded) and, apart, a rolling tail of the last
+    AUTH_TAIL bytes (the real end of stderr, for the auth scan). `last_activity` feeds stall
+    detection. Any read failure is recorded in `error` and the pipe is still drained to EOF, so the
+    harness never blocks on a full pipe. The thread closes the pipe object itself when it ends."""
+
+    def __init__(self, pipe, cap):
+        super().__init__(daemon=True)
+        self.pipe, self.cap, self.last_activity = pipe, cap, time.time()
+        self.chunks, self.total, self.tail = [], 0, b""
+        self.truncated, self.error, self._stop_now = False, None, False
+
+    def _read(self):
+        return os.read(self.pipe.fileno(), 65536)
+
+    def run(self):
+        try:
+            while True:
+                try:
+                    data = self._read()
+                except Exception as e:  # noqa: BLE001 - recorded, then drained below
+                    en = getattr(e, "errno", None)
+                    self.error = type(e).__name__ + (f"[{en}]" if en is not None else "")
+                    return self._drain()
+                if not data or self._stop_now:
+                    return
+                self.last_activity = time.time()
+                self.tail = (self.tail + data)[-AUTH_TAIL:]
+                if self.total < self.cap:
+                    self.chunks.append(data)
+                    self.total += len(data)
+                else:
+                    self.truncated = True
+        finally:
+            try:
+                self.pipe.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _drain(self):
+        try:
+            while os.read(self.pipe.fileno(), 65536) and not self._stop_now:
+                self.last_activity = time.time()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def collect(self):
+        """(bytes, truncated, incomplete) once the process has exited. A background child that still
+        holds the pipe open cannot hang the run: the join is bounded, the thread is told to stop, and
+        `incomplete` says the stream may have more to come."""
+        self.join(STDERR_JOIN_SECS)
+        self._stop_now = True
+        data = b"".join(self.chunks)
+        return data, self.truncated or len(data) > self.cap, self.is_alive()
+
+
+def _safe_sample(line, secrets):
+    """A line as a record may keep it: invisible characters stripped BEFORE the scrub, then redacted
+    and clipped (B32 round 2); a sample that still holds a folded secret fragment is withheld."""
+    s = redact_then_clip(INFO_STRIP_RE.sub("", line), PARSE_SAMPLE_CLIP, secrets)
+    return WITHHELD if _key_leaks(s, secrets) else s
+
+
+def analyze_stderr(raw, secrets):
+    """The `stderr_*` information keys for a harness's stderr (B34): a line count, B32-style kind
+    buckets (cap INFO_KINDS_MAX + `_other`, `_withheld`), and warning-looking lines (INFO_BAD_RE)
+    counted apart, with redacted samples (the first warning and the last two). Information only:
+    nothing here weakens a run. Only the first STDERR_DETAIL_MAX ordinary lines are bucketed in
+    detail; later ones count under `_other`, so the redaction cost stays bounded."""
+    lines, warn, kinds, first, last = 0, 0, {}, None, []
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        lines += 1
+        if INFO_BAD_RE.search(INFO_STRIP_RE.sub("", line)):
+            warn += 1
+            if warn == 1:
+                first = line
+            else:
+                last = (last + [line])[-2:]
+        elif lines - warn <= STDERR_DETAIL_MAX:
+            note_info_line(kinds, line, secrets)
+        else:
+            kinds.setdefault("_other", {"count": 0, "sample": "(not sampled)"})["count"] += 1
+    if not lines:
+        return {}
+    out = {"stderr_lines": lines, "stderr_kinds": kinds}
+    if warn:
+        out["stderr_warning_lines"] = warn
+        out["stderr_warning_samples"] = [_safe_sample(x, secrets) for x in [first] + last]
+    return out
+
+
+def auth_scan_text(raw_stdout, err_tail):
+    """What the auth signature is searched in: the real end of stderr, plus the error-typed JSON
+    events of the stdout tail, plus the plain stdout tail only when stderr said nothing (a harness that
+    reports on stdout alone). With stderr present, an agent's own words ("HTTP 401" in a result)
+    never turn a task fail into infra_error:auth (B34)."""
+    parts = [err_tail] if err_tail else [raw_stdout[-AUTH_TAIL:]]
+    for line in raw_stdout[-4 * AUTH_TAIL:].decode("utf-8", errors="replace").splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and re.search(r"error|fail", str(ev.get("type")), re.I):
+            parts.append(line.encode()[-AUTH_TAIL:])
+    return b"\n".join(parts).decode("utf-8", errors="replace")
+
+
 VERIFY_DETAIL_CLIP = 400
 PINNED_CHELA_ARMS = {"chela-native", "chela-glm", "chela-codex"}
 # The pair that differs only in harness. Not FAIR_ARMS: codex has no turn cap, no env_pass and
@@ -1134,12 +1251,14 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         t0 = time.time()
         stalls, timed_out = 0, False
         proc = subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True)
         # from here the harness may have done work: a later failure is a counted fail, never
         # an exclusion (chela#777 item 6), so the record says so before anything else can fail
         rec["harness_started"] = True
         os.set_blocking(proc.stdout.fileno(), False)
+        err_reader = _StderrReader(proc.stderr, STREAM_MAX_BYTES)  # stderr apart from stdout (B34)
+        err_reader.start()
         last_output = time.time()
         stream_chunks = []
         stream_total = 0
@@ -1156,6 +1275,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 last_output = now
             if now - t0 > timeout:
                 os.killpg(proc.pid, signal.SIGKILL); timed_out = True; break
+            last_output = max(last_output, err_reader.last_activity)  # stderr output is activity too
             if now - last_output > STALL_TIMEOUT:
                 stalls += 1; os.killpg(proc.pid, signal.SIGKILL); break
             time.sleep(1)
@@ -1204,17 +1324,20 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         rec["timed_out"] = timed_out
         rec["stall_events"] = stalls
         raw_stream = b"".join(stream_chunks)
+        raw_err, err_truncated, err_incomplete = err_reader.collect()
+        raw_both = raw_stream + b"\n" + raw_err
         if (harness in PAIRED_ARMS and rec["harness_exit_code"] != 0 and not timed_out
-                and AUTH_RE.search(raw_stream[-AUTH_TAIL:].decode("utf-8", errors="replace"))):
+                and AUTH_RE.search(auth_scan_text(raw_stream, err_reader.tail))):
             # a dead or missing login is infrastructure, not a task failure (B23): the report
             # excludes the run; the driver stops the arm after AUTH_STOP_AFTER in a row
             rec["infra_signature"], rec["error"] = "auth", "infra_error:auth"
         # a usage-error signature is only a candidate here: it becomes infra after the scope check
         # and verify, and only if the run changed nothing (F2)
         usage_candidate = (harness in USAGE_ARMS and rec["harness_exit_code"] != 0
-                           and not timed_out and not stream_truncated
-                           and len(raw_stream) < USAGE_MAX_BYTES
-                           and bool(USAGE_RE.search(raw_stream.decode("utf-8", errors="replace")))
+                           and not timed_out and not stream_truncated and not err_truncated
+                           and not err_incomplete
+                           and len(raw_stream) + len(raw_err) < USAGE_MAX_BYTES
+                           and bool(USAGE_RE.search(raw_both.decode("utf-8", errors="replace")))
                            and "infra_signature" not in rec)
         event_counts = {}
         heartbeat_ts = []
@@ -1247,9 +1370,9 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                     if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool) and 0 <= ts_val <= 4e9:
                         heartbeat_ts.append(ts_val)
             except (ValueError, AttributeError, TypeError, RecursionError):
-                # merged stderr is noise, unless it holds an event opener (interleaved with stderr)
+                # a plain stdout line is noise, unless it holds an event opener (a broken event)
                 if stream_kind == "jsonl" and not line.startswith("{") and '{"type"' not in line:
-                    noise_lines += 1  # merged stderr, not a broken event
+                    noise_lines += 1  # plain text on stdout, not a broken event
                     continue
                 if stream_kind == "json" and harness.startswith("chela-") and classify_info_line(line):
                     info_lines += 1  # chela's own info line, not a malformed event (B32)
@@ -1258,6 +1381,13 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 stream_parse_errors += 1
                 if len(parse_samples) < PARSE_SAMPLES_MAX:  # which lines fail, redacted and clipped
                     parse_samples.append(redact_then_clip(line, PARSE_SAMPLE_CLIP, secrets))
+        rec.update(analyze_stderr(raw_err, secrets))  # information only (B34)
+        if err_truncated:
+            rec["stderr_truncated"] = True
+        if err_incomplete:
+            rec["stderr_incomplete"] = True  # a child still held the pipe at the join timeout
+        if err_reader.error:
+            rec["stderr_read_error"] = err_reader.error
         if event_counts:
             rec["stream_event_counts"] = event_counts
         if stream_parse_errors:
@@ -1268,7 +1398,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         if info_lines:
             rec["stream_info_lines"] = info_lines
             rec["stream_info_kinds"] = info_kinds
-        if (stream_kind == "jsonl" or (stream_kind == "json" and info_lines)) and not parsed_events:
+        if stream_kind in ("json", "jsonl") and not parsed_events:  # B34: stderr noise cannot hide a dead run
             rec["stream_no_events"] = True  # a declared JSON stream that yielded no event
         usage = codex_usage(codex_turns)
         if usage:

@@ -77,7 +77,8 @@ INFO_KEYS = {"run_id", "task_id", "harness", "rep", "started", "baseline", "harn
              "withheld_fields", "redacted_env", "infra_attempt", "infra_rerun_of", "rerun_of_rep",
              "auth_writeback", "cost_unpriced_expected", "metrics_unavailable",
              "turn_cap_unsupported", "scope_exempt_summary", "stream_noise_lines",
-             "stream_info_kinds",
+             "stream_info_kinds", "stderr_lines", "stderr_kinds", "stderr_warning_lines",
+             "stderr_warning_samples", "stderr_truncated", "stderr_incomplete",
              "stream_parse_error_samples", "codex_usage", "codex_usage_unparsed", "verify_detail"}
 
 
@@ -217,6 +218,38 @@ def _info_lines_bad(r):
     return None
 
 
+STDERR_KINDS_MAX, STDERR_SAMPLES_MAX, STDERR_SAMPLE_LEN = 22, 3, 200  # 20 kinds + `_other` + `_withheld`; first + last two; clip + marker
+
+
+def _stderr_bad(r):
+    """The stderr_* information keys (B34) are well formed, else a label naming the first bad one.
+    Information only when valid; a malformed value weakens the run, visibly (as B32 stream_info_*)."""
+    keys = ("stderr_lines", "stderr_kinds", "stderr_warning_lines", "stderr_warning_samples",
+            "stderr_truncated", "stderr_incomplete")
+    if not any(k in r for k in keys):
+        return None
+    n, kinds, w = r.get("stderr_lines"), r.get("stderr_kinds"), r.get("stderr_warning_lines", 0)
+    samples = r.get("stderr_warning_samples", [])
+    for flag in ("stderr_truncated", "stderr_incomplete"):
+        if flag in r and r[flag] is not True:
+            return f"{flag}=malformed"
+    if not any(k in r for k in keys[:-2]):  # a flag alone: the stderr held no text
+        return None
+    if not _int(n) or not 0 <= n <= NUM_MAX:
+        return "stderr_lines=malformed"
+    if (not isinstance(kinds, dict) or len(kinds) > STDERR_KINDS_MAX or not all(
+            isinstance(k, dict) and _int(k.get("count")) and 0 <= k["count"] <= NUM_MAX
+            and isinstance(k.get("sample"), str) for k in kinds.values())):
+        return "stderr_kinds=malformed"
+    if (not _int(w) or not 0 <= w <= n or not isinstance(samples, list)
+            or len(samples) > STDERR_SAMPLES_MAX or not all(isinstance(x, str) and len(x) <= STDERR_SAMPLE_LEN for x in samples)
+            or (samples and not w)):
+        return "stderr_warning_lines=malformed"
+    if sum(k["count"] for k in kinds.values()) + w != n:
+        return "stderr_kinds=malformed"
+    return None
+
+
 def _scope_unreadable(v, r):
     # paths the scope check could not read before or after the run (so it could not compare
     # them): the run's scope is not fully verified. v is a sample; the count is the total. A count
@@ -264,6 +297,7 @@ WEAKENING = [
     ("stream_parse_errors", "run", _valued("stream_parse_errors")),
     ("stream_info_lines", "run", lambda v, r: _info_lines_bad(r)),
     ("stream_drain_error", "run", _set("stream_drain_error")),
+    ("stderr_read_error", "run", _valued("stderr_read_error")),
     ("stream_no_events", "run", _set("stream_no_events")),
     ("sandbox", "run", _sandbox),
     ("verify", "run", lambda v, r: f"verify={v}" if isinstance(v, str)
@@ -528,6 +562,8 @@ def flags(r):
     """The record's own signals that the run may not be a fair measurement."""
     out = [label for key, scope, check in WEAKENING if scope == "run"
            for label in [check(r.get(key), r)] if label]
+    if _stderr_bad(r):
+        out.append(_stderr_bad(r))
     if _unpriced_expected(r):  # only the expected "model has no price" signals are dropped
         out = [x for x in out if not x.startswith(UNPRICED_LABELS)]
     if _start_unknown(r):
@@ -851,6 +887,12 @@ def render(recs, arms, allow_mixed=False, notes=()):
         out += ["", f"## Weakened runs: {len(weakened)}", ""]
         out += [f"- {_md(r['task_id'])} / {_md(r['harness'])} / rep {r.get('rep')}: "
                 + _md(", ".join(flags(r))) for r in weakened]
+    cut = [r for r in counted if r.get("stderr_truncated") is True or r.get("stderr_incomplete") is True]
+    if cut:  # information only: not weakened, but a reader should see the stderr record is partial
+        out += ["", f"## Stderr notes: {len(cut)}", ""]
+        out += [f"- {_md(r['task_id'])} / {_md(r['harness'])} / rep {r.get('rep')}: "
+                + ", ".join(k for k in ("stderr_truncated", "stderr_incomplete") if r.get(k) is True)
+                for r in cut]
     if mixed:
         out += ["", f"## Mixed arms: {len(mixed)}", ""]
         out += [f"- {_md(a)}: " + "; ".join(f"{_md(k)} = {_md(' / '.join(v))}"
