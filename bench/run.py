@@ -394,6 +394,16 @@ def load_task(path: Path) -> dict:
         _die(f"task {path}: needs verify_cmd, verify_script or verify_ast")
     if "verify_ast" in t and t["verify_ast"] not in AST_TASKS:
         _die(f"task {path}: verify_ast {t['verify_ast']!r} is not one of {', '.join(AST_TASKS)}")
+    for k, ok in (("id", lambda v: isinstance(v, (str, int)) and not isinstance(v, bool)),
+                  ("prompt", lambda v: isinstance(v, str) and v.strip()),
+                  ("fixture", lambda v: v is None or isinstance(v, str)),
+                  ("verify_cmd", lambda v: isinstance(v, str) and v.strip()),
+                  ("verify_script", lambda v: isinstance(v, str) and v.strip()),
+                  ("timeout_secs", lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0)):
+        if k in t and not ok(t[k]):  # a bad field would abort the campaign mid-way (#1061 S9)
+            _die(f"task {path}: field '{k}' has the wrong type or value: {t[k]!r:.60}")
+    if t.get("allowed_edits") is not None and not isinstance(t["allowed_edits"], list):
+        _die(f"task {path}: allowed_edits must be a list of paths, not {type(t['allowed_edits']).__name__}")
     for f in t.get("allowed_edits") or []:
         if not isinstance(f, str):
             _die(f"task {path}: allowed_edits entry {f!r} is not a path")
@@ -1708,6 +1718,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
 
 REDACTED = "<redacted>"
 WITHHELD = "<withheld: secret>"
+EXIT_CAMPAIGN_INCOMPLETE = 5  # rows and trailer written, but an arm has no counted run or the plan was cut short
 SECRET_MIN = 8  # a shorter env_pass value refuses the campaign
 # Text caps, applied after redaction so a cut never leaves part of a value behind (#776).
 HEAD_CAPS = {"edit_diff": 20000, "error": 500}
@@ -2012,6 +2023,9 @@ def main():
             if err:
                 _say(f"WARNING: {h}: harness identity probe failed ({err}); every {h} record "
                      "carries harness_version_error", file=sys.stderr)
+        elif h != "dummy":
+            _say(f"WARNING: {h}: no harness identity is probed for this arm; its records carry "
+                 "no harness_sha256 or version", file=sys.stderr)
     for h in sorted(PAIRED_ARMS & set(harnesses)):  # before any run is spent (B23)
         bad = paired_preflight(h, identity.get(h))
         if bad:
@@ -2019,11 +2033,13 @@ def main():
         add_auth_secrets(h, real_auth_file(h))  # redacted from every record from the start
     infra_streak, auth_stopped = {}, set()  # harness -> (signature, consecutive count)
     counts = {"attempted": 0, "counted": 0, "skipped": 0, "errored": 0}
+    counted_by, at = dict.fromkeys(harnesses, 0), None
     with open(a.out, "a") as out:
         try:
             for rep, task, harness in plan:
                 if harness in auth_stopped:
                     continue
+                at = f"{task['id']}/{harness}/r{rep}"  # named in the trailer if this run aborts the campaign
                 ok, load = wait_for_load(a.load_max, a.load_wait_max, log=_say)
                 ctx = {"cap": a.turn_cap, "chela_bin": chela_bin, "nice": a.nice, "rep": rep,
                        "load1": round(load, 2), "identity": identity.get(harness),
@@ -2065,19 +2081,33 @@ def main():
                                f"{n} auth failures in a row; log in again and re-run it")
                         _say(f"STOPPING {harness}: {why}", file=sys.stderr)
                 counts["attempted"] += 1
-                counts["skipped" if rec.get("skipped") else "errored" if rec.get("error")
-                       else "counted"] += 1
+                kind = "skipped" if rec.get("skipped") else "errored" if rec.get("error") else "counted"
+                counts[kind] += 1
+                if kind == "counted":
+                    counted_by[harness] += 1
                 _say(f"r{rep} {rec.get('task_id')} {harness}: passed={rec.get('passed')} "
                       f"wall={rec.get('wall_secs', '-')}s cost={rec.get('cost_usd', '-')} "
                       f"skipped={rec.get('skipped', '')} error={rec.get('error', '')}")
+                at = None  # cleared last: a failure in anything above still names this run
         finally:  # an interrupted campaign is told apart from a complete one by this line
-            out.write(serialize_record({"campaign_end": True, "planned": len(plan), **counts,
-                                        "complete": counts["attempted"] == len(plan)},
-                                       SECRETS) + "\n")
+            trailer = {"campaign_end": True, "planned": len(plan), **counts,
+                       "complete": counts["attempted"] == len(plan)}
+            if at and sys.exc_info()[0] and not trailer["complete"]:  # which run aborted it; the class only
+                trailer.update(aborted_at=at, error=sys.exc_info()[0].__name__)
+            out.write(serialize_record(trailer, SECRETS) + "\n")
     _say(f"runs: planned {len(plan)}, attempted {counts['attempted']}, counted {counts['counted']}, "
           f"skipped {counts['skipped']}, errored {counts['errored']}")
     if counts["counted"] == 0:
         _die("no run was counted (every run was skipped or errored)")
+    none = [h for h, n in counted_by.items() if n == 0]
+    if none or not trailer["complete"]:
+        # one arm with no measurement is no comparison, and a stopped arm leaves the campaign short, even
+        # when other arms counted (#1061 S4): rows and trailer are written, the exit says so (5)
+        why = ([f"no run was counted for {', '.join(none)}"] if none else []) + (
+            [f"only {counts['attempted']} of {len(plan)} planned runs were attempted"]
+            if not trailer["complete"] else [])
+        _say(scrub("run: campaign incomplete: " + "; ".join(why)), file=sys.stderr)
+        sys.exit(EXIT_CAMPAIGN_INCOMPLETE)
 
 def cli():
     """main() with a last guard: an unexpected exception's message and traceback can carry an

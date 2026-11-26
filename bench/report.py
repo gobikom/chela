@@ -459,7 +459,8 @@ def _invalid(rec):
 
 
 TRAILER_COUNTS = ("planned", "attempted", "counted", "skipped", "errored")
-TRAILER_KEYS = {"campaign_end", "complete", *TRAILER_COUNTS}
+TRAILER_ABORT_KEYS = ("aborted_at", "error")  # run.py adds both, or neither, when an exception ended the campaign
+TRAILER_KEYS = {"campaign_end", "complete", *TRAILER_COUNTS, *TRAILER_ABORT_KEYS}
 
 
 def _bad_trailer(t):
@@ -479,6 +480,10 @@ def _bad_trailer(t):
         return "campaign_end trailer counts do not add up"
     if t["complete"] != (t["attempted"] == t["planned"]):
         return "campaign_end trailer 'complete' contradicts its counts"
+    abort = [k for k in TRAILER_ABORT_KEYS if k in t]
+    if abort and (len(abort) != 2 or not all(isinstance(t[k], str) and t[k] for k in abort)
+                  or t["complete"]):
+        return "campaign_end trailer needs aborted_at and error together, as strings, on an incomplete campaign"
     return None
 
 
@@ -561,7 +566,9 @@ def load(paths, notes=None):
         for t in trailers:
             if not t["complete"]:
                 notes.append(f"{p}: campaign incomplete: {t.get('attempted')} of "
-                             f"{t.get('planned')} planned runs attempted")
+                             f"{t.get('planned')} planned runs attempted"
+                             + (f" (aborted at {t['aborted_at'][:80]!r}: {t['error'][:80]!r})"
+                                if "aborted_at" in t else ""))
     return recs
 
 

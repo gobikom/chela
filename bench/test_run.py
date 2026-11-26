@@ -914,8 +914,7 @@ NON_LITERAL_OK = {
     ("fixture_claude_files", "out", "call", "sorted"),
     ("main", "out", "method", "out.flush()"),
     ("main", "out", "method", "out.write(line + '\\n')"),
-    ("main", "out", "method", "out.write(serialize_record({'campaign_end': True, 'planned': "
-     "len(plan), **counts, 'complete': counts['attempted'] == len(plan)}, SECRETS) + '\\n')"),
+    ("main", "out", "method", "out.write(serialize_record(trailer, SECRETS) + '\\n')"),
     ("sandbox_cmd", "m", "call", "os.path.expanduser"),
 }
 
@@ -1626,7 +1625,7 @@ def test_report_load_validates_record_fields(tmp_path, field, value, msg):
     assert f"{f}:2:" in str(e.value.code) and msg in str(e.value.code)
 
 
-def test_report_load_accepts_missing_fields_and_int_task_ids(tmp_path):
+def test_report_load_accepts_int_task_ids_and_rejects_a_missing_task_id(tmp_path):
     r = {"task_id": 7, "harness": "claude-code", "rep": 1, "passed": False, "tokens": None}
     md = render_recs(tmp_path, [r, rec("claude-code", 1, True, task="b1")], ["claude-code"],
                      allow_mixed=True)
@@ -3573,7 +3572,7 @@ def rec_for_report(arm, rep, passed, **kw):
     return r
 
 
-def test_two_auth_failures_in_a_row_stop_the_arm(tmp_path, monkeypatch):
+def test_two_auth_failures_in_a_row_stop_the_arm(tmp_path, monkeypatch, capsys):
     _fake_homes(tmp_path, monkeypatch)
     write_task(tmp_path, "t1")
     monkeypatch.setattr(run, "sandbox_available", lambda: True)
@@ -3587,8 +3586,12 @@ def test_two_auth_failures_in_a_row_stop_the_arm(tmp_path, monkeypatch):
         return {"task_id": "t1", "harness": harness, "rep": ctx["rep"], "passed": False,
                 **({"infra_signature": "auth", "error": "infra_error:auth"} if bad else {})}
     monkeypatch.setattr(run, "run_one", fake)
-    run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "codex-sol,dummy", "--reps", "5",
-             "--max-runs", "20", "--out", str(tmp_path / "o.jsonl"))
+    # B43 (#1061 S4): the stopped arm has no counted run and the plan is cut short: exit 5, rows stay
+    with pytest.raises(SystemExit) as e:
+        run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "codex-sol,dummy", "--reps", "5",
+                 "--max-runs", "20", "--out", str(tmp_path / "o.jsonl"))
+    assert e.value.code == run.EXIT_CAMPAIGN_INCOMPLETE == 5
+    assert "no run was counted for codex-sol" in capsys.readouterr().err
     assert [r for h, r in seen if h == "codex-sol"] == [1, 2]
     assert [r for h, r in seen if h == "dummy"] == [1, 2, 3, 4, 5]
     assert _trailer(tmp_path / "o.jsonl")["complete"] is False
@@ -3804,7 +3807,7 @@ def test_usage_error_with_edits_stays_a_task_fail(tmp_path, monkeypatch, ctx):
     assert r.get("edit_diff") and "infra_signature" not in r
 
 
-def test_one_usage_error_stops_the_arm(tmp_path, monkeypatch):
+def test_one_usage_error_stops_the_arm(tmp_path, monkeypatch, capsys):
     _fake_homes(tmp_path, monkeypatch)
     write_task(tmp_path, "t1")
     monkeypatch.setattr(run, "sandbox_available", lambda: True)
@@ -3819,8 +3822,12 @@ def test_one_usage_error_stops_the_arm(tmp_path, monkeypatch):
                 **({"infra_signature": "harness_usage", "error": "infra_error:harness_usage"}
                    if bad else {})}
     monkeypatch.setattr(run, "run_one", fake)
-    run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "codex-sol,dummy", "--reps", "5",
-             "--max-runs", "20", "--out", str(tmp_path / "o.jsonl"))
+    # B43 (#1061 S4): the stopped arm has no counted run and the plan is cut short: exit 5, rows stay
+    with pytest.raises(SystemExit) as e:
+        run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "codex-sol,dummy", "--reps", "5",
+                 "--max-runs", "20", "--out", str(tmp_path / "o.jsonl"))
+    assert e.value.code == run.EXIT_CAMPAIGN_INCOMPLETE == 5
+    assert "no run was counted for codex-sol" in capsys.readouterr().err
     assert [r for h, r in seen if h == "codex-sol"] == [1]
     assert [r for h, r in seen if h == "dummy"] == [1, 2, 3, 4, 5]
 

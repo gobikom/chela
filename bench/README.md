@@ -150,9 +150,9 @@ unreadable fails the run (`UNREADABLE_AFTER_RUN`), never an infra error. Any oth
 a driver bug and stops the campaign; run as a script, its message and traceback are printed
 redacted and the exit is 1. The JSONL always ends with a `campaign_end` trailer, which
 gives planned, attempted, counted, skipped and errored counts. `run.py` exits non-zero when no
-run was counted. `report.py` warns when a file does not end with a trailer (also when a later
+run was counted (exit codes: see "Driver exit codes"). `report.py` warns when a file does not end with a trailer (also when a later
 campaign was appended and killed) or fewer runs were attempted than planned. A row holding
-`campaign_end` must be exactly that trailer (its seven keys, integer counts that add up, a
+`campaign_end` must be exactly that trailer (its seven keys, plus `aborted_at` and `error` together on an incomplete campaign; integer counts that add up, a
 `complete` that matches them), and its counts must match the rows since the previous trailer
 in that file, counted as `run.py` counts them (skipped, else errored, else counted); anything
 else stops the report with its file:line. Other readers of
@@ -190,7 +190,24 @@ After the scope check, the harness's scope-exempt dirs (`.sandbox-home/`, `.sand
 are deleted before verify runs, so a file planted there cannot satisfy a recursive verify. A
 task may not name such a dir or anything under it in `allowed_edits`. When verify then fails,
 `scope_exempt_removed_before_verify` records the dirs and the verify result, since the verify
-may have depended on them.
+may have depended on them. Only the arm state dirs are deleted: `__pycache__` and
+`node_modules/.vitest-cache` are scope-exempt but stay (and are not inspected), so a recursive verify
+can still read a file planted there.
+
+Driver exit codes (`run.py`; rows and the `campaign_end` trailer are written before any of them):
+
+| Code | Meaning |
+|---|---|
+| `0` | the campaign finished: every arm has a counted run and every planned run was attempted |
+| `1` | a refusal before the first run, no run counted at all, or a crash (a driver bug; message printed redacted) |
+| `5` | `EXIT_CAMPAIGN_INCOMPLETE`: an arm has no counted run, or the trailer says `complete: false` (an arm was auth- or usage-stopped); other arms' rows are kept |
+| `130` | interrupted (KeyboardInterrupt) |
+
+When an exception ends a campaign, the `campaign_end` trailer carries
+`aborted_at` (`task/arm/rN`) and `error` (the exception class, never its message), and `report.py`
+prints them in the incomplete-campaign warning. An arm in neither `ARM_META` nor the paired arms
+(`codex`, `thclaws`; `dummy` is exempt; `chela-agent-sdk` is probed) gets a driver warning, not an error. `load_task` refuses a field of the wrong
+type (`fixture`, `timeout_secs`, `prompt`, `verify_cmd`, `verify_script`) before any run starts.
 
 **Fairness gate** (chela#777). `report.py` stops, with a non-zero exit, unless the
 fair-comparison invariant holds for the counted runs of the reported arms, one arm included:
