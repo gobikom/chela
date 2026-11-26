@@ -13,7 +13,7 @@ Safety contract (peer-review R2):
   non-zero when no run was counted, and env_pass values are redacted from every record.
 """
 import argparse, difflib, hashlib, json, math, os, shlex, shutil, signal, subprocess, sys, tempfile, time
-import re, stat, traceback
+import errno, re, stat, traceback
 from pathlib import Path
 
 from fixture_version import FIXTURE_DIGEST_VERSION
@@ -791,15 +791,39 @@ def tree_hashes(root: Path) -> dict:
             if stat.S_ISLNK(st.st_mode):
                 entries[rel] = "symlink:" + hashlib.sha256(os.readlink(p).encode()).hexdigest()[:16]
                 continue
+            if stat.S_ISDIR(st.st_mode):
+                # the mode is an entry of its own (`rel/`); _changed_entries counts it only when the
+                # directory exists on both sides (a new directory is carried by its files) (#1070)
+                entries[rel + "/"] = f"dirmode:{stat.S_IMODE(st.st_mode):o}"
+                continue
             if not stat.S_ISREG(st.st_mode):
+                # a fifo or socket: an entry, never opened (a read-open could block); #1070
+                entries[rel] = f"special:{stat.S_IFMT(st.st_mode):o}"
                 continue
             h = hashlib.sha256()
             try:  # an unreadable file is an entry, not an exception: the agent may have made it
-                size = st.st_size
-                with p.open("rb") as fh:
+                # open without following a symlink and without blocking, then fstat the fd: a file the
+                # agent swapped for a FIFO (or a link to one) between the lstat and here is a
+                # `special:` entry, not a hang (B31, #1070)
+                fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+            except OSError as e:
+                entries[rel] = ("special:swapped" if e.errno == errno.ELOOP
+                                else f"unreadable:{type(e).__name__}")
+                continue
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    os.close(fd)
+                    entries[rel] = f"special:{stat.S_IFMT(fst.st_mode):o}"
+                    continue
+                size = fst.st_size
+                with os.fdopen(fd, "rb") as fh:
                     if size > TREE_HASH_MAX:
+                        # head + size + mtime_ns: a full read of a file this large on every scope check
+                        # is too slow, and head+size alone misses an in-place edit past the head. An
+                        # mtime-only touch of such a file reads as a change: rare, and it fails closed.
                         h.update(fh.read(65536))
-                        h.update(str(size).encode())
+                        h.update(f"{size}:{fst.st_mtime_ns}".encode())
                     else:
                         for chunk in iter(lambda: fh.read(65536), b""):
                             h.update(chunk)
@@ -809,18 +833,25 @@ def tree_hashes(root: Path) -> dict:
             entries[rel] = h.hexdigest()
     return entries
 
-def _changed_entries(pre: dict, post: dict) -> set:
+def _changed_entries(pre: dict, post: dict, exempt=None) -> set:
     """Entries whose hash differs between two tree_hashes. A `dir:empty` entry that stopped being
     empty (a file arrived) or became empty (its files were deleted) is not a change of its own:
-    the files carry it."""
+    the files carry it. With `exempt` (a predicate on a path) only a non-exempt child carries it: a
+    directory that gained or lost nothing but `__pycache__` still changed (#1070). A `rel/` dirmode
+    entry is a change only when both trees have it."""
+    def carried(f, tree):
+        return any(k.startswith(f + "/") and not k.endswith("/") and not (exempt and exempt(k))
+                   for k in tree)
     diff = set()
     for f in set(pre) | set(post):
         a, b = pre.get(f), post.get(f)
         if a == b:
             continue
-        if a == "dir:empty" and any(k.startswith(f + "/") for k in post):
+        if f.endswith("/") and (a is None or b is None):
             continue
-        if b == "dir:empty" and any(k.startswith(f + "/") for k in pre):
+        if a == "dir:empty" and carried(f, post):
+            continue
+        if b == "dir:empty" and carried(f, pre):
             continue
         diff.add(f)
     return diff
@@ -902,17 +933,19 @@ TASK_DIGEST_KEYS = ("prompt", "verify_cmd", "verify_script", "verify_ast", "allo
 
 
 def ast_sources_sha256(root: Path) -> str:
-    """sha256 over the AST verifier package (every .py, path and bytes) and the wheel pin file: a
-    changed rule or a changed parser changes the task identity, as a changed verify_script does."""
+    """sha256 over the whole AST verifier package (every file under verify_ast/, subpackages included,
+    relative path and bytes; bytecode caches excluded) and the wheel pin file: a changed rule, a changed
+    parser or a changed data file changes the task identity, as a changed verify_script does."""
     h = hashlib.sha256()
     # an OSError propagates: run_one fails the run (infra error), as for an unreadable verify_script;
     # the error name is never hashed into the identity (B29, chela#1112). A missing package or one with
     # no .py file is the same failure, not an empty hash.
-    srcs = sorted((root / "verify_ast").glob("*.py"))
-    if not srcs:
-        raise FileNotFoundError(f"no verifier sources under {root / 'verify_ast'}")
+    pkg = root / "verify_ast"
+    srcs = sorted(f for f in pkg.rglob("*") if f.is_file() and "__pycache__" not in f.parts)
+    if not any(f.suffix == ".py" for f in srcs):
+        raise FileNotFoundError(f"no verifier sources under {pkg}")
     for f in srcs + [root / "ast-wheels.sha256"]:
-        h.update(f.name.encode() + b"\0" + f.read_bytes() + b"\0")
+        h.update(str(f.relative_to(root)).encode() + b"\0" + f.read_bytes() + b"\0")
     return h.hexdigest()
 
 
@@ -1162,6 +1195,8 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         usage = codex_usage(codex_turns)
         if usage:
             rec["codex_usage"] = usage
+        elif codex_turns:
+            rec["codex_usage_unparsed"] = True  # turn.completed seen, usage not provable (B31, #1099)
         if len(heartbeat_ts) >= 2:
             heartbeat_ts.sort()
             max_gap = max(heartbeat_ts[i+1] - heartbeat_ts[i] for i in range(len(heartbeat_ts)-1))
@@ -1219,7 +1254,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             if both:
                 rec["scope_unreadable"] = both[:5]
                 rec["scope_unreadable_count"] = len(both)
-            changed = _changed_entries(pre_hashes, post)
+            changed = _changed_entries(pre_hashes, post, lambda p: is_scope_exempt(p, exempt))
             # harness-internal state dirs (e.g. .thclaws/) are not task edits —
             # but NEVER silently: exempted changes are recorded in the JSONL so
             # anomalies under these prefixes stay visible (review PR#13 issue 1)
@@ -1419,11 +1454,16 @@ def scrub(text, secrets=None, hits=None, edges=True):
             return WITHHELD
     return s
 
+CLIP_CAP_INVALID = "<clip-cap-invalid>"  # a computed cap that is not an int: visible, nothing leaked
+
+
 def redact_then_clip(text, cap, secrets=None, tail=False):
     """Clip only text that is already scrubbed: a cut can never leave a fragment of a value."""
     s = scrub(text, secrets)
-    if cap <= 0:  # s[-0:] is the whole string; a cap of 0 or less keeps nothing
-        return ""
+    # a cap of 0 or less keeps nothing (s[-0:] is the whole string); so does one that is not a real
+    # int (a computed cap that came out a bool, float, nan or None): fail closed, never raise (#1070)
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
+        return "" if isinstance(cap, int) and not isinstance(cap, bool) else CLIP_CAP_INVALID
     if len(s) <= cap:
         return s
     if not tail:

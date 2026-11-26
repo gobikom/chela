@@ -23,7 +23,7 @@ class ParseResult:
 
 def _parser(language):
     if language not in _PARSERS:
-        ts, ts_typescript, ts_bash = _deps.load()
+        ts, ts_typescript, ts_bash, _yaml = _deps.load()
         lang = ts.Language(ts_typescript.language_typescript() if language == "typescript"
                            else ts_bash.language())
         _PARSERS[language] = ts.Parser(lang)

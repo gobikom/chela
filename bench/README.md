@@ -264,6 +264,37 @@ report was printed under `--allow-mixed`; `4` a report that is not MIXED was pri
 lines at the top. Precedence: 1 > 3 > 4 > 0. A script can tell a printed MIXED or warned report
 from a clean one by the code, and from a refusal by the missing report.
 
+Audit of the exit code 4 (B31, chela#1070): no caller in `ci/`, `.github/`, `scripts/` or `bench/` reads
+`report.py`'s exit code (only prose in this README names the script), so the 0 -> 4 change broke nothing
+in the repo. A script outside the repo that treated non-zero as failure sees 4 for a warned report: check
+the code (`4` = printed with warnings) rather than non-zero.
+
+`report.py` also prints "Auth write-back and codex usage (information only)" when a counted run has
+`auth_writeback` or `codex_usage`: per arm, how many runs wrote the refreshed login back
+(`written` / `unchanged` / `rejected` / none) and the sum of the `turn.completed` usage of the runs that
+reported all three counts. It is never `tokens`, is not priced and enters no total. The `codex exec --json`
+usage shape (`input_tokens`, `cached_input_tokens`, `output_tokens`, codex-cli 0.172.0) is not confirmed
+against a live run in this repo (no recorded stream): an absent or odd value leaves the run unpriced and
+unchanged, as before.
+
+**`task_sha256` changed in B31 for `verify_ast:` tasks (s3, b4, f1).** The digest now covers every file
+under `verify_ast/` (by relative path, so the PyYAML pin and any data file count) instead of the `*.py`
+file names and bytes only, so a `verify_ast:` task has a different `task_sha256` after B31 than before. Do
+not compare or merge records from before and after B31 for those tasks (the fairness gate would report the
+task identity as differing): re-run them. Campaign A (`bench/results/2026-11-26`, run at 7bfc6d6) is
+pre-B31. Tasks with no `verify_ast` keep their digest. Also new: an oversize file (above `TREE_HASH_MAX`)
+is hashed by head, size and mtime, and a loader failure of the AST verifier (a wheel that does not load,
+PyYAML included) is `VERIFY_ERROR`, never a reject.
+
+**Open audit (chela#1070): which empty directories do the real arms create?** `tree_hashes` records an
+empty directory as `dir:empty`, and one outside an arm's exempt prefixes is a `SCOPE_VIOLATION`; a
+directory that gains only an exempt child (`d` -> `d/__pycache__`) also counts as changed since B31.
+Nobody has run the real arms to list the empty directories they create (or that a fixture ships and the
+arm fills with caches); that needs live quota, so it stays open. Until it is done, a surprising
+SCOPE_VIOLATION naming a directory is evidence for the audit, not necessarily a task edit. B31 also
+records FIFOs and sockets (`special:`) and a directory's permission bits (`rel/` entries, only when the
+directory exists before and after) in the tree hash.
+
 `bench/validate_stream.py <file>` checks a chela stream-json log against the event schema.
 
 ## History

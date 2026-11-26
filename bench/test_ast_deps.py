@@ -45,7 +45,7 @@ def replace_bash_pin(pins, wheel):
 
 
 def test_good_wheels_load_and_parse():
-    ts, ts_typescript, ts_bash = _deps.load()
+    ts, ts_typescript, ts_bash, _yaml = _deps.load()
     assert [m.__name__ for m in (ts, ts_typescript, ts_bash)] == [
         "tree_sitter", "tree_sitter_typescript", "tree_sitter_bash"]
     parser = ts.Parser(ts.Language(ts_typescript.language_typescript()))
@@ -63,7 +63,7 @@ def test_pinned_wheels_are_in_the_repo_and_match_the_pins():
 
 def test_good_copy_loads(staged):
     wheels, pins = staged
-    assert len(_deps.load(wheels, pins)) == 3
+    assert len(_deps.load(wheels, pins)) == 4
 
 
 def test_flipped_byte_raises_with_both_hashes(staged):
@@ -114,7 +114,7 @@ def test_unsupported_machine_raises_never_falls_back(monkeypatch):
 
 def test_unsupported_python_raises(monkeypatch):
     monkeypatch.setattr(_deps, "_pyver", lambda: (3, 11))
-    with pytest.raises(DepsError, match="no pinned wheel for tree_sitter"):
+    with pytest.raises(DepsError, match="no pinned wheel for .*tree_sitter"):
         _deps.load()
 
 

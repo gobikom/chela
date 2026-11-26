@@ -1,6 +1,6 @@
 """Hash-verified, stdlib-only loader for the vendored tree-sitter wheels (B22, chela#1060).
 
-The bench host has no network and no pip, so the three wheels are committed under
+The bench host has no network and no pip, so the four wheels (tree-sitter x3, PyYAML) are committed under
 bench/vendor-wheels/ and pinned by sha256 in bench/ast-wheels.sha256.
 
 `load()` fails closed. Every wheel is read as bytes, its sha256 is compared with the
@@ -36,6 +36,7 @@ REQUIRED = {
     "tree_sitter": "tree_sitter",
     "tree_sitter_typescript": "tree_sitter_typescript",
     "tree_sitter_bash": "tree_sitter_bash",
+    "pyyaml": "yaml",  # B31, chela#1096: check_f1 parses action.yml with it, never a system copy
 }
 PIN_URL_PREFIX = "https://files.pythonhosted.org/"
 
@@ -48,6 +49,18 @@ EXTRACT_ERRORS = (OSError, zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error,
 
 def _is_ts(name):
     return name == "tree_sitter" or name.startswith("tree_sitter.") or name.startswith("tree_sitter_")
+
+
+def _is_yaml(name):
+    return name in ("yaml", "_yaml") or name.startswith("yaml.")
+
+
+def _host(machine=None, pyver=None):
+    m, v = machine or _machine(), pyver or _pyver()
+    return f"{sys.platform}/{m} CPython {v[0]}.{v[1]}"
+
+
+PINNED_HOST = "linux/aarch64 CPython 3.12 (cp312)"
 
 
 def _rmtree(path):
@@ -153,7 +166,11 @@ def _member_ok(name):
     return ".." not in name.split("/") and "\x00" not in name
 
 
-def _extract(data, dest, filename):
+def _extract(data, dest, filename, written=None):
+    """Unpack one wheel. `written` maps every path already written into `dest` (by this wheel or an
+    earlier one) to True for a file and False for a directory: a member that would overwrite a file,
+    or sit under one, or turn one into a directory, is rejected (B31, chela#1096)."""
+    written = {} if written is None else written
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         infos = z.infolist()
         for info in infos:  # check every name before writing any file
@@ -167,19 +184,46 @@ def _extract(data, dest, filename):
             target = (root / info.filename).resolve()
             if root != target and root not in target.parents:
                 raise DepsError(f"{filename}: member {info.filename!r} escapes the target directory")
-            if info.is_dir():
+            rel = target.relative_to(root).as_posix()
+            is_dir = info.is_dir()
+            parents = [p.as_posix() for p in Path(rel).parents if p.as_posix() != "."]
+            if rel in written and (written[rel] or not is_dir) or any(written.get(p) for p in parents):
+                raise DepsError(f"{filename}: member {info.filename!r} would overwrite a path that was "
+                                "already written, or clash as a file and a directory (written more than once)")
+            written[rel] = not is_dir
+            for p in parents:
+                written.setdefault(p, False)
+            if is_dir:
                 target.mkdir(parents=True, exist_ok=True)
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(z.read(info))
 
 
+def _import_yaml(dest):
+    """Import PyYAML from `dest`, whatever copy sys.modules already holds: the importer's own yaml is
+    set aside while the verified one loads and put back after, so neither sees the other."""
+    saved = {n: sys.modules.pop(n) for n in [n for n in sys.modules if _is_yaml(n)]}
+    try:
+        mod = importlib.import_module("yaml")
+    finally:
+        for n in [n for n in sys.modules if _is_yaml(n)]:
+            del sys.modules[n]
+        sys.modules.update(saved)
+    return mod
+
+
+def load_yaml():
+    """The hash-verified PyYAML module (loads the wheels if need be). Raises DepsError, only."""
+    return load()[3]
+
+
 def load(wheel_dir=None, pin_file=None):
     """Verify, unpack and import the pinned wheels. Returns
-    (tree_sitter, tree_sitter_typescript, tree_sitter_bash). Raises DepsError, only."""
+    (tree_sitter, tree_sitter_typescript, tree_sitter_bash, yaml). Raises DepsError, only."""
     wheel_dir = Path(wheel_dir or WHEEL_DIR)
     if not sys.platform.startswith("linux"):
-        raise DepsError(f"no pinned wheel for platform {sys.platform}/{_machine()} (linux only)")
+        raise DepsError(f"no pinned wheel for platform {_host()}: wheels are pinned for {PINNED_HOST} only")
     machine, pyver = _machine(), _pyver()
     pins = read_pins(pin_file)
     chosen = {}
@@ -190,7 +234,8 @@ def load(wheel_dir=None, pin_file=None):
             chosen[p.dist] = p
     missing = sorted(set(REQUIRED) - set(chosen))
     if missing:
-        raise DepsError(f"no pinned wheel for {', '.join(missing)} on linux/{machine} cp{pyver[0]}{pyver[1]}")
+        raise DepsError(f"no pinned wheel for {', '.join(missing)} on host {_host(machine, pyver)}: "
+                        f"wheels are pinned for {PINNED_HOST} only")
     if not wheel_dir.is_dir():
         raise DepsError(f"wheel directory missing: {wheel_dir}")
     pinned_names = {p.filename for p in pins}
@@ -219,9 +264,10 @@ def load(wheel_dir=None, pin_file=None):
         raise DepsError(f"cannot create the private extraction directory: {e}") from e
     atexit.register(_cleanup_at_exit, dest)
     known = {n for n in sys.modules if _is_ts(n)}
+    written = {}
     try:
         for dist, data in blobs.items():
-            _extract(data, dest, chosen[dist].filename)
+            _extract(data, dest, chosen[dist].filename, written)
     except DepsError:
         _discard(dest, known)
         raise
@@ -230,7 +276,8 @@ def load(wheel_dir=None, pin_file=None):
         raise DepsError(f"cannot unpack a pinned wheel: {type(e).__name__}: {e}") from e
     sys.path.insert(0, dest)
     try:
-        mods = tuple(importlib.import_module(REQUIRED[d]) for d in REQUIRED)
+        mods = tuple(_import_yaml(dest) if d == "pyyaml" else importlib.import_module(REQUIRED[d])
+                     for d in REQUIRED)
     except Exception as e:  # ImportError, OSError from the .so loader, ...
         _discard(dest, known)
         raise DepsError(f"import of the pinned wheels failed: {e!r}") from e
@@ -239,5 +286,7 @@ def load(wheel_dir=None, pin_file=None):
         if not f.startswith(os.path.realpath(dest) + os.sep):
             _discard(dest, known)
             raise DepsError(f"{m.__name__} was imported from {f}, not from the verified wheel")
+    while dest in sys.path:  # everything is imported: nothing later may import from here by accident
+        sys.path.remove(dest)
     _LOADED[key] = mods
     return mods

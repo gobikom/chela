@@ -24,9 +24,7 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
-import yaml
-
-from . import _ts, parse
+from . import _deps, _ts, parse
 from .model import Evidence, Forbidden, Reason, Shape, Verdict, decide
 
 ACTION = ".github/actions/smoke-test-api/action.yml"
@@ -791,6 +789,10 @@ def check(workdir):
     data, failed = _ts.read_target(TASK, workdir, ACTION)
     if failed is not None:
         return failed
+    try:  # PyYAML from the hash-verified wheel, never a system copy (B31, chela#1096)
+        yaml = _deps.load_yaml()
+    except _deps.DepsError as e:
+        return _ts.loader_failure_verdict(TASK, e)
     try:
         doc = yaml.safe_load(data.decode("utf-8"))
     except (yaml.YAMLError, UnicodeDecodeError) as e:

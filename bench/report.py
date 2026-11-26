@@ -77,7 +77,7 @@ INFO_KEYS = {"run_id", "task_id", "harness", "rep", "started", "baseline", "harn
              "withheld_fields", "redacted_env", "infra_attempt", "infra_rerun_of", "rerun_of_rep",
              "auth_writeback", "cost_unpriced_expected", "metrics_unavailable",
              "turn_cap_unsupported", "scope_exempt_summary", "stream_noise_lines",
-             "stream_parse_error_samples", "codex_usage", "verify_detail"}
+             "stream_parse_error_samples", "codex_usage", "codex_usage_unparsed", "verify_detail"}
 
 
 def _set(label):
@@ -202,9 +202,16 @@ def _removed_before_verify(v, r):
 
 def _scope_unreadable(v, r):
     # paths the scope check could not read before or after the run (so it could not compare
-    # them): the run's scope is not fully verified. v is a sample; the count is the total.
+    # them): the run's scope is not fully verified. v is a sample; the count is the total. A count
+    # that is present but malformed is said so, never silently replaced by the sample size.
+    if not v:
+        return None
     n = r.get("scope_unreadable_count")
-    return f"scope_unreadable={n if isinstance(n, int) and n >= len(v or []) else len(v)}" if v else None
+    if n is None:
+        return f"scope_unreadable={len(v)}"
+    if _int(n) and n >= len(v):
+        return f"scope_unreadable={n}"
+    return f"scope_unreadable>={len(v)} (count malformed)"
 
 
 def _chela_skills(v, r):
@@ -494,7 +501,7 @@ def _unpriced_expected(r):
     honoured only when the record's own numbers agree with it."""
     t, n = r.get("tokens"), r.get("api_calls")
     return (r.get("cost_unpriced_expected") is True and r.get("harness") == "chela-codex"
-            and isinstance(t, dict) and isinstance(n, int) and n > 0
+            and isinstance(t, dict) and _int(n) and n > 0
             and r.get("unpriced_calls") == n and not r.get("usage_missing_calls")
             and not r.get("subagent_cost_missing") and "cost_usd" not in r)
 
@@ -630,6 +637,49 @@ class Report(str):
     warnings = False
 
 
+WRITEBACK = ("written", "unchanged", "rejected")  # finish_auth's results (run.py)
+CODEX_ARMS = ("codex", "codex-sol")
+USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens")
+
+
+def _codex_usage(r):
+    """The run's codex_usage when it holds all three counts as plain non-negative ints, else None: a
+    partial or odd usage is never summed (information only, it is not `tokens`)."""
+    u = r.get("codex_usage")
+    return u if isinstance(u, dict) and all(_int(u.get(k)) and 0 <= u[k] <= NUM_MAX for k in USAGE_KEYS) else None
+
+
+def _info_table(counted, arms):
+    """Per-arm auth write-back counts (what finish_auth did with the staged login after each run) and
+    the sum of codex `turn.completed` usage, for the arms where a counted run has either. Empty when
+    none does."""
+    rows = []
+    for a in arms:
+        runs = [r for r in counted if r["harness"] == a]
+        codex = a in CODEX_ARMS  # always a row: 0/N says no usage parsed, not that nothing was looked for
+        if not codex and not any(r.get("auth_writeback") is not None or r.get("codex_usage") is not None
+                                 for r in runs):
+            continue
+        wb = [r.get("auth_writeback") for r in runs]
+        known = [sum(1 for w in wb if w == k) for k in WRITEBACK]
+        absent = sum(1 for w in wb if w is None)
+        us = [u for u in map(_codex_usage, runs) if u]
+        sums = [str(sum(u[k] for u in us)) for k in USAGE_KEYS] if us else ["-"] * 3
+        rows.append(f"| {_md(a)} | {len(runs)} | " + " | ".join(map(str, known))
+                    + f" | {absent} | {len(runs) - sum(known) - absent} | "
+                    + (f"{len(us)}/{len(runs)}" if us or codex else "-")
+                    + " | " + " | ".join(sums) + " |")
+    if not rows:
+        return []
+    return ["", "## Auth write-back and codex usage (information only)", "",
+            "Auth write-back is what the driver did with the staged login after each run (`written`: the "
+            "refreshed login replaced the real one; `absent`: no record; `unknown`: a value finish_auth never writes). Codex usage is "
+            "the sum of `turn.completed` usage from `codex exec --json` over the runs that reported all "
+            "three counts; it is never `tokens`, is not priced, and does not enter any total above.", "",
+            "| arm | runs | written | unchanged | rejected | absent | unknown | usage runs | input | cached input "
+            "| output |", "|---" * 11 + "|"] + rows
+
+
 def render(recs, arms, allow_mixed=False, notes=()):
     counted = [r for r in recs if not _excluded(r) and r.get("harness") in arms]
     excluded = [r for r in recs if _excluded(r) and r.get("harness") in arms]
@@ -745,6 +795,8 @@ def render(recs, arms, allow_mixed=False, notes=()):
                      if with_tok else "- | - | - | -")
         out.append(f"| {a} | {_passed(runs)}/{len(runs)} | {n_ex} | {n_weak} | {wall} | "
                    f"{tok_cells} | {hit} | {cost_cell} | {per_pass} | {missing} | {ex_cell} |")
+
+    out += _info_table(counted, arms)
 
     if len(arms) >= 2:
         pairs = [(i, i + 1, GAP_LABELS.get((arms[i], arms[i + 1]))
