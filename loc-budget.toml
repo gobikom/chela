@@ -1816,7 +1816,8 @@ chela = 11162
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 67172
+max = 67313
+# 67172 -> 67313 (chela#1091 masked edit seed, loc_bump, merged with main dbb37f6): exact +141, all chela-tui (3038 -> 3179, under its own cap 4500). Measured 67313 at this head via scripts/loc-gate.sh. No cap lowered.
 # 67057 -> 67172 (B40 fix round 1 chela#1120, #1129, loc_bump, 2026-11-26): exactly kernel +2, providers +96, tools +6 and chela +11. Measured 67057 at the previous head 6023b99, 67172 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 66919 -> 67057 (B40 chela#1120, #1129, loc_bump, 2026-11-26): exactly kernel +19, providers +103, tools +14 and chela +2 (cap had 0 free). Measured 66919 at base f6dc401, 67057 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 66855 -> 66919 (B38 fix round 1 chela#1132, loc_bump, 2026-11-26): exactly kernel +15, chela +30 and providers +19 (capped key run stays withheld, checked stderr writes); providers stays under its own cap. Measured 66855 at the previous head 11d7e56, 66919 at this head, via scripts/loc-gate.sh. No cap lowered.

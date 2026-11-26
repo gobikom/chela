@@ -355,14 +355,14 @@ pub(crate) fn hidden_note(n: usize) -> String {
     format!("[{n} part{} hidden]", if n == 1 { "" } else { "s" })
 }
 
-/// The masked copy of an approval field and how many parts it hides: the producer's
-/// `key` when it sent a string, else the light scrub of `raw`. `None` when nothing changed.
-fn display_copy(v: &Value, key: &str, raw: &str) -> (Option<String>, usize) {
-    let (shown, n) = match v.get(key) {
-        Some(Value::String(x)) => crate::scrub::scrub_counted(x),
-        _ => crate::scrub::scrub_counted(raw),
+/// The masked copy of an approval field: the producer's `key` when it sent a string, else
+/// the light scrub of `raw`, both through the light scrub. `None` when nothing changed.
+fn display_copy(v: &Value, key: &str, raw: &str) -> Option<String> {
+    let shown = match v.get(key) {
+        Some(Value::String(x)) => crate::scrub::scrub(x),
+        _ => crate::scrub::scrub(raw),
     };
-    ((shown != raw).then_some(shown), n)
+    (shown != raw).then_some(shown)
 }
 
 /// [`approval_transcript`] with the hidden-parts marker on its header when `hidden > 0`.
@@ -624,20 +624,15 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             let reason = raw_of(&v, "reason");
             // chela#1075 B21: the producer's masked copy when it sent one, else a light scrub
             // of the raw text (an older producer). The raw values stay for the answer.
-            let (display_action, hidden_action) = display_copy(&v, "action_display", &action);
-            let (display_reason, hidden_reason) = display_copy(&v, "reason_display", &reason);
-            // The producer's count plus what the light scrub masked on top of it (a marker
-            // is never scrubbed again, so the local count is only the extra parts). The
-            // producer's count means nothing without a masked copy to show.
-            let masked = display_action.is_some() || display_reason.is_some();
-            let producer = v
-                .get("hidden_parts")
-                .and_then(Value::as_u64)
-                .filter(|_| masked)
-                .map_or(0, |n| n as usize);
-            let hidden = producer + hidden_action + hidden_reason;
-            // A masked copy with no count at all still says something is hidden.
-            let hidden = if hidden == 0 && masked { 1 } else { hidden };
+            let display_action = display_copy(&v, "action_display", &action);
+            let display_reason = display_copy(&v, "reason_display", &reason);
+            // chela#1091: one source: the markers actually in the shown copies.
+            let hidden = display_action
+                .as_deref()
+                .map_or(0, crate::approval::count_markers)
+                + display_reason
+                    .as_deref()
+                    .map_or(0, crate::approval::count_markers);
             lines.extend(approval_transcript_hidden(
                 &tool,
                 display_action.as_deref().unwrap_or(&action),
@@ -666,8 +661,15 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             pending.display_reason = display_reason;
             pending.hidden_parts = hidden;
             pending.malformed = malformed;
-            pending.edit_seed = sanitize(pending.action.clone());
-            pending.seed_changed = pending.edit_seed != pending.action;
+            // chela#1091: the edit starts from the masked copy when there is one, and the
+            // hidden parts go back on submit (`hidden_spans`); no map, no edit.
+            pending.hidden_spans = pending
+                .display_action
+                .as_deref()
+                .and_then(|d| crate::approval::build_hidden_spans(&pending.action, d));
+            let shown = pending.shown_action().to_string();
+            pending.edit_seed = sanitize(shown.clone());
+            pending.seed_changed = pending.edit_seed != shown;
             live.pending_approval = Some(pending);
             lines
         }
@@ -1067,7 +1069,12 @@ mod tests {
         );
         let appr = live.pending_approval.as_ref().expect("pending");
         assert_eq!(appr.action, raw, "raw action kept");
-        assert_eq!(appr.edit_seed, raw, "edit starts from the approved bytes");
+        assert_eq!(
+            appr.edit_seed, "curl -H Authorization: [REDACTED:auth-header] x",
+            "edit starts from the masked copy"
+        );
+        assert!(!appr.edit_seed.contains(&fake));
+        assert!(appr.hidden_spans.is_some());
         assert_eq!(appr.shown_reason(), "saw [REDACTED:github-token]");
         assert_eq!(appr.hidden_parts, 2);
         let text = plain(&out);
@@ -1134,6 +1141,58 @@ mod tests {
             &mut live,
         );
         assert!(!plain(&out).contains("hidden"), "{}", plain(&out));
+    }
+
+    /// chela#1091 E9: the note counts the markers in the shown copies; the producer's own
+    /// `hidden_parts` is not added on top.
+    #[test]
+    fn hidden_count_is_the_markers_shown_not_the_producers_field() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let out = line(
+            r#"{"type":"approval_request","id":"r1","tool":"bash","action":"a AAAA b BBBB c","action_hash":"h","tier":"t","rule":"r","reason":"x","action_display":"a [REDACTED:t] b [REDACTED:t] c","hidden_parts":5}"#,
+            &mut live,
+        );
+        let appr = live.pending_approval.as_ref().expect("pending");
+        assert_eq!(appr.hidden_parts, 2);
+        assert!(plain(&out).contains("[2 parts hidden]"), "{}", plain(&out));
+        assert_eq!(appr.hidden_spans.as_ref().map(Vec::len), Some(2));
+    }
+
+    /// chela#1091 E1/E8: nothing masked keeps the raw seed; a copy the TUI scrub made (no
+    /// producer field) maps like a producer one; an ambiguous copy has no map.
+    #[test]
+    fn edit_seed_and_map_follow_the_shown_copy() {
+        let _guard = display_test_lock();
+        let fake = format!("ghp_{}", "F".repeat(36));
+        let mut live = Live::default();
+        line(
+            r#"{"type":"approval_request","id":"r1","tool":"bash","action":"ls\ta","action_hash":"h","tier":"t","rule":"r","reason":"x"}"#,
+            &mut live,
+        );
+        let appr = live.pending_approval.as_ref().unwrap();
+        assert!(appr.display_action.is_none() && appr.hidden_spans.is_none());
+        assert_eq!(appr.edit_seed, "ls a");
+        assert!(appr.seed_changed);
+        let mut live = Live::default();
+        line(
+            &format!(
+                r#"{{"type":"approval_request","id":"r1","tool":"bash","action":"echo {fake} z","action_hash":"h","tier":"t","rule":"r","reason":"x"}}"#
+            ),
+            &mut live,
+        );
+        let appr = live.pending_approval.as_ref().unwrap();
+        assert!(!appr.edit_seed.contains(&fake), "{}", appr.edit_seed);
+        let spans = appr.hidden_spans.as_ref().expect("map");
+        assert_eq!(spans[0].1, fake);
+        // Ambiguous: " b " twice in the raw middle -> no map.
+        let mut live = Live::default();
+        line(
+            r#"{"type":"approval_request","id":"r1","tool":"bash","action":"a X b b b Y c","action_hash":"h","tier":"t","rule":"r","reason":"x","action_display":"a [REDACTED:t] b [REDACTED:t] c"}"#,
+            &mut live,
+        );
+        let appr = live.pending_approval.as_ref().unwrap();
+        assert!(appr.display_action.is_some() && appr.hidden_spans.is_none());
     }
 
     /// B21 3b: other producer text (a message) passes through the light scrub.

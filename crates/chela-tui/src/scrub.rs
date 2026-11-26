@@ -365,4 +365,41 @@ mod tests {
         let out = scrub(&format!("Authorization:{fake}สวัสดี"));
         assert!(!out.contains(&fake), "{out}");
     }
+
+    /// chela#1091 E10: a non-ASCII char glued right before and right after each token shape
+    /// is masked, and the neighbours stay intact.
+    #[test]
+    fn e10_adjacent_non_ascii_neighbours_do_not_hide_or_eat_tokens() {
+        // AWS key ids are a documented omission of this light scrub (corpus `full` row); the
+        // producer's `pattern_scrub` matrix covers them.
+        let shapes: [(&str, String, bool); 4] = [
+            ("ghp", format!("ghp_{}", "F".repeat(36)), true),
+            ("sk-ant", format!("sk-ant-api03-{}", "Ab1".repeat(14)), true),
+            (
+                "xoxb",
+                "xoxb-123456789012-123456789012-abcdefABCDEF1234567890ab".to_string(),
+                true,
+            ),
+            ("bearer", format!("Bearer {}", "Zq8".repeat(8)), false),
+        ];
+        for n in ["ก", "ب", "中", "🔑", "é", "\u{301}"] {
+            for (name, tok, glue_before) in &shapes {
+                let secret = tok.strip_prefix("Bearer ").unwrap_or(tok);
+                let after = scrub(&format!("x {tok}{n} y"));
+                assert!(!after.contains(secret), "{name} after {n:?}: {after}");
+                assert!(
+                    after.contains(&format!("{n} y")),
+                    "{name} after {n:?} kept: {after}"
+                );
+                if *glue_before {
+                    let before = scrub(&format!("x {n}{tok} y"));
+                    assert!(!before.contains(secret), "{name} before {n:?}: {before}");
+                    assert!(
+                        before.contains(&format!("x {n}")),
+                        "{name} before {n:?} kept: {before}"
+                    );
+                }
+            }
+        }
+    }
 }

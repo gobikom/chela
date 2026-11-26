@@ -713,4 +713,40 @@ mod tests {
         goes("tokxapp-1-FAKEFAKEFAKE", "FAKEFAKEFAKE");
         goes("xapp-1-FAKEFAKEFAKE", "FAKEFAKEFAKE");
     }
+
+    /// chela#1091 E10: a non-ASCII char glued right before and right after each token shape
+    /// is masked, and the neighbours stay intact.
+    #[test]
+    fn e10_adjacent_non_ascii_neighbours_do_not_hide_or_eat_tokens() {
+        let shapes: [(&str, String, bool); 5] = [
+            ("ghp", format!("ghp_{}", "F".repeat(36)), true),
+            ("sk-ant", format!("sk-ant-api03-{}", "Ab1".repeat(14)), true),
+            (
+                "xoxb",
+                "xoxb-123456789012-123456789012-abcdefABCDEF1234567890ab".to_string(),
+                true,
+            ),
+            ("akia", "AKIAIOSFODNN7EXAMPLE".to_string(), true),
+            ("bearer", format!("Bearer {}", "Zq8".repeat(8)), false),
+        ];
+        for n in ["ก", "ب", "中", "🔑", "é", "\u{301}"] {
+            for (name, tok, glue_before) in &shapes {
+                let secret = tok.strip_prefix("Bearer ").unwrap_or(tok);
+                let after = pattern_scrub(&format!("x {tok}{n} y"));
+                assert!(!after.contains(secret), "{name} after {n:?}: {after}");
+                assert!(
+                    after.contains(&format!("{n} y")),
+                    "{name} after {n:?} kept: {after}"
+                );
+                if *glue_before {
+                    let before = pattern_scrub(&format!("x {n}{tok} y"));
+                    assert!(!before.contains(secret), "{name} before {n:?}: {before}");
+                    assert!(
+                        before.contains(&format!("x {n}")),
+                        "{name} before {n:?} kept: {before}"
+                    );
+                }
+            }
+        }
+    }
 }
