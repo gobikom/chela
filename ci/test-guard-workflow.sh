@@ -12,8 +12,10 @@
 # `shell:` override, an env rewire, an extra step, continue-on-error, a job-level if, ...) must
 # edit this golden copy in the same PR. The workflow needs `ci-change` + `gate-rules-change` (both
 # guards list it); this test needs `ci-change` (ci-integrity GUARDED_FILES), so the change is
-# visible to a reviewer. Mutation fixtures M1-M12 prove the comparison rejects each family.
+# visible to a reviewer. Mutation fixtures M1-M14 plus the text-level mutations below prove the comparison rejects each family.
 #
+# The loader accepts only a literal, plain, lowercase `on` as a boolean key: `true:`/`yes:`/`On:`/`off:` etc.
+# parse as YAML 1.1 booleans here but are plain strings to GitHub (no trigger), so they fail to load (#1090).
 # Plain `python3` (not -I) on purpose: ci/test-gate-dependencies.sh hides PyYAML with a
 # PYTHONPATH shim, which -I would ignore. Missing PyYAML fails closed (exit 2).
 # Plan: ~/.task-state/psak/plans/chela-actions-cost-guards.plan.md (Amendment v4, PR-A).
@@ -134,6 +136,16 @@ def _no_dupes(loader, node, deep=False):
     seen = set()
     for k, _ in node.value:
         key = loader.construct_object(k, deep=True)
+        # PyYAML (YAML 1.1) turns on/yes/true/off/no/false... into bools; GitHub reads only a literal
+        # `on` as the trigger, so any other boolean-key spelling would pass here yet mean "no trigger".
+        # The RAW source slice must be exactly `on` (a `!!bool on` tag makes the slice start at the tag);
+        # no source buffer means we cannot prove it, so fail closed.
+        if isinstance(key, bool):
+            buf = k.start_mark.buffer
+            raw = None if buf is None else buf[k.start_mark.index:k.end_mark.index]
+            if raw != "on":
+                raise yaml.constructor.ConstructorError(None, None,
+                    f"boolean mapping key spelled {raw!r}; only a literal `on` is accepted", k.start_mark)
         if key in seen:
             raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", k.start_mark)
         seen.add(key)
@@ -230,13 +242,31 @@ MUTANTS = {
 # positive control: the identity round-trip must pass, so a rejection below means a real difference
 assert not check(mutated(lambda d: None)), "harness: identity round-trip is rejected"
 # duplicate keys (text-level mutations the dict round-trip cannot express) must fail to load
-for label, txt, want in (("duplicate step key", real_text.replace("      - name: gate-rules guard\n", "      - name: gate-rules guard\n        name: gate-rules guard\n", 1), yaml.constructor.ConstructorError),
-                         ("duplicate on key", real_text + "\non:\n  push: null\n", yaml.constructor.ConstructorError),
-                         ("on and 'on' both present", real_text + "\n'on':\n  push: null\n", ValueError)):
+BK = "boolean mapping key"
+def _on(spelling):
+    return real_text.replace("\non:\n", "\n" + spelling + ":\n", 1)
+TEXT_MUTANTS = (
+    ("duplicate step key", real_text.replace("      - name: gate-rules guard\n", "      - name: gate-rules guard\n        name: gate-rules guard\n", 1), yaml.constructor.ConstructorError, "duplicate key"),
+    ("duplicate on key", real_text + "\non:\n  push: null\n", yaml.constructor.ConstructorError, "duplicate key"),
+    ("on and 'on' both present", real_text + "\n'on':\n  push: null\n", ValueError, "both a bare"),
+    ("trigger key spelled `true`", _on("true"), yaml.constructor.ConstructorError, BK),
+    ("trigger key spelled `yes`", _on("yes"), yaml.constructor.ConstructorError, BK),
+    ("trigger key spelled `On`", _on("On"), yaml.constructor.ConstructorError, BK),
+    ("trigger key spelled `ON`", _on("ON"), yaml.constructor.ConstructorError, BK),
+    ("trigger key spelled `off`", _on("off"), yaml.constructor.ConstructorError, BK),
+    ("trigger key tagged `!!bool on`", _on("!!bool on"), yaml.constructor.ConstructorError, BK),
+)
+for label, txt, want, why in TEXT_MUTANTS:
+    if txt == real_text:
+        print("GUARD-WORKFLOW FAIL: harness: text mutation '" + label + "' changed nothing")
+        sys.exit(1)
     try:
         load_text(txt)
-    except want:
-        continue
+    except want as e:
+        if why in str(e):
+            continue
+        print("GUARD-WORKFLOW FAIL: " + label + " rejected for the wrong reason: " + str(e).splitlines()[0])
+        sys.exit(1)
     except Exception as e:
         print("GUARD-WORKFLOW FAIL: " + label + " rejected for the wrong reason: " + type(e).__name__)
         sys.exit(1)
@@ -278,5 +308,5 @@ if fails:
         print("  -", f)
     sys.exit(1)
 
-print(f"SELF-TEST ok: gate-rules-guard.yml equals the golden document (one hosted job, all three guards, union of triggers); {len(MUTANTS)} mutations rejected; the two old workflows are gone and unreferenced; tui-matrix is weekly")
+print(f"SELF-TEST ok: gate-rules-guard.yml equals the golden document (one hosted job, all three guards, union of triggers); {len(MUTANTS)} mutations and {len(TEXT_MUTANTS)} text mutations rejected; the two old workflows are gone and unreferenced; tui-matrix is weekly")
 PY
