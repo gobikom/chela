@@ -144,7 +144,9 @@ scripts/repro-busy-paste.sh
 #   bench-separation-gate.sh  needs <base-ref> <head-ref>; pure bash + git
 #   gate-rules-guard.sh       needs <base-ref> <head-ref>; pure bash + git (chela#417)
 #   bench-branch-check.sh     needs <files.tsv> <count> <branch>; pure bash + grep/tr (chela#647)
+#   ci-heavy.sh               needs a command; exercised by ci/test-local-gates.sh
 NOT_DEPENDENCY_TESTABLE="
+scripts/ci-heavy.sh
 scripts/bench-separation-gate.sh
 scripts/gate-rules-guard.sh
 scripts/bench-branch-check.sh
