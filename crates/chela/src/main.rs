@@ -45,6 +45,8 @@ use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 mod interactive_signals;
 mod logs;
 mod mcp_cli;
+#[allow(dead_code)] // wired in PR-6a.1 (chela#999)
+mod outcome;
 mod plain_input;
 mod proactive;
 mod proposals;

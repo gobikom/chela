@@ -1,0 +1,341 @@
+use super::{step, ExitCode, Op, Outcome, Reply, Terminal as T};
+use std::collections::{HashSet, VecDeque};
+
+// A6.1 wire layout, deliberately independent of the production state helpers.
+const OPEN: u64 = 0;
+const LATCHED: u64 = 1;
+const WRITING: u64 = 2;
+const SENT: u64 = 3;
+const FAILED: u64 = 4;
+
+#[derive(Clone, Copy, Debug)]
+struct State {
+    phase: u64,
+    outcome: T,
+    pending: Option<T>,
+    owner: bool,
+    forcing: bool,
+}
+
+impl State {
+    fn decode(word: u64) -> Self {
+        let pending = ((word >> 16) & 511) as u16;
+        Self {
+            phase: word & 7,
+            outcome: T(((word >> 3) & 511) as u16),
+            pending: (pending != 0).then_some(T(pending)),
+            owner: word & (1 << 32) != 0,
+            forcing: word & (1 << 33) != 0,
+        }
+    }
+
+    fn encode(self) -> u64 {
+        self.phase
+            | (u64::from(self.outcome.0) << 3)
+            | (u64::from(self.pending.map_or(0, |t| t.0)) << 16)
+            | (u64::from(self.owner) << 32)
+            | (u64::from(self.forcing) << 33)
+    }
+
+    fn watchdog(self) -> T {
+        match (self.phase, self.outcome) {
+            (OPEN, _) => WALL,
+            (WRITING, DONE) => self.pending.unwrap_or(WALL),
+            (_, code) => code,
+        }
+    }
+}
+
+const DONE: T = literal_terminal(0, 1);
+const BUDGET: T = literal_terminal(6, 2);
+const STOP: T = literal_terminal(8, 3);
+const WALL: T = literal_terminal(9, 4);
+const DELIVERY_FAILED: T = literal_terminal(10, 5);
+const WRITE_FAILED: T = literal_terminal(10, 6);
+const CANCEL: [T; 3] = [STOP, WALL, BUDGET];
+// Numeric exit codes from chela-transport/src/lib.rs:666–676 (A6.13).
+const FATAL_CODES: [(ExitCode, u16); 4] = [
+    (ExitCode::ProviderAuth, 3),
+    (ExitCode::ContextExhausted, 4),
+    (ExitCode::Migrated, 5),
+    (ExitCode::Blocked, 7),
+];
+
+const fn literal_terminal(code: u16, reason: u16) -> T {
+    T(code | (reason << 4))
+}
+
+// The same list drives enumeration and the exhaustive literal-code match.
+fn all_exit_codes() -> impl Iterator<Item = (ExitCode, u16)> {
+    macro_rules! codes {
+        ($($variant:ident => $code:literal),+ $(,)?) => {{
+            fn literal_code(kind: ExitCode) -> u16 {
+                match kind {
+                    $(ExitCode::$variant => $code,)+
+                }
+            }
+            [$(ExitCode::$variant,)+].into_iter().map(|kind| (kind, literal_code(kind)))
+        }};
+    }
+    codes! {
+        Clean => 0, TaskFailed => 1, PolicyBlock => 2, ProviderAuth => 3,
+        ContextExhausted => 4, Migrated => 5, Budget => 6, Blocked => 7, Internal => 10,
+    }
+}
+
+// Enumerate length-N words as base-three digit sequences (including repeats).
+const fn batches<const N: usize, const COUNT: usize>() -> [[T; N]; COUNT] {
+    assert!(COUNT == 3_usize.pow(N as u32));
+    let mut words = [[STOP; N]; COUNT];
+    let mut i = 0;
+    while i < COUNT {
+        let mut digits = i;
+        let mut slot = 0;
+        while slot < N {
+            words[i][slot] = CANCEL[digits % 3];
+            digits /= 3;
+            slot += 1;
+        }
+        i += 1;
+    }
+    words
+}
+
+fn spec_step(mut s: State, op: Op) -> (State, Reply) {
+    use Op::*;
+    let reply = match (op, s.phase, s.forcing) {
+        // T1e: the checkpoint alphabet contains cancellation samples only.
+        (ObserveMany([]), _, _) => Reply::Ok,
+        (ObserveMany([event]), _, _) => return spec_step(s, Observe(*event)),
+        (ObserveMany(events), _, _) => {
+            let winner = [8, 9, 6]
+                .into_iter()
+                .find_map(|code| events.iter().find(|t| t.0 & 15 == code).copied());
+            return spec_step(s, Observe(winner.unwrap()));
+        }
+        (Observe(t), OPEN, false) => {
+            s.phase = LATCHED;
+            s.outcome = t;
+            Reply::Ok
+        } // T1a
+        (Observe(_), LATCHED, false) => Reply::Lost(s.outcome), // T1b
+        (Observe(t), WRITING, false)
+            if s.outcome == DONE && s.pending.is_none() && CANCEL.contains(&t) =>
+        {
+            s.pending = Some(t);
+            Reply::Ok // T1c
+        }
+        (Observe(_), _, _) => Reply::Lost(if s.forcing { s.watchdog() } else { s.outcome }), // T1d
+        (Claim, OPEN | LATCHED, false) if !s.owner => {
+            s.owner = true;
+            Reply::Ok
+        } // T2a
+        (Claim, OPEN | LATCHED | WRITING, false) => Reply::InProgress,                       // T2b
+        (Claim, SENT | FAILED, false) => Reply::Final(s.outcome),                            // T2c
+        (Claim, _, true) => Reply::Forced(s.watchdog()),                                     // T2d
+        (Admit(candidate), OPEN | LATCHED, false) if s.owner => {
+            if s.phase == OPEN {
+                s.outcome = candidate;
+            }
+            s.phase = WRITING;
+            Reply::Admitted(s.outcome) // T3
+        }
+        (Commit, WRITING, false) => {
+            s.phase = SENT;
+            Reply::Committed {
+                code: s.outcome,
+                pending: s.pending.take(),
+            } // T4
+        }
+        (Fail, WRITING, false) => {
+            if s.outcome == DONE {
+                s.outcome = s.pending.unwrap_or(WRITE_FAILED);
+            }
+            s.pending = None;
+            s.phase = FAILED;
+            Reply::Final(s.outcome) // T5
+        }
+        (Force, _, _) => {
+            s.forcing = true;
+            Reply::Forced(s.watchdog())
+        } // T6
+        (Admit(_) | Commit | Fail, _, true) => Reply::Forced(s.watchdog()), // T3–T5 lose
+        _ => Reply::InProgress, // Outside owner-operation preconditions; no state change.
+    };
+    (s, reply)
+}
+
+#[test]
+fn rows_match_spec_over_reachable_space() {
+    use Op::*;
+    let mut ops = vec![Claim, Commit, Fail, Force];
+    for t in [DONE, STOP, WALL, BUDGET, DELIVERY_FAILED, WRITE_FAILED]
+        .into_iter()
+        .chain(
+            FATAL_CODES
+                .into_iter()
+                .flat_map(|(_, code)| (1..=31).map(move |reason| literal_terminal(code, reason))),
+        )
+    {
+        ops.push(Admit(t));
+        if t != DONE {
+            ops.push(Observe(t));
+        }
+    }
+    const SINGLETONS: [[T; 1]; 3] = batches();
+    const PAIRS: [[T; 2]; 9] = batches();
+    const TRIPLES: [[T; 3]; 27] = batches();
+    ops.push(ObserveMany(&[]));
+    ops.extend(SINGLETONS.iter().map(|batch| ObserveMany(batch)));
+    ops.extend(PAIRS.iter().map(|batch| ObserveMany(batch)));
+    ops.extend(TRIPLES.iter().map(|batch| ObserveMany(batch)));
+    let seed = Outcome::default().word();
+    assert_eq!(seed, 0, "default must be the literal Open word");
+    let mut visited = HashSet::from([seed]);
+    let mut queue = VecDeque::from([seed]);
+    let mut phases = HashSet::new();
+    while let Some(word) = queue.pop_front() {
+        let s = State::decode(word);
+        phases.insert((s.phase, s.owner, s.forcing));
+        for &op in &ops {
+            let (next, reply) = spec_step(s, op);
+            let outcome = Outcome::from_word(word);
+            let actual = outcome.apply(op);
+            assert_eq!(
+                (outcome.word(), actual),
+                (next.encode(), reply),
+                "{s:?} × {op:?}"
+            );
+            if visited.insert(next.encode()) {
+                queue.push_back(next.encode());
+                assert!(
+                    visited.len() <= 8 * 512 * 512 * 4,
+                    "packed state space exceeded"
+                );
+            }
+        }
+    }
+    for phase in OPEN..=FAILED {
+        for forcing in [false, true] {
+            assert!(phases.contains(&(phase, true, forcing)));
+            // Publishing, Published and Resolved are reachable only after claiming ownership.
+            assert_eq!(phases.contains(&(phase, false, forcing)), phase <= LATCHED);
+        }
+    }
+    println!(
+        "{} reachable words × {} operations",
+        visited.len(),
+        ops.len()
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "DONE is only an Admit candidate")]
+fn observe_done_violates_contract() {
+    let _ = Outcome::default().apply(Op::Observe(T::DONE));
+}
+
+#[test]
+fn budget_then_wall_selects_wall_when_open_or_publishing_clean() {
+    let sample = Op::ObserveMany(&[BUDGET, WALL]);
+    let (latched, reply) = step(0, sample);
+    assert_eq!(reply, Reply::Ok);
+    assert_eq!(State::decode(latched).outcome.0 & 15, 9);
+
+    let (owned, claim) = step(0, Op::Claim);
+    assert_eq!(claim, Reply::Ok);
+    let (publishing, admit) = step(owned, Op::Admit(DONE));
+    assert_eq!(admit, Reply::Admitted(DONE));
+    let (pending, reply) = step(publishing, sample);
+    assert_eq!(reply, Reply::Ok);
+    assert_eq!(State::decode(pending).outcome, DONE);
+    assert_eq!(State::decode(pending).pending.unwrap().0 & 15, 9);
+}
+
+#[test]
+fn fatal_acceptance_matches_literal_domain() {
+    for (kind, code) in all_exit_codes() {
+        for reason in 0..=u16::MAX {
+            let expected = (matches!(code, 3 | 4 | 5 | 7) && (1..=31).contains(&reason))
+                .then_some((code, reason));
+            let actual = T::fatal(kind, reason).map(|t| (t.code(), t.reason()));
+            assert_eq!(
+                actual, expected,
+                "fatal domain for {kind:?}, reason {reason}"
+            );
+        }
+    }
+}
+
+#[test]
+fn terminal_codes_and_reasons_survive_packing_and_arbitration() {
+    use Op::*;
+    let constants = [
+        (T::DONE, 0, 1),
+        (T::BUDGET, 6, 2),
+        (T::STOP, 8, 3),
+        (T::WALL, 9, 4),
+        (T::DELIVERY_FAILED, 10, 5),
+        (T::WRITE_FAILED, 10, 6),
+    ];
+    for (kind, _) in FATAL_CODES {
+        assert_eq!(T::fatal(kind, 0), None, "invalid reason 0 for {kind:?}");
+        assert_eq!(T::fatal(kind, 32), None, "invalid reason 32 for {kind:?}");
+    }
+    let fatals = FATAL_CODES.into_iter().flat_map(|(kind, code)| {
+        (1..=31).map(move |reason| (T::fatal(kind, reason).unwrap(), code, reason))
+    });
+    for (value, code, reason) in constants.into_iter().chain(fatals) {
+        let expected = literal_terminal(code, reason);
+        assert_eq!(value, expected, "packed terminal for ({code}, {reason})");
+        assert_eq!((value.code(), value.reason()), (code, reason));
+        let word = if code == 0 {
+            // DONE is legal only as an Admit candidate; publish it before Force.
+            let (owned, claim) = step(0, Claim);
+            assert_eq!(claim, Reply::Ok);
+            let (publishing, admit) = step(owned, Admit(value));
+            assert_eq!(admit, Reply::Admitted(expected));
+            let (published, commit) = step(publishing, Commit);
+            assert_eq!(
+                commit,
+                Reply::Committed {
+                    code: expected,
+                    pending: None
+                }
+            );
+            published
+        } else {
+            let (latched, reply) = step(0, Observe(value));
+            assert_eq!(reply, Reply::Ok);
+            latched
+        };
+        assert_eq!(State::decode(word).outcome, expected);
+        assert_eq!(step(word, Observe(STOP)), (word, Reply::Lost(expected)));
+        let (forced, reply) = step(word, Force);
+        assert_eq!(reply, Reply::Forced(expected));
+        assert_eq!(step(forced, Observe(STOP)), (forced, Reply::Lost(expected)));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "DONE is only an Admit candidate")]
+fn observe_many_with_done_violates_contract() {
+    let _ = Outcome::default().apply(Op::ObserveMany(&[STOP, DONE]));
+}
+
+#[test]
+fn forced_clean_publication_loses_to_watchdog_code() {
+    for pending in [None, Some(T::STOP)] {
+        let o = Outcome::default();
+        assert_eq!(o.apply(Op::Claim), Reply::Ok);
+        assert_eq!(o.apply(Op::Admit(T::DONE)), Reply::Admitted(T::DONE));
+        if let Some(code) = pending {
+            assert_eq!(o.apply(Op::Observe(code)), Reply::Ok);
+        }
+        let exit = pending.unwrap_or(T::WALL);
+        assert_eq!(o.apply(Op::Force), Reply::Forced(exit));
+        assert_eq!(o.apply(Op::Observe(T::WALL)), Reply::Lost(exit));
+    }
+}
