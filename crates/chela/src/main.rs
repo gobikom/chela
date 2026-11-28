@@ -5889,7 +5889,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         }
         // chela#999 PR-5: `/proposals` exists only in an --unattended session.
         if let (Some(u), Some(arg)) = (&unattended, proposals::proposals_arg(trimmed)) {
-            let run = |tool: &str, input: &str| runtime.run_approved_tool(tool, input);
+            let run = |id, tool: &str, input: &str| {
+                proposals::Unattended::replay(&mut runtime, id, tool, input)
+            };
             let redact = |t: &str| secret_redactor.redact(t);
             eprintln!("{}", proposals::command(arg, u, run, redact));
             if let Some(ref renderer) = text_renderer {

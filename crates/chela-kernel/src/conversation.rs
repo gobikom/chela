@@ -3160,12 +3160,25 @@ where
     /// rule's `Ask` is the one waiver, every other deny refuses and emits `policy_block`.
     /// `input` is executed exactly as stored; the result never enters the model's context.
     pub fn run_approved_tool(&mut self, tool: &str, input: &str) -> ApprovedOutcome {
+        self.run_approved(tool, input, None)
+    }
+
+    /// Replay an approved proposal with its stable call ID.
+    pub fn run_approved_call(&mut self, call_id: &str, tool: &str, input: &str) -> ApprovedOutcome {
+        self.run_approved(tool, input, Some(call_id))
+    }
+
+    fn run_approved(&mut self, tool: &str, input: &str, call_id: Option<&str>) -> ApprovedOutcome {
         if let Some((policy_id, reason)) =
             self.human_gate(tool, input, "proposal: approved by the user")
         {
             return ApprovedOutcome::Refused { policy_id, reason };
         }
-        match self.tool_executor.execute(tool, input) {
+        let result = match call_id {
+            Some(id) => self.tool_executor.execute_call(id, tool, input),
+            None => self.tool_executor.execute(tool, input),
+        };
+        match result {
             Ok(output) => ApprovedOutcome::Ran { ok: true, output },
             Err(error) => ApprovedOutcome::Ran {
                 ok: false,

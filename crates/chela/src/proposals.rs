@@ -119,12 +119,50 @@ impl Unattended {
         }
     }
 
+    /// Route stored agent calls through the ID-aware executor; other tools keep their replay path.
+    pub(crate) fn replay<
+        C: chela_kernel::ApiClient,
+        T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+    >(
+        runtime: &mut chela_kernel::ConversationRuntime<C, T>,
+        id: i64,
+        tool: &str,
+        input: &str,
+    ) -> ApprovedOutcome {
+        if tool == chela_tools::agent_defs::AGENT_TOOL {
+            // Background completions wake the model and enter its history. Refuse
+            // rather than changing the input the operator reviewed and approved.
+            if serde_json::from_str::<serde_json::Value>(input).is_ok_and(|value| {
+                value
+                    .get("run_in_background")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            }) {
+                return ApprovedOutcome::Refused {
+                    policy_id: "proposal.background".into(),
+                    reason: "Approved agent proposals cannot run in the background".into(),
+                };
+            }
+            runtime.run_approved_call(&format!("proposal-{id}"), tool, input)
+        } else {
+            runtime.run_approved_tool(tool, input)
+        }
+    }
+
+    pub(crate) fn mark_attended(&self) {
+        self.clock.touch();
+    }
+
+    pub(crate) fn proposal_sink(&self) -> Arc<dyn ProposalSink> {
+        self.sink.clone()
+    }
+
     /// Wraps the complete chain, hooks included (a hook deny stores nothing).
     pub(crate) fn wrap(&self, inner: Box<dyn PolicyEngine>) -> Box<dyn PolicyEngine> {
         Box::new(ProposePolicy::new(
             inner,
             self.clock.clone(),
-            self.sink.clone(),
+            self.proposal_sink(),
             self.pass.clone(),
         ))
     }
@@ -145,7 +183,7 @@ impl Unattended {
     /// A line arrived; only a human one (not a wake) resets the idle clock.
     pub(crate) fn on_line(&self, wake: bool) {
         if !wake {
-            self.clock.touch();
+            self.mark_attended();
         }
     }
 }
@@ -161,7 +199,7 @@ pub(crate) fn proposals_arg(trimmed: &str) -> Option<&str> {
 pub(crate) fn command(
     arg: &str,
     u: &Unattended,
-    run: impl FnOnce(&str, &str) -> ApprovedOutcome,
+    run: impl FnOnce(i64, &str, &str) -> ApprovedOutcome,
     redact: impl Fn(&str) -> String,
 ) -> String {
     let mut words = arg.split_whitespace();
@@ -231,7 +269,7 @@ fn show(u: &Unattended, id: i64, redact: &impl Fn(&str) -> String) -> Result<Str
 fn approve(
     u: &Unattended,
     id: i64,
-    run: impl FnOnce(&str, &str) -> ApprovedOutcome,
+    run: impl FnOnce(i64, &str, &str) -> ApprovedOutcome,
     redact: &impl Fn(&str) -> String,
 ) -> Result<String, String> {
     let row = u.sink.with(|b| get(b, id))?;
@@ -259,7 +297,8 @@ fn approve(
         }
         u.pass.grant(id, &row.tool, &row.input);
         let _clear = Clear(&u.pass);
-        run(&row.tool, &row.input)
+        u.on_line(false);
+        run(id, &row.tool, &row.input)
     };
     let (to, text) = match outcome {
         ApprovedOutcome::Refused { policy_id, reason } => (
@@ -368,6 +407,138 @@ mod tests {
     use chela_policy::{PolicyChain, TierPolicy, ToolTier};
     use std::cell::RefCell;
 
+    #[test]
+    fn t35_approve_replay_runs() {
+        approved_agent_replay(ToolTier::RequireApproval, true, false);
+    }
+
+    #[test]
+    fn t35_approve_replay_denied() {
+        approved_agent_replay(ToolTier::Forbidden, false, false);
+    }
+
+    #[test]
+    fn t35_approve_replay_refuses_background() {
+        approved_agent_replay(ToolTier::RequireApproval, false, true);
+    }
+
+    fn approved_agent_replay(tier: ToolTier, allow: bool, background: bool) {
+        use chela_kernel::{
+            ApiClient, ApiRequest, ConversationRuntime, RuntimeError, SkillExecution,
+            SkillPreparer, StreamOutcome, ToolError, ToolExecutor, TurnObserver,
+        };
+        struct NoApi;
+        impl ApiClient for NoApi {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                panic!("approval must not call the model")
+            }
+        }
+        type Trace = std::rc::Rc<RefCell<Vec<String>>>;
+        struct ReplayProbe(Trace);
+        impl ToolExecutor for ReplayProbe {
+            fn execute(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
+                panic!("agent requires execute_call")
+            }
+            fn execute_call(
+                &mut self,
+                id: &str,
+                tool: &str,
+                input: &str,
+            ) -> Result<String, ToolError> {
+                self.0
+                    .borrow_mut()
+                    .push(format!("execute_call:{id}:{tool}:{input}"));
+                Ok("approved output".into())
+            }
+        }
+        impl SkillPreparer for ReplayProbe {
+            fn prepare_skill(&self, _: &str) -> Result<SkillExecution, ToolError> {
+                panic!("approval must not prepare a skill")
+            }
+        }
+        impl TurnObserver for ReplayProbe {
+            fn on_policy_evaluated(
+                &mut self,
+                tool: &str,
+                verdict: &str,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) {
+                self.0
+                    .borrow_mut()
+                    .push(format!("policy_evaluated:{tool}:{verdict}"));
+            }
+            fn on_policy_block(&mut self, _: &str, _: &str) {
+                self.0.borrow_mut().push("policy_block".into());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(&dir.path().join("s.db"), "/tmp/approved-agent");
+        let u = attached(&store);
+        *u.clock.last.lock().unwrap() = Instant::now() - Duration::from_secs(3601);
+        assert!(u.clock.unattended());
+        let input = if background {
+            r#"{"subagent_type":"review","description":"review docs","prompt":"read docs","run_in_background":true}"#
+        } else {
+            r#"{"subagent_type":"review","description":"review docs","prompt":"read docs"}"#
+        };
+        let id = u
+            .proposal_sink()
+            .record("agent", input, "test", "stored directly")
+            .unwrap();
+        let policy = u.wrap(Box::new(TierPolicy::new(
+            [("agent".into(), tier)].into(),
+            ToolTier::AutoAllow,
+        )));
+        let trace = Trace::default();
+        let mut runtime = ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            ReplayProbe(trace.clone()),
+            policy,
+            vec![],
+        )
+        .with_observer(Box::new(ReplayProbe(trace.clone())));
+        command(
+            proposals_arg(&format!("/proposals show {id}")).unwrap(),
+            &u,
+            never,
+            redact,
+        );
+        let result = command(
+            proposals_arg(&format!("/proposals approve {id}")).unwrap(),
+            &u,
+            |id, tool, input| {
+                assert!(!u.clock.unattended());
+                Unattended::replay(&mut runtime, id, tool, input)
+            },
+            redact,
+        );
+        assert!(runtime.session().messages.is_empty());
+        let trace = trace.borrow();
+        if allow {
+            assert_eq!(
+                &trace[..],
+                [
+                    "policy_evaluated:agent:allow".to_string(),
+                    format!("execute_call:proposal-{id}:agent:{input}")
+                ]
+            );
+            assert_eq!(row(&store, id).status, "executed");
+            assert!(result.contains("approved output"));
+        } else if background {
+            assert!(trace.is_empty(), "background replay must not dispatch");
+            assert_eq!(row(&store, id).status, "refused");
+            assert!(result.contains("proposal.background"));
+        } else {
+            assert_eq!(trace.len(), 2);
+            assert!(trace[0].starts_with("policy_evaluated:agent:deny"));
+            assert_eq!(trace[1], "policy_block");
+            assert_eq!(row(&store, id).status, "refused");
+        }
+    }
+
     fn db(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -396,12 +567,12 @@ mod tests {
         store.proposal_book().unwrap().get(id).unwrap().unwrap()
     }
 
-    fn never(_: &str, _: &str) -> ApprovedOutcome {
+    fn never(_: i64, _: &str, _: &str) -> ApprovedOutcome {
         panic!("must not run")
     }
 
-    fn ran(output: &str) -> impl FnOnce(&str, &str) -> ApprovedOutcome + '_ {
-        move |_: &str, _: &str| ApprovedOutcome::Ran {
+    fn ran(output: &str) -> impl FnOnce(i64, &str, &str) -> ApprovedOutcome + '_ {
+        move |_: i64, _: &str, _: &str| ApprovedOutcome::Ran {
             ok: true,
             output: output.to_string(),
         }
@@ -417,7 +588,7 @@ mod tests {
         let id = u.sink.record("bash", input, "tier.bash", "asks").unwrap();
         assert!(command(&format!("show {id}"), &u, never, redact).contains("[REDACTED]"));
         let calls = RefCell::new(Vec::new());
-        let run = |tool: &str, input: &str| {
+        let run = |_: i64, tool: &str, input: &str| {
             calls
                 .borrow_mut()
                 .push((tool.to_string(), input.to_string()));
@@ -441,7 +612,7 @@ mod tests {
 
         let id = u.sink.record("bash", "{}", "r", "x").unwrap();
         command(&format!("show {id}"), &u, never, redact);
-        let fail = |_: &str, _: &str| ApprovedOutcome::Ran {
+        let fail = |_: i64, _: &str, _: &str| ApprovedOutcome::Ran {
             ok: false,
             output: "exit 1".into(),
         };
@@ -449,7 +620,7 @@ mod tests {
         assert_eq!(row(&s, id).status, "failed");
         let id = u.sink.record("bash", "{}", "r", "x").unwrap();
         command(&format!("show {id}"), &u, never, redact);
-        let refuse = |_: &str, _: &str| ApprovedOutcome::Refused {
+        let refuse = |_: i64, _: &str, _: &str| ApprovedOutcome::Refused {
             policy_id: "git-safety".into(),
             reason: "push hunter2 to main".into(),
         };
@@ -502,7 +673,7 @@ mod tests {
         let u = attached(&s);
         let id = u.sink.record("bash", "{}", "r", "x").unwrap();
         command(&format!("show {id}"), &u, never, redact);
-        let fault = |_: &str, _: &str| {
+        let fault = |_: i64, _: &str, _: &str| {
             rusqlite::Connection::open(&path)
                 .unwrap()
                 .execute_batch(
@@ -551,7 +722,7 @@ mod tests {
         ));
         command("show 1", &u, never, redact);
         let runs = RefCell::new(0);
-        let run = |tool: &str, stored: &str| {
+        let run = |_: i64, tool: &str, stored: &str| {
             let wake = policy.check("bash", &input, None);
             assert!(format!("{wake:?}").contains("proposal #2"), "{wake:?}");
             let approval =
