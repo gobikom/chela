@@ -1,0 +1,29 @@
+version: 1
+aliases:
+  fixture-subscription:
+    provider: openai-codex
+    model: chatgpt-codex/example-model
+    auth: subscription-oauth
+    billing: included
+    key_ref: null
+    max_task_usd: null
+  fixture-bare: {provider: anthropic, model: example-claude, auth: subscription-oauth}
+  fixture-paid:
+    provider: anthropic
+    model: example-paid
+    auth: api-key
+    billing: paid
+    key_ref: anthropic-chela-api-key
+    max_task_usd: null
+  fixture-zai: {provider: zai, model: example-zai, auth: zai-key}
+fallbacks:
+  fixture-chain: [fixture-bare]
+platform_defaults:
+  codex: fixture-subscription
+  thclaws: fixture-subscription
+  chela: fixture-subscription
+  claude_code: fixture-bare
+models:
+  chatgpt-codex/example-model:
+    pricing: {input: 0.2, output: 0.6}
+    context_window: 1000000

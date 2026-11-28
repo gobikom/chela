@@ -228,14 +228,14 @@ pub fn parse(content: &str) -> Result<Registry, String> {
         if !["paid", "included"].contains(&billing) {
             return Err(format!("alias {alias}: invalid billing"));
         }
+        // chela#1169: SO writes key_ref: null; null == absent (SO registry/model_registry.py).
         let key = entry
             .get(Value::String("key_ref".into()))
+            .filter(|v| !v.is_null())
             .map(|_| text(entry, "key_ref"))
             .transpose()?;
-        if let Some(key) = key {
-            if !key_ref(key) {
-                return Err(format!("alias {alias}: invalid key_ref"));
-            }
+        if key.is_some_and(|key| !key_ref(key)) {
+            return Err(format!("alias {alias}: invalid key_ref"));
         }
         if auth == "api-key" && (billing != "paid" || key.is_none()) {
             return Err(format!(
@@ -471,6 +471,71 @@ mod tests {
         assert_eq!(r.resolve("gpt-default"), "chatgpt-codex/gpt-6-sol");
         assert!(r.warnings.iter().any(|w| w.contains("foo")));
     }
+
+    #[test]
+    fn key_ref_null_equals_missing() {
+        let missing = parse(FIXTURE).unwrap();
+        for null in ["null", "~"] {
+            let yaml = FIXTURE.replacen(
+                "auth: subscription-oauth}",
+                &format!("auth: subscription-oauth, key_ref: {null}}}"),
+                1,
+            );
+            assert_ne!(yaml, FIXTURE);
+            assert_eq!(parse(&yaml), Ok(missing.clone()), "{null}");
+        }
+    }
+
+    #[test]
+    fn key_ref_non_string_still_rejected() {
+        for (value, expected) in [
+            ("5", "key_ref must be a string"),
+            ("[a]", "key_ref must be a string"),
+            ("{a: 1}", "key_ref must be a string"),
+            ("true", "key_ref must be a string"),
+            ("''", "invalid key_ref"),
+        ] {
+            let yaml = FIXTURE.replacen(
+                "auth: subscription-oauth}",
+                &format!("auth: subscription-oauth, key_ref: {value}}}"),
+                1,
+            );
+            let err = parse(&yaml).unwrap_err();
+            assert!(err.contains(expected), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn api_key_with_null_key_ref_rejected() {
+        let field = "key_ref: anthropic-chela-api-key, ";
+        let missing = parse(&FIXTURE.replace(field, "")).unwrap_err();
+        assert!(missing.contains("api-key requires paid billing and key_ref"));
+        assert_eq!(
+            parse(&FIXTURE.replace(field, "key_ref: null, ")),
+            Err(missing)
+        );
+    }
+
+    #[test]
+    fn so_written_registry_shape_parses() {
+        let r = parse(include_str!("../tests/fixtures/models.so-written.yaml")).unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(
+            r.resolve("fixture-subscription"),
+            "chatgpt-codex/example-model"
+        );
+    }
+
+    #[test]
+    fn billing_null_still_rejected() {
+        let yaml = FIXTURE.replacen(
+            "auth: subscription-oauth}",
+            "auth: subscription-oauth, billing: null}",
+            1,
+        );
+        assert_eq!(parse(&yaml), Err("billing must be a string".into()));
+    }
+
     #[test]
     fn key_ref_rejects_more_value_shapes_without_false_positives() {
         for value in [
