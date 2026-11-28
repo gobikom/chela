@@ -196,6 +196,11 @@ fn rows_match_spec_over_reachable_space() {
     let mut phases = HashSet::new();
     while let Some(word) = queue.pop_front() {
         let s = State::decode(word);
+        let expected = (s.phase != OPEN).then_some(s.outcome);
+        let snapshot = Outcome::from_word(word);
+        assert_eq!(super::latched(word), expected, "pure query: {s:?}");
+        assert_eq!(snapshot.latched(), expected, "atomic query: {s:?}");
+        assert_eq!(snapshot.word(), word, "query changed the word: {s:?}");
         phases.insert((s.phase, s.owner, s.forcing));
         for &op in &ops {
             let (next, reply) = spec_step(s, op);
@@ -227,6 +232,17 @@ fn rows_match_spec_over_reachable_space() {
         visited.len(),
         ops.len()
     );
+}
+
+#[test]
+fn apply_retries_after_contending_writer() {
+    let outcome = Outcome::default();
+    let contending = spec_step(State::decode(0), Op::Observe(STOP)).0;
+    let op = Op::Claim;
+    let (expected, reply) = spec_step(contending, op);
+    super::CONTENDING_WORD.with(|word| word.set(Some(contending.encode())));
+    let actual = outcome.apply(op);
+    assert_eq!((outcome.word(), actual), (expected.encode(), reply));
 }
 
 #[cfg(debug_assertions)]

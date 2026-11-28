@@ -151,6 +151,14 @@ fn log_once(problem: Option<String>) {
 /// `unreadable`; the halt latch keeps an earlier Hard through it. Logged once
 /// per change. A Hard wins over a Soft or an unreadable file.
 pub(crate) fn stop_state(home: &Path, session: Option<&str>) -> (Stop, Option<PathBuf>, bool) {
+    stop_state_observed(home, session, |_| {})
+}
+
+pub(crate) fn stop_state_observed(
+    home: &Path,
+    session: Option<&str>,
+    observe: impl FnOnce(Stop),
+) -> (Stop, Option<PathBuf>, bool) {
     let dir = home.join("proactive");
     let mut paths = vec![dir.join("STOP")];
     if let Some(name) = session {
@@ -180,6 +188,7 @@ pub(crate) fn stop_state(home: &Path, session: Option<&str>) -> (Stop, Option<Pa
             found = (stop, Some(path));
         }
     }
+    observe(found.0);
     log_once((!messages.is_empty()).then(|| messages.join("\nchela: [proactive] ")));
     (found.0, found.1, unreadable)
 }

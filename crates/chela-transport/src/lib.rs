@@ -58,6 +58,38 @@ pub enum EndReason {
     StartupFailed,
     /// Writing to stdout failed (framed mode without a session dir).
     DeliveryFailed,
+    Stopped,
+    MaxWall,
+    Usage,
+    TaskFinished,
+    TerminalWriteFailed,
+    TaskError,
+}
+
+/// Failures on a strict one-shot's authoritative producer path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryFailure {
+    Write,
+    Flush,
+    SpinnerCleanup,
+    TaskEnd,
+}
+
+pub trait FailureRecorder: Send + Sync {
+    /// Called before diagnostics; implementations must not block or do I/O.
+    fn record(&self, failure: DeliveryFailure);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitDecision {
+    Tee,
+    NoTee,
+}
+
+#[derive(Default)]
+struct StrictDelivery {
+    recorder: Option<Arc<dyn FailureRecorder>>,
+    sealed: bool,
 }
 
 /// ARI stream events.
@@ -787,9 +819,75 @@ pub struct StreamEmitter {
     /// Independent of `delivery_failed`: a broken log file is still not a delivery failure —
     /// see that field's doc.
     log_failed: Arc<AtomicBool>,
+    strict: Arc<Mutex<StrictDelivery>>,
 }
 
 impl StreamEmitter {
+    fn lock_strict(&self) -> std::sync::MutexGuard<'_, StrictDelivery> {
+        self.strict.lock().unwrap_or_else(|poison| {
+            let strict = poison.into_inner();
+            self.record_poison(if strict.sealed {
+                None
+            } else {
+                strict.recorder.as_deref()
+            });
+            self.strict.clear_poison();
+            strict
+        })
+    }
+
+    fn lock_strict_inner(
+        &self,
+        recorder: Option<&dyn FailureRecorder>,
+    ) -> std::sync::MutexGuard<'_, EmitterInner> {
+        self.inner.lock().unwrap_or_else(|poison| {
+            let inner = poison.into_inner();
+            self.record_poison(recorder);
+            self.inner.clear_poison();
+            inner
+        })
+    }
+
+    fn record_poison(&self, recorder: Option<&dyn FailureRecorder>) {
+        if let Some(recorder) = recorder {
+            recorder.record(DeliveryFailure::Write);
+        } else {
+            self.delivery_failed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Configure strict ownership before starting producers. Spool and held
+    /// emitters use a different delivery protocol and cannot be upgraded.
+    pub fn with_strict_delivery(self, recorder: Arc<dyn FailureRecorder>) -> io::Result<Self> {
+        let inner = self.lock_strict_inner(Some(recorder.as_ref()));
+        if inner.spool.is_some() || inner.held.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "strict delivery does not support spool or held emitters",
+            ));
+        }
+        self.lock_strict().recorder = Some(recorder);
+        drop(inner);
+        Ok(self)
+    }
+
+    /// Construct a strict emitter with an explicit authoritative sink and tee.
+    pub fn strict_with_log(
+        sink: Box<dyn Write + Send>,
+        log: File,
+        agent_id: &str,
+        recorder: Arc<dyn FailureRecorder>,
+    ) -> Self {
+        let emitter = Self::new(sink, agent_id);
+        emitter.lock_strict().recorder = Some(recorder.clone());
+        emitter.lock_strict_inner(Some(recorder.as_ref())).log_file = Some(BufWriter::new(log));
+        emitter
+    }
+
+    /// Refuse new producer writes. The caller then joins existing producers.
+    pub fn seal(&self) {
+        self.lock_strict().sealed = true;
+    }
     #[must_use]
     pub fn new(sink: Box<dyn Write + Send>, agent_id: &str) -> Self {
         Self {
@@ -805,6 +903,7 @@ impl StreamEmitter {
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
+            strict: Arc::default(),
         }
     }
 
@@ -844,6 +943,7 @@ impl StreamEmitter {
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
+            strict: Arc::default(),
         })
     }
 
@@ -890,6 +990,7 @@ impl StreamEmitter {
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
+            strict: Arc::default(),
         }
     }
 
@@ -957,6 +1058,7 @@ impl StreamEmitter {
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
+            strict: Arc::default(),
         }
     }
 
@@ -1012,6 +1114,28 @@ impl StreamEmitter {
     /// with stdout) but its errors are swallowed to stderr rather than returned — see
     /// [`Self::with_log_file`].
     pub fn emit(&self, event: &Event) -> io::Result<()> {
+        let recorder = {
+            let strict = self.lock_strict();
+            if strict.sealed {
+                return Err(io::Error::other("strict emitter sealed"));
+            }
+            strict.recorder.clone()
+        };
+        if let Some(recorder) = recorder {
+            let mut inner = self.lock_strict_inner(Some(recorder.as_ref()));
+            return (|| {
+                let line = self
+                    .encode(&mut inner, event)
+                    .map_err(|e| (DeliveryFailure::Write, e))?;
+                Self::strict_write(&mut inner.stdout, line.as_bytes())?;
+                self.tee(&mut inner, &line, event);
+                Ok(())
+            })()
+            .map_err(|(kind, error)| {
+                recorder.record(kind);
+                error
+            });
+        }
         if let Some(line) = fatal_line(event) {
             *LAST_FATAL
                 .lock()
@@ -1077,19 +1201,7 @@ impl StreamEmitter {
                 "event spool failed earlier; session is fail-closed",
             ));
         }
-        let seq = inner.seq;
-        inner.seq += 1;
-        let agent_id = inner.agent_id.clone();
-        let envelope = EventEnvelope {
-            seq,
-            ts: iso8601_now(),
-            agent: agent_id,
-            event,
-        };
-        let mut line = serde_json::to_string(&envelope)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        line.push('\n');
-        self.last_seq.store(seq, Ordering::Relaxed);
+        let line = self.encode(inner, event)?;
 
         // chela#651 P1a: session-dir mode — the spool is the AUTHORITATIVE
         // sink and stdout is unused. A spool error latches (checked above) and
@@ -1121,6 +1233,68 @@ impl StreamEmitter {
             .write_all(line.as_bytes())
             .and_then(|()| inner.stdout.flush());
 
+        self.tee(inner, &line, event);
+        stdout_result
+    }
+
+    fn encode(&self, inner: &mut EmitterInner, event: &Event) -> io::Result<String> {
+        let seq = inner.seq;
+        inner.seq += 1;
+        let mut line = serde_json::to_string(&EventEnvelope {
+            seq,
+            ts: iso8601_now(),
+            agent: inner.agent_id.clone(),
+            event,
+        })
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        line.push('\n');
+        self.last_seq.store(seq, Ordering::Relaxed);
+        Ok(line)
+    }
+
+    fn strict_write(out: &mut dyn Write, bytes: &[u8]) -> Result<(), (DeliveryFailure, io::Error)> {
+        out.write_all(bytes)
+            .map_err(|e| (DeliveryFailure::Write, e))?;
+        out.flush().map_err(|e| (DeliveryFailure::Flush, e))
+    }
+
+    /// Only the finisher may call this after sealing and joining producers.
+    /// The owner, not the producer recorder, resolves terminal errors via Fail.
+    pub fn emit_terminal(
+        &self,
+        task: Option<&Event>,
+        end: &Event,
+        text_line: Option<&str>,
+        commit: impl FnOnce() -> CommitDecision,
+    ) -> io::Result<()> {
+        // A producer's caught panic is recorded before Admit by fail_closed_lost_event.
+        // Any poison first recovered here is counted locally: the terminal is
+        // already admitted, so do not submit a producer Observe at this stage.
+        let mut inner = self.lock_strict_inner(None);
+        let events = task.into_iter().chain([end]);
+        let lines: Vec<_> = events
+            .clone()
+            .map(|event| self.encode(&mut inner, event))
+            .collect::<io::Result<_>>()?;
+        if let Some(line) = text_line {
+            Self::strict_write(&mut io::stderr().lock(), line.as_bytes()).map_err(|(_, e)| e)?;
+        } else {
+            for line in &lines {
+                inner.stdout.write_all(line.as_bytes())?;
+            }
+            inner.stdout.flush()?;
+        }
+        drop(inner);
+        if commit() == CommitDecision::Tee {
+            let mut inner = self.lock_strict_inner(None);
+            for (event, line) in events.zip(lines) {
+                self.tee(&mut inner, &line, event);
+            }
+        }
+        Ok(())
+    }
+
+    fn tee(&self, inner: &mut EmitterInner, line: &str, event: &Event) {
         if let Some(log_file) = inner.log_file.as_mut() {
             // Circuit breaker (chela#181 review, PR #184): once a log write has failed
             // once, stop even TRYING for the rest of the session — a run with thousands of
@@ -1144,8 +1318,6 @@ impl StreamEmitter {
                 }
             }
         }
-
-        stdout_result
     }
 
     /// Emit, recording any failure that is not the consumer going away.
@@ -1156,7 +1328,9 @@ impl StreamEmitter {
     /// stream did not reach the consumer, and the caller must not report success. Check
     /// [`Self::delivery_failed`] before returning a success code.
     pub fn emit_lossy(&self, event: &Event) {
+        let strict = self.lock_strict().recorder.is_some();
         match self.emit(event) {
+            Err(_) if strict => {}
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
             Err(error) => {
@@ -1177,7 +1351,14 @@ impl StreamEmitter {
 
     /// Record an internal failure that is not itself an emit error.
     pub fn note_delivery_failure(&self) {
-        self.delivery_failed.store(true, Ordering::Relaxed);
+        // A joined producer can report teardown failure after sealing; this
+        // is not a new producer write and still precedes Admit.
+        let recorder = self.lock_strict().recorder.clone();
+        if let Some(recorder) = recorder {
+            recorder.record(DeliveryFailure::Write);
+        } else {
+            self.delivery_failed.store(true, Ordering::Relaxed);
+        }
     }
 
     /// chela#651 P1d: an event was lost without a write error (a caught panic
@@ -1196,7 +1377,10 @@ impl StreamEmitter {
                     spool.notify_failure();
                 }
             }
-            None => self.delivery_failed.store(true, Ordering::Relaxed),
+            None => {
+                drop(inner);
+                self.note_delivery_failure();
+            }
         }
     }
 
@@ -1439,7 +1623,10 @@ pub(crate) mod test_seams {
 
 #[cfg(test)]
 mod tests {
-    use super::{EmitterInner, Event, ExitCode, StreamEmitter, HEARTBEAT_INTERVAL};
+    use super::{
+        CommitDecision, DeliveryFailure, EmitterInner, Event, ExitCode, FailureRecorder,
+        StreamEmitter, HEARTBEAT_INTERVAL,
+    };
     use std::fs::File;
     use std::io::{BufWriter, Write};
     use std::sync::atomic::{AtomicBool, AtomicU8};
@@ -1502,6 +1689,151 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[derive(Default)]
+    struct FailureSpy(Mutex<Vec<DeliveryFailure>>);
+
+    impl FailureRecorder for FailureSpy {
+        fn record(&self, failure: DeliveryFailure) {
+            self.0.lock().unwrap().push(failure);
+        }
+    }
+
+    struct FlushSink(Arc<AtomicU8>, bool);
+
+    impl Write for FlushSink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.store(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.1 {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.0.store(2, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn strict_terminal_flushes_and_commits_before_tee() {
+        let path = temp_log_path("strict-order");
+        let state = Arc::new(AtomicU8::new(0));
+        let sink = StreamEmitter::strict_with_log(
+            Box::new(FlushSink(state.clone(), false)),
+            File::create(&path).unwrap(),
+            "test-agent",
+            Arc::new(FailureSpy::default()),
+        );
+        sink.seal();
+        sink.emit_terminal(None, &Event::TurnStart { turn: 1 }, None, || {
+            assert_eq!(state.load(std::sync::atomic::Ordering::Relaxed), 2);
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+            CommitDecision::Tee
+        })
+        .unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+        drop(sink);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn strict_lossy_emit_records_broken_pipe_on_flush() {
+        let recorder = Arc::new(FailureSpy::default());
+        let sink = StreamEmitter::new(Box::new(FlushSink(Arc::default(), true)), "test-agent")
+            .with_strict_delivery(recorder.clone())
+            .unwrap();
+        sink.emit_lossy(&Event::TurnStart { turn: 1 });
+        assert_eq!(*recorder.0.lock().unwrap(), [DeliveryFailure::Flush]);
+    }
+
+    #[test]
+    fn strict_terminal_tee_failure_does_not_mask_authoritative_success() {
+        let path = temp_log_path("strict-tee-failure");
+        File::create(&path).unwrap();
+        let stdout = Recorder::default();
+        let recorder = Arc::new(FailureSpy::default());
+        let sink = StreamEmitter::strict_with_log(
+            Box::new(stdout.clone()),
+            File::open(&path).unwrap(),
+            "test-agent",
+            recorder.clone(),
+        );
+        sink.seal();
+        sink.emit_terminal(None, &Event::TurnStart { turn: 1 }, None, || {
+            CommitDecision::Tee
+        })
+        .unwrap();
+        assert_eq!(stdout.text().lines().count(), 1);
+        assert!(sink.log_disabled());
+        assert!(recorder.0.lock().unwrap().is_empty());
+        drop(sink);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn strict_spool_is_rejected_at_construction() {
+        let dir = temp_log_path("strict-spool");
+        let emitter = StreamEmitter::session_spool(&dir, None, "test-agent").unwrap();
+        let result = emitter.with_strict_delivery(Arc::new(FailureSpy::default()));
+        let events = std::fs::read_to_string(dir.join("events.ndjson")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            result.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::InvalidInput)
+        );
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn strict_held_emitter_is_rejected_at_construction() {
+        let (emitter, stdout) = emitter();
+        emitter.hold_until_process_start();
+        let result = emitter.with_strict_delivery(Arc::new(FailureSpy::default()));
+        assert_eq!(
+            result.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::InvalidInput)
+        );
+        assert!(stdout.text().is_empty());
+    }
+
+    #[test]
+    fn strict_terminal_recovers_after_caught_producer_panic() {
+        struct PanicOnce(Recorder, bool);
+        impl Write for PanicOnce {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                assert!(!std::mem::take(&mut self.1), "producer panicked");
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let stdout = Recorder::default();
+        let failures = Arc::new(FailureSpy::default());
+        let emitter = StreamEmitter::new(Box::new(PanicOnce(stdout.clone(), true)), "test-agent")
+            .with_strict_delivery(failures.clone())
+            .unwrap();
+        let event = Event::TurnStart { turn: 1 };
+        let caught =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emitter.emit(&event)));
+        assert!(caught.is_err());
+        assert!(emitter.inner.is_poisoned());
+        // Mirror the production catch handler: report the lost event before
+        // the owner seals and admits its terminal outcome.
+        emitter.fail_closed_lost_event();
+        emitter.seal();
+        emitter
+            .emit_terminal(None, &event, None, || {
+                assert!(emitter.delivery_failed(), "poison counted on recovery");
+                assert_eq!(*failures.0.lock().unwrap(), [DeliveryFailure::Write]);
+                assert_eq!(stdout.text().lines().count(), 1);
+                CommitDecision::Tee
+            })
+            .unwrap();
+        assert_eq!(*failures.0.lock().unwrap(), [DeliveryFailure::Write]);
     }
 
     fn emitter() -> (StreamEmitter, Recorder) {
@@ -2463,6 +2795,7 @@ mod tests {
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
+            strict: Arc::default(),
         };
 
         emitter.emit(&Event::TurnStart { turn: 1 }).expect("emit");
@@ -2505,6 +2838,7 @@ mod tests {
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
+            strict: Arc::default(),
         };
 
         emitter.emit_lossy(&Event::Message {
@@ -2543,6 +2877,7 @@ mod tests {
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
+            strict: Arc::default(),
         };
 
         emitter.emit_lossy(&Event::Message {
@@ -2583,6 +2918,7 @@ mod tests {
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
+            strict: Arc::default(),
         };
 
         let handles: Vec<_> = (0..8)
@@ -2728,6 +3064,7 @@ mod tests {
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
+            strict: Arc::default(),
         };
 
         for turn in 0..5u32 {
@@ -2823,6 +3160,7 @@ mod tests {
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(false)),
+            strict: Arc::default(),
         };
 
         assert!(!emitter.log_disabled(), "clean before any emit");
@@ -2861,6 +3199,7 @@ mod tests {
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             log_failed: Arc::new(AtomicBool::new(true)),
+            strict: Arc::default(),
         };
 
         emitter.emit_lossy(&Event::Message {

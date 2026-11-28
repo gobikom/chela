@@ -89,6 +89,10 @@ fn with_outcome(word: u64, phase: u64, terminal: Terminal) -> u64 {
     (word & OWNER) | phase | (u64::from(terminal.0) << 3)
 }
 
+pub(crate) fn latched(word: u64) -> Option<Terminal> {
+    (phase(word) != OPEN).then(|| terminal(word))
+}
+
 pub(crate) fn stage_two(word: u64) -> Terminal {
     match phase(word) {
         OPEN => Terminal::WALL,
@@ -168,6 +172,11 @@ pub(crate) fn step(word: u64, op: Op) -> (u64, Reply) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static CONTENDING_WORD: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(Default)]
 pub(crate) struct Outcome(AtomicU64);
 
@@ -178,8 +187,12 @@ impl Outcome {
     }
 
     #[cfg(test)]
-    fn word(&self) -> u64 {
+    pub(crate) fn word(&self) -> u64 {
         self.0.load(Acquire)
+    }
+
+    pub fn latched(&self) -> Option<Terminal> {
+        latched(self.0.load(Acquire))
     }
 
     pub fn apply(&self, op: Op) -> Reply {
@@ -191,9 +204,13 @@ impl Outcome {
             },
             "DONE is only an Admit candidate"
         );
-        let prior = self
-            .0
-            .fetch_update(AcqRel, Acquire, |word| Some(step(word, op).0));
+        let prior = self.0.fetch_update(AcqRel, Acquire, |word| {
+            #[cfg(test)]
+            if let Some(contending) = CONTENDING_WORD.with(std::cell::Cell::take) {
+                self.0.store(contending, Release);
+            }
+            Some(step(word, op).0)
+        });
         step(prior.unwrap_or_else(|word| word), op).1
     }
 }

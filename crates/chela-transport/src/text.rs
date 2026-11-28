@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
-use crate::{cost_label, CostTally, UsageTotals};
+use crate::{cost_label, CostTally, DeliveryFailure, FailureRecorder, UsageTotals};
 
 /// Braille spinner frames for the init/thinking animation.
 const FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -84,6 +84,7 @@ pub struct TextRenderer {
     spinner_stop: Arc<AtomicBool>,
     spinner_handle: Option<JoinHandle<()>>,
     delivery_failed: Arc<AtomicBool>,
+    strict: Option<Arc<dyn FailureRecorder>>,
     // chela#348: persistent task status block state.
     task_status: Option<TaskStatus>,
     /// Rendered block height (lines), for ANSI in-place clear.
@@ -146,6 +147,7 @@ impl TextRenderer {
             mcp_server_count: 0,
             spinner_stop: Arc::new(AtomicBool::new(true)),
             spinner_handle: None,
+            strict: None,
             delivery_failed: Arc::new(AtomicBool::new(false)),
             task_status: None,
             status_height: 0,
@@ -185,6 +187,7 @@ impl TextRenderer {
             mcp_server_count: 0,
             spinner_stop: Arc::new(AtomicBool::new(true)),
             spinner_handle: None,
+            strict: None,
             delivery_failed: Arc::new(AtomicBool::new(false)),
             task_status: None,
             status_height: 0,
@@ -216,6 +219,28 @@ impl TextRenderer {
     /// tests, the same way it already does for `StreamEmitter`.
     pub fn note_delivery_failure(&self) {
         self.delivery_failed.store(true, Ordering::Relaxed);
+    }
+
+    pub fn with_strict_delivery(mut self, recorder: Arc<dyn FailureRecorder>) -> Self {
+        self.strict = Some(recorder);
+        self
+    }
+
+    fn record_text_failure(&self, kind: DeliveryFailure, error: &io::Error) {
+        if let Some(recorder) = &self.strict {
+            recorder.record(kind);
+        } else if error.kind() != io::ErrorKind::BrokenPipe {
+            self.delivery_failed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn write_and_flush(
+        out: &mut dyn Write,
+        args: std::fmt::Arguments<'_>,
+    ) -> Result<(), (DeliveryFailure, io::Error)> {
+        out.write_fmt(args)
+            .map_err(|e| (DeliveryFailure::Write, e))?;
+        out.flush().map_err(|e| (DeliveryFailure::Flush, e))
     }
 
     pub fn set_interactive(&mut self, interactive: bool) {
@@ -600,13 +625,15 @@ impl TextRenderer {
         // watchdog now cancels the turn on `delivery_failed`, flagging an
         // ordinary `| head` consumer walking away would cancel in-flight work
         // for no reason.
-        if let Err(e) = write!(out, "{seq}").and_then(|()| out.flush()) {
-            if e.kind() != io::ErrorKind::BrokenPipe {
-                eprintln!("chela: text render write failed: {e}");
-                self.delivery_failed.store(true, Ordering::Relaxed);
+        if let Err((kind, error)) = Self::write_and_flush(&mut out, format_args!("{seq}")) {
+            self.record_text_failure(kind, &error);
+            if self.strict.is_none() && error.kind() != io::ErrorKind::BrokenPipe {
+                eprintln!("chela: text render write failed: {error}");
             }
         }
-        let _ = out.flush();
+        if self.strict.is_none() {
+            let _ = out.flush();
+        }
         // chela#543: mark rendered only AFTER the writes — write_line now
         // re-arms the flag on every output, and this method's own write_line
         // calls (rule + blank) must not leave the guard disarmed for the
@@ -981,8 +1008,12 @@ impl TextRenderer {
     fn clear_status_block(&mut self) {
         if self.status_height > 0 && self.is_tty {
             let mut out = io::stdout();
-            let _ = write!(out, "\x1b[{}F\x1b[J", self.status_height);
-            let _ = out.flush();
+            if let (Err((kind, _)), Some(recorder)) = (
+                Self::write_and_flush(&mut out, format_args!("\x1b[{}F\x1b[J", self.status_height)),
+                &self.strict,
+            ) {
+                recorder.record(kind);
+            }
         }
         self.status_height = 0;
     }
@@ -1092,12 +1123,12 @@ impl TextRenderer {
     /// writes follow the same contract as `write_line` and the spinner).
     fn write_raw(&self, line: &str) {
         let mut out = io::stdout();
-        if let Err(e) = writeln!(out, "{line}").and_then(|()| out.flush()) {
+        if let Err((kind, e)) = Self::write_and_flush(&mut out, format_args!("{line}\n")) {
             // chela#832 review (Important, security-reviewer): BrokenPipe is
             // not a delivery failure — see the comment on `render_prompt_block`'s
             // write above.
+            self.record_text_failure(kind, &e);
             if e.kind() != io::ErrorKind::BrokenPipe {
-                self.delivery_failed.store(true, Ordering::Relaxed);
                 eprintln!("chela: text render write failed: {e}");
             }
         }
@@ -1121,33 +1152,35 @@ impl TextRenderer {
         }
         let mut out = io::stdout();
         let lifted = self.status_height > 0 && self.is_tty;
-        let mut failed: Option<io::Error> = None;
+        let mut failed = None;
         if lifted {
             if let Err(e) = write!(out, "\x1b[{}F\x1b[J", self.status_height) {
-                failed = Some(e);
+                failed = Some((DeliveryFailure::Write, e));
             }
         }
         if failed.is_none() {
-            failed = writeln!(out, "{line}").and_then(|()| out.flush()).err();
+            failed = Self::write_and_flush(&mut out, format_args!("{line}\n")).err();
         }
         if failed.is_none() && lifted {
             if let Some(status) = &self.task_status {
                 for block_line in self.build_task_status_lines(status) {
                     // Review L5: re-pin writes count — a run whose last write
                     // is a re-pin must still record a dead stdout.
-                    if let Err(e) = writeln!(out, "{block_line}").and_then(|()| out.flush()) {
-                        failed = Some(e);
+                    if let Err(failure) =
+                        Self::write_and_flush(&mut out, format_args!("{block_line}\n"))
+                    {
+                        failed = Some(failure);
                         break;
                     }
                 }
             }
         }
-        if let Some(e) = failed {
+        if let Some((kind, e)) = failed {
             // chela#832 review (Important, security-reviewer): BrokenPipe is
             // not a delivery failure — see the comment on `render_prompt_block`'s
             // write above.
+            self.record_text_failure(kind, &e);
             if e.kind() != io::ErrorKind::BrokenPipe {
-                self.delivery_failed.store(true, Ordering::Relaxed);
                 eprintln!("chela: text render write failed: {e}");
             }
         }
@@ -1166,6 +1199,7 @@ impl TextRenderer {
         let label = label.to_string();
         let use_color = self.use_color;
         let delivery_failed = self.delivery_failed.clone();
+        let strict = self.strict.clone();
         let started = Instant::now();
         let ctx_snapshot = self.last_context_pct;
         let pending_handle = self.pending_tool_handle.clone();
@@ -1235,22 +1269,30 @@ impl TextRenderer {
                     // `render_prompt_block`'s write above. The spinner still
                     // stops (the consumer is gone either way), just without
                     // flagging it as a failure the watchdog should cancel on.
-                    if e.kind() != io::ErrorKind::BrokenPipe {
+                    if let Some(recorder) = &strict {
+                        recorder.record(DeliveryFailure::Write);
+                    } else if e.kind() != io::ErrorKind::BrokenPipe {
                         delivery_failed.store(true, Ordering::Relaxed);
+                    }
+                    if e.kind() != io::ErrorKind::BrokenPipe {
                         eprintln!("chela: text render write failed: {e}");
                     }
                     break;
                 }
-                let _ = out.flush();
+                if let (Err(_), Some(recorder)) = (out.flush(), &strict) {
+                    recorder.record(DeliveryFailure::Flush);
+                    break;
+                }
                 tick += 1;
                 thread::sleep(Duration::from_millis(100));
             }
-            if use_color {
-                let _ = write!(out, "\r\x1b[2K");
-            } else {
-                let _ = write!(out, "\r");
+            let clear = if use_color { "\r\x1b[2K" } else { "\r" };
+            if let (Err(_), Some(recorder)) = (write!(out, "{clear}"), &strict) {
+                recorder.record(DeliveryFailure::SpinnerCleanup);
             }
-            let _ = out.flush();
+            if let (Err(_), Some(recorder)) = (out.flush(), &strict) {
+                recorder.record(DeliveryFailure::SpinnerCleanup);
+            }
         }));
     }
 
@@ -1260,8 +1302,13 @@ impl TextRenderer {
         self.spinner_stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.spinner_handle.take() {
             if handle.join().is_err() {
+                if let Some(recorder) = &self.strict {
+                    recorder.record(DeliveryFailure::SpinnerCleanup);
+                }
                 eprintln!("chela: spinner thread panicked");
-                self.delivery_failed.store(true, Ordering::Relaxed);
+                if self.strict.is_none() {
+                    self.delivery_failed.store(true, Ordering::Relaxed);
+                }
             }
         }
     }
