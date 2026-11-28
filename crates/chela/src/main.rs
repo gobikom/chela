@@ -43,6 +43,8 @@ use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 
 mod interactive_signals;
+#[allow(dead_code)] // wired in PR-6a.2 (chela#999)
+mod lifetime;
 mod logs;
 mod mcp_cli;
 #[allow(dead_code)] // wired in PR-6a.1 (chela#999)
