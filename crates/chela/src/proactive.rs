@@ -49,7 +49,7 @@ pub(crate) fn installed_hub() -> Option<&'static WakeHub> {
 }
 
 /// The agent id as a STOP-file suffix, only when it is a safe file name.
-fn session_name(agent_id: &str) -> Option<String> {
+pub(crate) fn session_name(agent_id: &str) -> Option<String> {
     let ok = (1..=64).contains(&agent_id.len())
         && agent_id
             .bytes()
@@ -191,6 +191,32 @@ pub(crate) fn stop_state_observed(
     observe(found.0);
     log_once((!messages.is_empty()).then(|| messages.join("\nchela: [proactive] ")));
     (found.0, found.1, unreadable)
+}
+
+/// One-shot treats either STOP level as actionable. Latch immediately, before
+/// formatting diagnostics or touching the second path.
+pub(crate) fn probe_one_shot_stop(home: &Path, session: Option<&str>, observe: &mut dyn FnMut()) {
+    let dir = home.join("proactive");
+    for path in std::iter::once(dir.join("STOP"))
+        .chain(session.map(|name| dir.join(format!("STOP-{name}"))))
+    {
+        match read_stop(&path) {
+            Ok(None) => continue,
+            Ok(Some((_, odd))) => {
+                observe();
+                log_once(odd.then(|| odd_message(&path)));
+            }
+            Err(error) => {
+                observe();
+                log_once(Some(problem_message(
+                    &format!("cannot read {}: {error}", path.display()),
+                    false,
+                )));
+            }
+        }
+        return;
+    }
+    log_once(None);
 }
 
 /// A session started with `--proactive` and a STOP file present: not armed

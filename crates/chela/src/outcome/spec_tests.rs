@@ -80,6 +80,7 @@ fn all_exit_codes() -> impl Iterator<Item = (ExitCode, u16)> {
     codes! {
         Clean => 0, TaskFailed => 1, PolicyBlock => 2, ProviderAuth => 3,
         ContextExhausted => 4, Migrated => 5, Budget => 6, Blocked => 7, Internal => 10,
+        Stopped => 8, MaxWall => 9,
     }
 }
 
@@ -281,6 +282,38 @@ fn fatal_acceptance_matches_literal_domain() {
                 "fatal domain for {kind:?}, reason {reason}"
             );
         }
+    }
+}
+
+#[test]
+fn a627_new_terminal_values_follow_existing_rows() {
+    use Op::*;
+    for (value, code, reason) in [(T::TASK_FAILED, 1, 7), (T::USAGE, 2, 8)] {
+        assert_eq!(value, literal_terminal(code, reason));
+        assert_eq!((value.code(), value.reason()), (code, reason));
+        assert!(![DONE, BUDGET, STOP, WALL, DELIVERY_FAILED, WRITE_FAILED].contains(&value));
+        assert_ne!(T::TASK_FAILED, T::USAGE);
+    }
+    for stop_first in [true, false] {
+        let (owned, _) = step(0, Claim);
+        let (first, second, expected) = if stop_first {
+            (Observe(STOP), Admit(T::TASK_FAILED), STOP)
+        } else {
+            (Admit(T::TASK_FAILED), Observe(STOP), T::TASK_FAILED)
+        };
+        let (word, _) = step(owned, first);
+        let (word, _) = step(word, second);
+        assert_eq!(
+            step(word, Commit).1,
+            Reply::Committed {
+                code: expected,
+                pending: None
+            }
+        );
+    }
+    for (first, second) in [(T::USAGE, WALL), (WALL, T::USAGE)] {
+        let (word, _) = step(0, Observe(first));
+        assert_eq!(step(word, Observe(second)), (word, Reply::Lost(first)));
     }
 }
 

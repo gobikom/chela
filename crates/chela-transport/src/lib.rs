@@ -706,6 +706,8 @@ pub enum ExitCode {
     Budget = 6,
     Blocked = 7,
     Internal = 10,
+    Stopped = 8,
+    MaxWall = 9,
 }
 
 impl ExitCode {

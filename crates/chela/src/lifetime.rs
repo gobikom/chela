@@ -1,11 +1,11 @@
 //! Parent-process deadline and terminal publication for proactive one-shots.
 use crate::outcome::{Op, Outcome, Reply, Terminal};
-use chela_kernel::{interrupt::CancellationToken, wake::Stop};
+use chela_kernel::interrupt::CancellationToken;
 use chela_transport::{
     CommitDecision, DeliveryFailure, EndReason, Event, FailureRecorder, StreamEmitter,
 };
 use std::io::{self, Write};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,22 +16,21 @@ pub(crate) trait StopProbe: Send + Sync {
     fn probe(&self, observe: &mut dyn FnMut());
 }
 
-struct GlobalStop(std::path::PathBuf);
-impl StopProbe for GlobalStop {
+pub(crate) struct RunStop(pub std::path::PathBuf, pub Option<String>);
+impl StopProbe for RunStop {
     fn probe(&self, observe: &mut dyn FnMut()) {
-        crate::proactive::stop_state_observed(&self.0, None, |stop| {
-            if stop != Stop::None {
-                observe();
-            }
-        });
+        crate::proactive::probe_one_shot_stop(&self.0, self.1.as_deref(), observe);
     }
 }
+
+type Publication = (EndReason, Option<String>);
 
 #[derive(Clone)]
 pub(crate) struct Lifetime {
     deadline: Instant,
     outcome: Arc<Outcome>,
     probe: Arc<dyn StopProbe>,
+    publication: Arc<OnceLock<Publication>>,
     pub token: CancellationToken,
 }
 
@@ -41,6 +40,7 @@ impl Lifetime {
             deadline,
             outcome: Arc::default(),
             probe,
+            publication: Arc::default(),
             token: CancellationToken::new(),
         }
     }
@@ -51,8 +51,9 @@ impl Lifetime {
         let forced = deadline.checked_add(GRACE).ok_or_else(overflow)?;
         let probe = match probe {
             Some(probe) => probe,
-            None => Arc::new(GlobalStop(
+            None => Arc::new(RunStop(
                 chela_kernel::default_home().map_err(io::Error::other)?,
+                None,
             )),
         };
         let lifetime = Self::new(deadline, probe);
@@ -107,6 +108,12 @@ impl Lifetime {
         reply
     }
 
+    // CLI caller lands in 6a.2b.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn latch(&self, terminal: Terminal) {
+        let _ = self.observe(Op::Observe(terminal));
+    }
+
     pub fn checkpoint(&self) -> Option<Terminal> {
         let mut stopped = false;
         self.probe.probe(&mut || {
@@ -128,11 +135,23 @@ impl Lifetime {
         self.checkpoint().is_none()
     }
 
+    fn commit_publication(
+        &self,
+        publication: Publication,
+        commit: impl FnOnce() -> Reply,
+    ) -> Reply {
+        // Only the claimed owner calls this, after the authoritative flush.
+        // Release the initialized pair before Outcome's AcqRel Commit.
+        let stored = self.publication.set(publication);
+        debug_assert!(stored.is_ok());
+        commit()
+    }
+
     pub fn finish(
         &self,
         emitter: &StreamEmitter,
         candidate: Terminal,
-        events: (Option<Event>, Event),
+        events: (Option<Event>, Event, Option<&str>),
         text: bool,
         teardown: impl FnOnce(&dyn FailureRecorder) -> io::Result<()>,
         diagnose: impl Fn(&str, &io::Error),
@@ -153,18 +172,23 @@ impl Lifetime {
         };
         let reason = match (terminal.code(), terminal.reason()) {
             (0, _) => EndReason::TaskFinished,
-            (6, _) => EndReason::Usage,
+            (2 | 6, _) => EndReason::Usage,
             (8, _) => EndReason::Stopped,
             (9, _) => EndReason::MaxWall,
             (10, 5) => EndReason::DeliveryFailed,
             (10, 6) => EndReason::TerminalWriteFailed,
             _ => EndReason::TaskError,
         };
-        let (mut task, mut end) = events;
+        let (mut task, mut end, detail) = events;
+        let detail = detail
+            .filter(|_| terminal == candidate)
+            .map(chela_transport::text::sanitize_one_line);
+        let reason_name = serde_json::to_value(reason)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "task_error".into());
         if let Some(Event::TaskEnd { exit_reason, .. }) = &mut task {
-            *exit_reason = serde_json::to_value(reason)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned));
+            *exit_reason = Some(reason_name.clone());
         }
         if let Event::ProcessEnd {
             exit_code,
@@ -176,14 +200,15 @@ impl Lifetime {
             *wire_reason = Some(reason);
         }
         let line = text.then(|| {
+            let suffix = detail.as_ref().map_or(String::new(), |s| format!(": {s}"));
             format!(
-                "chela: process_end code={} reason={reason:?}\n",
+                "chela: process_end code={} reason={reason_name}{suffix}\n",
                 terminal.code()
             )
         });
         let mut reply = admitted;
         if let Err(error) = emitter.emit_terminal(task.as_ref(), &end, line.as_deref(), || {
-            reply = self.outcome.apply(Op::Commit);
+            reply = self.commit_publication((reason, detail), || self.outcome.apply(Op::Commit));
             if matches!(reply, Reply::Committed { .. }) {
                 CommitDecision::Tee
             } else {

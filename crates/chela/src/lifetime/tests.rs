@@ -12,6 +12,101 @@ impl StopProbe for Probe {
 }
 
 #[test]
+fn l29_stable_reason_and_precommit_detail() {
+    let l = life();
+    l.latch(Terminal::USAGE);
+    let other = l.clone();
+    let (e, log) = logged(&l, move |bytes| {
+        assert!(other.publication.get().is_none());
+        let wire: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(wire["reason"], "usage");
+        assert!(wire.get("detail").is_none());
+        Ok(())
+    });
+    let code = Terminal::USAGE;
+    assert_eq!(
+        l.finish(
+            &e,
+            code,
+            (None, end(), Some("first\nsecond\x1b")),
+            false,
+            |_| Ok(()),
+            |_, _| {}
+        ),
+        Reply::Committed {
+            code,
+            pending: None
+        }
+    );
+    let wire: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(log.path()).unwrap()).unwrap();
+    assert_eq!(wire["reason"], "usage");
+    assert!(wire.get("detail").is_none());
+    assert_eq!(
+        l.publication.get(),
+        Some(&(EndReason::Usage, Some("first second".into())))
+    );
+}
+
+#[test]
+fn l29_pair_is_available_to_another_thread_before_commit() {
+    let life = life();
+    let publication = life.publication.clone();
+    let observed = Arc::new(AtomicBool::new(false));
+    let observed_at_commit = observed.clone();
+    life.outcome.before_commit(move || {
+        thread::scope(|s| {
+            s.spawn(|| {
+                assert_eq!(
+                    publication.get(),
+                    Some(&(EndReason::TaskFinished, Some("detail".into())))
+                );
+                observed_at_commit.store(true, Ordering::Relaxed);
+            })
+            .join()
+            .unwrap();
+        });
+    });
+    let (emitter, _) = emitter(&life, |_| Ok(()));
+    let reply = life.finish(
+        &emitter,
+        Terminal::DONE,
+        (None, end(), Some("detail")),
+        false,
+        |_| Ok(()),
+        |_, _| {},
+    );
+    assert!(observed.load(Ordering::Relaxed));
+    assert_eq!(
+        reply,
+        Reply::Committed {
+            code: Terminal::DONE,
+            pending: None
+        }
+    );
+}
+
+#[test]
+fn l30_stop_probe_respects_target() {
+    struct TargetProbe(&'static str, &'static str);
+    impl StopProbe for TargetProbe {
+        fn probe(&self, observe: &mut dyn FnMut()) {
+            if self.0 == self.1 {
+                observe();
+            }
+        }
+    }
+    for (target, expected) in [("current", Some(Terminal::STOP)), ("other", None)] {
+        let life = Lifetime::new(
+            Instant::now() + Duration::from_secs(60),
+            Arc::new(TargetProbe("current", target)),
+        );
+        assert_eq!(life.checkpoint(), expected);
+        assert_eq!(life.token.is_cancelled(), expected.is_some());
+    }
+}
+
+#[test]
 fn arm_refuses_missing_stop_home() {
     const CHILD: &str = "CHELA_TEST_MISSING_STOP_HOME";
     if std::env::var_os(CHILD).is_some() {
@@ -94,7 +189,7 @@ fn finish(l: &Lifetime, e: &StreamEmitter) -> Reply {
     l.finish(
         e,
         Terminal::DONE,
-        (None, end()),
+        (None, end(), None),
         false,
         |_| Ok(()),
         |_, _| {},
@@ -156,7 +251,7 @@ fn i2_teardown_records_failure_before_diagnostic() {
             l.finish(
                 &e,
                 T::DONE,
-                (None, end()),
+                (None, end(), None),
                 false,
                 |_| {
                     if stop_first {
@@ -272,7 +367,7 @@ fn i4_duplicate_and_post_seal_producer_do_not_change_outcome() {
         l.finish(
             &e,
             Terminal::DONE,
-            (None, end()),
+            (None, end(), None),
             false,
             |_| {
                 let before = l.outcome.word();
@@ -335,7 +430,7 @@ fn i5_i7_i10_terminal_failure_resolves_before_diagnostic() {
             l.finish(
                 &e,
                 T::DONE,
-                (None, end()),
+                (None, end(), None),
                 false,
                 |_| Ok(()),
                 |kind, _| {
@@ -404,7 +499,7 @@ fn i9_force_before_admit_and_during_nonzero_publication() {
             l.finish(
                 &e,
                 T::DONE,
-                (None, end()),
+                (None, end(), None),
                 false,
                 |_| {
                     if !during_flush {

@@ -2481,6 +2481,8 @@ pub struct ConversationRuntime<C, T> {
     goal_state: Option<GoalState>,
     /// chela#999 PR-4: `goal_status` is offered (a `--proactive` session).
     goal_check: bool,
+    /// Pre-turn repository baseline for a goal first created during this one-shot.
+    one_shot_goal_base: Option<String>,
     /// chela#999 PR-4: `Some(answered)` while a wake turn's self-check is open.
     wake_check: Option<bool>,
     /// chela#347: the delegation this run was launched by, if the first user
@@ -2733,6 +2735,7 @@ where
             goal_load_error: None,
             goal_state: None,
             goal_check: false,
+            one_shot_goal_base: None,
             wake_check: None,
             delegation_info: None,
             current_ping: None,
@@ -2852,6 +2855,11 @@ where
         Ok(persisted)
     }
 
+    /// Supply the repository HEAD captured before the first proactive one-shot turn.
+    pub fn set_one_shot_goal_base(&mut self, head: Option<String>) {
+        self.one_shot_goal_base = head;
+    }
+
     /// chela#999 PR-4: the goal status (`None`: no goal, or a corrupt stored status).
     pub fn goal_state(&self) -> Option<&GoalState> {
         self.goal.as_ref().and(self.goal_state.as_ref())
@@ -2952,6 +2960,11 @@ where
         };
         let reply = match next {
             Some(state) => {
+                if let (Some(base), Some(store)) =
+                    (&self.one_shot_goal_base, self.session_store.as_mut())
+                {
+                    store.set_goal_base(base).map_err(|e| e.to_string())?;
+                }
                 self.store_goal_state(&state)?;
                 let reply = format!("Goal status: {}.", state.as_stored());
                 self.goal_state = Some(state);

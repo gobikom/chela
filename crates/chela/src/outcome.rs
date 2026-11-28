@@ -22,6 +22,8 @@ impl Terminal {
     pub const WALL: Self = Self::new(9, 4);
     pub const DELIVERY_FAILED: Self = Self::new(10, 5);
     pub const WRITE_FAILED: Self = Self::new(10, 6);
+    pub const TASK_FAILED: Self = Self::new(1, 7);
+    pub const USAGE: Self = Self::new(2, 8);
 
     const fn new(code: u16, reason: u16) -> Self {
         Self(code | (reason << 4))
@@ -177,13 +179,21 @@ thread_local! {
     static CONTENDING_WORD: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+type CommitProbe = Box<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
-pub(crate) struct Outcome(AtomicU64);
+pub(crate) struct Outcome(AtomicU64, #[cfg(test)] std::sync::OnceLock<CommitProbe>);
 
 impl Outcome {
     #[cfg(test)]
     fn from_word(word: u64) -> Self {
-        Self(AtomicU64::new(word))
+        Self(AtomicU64::new(word), Default::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_commit(&self, probe: impl Fn() + Send + Sync + 'static) {
+        assert!(self.1.set(Box::new(probe)).is_ok());
     }
 
     #[cfg(test)]
@@ -196,6 +206,12 @@ impl Outcome {
     }
 
     pub fn apply(&self, op: Op) -> Reply {
+        #[cfg(test)]
+        if matches!(op, Op::Commit) {
+            if let Some(probe) = self.1.get() {
+                probe();
+            }
+        }
         debug_assert!(
             match op {
                 Op::Observe(t) => t != Terminal::DONE,
