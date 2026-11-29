@@ -256,6 +256,7 @@ fn i2_teardown_records_failure_before_diagnostic() {
                 |_| {
                     if stop_first {
                         check_stop(Reply::Ok);
+                        panic!("cleanup panic");
                     }
                     Err(io::Error::other("cleanup"))
                 },
@@ -276,6 +277,109 @@ fn i2_teardown_records_failure_before_diagnostic() {
         assert!(diagnosed.load(Ordering::Relaxed));
         assert_wire_code(&std::fs::read(log.path()).unwrap(), code.code());
     }
+}
+
+#[test]
+fn terminal_sink_panic_resolves_as_write_failed() {
+    let l = life();
+    let (e, log) = logged(&l, |_| panic!("sink panic"));
+    assert_eq!(finish(&l, &e), Reply::Final(Terminal::WRITE_FAILED));
+    assert_eq!(log.as_file().metadata().unwrap().len(), 0);
+}
+
+/// A6.32 boundary 3 (P-FINALIZE-NO-PANIC): a diagnostic that panics, as `eprintln!` does on a
+/// closed stderr, cannot replace the resolved code after a teardown or terminal failure. M3:
+/// the teardown error carries the panic payload.
+#[test]
+fn panicking_diagnostic_keeps_the_resolved_code() {
+    for (teardown_panics, sink_fails, expected) in [
+        (
+            true,
+            false,
+            Reply::Committed {
+                code: Terminal::DELIVERY_FAILED,
+                pending: None,
+            },
+        ),
+        (false, true, Reply::Final(Terminal::WRITE_FAILED)),
+    ] {
+        let l = life();
+        let (e, _log) = logged(&l, move |_| {
+            if sink_fails {
+                Err(io::Error::other("closed"))
+            } else {
+                Ok(())
+            }
+        });
+        let seen = Mutex::new(Vec::new());
+        let reply = l.finish(
+            &e,
+            Terminal::DONE,
+            (None, end(), None),
+            false,
+            |_| {
+                if teardown_panics {
+                    panic!("drop panic");
+                }
+                Ok(())
+            },
+            |kind, error| {
+                seen.lock().unwrap().push(format!("{kind}: {error}"));
+                panic!("failed printing to stderr");
+            },
+        );
+        assert_eq!(reply, expected);
+        let seen = seen.into_inner().unwrap();
+        let want = if teardown_panics {
+            "teardown-failed: panic during teardown: drop panic"
+        } else {
+            "terminal-write-failed: closed"
+        };
+        assert_eq!(seen, [want]);
+    }
+}
+
+/// A6.32 boundaries 1 and 3 at process level: a child whose stderr is a pipe with no reader
+/// runs real text-mode finishes with the real `diagnose_one_shot`. Boundary 1: the terminal
+/// line fails as terminal_write_failed. Boundary 3: an injected teardown Err plus the broken
+/// stderr still exits through `published_exit` with 10, never a panic's 101.
+#[cfg(unix)]
+#[test]
+fn closed_stderr_finish_exits_with_the_published_code() {
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "CHELA_TEST_CLOSED_STDERR_FINISH";
+    if std::env::var_os(CHILD).is_some() {
+        // The parent drops the stderr reader, then releases this read with stdin EOF.
+        let _ = io::Read::read_to_end(&mut io::stdin(), &mut Vec::new());
+        let text_finish = |teardown: io::Result<()>| {
+            let l = life();
+            let (e, _log) = logged(&l, |_| Ok(()));
+            let (events, diagnose) = ((None, end(), None), crate::diagnose_one_shot);
+            l.finish(&e, Terminal::DONE, events, true, |_| teardown, diagnose)
+        };
+        assert_eq!(text_finish(Ok(())), Reply::Final(Terminal::WRITE_FAILED));
+        let reply = text_finish(Err(io::Error::other("injected teardown")));
+        assert_eq!(reply, Reply::Final(Terminal::DELIVERY_FAILED));
+        std::process::exit(crate::published_exit(reply).code());
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        // --nocapture: print macros reach the real (broken) fd 2, not libtest's buffer.
+        .args([
+            "--nocapture",
+            "--exact",
+            "lifetime::tests::closed_stderr_finish_exits_with_the_published_code",
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(10), "child stdout:\n{stdout}");
 }
 
 fn force(l: &Lifetime, expected: Terminal) {
@@ -657,4 +761,143 @@ fn i11_fatal_stop_and_force() {
             }
         }
     }
+}
+
+/// A6.33 boundary 2 (P-ONE-SHOT-PANIC-BOUNDARY): a body that panics before Claim latches
+/// INTERNAL, and `finish` runs exactly once with the panic text as its detail. A body that
+/// returns never reaches `finish`.
+#[test]
+fn panic_boundary_publishes_internal_with_the_panic_text() {
+    let l = life();
+    let (e, _) = emitter(&l, |_| Ok(()));
+    let calls = std::cell::Cell::new(0);
+    let reply = Lifetime::panic_boundary(
+        || Some((&l, ())),
+        || -> Reply { std::panic::panic_any(String::from("boom")) },
+        |_, (), terminal, detail| {
+            calls.set(calls.get() + 1);
+            assert_eq!(l.outcome.latched(), Some(Terminal::INTERNAL));
+            assert_eq!(detail, "panic during one-shot: boom");
+            let events = (None, end(), Some(detail));
+            l.finish(&e, terminal, events, false, |_| Ok(()), |_, _| {})
+        },
+    );
+    assert_eq!(calls.get(), 1);
+    let code = Terminal::INTERNAL;
+    assert_eq!(
+        reply,
+        Reply::Committed {
+            code,
+            pending: None
+        }
+    );
+    let detail = Some("panic during one-shot: boom".to_owned());
+    assert_eq!(l.publication.get(), Some(&(EndReason::TaskError, detail)));
+    let clean = life();
+    let armed = || Some((&clean, ()));
+    let value = Lifetime::panic_boundary(armed, || 7, |_, (), _, _| unreachable!("clean body"));
+    assert_eq!((value, clean.outcome.latched()), (7, None));
+}
+
+/// A6.34: with nothing armed, the boundary resumes the original panic payload unchanged
+/// (the pre-arm exit path, A6.27) and never runs `finish`.
+#[test]
+fn panic_boundary_before_arm_resumes_the_original_panic() {
+    let caught = std::panic::catch_unwind(|| {
+        Lifetime::panic_boundary(
+            || None::<(&Lifetime, ())>,
+            || -> u8 { std::panic::panic_any(String::from("pre-arm")) },
+            |_, (), _, _| unreachable!("finish before arm"),
+        )
+    });
+    let payload = caught.expect_err("the panic resumes");
+    assert_eq!(
+        payload.downcast_ref::<String>().map(String::as_str),
+        Some("pre-arm")
+    );
+}
+
+/// A6.33 boundary 4 at process level: in a child whose stderr is a pipe with no reader, a
+/// real strict TextRenderer's spinner thread panics (its poisoned-mutex warning is an
+/// `eprintln!`). The armed body then panics, and its unwind drops the renderer. Drop's
+/// stop_spinner must not panic again (that aborts: SIGABRT). The boundary's real text-mode
+/// finish runs with the real `diagnose_one_shot`, and the child exits the resolved code.
+#[cfg(unix)]
+#[test]
+fn spinner_panic_dropped_during_unwind_exits_with_the_resolved_code() {
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "CHELA_TEST_SPINNER_UNWIND";
+    static SPINNER_PANICKED: AtomicBool = AtomicBool::new(false);
+    if std::env::var_os(CHILD).is_some() {
+        let _ = io::Read::read_to_end(&mut io::stdin(), &mut Vec::new());
+        std::panic::set_hook(Box::new(|info| {
+            if info
+                .payload_as_str()
+                .is_some_and(|p| p.contains("printing to stderr"))
+            {
+                SPINNER_PANICKED.store(true, Ordering::Relaxed);
+            }
+        }));
+        let pending = Arc::new(Mutex::new(None::<String>));
+        let poison = pending.clone();
+        let _ = thread::spawn(move || {
+            let _held = poison.lock();
+            panic!("poison the pending-tool mutex")
+        })
+        .join();
+        let l = life();
+        let recorder: Arc<dyn FailureRecorder> = Arc::new(l.clone());
+        let mut renderer =
+            chela_transport::text::TextRenderer::new().with_strict_delivery(recorder);
+        renderer.set_pending_tool_handle(pending);
+        renderer.render_turn_start(1);
+        let waited = Instant::now();
+        while !SPINNER_PANICKED.load(Ordering::Relaxed) {
+            assert!(
+                waited.elapsed() < Duration::from_secs(30),
+                "spinner never panicked"
+            );
+            thread::sleep(POLL);
+        }
+        let (e, _log) = logged(&l, |_| Ok(()));
+        let reply = Lifetime::panic_boundary(
+            || Some((&l, ())),
+            move || -> Reply {
+                let _renderer = renderer;
+                panic!("armed body")
+            },
+            |_, (), terminal, detail| {
+                // The dropped spinner's join failure was recorded before the boundary latch.
+                assert_eq!(l.outcome.latched(), Some(Terminal::DELIVERY_FAILED));
+                let events = (None, end(), Some(detail));
+                l.finish(
+                    &e,
+                    terminal,
+                    events,
+                    true,
+                    |_| Ok(()),
+                    crate::diagnose_one_shot,
+                )
+            },
+        );
+        assert_eq!(reply, Reply::Final(Terminal::DELIVERY_FAILED));
+        std::process::exit(crate::published_exit(reply).code());
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--nocapture",
+            "--exact",
+            "lifetime::tests::spinner_panic_dropped_during_unwind_exits_with_the_resolved_code",
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(10), "child stdout:\n{stdout}");
 }

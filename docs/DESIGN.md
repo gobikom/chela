@@ -204,6 +204,27 @@ achieves nothing is not.
 
 ## 7. Agent Runtime Interface (pool contract)
 
+A proactive one-shot requires `--proactive-max-wall <duration>` and accepts
+`-p -` for stdin. STOP exits 8; max-wall exits 9. The deadline covers prompt
+input, startup, the turn and finalization. Cooperative exit records `process_end`.
+If the process is still blocked 35 seconds after the deadline, it exits 9 with
+only a best-effort stderr diagnostic. Uninterruptible kernel waits are outside
+this bound. It applies to the parent only; forced exit may leave stdio MCP
+children running (chela#1156).
+Once armed, the one-shot body, including building its output emitter, runs inside
+one panic boundary. A panic that unwinds out of it before finalization claims the
+terminal resolves to exit 10 (`task_error`), or to an outcome latched earlier. The
+boundary prints a sanitized `[panic]` line to stderr best effort, then finishes
+once through the emitter the body used. If building that emitter panicked, it uses
+plain stdout (stream-json) or stderr only (text), with no event log. `process_end`
+is attempted, not guaranteed: if its sink fails the exit is 10
+(`terminal_write_failed` or `delivery_failed`) without it, and the forced exit
+above skips it. Not covered: a panic after finalization has claimed the terminal
+outside its own guards, and a panic that aborts instead of unwinding. The wire
+schema is unchanged: `process_end` carries only the stable `reason`, no detail
+field, and no `error` event is added. The detail goes to stderr only; in text mode
+it is also appended to the stderr `process_end` line when the panic decides the exit.
+
 One trait so the pool can run `claude | codex | thclaws | chela` per agent via config:
 
 ```

@@ -43,12 +43,11 @@ use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 
 mod interactive_signals;
-#[allow(dead_code)] // wired in PR-6a.2 (chela#999)
 mod lifetime;
 mod logs;
 mod mcp_cli;
-#[allow(dead_code)] // wired in PR-6a.1 (chela#999)
 mod outcome;
+use outcome::{Reply, Terminal};
 mod plain_input;
 mod proactive;
 mod proposals;
@@ -299,10 +298,52 @@ fn main() -> ProcessExitCode {
         return exit(ExitCode::Internal);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let recovery = Recovery::default();
+    lifetime::Lifetime::panic_boundary(
+        || recovery.armed.get().map(|(life, format)| (life, *format)),
+        || run_cli(&args, &recovery),
+        |life, format, end, detail| {
+            stderr_line("panic", detail);
+            let fallback = || fallback_one_shot_emitter(format);
+            let emitter = recovery.emitter.get().cloned().unwrap_or_else(fallback);
+            let code = finish_one_shot(life, &emitter, end, format, Some(detail), || ());
+            #[cfg(not(target_os = "linux"))]
+            chela_providers::process_group::kill_all();
+            exit(code)
+        },
+    )
+}
 
-    match Cli::parse(&args) {
+/// P-ONE-SHOT-PANIC-BOUNDARY (A6.34): what `main`'s boundary reads after an unwind.
+/// `armed` is set the moment `Lifetime::arm` succeeds, `emitter` once the strict
+/// one-shot emitter is built.
+#[derive(Default)]
+struct Recovery {
+    armed: std::cell::OnceCell<(lifetime::Lifetime, OutputFormat)>,
+    emitter: std::cell::OnceCell<StreamEmitter>,
+}
+
+/// The CLI after the pre-arm setup. `main` runs it only inside its panic boundary, so
+/// every path that holds an armed lifetime (parse reads, `Err`, one-shot) is covered.
+fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
+    let mut requested_format = None;
+    let mut arm_failed = false;
+    let parsed = Cli::parse_with_arm(args, &mut requested_format, |wall, format| {
+        arm_failed = true;
+        let started = std::time::Instant::now();
+        let home = chela_kernel::default_home().map_err(|e| e.to_string())?;
+        let (agent, _) = chela_kernel::agent_config();
+        let probe = lifetime::RunStop(home, proactive::session_name(&agent));
+        let life = lifetime::Lifetime::arm(started, wall, Some(Arc::new(probe)))
+            .map_err(|e| format!("cannot arm proactive lifetime: {e}"))?;
+        // `arm` is FnOnce, so the cell is still empty here.
+        let _ = recovery.armed.set((life, format));
+        Ok(())
+    });
+    match parsed {
         Ok(Cli::Help) => {
-            print!("{USAGE}");
+            // Append only to explicit help so legacy parse-error stderr stays byte-identical.
+            print!("{USAGE}\nPROACTIVE ONE-SHOT:\n    -p <task> --proactive --proactive-max-wall <duration>\n    Use -p - to read stdin. STOP exits 8; the wall limit exits 9.\n    The deadline covers the parent only; forced exit may leave MCP children running.\n");
             ProcessExitCode::SUCCESS
         }
         Ok(Cli::Version) => {
@@ -322,7 +363,7 @@ fn main() -> ProcessExitCode {
         Ok(Cli::Store(cmd)) => exit(run_store(cmd)),
         Ok(Cli::Mcp(args)) => ProcessExitCode::from(mcp_cli::run(&args)),
         Ok(Cli::OneShot(options)) => {
-            let code = run_one_shot(options);
+            let code = run_one_shot_bounded(options, recovery);
             // chela#1008: Linux takes a still-running background subagent down with
             // PR_SET_PDEATHSIG, macOS with the child's parent watch; also signal every
             // tracked group on the way out, so a normal exit does not wait on either.
@@ -381,7 +422,39 @@ fn main() -> ProcessExitCode {
                 u8::try_from(chela_orchestrate::supervise::run_supervise(args)).unwrap_or(10),
             )
         }
-        Err(message) => usage_failure(&message),
+        Err(message) => {
+            if let Some((life, format)) = recovery.armed.get() {
+                life.latch(Terminal::USAGE);
+                let emitter = recovery
+                    .emitter
+                    .get_or_init(|| strict_one_shot_emitter(*format, life));
+                stderr_line("usage", &message);
+                exit(finish_one_shot(
+                    life,
+                    emitter,
+                    Terminal::USAGE,
+                    *format,
+                    Some(&message),
+                    || (),
+                ))
+            } else if args.iter().any(|arg| arg == "--proactive-max-wall")
+                || (args.iter().any(|arg| arg == "--proactive")
+                    && !args.iter().any(|arg| arg == "--interactive"))
+            {
+                let format =
+                    resolve_format(requested_format.as_deref(), std::io::stdout().is_terminal())
+                        .unwrap_or(OutputFormat::StreamJson);
+                let (code, kind) = if arm_failed {
+                    (ExitCode::Internal, "lifetime-arm")
+                } else {
+                    (ExitCode::PolicyBlock, "usage")
+                };
+                stderr_line(kind, &message);
+                exit(fail(&build_emitter(format).emitter, code, kind, &message))
+            } else {
+                usage_failure(&message)
+            }
+        }
     }
 }
 
@@ -734,7 +807,11 @@ impl Cli {
     ///
     /// Unknown flags are rejected rather than ignored: silently accepting `--outputformat`
     /// would run with a format the caller did not ask for.
-    fn parse(args: &[String]) -> Result<Self, String> {
+    fn parse_with_arm(
+        args: &[String],
+        output_format: &mut Option<String>,
+        arm: impl FnOnce(std::time::Duration, OutputFormat) -> Result<(), String>,
+    ) -> Result<Self, String> {
         if args.is_empty() {
             return Err("no arguments given".to_string());
         }
@@ -786,7 +863,6 @@ impl Cli {
         let mut model = None;
         let mut model_registry_path = None;
         let mut cwd = None;
-        let mut output_format = None;
         let mut policy = None;
         let mut auth = None;
         let mut interactive = false;
@@ -816,6 +892,7 @@ impl Cli {
         let mut detach = false;
         let mut approval_channel = false;
         let mut proactive = false;
+        let mut wall = None;
         let mut proactive_limits = chela_tools::budget::Limits::default();
         let mut budget_flag = false;
         let mut proactive_raise_limits = false;
@@ -825,9 +902,24 @@ impl Cli {
         let mut steal = false;
         let mut attach_dir: Option<std::path::PathBuf> = None;
 
+        let mut unsupported_proactive_control = None;
         let mut index = 0;
         while index < args.len() {
             let arg = args[index].as_str();
+            if matches!(
+                arg,
+                "--unattended"
+                    | "--idle-min"
+                    | "--proactive-raise-limits"
+                    | "--proactive-max-spawns"
+                    | "--proactive-max-wakes"
+                    | "--proactive-max-forks"
+                    | "--proactive-max-usd"
+                    | "--proactive-max-tokens"
+                    | "--run-budget"
+            ) {
+                unsupported_proactive_control.get_or_insert(arg);
+            }
             let value = |name: &str| -> Result<String, String> {
                 args.get(index + 1)
                     .filter(|value| !value.starts_with('-'))
@@ -836,7 +928,13 @@ impl Cli {
             };
             match arg {
                 "-p" | "--prompt" => {
-                    prompt = Some(value("--prompt")?);
+                    if args.get(index + 1).is_some_and(|arg| arg == "-")
+                        && args.iter().any(|arg| arg == "--proactive")
+                    {
+                        prompt = Some("-".into());
+                    } else {
+                        prompt = Some(value("--prompt")?);
+                    }
                     index += 2;
                 }
                 "--prompt-file" => {
@@ -952,7 +1050,7 @@ impl Cli {
                     index += 2;
                 }
                 "--output-format" => {
-                    output_format = Some(value("--output-format")?);
+                    *output_format = Some(value("--output-format")?);
                     index += 2;
                 }
                 "--result" => {
@@ -1075,6 +1173,13 @@ impl Cli {
                     idle_min = Some(proposals::parse_idle_min(&value("--idle-min")?)?);
                     index += 2;
                 }
+                "--proactive-max-wall" => {
+                    wall =
+                        Some(chela_kernel::wake::parse_dur(&value(arg)?).ok_or(
+                            "--proactive-max-wall requires a positive duration (up to 24h)",
+                        )?);
+                    index += 2;
+                }
                 "--proactive-max-wakes" => {
                     proactive_limits.max_wakes = parse_budget_count(
                         "--proactive-max-wakes",
@@ -1131,6 +1236,58 @@ impl Cli {
                 other => return Err(format!("unrecognised argument: {other}")),
             }
         }
+        let one_shot_proactive = proactive && !interactive;
+        if wall.is_some() && !one_shot_proactive {
+            return Err("--proactive-max-wall needs a proactive one-shot run".into());
+        }
+        if one_shot_proactive {
+            if orchestrate
+                || supervise
+                || resume
+                || result_path.is_some()
+                || continue_session
+                || sessions
+                || input_format.is_some()
+                || session_dir.is_some()
+                || detach
+                || attach_dir.is_some()
+                || from_seq.is_some()
+                || steal
+                || approval_channel
+            {
+                return Err(
+                    "--proactive needs plain --interactive or a standalone one-shot run".into(),
+                );
+            }
+            if prompt.is_some() && prompt_file.is_some() {
+                return Err("-p/--prompt and --prompt-file are mutually exclusive".into());
+            }
+            if let Some(flag) = unsupported_proactive_control {
+                return Err(format!(
+                    "{flag} not supported for one-shot until PR-6b (chela#999)"
+                ));
+            }
+            if prompt.is_none() && prompt_file.is_none() {
+                return Err("proactive one-shot requires -p/--prompt or --prompt-file".into());
+            }
+            let format = resolve_format(output_format.as_deref(), std::io::stdout().is_terminal())?;
+            arm(
+                wall.ok_or("proactive one-shot requires --proactive-max-wall")?,
+                format,
+            )?;
+        }
+        if !one_shot_proactive && prompt.as_deref() == Some("-") {
+            return Err("--prompt requires a value".into());
+        }
+        if one_shot_proactive && prompt.as_deref() == Some("-") {
+            use std::io::Read;
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|e| format!("stdin: {e}"))?;
+            prompt = Some(text);
+        }
+        // Keep the legacy file-read ordering and error messages.
         // chela#469: the prompt from a file keeps it (and any nonce in it) out of argv.
         if let Some(path) = prompt_file {
             if prompt.is_some() {
@@ -1173,9 +1330,7 @@ impl Cli {
             return Err("--idle-min needs --unattended".to_string());
         }
         // chela#999 PR-1: plain --interactive only in this version.
-        if proactive
-            && (!interactive || session_flag || orchestrate || supervise || result_path.is_some())
-        {
+        if proactive && (session_flag || orchestrate || supervise || result_path.is_some()) {
             return Err("--proactive needs plain --interactive in this version".to_string());
         }
         if session_flag && (orchestrate || supervise || result_path.is_some()) {
@@ -3141,7 +3296,7 @@ fn subagent_event_sink(
 }
 
 fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
-    build_runtime_with_emitter(options, None)
+    build_runtime_with_emitter(options, None, None)
 }
 
 /// chela#814 (review R1 on PR #857, Important finding): extracted from the Anthropic
@@ -3176,9 +3331,37 @@ fn apply_bridge_and_extra_tools(
 /// chela#651 P1a: `emitter = Some(..)` makes the runtime's observer write to
 /// THAT emitter (the session spool), so every kernel event shares its seq
 /// counter and fail-closed latch; `None` builds the usual stdout/log emitter.
+fn build_mcp_runtime(
+    life: Option<&lifetime::Lifetime>,
+    emitter: &StreamEmitter,
+) -> Result<tokio::runtime::Runtime, ExitCode> {
+    mcp_runtime_or_fail(life.is_some(), emitter, tokio::runtime::Runtime::new())
+}
+
+/// A6.32 M1: a proactive runtime failure is a startup failure and latches nothing; the
+/// caller publishes INTERNAL with `last_fatal_error` as its detail.
+fn mcp_runtime_or_fail(
+    proactive: bool,
+    emitter: &StreamEmitter,
+    runtime: std::io::Result<tokio::runtime::Runtime>,
+) -> Result<tokio::runtime::Runtime, ExitCode> {
+    if !proactive {
+        return Ok(runtime.expect("tokio runtime for MCP"));
+    }
+    runtime.map_err(|error| {
+        fail(
+            emitter,
+            ExitCode::Internal,
+            "mcp_runtime_failed",
+            &error.to_string(),
+        )
+    })
+}
+
 fn build_runtime_with_emitter(
     options: CommonOptions,
     emitter: Option<StreamEmitter>,
+    lifetime: Option<&lifetime::Lifetime>,
 ) -> Result<RuntimeBundle, ExitCode> {
     let EmitterConfig {
         emitter,
@@ -3622,8 +3805,11 @@ fn build_runtime_with_emitter(
                     )
                 })
                 .collect();
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime for MCP");
-        match rt.block_on(chela_rpc::McpRegistry::from_config(&mcp_configs)) {
+        let rt = build_mcp_runtime(lifetime, &emitter)?;
+        match rt.block_on(chela_rpc::McpRegistry::from_config_while(
+            &mcp_configs,
+            || lifetime.is_none_or(lifetime::Lifetime::admit_mcp),
+        )) {
             Ok(registry) => {
                 let n_servers = registry.server_count();
                 mcp_server_count = n_servers;
@@ -4061,6 +4247,9 @@ fn build_runtime_with_emitter(
         );
 
     let cwd_str = cwd.to_string_lossy();
+    if lifetime.and_then(lifetime::Lifetime::checkpoint).is_some() {
+        return Err(ExitCode::Internal);
+    }
     let (mut session_store, resumed_session_store) = select_session_store(
         options.persist,
         options.resume,
@@ -4071,6 +4260,14 @@ fn build_runtime_with_emitter(
         options.proactive,
     )
     .map_err(|m| fail(&emitter, ExitCode::PolicyBlock, "session-select-failed", &m))?;
+    if lifetime.is_some() && session_store.is_none() {
+        return Err(fail(
+            &emitter,
+            ExitCode::Internal,
+            "session-store-unavailable",
+            "proactive one-shot requires a writable session store",
+        ));
+    }
     let mut resumed_completed_count = 0_u32;
     let mut resumed_spend = None;
     let (initial_session, initial_turn) = if let Some(store) = &session_store {
@@ -4232,8 +4429,15 @@ fn build_runtime_with_emitter(
                 })
                 .collect();
         if !memory_mcp_configs.is_empty() {
-            let memory_rt = tokio::runtime::Runtime::new().expect("tokio runtime for memory MCP");
-            match memory_rt.block_on(chela_rpc::McpRegistry::from_config(&memory_mcp_configs)) {
+            let memory_rt = if lifetime.is_some() {
+                build_mcp_runtime(lifetime, &emitter)?
+            } else {
+                tokio::runtime::Runtime::new().expect("tokio runtime for memory MCP")
+            };
+            match memory_rt.block_on(chela_rpc::McpRegistry::from_config_while(
+                &memory_mcp_configs,
+                || lifetime.is_none_or(lifetime::Lifetime::admit_mcp),
+            )) {
                 Ok(registry) => {
                     let n = registry.server_count();
                     eprintln!("[memory] connected to {n} memory server(s)");
@@ -4297,7 +4501,13 @@ fn build_runtime_with_emitter(
     // stream-json mode uses StreamObserver (emits NDJSON to stdout).
     let text_renderer: Option<Arc<Mutex<TextRenderer>>> =
         if options.output_format == OutputFormat::Text {
-            Some(Arc::new(Mutex::new(TextRenderer::new())))
+            let renderer = TextRenderer::new();
+            let renderer = if let Some(life) = lifetime {
+                renderer.with_strict_delivery(Arc::new(life.clone()))
+            } else {
+                renderer
+            };
+            Some(Arc::new(Mutex::new(renderer)))
         } else {
             None
         };
@@ -4525,7 +4735,127 @@ fn write_result_or_fail(
     None
 }
 
-fn run_one_shot(options: OneShotOptions) -> ExitCode {
+fn terminal_for_exit(code: ExitCode) -> Terminal {
+    match code {
+        ExitCode::Clean => Terminal::DONE,
+        ExitCode::TaskFailed => Terminal::TASK_FAILED,
+        ExitCode::PolicyBlock => Terminal::USAGE,
+        ExitCode::Budget => Terminal::BUDGET,
+        ExitCode::Stopped => Terminal::STOP,
+        ExitCode::MaxWall => Terminal::WALL,
+        _ => Terminal::fatal(code, 9).unwrap_or(Terminal::INTERNAL),
+    }
+}
+
+fn published_exit(reply: Reply) -> ExitCode {
+    let terminal = match reply {
+        Reply::Committed { code, .. } | Reply::Final(code) | Reply::Forced(code) => code,
+        _ => unreachable!("only the one-shot owner finalizes"),
+    };
+    match terminal.code() {
+        0 => ExitCode::Clean,
+        1 => ExitCode::TaskFailed,
+        2 => ExitCode::PolicyBlock,
+        3 => ExitCode::ProviderAuth,
+        4 => ExitCode::ContextExhausted,
+        5 => ExitCode::Migrated,
+        6 => ExitCode::Budget,
+        7 => ExitCode::Blocked,
+        8 => ExitCode::Stopped,
+        9 => ExitCode::MaxWall,
+        _ => ExitCode::Internal,
+    }
+}
+
+fn strict_one_shot_emitter(format: OutputFormat, life: &lifetime::Lifetime) -> StreamEmitter {
+    let emitter = build_emitter(format).emitter;
+    // Built here directly as stdout or log-only, never as a spool or held emitter.
+    match emitter.clone().with_strict_delivery(Arc::new(life.clone())) {
+        Ok(strict) => strict,
+        Err(error) => {
+            life.latch(Terminal::DELIVERY_FAILED);
+            stderr_line("strict delivery", &error.to_string());
+            emitter
+        }
+    }
+}
+
+fn finish_one_shot(
+    life: &lifetime::Lifetime,
+    emitter: &StreamEmitter,
+    candidate: Terminal,
+    format: OutputFormat,
+    detail: Option<&str>,
+    teardown: impl FnOnce(),
+) -> ExitCode {
+    published_exit(life.finish(
+        emitter,
+        candidate,
+        (
+            None,
+            Event::ProcessEnd {
+                tasks_completed: 0,
+                total_cost_usd: None,
+                duration_secs: 0.0,
+                exit_code: 0,
+                reason: None,
+                usage: None,
+            },
+            detail,
+        ),
+        format == OutputFormat::Text,
+        |_| {
+            teardown();
+            Ok(())
+        },
+        diagnose_one_shot,
+    ))
+}
+
+fn diagnose_one_shot(kind: &str, error: &std::io::Error) {
+    stderr_line(kind, &error.to_string());
+}
+
+/// P-FINALIZE-NO-PANIC (A6.32): `eprintln!` panics when stderr is broken, so every
+/// proactive diagnostic writes through here and ignores the result.
+fn stderr_line(kind: &str, detail: &str) {
+    let _ = writeln!(std::io::stderr(), "{}", stderr_error_line(kind, detail));
+}
+
+/// P-ONE-SHOT-PANIC-BOUNDARY (A6.33, A6.34): `main`'s boundary covers this whole call.
+/// The emitter is built into `recovery` (`build_emitter` can panic on its stderr warning);
+/// once built, a later panic finishes through that same emitter.
+fn run_one_shot_bounded(options: OneShotOptions, recovery: &Recovery) -> ExitCode {
+    let Some((life, _)) = recovery.armed.get() else {
+        return run_one_shot_with_lifetime(options, None, None);
+    };
+    let format = options.output_format;
+    let emitter = recovery
+        .emitter
+        .get_or_init(|| strict_one_shot_emitter(format, life));
+    run_one_shot_with_lifetime(options, Some(life), Some(emitter.clone()))
+}
+
+/// A6.33: the emitter for a panic while the strict one was being built. It reads no
+/// event-log config, so the terminal goes to stdout (stream-json) or nowhere but stderr.
+fn fallback_one_shot_emitter(format: OutputFormat) -> StreamEmitter {
+    let (agent_id, _) = chela_kernel::agent_config();
+    match format {
+        OutputFormat::Text => StreamEmitter::log_only(None, &agent_id),
+        OutputFormat::StreamJson => StreamEmitter::stdout(&agent_id),
+    }
+}
+
+fn run_one_shot_with_lifetime(
+    options: OneShotOptions,
+    lifetime: Option<&lifetime::Lifetime>,
+    lifetime_emitter: Option<StreamEmitter>,
+) -> ExitCode {
+    if let (Some(life), Some(emitter)) = (lifetime, &lifetime_emitter) {
+        if let Some(end) = life.checkpoint() {
+            return finish_one_shot(life, emitter, end, options.output_format, None, || ());
+        }
+    }
     let process_start_for_result = std::time::Instant::now();
     let output_format = options.output_format;
     let result_path = options.result_path.clone();
@@ -4545,7 +4875,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         None
     };
 
-    let bundle = match build_runtime(CommonOptions {
+    let common = CommonOptions {
         model: options.model,
         model_registry_path: options.model_registry_path,
         registry: options.registry,
@@ -4561,7 +4891,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         resume: false,
         continue_session: false,
         sessions: false,
-        persist: validated_result_path.is_some(),
+        persist: validated_result_path.is_some() || lifetime.is_some(),
         profile: options.profile,
         mcp_allowlist: options.mcp_allowlist,
         recall_server: options.recall_server,
@@ -4572,13 +4902,28 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         session_dir: None,
         detach: false,
         approval_channel: false,
-        proactive: false,
+        proactive: lifetime.is_some(),
         proactive_limits: chela_tools::budget::Limits::default(),
         proactive_raise_limits: false,
         unattended_idle_min: None,
-    }) {
+    };
+    let bundle = match build_runtime_with_emitter(common, lifetime_emitter.clone(), lifetime) {
         Ok(b) => b,
         Err(code) => {
+            if let (Some(life), Some(emitter)) = (lifetime, &lifetime_emitter) {
+                let terminal = terminal_for_exit(code);
+                if terminal != Terminal::DONE && terminal != Terminal::TASK_FAILED {
+                    life.latch(terminal);
+                }
+                let detail = chela_transport::last_fatal_error();
+                if output_format == OutputFormat::Text {
+                    if let Some(detail) = &detail {
+                        stderr_line("startup", detail);
+                    }
+                }
+                let detail = detail.as_deref();
+                return finish_one_shot(life, emitter, terminal, output_format, detail, || ());
+            }
             // chela#626: a text-mode startup failure names its cause on stderr — first, so a
             // failed result write below cannot skip it.
             let code = chela_transport::startup_failed(code, output_format == OutputFormat::Text);
@@ -4635,6 +4980,18 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         unattended: _,
     } = bundle;
     let skill_count = skill_summaries.len();
+    if let Some(life) = lifetime {
+        if let Some(end) = life.checkpoint() {
+            return finish_one_shot(life, &emitter, end, output_format, None, move || {
+                drop(runtime);
+                drop(text_renderer);
+                drop(_mcp_runtime_guard);
+            });
+        }
+        chela_kernel::interrupt::install_session_token(&life.token);
+        runtime.with_interrupt_token(life.token.clone());
+        runtime.enable_goal_check();
+    }
 
     // chela#412: seed from a prior session when --continue <id> is given.
     // Uses load_for_continue directly (not seed_from_prior) because
@@ -4763,6 +5120,28 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         }
     }
 
+    let goal_baseline = lifetime.map(|_| {
+        let cwd = std::env::current_dir()
+            .map_err(|error| stderr_line("goal", &format!("goal base cwd unknown: {error}")))
+            .ok();
+        let head = proactive::head_for_goal(cwd.as_deref());
+        runtime.set_one_shot_goal_base(head.clone());
+        (
+            head,
+            runtime.goal_state() == Some(&chela_kernel::wake::GoalState::Done),
+            cwd,
+        )
+    });
+    if let Some(life) = lifetime {
+        if let Some(end) = life.checkpoint() {
+            return finish_one_shot(life, &emitter, end, output_format, None, move || {
+                drop(runtime);
+                drop(text_renderer);
+                drop(_mcp_runtime_guard);
+            });
+        }
+    }
+
     let process_start = std::time::Instant::now();
     // Process-level lifecycle: once per chela process (chela#280).
     emitter.emit_lossy(&Event::ProcessStart {
@@ -4788,16 +5167,161 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         wake_source: None,
     });
 
-    let outcome = {
-        // chela#282: a panicking run_turn must still close both lifecycle
-        // levels before the panic continues out of the process.
-        // chela#366: the heartbeat guard lives INSIDE the closure so its Drop
-        // joins the heartbeat thread before the panic path emits the close
-        // events — the same no-heartbeat-after-turn_end guarantee the normal
-        // path has. Outside the closure the guard would only drop during the
-        // unwind, leaving a window where a heartbeat lands after process_end.
-        // Text mode: no heartbeat (TextRenderer has its own spinner).
-        let panic_cb = make_panic_delegation_callback(&runtime);
+    // chela#282: a panicking run_turn must still close both lifecycle
+    // levels before the panic continues out of the process.
+    let panic_cb = make_panic_delegation_callback(&runtime);
+    let outcome = if let Some(life) = lifetime {
+        let turn_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // chela#366: the heartbeat guard lives INSIDE the closure so its Drop
+            // joins the heartbeat thread before the panic path emits the close
+            // events — the same no-heartbeat-after-turn_end guarantee the normal
+            // path has. Outside the closure the guard would only drop during the
+            // unwind, leaving a window where a heartbeat lands after process_end.
+            // Text mode: no heartbeat (TextRenderer has its own spinner).
+            let _heartbeat = text_renderer
+                .is_none()
+                .then(|| emitter.start_heartbeat(context_gauge.clone()));
+            runtime.run_turn(options.prompt)
+        }));
+        let (code, detail, completed) = match turn_result {
+            Ok(outcome) => {
+                let code = match &outcome {
+                    Ok(summary) => exit_code_for_completed_turn(summary.ended),
+                    Err(error) => exit_outcome_for_turn_error(error).0,
+                };
+                let terminal = terminal_for_exit(code);
+                if !matches!(terminal, Terminal::DONE | Terminal::TASK_FAILED) {
+                    life.latch(terminal);
+                }
+                let _ = life.checkpoint();
+                send_pending_delegation_callback(&mut runtime, &outcome);
+                let (usage, cost_usd) = usage_ledger.end_turn();
+                match outcome {
+                    Ok(summary) => {
+                        let reason = stop_reason_for(&summary);
+                        if let Some(renderer) = &text_renderer {
+                            lock_renderer(renderer).render_turn_end(
+                                reason,
+                                cost_usd,
+                                usage.as_ref(),
+                                summary.context_exhausted,
+                                summary.iterations,
+                            );
+                        }
+                        emitter.emit_lossy(&Event::TurnEnd {
+                            stop_reason: reason.into(),
+                            cost_usd,
+                            context_exhausted: summary.context_exhausted,
+                            usage,
+                        });
+                        (
+                            terminal,
+                            None,
+                            code == ExitCode::Clean && summary.ended != TurnEnd::Interrupted,
+                        )
+                    }
+                    Err(error) => {
+                        let detail = error.to_string();
+                        fail_aware(
+                            &emitter,
+                            text_renderer.as_ref(),
+                            output_format,
+                            code,
+                            exit_outcome_for_turn_error(&error).1,
+                            &detail,
+                            (usage, cost_usd),
+                        );
+                        (terminal, Some(detail), false)
+                    }
+                }
+            }
+            Err(payload) => {
+                life.latch(Terminal::DELIVERY_FAILED);
+                // A6.32 M3: the payload is the detail; finish sanitizes it.
+                let text = lifetime::panic_text(&*payload);
+                let detail = format!("panic during task turn: {text}");
+                emitter.fail_closed_lost_event();
+                let (usage, cost_usd) = usage_ledger.end_turn();
+                emitter.emit_lossy(&Event::TurnEnd {
+                    stop_reason: "panic".into(),
+                    cost_usd,
+                    context_exhausted: false,
+                    usage,
+                });
+                if let Some(callback) = panic_cb {
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback))
+                    {
+                        let text = lifetime::panic_text(&*payload);
+                        stderr_line("delegation-callback", &format!("panicked: {text}"));
+                    }
+                }
+                (Terminal::DELIVERY_FAILED, Some(detail), false)
+            }
+        };
+        let (code, detail) = if life.checkpoint().is_none() && completed {
+            let goal = runtime
+                .session_store()
+                .map(|store| store.load_goal())
+                .transpose();
+            match goal {
+                Err(error) => {
+                    // A6.33: a goal-store read error is internal, not a delivery failure.
+                    life.latch(Terminal::INTERNAL);
+                    let detail = format!("goal-probe-failed: {error}");
+                    stderr_line("goal", &detail);
+                    (Terminal::INTERNAL, Some(detail))
+                }
+                Ok(_) => {
+                    if let Some((head, was_done, cwd)) = goal_baseline {
+                        if let Some(event) = proactive::after_turn(
+                            &mut runtime,
+                            head.as_deref(),
+                            was_done,
+                            false,
+                            cwd.as_deref(),
+                        ) {
+                            emitter.emit_lossy(&event);
+                        }
+                    }
+                    (code, detail)
+                }
+            }
+        } else {
+            (code, detail)
+        };
+        let (usage, cost_usd) = usage_ledger.end_task();
+        let task = Event::TaskEnd {
+            task_number: 1,
+            turns: u32::from(completed),
+            cost_usd,
+            duration_secs: task_start.elapsed().as_secs_f64(),
+            exit_reason: None,
+            usage,
+        };
+        let (usage, total_cost_usd) = usage_ledger.process();
+        let end = Event::ProcessEnd {
+            tasks_completed: u32::from(completed),
+            total_cost_usd,
+            duration_secs: process_start.elapsed().as_secs_f64(),
+            exit_code: 0,
+            reason: None,
+            usage,
+        };
+        return published_exit(life.finish(
+            &emitter,
+            code,
+            (Some(task), end, detail.as_deref()),
+            output_format == OutputFormat::Text,
+            |_| {
+                drop(runtime);
+                drop(text_renderer);
+                drop(_mcp_runtime_guard);
+                Ok(())
+            },
+            diagnose_one_shot,
+        ));
+    } else {
         run_turn_catching_panic(
             &emitter,
             1,
@@ -4807,11 +5331,9 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             &process_start,
             panic_cb,
             || {
-                let _heartbeat = if text_renderer.is_none() {
-                    Some(emitter.start_heartbeat(context_gauge.clone()))
-                } else {
-                    None
-                };
+                let _heartbeat = text_renderer
+                    .is_none()
+                    .then(|| emitter.start_heartbeat(context_gauge.clone()));
                 runtime.run_turn(options.prompt)
             },
         )
@@ -7704,6 +8226,12 @@ fn build_emitter(format: OutputFormat) -> EmitterConfig {
 
 #[cfg(test)]
 mod tests {
+    impl super::Cli {
+        fn parse(args: &[String]) -> Result<Self, String> {
+            Self::parse_with_arm(args, &mut None, |_, _| Ok(()))
+        }
+    }
+
     // chela#877: the early-error stderr fallback renders a hostile provider
     // body as inert text on one line, like `TextRenderer::render_error`.
     #[test]
@@ -8749,10 +9277,18 @@ mod tests {
         let prod = SRC.split("#[cfg(test)]").next().expect("test mod exists");
         let bytes = prod.as_bytes();
         let mut sites = 0usize;
-        let needle = "run_turn_catching_panic(";
+        let legacy = "run_turn_catching_panic(";
+        let proactive = "let turn_result = std::panic::catch_unwind(";
         let mut cursor = 0usize;
-        while let Some(rel) = prod[cursor..].find(needle) {
-            let start = cursor + rel;
+        while let Some((start, needle)) = [legacy, proactive]
+            .into_iter()
+            .filter_map(|needle| {
+                prod[cursor..]
+                    .find(needle)
+                    .map(|rel| (cursor + rel, needle))
+            })
+            .min_by_key(|(start, _)| *start)
+        {
             let line_start = prod[..start].rfind('\n').map_or(0, |i| i + 1);
             let line = &prod[line_start..start];
             if line.trim_start().starts_with("fn ") || line.trim_start().starts_with("///") {
@@ -8782,7 +9318,109 @@ mod tests {
             sites += 1;
             cursor = call_end + 1;
         }
-        assert_eq!(sites, 4, "expected the 4 production wrapper call sites");
+        assert_eq!(
+            sites, 5,
+            "expected four legacy sites and one proactive site"
+        );
+    }
+
+    /// A6.32 boundary 4 (M2): every runtime/renderer/MCP-guard drop in the proactive one-shot
+    /// sits inside the teardown argument of a finish call, so none runs before Claim.
+    #[test]
+    fn one_shot_drops_run_inside_the_guarded_teardown() {
+        const SRC: &str = include_str!("main.rs");
+        let start = SRC
+            .find("\nfn run_one_shot_with_lifetime(")
+            .expect("fn exists");
+        let body = &SRC[start..start + SRC[start..].find("\n}\n").expect("fn end")];
+        let calls: Vec<(usize, usize)> = ["finish_one_shot(", "life.finish("]
+            .iter()
+            .flat_map(|needle| body.match_indices(needle).map(|(at, n)| at + n.len() - 1))
+            .map(|open| {
+                let close = matching_delimiter(body.as_bytes(), open, b'(', b')').unwrap();
+                (open, close)
+            })
+            .collect();
+        let drops: Vec<usize> = body.match_indices("drop(").map(|(at, _)| at).collect();
+        assert_eq!(drops.len(), 9, "three teardowns of three drops each");
+        for at in drops {
+            assert!(
+                calls.iter().any(|&(open, close)| open < at && at < close),
+                "drop outside a finish teardown: {}",
+                &body[at..at + 40]
+            );
+        }
+    }
+
+    /// A6.34 boundary 2: `main` enters the one panic boundary before parse, so no path in
+    /// `main` holds an armed lifetime outside it. Arming, parsing and every dispatch arm run
+    /// in `run_cli`, which only the boundary's body calls; no second boundary is nested.
+    #[test]
+    fn main_owns_the_one_shot_panic_boundary() {
+        const SRC: &str = include_str!("main.rs");
+        let prod = &SRC[..SRC
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("tests module")];
+        let fn_body = |name: &str| {
+            let start = prod.find(name).expect("fn exists");
+            &prod[start..start + prod[start..].find("\n}\n").expect("fn end")]
+        };
+        let main = fn_body("\nfn main() -> ProcessExitCode {");
+        let call = main
+            .find("lifetime::Lifetime::panic_boundary(")
+            .expect("main calls the boundary");
+        let open = call + main[call..].find('(').unwrap();
+        let close = matching_delimiter(main.as_bytes(), open, b'(', b')').unwrap();
+        let (inside, outside) = (&main[open..close], [&main[..call], &main[close..]].concat());
+        assert!(inside.contains("|| run_cli(&args, &recovery)"));
+        for needle in ["life", "recovery.", "parse_with_arm", "Cli::"] {
+            assert!(
+                !outside.contains(needle),
+                "`{needle}` outside main's boundary"
+            );
+        }
+        assert_eq!(prod.matches("panic_boundary(").count(), 1, "one boundary");
+        let run_cli = fn_body("\nfn run_cli(");
+        for (needle, uses) in [
+            ("run_cli(", 2),
+            ("parse_with_arm(", 2),
+            ("Lifetime::arm(", 1),
+        ] {
+            assert_eq!(prod.matches(needle).count(), uses, "{needle}");
+            assert!(
+                run_cli.contains(needle) || inside.contains(needle),
+                "{needle}"
+            );
+        }
+        assert!(!run_cli.contains("catch_unwind") && !main.contains("catch_unwind"));
+    }
+
+    /// A6.32 boundary 5 (M1): a proactive tokio-runtime failure is a startup failure. It
+    /// records no delivery failure (no DELIVERY_FAILED latch), returns Internal, which
+    /// publishes INTERNAL, and leaves its cause as the detail.
+    #[test]
+    fn proactive_mcp_runtime_failure_is_internal_with_detail() {
+        use std::sync::{atomic::Ordering::Relaxed, Arc};
+        struct Recorder(std::sync::atomic::AtomicUsize);
+        impl chela_transport::FailureRecorder for Recorder {
+            fn record(&self, _: chela_transport::DeliveryFailure) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+        let recorder = Arc::new(Recorder(Default::default()));
+        let events = Arc::new(EventRecorder::new());
+        let emitter =
+            chela_transport::StreamEmitter::new(Box::new(WriteInto(events.clone())), "test")
+                .with_strict_delivery(recorder.clone())
+                .unwrap();
+        let error = std::io::Error::other("no worker threads");
+        let code = super::mcp_runtime_or_fail(true, &emitter, Err(error)).unwrap_err();
+        assert_eq!(code, ExitCode::Internal);
+        assert_eq!(super::terminal_for_exit(code), super::Terminal::INTERNAL);
+        assert_eq!(recorder.0.load(Relaxed), 0);
+        let error = events.events().find(|e| e["type"] == "error").unwrap();
+        assert_eq!(error["code"], "mcp_runtime_failed");
+        assert_eq!(error["message"], "no worker threads");
     }
 
     fn matching_delimiter(src: &[u8], open: usize, left: u8, right: u8) -> Option<usize> {
@@ -8863,7 +9501,9 @@ mod tests {
             if t.starts_with("fn run_turn_catching_panic") || t.starts_with("///") {
                 continue; // definition + doc comments, not call sites
             }
-            if line.contains("run_turn_catching_panic(") {
+            if line.contains("run_turn_catching_panic(")
+                || line.contains("let turn_result = std::panic::catch_unwind(")
+            {
                 wrapped += 1;
             }
             if line.contains(".run_turn") {
@@ -10396,8 +11036,11 @@ truncated-stream gap"
         assert!(matches!(&parsed, Ok(Cli::Interactive(o)) if o.proactive));
         let parsed = Cli::parse(&args(&["--interactive"]));
         assert!(matches!(&parsed, Ok(Cli::Interactive(o)) if !o.proactive));
+        assert!(matches!(
+            Cli::parse(&args(&["--proactive", "-p", "x"])),
+            Err(message) if message.contains("requires --proactive-max-wall")
+        ));
         for argv in [
-            &["--proactive", "-p", "x"][..],
             &[
                 "--interactive",
                 "--proactive",

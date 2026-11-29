@@ -1305,7 +1305,8 @@ impl TextRenderer {
                 if let Some(recorder) = &self.strict {
                     recorder.record(DeliveryFailure::SpinnerCleanup);
                 }
-                eprintln!("chela: spinner thread panicked");
+                // A6.33: also runs from Drop during an unwind, where a second panic aborts.
+                let _ = writeln!(io::stderr(), "chela: spinner thread panicked");
                 if self.strict.is_none() {
                     self.delivery_failed.store(true, Ordering::Relaxed);
                 }
@@ -2383,6 +2384,37 @@ mod status_line_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A6.33 boundary 4: a one-shot teardown drops the renderer while a panic unwinds. If
+    /// the spinner thread had panicked and stderr is closed, `stop_spinner` in Drop must not
+    /// panic again (a second panic during an unwind aborts the process). A child process
+    /// runs with its stderr pipe closed, so the result is deterministic.
+    #[test]
+    fn spinner_drop_during_unwind_with_closed_stderr_does_not_abort() {
+        const CHILD: &str = "CHELA_TEST_SPINNER_DROP_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut renderer = TextRenderer::new();
+            renderer.spinner_handle = Some(thread::spawn(|| panic!("spinner")));
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _renderer = renderer;
+                panic!("teardown");
+            }));
+            assert!(unwound.is_err());
+            return;
+        }
+        // The read end is closed before the child starts: its first stderr write gets EPIPE.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let name = "text::tests::spinner_drop_during_unwind_with_closed_stderr_does_not_abort";
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(writer)
+            .status()
+            .unwrap();
+        assert!(status.success(), "child aborted or failed: {status:?}");
+    }
 
     // ---- chela#517 tests ----
 

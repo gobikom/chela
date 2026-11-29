@@ -24,6 +24,7 @@ impl Terminal {
     pub const WRITE_FAILED: Self = Self::new(10, 6);
     pub const TASK_FAILED: Self = Self::new(1, 7);
     pub const USAGE: Self = Self::new(2, 8);
+    pub const INTERNAL: Self = Self::new(10, 10);
 
     const fn new(code: u16, reason: u16) -> Self {
         Self(code | (reason << 4))

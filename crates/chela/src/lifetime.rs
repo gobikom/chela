@@ -108,8 +108,6 @@ impl Lifetime {
         reply
     }
 
-    // CLI caller lands in 6a.2b.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn latch(&self, terminal: Terminal) {
         let _ = self.observe(Op::Observe(terminal));
     }
@@ -133,6 +131,24 @@ impl Lifetime {
 
     pub fn admit_mcp(&self) -> bool {
         self.checkpoint().is_none()
+    }
+
+    /// P-ONE-SHOT-PANIC-BOUNDARY (A6.33, A6.34): runs `body`. A panic that escapes it
+    /// after `armed` has a lifetime latches INTERNAL, then `finish` runs once with that
+    /// lifetime and the panic text as detail. Before arm, the panic resumes unchanged.
+    pub fn panic_boundary<'a, C, R>(
+        armed: impl FnOnce() -> Option<(&'a Self, C)>,
+        body: impl FnOnce() -> R,
+        finish: impl FnOnce(&'a Self, C, Terminal, &str) -> R,
+    ) -> R {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or_else(|payload| {
+            let Some((life, context)) = armed() else {
+                std::panic::resume_unwind(payload)
+            };
+            let detail = format!("panic during one-shot: {}", panic_text(&*payload));
+            life.latch(Terminal::INTERNAL);
+            finish(life, context, Terminal::INTERNAL, &detail)
+        })
     }
 
     fn commit_publication(
@@ -161,7 +177,15 @@ impl Lifetime {
             reply => return reply,
         }
         emitter.seal();
-        if let Err(error) = teardown(self) {
+        // P-FINALIZE-NO-PANIC (A6.32): after Claim, a panic in teardown, delivery or a
+        // diagnostic must not escape before published_exit.
+        let diagnose = |kind: &str, error: &io::Error| {
+            let _ = guarded("diagnostic", || {
+                diagnose(kind, error);
+                Ok(())
+            });
+        };
+        if let Err(error) = guarded("teardown", || teardown(self)) {
             self.record(DeliveryFailure::SpinnerCleanup);
             diagnose("teardown-failed", &error);
         }
@@ -207,15 +231,21 @@ impl Lifetime {
             )
         });
         let mut reply = admitted;
-        if let Err(error) = emitter.emit_terminal(task.as_ref(), &end, line.as_deref(), || {
-            reply = self.commit_publication((reason, detail), || self.outcome.apply(Op::Commit));
-            if matches!(reply, Reply::Committed { .. }) {
-                CommitDecision::Tee
-            } else {
-                CommitDecision::NoTee
+        let emitted = guarded("terminal delivery", || {
+            emitter.emit_terminal(task.as_ref(), &end, line.as_deref(), || {
+                reply =
+                    self.commit_publication((reason, detail), || self.outcome.apply(Op::Commit));
+                if matches!(reply, Reply::Committed { .. }) {
+                    CommitDecision::Tee
+                } else {
+                    CommitDecision::NoTee
+                }
+            })
+        });
+        if let Err(error) = emitted {
+            if matches!(reply, Reply::Admitted(_)) {
+                reply = self.outcome.apply(Op::Fail);
             }
-        }) {
-            reply = self.outcome.apply(Op::Fail);
             diagnose("terminal-write-failed", &error);
         }
         reply
@@ -231,6 +261,23 @@ impl FailureRecorder for Lifetime {
         );
         self.token.cancel();
     }
+}
+
+/// The text of a caught panic payload (A6.32 M3).
+pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+}
+
+/// Runs `f`, turning a panic into an error that names `what` and the payload.
+fn guarded<T>(what: &str, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|payload| {
+        let text = panic_text(&*payload);
+        Err(io::Error::other(format!("panic during {what}: {text}")))
+    })
 }
 
 #[cfg(test)]
