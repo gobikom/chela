@@ -2893,6 +2893,25 @@ fn policy_base_chain(
     chain.push_boxed(selected)
 }
 
+fn spawn_approval_tools(
+    enabled: &std::collections::BTreeSet<String>,
+    profile: Option<&str>,
+    tiers: chela_policy::TierPolicy,
+    selected: Box<dyn PolicyEngine>,
+) -> std::collections::BTreeSet<String> {
+    let chain = policy_base_chain(profile, tiers, selected);
+    enabled
+        .iter()
+        .filter(|tool| {
+            !matches!(
+                chain.check(tool, &serde_json::Value::Null, None),
+                chela_policy::PolicyDecision::Allow
+            )
+        })
+        .cloned()
+        .collect()
+}
+
 /// chela#858: decide which executor carries the MCP registry and whether an
 /// agent/ bridge is built. EVERY agent/ model gets a bridge — with or without
 /// MCP — so none of its tool calls can run outside the policy chain. Returns
@@ -3249,10 +3268,35 @@ fn subagent_system_prompt(
 fn subagent_event_sink(
     emitter: StreamEmitter,
     hub: Option<Arc<chela_kernel::wake::WakeHub>>,
-) -> std::sync::Arc<dyn Fn(chela_tools::subagent::SubagentNote) + Send + Sync> {
+) -> chela_tools::subagent::NoteSink {
     use chela_tools::subagent::SubagentNote;
-    std::sync::Arc::new(move |note| {
-        emitter.emit_lossy(&match note {
+    Arc::new(move |note| {
+        let required = matches!(&note, SubagentNote::Decision { .. });
+        let event = match note {
+            SubagentNote::Decision {
+                attempt_id,
+                source,
+                decision,
+            } => {
+                use chela_tools::spawn_gate::{Chosen, Down};
+                Event::SpawnDecision {
+                    attempt_id,
+                    source: source.into(),
+                    reason: decision.reason.into(),
+                    chosen: match decision.chosen {
+                        Chosen::Subagent => "subagent",
+                        Chosen::Fork => "fork",
+                    }
+                    .into(),
+                    downgraded_to: match decision.downgraded_to {
+                        Down::None => "none",
+                        Down::Subagent => "subagent",
+                        Down::Proposal => "proposal",
+                        Down::Refused => "refused",
+                    }
+                    .into(),
+                }
+            }
             SubagentNote::BudgetCharge {
                 call_id,
                 kind,
@@ -3291,7 +3335,15 @@ fn subagent_event_sink(
                 cost_usd,
                 child_log,
             },
-        });
+        };
+        if required {
+            emitter.emit_required(&event).map_err(|error| {
+                chela_kernel::ToolError::new(format!("spawn decision delivery failed: {error}"))
+            })
+        } else {
+            emitter.emit_lossy(&event);
+            Ok(())
+        }
     })
 }
 
@@ -4064,6 +4116,21 @@ fn build_runtime_with_emitter(
                     logs_dir: None,
                     cancel: None,
                     on_note: Some(subagent_event_sink(emitter.clone(), wake_hub.clone())),
+                    approval_tools: spawn_approval_tools(
+                        &allowed,
+                        options.profile.as_deref(),
+                        chela_policy::TierPolicy::new(
+                            config.tool_tiers().clone(),
+                            config.default_tier(),
+                        ),
+                        match policy_choice {
+                            PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
+                            PolicyChoice::Headless => Box::new(HeadlessPolicy),
+                        },
+                    ),
+                    attendance: unattended
+                        .as_ref()
+                        .map(proposals::Unattended::spawn_attendance),
                     background: Arc::clone(background),
                     budget: budget.clone(),
                 }),
@@ -8521,6 +8588,47 @@ mod tests {
             super::select_agent_bridge(None, false, ChelaToolExecutor::new, make);
         assert!(bridge.is_none(), "a non-agent model never gets a bridge");
         assert!(guard.is_none());
+    }
+
+    fn spawn_tier_case(profile: Option<&str>, tool: &str, tiers: chela_policy::TierPolicy) {
+        let enabled = [tool.to_owned()].into_iter().collect();
+        assert_eq!(
+            super::spawn_approval_tools(&enabled, profile, tiers, Box::new(super::AllowAllPolicy)),
+            enabled
+        );
+    }
+
+    #[test]
+    fn t_a2_default_tier_counts() {
+        spawn_tier_case(
+            None,
+            "read_file",
+            chela_policy::TierPolicy::new(
+                Default::default(),
+                chela_policy::ToolTier::RequireApproval,
+            ),
+        );
+    }
+
+    #[test]
+    fn t_a2_bash_alias_counts() {
+        spawn_tier_case(
+            None,
+            "monitor_start",
+            chela_policy::TierPolicy::new(
+                [("bash".into(), chela_policy::ToolTier::RequireApproval)].into(),
+                chela_policy::ToolTier::AutoAllow,
+            ),
+        );
+    }
+
+    #[test]
+    fn t_a2_profile_tier_counts() {
+        spawn_tier_case(
+            Some("review"),
+            "bash",
+            chela_policy::TierPolicy::new(Default::default(), chela_policy::ToolTier::AutoAllow),
+        );
     }
 
     #[test]

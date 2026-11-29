@@ -46,6 +46,8 @@ fn a_session_token_installed_after_the_context_was_built_still_kills_the_subagen
         on_note: None,
         background: Default::default(),
         budget: None,
+        approval_tools: Default::default(),
+        attendance: None,
     };
     let token = CancellationToken::new();
     assert!(

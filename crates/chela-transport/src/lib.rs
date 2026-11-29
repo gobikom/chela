@@ -417,6 +417,13 @@ pub enum Event {
         parent_call_id: Option<String>,
     },
     /// chela#750: the `agent` tool started a subagent process.
+    SpawnDecision {
+        attempt_id: String,
+        source: String,
+        chosen: String,
+        reason: String,
+        downgraded_to: String,
+    },
     SubagentStart {
         call_id: String,
         subagent_type: String,
@@ -648,6 +655,7 @@ impl Event {
             Self::Compact { .. } => "compact",
             Self::CompactNotice { .. } => "compact_notice",
             Self::ProcessStart { .. } => "process_start",
+            Self::SpawnDecision { .. } => "spawn_decision",
             Self::SubagentStart { .. } => "subagent_start",
             Self::SubagentEnd { .. } => "subagent_end",
             Self::ProcessEnd { .. } => "process_end",
@@ -979,6 +987,7 @@ impl StreamEmitter {
                 }
             }
         });
+        let log_failed = path.is_some() && log_file.is_none();
         Self {
             inner: Arc::new(Mutex::new(EmitterInner {
                 stdout: Box::new(io::sink()),
@@ -991,7 +1000,7 @@ impl StreamEmitter {
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            log_failed: Arc::new(AtomicBool::new(false)),
+            log_failed: Arc::new(AtomicBool::new(log_failed)),
             strict: Arc::default(),
         }
     }
@@ -1010,7 +1019,9 @@ impl StreamEmitter {
                 "chela: could not open event log {}: {error}; continuing with stdout only",
                 path.display()
             );
-            Self::stdout(agent_id)
+            let fallback = Self::stdout(agent_id);
+            fallback.log_failed.store(true, Ordering::Relaxed);
+            fallback
         })
     }
 
@@ -1116,6 +1127,18 @@ impl StreamEmitter {
     /// with stdout) but its errors are swallowed to stderr rather than returned — see
     /// [`Self::with_log_file`].
     pub fn emit(&self, event: &Event) -> io::Result<()> {
+        self.emit_inner(event, false)
+    }
+
+    /// Deliver an admission decision to every configured event sink.
+    ///
+    /// # Errors
+    /// A failed write or flush (including a tripped log breaker), or a held or sealed stream.
+    pub fn emit_required(&self, event: &Event) -> io::Result<()> {
+        self.emit_inner(event, true)
+    }
+
+    fn emit_inner(&self, event: &Event, required: bool) -> io::Result<()> {
         let recorder = {
             let strict = self.lock_strict();
             if strict.sealed {
@@ -1130,7 +1153,10 @@ impl StreamEmitter {
                     .encode(&mut inner, event)
                     .map_err(|e| (DeliveryFailure::Write, e))?;
                 Self::strict_write(&mut inner.stdout, line.as_bytes())?;
-                self.tee(&mut inner, &line, event);
+                let log = self.tee(&mut inner, &line, event);
+                if required {
+                    log.map_err(|e| (DeliveryFailure::Write, e))?;
+                }
                 Ok(())
             })()
             .map_err(|(kind, error)| {
@@ -1163,6 +1189,9 @@ impl StreamEmitter {
         // ends it; that one is written first and the queue after it.
         if let Some(held) = inner.held.as_mut() {
             if !matches!(event, Event::ProcessStart { .. }) {
+                if required {
+                    return Err(io::Error::other("required event stream is held"));
+                }
                 held.push(event.clone());
                 return Ok(());
             }
@@ -1172,9 +1201,9 @@ impl StreamEmitter {
         // each one at once); the FIRST error is returned, so the caller's
         // delivery_failed / spool_failed reflect the whole flush.
         let held = inner.held.take();
-        let mut result = self.write_locked(&mut inner, event);
+        let mut result = self.write_locked(&mut inner, event, required);
         for queued in held.unwrap_or_default() {
-            let written = self.write_locked(&mut inner, &queued);
+            let written = self.write_locked(&mut inner, &queued, false);
             if result.is_ok() {
                 result = written;
             }
@@ -1197,7 +1226,12 @@ impl StreamEmitter {
 
     /// One event under the already-held emitter lock: assign its seq and write it
     /// to the spool, or to stdout and the log file.
-    fn write_locked(&self, inner: &mut EmitterInner, event: &Event) -> io::Result<()> {
+    fn write_locked(
+        &self,
+        inner: &mut EmitterInner,
+        event: &Event,
+        required: bool,
+    ) -> io::Result<()> {
         if self.spool_failed.load(Ordering::SeqCst) {
             return Err(io::Error::other(
                 "event spool failed earlier; session is fail-closed",
@@ -1235,8 +1269,12 @@ impl StreamEmitter {
             .write_all(line.as_bytes())
             .and_then(|()| inner.stdout.flush());
 
-        self.tee(inner, &line, event);
-        stdout_result
+        let log = self.tee(inner, &line, event);
+        if required {
+            stdout_result.and(log)
+        } else {
+            stdout_result
+        }
     }
 
     fn encode(&self, inner: &mut EmitterInner, event: &Event) -> io::Result<String> {
@@ -1290,36 +1328,27 @@ impl StreamEmitter {
         if commit() == CommitDecision::Tee {
             let mut inner = self.lock_strict_inner(None);
             for (event, line) in events.zip(lines) {
-                self.tee(&mut inner, &line, event);
+                let _ = self.tee(&mut inner, &line, event);
             }
         }
         Ok(())
     }
 
-    fn tee(&self, inner: &mut EmitterInner, line: &str, event: &Event) {
+    fn tee(&self, inner: &mut EmitterInner, line: &str, event: &Event) -> io::Result<()> {
+        if self.log_failed.load(Ordering::Relaxed) {
+            return Err(io::Error::other("configured event log is disabled"));
+        }
         if let Some(log_file) = inner.log_file.as_mut() {
-            // Circuit breaker (chela#181 review, PR #184): once a log write has failed
-            // once, stop even TRYING for the rest of the session — a run with thousands of
-            // events must not print thousands of identical stderr lines for a disk that is
-            // never coming back.
-            if !self.log_failed.load(Ordering::Relaxed) {
-                if let Err(error) = log_file
-                    .write_all(line.as_bytes())
-                    .and_then(|()| log_file.flush())
-                {
-                    // Best-effort: the event log is observability, not the delivery
-                    // contract. Never escalate this into `delivery_failed` or the
-                    // returned `Result` — only trip the breaker and warn once.
-                    self.log_failed.store(true, Ordering::Relaxed);
-                    let _ = writeln!(
-                        io::stderr(),
-                        "chela: event log write failed ({}): {error} — log disabled for \
-                         remainder of session",
-                        event.type_name()
-                    );
-                }
+            if let Err(error) = log_file
+                .write_all(line.as_bytes())
+                .and_then(|()| log_file.flush())
+            {
+                self.log_failed.store(true, Ordering::Relaxed);
+                let _ = writeln!(io::stderr(), "chela: event log write failed ({}): {error} — log disabled for remainder of session", event.type_name());
+                return Err(error);
             }
         }
+        Ok(())
     }
 
     /// Emit, recording any failure that is not the consumer going away.
@@ -3178,6 +3207,39 @@ mod tests {
     }
 
     #[test]
+    fn t_c2_log_write_fail_blocks() {
+        let path = temp_log_path("required");
+        File::create(&path).expect("create log");
+        let emitter = StreamEmitter::log_only(None, "test-agent");
+        emitter.inner.lock().unwrap().log_file = Some(BufWriter::new(File::open(&path).unwrap()));
+        let event = Event::Message {
+            text: "required".into(),
+        };
+        assert!(emitter.emit_required(&event).is_err());
+        assert!(emitter.log_disabled());
+        assert!(emitter
+            .emit_required(&event)
+            .unwrap_err()
+            .to_string()
+            .contains("disabled"));
+        assert!(
+            emitter.emit(&event).is_ok(),
+            "ordinary events still use best-effort logging"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn t_c2_text_no_log_runs() {
+        let emitter = StreamEmitter::log_only(None, "test-agent");
+        emitter
+            .emit_required(&Event::Message {
+                text: "required".into(),
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn a_tripped_circuit_breaker_skips_the_log_write_even_when_it_would_now_succeed() {
         // Primes `log_failed` directly rather than forcing a real failure first — that
         // isolates exactly the behaviour under test ("skip once tripped", the thing that
@@ -3756,6 +3818,24 @@ mod subagent_event_tests {
 
     fn json_of(event: &Event) -> serde_json::Value {
         serde_json::to_value(event).expect("serialize")
+    }
+
+    #[test]
+    fn t_spawn_decision_wire_round_trip() {
+        let event = Event::SpawnDecision {
+            attempt_id: "call-1".into(),
+            source: "model".into(),
+            chosen: "fork".into(),
+            reason: "stop".into(),
+            downgraded_to: "refused".into(),
+        };
+        let wire: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"type":"spawn_decision", "attempt_id":"call-1", "source":"model", "chosen":"fork", "reason":"stop", "downgraded_to":"refused"})
+        );
+        assert_eq!(event.type_name(), "spawn_decision");
     }
 
     /// chela#750: the linkage fields are on the wire, and absent when unset so an

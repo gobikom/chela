@@ -95,6 +95,7 @@ pub(crate) struct Unattended {
     clock: Arc<IdleClock>,
     sink: Arc<StoreSink>,
     pass: Arc<ApprovalPass>,
+    replay: chela_tools::subagent::SpawnReplay,
     shown: Arc<Mutex<HashMap<i64, u64>>>,
 }
 
@@ -115,6 +116,7 @@ impl Unattended {
             clock: Arc::new(IdleClock::new(idle)),
             sink: Arc::new(StoreSink::default()),
             pass: Arc::new(ApprovalPass::default()),
+            replay: Default::default(),
             shown: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -155,6 +157,14 @@ impl Unattended {
 
     pub(crate) fn proposal_sink(&self) -> Arc<dyn ProposalSink> {
         self.sink.clone()
+    }
+
+    pub(crate) fn spawn_attendance(&self) -> chela_tools::subagent::SpawnAttendance {
+        chela_tools::subagent::SpawnAttendance {
+            attendance: self.clock.clone(),
+            replay: self.replay.clone(),
+            sink: self.proposal_sink(),
+        }
     }
 
     /// Wraps the complete chain, hooks included (a hook deny stores nothing).
@@ -289,16 +299,34 @@ fn approve(
     }
     let row = u.sink.with(|b| claim(b, id, &row.input))?;
     let outcome = {
-        struct Clear<'a>(&'a ApprovalPass);
+        struct Clear<'a>(&'a Unattended);
         impl Drop for Clear<'_> {
             fn drop(&mut self) {
-                self.0.clear();
+                self.0.pass.clear();
+                self.0.replay.clear();
             }
         }
         u.pass.grant(id, &row.tool, &row.input);
-        let _clear = Clear(&u.pass);
+        let _clear = Clear(u);
         u.on_line(false);
-        run(id, &row.tool, &row.input)
+        if row.tool == chela_tools::agent_defs::AGENT_TOOL {
+            u.replay.grant(format!("proposal-{id}"), &row.input);
+        }
+        match run(id, &row.tool, &row.input) {
+            ApprovedOutcome::Ran { ok: true, output }
+                if row.tool == chela_tools::agent_defs::AGENT_TOOL
+                    && output
+                        .strip_prefix("proposed, not executed (proposal #")
+                        .and_then(|tail| tail.strip_suffix(')'))
+                        .is_some_and(|id| id.parse::<i64>().is_ok()) =>
+            {
+                ApprovedOutcome::Refused {
+                    policy_id: "spawn_gate".into(),
+                    reason: output,
+                }
+            }
+            outcome => outcome,
+        }
     };
     let (to, text) = match outcome {
         ApprovedOutcome::Refused { policy_id, reason } => (

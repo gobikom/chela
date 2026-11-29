@@ -25,8 +25,9 @@ use chela_providers::process_group::TrackedGroup;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::agent_defs::{allowed_for, resolve_model, AgentRegistry};
+use crate::agent_defs::{allowed_for, resolve_model, AgentDef, AgentRegistry};
 use crate::budget::{Kind, ProactiveBudget};
+use crate::spawn_gate::{decide, Chosen, Decision, Down, GateInput};
 
 /// A child with no tool_call / tool_result / turn_end / message event for this long is killed.
 pub const STALL: Duration = Duration::from_secs(600);
@@ -72,7 +73,14 @@ pub enum SubagentNote {
         max: u32,
     },
     /// The session budget refused a start for the first time.
-    BudgetExhausted { reason: String },
+    Decision {
+        attempt_id: String,
+        source: &'static str,
+        decision: Decision,
+    },
+    BudgetExhausted {
+        reason: String,
+    },
 }
 
 pub struct SubagentContext {
@@ -94,11 +102,47 @@ pub struct SubagentContext {
     pub logs_dir: Option<PathBuf>,
     /// An extra token (tests). The process-wide session token is always honoured too.
     pub cancel: Option<CancellationToken>,
-    pub on_note: Option<Arc<dyn Fn(SubagentNote) + Send + Sync>>,
+    pub on_note: Option<NoteSink>,
     /// Background agents: running count and finished-but-unreported notices.
     pub background: Arc<Background>,
     /// chela#999 PR-2: the `--proactive` session budget; `None` outside that mode.
     pub budget: Option<Arc<ProactiveBudget>>,
+    pub approval_tools: BTreeSet<String>,
+    pub attendance: Option<SpawnAttendance>,
+}
+
+pub type NoteSink = Arc<dyn Fn(SubagentNote) -> Result<(), ToolError> + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct SpawnReplay(Arc<Mutex<Option<(String, String)>>>);
+
+impl SpawnReplay {
+    pub fn grant(&self, call_id: String, input: &str) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((call_id, input.into()));
+    }
+
+    pub fn clear(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+
+    fn take(&self, call_id: &str, input: &str) -> bool {
+        let mut grant = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if grant
+            .as_ref()
+            .is_some_and(|(id, raw)| id == call_id && raw == input)
+        {
+            grant.take();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub struct SpawnAttendance {
+    pub replay: SpawnReplay,
+    pub attendance: Arc<dyn chela_policy::Attendance>,
+    pub sink: Arc<dyn chela_policy::ProposalSink>,
 }
 
 /// Background agents (chela#750 B9). `running` counts threads still waiting on a child;
@@ -194,8 +238,8 @@ impl Background {
         !state.done.is_empty()
     }
 
-    /// Accept one call: `Ok(true)` holds a slot, `Ok(false)` waits in the queue.
-    fn admit(&self) -> Result<bool, ToolError> {
+    /// Reserve an active slot or a place in the queue.
+    fn admit(self: &Arc<Self>) -> Result<Reservation, ToolError> {
         if self.halted() {
             return Err(ToolError::new(HARD_STOP_MSG));
         }
@@ -207,16 +251,27 @@ impl Background {
             state.queued += 1;
             false
         } else {
-            let (max, queue) = (self.max_active, self.queue_max);
-            return Err(ToolError::new(format!("background_agent_limit: {max} background agents are running and {queue} are queued; wait for one to finish (its notice arrives on its own) or run this call in the foreground")));
+            return Err(self.cap_error());
         };
         state.running += 1;
-        Ok(started)
+        Ok(Reservation {
+            background: Arc::clone(self),
+            started,
+            notice: None,
+        })
+    }
+
+    fn cap_error(&self) -> ToolError {
+        let (max, queue) = (self.max_active, self.queue_max);
+        ToolError::new(format!("background_agent_limit: {max} background agents are running and {queue} are queued; wait for one to finish (its notice arrives on its own) or run this call in the foreground"))
     }
 
     /// Undo [`Self::admit`] when the worker thread could not start.
-    fn unadmit(&self, started: bool) {
+    fn unadmit(&self, started: bool, notice: Option<String>) {
         let mut state = self.lock();
+        if let Some(notice) = notice {
+            state.done.push(notice);
+        }
         state.running = state.running.saturating_sub(1);
         if started {
             state.active = state.active.saturating_sub(1);
@@ -227,12 +282,11 @@ impl Background {
     }
 
     /// A queued call waits for a slot. False when `cancelled` fired first.
-    fn await_slot(&self, cancelled: impl Fn() -> bool) -> bool {
+    fn await_slot(&self, mut cancelled: impl FnMut() -> bool) -> bool {
         let mut state = self.lock();
         loop {
             // Cancel first: the cancel that kills a running child also frees its slot.
             if cancelled() {
-                state.queued = state.queued.saturating_sub(1);
                 return false;
             }
             if state.active < self.max_active {
@@ -247,19 +301,29 @@ impl Background {
                 .0;
         }
     }
+}
 
-    fn finish(&self, notice: String, held_slot: bool) {
-        let mut state = self.lock();
-        if held_slot {
-            state.active = state.active.saturating_sub(1);
-        }
-        state.running = state.running.saturating_sub(1);
-        state.done.push(notice);
-        self.changed.notify_all();
+struct Reservation {
+    background: Arc<Background>,
+    started: bool,
+    notice: Option<String>,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.background.unadmit(self.started, self.notice.take());
     }
 }
 
-#[derive(Deserialize)]
+impl Reservation {
+    fn wait(&mut self, cancelled: impl FnMut() -> bool) {
+        if !self.started {
+            self.started = self.background.await_slot(cancelled);
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct AgentInput {
     subagent_type: String,
@@ -271,6 +335,20 @@ struct AgentInput {
     model: Option<String>,
     /// Optional total cap in seconds; absent = no total cap (only the stall rule applies).
     timeout_secs: Option<u64>,
+}
+
+impl AgentInput {
+    fn chosen(&self) -> Chosen {
+        if self.subagent_type == "fork" {
+            Chosen::Fork
+        } else {
+            Chosen::Subagent
+        }
+    }
+}
+
+fn proposal_notice(id: i64) -> String {
+    format!("proposed, not executed (proposal #{id})")
 }
 
 #[derive(Deserialize)]
@@ -460,10 +538,58 @@ fn safe_id(text: &str) -> String {
 }
 
 impl SubagentContext {
+    fn decision(&self, id: &str, decision: Decision) -> Result<(), ToolError> {
+        self.on_note.as_ref().map_or(Ok(()), |sink| {
+            sink(SubagentNote::Decision {
+                attempt_id: id.into(),
+                source: "model",
+                decision,
+            })
+        })
+    }
+
     fn note(&self, note: SubagentNote) {
         if let Some(sink) = &self.on_note {
-            sink(note);
+            let _ = sink(note);
         }
+    }
+
+    fn launch_refusal(&self) -> Option<(&'static str, ToolError)> {
+        if self.background.halted() {
+            Some(("stop", ToolError::new(HARD_STOP_MSG)))
+        } else if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+            || chela_kernel::interrupt::session_token().is_some_and(CancellationToken::is_cancelled)
+        {
+            Some(("interrupted", ToolError::new("interrupted")))
+        } else {
+            None
+        }
+    }
+
+    fn refuse(
+        &self,
+        id: &str,
+        chosen: Chosen,
+        reason: &'static str,
+        error: ToolError,
+    ) -> ToolError {
+        self.decision(
+            id,
+            Decision {
+                chosen,
+                downgraded_to: Down::Refused,
+                reason,
+            },
+        )
+        .err()
+        .unwrap_or(error)
+    }
+
+    fn parse(&self, id: &str, raw: &str) -> Result<AgentInput, ToolError> {
+        parse_input(raw).map_err(|err| self.refuse(id, Chosen::Subagent, "invalid_input", err))
     }
 
     /// Run one subagent to completion.
@@ -472,14 +598,16 @@ impl SubagentContext {
     /// Unknown type, background mode (not supported yet), a spawn failure, a non-zero
     /// exit, a timeout, an interrupt, or an empty result.
     pub fn run_blocking(&self, call_id: &str, input: &str) -> Result<String, ToolError> {
-        let input = parse_input(input)?;
+        let input = self.parse(call_id, input)?;
         if input.run_in_background {
-            return Err(ToolError::new(
-                "run_blocking does not take run_in_background; use dispatch",
+            return Err(self.refuse(
+                call_id,
+                input.chosen(),
+                "invalid_input",
+                ToolError::new("run_blocking does not take run_in_background; use dispatch"),
             ));
         }
-        self.charge_spawn(call_id, &input)?;
-        self.run_parsed(call_id, input)
+        self.foreground(call_id, input, false)
     }
 
     /// A start that panicked may have spent what nobody saw: an unknown cost.
@@ -489,124 +617,222 @@ impl SubagentContext {
         }
     }
 
-    /// chela#999 PR-2: charge one start to the session budget, after the type resolved (an
-    /// unknown type is refused and not charged) and before anything starts.
-    fn charge_spawn(&self, call_id: &str, input: &AgentInput) -> Result<(), ToolError> {
-        // A refusal by a hard stop must not spend spawn budget (retries would disarm the hub).
-        if self.background.halted() {
-            return Err(ToolError::new(HARD_STOP_MSG));
+    fn definition(&self, name: &str) -> Result<std::borrow::Cow<'_, AgentDef>, ToolError> {
+        if name == "fork" {
+            Ok(std::borrow::Cow::Owned(AgentDef {
+                name: name.into(),
+                description: String::new(),
+                tools: None,
+                model: None,
+                body: String::new(),
+                file_path: PathBuf::new(),
+            }))
+        } else {
+            self.registry
+                .resolve(name)
+                .map(std::borrow::Cow::Borrowed)
+                .map_err(ToolError::new)
         }
-        let Some(budget) = &self.budget else {
-            return Ok(());
-        };
-        self.registry
-            .resolve(&input.subagent_type)
-            .map_err(ToolError::new)?;
-        match budget.charge(Kind::Spawn) {
-            Ok(spent) => {
-                self.note(SubagentNote::BudgetCharge {
-                    call_id: call_id.to_string(),
+    }
+
+    fn gate(&self, id: &str, input: &AgentInput, approved: bool) -> Result<Option<i64>, ToolError> {
+        let chosen = input.chosen();
+        if let Some((reason, error)) = self.launch_refusal() {
+            return Err(self.refuse(id, chosen, reason, error));
+        }
+        let def = self.definition(&input.subagent_type);
+        let attendance = self.attendance.as_ref();
+        let mut decision = decide(&GateInput {
+            halted: self.background.halted(),
+            budget_refusal: self
+                .budget
+                .as_ref()
+                .is_some_and(|b| b.would_refuse(Kind::Spawn).is_some()),
+            cap_room: true,
+            unattended: !approved && attendance.is_some_and(|a| a.attendance.unattended()),
+            write_capable: def.as_ref().is_ok_and(|d| {
+                !allowed_for(d, &self.enabled)
+                    .0
+                    .is_disjoint(&self.approval_tools)
+            }),
+            chosen,
+        });
+        let mut charge = None;
+        let mut exhausted = None;
+        let result = (|| {
+            let reject_budget = |r: crate::budget::Refusal, exhausted: &mut Option<String>| {
+                if r.first {
+                    *exhausted = Some(r.reason.clone());
+                }
+                ToolError::new(ProactiveBudget::limit_error(&r.reason))
+            };
+            match decision.reason {
+                "stop" => return Err(ToolError::new(HARD_STOP_MSG)),
+                "budget" => {
+                    return Err(self
+                        .budget
+                        .as_ref()
+                        .and_then(|b| b.confirm_refusal(Kind::Spawn))
+                        .map_or_else(
+                            || ToolError::new("spawn budget refused"),
+                            |r| reject_budget(r, &mut exhausted),
+                        ))
+                }
+                "cap" => return Err(self.background.cap_error()),
+                _ => {}
+            }
+            if let Err(e) = def {
+                decision.reason = "unknown_type";
+                return Err(e);
+            }
+            if decision.downgraded_to == Down::Proposal {
+                decision.reason = "proposal_failed";
+                let payload = serde_json::to_string(&AgentInput {
+                    // Approved output belongs to /proposals, not to a background wake turn.
+                    run_in_background: false,
+                    ..input.clone()
+                })
+                .map_err(|e| ToolError::new(e.to_string()))?;
+                let id = attendance
+                    .expect("unattended has a sink")
+                    .sink
+                    .record(
+                        "agent",
+                        &payload,
+                        "spawn_gate",
+                        "unattended write-capable spawn",
+                    )
+                    .map_err(|e| ToolError::new(format!("proposal not stored: {e}")))?;
+                decision.reason = "unattended";
+                return Ok(Some(id));
+            }
+            if let Some((reason, error)) = self.launch_refusal() {
+                decision.reason = reason;
+                return Err(error);
+            }
+            if let Some(budget) = &self.budget {
+                let spent = budget.charge(Kind::Spawn).map_err(|r| {
+                    decision.reason = "budget";
+                    reject_budget(r, &mut exhausted)
+                })?;
+                charge = Some(SubagentNote::BudgetCharge {
+                    call_id: id.into(),
                     kind: "spawn",
                     spent: spent.spawns,
                     max: budget.limits().max_spawns,
                 });
-                Ok(())
             }
-            Err(refusal) => {
-                if refusal.first {
-                    self.note(SubagentNote::BudgetExhausted {
-                        reason: refusal.reason.clone(),
-                    });
-                }
-                Err(ToolError::new(ProactiveBudget::limit_error(
-                    &refusal.reason,
-                )))
-            }
+            Ok(None)
+        })();
+        if result.is_err() {
+            decision.downgraded_to = Down::Refused;
+        }
+        let delivered = self.decision(id, decision);
+        if let Some(reason) = exhausted {
+            self.note(SubagentNote::BudgetExhausted { reason });
+        }
+        delivered?;
+        if let Some(note) = charge {
+            self.note(note);
+        }
+        result
+    }
+
+    fn foreground(&self, id: &str, input: AgentInput, approved: bool) -> Result<String, ToolError> {
+        match self.gate(id, &input, approved)? {
+            None => self.run_parsed(id, input, approved),
+            Some(id) => Ok(proposal_notice(id)),
         }
     }
 
-    /// One call as the model made it: a background call returns `{agent_id, status}` at
-    /// once and its completion arrives later through [`Background::take`]; any other
-    /// call blocks for the result. An unknown type is refused here, not later.
-    ///
-    /// # Errors
-    /// As [`Self::run_blocking`].
+    /// Dispatch a foreground or background request.
     pub fn dispatch(self: &Arc<Self>, call_id: &str, input: &str) -> Result<String, ToolError> {
-        let parsed = parse_input(input)?;
+        let parsed = self.parse(call_id, input)?;
         if !parsed.run_in_background {
-            self.charge_spawn(call_id, &parsed)?;
-            return self.run_parsed(call_id, parsed);
+            let approved = self
+                .attendance
+                .as_ref()
+                .is_some_and(|a| a.replay.take(call_id, input));
+            return self.foreground(call_id, parsed, approved);
         }
-        let kind = self
-            .registry
-            .resolve(&parsed.subagent_type)
-            .map_err(ToolError::new)?
-            .name
-            .clone();
-        let started = self.background.admit()?;
-        // A refusal by the budget must not hold the slot `admit` just gave.
-        if let Err(error) = self.charge_spawn(call_id, &parsed) {
-            self.background.unadmit(started);
-            return Err(error);
+        let chosen = parsed.chosen();
+        let slot = self.background.admit().map_err(|error| {
+            let reason = if self.background.halted() {
+                "stop"
+            } else {
+                "cap"
+            };
+            self.refuse(call_id, chosen, reason, error)
+        })?;
+        let active = slot.started;
+        if active {
+            if let Some(id) = self.gate(call_id, &parsed, false)? {
+                return Ok(proposal_notice(id));
+            }
         }
+        self.start_background(call_id, parsed, slot)?;
+        Ok(
+            json!({"agent_id": call_id, "status": if active { "running" } else { "queued" }})
+                .to_string(),
+        )
+    }
+
+    fn start_background(
+        self: &Arc<Self>,
+        call_id: &str,
+        parsed: AgentInput,
+        mut slot: Reservation,
+    ) -> Result<(), ToolError> {
+        let kind = parsed.subagent_type.clone();
+        let chosen = parsed.chosen();
+        let admitted = slot.started;
         let (ctx, id) = (Arc::clone(self), call_id.to_string());
-        let spawned = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name(format!("subagent-{call_id}"))
             .spawn(move || {
-                let cancelled = || {
-                    ctx.cancel
-                        .as_ref()
-                        .or_else(|| chela_kernel::interrupt::session_token())
-                        .is_some_and(CancellationToken::is_cancelled)
-                        || ctx.background.halted()
-                };
-                if !started && !ctx.background.await_slot(cancelled) {
-                    let why = if ctx.background.halted() {
-                        "proactive_hard_stop: stopped by a hard STOP file; "
-                    } else {
-                        ""
-                    };
-                    let notice = format!(
-                        "Background agent {id} ({kind}) finished: error\n{why}cancelled while queued"
-                    );
-                    ctx.background.finish(notice, false);
-                    return;
-                }
-                // chela#999 PR-2: a start charged while the budget was open waits for a slot;
-                // a USD or token cap passed meanwhile must not let it start.
-                if let Some(reason) = ctx.budget.as_ref().and_then(|b| b.cost_closed()) {
-                    let notice = format!(
-                        "Background agent {id} ({kind}) finished: error\n{}",
-                        ProactiveBudget::limit_error(&reason)
-                    );
-                    ctx.background.finish(notice, true);
-                    return;
-                }
-                // A panic must still be reported: `running` only goes down in `finish`, and
-                // the turn waits for it (review F1).
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ctx.run_parsed(&id, parsed)
-                }));
-                let notice = match ran {
-                    Ok(Ok(text)) => format!("Background agent {id} ({kind}) finished: ok\n{text}"),
-                    Ok(Err(error)) => {
-                        format!("Background agent {id} ({kind}) finished: error\n{error}")
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if !admitted {
+                        let mut refusal = None;
+                        slot.wait(|| {
+                            refusal = ctx.launch_refusal();
+                            refusal.is_some()
+                        });
+                        if let Some((reason, error)) = refusal {
+                            return Err(ctx.refuse(
+                                &id,
+                                chosen,
+                                reason,
+                                ToolError::new(format!("cancelled while queued: {error}")),
+                            ));
+                        }
+                        if let Some(id) = ctx.gate(&id, &parsed, false)? {
+                            return Ok(proposal_notice(id));
+                        }
                     }
-                    Err(_) => {
-                        ctx.cost_lost();
-                        format!("Background agent {id} ({kind}) finished: error\nthe subagent thread panicked")
-                    }
+                    ctx.run_parsed(&id, parsed, false)
+                }))
+                .unwrap_or_else(|_| {
+                    ctx.cost_lost();
+                    Err(ToolError::new("the subagent thread panicked"))
+                });
+                let (status, text) = match result {
+                    Ok(text) => ("ok", text),
+                    Err(error) => ("error", error.to_string()),
                 };
-                ctx.background.finish(notice, true);
-            });
-        if let Err(error) = spawned {
-            self.background.unadmit(started);
-            return Err(ToolError::new(format!(
-                "cannot start a background thread: {error}"
-            )));
-        }
-        let status = if started { "running" } else { "queued" };
-        Ok(json!({"agent_id": call_id, "status": status}).to_string())
+                slot.notice = Some(format!(
+                    "Background agent {id} ({kind}) finished: {status}\n{text}"
+                ));
+                drop(slot);
+            })
+            .map_err(|error| {
+                let error = ToolError::new(format!("cannot start a background thread: {error}"));
+                if admitted {
+                    error
+                } else {
+                    self.refuse(call_id, chosen, "interrupted", error)
+                }
+            })?;
+        Ok(())
     }
 
     /// Several calls at once (B8). Results are in the order of `calls`.
@@ -631,16 +857,20 @@ impl SubagentContext {
         })
     }
 
-    fn run_parsed(&self, call_id: &str, input: AgentInput) -> Result<String, ToolError> {
-        // chela#1048: refuse before any process is spawned (foreground and background).
-        if self.background.halted() {
-            return Err(ToolError::new(HARD_STOP_MSG));
+    fn run_parsed(
+        &self,
+        call_id: &str,
+        input: AgentInput,
+        approved: bool,
+    ) -> Result<String, ToolError> {
+        if let Some((_, error)) = self.launch_refusal() {
+            return Err(error);
         }
-        let def = self
-            .registry
-            .resolve(&input.subagent_type)
-            .map_err(ToolError::new)?;
-        let (tools, dropped) = allowed_for(def, &self.enabled);
+        if let Some(reason) = self.budget.as_ref().and_then(|b| b.cost_closed()) {
+            return Err(ToolError::new(ProactiveBudget::limit_error(&reason)));
+        }
+        let def = self.definition(&input.subagent_type)?;
+        let (tools, dropped) = allowed_for(&def, &self.enabled);
         let model = resolve_model(
             input.model.as_deref(),
             def.model.as_deref(),
@@ -681,6 +911,9 @@ impl SubagentContext {
             .process_group(0);
         die_with_parent(&mut cmd)?;
 
+        if let Some((_, error)) = self.launch_refusal() {
+            return Err(error);
+        }
         self.note(SubagentNote::Start {
             call_id: call_id.to_string(),
             subagent_type: def.name.clone(),
@@ -699,7 +932,16 @@ impl SubagentContext {
                 child_log,
             });
         };
-        let mut child = spawn_with_retry(&mut cmd).map_err(|e| {
+        let mut child = spawn_with_retry(&mut cmd, || {
+            self.launch_refusal().is_some()
+                || (!approved
+                    && !tools.is_disjoint(&self.approval_tools)
+                    && self
+                        .attendance
+                        .as_ref()
+                        .is_some_and(|a| a.attendance.unattended()))
+        })
+        .map_err(|e| {
             end("error", None, None);
             ToolError::new(format!("cannot start {}: {e}", self.chela_bin.display()))
         })?;
@@ -1063,9 +1305,15 @@ fn terminate(child: &mut Child, pgid: i32) {
 }
 
 /// ETXTBSY: another thread's fork can briefly hold a just-written script open.
-fn spawn_with_retry(cmd: &mut Command) -> std::io::Result<Child> {
+fn spawn_with_retry(cmd: &mut Command, cancelled: impl Fn() -> bool) -> std::io::Result<Child> {
     let mut tries = 0;
     loop {
+        if cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "spawn interrupted",
+            ));
+        }
         match cmd.spawn() {
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 5 => {
                 tries += 1;
@@ -1206,6 +1454,8 @@ mod tests {
                 on_note: None,
                 background: Arc::default(),
                 budget: None,
+                approval_tools: BTreeSet::new(),
+                attendance: None,
             }
         }
 
@@ -1806,7 +2056,10 @@ mod tests {
         let f = Fixture::new("bgpanic", &writes("x"));
         let mut ctx = f.ctx();
         // A panic anywhere in the run (here: the audit sink) must not leave `running` up.
-        ctx.on_note = Some(Arc::new(|_| panic!("sink exploded")));
+        ctx.on_note = Some(Arc::new(|note| {
+            assert!(!matches!(note, SubagentNote::Start { .. }), "sink exploded");
+            Ok(())
+        }));
         let ctx = Arc::new(ctx);
         ctx.dispatch("bg9", &call_for("bg9", r#","run_in_background":true"#).2)
             .expect("started");
@@ -2110,17 +2363,19 @@ mod tests {
         let mut ctx = f.ctx();
         ctx.chela_bin = f.dir.join("does-not-exist");
         let sink = Arc::clone(&seen);
-        ctx.on_note = Some(Arc::new(move |n| sink.lock().expect("lock").push(n)));
+        ctx.on_note = Some(Arc::new(move |n| {
+            sink.lock().expect("lock").push(n);
+            Ok(())
+        }));
         let error = ctx
             .run_blocking("toolu_8", CALL)
             .expect_err("no spawn")
             .to_string();
         assert!(error.contains("cannot start"), "{error}");
         let notes = seen.lock().expect("lock");
-        assert_eq!(notes.len(), 2, "every start has an end: {notes:?}");
         assert!(
-            matches!(&notes[1], SubagentNote::End { call_id, status: "error", .. }
-            if call_id == "toolu_8")
+            matches!(notes.as_slice(), [SubagentNote::Decision { attempt_id, .. }, SubagentNote::Start { call_id: start, .. }, SubagentNote::End { call_id: end, status: "error", .. }] if attempt_id == "toolu_8" && start == attempt_id && end == attempt_id),
+            "every admitted attempt precedes a start/end pair: {notes:?}"
         );
     }
 
@@ -2130,15 +2385,18 @@ mod tests {
         let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
         let mut ctx = f.ctx();
         let sink = Arc::clone(&seen);
-        ctx.on_note = Some(Arc::new(move |n| sink.lock().expect("lock").push(n)));
+        ctx.on_note = Some(Arc::new(move |n| {
+            sink.lock().expect("lock").push(n);
+            Ok(())
+        }));
         let _ = ctx.run_blocking("toolu_7", CALL);
         let notes = seen.lock().expect("lock");
         assert!(
-            matches!(&notes[0], SubagentNote::Start { call_id, subagent_type, .. }
+            matches!(&notes[1], SubagentNote::Start { call_id, subagent_type, .. }
             if call_id == "toolu_7" && subagent_type == "rev")
         );
         assert!(
-            matches!(&notes[1], SubagentNote::End { call_id, status: "error", .. }
+            matches!(&notes[2], SubagentNote::End { call_id, status: "error", .. }
             if call_id == "toolu_7")
         );
     }
@@ -2153,7 +2411,10 @@ mod tests {
             let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
             let mut ctx = f.ctx();
             let sink = Arc::clone(&seen);
-            ctx.on_note = Some(Arc::new(move |n| sink.lock().expect("lock").push(n)));
+            ctx.on_note = Some(Arc::new(move |n| {
+                sink.lock().expect("lock").push(n);
+                Ok(())
+            }));
             ctx.run_blocking("toolu_c", CALL).expect("ok");
             let notes = seen.lock().expect("lock");
             match notes.last() {
@@ -2279,7 +2540,10 @@ mod tests {
         let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
         let mut ctx = f.ctx();
         let sink = Arc::clone(&seen);
-        ctx.on_note = Some(Arc::new(move |n| sink.lock().expect("lock").push(n)));
+        ctx.on_note = Some(Arc::new(move |n| {
+            sink.lock().expect("lock").push(n);
+            Ok(())
+        }));
         ctx.budget = Some(Arc::clone(&budget));
         (Arc::new(ctx), budget, seen)
     }
@@ -2291,34 +2555,357 @@ mod tests {
         }
     }
 
-    /// chela#1048: refusals by a hard stop spend no spawn budget.
     #[test]
-    fn refused_while_halted_spends_no_spawn_budget() {
+    fn t34_stop_refused_logged() {
         let f = Fixture::new("halt-no-charge", &writes("x"));
-        let (ctx, _budget, _seen) = budgeted(&f, with_spawns(2));
+        let (ctx, budget, seen) = budgeted(&f, with_spawns(2));
         ctx.background.set_halted(true);
-        for _ in 0..5 {
-            let error = ctx.dispatch("c", CALL).expect_err("halted").to_string();
-            assert!(error.starts_with("proactive_hard_stop:"), "{error}");
-        }
+        let error = ctx.dispatch("c", CALL).unwrap_err().to_string();
+        assert!(error.starts_with("proactive_hard_stop:"));
+        assert_eq!(budget.spent().spawns, 0);
+        assert!(matches!(
+            &seen.lock().unwrap()[..],
+            [SubagentNote::Decision {
+                decision: Decision {
+                    downgraded_to: Down::Refused,
+                    reason: "stop",
+                    ..
+                },
+                ..
+            }]
+        ));
         ctx.background.set_halted(false);
-        assert!(ctx.dispatch("d", CALL).is_ok(), "refusals spent no spawn");
+        assert!(ctx.dispatch("d", CALL).is_ok());
     }
 
-    /// T5 (B5, AC2, AC4, AC5): the limit lands in the middle of a fan-out.
     #[test]
-    fn t5_spawn_limit_in_a_fan_out_charges_before_start_and_flags_one_exhaustion() {
+    fn t34_cap_refused() {
+        let f = Fixture::new("gate-cap", &writes("x"));
+        let (ctx, budget, seen) = budgeted(&f, with_spawns(4));
+        let _held: Vec<_> = (0..12).map(|_| ctx.background.admit().unwrap()).collect();
+        assert!(ctx.dispatch("cap", &call_for("cap", BG).2).is_err());
+        let state = ctx.background.lock();
+        assert_eq!((state.active, state.queued, state.running), (4, 8, 12));
+        assert_eq!(budget.spent().spawns, 0);
+        assert!(matches!(
+            &seen.lock().unwrap()[..],
+            [SubagentNote::Decision {
+                decision: Decision {
+                    downgraded_to: Down::Refused,
+                    reason: "cap",
+                    ..
+                },
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn t33_fork_downgraded_stub_t14_child_tools_never_include_agent() {
+        let f = Fixture::new("gate-fork", &writes("ok"));
+        let (ctx, _, seen) = budgeted(&f, with_spawns(1));
+        ctx.dispatch("fork", &CALL.replace("\"rev\"", "\"fork\""))
+            .unwrap();
+        assert!(f
+            .argv()
+            .split_whitespace()
+            .any(|arg| arg == "bash,read_file"));
+        assert!(matches!(
+            seen.lock().unwrap().first(),
+            Some(SubagentNote::Decision {
+                decision: Decision {
+                    chosen: Chosen::Fork,
+                    downgraded_to: Down::Subagent,
+                    reason: "fork_unavailable"
+                },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn t35_unattended_read_runs() {
+        struct Unattended;
+        impl chela_policy::Attendance for Unattended {
+            fn unattended(&self) -> bool {
+                true
+            }
+        }
+        impl chela_policy::ProposalSink for Unattended {
+            fn record(&self, _: &str, _: &str, _: &str, _: &str) -> Result<i64, String> {
+                panic!("read-only spawn must not propose")
+            }
+        }
+        let f = Fixture::new("gate-read", &writes("done"));
+        let (mut ctx, budget, seen) = budgeted(&f, with_spawns(1));
+        let config = Arc::get_mut(&mut ctx).unwrap();
+        config.approval_tools.insert("bash".into());
+        config.attendance = Some(SpawnAttendance {
+            replay: SpawnReplay::default(),
+            attendance: Arc::new(Unattended),
+            sink: Arc::new(Unattended),
+        });
+        assert!(ctx.dispatch("read", CALL).unwrap().contains("done"));
+        assert_eq!(budget.spent().spawns, 1);
+        assert!(matches!(
+            seen.lock().unwrap().first(),
+            Some(SubagentNote::Decision {
+                decision: Decision {
+                    downgraded_to: Down::None,
+                    ..
+                },
+                ..
+            })
+        ));
+    }
+
+    struct ProposalProbe {
+        idle: AtomicBool,
+        rows: Mutex<Vec<String>>,
+    }
+
+    impl chela_policy::Attendance for ProposalProbe {
+        fn unattended(&self) -> bool {
+            self.idle.load(Ordering::SeqCst)
+        }
+    }
+
+    impl chela_policy::ProposalSink for ProposalProbe {
+        fn record(&self, tool: &str, input: &str, rule: &str, _: &str) -> Result<i64, String> {
+            assert_eq!((tool, rule), ("agent", "spawn_gate"));
+            self.rows.lock().unwrap().push(input.to_owned());
+            Ok(7)
+        }
+    }
+
+    fn proposal_probe(ctx: &mut Arc<SubagentContext>, idle: bool) -> Arc<ProposalProbe> {
+        let probe = Arc::new(ProposalProbe {
+            idle: AtomicBool::new(idle),
+            rows: Mutex::default(),
+        });
+        let ctx = Arc::get_mut(ctx).unwrap();
+        ctx.approval_tools.insert("bash".into());
+        ctx.attendance = Some(SpawnAttendance {
+            replay: SpawnReplay::default(),
+            attendance: probe.clone(),
+            sink: probe.clone(),
+        });
+        ctx.background = Arc::new(Background::with_limits(1, 2));
+        probe
+    }
+
+    fn write_call(bg: bool) -> String {
+        call_for("write", if bg { BG } else { "" })
+            .2
+            .replace("\"rev\"", "\"fork\"")
+    }
+
+    fn no_slots(ctx: &SubagentContext) {
+        let s = ctx.background.lock();
+        assert_eq!((s.active, s.queued, s.running), (0, 0, 0));
+    }
+
+    fn one_decision(seen: &Mutex<Vec<SubagentNote>>, down: Down, reason: &str) {
+        let seen = seen.lock().unwrap();
+        assert!(
+            matches!(seen.as_slice(), [SubagentNote::Decision { decision, .. }]
+            if decision.downgraded_to == down && decision.reason == reason),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn t35a_runner_proposal_no_start() {
+        let f = Fixture::new("proposal", "exit 99");
+        let (mut ctx, budget, seen) = budgeted(&f, with_spawns(1));
+        let probe = proposal_probe(&mut ctx, true);
+        Arc::get_mut(&mut ctx).unwrap().chela_bin = f.dir.join("not-executable");
+        assert_eq!(
+            ctx.dispatch("p", &write_call(true)).unwrap(),
+            proposal_notice(7)
+        );
+        let rows = probe.rows.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        let payload = parse_input(&rows[0]).unwrap();
+        assert_eq!(payload.subagent_type, "fork");
+        assert!(!payload.run_in_background);
+        one_decision(&seen, Down::Proposal, "unattended");
+        assert_eq!(budget.spent().spawns, 0);
+        no_slots(&ctx);
+    }
+
+    #[test]
+    fn t_b1_queued_then_unattended_proposes() {
+        let f = Fixture::new("queued-proposal", "exit 99");
+        let (mut ctx, budget, seen) = budgeted(&f, with_spawns(1));
+        let probe = proposal_probe(&mut ctx, false);
+        let blocker = ctx.background.admit().unwrap();
+        assert_eq!(status(&ctx.dispatch("q", &write_call(true))), "queued");
+        assert!(seen.lock().unwrap().is_empty());
+        probe.idle.store(true, Ordering::SeqCst);
+        drop(blocker);
+        assert!(notices(&ctx, 1)[0].contains(&proposal_notice(7)));
+        assert_eq!(probe.rows.lock().unwrap().len(), 1);
+        one_decision(&seen, Down::Proposal, "unattended");
+        assert_eq!(budget.spent().spawns, 0);
+        no_slots(&ctx);
+    }
+
+    #[test]
+    fn t_b1_queued_cancel_one_refused() {
+        for stop in [false, true] {
+            let f = Fixture::new("queued-refused", "exit 99");
+            let (mut ctx, budget, seen) = budgeted(&f, with_spawns(1));
+            proposal_probe(&mut ctx, false);
+            let cancel = CancellationToken::new();
+            Arc::get_mut(&mut ctx).unwrap().cancel = Some(cancel.clone());
+            let blocker = ctx.background.admit().unwrap();
+            assert_eq!(status(&ctx.dispatch("q", &write_call(true))), "queued");
+            if stop {
+                ctx.background.set_halted(true);
+            } else {
+                cancel.cancel();
+            }
+            assert!(notices(&ctx, 1)[0].contains("cancelled while queued"));
+            one_decision(
+                &seen,
+                Down::Refused,
+                if stop { "stop" } else { "interrupted" },
+            );
+            drop(blocker);
+            assert_eq!(budget.spent().spawns, 0);
+            no_slots(&ctx);
+        }
+    }
+
+    fn replay_case(tag: &str, call_id: &str, input: &str, runs: bool) {
+        let f = Fixture::new(tag, &writes("done"));
+        let (mut ctx, budget, _) = budgeted(&f, with_spawns(1));
+        let probe = proposal_probe(&mut ctx, true);
+        ctx.attendance
+            .as_ref()
+            .unwrap()
+            .replay
+            .grant("proposal-7".into(), &write_call(false));
+        let result = ctx.dispatch(call_id, input).unwrap();
+        if runs {
+            assert!(result.contains("done"));
+            assert!(probe.rows.lock().unwrap().is_empty());
+            assert_eq!(budget.spent().spawns, 1);
+        } else {
+            assert_eq!(result, proposal_notice(7));
+            assert_eq!(probe.rows.lock().unwrap().len(), 1);
+            assert_eq!(budget.spent().spawns, 0);
+        }
+    }
+
+    #[test]
+    fn t_b2_replay_after_expiry_runs() {
+        replay_case("gate-replay-exact", "proposal-7", &write_call(false), true);
+    }
+    #[test]
+    fn t_b2_replay_other_input_not_granted() {
+        replay_case(
+            "gate-replay-input",
+            "proposal-7",
+            &format!("{} ", write_call(false)),
+            false,
+        );
+    }
+    #[test]
+    fn t_b2_replay_other_call_id_not_granted() {
+        replay_case("gate-replay-id", "model-call", &write_call(false), false);
+    }
+
+    #[test]
+    fn t_c1_note_panic_releases_slot() {
+        for at_charge in [false, true] {
+            let f = Fixture::new("gate-note-panic", "exit 99");
+            let (mut ctx, budget, _) = budgeted(&f, with_spawns(1));
+            Arc::get_mut(&mut ctx).unwrap().on_note = Some(Arc::new(move |note| {
+                assert!(!matches!(note, SubagentNote::Start { .. }));
+                if matches!(note, SubagentNote::Decision { .. }) && !at_charge
+                    || matches!(note, SubagentNote::BudgetCharge { .. }) && at_charge
+                {
+                    panic!("gate callback");
+                }
+                Ok(())
+            }));
+            let result = ctx.dispatch_all(&[call_for("panic", BG)]);
+            assert!(result[0].is_err());
+            assert_eq!(budget.spent().spawns, 1);
+            no_slots(&ctx);
+        }
+    }
+
+    #[test]
+    fn t_c2_decision_write_fail_blocks() {
+        let f = Fixture::new("gate-broken-pipe", "exit 99");
+        let (mut ctx, budget, _) = budgeted(&f, with_spawns(1));
+        Arc::get_mut(&mut ctx).unwrap().on_note = Some(Arc::new(|note| {
+            assert!(matches!(note, SubagentNote::Decision { .. }), "{note:?}");
+            let error = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+            Err(ToolError::new(format!(
+                "spawn decision delivery failed: {error}"
+            )))
+        }));
+        let error = ctx.dispatch("broken-pipe", &write_call(true)).unwrap_err();
+        assert!(error.to_string().contains("spawn decision delivery failed"));
+        assert_eq!(budget.spent().spawns, 1);
+        no_slots(&ctx);
+    }
+
+    #[test]
+    fn t_c3_cancel_before_launch() {
+        let f = Fixture::new("gate-cancel", "exit 99");
+        let (mut ctx, budget, seen) = budgeted(&f, with_spawns(1));
+        let cancel = CancellationToken::new();
+        let setup = Arc::get_mut(&mut ctx).unwrap();
+        setup.cancel = Some(cancel.clone());
+        let sink = setup.on_note.take().unwrap();
+        setup.on_note = Some(Arc::new(move |note| {
+            if matches!(note, SubagentNote::Decision { .. }) {
+                cancel.cancel();
+            }
+            sink(note)
+        }));
+        assert_eq!(status(&ctx.dispatch("c", &call_for("c", BG).2)), "running");
+        assert!(notices(&ctx, 1)[0].contains("interrupted"));
+        assert!(matches!(
+            seen.lock().unwrap().as_slice(),
+            [
+                SubagentNote::Decision { .. },
+                SubagentNote::BudgetCharge { .. }
+            ]
+        ));
+        assert_eq!(budget.spent().spawns, 1);
+        no_slots(&ctx);
+    }
+
+    #[test]
+    fn t_c4_invalid_input_one_decision() {
+        let f = Fixture::new("gate-invalid", "exit 99");
+        let (ctx, budget, seen) = budgeted(&f, with_spawns(1));
+        assert!(ctx.dispatch("invalid", "{}").is_err());
+        one_decision(&seen, Down::Refused, "invalid_input");
+        assert_eq!(budget.spent().spawns, 0);
+        no_slots(&ctx);
+    }
+
+    /// T34b / T-RACE: a parallel batch may not overspend or log a duplicate decision.
+    #[test]
+    fn t34_budget_refused_once_exhausted_t_race_decide_commit() {
         let f = Fixture::new("t5", &writes("done"));
-        let (ctx, budget, seen) = budgeted(&f, with_spawns(2));
-        let calls: Vec<_> = (1..=4).map(|i| call_for(&format!("s{i}"), "")).collect();
+        let (ctx, budget, seen) = budgeted(&f, with_spawns(3));
+        let calls: Vec<_> = (1..=8).map(|i| call_for(&format!("s{i}"), "")).collect();
         let results = ctx.dispatch_all(&calls);
         let ok = results.iter().filter(|r| r.is_ok()).count();
-        assert_eq!(ok, 2, "{results:?}");
+        assert_eq!(ok, 3, "{results:?}");
         for refused in results.iter().filter_map(|r| r.as_ref().err()) {
             assert!(
                 refused
                     .to_string()
-                    .starts_with("proactive_budget_exhausted: max_spawns 2 reached"),
+                    .starts_with("proactive_budget_exhausted: max_spawns 3 reached"),
                 "{refused}"
             );
         }
@@ -2342,12 +2929,34 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(started.len(), 2, "{notes:?}");
-        for id in started {
+        assert_eq!(started.len(), 3, "{notes:?}");
+        for (id, _, _) in &calls {
+            let decisions: Vec<_> = notes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, note)| match note {
+                    SubagentNote::Decision {
+                        attempt_id,
+                        decision,
+                        ..
+                    } if attempt_id == id => Some((i, decision)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(decisions.len(), 1, "{id}: {notes:?}");
+            let (at, decision) = decisions[0];
             let (charge, start) = (pos(id, true), pos(id, false));
-            assert!(charge.is_some() && charge < start, "{id}: {notes:?}");
+            if started.contains(&id.as_str()) {
+                assert!(Some(at) < charge && charge < start, "{id}: {notes:?}");
+            } else {
+                assert_eq!(
+                    (decision.downgraded_to, decision.reason),
+                    (Down::Refused, "budget")
+                );
+                assert_eq!((charge, start), (None, None));
+            }
         }
-        assert_eq!(budget.spent().spawns, 2);
+        assert_eq!(budget.spent().spawns, 3);
         assert!(notes
             .iter()
             .filter(|n| matches!(n, SubagentNote::End { .. }))
@@ -2487,7 +3096,10 @@ mod tests {
         let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
         let mut c = f.ctx();
         let sink = Arc::clone(&seen);
-        c.on_note = Some(Arc::new(move |n| sink.lock().expect("lock").push(n)));
+        c.on_note = Some(Arc::new(move |n| {
+            sink.lock().expect("lock").push(n);
+            Ok(())
+        }));
         c.background = Arc::new(Background::with_limits(1, 4));
         c.budget = Some(Arc::clone(&budget));
         let ctx = Arc::new(c);
@@ -2507,7 +3119,11 @@ mod tests {
             .filter(|n| matches!(n, SubagentNote::Start { call_id, .. } if call_id == "q2"))
             .count();
         assert_eq!(starts, 0, "the queued child must not start");
-        assert_eq!(budget.spent().spawns, 2, "charged, not refunded");
+        assert_eq!(
+            budget.spent().spawns,
+            1,
+            "the queued refusal is not charged"
+        );
     }
 
     /// R1: the token cap closes through a child's reported tokens.

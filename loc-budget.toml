@@ -1446,7 +1446,9 @@ chela-tui = 4500
 # 11262 -> 11449 (chela#999 PR-2, loc_bump): ProactiveBudget, measured with scripts/loc-gate.sh. Exact +187 (five flags, wake charge, ledger feed, status line, exhaustion handling).
 # feat/spawn lot headroom (นุด 2026-11-24); tightened to measured values in the feat/spawn->main integration PR
 # 14000 -> 14811 (chela#999 PR-6a.2b, loc_bump): CLI wiring of lifetime/outcome plus its one-shot panic boundary (A6.33, owned by main() per A6.34) and its process-level tests (main.rs, session_mode.rs, lifetime.rs; lifetime/tests.rs counts as production), measured with scripts/loc-gate.sh. BASE 14019 at 04acf9d3, HEAD 14811.
-chela = 14811
+# 14811 -> 14850 (chela#999 spawn-b1b, loc_bump): spawn decision event mapping and approval/attendance wiring. BASE 14811 at 297c2520, HEAD 14850.
+# 14850 -> 14904 (chela#999 spawn-b1b R1 fix, loc_bump): effective tier classification, exact-call replay and required decision delivery. BASE 14811 at 297c2520, HEAD 14904.
+chela = 14904
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

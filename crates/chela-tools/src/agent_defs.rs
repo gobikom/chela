@@ -198,6 +198,9 @@ fn parse_def(text: &str, path: &Path) -> Result<AgentDef, String> {
     let name = name
         .filter(|n| !n.is_empty())
         .ok_or_else(|| "missing name".to_string())?;
+    if name == "fork" {
+        return Err("agent name `fork` is reserved".to_string());
+    }
     if tools.as_ref().is_some_and(Vec::is_empty) {
         return Err("unparseable tools:".to_string());
     }
@@ -295,6 +298,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         dir
+    }
+
+    #[test]
+    fn t_a1_fork_name_reserved() {
+        let root = scratch("reserved-fork");
+        let agents = root.join(".claude/agents");
+        write(
+            &agents,
+            "fork.md",
+            "---\nname: fork\ntools: read_file\n---\nrestricted",
+        );
+        let registry = AgentRegistry::discover(&root, None);
+        assert!(registry.resolve("fork").is_err());
+        assert_eq!(registry.errors().len(), 1);
+        assert_eq!(registry.errors()[0].0, agents.join("fork.md"));
+        assert!(registry.errors()[0].1.contains("reserved"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

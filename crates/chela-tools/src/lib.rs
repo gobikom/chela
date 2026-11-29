@@ -66,6 +66,7 @@ pub mod file_ops;
 pub mod http;
 pub mod monitor;
 pub mod sandbox;
+pub mod spawn_gate;
 pub mod subagent;
 
 mod await_reply;
@@ -2608,7 +2609,7 @@ pub fn agent_tool_spec(reg: &agent_defs::AgentRegistry) -> Option<ToolSpec> {
         name: agent_defs::AGENT_TOOL.to_string(),
         description: format!(
             "Run an isolated subagent (not a tmux peer; see agent_send) with its own context and \
-             tools; only its final result returns. subagent_type must be one of:{listing}"
+             tools; only its final result returns. subagent_type must be `fork` or one of:{listing}"
         ),
         input_schema: json!({
             "type": "object",

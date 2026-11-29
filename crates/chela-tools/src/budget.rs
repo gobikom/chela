@@ -350,28 +350,43 @@ impl ProactiveBudget {
         self.lock().close_with(reason.to_string());
     }
 
-    /// Charge one wake, spawn or fork before it starts. All under one lock; with a ledger the
-    /// charge is on disk before it is accepted.
-    ///
-    /// # Errors
-    /// The budget is closed, a cap is reached or unknown, or the kind's count is used up, or
-    /// the new count could not be written.
+    fn refusal_reason(state: &State, kind: Kind) -> Option<String> {
+        state
+            .closed
+            .clone()
+            .or_else(|| Self::cap_reason(&state.limits, &state.spent))
+            .or_else(|| {
+                let (used, max, name) = match kind {
+                    Kind::Wake => (state.spent.wakes, state.limits.max_wakes, "max_wakes"),
+                    Kind::Spawn => (state.spent.spawns, state.limits.max_spawns, "max_spawns"),
+                    Kind::Fork => (state.spent.forks, state.limits.max_forks, "max_forks"),
+                };
+                (used >= max).then(|| format!("{name} {max} reached"))
+            })
+    }
+
+    #[must_use]
+    pub fn would_refuse(&self, kind: Kind) -> Option<String> {
+        Self::refusal_reason(&self.lock(), kind)
+    }
+
+    pub(crate) fn confirm_refusal(&self, kind: Kind) -> Option<Refusal> {
+        let mut state = self.lock();
+        let reason = Self::refusal_reason(&state, kind)?;
+        if state.closed.is_none() {
+            state.close_with(reason.clone());
+        }
+        Some(Self::refuse(&mut state, reason))
+    }
+
+    /// Charge under one lock, persisting before admission. A refused charge must stop the start.
     #[must_use = "a refused charge must stop the start"]
     pub fn charge(&self, kind: Kind) -> Result<Spent, Refusal> {
         let mut state = self.lock();
-        if let Some(reason) = state.closed.clone() {
-            return Err(Self::refuse(&mut state, reason));
-        }
-        let reason = Self::cap_reason(&state.limits, &state.spent).or_else(|| {
-            let (used, max, name) = match kind {
-                Kind::Wake => (state.spent.wakes, state.limits.max_wakes, "max_wakes"),
-                Kind::Spawn => (state.spent.spawns, state.limits.max_spawns, "max_spawns"),
-                Kind::Fork => (state.spent.forks, state.limits.max_forks, "max_forks"),
-            };
-            (used >= max).then(|| format!("{name} {max} reached"))
-        });
-        if let Some(reason) = reason {
-            state.close_with(reason.clone());
+        if let Some(reason) = Self::refusal_reason(&state, kind) {
+            if state.closed.is_none() {
+                state.close_with(reason.clone());
+            }
             return Err(Self::refuse(&mut state, reason));
         }
         let mut next = state.spent.clone();
