@@ -2945,6 +2945,7 @@ fn policy_base_chain(
     profile: Option<&str>,
     config_tier: chela_policy::TierPolicy,
     selected: Box<dyn PolicyEngine>,
+    approval_default: bool,
 ) -> PolicyChain {
     let mut chain = PolicyChain::new().push(GitSafetyPolicy).push(BudgetPolicy);
     if let Some(profile_name) = profile {
@@ -2958,7 +2959,55 @@ fn policy_base_chain(
     if !config_tier.is_empty() {
         chain = chain.push(config_tier);
     }
+    // chela#1192 K3: with a human on the approval channel and no operator tier for any
+    // command tool, command tools default to `require_approval`. Pushed BEFORE `selected`
+    // and never replacing it: a later terminal deny (headless L1/L2, chela#24) still wins
+    // over this Ask, so no non-tier deny is ever turned into an approval.
+    if approval_default {
+        chain = chain.push(chela_policy::TierPolicy::new(
+            chela_policy::COMMAND_TOOLS
+                .iter()
+                .map(|tool| ((*tool).to_string(), chela_policy::ToolTier::RequireApproval))
+                .collect(),
+            chela_policy::ToolTier::AutoAllow,
+        ));
+    }
     chain.push_boxed(selected)
+}
+
+/// chela#1192 K3: the one-time startup notice for the case a human CANNOT approve bash —
+/// headless policy with credentials on disk and no active confinement denies bash
+/// terminally (chela#24), so the default `require_approval` tier never gets to ask.
+/// Says how to make bash approvable instead of leaving a UI to wonder where its card went.
+fn bash_unavailable_notice(
+    approval_channel: bool,
+    policy_choice: PolicyChoice,
+    ctx: &PolicyContext,
+) -> Option<String> {
+    (approval_channel
+        && policy_choice == PolicyChoice::Headless
+        && ctx.has_credentials
+        && !ctx.confinement_active)
+        .then(|| {
+            "credentials are on disk and confinement is off: bash is denied for this run \
+             (chela#24) and cannot be approved. Start with --sandbox <preset> to make bash \
+             approvable."
+                .to_string()
+        })
+}
+
+/// chela#1192 K3: whether `--approval-channel` runs get the default `require_approval`
+/// tier for command tools — only when the operator's `tool_tiers` names none of them
+/// (an explicit `auto_allow`/`forbidden`/`require_approval` on `bash` or `monitor_start`
+/// always wins).
+fn approval_default_for_commands(
+    approval_channel: bool,
+    tool_tiers: &std::collections::HashMap<String, chela_policy::ToolTier>,
+) -> bool {
+    approval_channel
+        && !tool_tiers
+            .keys()
+            .any(|tool| chela_policy::is_command_tool(tool))
 }
 
 /// chela#858: decide which executor carries the MCP registry and whether an
@@ -3398,6 +3447,7 @@ fn build_runtime_with_emitter(
         options.profile.as_deref(),
         chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
         selected_policy,
+        approval_default_for_commands(options.approval_channel, config.tool_tiers()),
     );
     // chela#286 Step 6: wrap inner chain with OverridePolicy, then PhasePolicyLayer.
     // Invariant: phase restrictions wrap overrides → phase cannot be overridden.
@@ -3860,6 +3910,15 @@ fn build_runtime_with_emitter(
     if let Some(warning) = warning {
         emitter.emit_lossy(&warning);
     }
+    if let Some(message) =
+        bash_unavailable_notice(options.approval_channel, policy_choice, &policy_context)
+    {
+        emitter.emit_lossy(&Event::Error {
+            code: "bash_unavailable".to_string(),
+            fatal: false,
+            message,
+        });
+    }
     if let Some(message) = chela_policy::allow_all_waiver_message(
         policy_choice == PolicyChoice::AllowAll && options.hermetic.is_none(),
         policy_was_explicit,
@@ -3919,6 +3978,7 @@ fn build_runtime_with_emitter(
             options.profile.as_deref(),
             chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
             bridge_selected,
+            approval_default_for_commands(options.approval_channel, config.tool_tiers()),
         );
         let bridge_overrides = chela_policy::load_config_overrides(config.home());
         let bridge_human = std::env::var("CHELA_POLICY_OVERRIDE").ok();
@@ -7587,8 +7647,12 @@ mod tests {
             std::collections::HashMap::new(),
             chela_policy::ToolTier::AutoAllow,
         );
-        let chain =
-            super::policy_base_chain(Some("plan"), empty_config_tier, Box::new(AllowAllPolicy));
+        let chain = super::policy_base_chain(
+            Some("plan"),
+            empty_config_tier,
+            Box::new(AllowAllPolicy),
+            false,
+        );
         let decision = chain.check("bash", &serde_json::json!({"command": "true"}), None);
         assert!(
             !matches!(decision, chela_policy::PolicyDecision::Allow),
@@ -7598,11 +7662,296 @@ mod tests {
             std::collections::HashMap::new(),
             chela_policy::ToolTier::AutoAllow,
         );
-        let chain = super::policy_base_chain(None, empty_config_tier, Box::new(AllowAllPolicy));
+        let chain =
+            super::policy_base_chain(None, empty_config_tier, Box::new(AllowAllPolicy), false);
         assert!(matches!(
             chain.check("bash", &serde_json::json!({"command": "true"}), None),
             chela_policy::PolicyDecision::Allow
         ));
+    }
+
+    // ---- chela#1192 K3: approval-channel default tier (decision matrix B1-B13) ----
+
+    mod approval_default {
+        use super::super::{
+            approval_default_for_commands, bash_unavailable_notice, policy_base_chain,
+            AllowAllPolicy, HeadlessPolicy, PolicyChoice, PolicyContext, PolicyEngine,
+        };
+        use chela_policy::{Approval, PolicyDecision, ToolTier};
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        const CRED: &str = "/home/u/.chela/credentials.json";
+
+        fn ctx(has_credentials: bool, confinement_active: bool) -> PolicyContext {
+            PolicyContext {
+                has_credentials,
+                credential_paths: [std::path::PathBuf::from(CRED)].into_iter().collect(),
+                cwd: std::path::PathBuf::from("/work"),
+                confinement_active,
+                ..PolicyContext::default()
+            }
+        }
+
+        fn tiers(pairs: &[(&str, ToolTier)]) -> HashMap<String, ToolTier> {
+            pairs.iter().map(|(k, v)| ((*k).to_string(), *v)).collect()
+        }
+
+        /// The chain exactly as both call sites build it (direct + agent/ bridge share
+        /// `approval_default_for_commands` + `policy_base_chain`).
+        fn chain(
+            profile: Option<&str>,
+            config: &HashMap<String, ToolTier>,
+            selected: Box<dyn PolicyEngine>,
+            approval_channel: bool,
+        ) -> chela_policy::PolicyChain {
+            policy_base_chain(
+                profile,
+                chela_policy::TierPolicy::new(config.clone(), ToolTier::AutoAllow),
+                selected,
+                approval_default_for_commands(approval_channel, config),
+            )
+        }
+
+        fn ls() -> serde_json::Value {
+            json!({"command": "ls"})
+        }
+
+        fn asks(a: &Approval) -> bool {
+            matches!(a, Approval::Ask { rule_id, .. } if rule_id == "tier.approval-required")
+        }
+
+        fn is_headless_deny(a: &Approval, id: &str) -> bool {
+            matches!(a, Approval::Decided(PolicyDecision::DenyTerminal { policy_id, .. }
+                | PolicyDecision::Deny { policy_id, .. }) if policy_id == id)
+        }
+
+        #[test]
+        fn approval_default_asks_for_bash_without_credentials() {
+            // B1
+            let c = chain(None, &HashMap::new(), Box::new(HeadlessPolicy), true);
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
+            assert!(asks(&got), "{got:?}");
+        }
+
+        #[test]
+        fn approval_default_never_overrides_headless_l1() {
+            // B2: credentials on disk, confinement off -> terminal deny, never Ask.
+            let c = chain(None, &HashMap::new(), Box::new(HeadlessPolicy), true);
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(true, false)));
+            assert!(
+                is_headless_deny(&got, "headless.bash-capability"),
+                "{got:?}"
+            );
+        }
+
+        #[test]
+        fn approval_default_never_overrides_headless_l2() {
+            // B3: confined, but the command reads a credential path -> deny, never Ask.
+            let c = chain(None, &HashMap::new(), Box::new(HeadlessPolicy), true);
+            let cmd = json!({"command": format!("cat {CRED}")});
+            let got = c.check_with_approval("bash", &cmd, Some(&ctx(true, true)));
+            assert!(
+                is_headless_deny(&got, "headless.credential-path"),
+                "{got:?}"
+            );
+        }
+
+        #[test]
+        fn approval_default_asks_when_confined() {
+            // B4
+            let c = chain(None, &HashMap::new(), Box::new(HeadlessPolicy), true);
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(true, true)));
+            assert!(asks(&got), "{got:?}");
+        }
+
+        #[test]
+        fn explicit_auto_allow_suppresses_default() {
+            // B5
+            let cfg = tiers(&[("bash", ToolTier::AutoAllow)]);
+            let c = chain(None, &cfg, Box::new(HeadlessPolicy), true);
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
+            assert_eq!(got, Approval::Decided(PolicyDecision::Allow));
+        }
+
+        #[test]
+        fn explicit_forbidden_still_terminal() {
+            // B6
+            let cfg = tiers(&[("bash", ToolTier::Forbidden)]);
+            let c = chain(None, &cfg, Box::new(HeadlessPolicy), true);
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
+            assert!(is_headless_deny(&got, "tier.forbidden"), "{got:?}");
+        }
+
+        #[test]
+        fn unrelated_tier_config_keeps_default() {
+            // B7: the default is keyed on command-tool keys, not on "config empty".
+            let cfg = tiers(&[("write_file", ToolTier::RequireApproval)]);
+            assert!(approval_default_for_commands(true, &cfg));
+            let c = chain(None, &cfg, Box::new(HeadlessPolicy), true);
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
+            assert!(asks(&got), "{got:?}");
+        }
+
+        #[test]
+        fn monitor_start_asks_like_bash() {
+            // B8
+            let c = chain(None, &HashMap::new(), Box::new(HeadlessPolicy), true);
+            let got = c.check_with_approval(
+                "monitor_start",
+                &json!({"command": "tail -f x"}),
+                Some(&ctx(false, false)),
+            );
+            assert!(asks(&got), "{got:?}");
+            let cfg = tiers(&[("monitor_start", ToolTier::AutoAllow)]);
+            assert!(
+                !approval_default_for_commands(true, &cfg),
+                "an operator tier on any command tool suppresses the default"
+            );
+        }
+
+        #[test]
+        fn profile_review_plus_default_single_request() {
+            // B9: one Ask (the first is kept), not two.
+            let c = chain(
+                Some("review"),
+                &HashMap::new(),
+                Box::new(HeadlessPolicy),
+                true,
+            );
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
+            assert!(asks(&got), "{got:?}");
+        }
+
+        #[test]
+        fn profile_orchestrate_unchanged() {
+            // B10
+            let with = chain(
+                Some("orchestrate"),
+                &HashMap::new(),
+                Box::new(AllowAllPolicy),
+                true,
+            );
+            let without = chain(
+                Some("orchestrate"),
+                &HashMap::new(),
+                Box::new(AllowAllPolicy),
+                false,
+            );
+            let c = ctx(false, false);
+            let a = with.check_with_approval("bash", &ls(), Some(&c));
+            assert_eq!(a, without.check_with_approval("bash", &ls(), Some(&c)));
+            assert!(
+                matches!(a, Approval::Decided(PolicyDecision::DenyTerminal { .. })),
+                "{a:?}"
+            );
+        }
+
+        #[test]
+        fn allow_all_with_channel_asks() {
+            // B12
+            let c = chain(None, &HashMap::new(), Box::new(AllowAllPolicy), true);
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(true, false)));
+            assert!(asks(&got), "{got:?}");
+        }
+
+        #[test]
+        fn non_command_tools_are_untouched_by_the_default() {
+            let c = chain(None, &HashMap::new(), Box::new(HeadlessPolicy), true);
+            for tool in ["read_file", "write_file", "edit_file", "grep_search"] {
+                let got = c.check_with_approval(tool, &json!({}), Some(&ctx(false, false)));
+                assert_eq!(got, Approval::Decided(PolicyDecision::Allow), "{tool}");
+            }
+        }
+
+        #[test]
+        fn no_channel_decisions_identical_matrix() {
+            // B11: without --approval-channel every decision equals the pre-change chain
+            // (no injected layer), over the whole matrix of contexts, tools and configs.
+            let configs = [
+                HashMap::new(),
+                tiers(&[("bash", ToolTier::AutoAllow)]),
+                tiers(&[("bash", ToolTier::Forbidden)]),
+                tiers(&[("bash", ToolTier::RequireApproval)]),
+                tiers(&[("write_file", ToolTier::RequireApproval)]),
+            ];
+            let cred_cmd = json!({"command": format!("cat {CRED}")});
+            for profile in [None, Some("review"), Some("plan"), Some("orchestrate")] {
+                for cfg in &configs {
+                    for (creds, conf) in [(false, false), (true, false), (true, true)] {
+                        for allow_all in [false, true] {
+                            let pick = || -> Box<dyn PolicyEngine> {
+                                if allow_all {
+                                    Box::new(AllowAllPolicy)
+                                } else {
+                                    Box::new(HeadlessPolicy)
+                                }
+                            };
+                            let new = chain(profile, cfg, pick(), false);
+                            // The pre-change construction, spelled out.
+                            let mut old = chela_policy::PolicyChain::new()
+                                .push(chela_policy::GitSafetyPolicy)
+                                .push(chela_policy::BudgetPolicy);
+                            if let Some(p) = profile {
+                                if let Some(t) = chela_policy::profile_tiers(p) {
+                                    old = old.push(chela_policy::TierPolicy::new(
+                                        t,
+                                        chela_policy::profile_default_tier(p),
+                                    ));
+                                }
+                            }
+                            let ct =
+                                chela_policy::TierPolicy::new(cfg.clone(), ToolTier::AutoAllow);
+                            if !ct.is_empty() {
+                                old = old.push(ct);
+                            }
+                            let old = old.push_boxed(pick());
+                            let c = ctx(creds, conf);
+                            for (tool, input) in [
+                                ("bash", ls()),
+                                ("bash", cred_cmd.clone()),
+                                ("monitor_start", ls()),
+                                ("write_file", json!({})),
+                            ] {
+                                assert_eq!(
+                                    new.check_with_approval(tool, &input, Some(&c)),
+                                    old.check_with_approval(tool, &input, Some(&c)),
+                                    "profile={profile:?} cfg={cfg:?} creds={creds} conf={conf} \
+                                     allow_all={allow_all} tool={tool}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn default_is_off_without_the_channel() {
+            assert!(!approval_default_for_commands(false, &HashMap::new()));
+            assert!(approval_default_for_commands(true, &HashMap::new()));
+        }
+
+        #[test]
+        fn startup_warns_bash_unavailable_under_approval_channel() {
+            let msg = bash_unavailable_notice(true, PolicyChoice::Headless, &ctx(true, false))
+                .expect("notice");
+            assert!(msg.contains("--sandbox"), "{msg}");
+            assert!(msg.contains("chela#24"), "{msg}");
+        }
+
+        #[test]
+        fn no_notice_without_channel_or_when_bash_is_askable() {
+            let c = ctx(true, false);
+            assert!(bash_unavailable_notice(false, PolicyChoice::Headless, &c).is_none());
+            assert!(
+                bash_unavailable_notice(true, PolicyChoice::Headless, &ctx(true, true)).is_none()
+            );
+            assert!(
+                bash_unavailable_notice(true, PolicyChoice::Headless, &ctx(false, false)).is_none()
+            );
+            assert!(bash_unavailable_notice(true, PolicyChoice::AllowAll, &c).is_none());
+        }
     }
 
     #[test]

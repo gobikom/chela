@@ -289,26 +289,36 @@ impl Session {
         approval_channel: bool,
         env: &[(&str, &str)],
     ) -> Self {
-        let root = std::env::temp_dir().join(format!("chela-651-e2e-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        for dir in ["home", "chela-home", "tmp"] {
-            std::fs::create_dir_all(root.join(dir)).expect("sandbox");
-        }
-        std::fs::write(
-            root.join("chela-home/config.json"),
+        Self::start_full(
+            tag,
+            first,
+            approval_channel,
+            env,
+            &["--policy", "allow-all"],
             r#"{"tool_tiers":{"bash":"require_approval"}}"#,
         )
-        .expect("config");
+    }
+
+    /// [`Self::start_env`], plus the policy/extra CLI args and the config.json text.
+    fn start_full(
+        tag: &str,
+        first: impl Fn(&Path) -> String,
+        approval_channel: bool,
+        env: &[(&str, &str)],
+        extra_args: &[&str],
+        config: &str,
+    ) -> Self {
+        let root = std::env::temp_dir().join(format!("chela-651-e2e-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["home", "chela-home", "tmp", "ws"] {
+            std::fs::create_dir_all(root.join(dir)).expect("sandbox");
+        }
+        std::fs::write(root.join("chela-home/config.json"), config).expect("config");
         let bodies = Arc::default();
         let url = mock_provider_with(first(&root), Arc::clone(&bodies));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
-        cmd.args([
-            "--interactive",
-            "--input-format",
-            "stream-json",
-            "--policy",
-            "allow-all",
-        ]);
+        cmd.args(["--interactive", "--input-format", "stream-json"]);
+        cmd.args(extra_args);
         if approval_channel {
             cmd.arg("--approval-channel");
         }
@@ -1737,5 +1747,153 @@ fn a_reattach_mid_execution_rebuilds_the_plan_and_takes_new_epoch_decisions() {
         e["type"] == "plan_progress" && e["status"] == "cancelled" && e["step_id"] == "s2"
     });
     let (_, _, root) = session.finish(second, 3);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// ---- chela#1192: K3 default approval tier + K2 duplicate-prompt wire sequence ----
+
+/// The kernel's `--cwd` for a session started with tag `tag`: the `ws` dir inside its
+/// scratch root, i.e. a workspace that does NOT contain the scratch HOME (so the
+/// `--sandbox` preset really confines, instead of downgrading on a secret inside it).
+#[cfg(target_os = "linux")]
+fn ws_of(tag: &str) -> String {
+    std::env::temp_dir()
+        .join(format!("chela-651-e2e-{tag}-{}/ws", std::process::id()))
+        .to_str()
+        .expect("utf-8 temp dir")
+        .to_string()
+}
+
+/// K3 (AC1/B4): `--approval-channel`, no `tool_tiers`, confinement on (credentials present
+/// via the env key) → bash asks; an `allow` runs it exactly once.
+// Linux-only (chela#1008): --approval-channel and --sandbox need Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn confined_bash_without_tool_tiers_asks_and_allow_runs_it() {
+    let ws = ws_of("k3ask");
+    let mut session = Session::start_full(
+        "k3ask",
+        |_| bash_call_sse("echo ran >> ran.log"),
+        true,
+        &[],
+        &["--sandbox", "workspace-write", "--cwd", &ws],
+        "{}",
+    );
+    session.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
+    let request = session.wait_for("approval_request", |e| e["type"] == "approval_request");
+    assert_eq!(request["tool"], "bash");
+    assert_eq!(request["tier"], "require_approval");
+    assert!(
+        !std::path::Path::new(&ws).join("ran.log").exists(),
+        "the call ran before it was approved"
+    );
+    session.send(answer(&request, "a1", "allow"));
+    assert_eq!(session.ack("a1")["status"], "accepted");
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], false, "{result}");
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let (events, _, root) = session.finish();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "approval_request")
+            .count(),
+        1,
+        "{events:#?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(&ws).join("ran.log")).expect("ran.log"),
+        "ran\n"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// K3 (AC2/B2): credentials present and no confinement → bash stays terminally denied
+/// (chela#24): a `policy_block`, NO `approval_request`, and exactly one non-fatal
+/// `bash_unavailable` startup notice naming `--sandbox`.
+#[cfg(target_os = "linux")]
+#[test]
+fn unconfined_bash_with_credentials_is_denied_and_the_run_says_why_once() {
+    let mut session = Session::start_full(
+        "k3deny",
+        |_| bash_call_sse("echo ran >> ran.log"),
+        true,
+        &[],
+        &[],
+        "{}",
+    );
+    session.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let (events, _, root) = session.finish();
+    assert!(
+        !events.iter().any(|e| e["type"] == "approval_request"),
+        "a terminal deny must never become a request: {events:#?}"
+    );
+    let block = events
+        .iter()
+        .find(|e| e["type"] == "policy_block")
+        .expect("policy_block");
+    assert_eq!(block["policy_id"], "headless.bash-capability");
+    let notices: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "error" && e["code"] == "bash_unavailable")
+        .collect();
+    assert_eq!(notices.len(), 1, "{events:#?}");
+    assert_eq!(notices[0]["fatal"], false);
+    assert!(notices[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--sandbox"));
+    assert!(!root.join("ran.log").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// K3 (AC3): without `--approval-channel` no `bash_unavailable` notice appears.
+#[test]
+fn no_bash_unavailable_notice_without_the_channel() {
+    let mut session = Session::start_full("k3nochan", |_| text_sse(), false, &[], &[], "{}");
+    session.send(json!({"type": "prompt", "id": "p1", "text": "hi"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let (events, _, root) = session.finish();
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["type"] == "error" && e["code"] == "bash_unavailable"),
+        "{events:#?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// K2 (B16): a prompt re-sent inside the dedup window makes no provider call and is
+/// answered on the wire with `input_ack` (accepted) → `turn_end{duplicate_skipped}`,
+/// with no `turn_start` and no message in between. Pinned because UI clients key on
+/// it: the spike's apparent silence was a client waiting for a `turn_start`.
+#[test]
+fn a_resent_prompt_ends_with_turn_end_duplicate_skipped_and_no_provider_call() {
+    let mut session = Session::start_full("k2dup", |_| text_sse(), false, &[], &[], "{}");
+    session.send(json!({"type": "prompt", "id": "p1", "text": "hello"}));
+    session.wait_for("first turn_end", |e| e["type"] == "turn_end");
+    let after_first = session.seen.len();
+    session.send(json!({"type": "prompt", "id": "p2", "text": "hello"}));
+    session.wait_for("second turn_end", |e| {
+        e["type"] == "turn_end" && e["stop_reason"] == "duplicate_skipped"
+    });
+    let calls = session.bodies.lock().expect("bodies").len();
+    let (events, _, root) = session.finish();
+    assert_eq!(calls, 1, "the duplicate must not reach the provider");
+    // Everything between the second prompt's ack and its turn_end is nothing.
+    let second: Vec<&str> = events
+        .iter()
+        .skip_while(|e| !(e["type"] == "input_ack" && e["input_id"] == "p2"))
+        .map(|e| e["type"].as_str().unwrap_or("?"))
+        .take(2)
+        .collect();
+    assert_eq!(second, ["input_ack", "turn_end"], "{events:#?}");
+    assert!(
+        !events[after_first..]
+            .iter()
+            .any(|e| e["type"] == "turn_start" || e["type"] == "message"),
+        "{events:#?}"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
