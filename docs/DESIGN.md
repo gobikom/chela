@@ -474,7 +474,18 @@ resume(session_id) -> session                           # reattach from SQLite s
     only) is a new action that goes through the whole policy chain again, and `allow_session`
     pre-answers the same (rule, normalised action) for the rest of the session. A deny from any
     other layer (forbidden, git-safety, secret, phase, hook, headless) is never asked, and no
-    other mode ever waits;
+    other mode ever waits. **Default tier (chela#1192):** with `--approval-channel`, when the
+    operator's `tool_tiers` names no command tool (`bash`, `monitor_start`), those tools default
+    to `require_approval`, so a UI gets an `approval_request` without configuring a tier; an
+    explicit tier on either (`auto_allow`, `forbidden`, `require_approval`) wins, and without
+    the flag nothing changes. This only adds an Ask: when credentials are on disk and no
+    `--sandbox` confinement is active, headless denies `bash` terminally (chela#24) and that
+    deny is never turned into a request. chela says so once at startup as
+    `error {code: "bash_unavailable", fatal: false}` (held after `process_start` like
+    `policy_waived`); start with `--sandbox <preset>` to make bash approvable. A prompt re-sent
+    inside the 300 s dedup window makes no provider call: its `input_ack` (accepted) is
+    followed directly by `turn_end {stop_reason: "duplicate_skipped"}`, with no `turn_start`
+    and no `message`; `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);
     **user requests** (P1c, `--approval-channel` only, queued as work and run between turns
     in arrival order): `user_shell {command}` runs a command the user typed through the
     complete `bash` policy chain with one waiver, the tier rule's `require_approval` (the user
