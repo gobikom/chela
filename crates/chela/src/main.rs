@@ -9517,6 +9517,7 @@ mod tests {
             emitter: emitter.clone(),
             context_gauge: Arc::default(),
             usage: Default::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
         };
         let mut rt = chela_kernel::ConversationRuntime::new(
             chela_context::Session::new(),
@@ -9790,6 +9791,7 @@ mod tests {
             emitter,
             context_gauge: std::sync::Arc::default(),
             usage: Default::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
         }));
         rt.run_turn("fan out").unwrap();
         let rows = store.proposal_book().unwrap().list().unwrap();
@@ -10933,7 +10935,10 @@ mod tests {
             let start = prod.find(name).expect("fn exists");
             &prod[start..start + prod[start..].find("\n}\n").expect("fn end")]
         };
-        let main = fn_body("\nfn main() -> ProcessExitCode {");
+        // chela#999 sync: main 1.49.1 split `main` into a wrapper (`run_main`, then the final
+        // warning flush) and `run_main`, which now holds the boundary.
+        assert!(fn_body("\nfn main() -> ProcessExitCode {").contains("run_main()"));
+        let main = fn_body("\nfn run_main() -> ProcessExitCode {");
         let call = main
             .find("lifetime::Lifetime::panic_boundary(")
             .expect("main calls the boundary");

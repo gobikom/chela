@@ -155,14 +155,6 @@ impl Drop for Fixture {
     }
 }
 
-fn settle(ctx: &SubagentContext) {
-    let end = Instant::now() + Duration::from_secs(15);
-    while ctx.background.outstanding() && ctx.background.take().is_empty() {
-        assert!(Instant::now() < end, "background work never settled");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 fn drain(ctx: &SubagentContext) -> Vec<String> {
     let end = Instant::now() + Duration::from_secs(15);
     let mut out = ctx.background.take();
