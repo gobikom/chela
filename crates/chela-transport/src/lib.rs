@@ -11,8 +11,13 @@
 //! discipline (approved plan, "v0 non-foreclosure requirements" §2). If you find yourself
 //! reaching for a truncation constant in this file, the logic belongs one crate down.
 
+pub mod scrub;
 pub mod session_spool;
 pub mod text;
+
+/// chela#765: the reported build version (`<semver>+<sha>`), re-exported from chela-policy —
+/// where the one build script lives — for the crates that depend on this one and not on it.
+pub use chela_policy::BUILD_VERSION;
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -252,6 +257,17 @@ pub enum Event {
         tier: String,
         rule: String,
         reason: String,
+        /// chela#1075 B21: `action` with credential shapes and known secrets masked, for the
+        /// operator-visible prompt. `action` and `action_hash` stay as hashed; the human still
+        /// approves them. Absent when nothing was masked, and from an older producer.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        action_display: Option<String>,
+        /// Like `action_display`, for `reason`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason_display: Option<String>,
+        /// How many parts the display copies hide; set with either display field.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hidden_parts: Option<u32>,
     },
     /// chela#651 P1c (K3): the result of a `user_shell` frame `id`. Not in the
     /// model's context unless the client sends `share {id}`. `blocked` carries
@@ -4011,5 +4027,32 @@ mod usage_event_tests {
         assert!(unknown.get("total_cost_usd").is_none(), "{unknown}");
         assert_eq!(value(task(Some(0.0)))["cost_usd"], 0.0, "free stays 0");
         assert_eq!(value(process(Some(0.25)))["total_cost_usd"], 0.25);
+    }
+
+    /// chela#1075 B21 3a: the redacted display copy of an approval is additive — omitted when
+    /// `None`, present when set, and a frame without it still parses as the same JSON.
+    #[test]
+    fn approval_request_display_fields_are_optional_on_the_wire() {
+        let base = |display: bool| Event::ApprovalRequest {
+            id: "t1.0".into(),
+            tool: "bash".into(),
+            action: "bash: {}".into(),
+            action_hash: "h".into(),
+            tier: "require_approval".into(),
+            rule: "r".into(),
+            reason: "why".into(),
+            action_display: display.then(|| "bash: [REDACTED:auth]".to_string()),
+            reason_display: None,
+            hidden_parts: display.then_some(1),
+        };
+        let plain = serde_json::to_value(base(false)).unwrap();
+        for key in ["action_display", "reason_display", "hidden_parts"] {
+            assert!(plain.get(key).is_none(), "{key} omitted: {plain}");
+        }
+        let shown = serde_json::to_value(base(true)).unwrap();
+        assert_eq!(shown["action_display"], "bash: [REDACTED:auth]");
+        assert_eq!(shown["hidden_parts"], 1);
+        assert!(shown.get("reason_display").is_none(), "{shown}");
+        assert_eq!(shown["action"], "bash: {}", "raw action unchanged");
     }
 }

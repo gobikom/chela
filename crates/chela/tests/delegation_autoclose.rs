@@ -9,6 +9,10 @@
 //!
 //! Every fixture lives under a fresh `std::env::temp_dir()` root; the tmux target named in
 //! the delegation prefix does not exist, so `ping_reply` falls back to the reply file only.
+//! chela#1025: "does not exist" is made true by a test-owned tmux socket dir — the child
+//! never asks the ambient or the default server, which could hold a session of that name.
+
+mod common;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -57,8 +61,9 @@ const TEXT_SSE: &str = concat!(
     "\n\n",
 );
 
-/// Fresh sandbox under the OS temp dir: HOME, CHELA_HOME, TMPDIR and the cwd, all empty.
-struct Sandbox(PathBuf);
+/// Fresh sandbox under the OS temp dir: HOME, CHELA_HOME, TMPDIR and the cwd, all empty,
+/// plus the test-owned tmux socket dir the child is confined to.
+struct Sandbox(PathBuf, common::OwnedTmux);
 
 impl Sandbox {
     fn new(tag: &str) -> Self {
@@ -67,7 +72,7 @@ impl Sandbox {
         for sub in ["home", "chela-home", "tmp", "cwd/reply"] {
             std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
         }
-        Self(root)
+        Self(root, common::OwnedTmux::new())
     }
 
     fn reply_dir(&self) -> PathBuf {
@@ -75,14 +80,24 @@ impl Sandbox {
     }
 
     fn run(&self, base_url: &str, stdin: &str) -> Output {
+        self.run_with_path(
+            base_url,
+            stdin,
+            std::env::var_os("PATH").unwrap_or_default(),
+        )
+    }
+
+    fn run_with_path(&self, base_url: &str, stdin: &str, path: std::ffi::OsString) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
             .args(["--interactive", "--output-format", "stream-json"])
             .current_dir(self.0.join("cwd"))
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("PATH", path)
             .env("HOME", self.0.join("home"))
             .env("CHELA_HOME", self.0.join("chela-home"))
             .env("TMPDIR", self.0.join("tmp"))
+            // chela#1025: with no `TMUX`, tmux resolves its socket under this dir only.
+            .env("TMUX_TMPDIR", self.1.dir())
             .env("CHELA_MODEL", "claude-opus-5")
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")
             .env("ANTHROPIC_BASE_URL", base_url)
@@ -289,4 +304,49 @@ fn reply_to_another_caller_does_not_close_the_delegation() {
         2,
         "{evs:?}"
     );
+}
+
+/// T-X1 (chela#1025): every tmux call the delegation makes names the test-owned socket
+/// dir and no ambient `TMUX`. A `tmux` first on PATH records each call's environment and
+/// arguments and answers "no such session". Perturbation: drop `TMUX_TMPDIR` from
+/// `Sandbox::run_with_path` and the recorded calls carry no socket dir (the default socket).
+#[test]
+fn every_tmux_call_of_a_delegation_stays_on_the_test_owned_socket() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new("x1");
+    let bin = sandbox.0.join("bin");
+    std::fs::create_dir_all(&bin).expect("wrapper dir");
+    let trace = sandbox.0.join("tmux-trace");
+    let wrapper = bin.join("tmux");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s|%s|%s\\n' \"${{TMUX_TMPDIR-}}\" \"${{TMUX-}}\" \"$*\" >> '{}'\nexit 1\n",
+            trace.display()
+        ),
+    )
+    .expect("write the tmux wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+
+    let (url, _bodies) = mock_provider(Mode::Reply);
+    let out = sandbox.run_with_path(&url, &delegation_prompt(&sandbox), path);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let calls = std::fs::read_to_string(&trace)
+        .unwrap_or_else(|e| panic!("the delegation never called tmux ({e}); stderr:\n{err}"));
+    let owned = sandbox.1.dir().to_string_lossy().into_owned();
+    assert!(
+        calls.lines().any(|call| call.contains("has-session")),
+        "the reply path asks tmux for its target: {calls}"
+    );
+    for call in calls.lines() {
+        let mut fields = call.splitn(3, '|');
+        assert_eq!(
+            (fields.next(), fields.next()),
+            (Some(owned.as_str()), Some("")),
+            "a tmux call left the test-owned socket: {call}"
+        );
+    }
 }

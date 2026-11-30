@@ -104,13 +104,13 @@ if grep -q '\.github/' <<<"$clean_output"; then
 fi
 
 # 8. chela#647 — --no-branch-rule (the CI pull_request form) skips ONLY rule B: bench-only
-#    from a feature branch passes here (bench-branch-guard enforces B), and rule A still
+#    from a feature branch passes here (gate-rules-guard enforces B), and rule A still
 #    rejects a PR touching both trees.
 git checkout --quiet feat/sneaky-bench
 if ! nb_out=$("$REPO/scripts/bench-separation-gate.sh" "$BASE" HEAD --no-branch-rule 2>&1); then
   echo "SELF-TEST FAIL: --no-branch-rule still applied rule B:"; printf '%s\n' "$nb_out"; exit 1
 fi
-if ! grep -q 'bench-branch-guard' <<<"$nb_out"; then
+if ! grep -q 'gate-rules-guard' <<<"$nb_out"; then
   echo "SELF-TEST FAIL: --no-branch-rule did not say where rule B is enforced:"; printf '%s\n' "$nb_out"; exit 1
 fi
 git checkout --quiet bench/both

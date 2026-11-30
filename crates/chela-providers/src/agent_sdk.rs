@@ -18,29 +18,223 @@ use tokio::process::Command;
 
 use crate::process_group::TrackedGroup;
 
-/// Strip C0/C1 and Unicode bidi/invisible control characters before writing
-/// subprocess-derived strings to the operator's terminal. Prevents OSC-52
-/// clipboard writes, ANSI display spoofing, and Trojan-Source bidi tricks.
-/// Always appends a newline so truncated lines don't merge with the next.
+/// Scrub credential shapes, strip C0/C1 and Unicode bidi/invisible format characters, and
+/// scrub again (one line, via `chela_transport::scrub::scrub_one_line`) before writing
+/// subprocess-derived strings to the operator's terminal. Prevents token leaks (chela#1014
+/// addendum E), OSC-52 clipboard writes, ANSI display spoofing, and Trojan-Source bidi
+/// tricks. The scrub sees the whole line before the 512-char cut. Always appends a newline
+/// so truncated lines don't merge with the next.
 fn sanitize_diag(s: &str) -> String {
-    let body = s.trim_end_matches('\n');
-    let mut out: String = body.chars().filter(|c| diag_safe(*c)).take(512).collect();
+    let mut out: String = chela_transport::scrub::scrub_one_line(s.trim_end_matches('\n'))
+        .chars()
+        .take(512)
+        .collect();
     out.push('\n');
     out
 }
 
-/// A character `sanitize_diag` keeps: no C0/C1 control but a tab, no bidi or invisible one.
-fn diag_safe(c: char) -> bool {
-    let bidi_or_invisible = matches!(
-        c,
-        '\u{200B}'..='\u{200F}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    );
-    (c == '\t' || !c.is_control()) && !bidi_or_invisible
+/// Registers the child's own process group (session mode only). A registration refused
+/// because shutdown has begun (chela#1010) killed the group: the leader is reaped here
+/// and the spawn is reported as refused.
+async fn register_group(
+    child: &mut tokio::process::Child,
+    own_group: bool,
+) -> std::io::Result<Option<TrackedGroup>> {
+    let Some(pid) = child.id().filter(|_| own_group) else {
+        return Ok(None);
+    };
+    match TrackedGroup::new(pid) {
+        Ok(group) => Ok(Some(group)),
+        Err(refused) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(crate::process_group::REAP_GRACE, child.wait()).await;
+            Err(refused)
+        }
+    }
+}
+
+/// chela#1014 addendum E: drain the subprocess's stderr line by line — each line decoded
+/// lossily, so one invalid UTF-8 line neither ends the drain nor drops the next line —
+/// noting an auth signal and echoing the line through [`StderrLines`] (a multi-line private
+/// key withheld, every other line through [`sanitize_diag`]).
+async fn drain_stderr(stderr: impl tokio::io::AsyncRead + Unpin, flag: Arc<AtomicBool>) {
+    let mut reader = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    let mut lines = StderrLines::default();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                if is_auth_signal(&line) {
+                    flag.store(true, Ordering::Release);
+                }
+                for out in lines.line(&line) {
+                    // A checked write: `eprint!` panics on EPIPE/ENOSPC, which would end this
+                    // task and let the child block on a full pipe. Keep draining either way.
+                    let _lost = chela_kernel::compact::write_warning_best_effort(
+                        &mut std::io::stderr(),
+                        &out,
+                    );
+                }
+            }
+            Err(e) => {
+                let _lost = chela_kernel::compact::write_warning_best_effort(
+                    &mut std::io::stderr(),
+                    &format!("[agent_sdk] stderr drain error: {e}\n"),
+                );
+                break;
+            }
+        }
+    }
+    if let Some(out) = lines.finish() {
+        let _lost = chela_kernel::compact::write_warning_best_effort(&mut std::io::stderr(), &out);
+    }
+}
+
+/// The lines [`drain_stderr`] prints for the subprocess's stderr, one raw line at a time.
+/// B11 r2 (N2): a private key opened on one line and continued on the next is withheld —
+/// its body lines and END line are not printed, one summary line stands for them. The run
+/// ends at the END line, at the first line that is not key body (printed as usual), or at
+/// the end of the stream.
+#[derive(Default)]
+struct StderrLines {
+    /// `Some(n)` inside a key, `n` lines withheld so far.
+    withheld: Option<usize>,
+    /// chela#1132: the cap was reached and its notice printed. The run stays open (saturated,
+    /// no longer counted) so the key's tail is still withheld; only END or a non-key line ends it.
+    capped: bool,
+}
+
+impl StderrLines {
+    fn line(&mut self, raw: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(n) = self.withheld {
+            let end = key_marker(raw, "END").is_some();
+            if !end && is_prose_word(raw) {
+                out.push(format!("[claude] {}", sanitize_diag(raw)));
+                return out;
+            }
+            if end || is_key_body(raw) || is_base64_dense(raw) {
+                if !self.capped {
+                    self.withheld = Some(n + 1);
+                }
+                if end {
+                    out.extend(self.finish());
+                } else if !self.capped && n + 1 >= KEY_RUN_LINE_CAP {
+                    // chela#1132: stop counting and say so ONCE (count only); every further
+                    // key-like line stays withheld without a line of its own.
+                    self.capped = true;
+                    out.push(format!(
+                        "[claude] [REDACTED:private-key] (line cap {KEY_RUN_LINE_CAP} reached; \
+                         further key lines withheld)\n"
+                    ));
+                }
+                return out;
+            }
+            out.extend(self.finish());
+        }
+        if let Some(end) = key_marker(raw, "BEGIN") {
+            if key_marker(&raw[end..], "END").is_none() {
+                self.withheld = Some(0);
+            }
+        }
+        out.push(format!("[claude] {}", sanitize_diag(raw)));
+        out
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if std::mem::take(&mut self.capped) {
+            self.withheld = None;
+            return None; // the cap notice already stood for this run
+        }
+        self.withheld
+            .take()
+            .map(|n| format!("[claude] [REDACTED:private-key] ({n} lines withheld)\n"))
+    }
+}
+
+/// chela#1132: the most lines one key run counts before its cap notice. Past it the run stays
+/// open and uncounted, so the tail of a long or END-less key is still withheld.
+const KEY_RUN_LINE_CAP: usize = 64;
+
+/// chela#1132: a line this long and at least 90% base64 alphabet is key material even if one
+/// stray character keeps it from being pure body. Trade-off: a long hash, URL or JWT that
+/// appears inside a run is withheld too.
+const BASE64_DENSE_MIN_LEN: usize = 40;
+
+/// B37 (#1075): the one-word diagnostics the subprocess prints right after a key body. Such a
+/// line is printed WITHOUT ending the withheld run (body lines after it stay withheld), so
+/// a narrow-folded key cannot reopen the stream by chance. Exact match, case-insensitive; no
+/// shape heuristic. Trade-off: a key body line that happens to spell one of these words
+/// prints (a few characters of key); every other line keeps the old behaviour, so a short
+/// all-lowercase key tail such as `abcd` stays withheld.
+const PROSE_WORDS: [&str; 10] = [
+    "error", "done", "failed", "ok", "warning", "fatal", "killed", "aborted", "timeout", "eof",
+];
+
+fn is_prose_word(line: &str) -> bool {
+    let t = line.trim();
+    PROSE_WORDS.iter().any(|w| t.eq_ignore_ascii_case(w))
+}
+
+/// The end of the first `-----<kind> … PRIVATE KEY[ BLOCK]-----` marker in `line`.
+fn key_marker(line: &str, kind: &str) -> Option<usize> {
+    let open = format!("-----{kind} ");
+    let mut from = 0;
+    while let Some(at) = line[from..].find(&open) {
+        let label_start = from + at + open.len();
+        let rest = &line[label_start..];
+        if let Some(close) = rest.find("-----") {
+            let label = &rest[..close];
+            if (label.ends_with("PRIVATE KEY") || label.ends_with("PRIVATE KEY BLOCK"))
+                && label.chars().all(|c| c.is_ascii_uppercase() || c == ' ')
+            {
+                return Some(label_start + close + 5);
+            }
+        }
+        from = label_start;
+    }
+    None
+}
+
+/// chela#1132: at least [`BASE64_DENSE_MIN_LEN`] chars, at least 90% of them base64 alphabet.
+fn is_base64_dense(line: &str) -> bool {
+    let t = line.trim();
+    let total = t.chars().count();
+    let b64 = t
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        .count();
+    total >= BASE64_DENSE_MIN_LEN && b64 * 10 >= total * 9
+}
+
+/// A line inside a key: empty, base64 only, or an armor header.
+fn is_key_body(line: &str) -> bool {
+    let t = line.trim();
+    t.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        || ["Proc-Type:", "DEK-Info:", "Version:", "Comment:"]
+            .iter()
+            .any(|h| t.starts_with(h))
+}
+
+/// chela#1014 addendum E: the subprocess-supplied `control_request` subtype, scrubbed onto
+/// one control-free line for the operator's stderr.
+fn unsupported_subtype_line(subtype: &str) -> String {
+    format!(
+        "[agent_sdk] unsupported control_request subtype: {} — sending error",
+        chela_transport::scrub::scrub_one_line(subtype)
+    )
+}
+
+/// chela#1126: the warning for a stream that ended without a result event.
+fn no_result_warning(collected: usize) -> AssistantEvent {
+    AssistantEvent::ProviderWarning(format!(
+        "claude exited without result event \u{2014} synthesizing MessageStop \
+         (events collected: {collected}); response may be truncated"
+    ))
 }
 
 /// Env vars that must not be inherited by the subprocess.
@@ -105,10 +299,10 @@ struct SyntheticText {
     text: String,
     recent: String,
     auth: bool,
-    /// Deltas since the last block, their first `SYNTHETIC_TEXT_CAP` bytes (`streamed_cut`
-    /// past that).
+    /// Deltas since the last block, their first `SYNTHETIC_TEXT_CAP` bytes. chela#1017: a
+    /// block counts as a repeat only when these deltas START WITH it — a capped prefix
+    /// never matches a longer block, so the block (the latest message) is always kept.
     streamed: String,
-    streamed_cut: bool,
 }
 
 /// chela#1004: the bound on a `<synthetic>` message's kept text, and on its named tail.
@@ -137,14 +331,10 @@ impl SyntheticText {
         self.recent.drain(..keep);
         if !block {
             let room = SYNTHETIC_TEXT_CAP - self.streamed.len();
-            self.streamed_cut |= piece.len() > room;
             self.streamed.push_str(head_of(piece, room));
         } else {
             let (streamed, piece) = (self.streamed.trim(), piece.trim());
-            let repeat = !piece.is_empty()
-                && (streamed.starts_with(piece)
-                    || self.streamed_cut && piece.starts_with(streamed));
-            self.streamed_cut = false;
+            let repeat = !piece.is_empty() && streamed.starts_with(piece);
             self.streamed = match repeat {
                 true => streamed.get(piece.len()..).unwrap_or("").to_string(),
                 false => String::new(),
@@ -165,7 +355,10 @@ impl SyntheticText {
     /// The rejection's text: the sanitized tail, which holds the last message, or a fixed
     /// phrase when nothing printable is left — never an empty name.
     fn describe(&self) -> String {
-        let kept: Vec<char> = self.text.chars().filter(|c| diag_safe(*c)).collect();
+        // Addendum E: scrubbed whole, before the tail cut, so no token prefix survives.
+        let kept: Vec<char> = chela_transport::scrub::scrub_one_line(&self.text)
+            .chars()
+            .collect();
         let tail: String = kept[kept.len().saturating_sub(SYNTHETIC_TAIL_CHARS)..]
             .iter()
             .collect();
@@ -360,7 +553,9 @@ pub async fn stream(
     let mut child = cmd
         .spawn()
         .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude: {e}")))?;
-    let group = session.and_then(|_| child.id()).map(TrackedGroup::new);
+    let group = register_group(&mut child, session.is_some())
+        .await
+        .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude: {e}")))?;
     let drive = async {
         let mut stdin = child
             .stdin
@@ -377,26 +572,7 @@ pub async fn stream(
         let stderr_had_auth = Arc::new(AtomicBool::new(false));
         let mut stderr_task = if let Some(stderr) = child.stderr.take() {
             let flag = Arc::clone(&stderr_had_auth);
-            Some(tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr);
-                let mut line = String::new();
-                loop {
-                    match reader.read_line(&mut line).await {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            if is_auth_signal(&line) {
-                                flag.store(true, Ordering::Release);
-                            }
-                            eprint!("[claude] {}", sanitize_diag(&line));
-                            line.clear();
-                        }
-                        Err(e) => {
-                            eprintln!("[agent_sdk] stderr drain error: {e}");
-                            break;
-                        }
-                    }
-                }
-            }))
+            Some(tokio::spawn(drain_stderr(stderr, flag)))
         } else {
             None
         };
@@ -690,11 +866,8 @@ pub async fn stream(
             .iter()
             .any(|e| matches!(e, AssistantEvent::MessageStop))
         {
-            eprintln!(
-                "[agent_sdk] warning: claude exited without result event — \
-             synthesizing MessageStop (events collected: {})",
-                events.len()
-            );
+            // chela#1126: in-band, so the turn observer is the one writer.
+            events.push(no_result_warning(events.len()));
             events.push(AssistantEvent::MessageStop);
         }
 
@@ -864,6 +1037,36 @@ fn input_reported(usage: &Value) -> bool {
         let n = usage.get(field).and_then(Value::as_u64);
         n.is_some_and(|n| u32::try_from(n).is_ok())
     })
+}
+
+/// chela#1003: a `result`'s `modelUsage` — each serving model (`agent/`-prefixed, made inert
+/// as any response-named model is; `<synthetic>` is no model call) with its own usage, `None`
+/// when the entry's counts are absent, unreadable or report no input side. Sorted by model.
+fn model_usage(result: &Value) -> Vec<(String, Option<TokenUsage>)> {
+    let entries = result.get("modelUsage").and_then(Value::as_object);
+    let mut named: Vec<_> = entries
+        .into_iter()
+        .flatten()
+        .filter_map(|(model, entry)| {
+            let model = crate::serving_model("", model)?;
+            let usage = serde_json::json!({
+                "input_tokens": entry.get("inputTokens"),
+                "output_tokens": entry.get("outputTokens"),
+                "cache_creation_input_tokens": entry.get("cacheCreationInputTokens"),
+                "cache_read_input_tokens": entry.get("cacheReadInputTokens"),
+            });
+            // Both counts must be present; an absent one is not a measured 0.
+            let has = |name: &str| entry.get(name).is_some_and(|v| !v.is_null());
+            let whole = has("inputTokens")
+                && has("outputTokens")
+                && input_reported(&usage)
+                && !unreadable_field(&usage);
+            let usage = usage_from_json(&usage).filter(|_| whole);
+            Some((format!("{}{model}", crate::AGENT_MODEL_PREFIX), usage))
+        })
+        .collect();
+    named.sort_by(|a, b| a.0.cmp(&b.0));
+    named
 }
 
 /// R15: a usage field present (not absent, not `null`) that `usage_from_json` cannot read.
@@ -1037,10 +1240,9 @@ impl AgentSession {
         let mut child = cmd
             .spawn()
             .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude (bridge): {e}")))?;
-        let group = in_session
-            .then(|| child.id())
-            .flatten()
-            .map(TrackedGroup::new);
+        let group = register_group(&mut child, in_session)
+            .await
+            .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude (bridge): {e}")))?;
 
         let stdin = child
             .stdin
@@ -1054,26 +1256,7 @@ impl AgentSession {
         let stderr_had_auth = Arc::new(AtomicBool::new(false));
         let stderr_task = child.stderr.take().map(|stderr| {
             let flag = Arc::clone(&stderr_had_auth);
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr);
-                let mut line = String::new();
-                loop {
-                    match reader.read_line(&mut line).await {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            if is_auth_signal(&line) {
-                                flag.store(true, Ordering::Release);
-                            }
-                            eprint!("[claude] {}", sanitize_diag(&line));
-                            line.clear();
-                        }
-                        Err(e) => {
-                            eprintln!("[agent_sdk] stderr drain error: {e}");
-                            break;
-                        }
-                    }
-                }
-            })
+            tokio::spawn(drain_stderr(stderr, flag))
         });
 
         Ok(Self {
@@ -1413,13 +1596,16 @@ impl AgentSession {
                             let previous = previous.filter(|&p| p != index);
                             let open = shared.iter().position(|(key, _)| *key == parent);
                             if previous.is_some() || open.is_some() {
+                                // chela#1017: a same-id restart of a call already on this
+                                // shared stream opens no new message — not counted again.
+                                let fresh = !self.turn_calls[index].ambiguous;
                                 for i in previous.into_iter().chain([index]) {
                                     let call = &mut self.turn_calls[i];
                                     (call.ambiguous, call.unreadable, call.usage) =
                                         (true, true, None);
                                 }
                                 match open {
-                                    Some(open) => shared[open].1 += 1,
+                                    Some(open) => shared[open].1 += usize::from(fresh),
                                     None => shared.push((parent.clone(), 2)),
                                 }
                             }
@@ -1564,7 +1750,7 @@ impl AgentSession {
                                         "capabilities": { "tools": {} },
                                         "serverInfo": {
                                             "name": "chela",
-                                            "version": env!("CARGO_PKG_VERSION"),
+                                            "version": chela_transport::BUILD_VERSION,
                                         },
                                     },
                                 })
@@ -1712,10 +1898,7 @@ impl AgentSession {
                             )));
                         }
                     } else {
-                        eprintln!(
-                            "[agent_sdk] unsupported control_request subtype: \
-                             {subtype} — sending error"
-                        );
+                        eprintln!("{}", unsupported_subtype_line(subtype));
                         let error_response = json!({
                             "type": "control_response",
                             "response": {
@@ -1780,11 +1963,30 @@ impl AgentSession {
                     let one_model = models.len() <= 1;
                     // A turn left with no call and no usage is one usage-missing call already.
                     if self.turn_calls.is_empty() && raw.and_then(usage_from_json).is_some() {
-                        self.turn_calls.push(TurnCall {
-                            model: models.pop().filter(|_| one_model),
-                            usage: result_cumulative.filter(|_| first_result && one_model),
-                            ..TurnCall::default()
-                        });
+                        // chela#1003: `modelUsage` names the models that served the turn. One
+                        // model is the call's; several, each with its own counts, are a call
+                        // apiece at its own rate; a split with a gap is usage-missing.
+                        let named = model_usage(&v);
+                        if first_result && named.len() > 1 && named.iter().all(|n| n.1.is_some()) {
+                            let call = |(model, usage)| TurnCall {
+                                model: Some(model),
+                                usage,
+                                ..TurnCall::default()
+                            };
+                            self.turn_calls.extend(named.into_iter().map(call));
+                        } else {
+                            let known = named.len() == 1 || (named.is_empty() && one_model);
+                            let model = match named.len() {
+                                0 => models.pop().filter(|_| one_model),
+                                1 => named.into_iter().next().map(|n| n.0),
+                                _ => None,
+                            };
+                            self.turn_calls.push(TurnCall {
+                                model,
+                                usage: result_cumulative.filter(|_| first_result && known),
+                                ..TurnCall::default()
+                            });
+                        }
                     }
                     events.push(AssistantEvent::MessageStop);
                     saw_result = true;
@@ -1848,11 +2050,8 @@ impl AgentSession {
             .iter()
             .any(|e| matches!(e, AssistantEvent::MessageStop))
         {
-            eprintln!(
-                "[agent_sdk] warning: claude exited without result event — \
-                 synthesizing MessageStop (events collected: {})",
-                events.len()
-            );
+            // chela#1126: in-band, so the turn observer is the one writer.
+            events.push(no_result_warning(events.len()));
             events.push(AssistantEvent::MessageStop);
         }
 
@@ -1866,6 +2065,231 @@ impl AgentSession {
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
+
+    /// chela#1014 addendum E (codex QA r1 #5): SDK stderr is credential-scrubbed and
+    /// control-free — a token, TAB, U+061C and U+2060 go; ZWNJ/ZWJ stay. The subtype
+    /// echo takes the same path. Fake token shape built at runtime.
+    #[test]
+    fn sdk_diag_scrubs_tokens_and_format_chars() {
+        let tok = format!("ghp_{}", "T".repeat(36));
+        let out = super::sanitize_diag(&format!("e {tok}\t\u{061C}x\u{2060}y \u{200C}\u{200D}\n"));
+        assert_eq!(out, "e [REDACTED:github-token] xy \u{200C}\u{200D}\n");
+        let sub = super::unsupported_subtype_line(&format!("a\u{1b}]52;{tok}\u{7}\nb"));
+        assert_eq!(
+            sub,
+            "[agent_sdk] unsupported control_request subtype: a]52;[REDACTED:github-token] b \
+             — sending error"
+        );
+    }
+
+    /// Every line `StderrLines` prints for `input`, the end-of-stream summary included.
+    fn stderr_out(input: &[&str]) -> Vec<String> {
+        let mut lines = super::StderrLines::default();
+        let mut out: Vec<String> = input.iter().flat_map(|l| lines.line(l)).collect();
+        out.extend(lines.finish());
+        out
+    }
+
+    /// B11 r2 T5 (N2, B6, B8): a private key printed over several stderr lines shows none
+    /// of its body lines nor its END line — one summary line instead; prose after it
+    /// prints; a one-line key leaves no state behind. Fake key built at runtime.
+    #[test]
+    fn drain_stderr_withholds_private_key_body() {
+        let body = format!("MIIEvQIBADANBg{}", "kq".repeat(25));
+        let out = stderr_out(&[
+            "QA-PEM -----BEGIN RSA PRIVATE KEY-----\n",
+            "Proc-Type: 4,ENCRYPTED\n",
+            &format!("{body}\n"),
+            "\n",
+            &format!("{body}==\n"),
+            "-----END RSA PRIVATE KEY-----\n",
+            "after the key\n",
+        ]);
+        assert_eq!(
+            out,
+            [
+                "[claude] QA-PEM [REDACTED:private-key]\n",
+                "[claude] [REDACTED:private-key] (5 lines withheld)\n",
+                "[claude] after the key\n",
+            ]
+        );
+        let out = stderr_out(&[
+            &format!("k -----BEGIN EC PRIVATE KEY-----{body}-----END EC PRIVATE KEY----- t\n"),
+            &format!("{body}\n"),
+        ]);
+        assert_eq!(
+            out,
+            [
+                "[claude] k [REDACTED:private-key] t\n".to_string(),
+                format!("[claude] {body}\n"),
+            ]
+        );
+    }
+
+    /// B11 r2 T6 (N2, B7): with no END marker the withheld run ends at the first line that
+    /// is not key body — that line IS printed — or at the end of the stream.
+    #[test]
+    fn drain_stderr_key_state_ends_at_prose() {
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkw";
+        let out = stderr_out(&[
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            &format!("{body}\n"),
+            "error: cannot load key\n",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n",
+            "Version: x\n",
+            &format!("{body}\n"),
+        ]);
+        assert_eq!(
+            out,
+            [
+                "[claude] [REDACTED:private-key]\n",
+                "[claude] [REDACTED:private-key] (1 lines withheld)\n",
+                "[claude] error: cannot load key\n",
+                "[claude] [REDACTED:private-key]\n",
+                "[claude] [REDACTED:private-key] (2 lines withheld)\n",
+            ]
+        );
+    }
+
+    /// B37 (#1075): a prose word among the key lines is printed and does NOT end the
+    /// run, so every body line after it stays withheld (counted in the same run).
+    #[test]
+    fn drain_stderr_prose_word_is_printed_without_ending_the_key_run() {
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkw";
+        let out = stderr_out(&[
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            &format!("{body}\n"),
+            "ok\n",
+            &format!("{body}x\n"),
+            &format!("{body}y\n"),
+            "-----END OPENSSH PRIVATE KEY-----\n",
+        ]);
+        assert_eq!(
+            out,
+            [
+                "[claude] [REDACTED:private-key]\n",
+                "[claude] ok\n",
+                "[claude] [REDACTED:private-key] (4 lines withheld)\n",
+            ]
+        );
+        assert!(!out.join("").contains("QUJD"));
+        for word in ["ERROR", "Done", "failed", "Eof"] {
+            let out = stderr_out(&[
+                "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+                &format!("{body}\n"),
+                &format!("{word}\n"),
+            ]);
+            assert!(
+                out.contains(&format!("[claude] {word}\n")),
+                "{word}: {out:?}"
+            );
+        }
+        // A short lowercase tail is not a prose word: it stays withheld.
+        let out = stderr_out(&[
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            &format!("{body}\n"),
+            "abcd\n",
+            "-----END OPENSSH PRIVATE KEY-----\n",
+        ]);
+        assert_eq!(
+            out,
+            [
+                "[claude] [REDACTED:private-key]\n",
+                "[claude] [REDACTED:private-key] (3 lines withheld)\n",
+            ]
+        );
+    }
+
+    /// chela#1132: the END line ends the run and is itself withheld; prose after it prints.
+    #[test]
+    fn key_run_ends_at_end_marker_and_withholds_it() {
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkw";
+        let out = stderr_out(&[
+            "-----BEGIN PRIVATE KEY-----\n",
+            &format!("{body}\n"),
+            "-----END PRIVATE KEY-----\n",
+            &format!("{body}\n"),
+        ]);
+        assert_eq!(
+            out[1],
+            "[claude] [REDACTED:private-key] (2 lines withheld)\n"
+        );
+        assert_eq!(out[2], format!("[claude] {body}\n"));
+        assert!(!out[..2].join("").contains("END PRIVATE"));
+    }
+
+    /// chela#1132: past the cap the notice prints ONCE and the run stays open: every later key
+    /// line (and the END line) is withheld; prose after the run still prints.
+    #[test]
+    fn key_run_cap_keeps_withholding_the_tail() {
+        assert_eq!(super::KEY_RUN_LINE_CAP, 64);
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkw";
+        let mut input = vec!["-----BEGIN PRIVATE KEY-----\n".to_string()];
+        input.extend((0..70).map(|_| format!("{body}\n")));
+        input.push("-----END PRIVATE KEY-----\n".to_string());
+        input.push("after the key\n".to_string());
+        let refs: Vec<&str> = input.iter().map(String::as_str).collect();
+        let out = stderr_out(&refs);
+        assert_eq!(
+            out,
+            [
+                "[claude] [REDACTED:private-key]\n",
+                "[claude] [REDACTED:private-key] (line cap 64 reached; further key lines withheld)\n",
+                "[claude] after the key\n",
+            ]
+        );
+        assert!(!out.join("").contains("QUJD"));
+        // An END-less capped run ends at a non-key line, which prints.
+        let mut input = vec!["-----BEGIN PRIVATE KEY-----\n".to_string()];
+        input.extend((0..70).map(|_| format!("{body}\n")));
+        input.push("error: cannot load key\n".to_string());
+        let refs: Vec<&str> = input.iter().map(String::as_str).collect();
+        let out = stderr_out(&refs);
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(out[2], "[claude] error: cannot load key\n");
+    }
+
+    /// chela#1132: a long, almost-all-base64 line with a stray character stays withheld.
+    #[test]
+    fn key_run_withholds_dense_base64_line_with_stray_char() {
+        let dense = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkw error";
+        assert!(!super::is_key_body(dense));
+        let out = stderr_out(&[
+            "-----BEGIN PRIVATE KEY-----\n",
+            &format!("{dense}\n"),
+            "-----END PRIVATE KEY-----\n",
+        ]);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(!out.join("").contains("QUJD"));
+        // Prose of the same length is not dense: it prints and ends the run.
+        let out = stderr_out(&[
+            "-----BEGIN PRIVATE KEY-----\n",
+            "the subprocess could not load that key file at all\n",
+        ]);
+        assert!(out.contains(
+            &"[claude] the subprocess could not load that key file at all\n".to_string()
+        ));
+    }
+
+    /// chela#1126: no result event is an in-band warning that names the truncation.
+    #[test]
+    fn no_result_event_warns_in_band() {
+        assert!(matches!(
+            super::no_result_warning(3),
+            chela_kernel::AssistantEvent::ProviderWarning(m)
+                if m.contains("without result event") && m.contains("(events collected: 3)")
+        ));
+    }
+
+    /// chela#1014 addendum E: an invalid UTF-8 stderr line neither ends the drain nor drops
+    /// the next line — the auth signal on the line after it is still seen.
+    #[tokio::test]
+    async fn sdk_stderr_drain_survives_invalid_utf8() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let input: &[u8] = b"bad \xc2\x9b \xed\xa0\x80 line\nNot logged in \xc2\xb7 run /login\n";
+        super::drain_stderr(input, flag.clone()).await;
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+    }
 
     #[test]
     fn parse_assistant_text_block() {
@@ -1907,6 +2331,74 @@ mod tests {
         assert_eq!(usage.input_tokens, 8);
         assert_eq!(usage.cache_read_input_tokens, 0);
         assert_eq!(usage.output_tokens, 0);
+    }
+
+    /// chela#1003 review: an entry with only some of the two required counts is not a whole
+    /// usage; the absent count must not become a priced 0.
+    #[test]
+    fn model_usage_partial_entry_is_usage_missing() {
+        let usage_of = |json: &str| {
+            let result: Value = serde_json::from_str(json).unwrap();
+            super::model_usage(&result)
+                .into_iter()
+                .map(|n| n.1)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            usage_of(r#"{"modelUsage":{"claude-opus-4-10":{"inputTokens":5}}}"#),
+            [None],
+            "no outputTokens"
+        );
+        assert_eq!(
+            usage_of(
+                r#"{"modelUsage":{"claude-opus-4-10":{"outputTokens":5,"cacheReadInputTokens":2}}}"#
+            ),
+            [None],
+            "no inputTokens"
+        );
+        let mixed = usage_of(
+            r#"{"modelUsage":{"claude-opus-4-10":{"inputTokens":7,"outputTokens":3},
+                "claude-haiku-5-5":{"inputTokens":5}}}"#,
+        );
+        assert!(mixed[0].is_none(), "partial entry: {mixed:?}");
+        assert!(mixed[1].is_some(), "whole entry: {mixed:?}");
+    }
+
+    /// chela#1003: `modelUsage` entries become `agent/` models with their own usage; an
+    /// entry without whole counts has none, `<synthetic>` is skipped, a hostile key is inert.
+    #[test]
+    fn model_usage_reads_each_entry_and_never_invents_counts() {
+        let result: Value = serde_json::from_str(
+            r#"{"modelUsage":{
+                "claude-opus-4-10":{"inputTokens":7,"outputTokens":3,"cacheReadInputTokens":5,"cacheCreationInputTokens":2,"costUSD":1.5},
+                "claude-haiku-5-5":{"outputTokens":9},
+                "claude-sonnet-5-5":{"inputTokens":-1,"outputTokens":9},
+                "<synthetic>":{"inputTokens":1,"outputTokens":1},
+                "x\u001b y":{"costUSD":2}}}"#,
+        )
+        .unwrap();
+        let named = super::model_usage(&result);
+        let models: Vec<_> = named.iter().map(|n| n.0.as_str()).collect();
+        let want = [
+            "claude-haiku-5-5",
+            "claude-opus-4-10",
+            "claude-sonnet-5-5",
+            "x??y",
+        ];
+        assert_eq!(models, want.map(|m| format!("agent/{m}")));
+        let usage: Vec<_> = named.iter().map(|n| n.1).collect();
+        let opus = usage[1].expect("whole counts");
+        assert_eq!((opus.input_tokens, opus.output_tokens), (7, 3), "{usage:?}");
+        assert_eq!(
+            (
+                opus.cache_read_input_tokens,
+                opus.cache_creation_input_tokens
+            ),
+            (5, 2)
+        );
+        assert!(usage[0].is_none() && usage[2].is_none() && usage[3].is_none());
+        assert!(super::model_usage(&serde_json::json!({ "modelUsage": 3 })).is_empty());
+        assert!(super::model_usage(&serde_json::json!({})).is_empty());
     }
 
     #[test]
@@ -2068,6 +2560,32 @@ mod tests {
         t.add("second", true);
         t.add("second", true);
         assert_eq!(t.text, "first second second");
+    }
+
+    /// T19 (chela#1017): deltas cut at the cap, then a block LONGER than the kept prefix —
+    /// the block is the latest message and is kept, not dropped as a repeat.
+    #[test]
+    fn synthetic_text_capped_delta_keeps_the_latest_block() {
+        let mut t = super::SyntheticText::default();
+        t.add(&format!("{}OLD", "x".repeat(4096)), false);
+        t.add(&format!("{}LATEST_MARKER", "x".repeat(4096)), true);
+        assert!(t.describe().ends_with("LATEST_MARKER"), "{}", t.describe());
+        assert!(t.text.len() <= super::SYNTHETIC_TEXT_CAP);
+    }
+
+    /// T20 (chela#1017): whitespace-only deltas past the cap trim to "" — a following
+    /// block is still kept.
+    #[test]
+    fn synthetic_text_whitespace_capped_delta_keeps_the_block() {
+        let mut t = super::SyntheticText::default();
+        t.add(&" ".repeat(4097), false);
+        t.add("LATEST_MARKER", true);
+        assert!(
+            t.text.ends_with("LATEST_MARKER"),
+            "{:?}",
+            &t.text[t.text.len() - 20..]
+        );
+        assert_eq!(t.describe(), "LATEST_MARKER");
     }
 
     /// chela#1004: the rejection names the tail (the last message), sanitized — multi-byte

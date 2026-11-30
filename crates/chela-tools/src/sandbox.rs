@@ -1062,7 +1062,15 @@ fn run_probe(mut command: Command, limit: Duration) -> ProbeResult {
         .stderr(Stdio::piped())
         .process_group(0);
     match command.spawn() {
-        Ok(child) => wait_bounded(child, limit),
+        Ok(mut child) => {
+            // chela#1062: tracked for the exit sweep while the probe runs.
+            match chela_providers::process_group::track_std_child(&mut child) {
+                Ok(_group) => wait_bounded(child, limit),
+                Err(error) => ProbeResult::Inconclusive(format!(
+                    "filesystem confinement probe not started: {error}"
+                )),
+            }
+        }
         Err(error) => {
             ProbeResult::Inconclusive(format!("filesystem confinement probe failed: {error}"))
         }

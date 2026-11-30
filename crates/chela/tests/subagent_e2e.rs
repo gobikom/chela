@@ -464,7 +464,8 @@ fn unknown_subagent_type_is_a_tool_error_and_starts_no_child() {
     assert_eq!(result["is_error"], true, "{result}");
     let output = result["output"].as_str().unwrap_or_default();
     assert!(
-        output.contains("unknown subagent_type \"nope\"") && output.contains("known: rev"),
+        output.contains("unknown subagent_type \"nope\"")
+            && output.contains("known: Explore, general-purpose, rev"),
         "{output}"
     );
     assert!(

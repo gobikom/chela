@@ -1,0 +1,297 @@
+//! chela#999 sync (main chela#1010 meets feat/spawn's attendance retry, queue and fan-out).
+//!
+//! Invariant: once process shutdown has begun, no child process starts on ANY path: a
+//! direct start, a queued background start, an attendance-aware retry, or a fan-out slot.
+//! Each such call ends with exactly one End note (when it began a Start) and a ToolError
+//! carrying `shutdown_refusal()`. There is no reservation leak, no budget charge for a call
+//! that arrives after shutdown, and no second spawn decision: the gate's one decision stands.
+//!
+//! Its own test binary: the shutdown flag is process-wide, so the tests here take turns and
+//! clear it again (`reset_shutdown_for_tests`, the chela#1126 hook).
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use chela_tools::agent_defs::AgentRegistry;
+use chela_tools::budget::{Limits, ProactiveBudget};
+use chela_tools::subagent::{Background, NoteSink, SubagentContext, SubagentNote};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Holds the turn and clears the shutdown flag again, panic included.
+struct Turn(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Turn {
+    fn take() -> Self {
+        let guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        chela_policy::process_registry::reset_shutdown_for_tests();
+        Self(guard)
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        chela_policy::process_registry::reset_shutdown_for_tests();
+    }
+}
+
+const REFUSAL: &str = "chela is shutting down, no new process group may start";
+const CALL: &str = r#"{"subagent_type":"rev","description":"d","prompt":"p"}"#;
+const BG_CALL: &str =
+    r#"{"subagent_type":"rev","description":"d","prompt":"p","run_in_background":true}"#;
+
+struct Fixture {
+    dir: PathBuf,
+    notes: Arc<Mutex<Vec<SubagentNote>>>,
+}
+
+impl Fixture {
+    /// `script` is what the fake child does if it ever starts; every start leaves a line in
+    /// `runs`, so "no child started" is `runs` missing or empty.
+    fn new(tag: &str, script: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("chela-999-sd-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("proj/.claude/agents")).expect("dirs");
+        std::fs::write(
+            dir.join("proj/.claude/agents/rev.md"),
+            "---\nname: rev\ndescription: d\n---\nYou review.",
+        )
+        .expect("definition");
+        let bin = dir.join("fake-chela");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho started >> \"{}/runs\"\n{script}\n",
+                dir.display()
+            ),
+        )
+        .expect("script");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        Self {
+            dir,
+            notes: Arc::default(),
+        }
+    }
+
+    fn ctx(
+        &self,
+        background: Background,
+        budget: Option<Arc<ProactiveBudget>>,
+        extra: impl Fn(&SubagentNote) + Send + Sync + 'static,
+    ) -> Arc<SubagentContext> {
+        let seen = Arc::clone(&self.notes);
+        let sink: NoteSink = Arc::new(move |note| {
+            extra(&note);
+            seen.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(note);
+            Ok(())
+        });
+        Arc::new(SubagentContext {
+            chela_bin: self.dir.join("fake-chela"),
+            parent_model: "claude-sonnet-5".to_string(),
+            parent_agent_id: "parent".to_string(),
+            enabled: ["read_file"].iter().map(ToString::to_string).collect(),
+            passthrough: Vec::new(),
+            registry: AgentRegistry::discover(&self.dir.join("proj"), None),
+            stall: Duration::from_secs(20),
+            caller_timeout_floor: chela_tools::subagent::caller_timeout_floor(None),
+            logs_dir: Some(self.dir.join("logs")),
+            cancel: None,
+            on_note: Some(sink),
+            background: Arc::new(background),
+            budget,
+            approval_tools: Default::default(),
+            attendance: None,
+        })
+    }
+
+    fn starts(&self) -> usize {
+        std::fs::read_to_string(self.dir.join("runs")).map_or(0, |t| t.lines().count())
+    }
+
+    fn count(&self, pick: impl Fn(&SubagentNote) -> bool) -> usize {
+        let notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        notes.iter().filter(|n| pick(n)).count()
+    }
+
+    fn ends(&self) -> usize {
+        self.count(|n| {
+            matches!(
+                n,
+                SubagentNote::End {
+                    status: "error",
+                    ..
+                }
+            )
+        })
+    }
+
+    fn starts_noted(&self) -> usize {
+        self.count(|n| matches!(n, SubagentNote::Start { .. }))
+    }
+
+    fn decisions(&self, id: &str) -> usize {
+        self.count(|n| matches!(n, SubagentNote::Decision { attempt_id, .. } if attempt_id == id))
+    }
+
+    fn charges(&self) -> Vec<String> {
+        let notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        notes
+            .iter()
+            .filter_map(|n| match n {
+                SubagentNote::BudgetCharge { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn settle(ctx: &SubagentContext) {
+    let end = Instant::now() + Duration::from_secs(15);
+    while ctx.background.outstanding() && ctx.background.take().is_empty() {
+        assert!(Instant::now() < end, "background work never settled");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn drain(ctx: &SubagentContext) -> Vec<String> {
+    let end = Instant::now() + Duration::from_secs(15);
+    let mut out = ctx.background.take();
+    while ctx.background.outstanding() {
+        assert!(
+            Instant::now() < end,
+            "background work never settled: {out:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        out.extend(ctx.background.take());
+    }
+    out.extend(ctx.background.take());
+    out
+}
+
+fn hold_open_for_write(bin: &Path) -> std::fs::File {
+    // exec of a file open for writing fails with ETXTBSY, which is what the retry loop is for.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(bin)
+        .expect("hold")
+}
+
+/// T-SYNC-1: shutdown begins after the gate decided and before the launch → no spawn, one
+/// End("error"), the error carries the refusal, and the gate's one decision stands.
+#[test]
+fn t_sync_shutdown_refuses_direct_start() {
+    let _turn = Turn::take();
+    let f = Fixture::new("direct", "exit 0");
+    let ctx = f.ctx(Background::default(), None, |note| {
+        if matches!(note, SubagentNote::Decision { .. }) {
+            chela_providers::process_group::kill_all();
+        }
+    });
+    let error = ctx
+        .run_blocking("toolu_1", CALL)
+        .expect_err("refused")
+        .to_string();
+    assert!(error.contains(REFUSAL), "{error}");
+    assert_eq!(f.starts(), 0, "a child started");
+    assert_eq!(f.ends(), 1, "exactly one End(error)");
+    assert_eq!(f.starts_noted(), 1);
+    assert_eq!(f.decisions("toolu_1"), 1, "the gate's one decision stands");
+}
+
+/// T-SYNC-2: shutdown begins between the retry attempts → the retry stops, no spawn, the
+/// reservation is released, and the failure names the refusal.
+#[test]
+fn t_sync_shutdown_stops_attendance_retry() {
+    let _turn = Turn::take();
+    let f = Fixture::new("retry", "exit 0");
+    let ctx = f.ctx(Background::default(), None, |note| {
+        if matches!(note, SubagentNote::Start { .. }) {
+            // The first attempt fails ETXTBSY at once, then the loop sleeps 50 ms per try.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(60));
+                chela_providers::process_group::kill_all();
+            });
+        }
+    });
+    let _writer = hold_open_for_write(&f.dir.join("fake-chela"));
+    let started = ctx.dispatch("toolu_1", BG_CALL).expect("accepted");
+    assert!(started.contains("running"), "{started}");
+    let notices = drain(&ctx);
+    drop(_writer);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains(REFUSAL), "{notices:?}");
+    assert_eq!(f.starts(), 0, "the retry spawned again");
+    assert_eq!(f.ends(), 1);
+    assert!(!ctx.background.outstanding(), "a reservation leaked");
+}
+
+/// T-SYNC-3: a queued background call reaches the slot wait after shutdown → refused, the
+/// slot is released, no start, and no budget charge for it.
+#[test]
+fn t_sync_shutdown_refuses_queued_start() {
+    let _turn = Turn::take();
+    let f = Fixture::new("queued", "sleep 30");
+    let budget = Arc::new(ProactiveBudget::new(Limits::default()));
+    let ctx = f.ctx(Background::with_limits(1, 1), Some(budget), |_| {});
+    ctx.dispatch("toolu_a", BG_CALL).expect("first starts");
+    let end = Instant::now() + Duration::from_secs(10);
+    while f.starts() < 1 {
+        assert!(Instant::now() < end, "the first child never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let queued = ctx.dispatch("toolu_b", BG_CALL).expect("second queues");
+    assert!(queued.contains("queued"), "{queued}");
+    // kill_all kills the first child's group, which frees its slot for the queued call.
+    chela_providers::process_group::kill_all();
+    let notices = drain(&ctx);
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    let queued_notice = notices
+        .iter()
+        .find(|n| n.contains("toolu_b"))
+        .expect("notice");
+    assert!(queued_notice.contains(REFUSAL), "{queued_notice}");
+    assert_eq!(f.starts(), 1, "the queued call started");
+    assert_eq!(f.charges(), ["toolu_a"], "the refused call was charged");
+    assert!(!ctx.background.outstanding(), "a slot leaked");
+}
+
+/// T-SYNC-4: fan-out of 3, shutdown begins after the gates and before the starts → none
+/// starts, each member is reported once in the combined notice, one End each.
+#[test]
+fn t_sync_shutdown_refuses_fanout_slot() {
+    let _turn = Turn::take();
+    let f = Fixture::new("fanout", "exit 0");
+    let ctx = f.ctx(Background::default(), None, |note| {
+        // The last member's decision is the last gate: the start loop follows it.
+        if matches!(note, SubagentNote::Decision { attempt_id, .. } if attempt_id == "toolu_f#2") {
+            chela_providers::process_group::kill_all();
+        }
+    });
+    let input = r#"{"subagent_type":"rev","description":"d","prompt":"p","run_in_background":true,"items":["a","b","c"]}"#;
+    let reply = ctx.dispatch("toolu_f", input).expect("accepted");
+    assert!(reply.contains("toolu_f#2"), "{reply}");
+    let notices = drain(&ctx);
+    assert_eq!(notices.len(), 1, "one combined notice: {notices:?}");
+    assert_eq!(
+        notices[0].matches(REFUSAL).count(),
+        3,
+        "each member reported once: {}",
+        notices[0]
+    );
+    assert_eq!(f.starts(), 0, "a member started");
+    assert_eq!(f.ends(), 3);
+    for i in 0..3 {
+        assert_eq!(f.decisions(&format!("toolu_f#{i}")), 1);
+    }
+    assert!(!ctx.background.outstanding());
+}

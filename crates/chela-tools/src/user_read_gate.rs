@@ -585,6 +585,9 @@ fn run(mut cmd: Command, input: &[u8], deadline: Instant) -> Result<Run, String>
         ));
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
+    // chela#1062: tracked for the exit sweep; held until this function returns.
+    let _group = chela_providers::process_group::track_std_child(&mut child)
+        .map_err(|e| format!("spawn: {e}"))?;
     let over = std::sync::Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<(u8, std::io::Result<Vec<u8>>)>();
     let mut stdin = child.stdin.take();

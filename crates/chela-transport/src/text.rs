@@ -260,7 +260,7 @@ impl TextRenderer {
         self.write_line(&format!(
             "{}{}  {}{}",
             self.fmt_color("1;36", "chela"),
-            self.fmt_color("2", &format!(" v{}", env!("CARGO_PKG_VERSION"))),
+            self.fmt_color("2", &format!(" v{}", crate::BUILD_VERSION)),
             self.fmt_color("1", model),
             self.fmt_color("2", &format!(" via {auth_type} · {policy}")),
         ));
@@ -430,6 +430,19 @@ impl TextRenderer {
     }
 
     pub fn render_tool_result(&mut self, output: &str, is_error: bool, elapsed: Duration) {
+        self.render_tool_result_shown(output, output, is_error, elapsed);
+    }
+
+    /// chela#1012 addendum F: [`Self::render_tool_result`] where the error preview shows
+    /// `shown` (the redacted, control-free text) while every size — the batch aggregate and
+    /// the success `(N chars)` — still counts the ORIGINAL `output`.
+    pub fn render_tool_result_shown(
+        &mut self,
+        output: &str,
+        shown: &str,
+        is_error: bool,
+        elapsed: Duration,
+    ) {
         self.stop_spinner();
         // chela#533 B14: a suppressed call's result accumulates into the batch stats.
         if self.batch_suppressing {
@@ -456,7 +469,7 @@ impl TextRenderer {
         // a bare char count. `(N chars)` stays for success results, where the
         // full output is already visible above.
         if is_error {
-            let first_line = output.lines().next().unwrap_or("");
+            let first_line = shown.lines().next().unwrap_or("");
             let reason: String = first_line.chars().take(60).collect();
             let meta = format!("{secs:.1}s");
             self.write_line(&format!(
@@ -811,8 +824,8 @@ impl TextRenderer {
         self.stop_spinner();
         let line = format!(
             "✗ [{}] {}",
-            sanitize_one_line(code),
-            sanitize_one_line(message)
+            crate::scrub::scrub_one_line(code),
+            crate::scrub::scrub_one_line(message)
         );
         self.write_line(&self.fmt_color("31", &line));
     }
@@ -1694,13 +1707,84 @@ fn sanitize_line(line: &str) -> String {
         .collect()
 }
 
-/// chela#877: [`sanitize_line`] folded onto one line — `\n`, `\r` and `\t`
-/// become spaces, so off-process text (a provider error body, a hook reason)
-/// can neither drive the terminal nor overwrite or forge a line of its own.
-/// Non-ASCII text is kept.
+/// chela#877: [`sanitize_line`] folded onto one line — `\n`, `\r`, `\t` and the
+/// Unicode line/paragraph separators (U+2028/9) become spaces, so off-process text (a
+/// provider error body, a hook reason) can neither drive the terminal nor overwrite or
+/// forge a line of its own. chela#1014: bidi controls and every invisible format
+/// character (Unicode Cf) are dropped too, so the text cannot reorder or hide what the
+/// line shows. ZWNJ/ZWJ (U+200C/D) stay — scripts and emoji sequences need them and they
+/// reorder nothing. Other non-ASCII text is kept.
 #[must_use]
 pub fn sanitize_one_line(text: &str) -> String {
-    sanitize_line(text).replace(['\n', '\r', '\t'], " ")
+    let chars: Vec<char> = sanitize_line(text).chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        match c {
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            // chela#1075 (N8): a subdivision-flag emoji tag sequence is kept whole; any other
+            // tag character is dropped below, as it can smuggle hidden ASCII.
+            '\u{1F3F4}' => {
+                out.push(c);
+                if let Some(n) = emoji_tag_len(&chars[i..]) {
+                    out.extend(&chars[i..i + n]);
+                    i += n;
+                }
+            }
+            c if is_bidi_or_invisible(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// chela#1075 (N8): length of an emoji tag sequence body at the start of `rest` — the tag
+/// characters then the cancel tag (U+E007F) — when it spells one of the three RGI subdivision
+/// flags (England, Scotland, Wales), else `None`. Any other tag run is a hidden-ASCII
+/// channel and is dropped. The lookahead is 8 characters, so a long run of black flags with no
+/// cancel tag stays linear.
+fn emoji_tag_len(rest: &[char]) -> Option<usize> {
+    const RGI: [&str; 3] = ["gbeng", "gbsct", "gbwls"];
+    let head = &rest[..rest.len().min(8)];
+    let end = head.iter().position(|&c| c == '\u{E007F}')?;
+    let payload: String = head[..end]
+        .iter()
+        .map(|&c| char::from_u32(c as u32 - 0xE0000).unwrap_or('?'))
+        .collect();
+    RGI.contains(&payload.as_str()).then_some(end + 1)
+}
+
+/// chela#1014: the Unicode Cf (format) category — bidi embeddings, overrides, isolates
+/// and marks, zero-width and invisible operators, the soft hyphen, the BOM, tag
+/// characters — plus the combining grapheme joiner (U+034F), minus ZWNJ/ZWJ. The Arabic
+/// number signs (U+0600-0605, U+06DD) are Cf but visible and meaningful (they enclose the
+/// digits after them), so they stay (chela#1075, N8).
+fn is_bidi_or_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 /// A row of only `---`/`:--:` style cells — the markdown table separator.
@@ -2696,10 +2780,21 @@ second line",
     fn render_error_cannot_drive_the_terminal() {
         let mut renderer = TextRenderer::with_settings(false, 120);
         renderer.record_lines();
-        renderer.render_error("api\x1b[2J", "a\x1b]52;c;ZXZpbA==\x07b\rc\nd", true);
+        renderer.render_error(
+            "api\x1b[2J",
+            "a\x1b]52;c;ZXZpbA==\x07b\rc\nd\u{202E}e",
+            true,
+        );
         assert_eq!(
             renderer.recorded_lines(),
-            ["✗ [api[2J] a]52;c;ZXZpbA==b c d"]
+            ["✗ [api[2J] a]52;c;ZXZpbA==b c de"]
+        );
+        // chela#1014 addendum D: a provider error body's credential is scrubbed.
+        let tok = format!("ghp_{}", "R".repeat(36));
+        renderer.render_error("e", &format!("x {tok}"), true);
+        assert_eq!(
+            renderer.recorded_lines().last().unwrap(),
+            "✗ [e] x [REDACTED:github-token]"
         );
     }
 
@@ -2709,6 +2804,66 @@ second line",
         assert_eq!(sanitize_one_line("a\u{9b}31mb\u{7f}"), "a31mb");
         assert_eq!(sanitize_one_line("x\r\ny\tz"), "x  y z");
         assert_eq!(sanitize_one_line(""), "");
+    }
+
+    #[test]
+    fn sanitize_one_line_drops_bidi_and_invisible_format_chars() {
+        // T15 (chela#1014): no bidi control or invisible char survives; ZWJ and
+        // Thai/emoji text are kept.
+        let hostile = "a\u{202E}txt.exe\u{202C}b\u{2066}c\u{2069}\u{200B}d\u{200E}\u{200F}\u{061C}\u{2060}\u{FEFF}e";
+        assert_eq!(sanitize_one_line(hostile), "atxt.exebcde");
+        assert_eq!(sanitize_one_line("ไทย 👨\u{200D}💻"), "ไทย 👨\u{200D}💻");
+        let out = sanitize_one_line(&format!(
+            "x{}y",
+            ('\u{202A}'..='\u{202E}').collect::<String>()
+        ));
+        assert_eq!(out, "xy");
+        // Addendum D: U+2028/9 fold to a space; the rest of Cf goes, ZWNJ/ZWJ stay.
+        let cf = "a\u{2028}b\u{2029}c\u{00AD}\u{034F}\u{180E}\u{2065}\u{E0041}\u{0600}d\u{200C}e";
+        assert_eq!(sanitize_one_line(cf), "a b c\u{0600}d\u{200C}e");
+    }
+
+    /// chela#1075 (N8): Arabic number signs survive; a well-formed emoji tag sequence is kept
+    /// but a stray or hidden-ASCII tag run is still dropped.
+    #[test]
+    fn sanitize_one_line_n8_arabic_signs_and_emoji_tag_sequences() {
+        let ar = "\u{0600}123 \u{06DD}\u{0661}";
+        assert_eq!(sanitize_one_line(ar), ar);
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        assert_eq!(
+            sanitize_one_line(&format!("a{england}b")),
+            format!("a{england}b")
+        );
+        // Tags with no black-flag base, a run that never ends, or a non-subdivision payload
+        // (an upper-case tag, a space tag) are dropped; the flag itself stays.
+        assert_eq!(sanitize_one_line("a\u{E0067}\u{E0062}\u{E007F}b"), "ab");
+        assert_eq!(
+            sanitize_one_line("\u{1F3F4}\u{E0067}\u{E0062}"),
+            "\u{1F3F4}"
+        );
+        assert_eq!(
+            sanitize_one_line("\u{1F3F4}\u{E0041}\u{E0042}\u{E007F}"),
+            "\u{1F3F4}"
+        );
+        let long = format!("\u{1F3F4}{}\u{E007F}", "\u{E0061}".repeat(8));
+        assert_eq!(sanitize_one_line(&long), "\u{1F3F4}");
+        // I1: only the three RGI payloads are kept; another well-formed run is dropped.
+        let tags = |s: &str| {
+            s.chars()
+                .map(|c| char::from_u32(c as u32 + 0xE0000).unwrap())
+                .collect::<String>()
+        };
+        for ok in ["gbeng", "gbsct", "gbwls"] {
+            let flag = format!("\u{1F3F4}{}\u{E007F}", tags(ok));
+            assert_eq!(sanitize_one_line(&flag), flag, "{ok}");
+        }
+        for bad in ["usca", "hi", "gbxyz", "gbeng1"] {
+            let flag = format!("\u{1F3F4}{}\u{E007F}", tags(bad));
+            assert_eq!(sanitize_one_line(&flag), "\u{1F3F4}", "{bad}");
+        }
+        // A long run of black flags with no cancel tag is linear and keeps each flag.
+        let many = "\u{1F3F4}".repeat(50_000);
+        assert_eq!(sanitize_one_line(&many), many);
     }
 
     #[test]

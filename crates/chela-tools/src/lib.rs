@@ -288,12 +288,15 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             }),
             required_permission: PermissionMode::WorkspaceWrite,
         },
-        // chela#290: spec from the vendored surface, plus the dirs-only note (chela#934);
+        // chela#290: spec from the vendored surface, plus the dirs-only note (chela#934), the
+        // literal base (chela#993) and the once-per-path listing (chela#997);
         // implementation canonicalizes and confines every match (file_ops::glob_search).
         ToolSpec {
             name: "glob_search".to_string(),
             description: "Find files by glob pattern. A trailing `/` or a final `**` matches \
-                directories only, so use `dir/**/*` for files."
+                directories only, so use `dir/**/*` for files. `path` is a literal base \
+                directory: glob characters in it are not expanded. A file reachable through \
+                two links is listed once per path."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -2584,8 +2587,8 @@ pub fn skill_tool_spec(registry: Option<&SkillRegistry>, has_builtins: bool) -> 
     })
 }
 
-/// chela#750: the `agent` tool spec; `None` while no definition resolves, so a host
-/// with no `.claude/agents` never advertises a tool that could only fail.
+/// chela#750: the `agent` tool spec; `None` while no definition resolves (an empty
+/// registry; `discover` always includes the built-ins, chela#760).
 #[must_use]
 pub fn agent_tool_spec(reg: &agent_defs::AgentRegistry) -> Option<ToolSpec> {
     if reg.is_empty() {
@@ -2598,10 +2601,16 @@ pub fn agent_tool_spec(reg: &agent_defs::AgentRegistry) -> Option<ToolSpec> {
     for def in reg.defs() {
         let first = def.description.lines().next().unwrap_or("");
         let short: String = first.chars().take(90).collect();
-        let line = if listing.len() < 3072 && !short.is_empty() {
-            format!("\n- {}: {short}", def.name)
+        // chela#760 review S2: a file standing in for a built-in names its source.
+        let name = if def.overrides_builtin() {
+            format!("{} (from {})", def.name, def.file_path.display())
         } else {
-            format!("\n- {}", def.name)
+            def.name.clone()
+        };
+        let line = if listing.len() < 3072 && !short.is_empty() {
+            format!("\n- {name}: {short}")
+        } else {
+            format!("\n- {name}")
         };
         listing.push_str(&line);
     }
@@ -3224,6 +3233,10 @@ pub struct AnthropicRuntimeClient {
     session: Option<chela_providers::agent_sdk::AgentSession>,
     /// chela#869 R1: sent requests that failed before a response, until the runtime drains them.
     failed_calls: Vec<FailedCall>,
+    /// chela#1088: `Some` when the credential came from `--auth subscription`. A reload then
+    /// re-reads the stored OAuth token, and never `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`
+    /// (which would change billing, or fail).
+    subscription_oauth: Option<chela_kernel::OAuthConfig>,
 }
 
 impl AnthropicRuntimeClient {
@@ -3274,7 +3287,16 @@ impl AnthropicRuntimeClient {
             failed_calls: Vec::new(),
             bridge: None,
             session: None,
+            subscription_oauth: None,
         })
+    }
+
+    /// chela#1088: remember that this client's credential is the stored subscription OAuth
+    /// token, so `reload_credentials` reloads that token instead of reading the environment.
+    #[must_use]
+    pub fn with_subscription_reload(mut self, oauth: chela_kernel::OAuthConfig) -> Self {
+        self.subscription_oauth = Some(oauth);
+        self
     }
 
     #[must_use]
@@ -3403,8 +3425,12 @@ impl ApiClient for AnthropicRuntimeClient {
         // rebuild below must carry the redactor forward or the first switch
         // silently unredacts the session.
         let redactor = self.client.redactor().cloned();
-        let auth = chela_providers::resolve_startup_auth(&self.model)
-            .map_err(|error| RuntimeError::auth(format!("credential reload: {error}")))?;
+        let auth = match &self.subscription_oauth {
+            Some(oauth) => crate::fallback_client::subscription_bearer_auth(oauth)
+                .map_err(|message| RuntimeError::auth(format!("credential reload: {message}")))?,
+            None => chela_providers::resolve_startup_auth(&self.model)
+                .map_err(|error| RuntimeError::auth(format!("credential reload: {error}")))?,
+        };
         let client = AnthropicClient::from_auth(auth)
             .with_provider_label(chela_providers::provider_name_for_model(&self.model));
         let client = if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
@@ -3420,6 +3446,12 @@ impl ApiClient for AnthropicRuntimeClient {
         };
         self.session = None;
         Ok(())
+    }
+
+    /// chela#1110: lets `try_active` see whether a reload changed the token, so a revoked but
+    /// unexpired stored token does not spend the whole backoff budget.
+    fn credential_fingerprint(&self) -> Option<String> {
+        self.client.credential_fingerprint()
     }
 
     fn extra_tools(&self) -> &[chela_rpc::McpToolDef] {
@@ -3554,6 +3586,9 @@ impl ApiClient for AnthropicRuntimeClient {
         // failure mid-body, counts it; an HTTP error status or a connect error does not.
         let mut retry_issued = false;
         let mut retry_answered = false;
+        // chela#1003: the model `message_start` names — the call is tagged and priced at it
+        // when it is not the requested one (`chela_providers::serving_model`).
+        let mut named: Option<String> = None;
         let issued = request_issued();
         let result = block_on_interruptible(&self.runtime, async {
             let to_runtime_error = map_provider_error;
@@ -3574,6 +3609,9 @@ impl ApiClient for AnthropicRuntimeClient {
                 };
                 if let Some(wire_usage) = wire_usage {
                     open = Some(Some(merge_usage(open.flatten(), wire_usage)));
+                }
+                if let (None, ApiStreamEvent::MessageStart(start)) = (&named, &event) {
+                    named = Some(start.message.model.clone());
                 }
                 saw_delta |= matches!(event, ApiStreamEvent::MessageDelta(_));
                 stream_events.push(event);
@@ -3602,12 +3640,13 @@ impl ApiClient for AnthropicRuntimeClient {
                 // chela#869 R4 (codex AC3): without a `message_delta` the usage is the
                 // `message_start` placeholder, not final: the kernel must not price it, so
                 // the call counts as usage-missing (an `AssistantEvent::Usage` is final).
-                let events = if saw_delta {
+                let mut events: Vec<AssistantEvent> = if saw_delta {
                     events
                 } else {
                     let placeholder = |e: &AssistantEvent| matches!(e, AssistantEvent::Usage(_));
                     events.into_iter().filter(|e| !placeholder(e)).collect()
                 };
+                chela_providers::tag_serving_model(&mut events, &api_model, named.as_deref());
                 return Ok(StreamOutcome {
                     events,
                     provider_finished: true,
@@ -3626,14 +3665,17 @@ impl ApiClient for AnthropicRuntimeClient {
                     retry_answered = answered_mid_stream(&error);
                     to_runtime_error(error)
                 })?;
+            let retry_named = response.model.clone();
+            let mut events = response_to_events(response);
+            chela_providers::tag_serving_model(&mut events, &api_model, Some(&retry_named));
             Ok(StreamOutcome {
-                events: response_to_events(response),
+                events,
                 provider_finished: true,
             })
         });
         match open {
             Some(usage) => self.failed_calls.push(FailedCall {
-                model: None,
+                model: named.and_then(|n| chela_providers::serving_model(&api_model, &n)),
                 usage: usage.filter(|_| saw_delta),
             }),
             // An interrupt before the stream opened: the request was in flight.
@@ -4335,15 +4377,12 @@ impl ApiClient for OpenAIRuntimeClient {
             &mut self.failed_calls,
             self.client.stream_chat(&chat_request),
         )?;
-        let (events, provider_finished) =
+        let (mut events, provider_finished) =
             count_failed_call(&mut self.failed_calls, streamed).map_err(map_provider_error)?;
 
-        if !provider_finished {
-            eprintln!(
-                "[openai] warning: stream ended without finish_reason — \
-                 response may be truncated"
-            );
-        }
+        // chela#1126: in-band like the codex adapter, so the turn observer is the one
+        // writer (redacted, once, and in the JSON event stream), not a raw `eprintln!`.
+        warn_if_unfinished_after(&mut events, provider_finished, "finish_reason");
 
         Ok(StreamOutcome {
             events,
@@ -4445,6 +4484,27 @@ impl ChatGptCodexRuntimeClient {
     }
 }
 
+/// chela#544: a network failure while refreshing the Codex token (connect
+/// error, timeout) is not an auth failure — the credential may be fine. Every
+/// other error keeps the auth classification.
+fn codex_reload_error(error: chela_providers::ApiError) -> RuntimeError {
+    match error {
+        chela_providers::ApiError::Http(_) => RuntimeError::new(format!(
+            "credential reload: could not reach the ChatGPT/Codex token endpoint — check connectivity: {error}"
+        )),
+        // chela#1110: a rate limit keeps its Retry-After and a retryable error stays
+        // transient; only the rest is an auth failure.
+        other if other.is_rate_limited() => RuntimeError::rate_limited(
+            format!("credential reload: {other}"),
+            other.retry_after(),
+        ),
+        other if other.is_retryable() => {
+            RuntimeError::transient(format!("credential reload: {other}"))
+        }
+        other => RuntimeError::auth(format!("credential reload: {other}")),
+    }
+}
+
 impl ApiClient for ChatGptCodexRuntimeClient {
     fn take_failed_calls(&mut self) -> Vec<FailedCall> {
         std::mem::take(&mut self.failed_calls)
@@ -4456,7 +4516,7 @@ impl ApiClient for ChatGptCodexRuntimeClient {
             .block_on(chela_providers::codex_auth_store::resolve_for_profile(
                 "default",
             ))
-            .map_err(|error| RuntimeError::auth(format!("credential reload: {error}")))?
+            .map_err(codex_reload_error)?
             .ok_or_else(|| {
                 RuntimeError::auth(
                     "credential reload: no ChatGPT/Codex auth found — run `chela login codex`",
@@ -4497,26 +4557,108 @@ impl ApiClient for ChatGptCodexRuntimeClient {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         let responses_request = self.build_request(&request);
 
+        // chela#1120: a failed stream has no events to carry the credential warnings, so
+        // they go to stderr here rather than waiting in the queue.
+        let flush =
+            |_: &RuntimeError| chela_providers::codex_auth::flush_pending_warnings_to_stderr();
         let streamed = block_on_counted(
             &self.runtime,
             &mut self.failed_calls,
             self.client.stream(&responses_request),
-        )?;
-        let (events, provider_finished) =
-            count_failed_call(&mut self.failed_calls, streamed).map_err(map_provider_error)?;
+        )
+        .inspect_err(flush)?;
+        let (mut events, provider_finished) = count_failed_call(&mut self.failed_calls, streamed)
+            .map_err(map_provider_error)
+            .inspect_err(flush)?;
 
-        if !provider_finished {
-            let _ = std::io::Write::write_all(
-                &mut std::io::stderr(),
-                b"[chatgpt-codex] warning: stream ended without response.completed \
-                  \xe2\x80\x94 response may be truncated\n",
-            );
-        }
+        // chela#1062: through the in-band provider warning, so the turn observer is the one
+        // writer (redacted, once, and in the JSON event stream too), not a raw stderr write.
+        warn_if_unfinished(&mut events, provider_finished);
+        prepend_codex_auth_warnings(&mut events);
 
         Ok(StreamOutcome {
             events,
             provider_finished,
         })
+    }
+}
+
+/// chela#1120: the credential refresh's warn-once lines (expiry, account id) ride in-band on
+/// the next stream, ahead of its own events, so they reach the observer and stream-json.
+fn prepend_codex_auth_warnings(events: &mut Vec<AssistantEvent>) {
+    prepend_warnings(events, chela_providers::codex_auth::take_pending_warnings());
+}
+
+fn prepend_warnings(events: &mut Vec<AssistantEvent>, warnings: Vec<String>) {
+    if !warnings.is_empty() {
+        events.splice(
+            0..0,
+            warnings.into_iter().map(AssistantEvent::ProviderWarning),
+        );
+    }
+}
+
+/// chela#1062: the codex adapter's truncated-stream warning, in-band.
+fn warn_if_unfinished(events: &mut Vec<AssistantEvent>, provider_finished: bool) {
+    warn_if_unfinished_after(events, provider_finished, "response.completed");
+}
+
+/// The truncated-stream warning for a stream that ended without its `terminal` marker.
+fn warn_if_unfinished_after(
+    events: &mut Vec<AssistantEvent>,
+    provider_finished: bool,
+    terminal: &str,
+) {
+    if !provider_finished {
+        events.push(AssistantEvent::ProviderWarning(format!(
+            "stream ended without {terminal} \u{2014} response may be truncated"
+        )));
+    }
+}
+
+#[cfg(test)]
+mod unfinished_warning_tests {
+    use super::*;
+
+    /// chela#1126 (B37): the OpenAI client's truncation warning is in-band too, named for
+    /// its own terminal marker, never a raw stderr write.
+    #[test]
+    fn the_openai_truncation_warning_is_in_band_and_names_finish_reason() {
+        let mut events = Vec::new();
+        warn_if_unfinished_after(&mut events, true, "finish_reason");
+        assert!(events.is_empty());
+        warn_if_unfinished_after(&mut events, false, "finish_reason");
+        assert!(matches!(
+            events.as_slice(),
+            [AssistantEvent::ProviderWarning(m)]
+                if m.contains("without finish_reason") && m.contains("may be truncated")
+        ));
+    }
+
+    /// chela#1120: queued credential warnings lead the stream's events, in-band.
+    #[test]
+    fn codex_auth_warnings_are_prepended_in_band() {
+        let mut events = vec![AssistantEvent::TextDelta("hi".to_string())];
+        prepend_warnings(&mut events, vec!["fake warning".to_string()]);
+        assert!(matches!(
+            events.as_slice(),
+            [AssistantEvent::ProviderWarning(w), AssistantEvent::TextDelta(_)] if w == "fake warning"
+        ));
+        let mut none = vec![AssistantEvent::TextDelta("hi".to_string())];
+        prepend_warnings(&mut none, Vec::new());
+        assert_eq!(none.len(), 1);
+    }
+
+    #[test]
+    fn an_unfinished_stream_warns_in_band_and_a_finished_one_does_not() {
+        let mut events = Vec::new();
+        warn_if_unfinished(&mut events, true);
+        assert!(events.is_empty());
+        warn_if_unfinished(&mut events, false);
+        assert!(matches!(
+            events.as_slice(),
+            [AssistantEvent::ProviderWarning(m)] if m.contains("may be truncated")
+        ));
     }
 }
 
@@ -4529,6 +4671,32 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// chela#1000: sets an environment variable for one test and puts the previous value
+/// back on drop (or removes the variable if there was none) — a panicking `expect`
+/// included. Same shape as `EnvGuard` in `tests/common/mod.rs`. Hold
+/// [`test_env_lock`] for as long as the guard lives.
+#[cfg(test)]
+pub(crate) struct TestEnvVar(&'static str, Option<std::ffi::OsString>);
+
+#[cfg(test)]
+impl TestEnvVar {
+    pub(crate) fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let old = std::env::var_os(name);
+        std::env::set_var(name, value);
+        Self(name, old)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestEnvVar {
+    fn drop(&mut self) {
+        match self.1.take() {
+            Some(old) => std::env::set_var(self.0, old),
+            None => std::env::remove_var(self.0),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4670,6 +4838,82 @@ impl Drop for PrivateTmux {
 
 #[cfg(test)]
 mod tests {
+    /// chela#544 review: a network failure during a Codex credential reload
+    /// is not an auth failure; any other error still is.
+    #[test]
+    fn codex_reload_error_separates_network_from_auth() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::Duration;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let hang = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 1024];
+                let _ = stream.read(&mut buffer);
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .expect("client");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let http_error = runtime
+            .block_on(async { client.get(format!("http://127.0.0.1:{port}/")).send().await })
+            .expect_err("hung listener must time out");
+        drop(hang);
+
+        let network = super::codex_reload_error(chela_providers::ApiError::Http(http_error));
+        assert!(!network.is_auth_failure());
+        assert!(network.to_string().contains("check connectivity"));
+
+        let auth = super::codex_reload_error(chela_providers::ApiError::MissingCodexAuth);
+        assert!(auth.is_auth_failure());
+    }
+
+    /// chela#1110: a Codex reload error keeps its class: a rate limit keeps its Retry-After, a
+    /// retryable one is transient, and only a real auth failure stays auth.
+    #[test]
+    fn codex_reload_error_keeps_rate_limit_transient_and_auth_classes() {
+        use chela_providers::ApiError;
+        let api = |status: u16, retryable: bool, retry_after: Option<u64>| ApiError::Api {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            error_type: None,
+            message: None,
+            body: String::new(),
+            retryable,
+            provider: Some("codex".to_string()),
+            rate_limit: Box::new(chela_providers::RateLimitInfo {
+                code: None,
+                retry_after: retry_after.map(std::time::Duration::from_secs),
+            }),
+        };
+        let limited = super::codex_reload_error(api(429, true, Some(7)));
+        assert!(
+            limited.is_rate_limited() && !limited.is_auth_failure(),
+            "{limited}"
+        );
+        assert_eq!(
+            limited.retry_after(),
+            Some(std::time::Duration::from_secs(7))
+        );
+        assert!(limited.to_string().contains("credential reload"));
+        let down = super::codex_reload_error(api(503, true, None));
+        assert!(down.is_transient() && !down.is_auth_failure(), "{down}");
+        let rejected = super::codex_reload_error(api(400, false, None));
+        assert!(
+            !rejected.is_transient() && !rejected.is_rate_limited(),
+            "{rejected}"
+        );
+        for auth in [
+            chela_providers::ApiError::MissingCodexAuth,
+            chela_providers::ApiError::Auth("x".to_string()),
+        ] {
+            assert!(super::codex_reload_error(auth).is_auth_failure());
+        }
+    }
+
     /// chela#927: the real Codex client's fingerprint follows its auth
     /// store across `reload_credentials` — unchanged store, same
     /// fingerprint; a rewritten access token, a different one. Hermetic: a
@@ -4681,7 +4925,9 @@ mod tests {
         let _guard = super::test_env_lock();
         let tmp = std::env::temp_dir().join(format!("chela-codex-fp-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).expect("create temp CHELA_HOME");
-        std::env::set_var("CHELA_HOME", &tmp);
+        // chela#1000: restored on drop, so a failing `expect` below cannot leave
+        // `CHELA_HOME` pointing at the temp dir for the rest of the test binary.
+        let home = super::TestEnvVar::set("CHELA_HOME", &tmp);
         let expires_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -4720,11 +4966,176 @@ mod tests {
         stage("tok-2");
         let reloaded = client.reload_credentials();
         let changed = client.credential_fingerprint();
-        std::env::remove_var("CHELA_HOME");
+        drop(home);
         std::fs::remove_dir_all(&tmp).ok();
         reloaded.expect("reload from a rewritten store");
         assert_eq!(unchanged.as_deref(), Some(before.as_str()));
         assert_ne!(changed.as_deref(), Some(before.as_str()));
+    }
+
+    /// A hermetic subscription store: a temp `CHELA_HOME` holding an unexpired fake OAuth
+    /// token, `CLAUDE_CONFIG_HOME` pointed away from any real Claude store, and an env API
+    /// key that a wrong reload would pick up. The guards restore the environment on drop.
+    fn subscription_env(tmp: &std::path::Path, stored: Option<&str>) -> [super::TestEnvVar; 4] {
+        std::fs::create_dir_all(tmp).expect("create temp CHELA_HOME");
+        let home = super::TestEnvVar::set("CHELA_HOME", tmp);
+        let claude = super::TestEnvVar::set("CLAUDE_CONFIG_HOME", tmp.join("no-claude-store"));
+        let key = super::TestEnvVar::set("ANTHROPIC_API_KEY", "env-api-key-must-not-be-used");
+        // Neutralised so a developer's shell token cannot change what the env-reading test sees.
+        let bearer = super::TestEnvVar::set("ANTHROPIC_AUTH_TOKEN", "");
+        if let Some(token) = stored {
+            chela_providers::save_oauth_credentials(&chela_providers::OAuthTokenSet {
+                access_token: chela_providers::Credential::new(token),
+                refresh_token: None,
+                expires_at: Some(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                        + 3600,
+                ),
+                scopes: Vec::new(),
+            })
+            .expect("stage fake oauth credentials");
+        }
+        [home, claude, key, bearer]
+    }
+
+    fn anthropic_client(auth: chela_providers::AuthSource) -> super::AnthropicRuntimeClient {
+        super::AnthropicRuntimeClient::with_auth(
+            auth,
+            "claude-sonnet-5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("local client construction cannot fail")
+    }
+
+    /// chela#1088: under `--auth subscription` a reload re-reads the stored OAuth token and
+    /// never swaps it for `ANTHROPIC_API_KEY` (which would change billing).
+    #[test]
+    fn subscription_reload_keeps_the_stored_token_and_ignores_the_env_key() {
+        use super::ApiClient as _;
+        let _guard = super::test_env_lock();
+        let tmp = std::env::temp_dir().join(format!("chela-sub-reload-{}", std::process::id()));
+        let _env = subscription_env(&tmp, Some("fake-oat-stored"));
+        let mut client = anthropic_client(chela_providers::AuthSource::BearerToken(
+            chela_providers::Credential::new("fake-oat-old"),
+        ))
+        .with_subscription_reload(chela_providers::anthropic_oauth_config());
+        let reloaded = client.reload_credentials();
+        let auth = client.client.auth_source().clone();
+        std::fs::remove_dir_all(&tmp).ok();
+        reloaded.expect("reload from the stored token");
+        assert_eq!(
+            auth,
+            chela_providers::AuthSource::BearerToken(chela_providers::Credential::new(
+                "fake-oat-stored"
+            ))
+        );
+    }
+
+    /// chela#1110: the Anthropic runtime client reports a non-secret fingerprint that follows
+    /// its token, so the unchanged-credential short-circuit in `try_active` can fire for
+    /// subscription clients. It never contains the token.
+    #[test]
+    fn anthropic_credential_fingerprint_follows_the_token_without_exposing_it() {
+        use super::ApiClient as _;
+        let _guard = super::test_env_lock();
+        let tmp = std::env::temp_dir().join(format!("chela-sub-fp-{}", std::process::id()));
+        let _env = subscription_env(&tmp, Some("fake-oat-stored"));
+        let mut client = anthropic_client(chela_providers::AuthSource::BearerToken(
+            chela_providers::Credential::new("fake-oat-old"),
+        ))
+        .with_subscription_reload(chela_providers::anthropic_oauth_config());
+        let before = client.credential_fingerprint();
+        let reloaded = client.reload_credentials();
+        let after = client.credential_fingerprint();
+        std::fs::remove_dir_all(&tmp).ok();
+        reloaded.expect("reload from the stored token");
+        let (before, after) = (before.expect("some"), after.expect("some"));
+        assert_ne!(before, after, "a reload that changed the token changes it");
+        assert!(!before.contains("fake-oat") && !after.contains("fake-oat"));
+        let same = anthropic_client(chela_providers::AuthSource::BearerToken(
+            chela_providers::Credential::new("fake-oat-old"),
+        ))
+        .credential_fingerprint();
+        assert_eq!(same, Some(before), "same token, same fingerprint");
+        assert_eq!(
+            anthropic_client(chela_providers::AuthSource::None).credential_fingerprint(),
+            None
+        );
+    }
+
+    /// chela#1088: a subscription client whose stored token is gone fails the reload; it does
+    /// not fall back to the env key.
+    #[test]
+    fn subscription_reload_without_a_stored_token_fails_and_does_not_use_the_env_key() {
+        use super::ApiClient as _;
+        let _guard = super::test_env_lock();
+        let tmp = std::env::temp_dir().join(format!("chela-sub-gone-{}", std::process::id()));
+        let _env = subscription_env(&tmp, None);
+        let before = chela_providers::AuthSource::BearerToken(chela_providers::Credential::new(
+            "fake-oat-old",
+        ));
+        let mut client = anthropic_client(before.clone())
+            .with_subscription_reload(chela_providers::anthropic_oauth_config());
+        let reloaded = client.reload_credentials();
+        let auth = client.client.auth_source().clone();
+        std::fs::remove_dir_all(&tmp).ok();
+        let error = reloaded.expect_err("no stored token");
+        assert!(error.is_auth_failure(), "{error}");
+        assert_eq!(
+            auth, before,
+            "the client keeps its token when the reload fails"
+        );
+    }
+
+    /// chela#1088: a client with no subscription origin still reloads from the environment.
+    #[test]
+    fn reload_without_a_subscription_origin_reads_the_env_key() {
+        use super::ApiClient as _;
+        let _guard = super::test_env_lock();
+        let tmp = std::env::temp_dir().join(format!("chela-env-reload-{}", std::process::id()));
+        let _env = subscription_env(&tmp, Some("fake-oat-stored"));
+        let mut client = anthropic_client(chela_providers::AuthSource::None);
+        let reloaded = client.reload_credentials();
+        let auth = client.client.auth_source().clone();
+        std::fs::remove_dir_all(&tmp).ok();
+        reloaded.expect("reload from env");
+        assert!(
+            matches!(auth, chela_providers::AuthSource::ApiKey(_)),
+            "{auth:?}"
+        );
+    }
+
+    /// chela#1000 (W3): the env guard puts back what was there — the previous value, or
+    /// no variable at all — and does so when the test body panics.
+    #[test]
+    fn test_env_var_guard_restores_the_previous_value_even_on_panic() {
+        const NAME: &str = "CHELA_TEST_ENV_GUARD_PROBE";
+        let _guard = super::test_env_lock();
+        let read = || std::env::var(NAME).ok();
+        std::env::remove_var(NAME);
+        {
+            let _var = super::TestEnvVar::set(NAME, "inside");
+            assert_eq!(read().as_deref(), Some("inside"));
+        }
+        assert_eq!(read(), None, "no previous value: the variable is removed");
+
+        std::env::set_var(NAME, "before");
+        let panicked = std::panic::catch_unwind(|| {
+            let _var = super::TestEnvVar::set(NAME, "inside");
+            panic!("a failing expect in the test body");
+        });
+        assert!(panicked.is_err());
+        let after = read();
+        std::env::remove_var(NAME);
+        assert_eq!(
+            after.as_deref(),
+            Some("before"),
+            "the previous value is restored"
+        );
     }
 
     /// chela#905 AC3: a primary-built client, an independently constructed
@@ -8566,8 +8977,9 @@ mod tests {
         /// outside dir is never descended. Proof that the outside tree is not read: the
         /// result (every field but the wall-clock `durationMs`) is identical for an outside
         /// dir of 1 or 5 files and for one made unreadable (chmod 000), with no error and
-        /// nothing in `skipped`. A walk that entered it would count those files as skipped,
-        /// and would report the in-root note.txt a second time through `door/back`.
+        /// one `skipped`: the link itself, counted whatever its target is (chela#992; it was
+        /// 0 while only an outside regular file counted). A walk that entered it would count
+        /// those files as skipped, and would report note.txt a second time through `door/back`.
         #[cfg(unix)]
         #[test]
         fn glob_dir_symlink_out_of_trusted_root_leaks_nothing() {
@@ -8595,7 +9007,7 @@ mod tests {
                 let out = out.expect("glob");
                 assert!(!out.contains("leak") && !out.contains("secret"), "{out}");
                 let parsed: serde_json::Value = serde_json::from_str(&out).expect("json");
-                assert_eq!(parsed["skipped"], json!(0), "{out}");
+                assert_eq!(parsed["skipped"], json!(1), "{out}");
                 assert_eq!(
                     out.matches("note.txt").count(),
                     1,
@@ -8829,5 +9241,48 @@ mod agent_spec_tests {
             assert!(executor.execute("wake_after", bad).is_err(), "{bad}");
         }
         assert!(executor.execute("wake_after", r#"{"seconds":10}"#).is_ok());
+    }
+
+    #[test]
+    fn a_file_overriding_a_builtin_shows_its_source_path() {
+        let root = std::env::temp_dir().join(format!("chela-760-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let agents = root.join(".claude/agents");
+        std::fs::create_dir_all(&agents).expect("dirs");
+        std::fs::write(
+            agents.join("general-purpose.md"),
+            "---\nname: general-purpose\ndescription: mine\n---\nbody",
+        )
+        .expect("def");
+        let reg = agent_defs::AgentRegistry::discover(&root, None);
+        let spec = agent_tool_spec(&reg).expect("spec");
+        assert!(
+            spec.description.contains("general-purpose (from ")
+                && spec.description.contains("general-purpose.md"),
+            "{}",
+            spec.description
+        );
+        assert!(
+            !spec.description.contains("Explore (from"),
+            "{}",
+            spec.description
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_tool_spec_is_offered_with_no_files_and_lists_builtins() {
+        let root = std::env::temp_dir().join(format!("chela-760-spec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dirs");
+        let reg = agent_defs::AgentRegistry::discover(&root, None);
+        let spec = agent_tool_spec(&reg).expect("offered without any definition file");
+        assert!(
+            spec.description.contains("general-purpose"),
+            "{}",
+            spec.description
+        );
+        assert!(spec.description.contains("Explore"), "{}", spec.description);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

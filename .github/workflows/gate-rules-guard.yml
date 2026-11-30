@@ -1,4 +1,17 @@
 name: gate-rules-guard
+# HOSTS ALL THREE PR GUARDS (chela cost batch, นุด 2026-11-25): gate-rules (below), ci-integrity
+# (chela#426, label `ci-change`) and bench-branch (chela#647, rule B). They were three workflows
+# = three billed jobs per PR event (each rounded up to a whole minute, ~20 s of work); they are
+# now steps of ONE job, so an event bills one minute. Same inputs, same base-branch scripts, same
+# security model for all three. Every guard step after the first carries `if: ${{ !cancelled() }}`
+# so every failure shows and any failure fails the job.
+# There is deliberately NO job-level `if:`: a skipped job still creates a check-run named
+# `gate-rules-guard` with conclusion `skipped` at the same head, which would shadow an earlier
+# failed run of the same name — a one-click bypass of a gate guard. Do not add one.
+# The single checkout keeps its default credentials ON PURPOSE (unchanged from the gate-rules job):
+# the head-object fetch needs them. That is not a weakening of the old bench-branch job, which
+# set persist-credentials: false: nothing from the PR head is ever executed here, and the token
+# is read-only (contents + pull-requests).
 # chela#417 — a PR that edits a gate skill tree (`<root>/skills/{gate,gate-update,gate-audit-artifact}/**`)
 # or a gate entry-point pointer (`<root>/{commands,prompts}/**/gate*`) at ANY depth in the repo (a symlinked agent root or container too)
 # (matched structurally in scripts/gate-rules-guard.sh — the rules safe-merge and the gate skill
@@ -39,8 +52,9 @@ permissions:
 jobs:
   gate-rules-guard:
     runs-on: ubuntu-latest
-    # A fetch, a git diff and a bash self-test — seconds. Five minutes is ample headroom.
-    timeout-minutes: 5
+    # Three guards, three bash self-tests and one paginated `gh api` call share this job now
+    # (was 5 minutes each as three workflows). A timeout fails closed (red), never a pass.
+    timeout-minutes: 10
     steps:
       # On pull_request_target the default ref is the BASE branch: trusted workflow, trusted
       # guard. fetch-depth 0 so the merge-base with the PR head exists locally.
@@ -81,4 +95,57 @@ jobs:
           esac
           HAS_LABEL="$HAS_LABEL" scripts/gate-rules-guard.sh "$BASE_SHA" "$HEAD_SHA"
       - name: gate-rules guard self-test
+        if: ${{ !cancelled() }}
         run: ci/test-gate-rules-guard.sh
+      - name: ci-integrity guard
+        if: ${{ !cancelled() }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if ! HAS_LABEL=$(gh pr view "$PR_NUMBER" -R "$GH_REPO" --json labels --jq 'any(.labels[]; .name == "ci-change")' 2>&1); then
+            echo "CI-INTEGRITY-GUARD FAIL: label lookup failed for PR #$PR_NUMBER in $GH_REPO: $HAS_LABEL"
+            exit 1
+          fi
+          case "$HAS_LABEL" in
+            true|false) ;;
+            *) echo "CI-INTEGRITY-GUARD FAIL: label lookup returned '$HAS_LABEL', expected true or false"; exit 1 ;;
+          esac
+          HAS_LABEL="$HAS_LABEL" scripts/ci-integrity-guard.sh "$BASE_SHA" "$HEAD_SHA"
+      - name: ci-integrity guard self-test
+        if: ${{ !cancelled() }}
+        run: ci/test-ci-integrity-guard.sh
+      - name: bench/** only from a bench/* branch (chela#647)
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # A failed API call fails this step (set -e on each assignment) — never "no files".
+          # The list is judged only if the PR still points at the head this run was triggered
+          # for, before AND after reading it; a newer push gets its own run.
+          same_head() {
+            local now
+            now=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.head.sha')
+            [ "$now" = "$HEAD_SHA" ] || {
+              echo "BENCH-BRANCH FAIL: PR head moved ($HEAD_SHA -> $now) while reading; re-run on the new head"
+              exit 1
+            }
+          }
+          same_head
+          expected=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.changed_files')
+          gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate \
+            --jq '.[] | [.filename, (.previous_filename // "")] | @tsv' > "$RUNNER_TEMP/files.tsv"
+          same_head
+          scripts/bench-branch-check.sh "$RUNNER_TEMP/files.tsv" "$expected" "$HEAD_REF"
+      - name: guard-workflow golden self-test
+        if: ${{ !cancelled() }}
+        run: ci/test-guard-workflow.sh

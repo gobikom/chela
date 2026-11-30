@@ -40,23 +40,57 @@ set -euo pipefail
 
 # $1 on one line, with no control byte left in it: CR and LF become a visible \r / \n, every
 # other C0 byte and DEL a visible \xHH, and a C1 control (U+0080..U+009F, UTF-8 C2 80..C2 9F,
-# CSI U+009B among them) a visible \u00HH. Everything else, Thai included, is kept byte for
-# byte. Byte-wise under LC_ALL=C, so the result is the same whatever the caller's locale.
+# CSI U+009B among them) a visible \u00HH. chela#1014: the bytes are walked as UTF-8 (Unicode
+# Table 3-7), so a byte that is not part of a well-formed sequence (a bare 0x9b, an overlong or
+# truncated form) becomes a visible \xHH instead of passing raw. Well-formed text, Thai
+# included, is kept byte for byte. Byte-wise under LC_ALL=C, so the result is the same whatever
+# the caller's locale.
 one_line() {
-  local LC_ALL=C v=${1-} out='' c n i=0
+  local LC_ALL=C v=${1-} out='' c b n lo hi k x i=0
   while [ "$i" -lt "${#v}" ]; do
     c=${v:i:1}
-    i=$((i + 1))
-    case $c in
-      $'\r') c='\r' ;;
-      $'\n') c='\n' ;;
-      [[:cntrl:]]) printf -v c '\\x%02x' "'$c" ;;
-      $'\xc2')
-        n=${v:i:1}
-        case $n in
-          [$'\x80'-$'\x9f']) printf -v c '\\u00%02x' "'$n"; i=$((i + 1)) ;;
-        esac ;;
-    esac
+    printf -v b '%d' "'$c"
+    [ "$b" -lt 0 ] && b=$((b + 256))
+    if [ "$b" -lt 128 ]; then
+      case $c in
+        $'\r') c='\r' ;;
+        $'\n') c='\n' ;;
+        [[:cntrl:]]) printf -v c '\\x%02x' "$b" ;;
+      esac
+      out+=$c
+      i=$((i + 1))
+      continue
+    fi
+    # Lead byte -> continuation count n and the allowed range of the FIRST continuation byte.
+    n=0 lo=128 hi=191
+    if [ "$b" -ge 194 ] && [ "$b" -le 223 ]; then n=1
+    elif [ "$b" -eq 224 ]; then n=2 lo=160
+    elif [ "$b" -eq 237 ]; then n=2 hi=159
+    elif [ "$b" -ge 225 ] && [ "$b" -le 239 ]; then n=2
+    elif [ "$b" -eq 240 ]; then n=3 lo=144
+    elif [ "$b" -eq 244 ]; then n=3 hi=143
+    elif [ "$b" -ge 241 ] && [ "$b" -le 243 ]; then n=3
+    fi
+    k=1
+    while [ "$n" -gt 0 ] && [ "$k" -le "$n" ]; do
+      printf -v x '%d' "'${v:i+k:1}"
+      [ "$x" -lt 0 ] && x=$((x + 256))
+      if [ "$k" -gt 1 ]; then lo=128 hi=191; fi
+      if [ -z "${v:i+k:1}" ] || [ "$x" -lt "$lo" ] || [ "$x" -gt "$hi" ]; then n=0; fi
+      k=$((k + 1))
+    done
+    if [ "$n" -eq 0 ]; then
+      printf -v c '\\x%02x' "$b"
+      i=$((i + 1))
+    elif [ "$b" -eq 194 ]; then
+      printf -v x '%d' "'${v:i+1:1}"
+      [ "$x" -lt 0 ] && x=$((x + 256))
+      if [ "$x" -le 159 ]; then printf -v c '\\u00%02x' "$x"; else c=${v:i:2}; fi
+      i=$((i + 2))
+    else
+      c=${v:i:n+1}
+      i=$((i + n + 1))
+    fi
     out+=$c
   done
   printf '%s' "$out"
@@ -109,10 +143,15 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
     # annotation — the nearest path component that exists, what it is, and its disk. A probe
     # that fails here must not change the exit: it is reported, never fatal.
     # The parent walk is pure parameter expansion: no external command, so nothing in it
-    # can fail ($dir is absolute, so the walk ends at /).
+    # can fail. It always ends: each step either drops one path component or, when there is
+    # no slash left to cut at (chela#1026: a relative $HOME — `${p%/*}` would return $p
+    # unchanged, forever), steps to the current directory and stops.
     p=$dir
     while [ "$p" != / ] && [ ! -e "$p" ]; do
-      p=${p%/*}; [ -n "$p" ] || p=/
+      case $p in
+        */*) p=${p%/*}; [ -n "$p" ] || p=/ ;;
+        *) p=.; break ;;
+      esac
     done
     if [ ! -d "$p" ]; then what='exists, not a directory'
     elif [ ! -x "$p" ]; then what='directory, not searchable'
@@ -123,7 +162,8 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
     if [ "$df_rc" -eq 0 ] && [ -n "$df_out" ]; then
       printf '%s\n' "mkdir diagnostics: disk for $(one_line "$p"): $(one_line "${df_out##*$'\n'}")"
     elif [ -n "$df_out" ]; then
-      printf '%s\n' "mkdir diagnostics: disk for $(one_line "$p"): df unavailable (exit $df_rc): $(one_line "${df_out%%$'\n'*}")"
+      # chela#1026: the whole message, not its first line — one_line keeps it on this line.
+      printf '%s\n' "mkdir diagnostics: disk for $(one_line "$p"): df unavailable (exit $df_rc): $(one_line "$df_out")"
     else
       printf '%s\n' "mkdir diagnostics: disk for $(one_line "$p"): df unavailable (exit $df_rc)"
     fi

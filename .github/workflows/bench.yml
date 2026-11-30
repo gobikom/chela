@@ -1,0 +1,108 @@
+name: bench
+# chela#1122 / chela#1127 / chela#1096 (B44): CI runs the bench tests on every PR or push that touches
+# bench/**. Until now nothing in CI ran them: the BENCH_REQUIRE_BWRAP skip guard and the AST/regex
+# compare gate only ran on a developer's Colima VM.
+#
+# A separate workflow file, not a job in ci.yml, on purpose:
+#   - `paths:` is a trigger-level filter. ci.yml runs on every PR, so a bench-only job there would
+#     need a changed-files job plus `if:` plumbing, and would queue behind `check` on the shared
+#     self-hosted runners for every non-bench PR. This file does not start at all unless bench/**
+#     (or this file) changed. tui-matrix.yml is the precedent for a path-filtered workflow.
+#   - ci.yml's `check` job is the step list that tools/local-gates.sh and ci/test-local-gates.sh
+#     pin exactly; a new job there would also have to be reflected in those.
+#   - ci/test-gates-wired.sh, ci/test-workflow-injection.sh and scripts/workflow-ref-write-gate.sh
+#     already glob every .github/workflows/*.yml, so this file is covered without editing them.
+# Editing a workflow file is a `ci-change` change for scripts/ci-integrity-guard.sh (prefix rule);
+# this file is not itself in GUARDED_FILES.
+#
+# Runner: [self-hosted, goko], as in ci.yml. CI runner facts (verified 2026-11-26): user `goko` (not root),
+# x86_64, Ubuntu 24.04, system python3 3.12.3, system pytest 8.4.2, system PyYAML 6.0.1 (importable with and
+# without `python3 -I`), /usr/bin/bwrap working (`bwrap --unshare-user --ro-bind / / true`,
+# kernel.apparmor_restrict_unprivileged_userns = 0). There is no pip install of the AST wheels: they are
+# vendored and hash-pinned (bench/ast-wheels.sha256, aarch64 and x86_64) and the loader picks one by host.
+# PyYAML is pip-installed (hash-pinned, ci/gate-requirements.txt) only when the runner lacks it.
+#
+# Path filter. bench/** alone is not enough: test_b31 scans ci/, scripts/, tools/ and .github/ for callers of
+# report.py (a caller there changes what a bench exit code means), and the install step below reads
+# ci/gate-requirements.txt (under ci/). A change to any of those can turn this suite red, so each triggers it.
+#
+# REQUIRED CHECK: a path-filtered workflow cannot be a required branch-protection check, because a PR that
+# does not touch these paths never gets a `bench` run and a required-but-missing check blocks it forever.
+# So a red `bench` run does NOT block a merge by itself: whoever merges a PR that triggered this workflow
+# must check that the `bench` check is green. An always-run job was considered and rejected (it would queue
+# on the shared runners for every PR).
+#
+# SECURITY: never interpolate `${{ ... }}` inside a `run:` block (see ci.yml). No expression is used
+# in this file's `run:` text, and the job carries no secrets and only `contents: read`.
+on:
+  pull_request:
+    paths:
+      - 'bench/**'
+      - 'ci/**'
+      - 'scripts/**'
+      - 'tools/**'
+      - '.github/workflows/**'
+  push:
+    branches: [main]
+    paths:
+      - 'bench/**'
+      - 'ci/**'
+      - 'scripts/**'
+      - 'tools/**'
+      - '.github/workflows/**'
+permissions:
+  contents: read
+
+# Same shape as ci.yml (agent-devops#1109): every commit pushed to main gets its own complete run that
+# nothing cancels; a PR run is cancelled only by a newer push to the same PR ref. Both expressions are
+# evaluated by GitHub, not bash.
+concurrency:
+  group: bench-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The subset of ci.yml's PATH that the bench needs (a workflow-level `env: PATH` replaces the runner PATH):
+  # /usr/bin for python3, pytest, bwrap and git, /usr/local/bin and /bin as in ci.yml, /usr/sbin as in ci.yml.
+  # No cargo or bun directories: nothing here builds Rust or runs the gate skill.
+  PATH: /usr/local/bin:/usr/bin:/bin:/usr/sbin
+
+jobs:
+  bench:
+    runs-on: [self-hosted, goko]
+    # A backstop, not a performance target. The Colima VM (aarch64, 8 CPU) runs pytest bench in about
+    # 7m40s, but the goko runner is much slower: the first real run (PR #1147, 2026-11-26) reached only
+    # 91% in 20m, 12m of it in test_ast_compare.py (about 13s per test on the VM). 45m bounds a hang
+    # with room for that. --durations=25 prints the slowest tests so a later PR can re-measure and tighten.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # No later step needs git auth; keep the token out of .git/config while PR code runs.
+          persist-credentials: false
+      # check_f1 and the other regex oracles under bench/verify/ import the SYSTEM PyYAML (the AST
+      # verifiers use the vendored one). Same step as ci.yml's, with one change: both probes use
+      # `python3 -I`, so a PyYAML that exists only in a user site directory does not count, and what is
+      # verified is what `-I` runs will see. A no-op when the runner ships PyYAML (it does: 6.0.1).
+      - name: install gate dependencies
+        run: |
+          if python3 -I -c 'import yaml' 2>/dev/null; then exit 0; fi
+          pip install --quiet --require-hashes --only-binary :all: --no-deps \
+            -r ci/gate-requirements.txt
+          python3 -I -c 'import yaml'
+      # BENCH_REQUIRE_BWRAP=1: the bwrap tests (test_b36.py) must RUN here, not skip.
+      # BENCH_MAX_SKIPS=0 (bench/conftest.py): ANY skipped test fails the session, so a runner that loses
+      # bubblewrap, /proc, PyYAML under -I or non-root permissions cannot go green by skipping. -rs prints
+      # every skip with its reason into the log.
+      - name: bench tests
+        env:
+          BENCH_REQUIRE_BWRAP: "1"
+          BENCH_MAX_SKIPS: "0"
+        run: python3 -m pytest bench -q -rs -p no:cacheprovider --durations=25
+      # compare.py exits 1 when a regex/AST disagreement is unexplained, an explained row is stale, an AST
+      # verifier rejects a valid fix without a known-conservative row, or the case set is empty; it exits 0
+      # otherwise. It is fail-closed on empty, unexplained or stale results; it sets NO floor on the number
+      # of cases (shrinking the case set while keeping every remaining row explained still passes). The step
+      # has no `|| true` and no pipe, so that exit code is the step's.
+      - name: regex vs AST compare
+        working-directory: bench
+        run: python3 -m verify_ast.compare

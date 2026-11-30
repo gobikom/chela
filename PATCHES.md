@@ -622,7 +622,6 @@ wrong is what the output *said* while failing.
 | Date | File | Change | Why |
 |---|---|---|---|
 | 2026-07-26 | scripts/vendor-audit.sh | `pristine:` and `upstream:` ok lines suppressed when their count is zero; the `declared:` line now counts sources FOUND rather than sources declared, and prints only when they match; the skipped-upstream note no longer claims "BLOBS.sha still enforced" when the list is empty | Three `ok` lines were printed in a run that had just failed, one to three lines below the failure that disproved them |
-| 2026-11-23 | scripts/vendor-audit.sh | The section-6 `pins:` ok line for "all pins skipped" says "BLOBS.sha still enforced" only when BLOBS.sha records blobs; otherwise it says the list records nothing. Self-test case 4c asserts the clause is still printed on the real tree | chela#874: the same false clause survived in the pin-resolution line, reached only off goko (no upstream repos), so `ci/test-vendor-audit.sh` C2B failed locally while CI stayed green |
 
 Concretely, in the C2 tree the audit printed:
 
@@ -3707,3 +3706,27 @@ issue sweep. Two changes make it MODIFIED:
 | 2026-11-10 | crates/chela-providers/src/model_registry.rs | Added serde_yaml_ng 0.10 (one direct YAML dependency) | agent-devops#1348 PR-3: maintained YAML parser handles nested and flow-style registry maps; hand-written flat secrets parser cannot implement the frozen contract; archived serde_yaml intentionally avoided |
 | 2026-11-30 | crates/chela-tools/src/lib.rs | `agent` spec: optional `items` array (1 to `MAX_FANOUT`) and one description sentence pointing at the spawn decision policy | chela#999 b2: fan-out batch form; the model is told when to use it |
 | 2026-11-30 | crates/chela-kernel/src/prompt.rs | New `defaults::SPAWN_POLICY` (`default_prompts/spawn_policy.md`) and its `SPAWN_POLICY` re-export | chela#999 PR-12: the L1 spawn table, inserted before the dynamic boundary only when `agent` is offered |
+
+## chela#874 — the all-pins-skipped line says what BLOBS.sha actually enforces (2026-11-23)
+
+Message accuracy, not security: exit codes were right in every run described here. The row
+dated 2026-11-23 was first filed inside the 2026-07-26 "Record one, round 2" table; chela#1024
+moved it here and added the follow-ups below it.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-11-23 | scripts/vendor-audit.sh | The section-6 `pins:` ok line for "all pins skipped" says "BLOBS.sha still enforced" only when BLOBS.sha records blobs; otherwise it says the list records nothing. Self-test case 4c asserts the clause is still printed on the real tree | chela#874: the same false clause survived in the pin-resolution line, reached only off goko (no upstream repos), so `ci/test-vendor-audit.sh` C2B failed locally while CI stayed green |
+| 2026-11-24 | scripts/vendor-audit.sh | `declared_blobs=0` is set before the BLOBS.sha existence check; the all-pins-skipped line has a third form, "BLOBS.sha is missing", apart from "records nothing"; the pin hint is cut out with `sed -E` instead of `grep -oP` | chela#1024: a `declared_blobs` inherited from the environment made a run with no BLOBS.sha print "still enforced"; "records nothing" was printed for a missing file too; macOS grep has no `-P`, so no pin was ever checked or reported there |
+| 2026-11-24 | ci/test-vendor-audit.sh | Cases 4b, 4c and the new missing-file case run with an empty `HOME`, so every pin is skipped on every runner, and each asserts the whole pins line; in-place `sed` goes through a helper that also runs on macOS | chela#1024: on goko the pin repos exist, so neither wording was ever asserted there, and a substring match would have survived a reworded line; the self-test stopped at its first `sed -i` on macOS |
+
+## chela#765 + chela#1003 — build version with the commit sha, serving-model pricing (2026-11-24)
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-11-24 | crates/chela-policy/build.rs, crates/chela-policy/build_version.rs, crates/chela-policy/src/lib.rs | New build script emits `CHELA_BUILD_VERSION` (`<semver>+<7-hex sha>`, sha from a validated `CHELA_BUILD_SHA`, else `git rev-parse`, else `unknown`); `pub const BUILD_VERSION` | chela#765: every reported version names the commit the binary was built from; the build never fails for lack of git |
+| 2026-11-24 | crates/chela-transport/Cargo.toml, crates/chela-transport/src/lib.rs, crates/chela-transport/src/text.rs | Path dependency on `chela-policy`; `BUILD_VERSION` re-exported; the welcome banner prints it | chela#765: one value for every reporting crate (no crate was a common dependency of all four before) |
+| 2026-11-24 | crates/chela/src/main.rs, crates/chela/src/session_mode.rs, crates/chela-rpc/src/mcp.rs, crates/chela-providers/src/agent_sdk.rs | The eight `env!("CARGO_PKG_VERSION")` reporting sites read `BUILD_VERSION` | chela#765 |
+| 2026-11-24 | crates/chela-providers/src/lib.rs | New `serving_model`, `tag_serving_model` | chela#1003: a call is recorded at the model its response names when that is not the requested one; the name is made inert before it is used as a tag |
+| 2026-11-24 | crates/chela-tools/src/lib.rs | `AnthropicRuntimeClient::stream` keeps `message_start.message.model` (and the non-streaming retry's `model`) and tags the call, a failed one included | chela#1003: the call was priced at the requested model |
+| 2026-11-24 | crates/chela-providers/src/openai.rs | `OpenAIStreamChunk.model`; `stream_chat` tags the call through `tagged_events` | chela#1003: same gap on the chat-completions path |
+| 2026-11-24 | crates/chela-providers/src/agent_sdk.rs | A result-only turn reads the `result`'s `modelUsage` (`model_usage`): one model is the call's model, several with whole counts are a call apiece, a gap is one usage-missing call | chela#1003: the turn was priced at the active model |

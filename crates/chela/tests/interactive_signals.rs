@@ -474,14 +474,7 @@ impl PlainSession {
     /// request count and the tail of chela's stderr.
     fn evidence(&self, received: &std::sync::atomic::AtomicUsize) -> String {
         let stderr = self.stderr.lock().expect("stderr").clone();
-        let tail: String = {
-            let chars: Vec<char> = stderr.chars().collect();
-            chars[chars.len().saturating_sub(2000)..].iter().collect()
-        };
-        format!(
-            "mock saw {} request(s); chela stderr tail:\n{tail}",
-            request_count(received)
-        )
+        timeout_evidence(request_count(received), &stderr)
     }
 
     /// The mock saw at least `at_least` requests, within [`SPAWN_BOUND`].
@@ -490,12 +483,28 @@ impl PlainSession {
         while request_count(received) < at_least {
             if Instant::now() >= deadline {
                 panic!(
-                    "harness: fewer than {at_least} request(s) reached the mock within \
-                     {SPAWN_BOUND:?} (SPAWN_BOUND) — {}",
-                    self.evidence(received)
+                    "{}",
+                    spawn_timeout_message(
+                        &format!("fewer than {at_least} request(s) reached the mock"),
+                        &self.evidence(received)
+                    )
                 );
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// chela emitted `process_start`, within [`SPAWN_BOUND`]: it is past its
+    /// startup (fd sweep, signal reset) and about to read stdin.
+    fn await_process_start(&self, received: &std::sync::atomic::AtomicUsize) {
+        if self
+            .wait_for(SPAWN_BOUND, |e| e["type"] == "process_start")
+            .is_none()
+        {
+            panic!(
+                "{}",
+                spawn_timeout_message("no process_start event", &self.evidence(received))
+            );
         }
     }
 
@@ -503,12 +512,53 @@ impl PlainSession {
     fn await_marker(&self, marker: &str, received: &std::sync::atomic::AtomicUsize, what: &str) {
         if !wait_marker_alive(marker, SPAWN_BOUND) {
             panic!(
-                "harness: {what} — no process matched {marker} within {SPAWN_BOUND:?} \
-                 (SPAWN_BOUND) — {}",
-                self.evidence(received)
+                "{}",
+                spawn_timeout_message(
+                    &format!("{what} — no process matched {marker}"),
+                    &self.evidence(received)
+                )
             );
         }
     }
+}
+
+/// chela#967 / chela#1021: the evidence half of a harness timeout — how many
+/// requests the mock saw and the last 2000 characters of chela's stderr. A
+/// function of plain values, so its text is tested without a real timeout.
+fn timeout_evidence(requests: usize, stderr: &str) -> String {
+    let chars: Vec<char> = stderr.chars().collect();
+    let tail: String = chars[chars.len().saturating_sub(2000)..].iter().collect();
+    format!("mock saw {requests} request(s); chela stderr tail:\n{tail}")
+}
+
+/// The whole panic text of a [`SPAWN_BOUND`] readiness timeout.
+fn spawn_timeout_message(what: &str, evidence: &str) -> String {
+    format!("harness: {what} within {SPAWN_BOUND:?} (SPAWN_BOUND) — {evidence}")
+}
+
+/// chela#1021 (Q3): the timeout diagnostic names the harness, the bound, the
+/// mock's request count and the stderr tail (its last 2000 characters only).
+#[test]
+fn q3_a_spawn_timeout_message_carries_the_bound_the_request_count_and_the_stderr_tail() {
+    let stderr = format!("{}BOOT\n{}", "h".repeat(10), "t".repeat(1995));
+    let evidence = timeout_evidence(3, &stderr);
+    assert_eq!(
+        evidence,
+        format!(
+            "mock saw 3 request(s); chela stderr tail:\nBOOT\n{}",
+            "t".repeat(1995)
+        ),
+        "the tail keeps the last 2000 characters"
+    );
+    assert_eq!(
+        timeout_evidence(0, "é"),
+        "mock saw 0 request(s); chela stderr tail:\né",
+        "a short, non-ASCII stderr is kept whole"
+    );
+    assert_eq!(
+        spawn_timeout_message("fewer than 2 request(s) reached the mock", "mock saw 1 …"),
+        "harness: fewer than 2 request(s) reached the mock within 15s (SPAWN_BOUND) — mock saw 1 …"
+    );
 }
 
 impl Drop for PlainSession {
@@ -539,6 +589,20 @@ fn pid_exists(pid: u32) -> bool {
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
+}
+
+/// `ps -o state=` for `pid` (off Linux): `S`/`I` asleep, `R` running.
+#[cfg(not(target_os = "linux"))]
+fn process_state(pid: u32) -> Result<String, String> {
+    let out = Command::new("ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .output()
+        .map_err(|e| format!("ps did not run: {e}"))?;
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || state.is_empty() {
+        return Err(format!("ps listed nothing for pid {pid}: {out:?}"));
+    }
+    Ok(state)
 }
 
 /// A `/proc/<pid>/status` field's raw value (after the first run of whitespace).
@@ -743,9 +807,16 @@ fn a4_sigint_reaches_chela_even_when_inherited_as_sig_ignore() {
     // `ps` has no ignored-signal column); the interrupt below proves the reset everywhere.
     #[cfg(target_os = "linux")]
     {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + SPAWN_BOUND;
         let sig_ign = loop {
-            let sig_ign = status_field(session.pid(), "SigIgn").unwrap_or_default();
+            // chela#1010: a missing field is a failed observation, never "not ignored".
+            let sig_ign = status_field(session.pid(), "SigIgn").unwrap_or_else(|| {
+                panic!(
+                    "harness: no SigIgn field in /proc/{}/status — {}",
+                    session.pid(),
+                    session.evidence(&received)
+                )
+            });
             if !mask_has_any(&sig_ign, &[libc::SIGHUP, libc::SIGINT]) || Instant::now() >= deadline
             {
                 break sig_ign;
@@ -754,7 +825,7 @@ fn a4_sigint_reaches_chela_even_when_inherited_as_sig_ignore() {
         };
         assert!(
             !mask_has_any(&sig_ign, &[libc::SIGHUP, libc::SIGINT]),
-            "HUP/INT still SIG_IGN after startup: SigIgn={sig_ign}"
+            "HUP/INT still SIG_IGN {SPAWN_BOUND:?} (SPAWN_BOUND) after the spawn: SigIgn={sig_ign}"
         );
     }
 
@@ -899,16 +970,11 @@ fn a5_sighup_mid_turn_kills_the_subagent_and_exits() {
 /// process alive; a second one within the window exits it.
 #[test]
 fn a6_sigint_while_idle_hints_then_a_second_one_exits() {
-    let (url, _received) = mock(vec![(Duration::ZERO, text_sse("unused"))]);
+    let (url, received) = mock(vec![(Duration::ZERO, text_sse("unused"))]);
     let mut session = PlainSession::start("a6", &url, false);
     // Idle means no turn has started yet: ProcessStart precedes the stdin
     // read loop, so it is a safe "ready and idle" signal.
-    assert!(
-        session
-            .wait_for(Duration::from_secs(5), |e| e["type"] == "process_start")
-            .is_some(),
-        "chela never reached the idle prompt loop"
-    );
+    session.await_process_start(&received);
 
     send_signal(session.pid(), libc::SIGINT);
     assert!(
@@ -1246,8 +1312,13 @@ fn b1_stdin_writer_closing_mid_turn_exits_once_the_turn_ends() {
 /// test's own fd table.
 #[test]
 fn b4_an_inherited_fd_is_closed_before_main_does_any_work() {
-    let (url, _received) = mock(vec![]);
-    let kept = std::fs::File::open("/dev/null").expect("open /dev/null");
+    let (url, received) = mock(vec![]);
+    // A file of the test's own: the child's runtime may reuse the fd NUMBER
+    // for something it opens itself, so the observation is by what an fd names.
+    let path = std::env::temp_dir().join(format!("chela-b4-{}", std::process::id()));
+    std::fs::write(&path, b"").expect("create the inherited file");
+    let path = path.canonicalize().expect("canonical path");
+    let kept = std::fs::File::open(&path).expect("open the inherited file");
     let raw = kept.as_raw_fd();
     // SAFETY: clears FD_CLOEXEC on an fd this test process owns, so it
     // survives the coming fork+exec instead of closing automatically.
@@ -1260,17 +1331,88 @@ fn b4_an_inherited_fd_is_closed_before_main_does_any_work() {
             "fcntl F_SETFD failed"
         );
     }
+    // Matcher control (chela#1000): the same helper, on this process, names the
+    // kept file by the path used below; else the leak check could never match.
+    let own = child_fds(std::process::id()).expect("harness: cannot list this process's fds");
+    assert!(
+        holds_fd(&own, raw, &path),
+        "the fd matcher cannot see the file this test holds as fd {raw} ({path:?}); \
+         the leak check below would pass without the sweep"
+    );
     let session = PlainSession::start("b4", &url, false);
     let pid = session.pid();
     drop(kept); // close this process's own copy; the child forked its own independent copy
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while child_fds(pid).iter().any(|fd| fd.fd == raw) {
-        assert!(
-            Instant::now() < deadline,
-            "chela must close an fd >= 3 inherited at launch before main does any work"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+                // `process_start` is emitted after the sweep at the top of `main`: from
+                // here on the snapshot is of a live child that is past its startup.
+    session.await_process_start(&received);
+    let fds = child_fds(pid).unwrap_or_else(|why| {
+        panic!(
+            "harness: cannot observe the child's fds: {why} — {}",
+            session.evidence(&received)
+        )
+    });
+    let _ = std::fs::remove_file(&path);
+    // Positive control (chela#1010): the snapshot does see this child's fds.
+    assert!(
+        fds.iter().any(|fd| fd.fd == 0),
+        "the snapshot shows no stdin: it proves nothing about fd {raw}"
+    );
+    let target = path.to_string_lossy();
+    let leaked: Vec<i32> = fds
+        .iter()
+        .filter(|fd| fd.target == target)
+        .map(|fd| fd.fd)
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "chela must close an fd >= 3 inherited at launch (it was fd {raw}) before main \
+         does any work; still open as {leaked:?}"
+    );
+}
+
+/// The matcher control of the b4 test: whether `fds` lists `path` as fd `raw`.
+fn holds_fd(fds: &[ChildFd], raw: i32, path: &std::path::Path) -> bool {
+    fds.iter()
+        .any(|fd| fd.fd == raw && fd.target == path.to_string_lossy())
+}
+
+/// AC-F3 (chela#1062): the negative case — a matcher that cannot see the held file is
+/// reported as blind, so the b4 control fails instead of letting the leak check pass.
+#[test]
+fn b4_matcher_control_is_false_when_the_file_is_not_listed() {
+    let path = std::path::Path::new("/tmp/held-file");
+    let listed = |fd: i32, target: &str| ChildFd {
+        fd,
+        target: target.to_string(),
+        access: 0,
+    };
+    assert!(holds_fd(&[listed(7, "/tmp/held-file")], 7, path));
+    assert!(!holds_fd(&[], 7, path), "empty listing");
+    assert!(
+        !holds_fd(&[listed(8, "/tmp/held-file")], 7, path),
+        "wrong fd"
+    );
+    assert!(
+        !holds_fd(&[listed(7, "/tmp/other")], 7, path),
+        "wrong target"
+    );
+}
+
+/// T-B4 (chela#1010): a process that cannot be observed is an error, never
+/// an empty fd list that reads as "everything is closed".
+#[test]
+fn b4_fds_of_a_process_that_is_gone_are_an_error_not_an_empty_list() {
+    let mut gone = Command::new("true").spawn().expect("spawn true");
+    let pid = gone.id();
+    gone.wait().expect("reap");
+    let seen = child_fds(pid);
+    assert!(
+        seen.is_err(),
+        "a reaped pid listed {} fd(s) instead of failing",
+        seen.map_or(0, |fds| fds.len())
+    );
+    let own = child_fds(std::process::id()).expect("this process is observable");
+    assert!(own.iter().any(|fd| fd.fd == 0), "a live process shows fd 0");
 }
 // --- chela#836: a typed STOP lands within one agent step --------------------
 //
@@ -1569,7 +1711,16 @@ fn compact_typed_mid_turn_runs_after_turn_end() {
         (Duration::ZERO, text_sse("seed two")),
         // A 2 s step keeps the turn running while /compact is typed into it;
         // the first-turn_end assert below decides the outcome, not a probe.
-        bash_step(&live, "2.0"),
+        // chela#1021 (Q2): the echo after the sleep prints a token the command
+        // text does not contain, so only a step that ran to its end reports it.
+        (
+            Duration::ZERO,
+            tool_call_sse(
+                "t",
+                "bash",
+                &json!({"command": format!("sleep 2.0; : {live}; echo c844-$((40+2))-ran-out")}),
+            ),
+        ),
         (Duration::ZERO, text_sse("done")),
         (Duration::ZERO, text_sse("the talk, summarised")),
         (Duration::ZERO, text_sse("done")),
@@ -1599,6 +1750,21 @@ fn compact_typed_mid_turn_runs_after_turn_end() {
         "the turn must end on its own, not by /compact — {}",
         session.evidence(&received)
     );
+    // chela#1021 (Q2): the bash step survived the /compact typed into it —
+    // the request that followed the step carries the output of its last
+    // command, which a killed or shortened step never printed.
+    {
+        let bodies = bodies.lock().expect("bodies");
+        assert!(
+            bodies[3].contains("c844-42-ran-out"),
+            "the bash step did not run to its end under a mid-turn /compact — {}",
+            session.evidence(&received)
+        );
+        assert!(
+            !bodies[2].contains("c844-42-ran-out"),
+            "the token must come from the step's output, not from an earlier request"
+        );
+    }
     // NOW the queued /compact runs: exactly one summariser request (request 5),
     // after the turn_end above was already observed.
     session.await_requests(&received, 5);
@@ -2357,10 +2523,71 @@ impl PlainSession {
         }
     }
 
-    /// No `/proc` off Linux: the settle the PTY tests used before chela#963.
+    /// No `/proc` off Linux (chela#1021): poll two things that can be seen —
+    /// the tty holds no unread input (`FIONREAD` on the slave is 0: chela took
+    /// every byte typed) and the process is asleep (`ps -o state=`) — and
+    /// return once both have held for [`PARKED_SETTLE`], under [`SPAWN_BOUND`].
+    /// The limit: neither says WHICH thread sleeps or in which call, so a
+    /// reader inside its 100 ms escape-sequence wait looks parked; the settle
+    /// window is longer than that wait. It is a bound on a poll, not a sync.
     #[cfg(not(target_os = "linux"))]
     fn wait_reader_parked(&mut self) {
-        std::thread::sleep(Duration::from_millis(250));
+        const PARKED_SETTLE: Duration = Duration::from_millis(150);
+        let deadline = Instant::now() + SPAWN_BOUND;
+        let mut held_since: Option<Instant> = None;
+        loop {
+            let why = match (self.unread_tty_input(), process_state(self.pid())) {
+                (Ok(0), Ok(state)) if state.starts_with(['S', 'I']) => None,
+                (unread, state) => Some(format!("unread input {unread:?}, state {state:?}")),
+            };
+            match why {
+                None => {
+                    let since = *held_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= PARKED_SETTLE {
+                        return;
+                    }
+                }
+                Some(why) => {
+                    held_since = None;
+                    if Instant::now() >= deadline || !self.is_alive() {
+                        let stderr = self.stderr.lock().expect("stderr").clone();
+                        panic!(
+                            "harness: chela's stdin reader never parked: not within \
+                             {SPAWN_BOUND:?} (SPAWN_BOUND): {why}; chela stderr: {stderr}"
+                        );
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Bytes typed at the PTY that chela has not read yet.
+    #[cfg(not(target_os = "linux"))]
+    fn unread_tty_input(&self) -> Result<libc::c_int, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let master = self.master().as_raw_fd();
+        let mut name = [0 as libc::c_char; 128];
+        // SAFETY: TIOCPTYGNAME writes the slave's NUL-terminated name into a
+        // 128-byte buffer (what `ptsname` does, without its shared static).
+        if unsafe { libc::ioctl(master, libc::TIOCPTYGNAME as _, name.as_mut_ptr()) } != 0 {
+            return Err(format!("TIOCPTYGNAME: {}", std::io::Error::last_os_error()));
+        }
+        // SAFETY: the ioctl succeeded, so `name` is NUL-terminated.
+        let path = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|e| format!("open {path}: {e}"))?;
+        let mut unread: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one c_int for an open tty fd.
+        if unsafe { libc::ioctl(slave.as_raw_fd(), libc::FIONREAD, &mut unread) } != 0 {
+            return Err(format!("FIONREAD: {}", std::io::Error::last_os_error()));
+        }
+        Ok(unread)
     }
 
     /// No turn ends inside `window` and chela is still alive after it:
@@ -2460,7 +2687,7 @@ fn f1_a_pty_child_holds_only_the_intended_fds() {
     let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
     for read_only in [false, true] {
         let session = PlainSession::start_pty("f1", &url, true, read_only);
-        let fds = child_fds(session.child.id());
+        let fds = child_fds(session.child.id()).expect("the child's fds are observable");
         let fd0 = fds.iter().find(|fd| fd.fd == 0).expect("fd 0");
         assert_eq!(fd0.access == libc::O_RDONLY, read_only, "fd 0 access mode");
         for fd in &fds {
@@ -2487,12 +2714,12 @@ struct ChildFd {
 
 /// Every open fd of `pid`, from `/proc/<pid>/fd` + `fdinfo`.
 #[cfg(target_os = "linux")]
-fn child_fds(pid: u32) -> Vec<ChildFd> {
+fn child_fds(pid: u32) -> Result<Vec<ChildFd>, String> {
     let dir = format!("/proc/{pid}");
-    let Ok(entries) = std::fs::read_dir(format!("{dir}/fd")) else {
-        return Vec::new(); // the process is gone, so it holds nothing
-    };
-    entries
+    // chela#1010: an unreadable fd table is a failed observation, not "no fds".
+    let entries =
+        std::fs::read_dir(format!("{dir}/fd")).map_err(|e| format!("cannot read {dir}/fd: {e}"))?;
+    Ok(entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -2505,13 +2732,13 @@ fn child_fds(pid: u32) -> Vec<ChildFd> {
                 access: i32::from_str_radix(flags.trim(), 8).expect("octal") & libc::O_ACCMODE,
             })
         })
-        .collect()
+        .collect())
 }
 
 /// Every open fd of `pid`, from `lsof` (chela#1008: no `/proc` on macOS). A failing
 /// `lsof` fails the test rather than reading as "no fds".
 #[cfg(not(target_os = "linux"))]
-fn child_fds(pid: u32) -> Vec<ChildFd> {
+fn child_fds(pid: u32) -> Result<Vec<ChildFd>, String> {
     let out = Command::new("lsof")
         .args([
             "-n",
@@ -2525,12 +2752,12 @@ fn child_fds(pid: u32) -> Vec<ChildFd> {
             "fan",
         ])
         .output()
-        .expect("lsof must be available for this test to mean anything");
-    // Exit 1 with no output: no matching fd (or the process is gone).
-    assert!(
-        out.status.success() || out.stdout.is_empty(),
-        "lsof failed: {out:?}"
-    );
+        .map_err(|e| format!("lsof did not run: {e}"))?;
+    // chela#1010: lsof exits 1 with no output for a pid it cannot list. That is
+    // a failed observation: a live process always holds at least one fd.
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err(format!("lsof listed nothing for pid {pid}: {out:?}"));
+    }
     let mut fds: Vec<ChildFd> = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let (tag, value) = line.split_at(line.len().min(1));
@@ -2559,7 +2786,7 @@ fn child_fds(pid: u32) -> Vec<ChildFd> {
             _ => {}
         }
     }
-    fds
+    Ok(fds)
 }
 
 /// A PTY slave's path: `/dev/pts/N` on Linux, `/dev/ttysNNN` on macOS.
@@ -3083,6 +3310,45 @@ fn e24_an_over_cap_paste_without_an_end_marker_sends_nothing_after_the_idle_boun
     std::thread::sleep(Duration::from_millis(300));
     session.type_bytes(b"FRESH\n");
     assert_prompt_completes(&session, "FRESH");
+}
+
+/// chela#1020 (T-P1): a line typed straight after the idle warning is still
+/// dropped at the recovery Enter (e24 pins that), but no longer silently: the
+/// notice names it, and the line after it is the one prompt that is sent.
+/// Perturbation: print the old "input discarded" line and the notice assert fails.
+#[test]
+fn e24b_a_line_dropped_at_the_recovery_enter_is_announced_and_the_next_is_sent() {
+    let (url, received) = mock(vec![(Duration::ZERO, text_sse("done")); 3]);
+    let mut session = PlainSession::start_tty("e24b", &url);
+    session.wait_ready();
+    let line = format!("{}\n", "x".repeat(1023));
+    let mut paste = b"\x1b[200~".to_vec();
+    for _ in 0..1100 {
+        paste.extend_from_slice(line.as_bytes());
+    }
+    session.type_bytes(&paste);
+    // The idle warning is the observable end of the idle bound: no sleep.
+    assert!(
+        session.stderr_contains("paste end marker not seen after 2s", SPAWN_BOUND),
+        "no idle warning — {}",
+        session.evidence(&received)
+    );
+    session.type_bytes(b"FRESH\n");
+    assert!(
+        session.stderr_contains(
+            "chela: discarded the line typed before Enter (5 bytes); input resumed — type it again",
+            SPAWN_BOUND
+        ),
+        "the dropped line was not announced — {}",
+        session.evidence(&received)
+    );
+    session.type_bytes(b"NEXT\n");
+    assert_prompt_completes(&session, "NEXT");
+    assert_eq!(request_count(&received), 1, "exactly one prompt is sent");
+    let log = session.log.lock().expect("log");
+    let prompts: Vec<&Value> = log.iter().filter(|e| e["type"] == "task_start").collect();
+    assert_eq!(prompts.len(), 1, "one task_start: {prompts:?}");
+    assert_eq!(prompts[0]["prompt"], "NEXT");
 }
 
 /// chela#965 R1: a paste whose closing segment carries its total past the cap

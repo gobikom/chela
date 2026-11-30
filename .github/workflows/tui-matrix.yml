@@ -47,9 +47,10 @@ on:
       - 'rust-toolchain*'
       - '.github/workflows/tui-matrix.yml'
   schedule:
-    # 03:00 BKK (UTC+7). Measured ~$0.062/min (macOS) + Windows, ~1 min/run => ~$0.08/run,
-    # ~$2.4/month. Catches runner-image and toolchain drift on main between merges.
-    - cron: '0 20 * * *'
+    # Weekly, Sunday 03:00 BKK (UTC+7) (was daily; Actions-cost batch, นุด 2026-11-25: macOS
+    # bills at 10x). Push-to-main paths above already run the full matrix on every TUI change,
+    # so this only catches runner-image and toolchain drift between such merges.
+    - cron: '0 20 * * 0'
   workflow_dispatch:
 permissions:
   contents: read

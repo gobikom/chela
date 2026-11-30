@@ -43,6 +43,17 @@ use chela_kernel::{
 
 use crate::provider::ProviderKind;
 
+/// chela#1014: provider/credential error text is off-process — fold it onto one
+/// control- and bidi-free line before it reaches stderr.
+fn one_line(text: &impl std::fmt::Display) -> String {
+    let line = chela_transport::scrub::scrub_one_line(&text.to_string());
+    // Review item 2: an all-control text must not print as an empty `()` diagnostic.
+    match line.trim() {
+        "" => "<unprintable error text>".to_string(),
+        _ => line,
+    }
+}
+
 /// Total attempts per model per `stream()` call: 3 attempts = 2 sleeps.
 const DEFAULT_MAX_ATTEMPTS: usize = 3;
 /// First backoff between attempts of one model; doubles per attempt.
@@ -356,10 +367,53 @@ impl FallbackApiClient {
             Err(error) => {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "[chela] WARNING: ignoring CHELA_AUTH_BACKOFF_SECS: {error}"
+                    "[chela] WARNING: ignoring CHELA_AUTH_BACKOFF_SECS: {}",
+                    one_line(&error)
                 );
                 self
             }
+        }
+    }
+
+    /// chela#544: reload every ChatGPT/Codex candidate once at startup, so an
+    /// expired file-based token is refreshed (or warned about) at launch, not
+    /// on the first mid-session hop. Never fatal — warnings only.
+    ///
+    /// Only Codex is warmed. Env-resolved and OAuth clients were resolved at
+    /// build time, and an Anthropic reload is env-only: under `--auth
+    /// subscription` it would swap the stored OAuth token for an env key (or
+    /// warn on every launch). Does not call the aggregate `reload_credentials`.
+    pub fn warm_up_credentials(&mut self) {
+        // Every Codex candidate resolves the same profile, so after the first
+        // failure the rest would repeat the same (possibly slow) refresh: skip
+        // them and say so once.
+        let mut skipped = 0_usize;
+        let mut failed = false;
+        for group in &mut self.groups {
+            for model in &mut group.models {
+                if ProviderKind::detect(&model.model_name) != ProviderKind::ChatGptCodex {
+                    continue;
+                }
+                if failed {
+                    skipped += 1;
+                    continue;
+                }
+                if let Err(error) = model.client.reload_credentials() {
+                    failed = true;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[chela] WARNING: fallback credential warmup failed for {}: {}",
+                        model.model_name,
+                        one_line(&error)
+                    );
+                }
+            }
+        }
+        if skipped > 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chela] WARNING: skipping credential warmup for {skipped} more ChatGPT/Codex candidate(s) after the first failure"
+            );
         }
     }
 
@@ -530,8 +584,9 @@ impl FallbackApiClient {
                 auth_retry += 1;
                 let _ = writeln!(
                     std::io::stderr(),
-                    "[chela] auth failed on {name} ({error}) — retrying same model in {secs}s \
+                    "[chela] auth failed on {name} ({}) — retrying same model in {secs}s \
                      ({auth_retry}/{})",
+                    one_line(&error),
                     self.auth_backoff_secs.len()
                 );
                 // chela#927: taken BEFORE the wait, so a refresh by another
@@ -547,13 +602,19 @@ impl FallbackApiClient {
                     Err(reload) => {
                         let _ = writeln!(
                             std::io::stderr(),
-                            "[chela] WARNING: credential reload failed for {name}: {reload}"
+                            "[chela] WARNING: credential reload failed for {name}: {}",
+                            one_line(&reload)
                         );
                     }
                     Ok(()) if rejected.is_some() && client.credential_fingerprint() == rejected => {
+                        let login = match provider_name_for_model(&name) {
+                            "codex" => "run `chela login codex`",
+                            "anthropic" => "run `chela login` (or set a fresh ANTHROPIC_API_KEY)",
+                            _ => "refresh the provider credential",
+                        };
                         return Err(RuntimeError::auth_token_expired(format!(
                             "{error} — the reloaded credential is unchanged, so retrying \
-                             cannot help; run `chela login codex`"
+                             cannot help; {login}"
                         )));
                     }
                     Ok(()) => {}
@@ -596,6 +657,7 @@ impl FallbackApiClient {
                     "[chela] rate limited on {provider}/{name} ({error}) — retry \
                      {rate_limit_retries}/{max} in {secs}s ({source})",
                     provider = provider_name_for_model(&name),
+                    error = one_line(&error),
                     max = self.rate_limit_max_retries,
                     secs = wait.as_secs(),
                 );
@@ -680,14 +742,16 @@ impl ApiClient for FallbackApiClient {
                             active_failed = true;
                             let _ = writeln!(
                                 std::io::stderr(),
-                                "[chela] WARNING: credential reload failed for ACTIVE model {}: {error}",
-                                model.model_name
+                                "[chela] WARNING: credential reload failed for ACTIVE model {}: {}",
+                                model.model_name,
+                                one_line(&error)
                             );
                         } else {
                             let _ = writeln!(
                                 std::io::stderr(),
-                                "[chela] WARNING: credential reload failed for {}: {error}",
-                                model.model_name
+                                "[chela] WARNING: credential reload failed for {}: {}",
+                                model.model_name,
+                                one_line(&error)
                             );
                         }
                         last_error = Some(error);
@@ -774,7 +838,8 @@ impl ApiClient for FallbackApiClient {
         if let Err(error) = self.groups[group].models[model].client.reload_credentials() {
             let _ = writeln!(
                 std::io::stderr(),
-                "[chela] WARNING: credential refresh on switch to {name} failed: {error}"
+                "[chela] WARNING: credential refresh on switch to {name} failed: {}",
+                one_line(&error)
             );
         }
         Ok(name)
@@ -996,6 +1061,24 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// T25 (chela#1014 review item 2): an all-control/bidi error text prints a fixed
+    /// phrase, never an empty `()`; ordinary text is kept, folded onto one line.
+    #[test]
+    fn one_line_names_unprintable_error_text() {
+        assert_eq!(
+            one_line(&"\u{1b}\u{7}\u{202E}\r\n \u{200B}"),
+            "<unprintable error text>"
+        );
+        assert_eq!(one_line(&""), "<unprintable error text>");
+        assert_eq!(one_line(&"429 slow\ndown"), "429 slow down");
+        // Addendum D: a provider error body's credential is scrubbed too.
+        let tok = format!("ghp_{}", "F".repeat(36));
+        assert_eq!(
+            one_line(&format!("401 {tok}\u{2028}x")),
+            "401 [REDACTED:github-token] x"
+        );
+    }
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -2159,7 +2242,8 @@ mod tests {
     #[test]
     fn token_expired_with_unchanged_credential_fails_after_first_wait() {
         let sleeper = RecordingSleeper::default();
-        let codex = ScriptedClient::new("codex", vec![expired_err()]).with_credential("fp-a", None);
+        let codex = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![expired_err()])
+            .with_credential("fp-a", None);
         let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone());
         let error = fb.stream(request()).expect_err("cannot recover");
         assert!(
@@ -2175,12 +2259,37 @@ mod tests {
         assert_eq!((codex.attempts(), codex.reloads()), (1, 1));
     }
 
+    /// chela#1110: the remediation names the login that fits the provider, so an Anthropic
+    /// subscription is not told to run the Codex login.
+    #[test]
+    fn unchanged_credential_hint_names_the_providers_own_login() {
+        for (model, wanted, unwanted) in [
+            ("claude-sonnet-5", "run `chela login`", "chela login codex"),
+            (
+                "chatgpt-codex/gpt-5.5",
+                "run `chela login codex`",
+                "run `chela login`",
+            ),
+        ] {
+            let client =
+                ScriptedClient::new(model, vec![expired_err()]).with_credential("fp-a", None);
+            let mut fb = wrapper(vec![client], vec![1], RecordingSleeper::default());
+            let text = fb
+                .stream(request())
+                .expect_err("cannot recover")
+                .to_string();
+            assert!(text.contains(wanted), "{model}: {text}");
+            assert!(!text.contains(unwanted), "{model}: {text}");
+        }
+    }
+
     /// Pin: expired → reload changes → retry → expired → reload unchanged → fail fast.
     #[test]
     fn token_expired_fails_fast_once_a_later_reload_is_unchanged() {
         let sleeper = RecordingSleeper::default();
-        let codex = ScriptedClient::new("codex", vec![expired_err(), expired_err()])
-            .with_credential("fp-a", Some("fp-b"));
+        let codex =
+            ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![expired_err(), expired_err()])
+                .with_credential("fp-a", Some("fp-b"));
         let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone());
         let error = fb.stream(request()).expect_err("cannot recover");
         assert!(
@@ -2219,7 +2328,8 @@ mod tests {
         assert_eq!(codex.attempts(), 4);
 
         let sleeper = RecordingSleeper::default();
-        let codex = ScriptedClient::new("codex", vec![expired_err()]).with_credential("fp-a", None);
+        let codex = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![expired_err()])
+            .with_credential("fp-a", None);
         codex.fail_reload("store unreadable");
         let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone());
         assert!(fb.stream(request()).is_err());
@@ -2234,7 +2344,8 @@ mod tests {
     #[test]
     fn token_expired_honours_backoff_override() {
         let sleeper = RecordingSleeper::default();
-        let codex = ScriptedClient::new("codex", vec![expired_err()]).with_credential("fp-a", None);
+        let codex = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![expired_err()])
+            .with_credential("fp-a", None);
         let mut fb = wrapper(vec![codex.clone()], vec![1], sleeper.clone())
             .with_auth_backoff_override(Some("0,0".to_string()));
         assert!(fb
@@ -2573,6 +2684,79 @@ mod tests {
         assert_eq!(a.reloads(), 1);
         assert_eq!(b.reloads(), 1);
         assert_eq!(c.reloads(), 1);
+    }
+
+    #[test]
+    fn warm_up_credentials_reloads_only_codex_candidates() {
+        let codex = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![Ok(ok_outcome())]);
+        let anthropic = ScriptedClient::new("claude-sonnet-5", vec![Ok(ok_outcome())]);
+        let glm = ScriptedClient::new("glm-5.3", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![codex.clone(), anthropic.clone(), glm.clone()],
+            vec![1, 1, 1],
+            RecordingSleeper::default(),
+        );
+
+        fb.warm_up_credentials();
+
+        assert_eq!(codex.reloads(), 1);
+        // chela#544 review: an env-only Anthropic reload would swap the
+        // `--auth subscription` OAuth token for an env key.
+        assert_eq!(anthropic.reloads(), 0);
+        assert_eq!(glm.reloads(), 0);
+    }
+
+    #[test]
+    fn warm_up_credentials_is_not_fatal_when_codex_reload_fails() {
+        let codex = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![Ok(ok_outcome())]);
+        let anthropic = ScriptedClient::new("claude-sonnet-5", vec![Ok(ok_outcome())]);
+        codex.fail_reload("codex expired");
+        let mut fb = wrapper(
+            vec![codex.clone(), anthropic.clone()],
+            vec![1, 1],
+            RecordingSleeper::default(),
+        );
+
+        let before = fb.active_model_name();
+
+        fb.warm_up_credentials();
+
+        assert_eq!(codex.reloads(), 1);
+        assert_eq!(anthropic.reloads(), 0);
+        assert_eq!(fb.active_model_name(), before);
+    }
+
+    /// chela#544 review: every Codex candidate shares the one profile, so
+    /// after the first failure the rest are skipped (one bounded wait, not one
+    /// per candidate).
+    #[test]
+    fn warm_up_credentials_stops_after_first_codex_failure() {
+        let first = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![Ok(ok_outcome())]);
+        let second = ScriptedClient::new("chatgpt-codex/gpt-5.4", vec![Ok(ok_outcome())]);
+        first.fail_reload("expired");
+        second.fail_reload("expired");
+        let mut fb = wrapper(
+            vec![first.clone(), second.clone()],
+            vec![2],
+            RecordingSleeper::default(),
+        );
+
+        fb.warm_up_credentials();
+
+        assert_eq!(first.reloads(), 1);
+        assert_eq!(second.reloads(), 0);
+    }
+
+    #[test]
+    fn warm_up_credentials_keeps_active_position() {
+        let a = ScriptedClient::new("claude-sonnet-5", vec![Ok(ok_outcome())]);
+        let b = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(vec![a, b], vec![1, 1], RecordingSleeper::default());
+        let before = fb.active_model_name();
+
+        fb.warm_up_credentials();
+
+        assert_eq!(fb.active_model_name(), before);
     }
 
     #[test]

@@ -167,8 +167,17 @@ impl OpenAIClient {
             }
         }
 
-        Ok(openai_chunks_to_events(chunks))
+        Ok(tagged_events(chunks, &request.model))
     }
+}
+
+/// chela#1003: the stream's events, with the call recorded at the model the response's
+/// chunks name when that is not the `requested` one ([`crate::tag_serving_model`]).
+fn tagged_events(chunks: Vec<OpenAIStreamChunk>, requested: &str) -> (Vec<AssistantEvent>, bool) {
+    let named = chunks.iter().find_map(|chunk| chunk.model.clone());
+    let (mut events, finished) = openai_chunks_to_events(chunks);
+    crate::tag_serving_model(&mut events, requested, named.as_deref());
+    (events, finished)
 }
 
 /// chela#871 R2 (codex AC3/AC4): an HTTP 200 stream can still fail with a `data: {"error": …}`
@@ -264,6 +273,9 @@ pub struct OpenAIFunctionDef {
 
 #[derive(Debug, Deserialize)]
 pub struct OpenAIStreamChunk {
+    /// chela#1003: the model the response says served the call.
+    #[serde(default)]
+    pub model: Option<String>,
     pub choices: Vec<OpenAIChoice>,
     #[serde(default)]
     pub usage: Option<OpenAIUsage>,
@@ -514,6 +526,68 @@ fn openai_chunks_to_events(chunks: Vec<OpenAIStreamChunk>) -> (Vec<AssistantEven
     events.push(AssistantEvent::MessageStop);
 
     (events, saw_stop)
+}
+
+#[cfg(test)]
+mod serving_model_tests {
+    use super::*;
+
+    /// One call's chunks as the wire sends them: a text delta, a stop, then the usage chunk.
+    fn stream(model: &str) -> Vec<OpenAIStreamChunk> {
+        let model = if model.is_empty() {
+            String::new()
+        } else {
+            format!(r#""model":"{model}","#)
+        };
+        [
+            r#""choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]"#,
+            r#""choices":[{"index":0,"delta":{},"finish_reason":"stop"}]"#,
+            r#""choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":200,"total_tokens":1200}"#,
+        ]
+        .iter()
+        .map(|body| serde_json::from_str(&format!("{{{model}{body}}}")).expect("chunk"))
+        .collect()
+    }
+
+    /// A recorded call: its model and its (input, output) usage.
+    type Call<'a> = (Option<&'a str>, Option<(u32, u32)>);
+
+    fn calls(events: &[AssistantEvent]) -> Vec<Call<'_>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AssistantEvent::SubprocessCall { model, usage } => Some((
+                    model.as_deref(),
+                    usage.map(|u| (u.input_tokens, u.output_tokens)),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// chela#1003 (C3): a chat-completions stream whose chunks name another model than the
+    /// request is one call at that model with the stream's usage, before the stop.
+    #[test]
+    fn a_stream_naming_another_model_is_a_call_at_that_model() {
+        let (events, finished) = tagged_events(stream("glm-5.3-turbo"), "glm-5.2");
+        assert!(finished);
+        assert_eq!(calls(&events), [(Some("glm-5.3-turbo"), Some((1000, 200)))]);
+        let at = |want: fn(&AssistantEvent) -> bool| events.iter().position(want);
+        let call = at(|e| matches!(e, AssistantEvent::SubprocessCall { .. }));
+        assert!(
+            call < at(|e| matches!(e, AssistantEvent::MessageStop)),
+            "{events:?}"
+        );
+    }
+
+    /// The requested model, or no model at all, adds no call: the active model stands.
+    #[test]
+    fn a_stream_naming_the_requested_model_or_none_adds_no_call() {
+        for named in ["glm-5.2", "GLM-5.2", ""] {
+            let (events, _) = tagged_events(stream(named), "glm-5.2");
+            assert_eq!(calls(&events), [], "{named:?}");
+        }
+    }
 }
 
 #[cfg(test)]

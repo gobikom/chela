@@ -75,6 +75,10 @@ done
 # the producer as a detached process substitution whose exit status is not part of this
 # pipeline, so it is not subject to that flake — same reasoning as the NOTE, applied to a
 # producer this file did not have before.
+# chela#1024: this script's own count, set before anything reads it — a `declared_blobs`
+# inherited from the caller's environment must not stand in for it when BLOBS.sha is missing
+# and the count below is never taken.
+declared_blobs=0
 if [ -n "${VENDOR_BLOBS_CONTENT_B64+x}" ]; then
   blobs_cat() { printf '%s' "$VENDOR_BLOBS_CONTENT_B64" | base64 -d; }
   BLOBS_EXISTS=1
@@ -176,7 +180,7 @@ else
     # "BLOBS.sha still enforced" is true in the normal case and FALSE in a run where the
     # list is empty — and it was being printed as reassurance next to the failure proving it
     # false. Conditional on there being something to enforce.
-    if [ "${declared_blobs:-0}" -gt 0 ]; then
+    if [ "$declared_blobs" -gt 0 ]; then
       echo "                    (BLOBS.sha still enforced; no digest literal is readable as"
       echo "                     the workflow's anchor value any more (chela#21), and the CI"
       echo "                     'vendor verify' step now reads BLOBS.sha once for both this"
@@ -395,9 +399,22 @@ while IFS='|' read -r _ name repo sha _ _; do
   name=$(echo "$name" | xargs)
   sha=$(echo "$sha" | sed 's/`//g' | xargs)
   [ ${#sha} -ge 40 ] || continue
-  local_hint=$(echo "$repo" | grep -oP 'local: [^)]+' | sed 's/local: //' | xargs)
+  # chela#1024: sed -E, not `grep -oP` — macOS grep has no -P, so the hint was always empty
+  # there and no pin was ever checked or reported.
+  local_hint=$(printf '%s\n' "$repo" | sed -nE 's/.*local: ([^)]+).*/\1/p' | xargs)
   [ -n "$local_hint" ] || continue
-  local_repo=$(eval echo "$local_hint")
+  # chela#1056: MANIFEST text is repository content, so it is never executed: only a
+  # leading `~/` or `$HOME/` is expanded, by hand, and an absolute path is taken as it is.
+  # Any other form fails the audit: a pin that cannot be checked is not a skip.
+  case "$local_hint" in
+    "~/"*) local_repo="$HOME/${local_hint#"~/"}" ;;
+    '$HOME/'*) local_repo="$HOME/${local_hint#'$HOME/'}" ;;
+    /*) local_repo="$local_hint" ;;
+    *)
+      fail "MANIFEST pin for $name has an unsupported local hint (accepted: ~/path, \$HOME/path or an absolute path)"
+      continue
+      ;;
+  esac
   pin_checked=$((pin_checked + 1))
   if [ ! -d "$local_repo/.git" ]; then
     echo "VENDOR-AUDIT note:  pin check skipped for $name — $local_repo not present"
@@ -412,9 +429,12 @@ if [ "$pin_checked" -gt 0 ]; then
   pin_present=$((pin_checked - pin_skipped))
   if [ "$pin_present" -eq 0 ]; then
     # chela#874: same rule as the skipped-upstream note in section 1 -- claim enforcement only
-    # when BLOBS.sha records something. declared_blobs is unset when BLOBS.sha is missing.
-    if [ "${declared_blobs:-0}" -gt 0 ]; then
+    # when BLOBS.sha records something. chela#1024: declared_blobs is 0 both when BLOBS.sha
+    # is empty and when it is missing; the line says which.
+    if [ "$declared_blobs" -gt 0 ]; then
       ok "pins:   all $pin_checked pin(s) skipped (upstream repos not present; BLOBS.sha still enforced)"
+    elif [ "$BLOBS_EXISTS" -ne 1 ]; then
+      ok "pins:   all $pin_checked pin(s) skipped (upstream repos not present; BLOBS.sha is missing, see the failure above)"
     else
       ok "pins:   all $pin_checked pin(s) skipped (upstream repos not present; BLOBS.sha records nothing, see the failure above)"
     fi

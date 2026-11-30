@@ -275,7 +275,7 @@ impl ApiError {
 /// PR, not a test-preservation hack: every existing regression test for
 /// this case constructs its error below the `ApiError` boundary entirely.
 #[must_use]
-fn is_quota_or_balance(code: Option<&str>, message: Option<&str>, body: &str) -> bool {
+pub(crate) fn is_quota_or_balance(code: Option<&str>, message: Option<&str>, body: &str) -> bool {
     if matches!(code, Some("1113") | Some("1301")) {
         return true;
     }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Goodhart guard 3, rule B (chela#647): bench/** may only change from a bench/* branch.
 #
-# Called by .github/workflows/bench-branch-guard.yml (pull_request_target — the BASE
+# Called by .github/workflows/gate-rules-guard.yml (pull_request_target — the BASE
 # branch's copy of this script runs, so a PR cannot edit the rule that judges it). Rule A
 # (crates/ and bench/ never change together) stays in scripts/bench-separation-gate.sh.
 #

@@ -699,11 +699,12 @@ fn summarise<C: ApiClient>(
             AssistantEvent::MessageStop => saw_stop = true,
             AssistantEvent::SubprocessToolCall { .. } => {}
             AssistantEvent::SubprocessPolicyBlock { .. } => {}
-            // chela#957: compaction has no observer; best-effort stderr.
+            // chela#957: compaction has no observer, so stderr is the channel (best-effort:
+            // a stderr that cannot be written must not panic a compaction).
             AssistantEvent::ProviderWarning(message) => {
-                let _ = std::io::Write::write_fmt(
+                let _lost = write_warning_best_effort(
                     &mut std::io::stderr(),
-                    format_args!("[compact] provider warning: {message}\n"),
+                    &provider_warning_line(&message),
                 );
             }
         }
@@ -785,6 +786,68 @@ fn sanitise_for_terminal(text: &str) -> String {
     strip_terminal_unsafe(text).take(512).collect()
 }
 
+/// chela#1062: the stderr line for a provider warning during compaction.
+fn provider_warning_line(message: &str) -> String {
+    format!(
+        "[compact] provider warning: {}\n",
+        provider_warning_text(message)
+    )
+}
+
+/// chela#1132: set once a provider warning could not be written to stderr (broken or closed
+/// stderr). Process-wide because the writers (the [`crate::TurnObserver`] default, compaction)
+/// have no handle to the emitter; the binary reads it at turn end and folds it into its
+/// existing delivery-failed exit path. Never `eprintln!` here: it panics on a broken stderr.
+static WARNING_DELIVERY_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Writes a warning line best-effort and returns whether it was LOST. A broken pipe is the
+/// consumer going away, not a loss (as in the binary's `provider_warning_fallback`); any other
+/// error is recorded in the flag. Never panics, never retries.
+pub fn write_warning_best_effort(out: &mut impl std::io::Write, line: &str) -> bool {
+    match out.write_all(line.as_bytes()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            WARNING_DELIVERY_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Clears the process-wide flag so a test can assert it from a known state.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn reset_warning_delivery_failed_for_tests() {
+    WARNING_DELIVERY_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether any provider warning was lost to a failing stderr (see [`write_warning_best_effort`]).
+#[must_use]
+pub fn warning_delivery_failed() -> bool {
+    WARNING_DELIVERY_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// chela#1126: the stderr line for a provider warning no observer handles (the
+/// [`crate::TurnObserver::on_provider_warning`] default). Same text rules as compaction.
+#[must_use]
+pub fn provider_warning_stderr_line(message: &str) -> String {
+    format!(
+        "[chela] provider warning: {}\n",
+        provider_warning_text(message)
+    )
+}
+
+/// A provider warning's text for a terminal. It is server-supplied, so it is redacted
+/// (credential patterns) and stripped of terminal control characters.
+fn provider_warning_text(message: &str) -> String {
+    // Order matters: strip first, so a token split by a zero-width character is whole when
+    // redacted, and truncate last, so no prefix of a secret survives a cut.
+    let stripped: String = strip_terminal_unsafe(message).collect();
+    let redacted = chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
+        .redact_for_display(&stripped);
+    redacted.chars().take(512).collect()
+}
+
 /// Header of the appended manual-instructions block. An authority marker —
 /// "from the user" — so the transcript is swept for it before the genuine
 /// block is appended (round 1 review, security pass).
@@ -810,9 +873,40 @@ fn neutralise_forged_instruction_markers(rendered: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// chela#1132: a failing stderr is recorded, never a panic; a broken pipe is not a loss.
+    #[test]
+    fn warning_write_failure_is_recorded_except_a_broken_pipe() {
+        struct Failing(std::io::ErrorKind);
+        impl std::io::Write for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        super::reset_warning_delivery_failed_for_tests();
+        assert!(!super::warning_delivery_failed());
+        assert!(!super::write_warning_best_effort(
+            &mut Failing(std::io::ErrorKind::BrokenPipe),
+            "gone\n"
+        ));
+        assert!(
+            !super::warning_delivery_failed(),
+            "a broken pipe is not a loss"
+        );
+        assert!(super::write_warning_best_effort(
+            &mut Failing(std::io::ErrorKind::StorageFull),
+            "lost\n"
+        ));
+        assert!(super::warning_delivery_failed());
+        super::reset_warning_delivery_failed_for_tests();
+        assert!(!super::warning_delivery_failed());
+    }
+
     use super::{
-        compact_session, estimate_session_tokens, is_context_exhausted, CompactTrigger,
-        CompactionConfig, CompactionOutcome, SUMMARY_SYSTEM,
+        compact_session, estimate_session_tokens, is_context_exhausted, provider_warning_line,
+        CompactTrigger, CompactionConfig, CompactionOutcome, SUMMARY_SYSTEM,
     };
     use crate::conversation::{ApiClient, ApiRequest, AssistantEvent, RuntimeError, StreamOutcome};
     use chela_context::{
@@ -876,6 +970,37 @@ mod tests {
             session.push(ConversationMessage::user_text("x".repeat(text_len)));
         }
         session
+    }
+
+    #[test]
+    fn provider_warning_line_redacts_credentials_and_control_bytes() {
+        let token = format!("ghp_{}", "a".repeat(36));
+        let line = provider_warning_line(&format!("bad {token} \u{1b}[2Jend"));
+        assert!(!line.contains(&token), "{line}");
+        assert!(!line.contains('\u{1b}'), "{line}");
+        assert!(line.starts_with("[compact] provider warning: ") && line.ends_with('\n'));
+    }
+
+    /// chela#1126: the fallback line for an observer that does not handle warnings is
+    /// redacted and control-free like compaction's, and says it is not compaction.
+    #[test]
+    fn provider_warning_stderr_line_is_redacted_and_control_free() {
+        let token = format!("ghp_{}", "a".repeat(36));
+        let line = super::provider_warning_stderr_line(&format!("bad {token} \u{1b}[2Jend"));
+        assert!(line.starts_with("[chela] provider warning: "), "{line}");
+        assert!(
+            !line.contains(&token) && !line.contains('\u{1b}'),
+            "{line:?}"
+        );
+        assert!(line.ends_with('\n'));
+    }
+
+    #[test]
+    fn provider_warning_line_redacts_a_token_split_by_a_zero_width_character() {
+        let token = format!("ghp_{}\u{200B}{}", "a".repeat(18), "b".repeat(18));
+        let line = provider_warning_line(&format!("bad {token}"));
+        assert!(!line.contains("ghp_aaaa"), "{line}");
+        assert!(!line.contains('\u{200B}'), "{line}");
     }
 
     #[test]

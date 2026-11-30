@@ -38,6 +38,54 @@ use chela_providers::{
 
 use crate::{AnthropicRuntimeClient, ChatGptCodexRuntimeClient, OpenAIRuntimeClient};
 
+/// The OAuth config a `--auth subscription` Anthropic client authenticates and reloads with:
+/// `Some` only for that one case (chela#1088). A client built with it remembers the origin of
+/// its credential, so a reload never swaps the stored token for an env key.
+pub fn subscription_oauth_for(
+    model: &str,
+    use_subscription_auth: bool,
+    config: &ChelaConfig,
+) -> Option<chela_kernel::OAuthConfig> {
+    (use_subscription_auth && ProviderKind::detect(model) == ProviderKind::Anthropic).then(|| {
+        config
+            .oauth()
+            .cloned()
+            .unwrap_or_else(anthropic_oauth_config)
+    })
+}
+
+/// The warning for a stored subscription token that is not an `sk-ant-oat` token (chela#247):
+/// the Claude Code request shape is keyed on that prefix. Never carries the token.
+#[must_use]
+pub fn subscription_token_warning(auth: &AuthSource) -> Option<&'static str> {
+    (!auth.is_subscription_oauth()).then_some(
+        "[auth] WARNING: stored OAuth token does not look like an Anthropic subscription \
+         token (expected sk-ant-oat…); the request will not get the Claude Code shape and \
+         will likely be refused (chela#247)",
+    )
+}
+
+/// The stored subscription OAuth token as a bearer credential, refreshed if expired. The
+/// error text has no model prefix; callers add their own.
+pub fn subscription_bearer_auth(
+    oauth_config: &chela_kernel::OAuthConfig,
+) -> Result<AuthSource, String> {
+    match resolve_saved_oauth_token(oauth_config) {
+        Ok(Some(tokens)) if !oauth_token_is_expired(&tokens) => {
+            let auth = AuthSource::BearerToken(Credential::new(tokens.access_token));
+            if let Some(warning) = subscription_token_warning(&auth) {
+                eprintln!("{warning}");
+            }
+            Ok(auth)
+        }
+        Ok(Some(_)) => {
+            Err("stored OAuth token is expired — run `chela login` to refresh".to_string())
+        }
+        Ok(None) => Err("no stored OAuth token found — run `chela login` first".to_string()),
+        Err(error) => Err(format!("OAuth token resolution: {error}")),
+    }
+}
+
 /// Resolve the [`AuthSource`] for a fallback `model`.
 ///
 /// `use_subscription_auth` mirrors `build_runtime`'s `--auth subscription`
@@ -53,25 +101,9 @@ fn resolve_fallback_auth(
     use_subscription_auth: bool,
     config: &ChelaConfig,
 ) -> Result<AuthSource, String> {
-    if use_subscription_auth && ProviderKind::detect(model) == ProviderKind::Anthropic {
-        let oauth_config = config
-            .oauth()
-            .cloned()
-            .unwrap_or_else(anthropic_oauth_config);
-        return match resolve_saved_oauth_token(&oauth_config) {
-            Ok(Some(tokens)) if !oauth_token_is_expired(&tokens) => Ok(AuthSource::BearerToken(
-                Credential::new(tokens.access_token),
-            )),
-            Ok(Some(_)) => Err(format!(
-                "candidate {model}: stored OAuth token is expired — run `chela login` to refresh"
-            )),
-            Ok(None) => Err(format!(
-                "candidate {model}: no stored OAuth token found — run `chela login` first"
-            )),
-            Err(error) => Err(format!(
-                "candidate {model}: OAuth token resolution: {error}"
-            )),
-        };
+    if let Some(oauth_config) = subscription_oauth_for(model, use_subscription_auth, config) {
+        return subscription_bearer_auth(&oauth_config)
+            .map_err(|message| format!("candidate {model}: {message}"));
     }
     resolve_startup_auth(model).map_err(|error| format!("auth for candidate {model}: {error}"))
 }
@@ -187,10 +219,16 @@ pub fn build_bare_client(
         }
         ProviderKind::Anthropic => {
             let auth = resolve_fallback_auth(model, use_subscription_auth, config)?;
+            let subscription = subscription_oauth_for(model, use_subscription_auth, config);
             finish(
                 model,
                 AnthropicRuntimeClient::with_auth(auth, model, loop_config, allowed.clone()).map(
                     |c| {
+                        // chela#1088: a reload keeps the credential's origin.
+                        let c = match subscription {
+                            Some(oauth) => c.with_subscription_reload(oauth),
+                            None => c,
+                        };
                         // chela#825: same redaction guarantee as the primary.
                         let c = c.with_redactor(redactor.clone());
                         if extra_tools.is_empty() {
@@ -240,7 +278,7 @@ pub fn wrap_with_fallback(
     use_subscription_auth: bool,
     redactor: &chela_context::redactor::SecretRedactor,
 ) -> Box<dyn ApiClient> {
-    let fb = build_fallback_client(
+    let mut fb = build_fallback_client(
         primary,
         primary_model,
         fallback_models,
@@ -249,6 +287,9 @@ pub fn wrap_with_fallback(
         use_subscription_auth,
         redactor,
     );
+    // chela#544: check (and refresh) every candidate's credential once at
+    // startup. Sync context only — per-client reloads `block_on` internally.
+    fb.warm_up_credentials();
     // chela#639 review: CHELA_AUTH_BACKOFF_SECS overrides the 30/60/120 s auth
     // backoff; a non-UTF-8 value is passed on (lossy) so it is warned, not dropped.
     let raw = std::env::var_os("CHELA_AUTH_BACKOFF_SECS").map(|v| v.to_string_lossy().into_owned());
@@ -367,7 +408,10 @@ fn fold_fallback_groups(
                     added += 1;
                 }
                 Err(warning) => {
-                    eprintln!("[fallback] skipping {fb_model}: {warning}");
+                    eprintln!(
+                        "[fallback] skipping {fb_model}: {}",
+                        chela_transport::scrub::scrub_one_line(&warning.to_string())
+                    );
                 }
             }
         }
@@ -377,6 +421,26 @@ fn fold_fallback_groups(
 
 #[cfg(test)]
 mod tests {
+
+    /// chela#1088 review / chela#247: a stored token that is not an `sk-ant-oat` token gets
+    /// the same warning at reload as at startup, and the warning never carries the token.
+    #[test]
+    fn a_non_oauth_stored_token_gets_the_startup_warning_and_an_oauth_one_does_not() {
+        let odd = AuthSource::BearerToken(Credential::new("not-an-oat-SECRET-VALUE"));
+        let warning = subscription_token_warning(&odd).expect("warns");
+        assert!(warning.contains("sk-ant-oat") && !warning.contains("SECRET-VALUE"));
+        let oauth = AuthSource::BearerToken(Credential::new("sk-ant-oat01-fake"));
+        assert!(subscription_token_warning(&oauth).is_none());
+    }
+
+    /// chela#1088: only an Anthropic model under `--auth subscription` gets a reload origin.
+    #[test]
+    fn subscription_oauth_for_applies_to_anthropic_under_the_flag_only() {
+        let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home");
+        assert!(subscription_oauth_for("claude-sonnet-5", true, &config).is_some());
+        assert!(subscription_oauth_for("claude-sonnet-5", false, &config).is_none());
+        assert!(subscription_oauth_for("glm-5", true, &config).is_none());
+    }
     use super::*;
     use chela_kernel::{ApiRequest, PingContext, RuntimeError, StreamOutcome};
 
@@ -464,6 +528,49 @@ mod tests {
             fb.stream(request()).is_err(),
             "no automatic failover (chela#627)"
         );
+    }
+
+    /// Counts `reload_credentials` calls; shared by the warmup wiring tests.
+    struct ReloadCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl ApiClient for ReloadCounter {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            Err(RuntimeError::new("boom"))
+        }
+        fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn wrap_counting_primary(model: &str, use_subscription_auth: bool) -> usize {
+        let reloads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let primary = Box::new(ReloadCounter(reloads.clone())) as Box<dyn ApiClient>;
+        let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home-warmup");
+        let allowed = BTreeSet::new();
+        let _wrapped = wrap_with_fallback(
+            primary,
+            model,
+            &[],
+            &config,
+            &allowed,
+            use_subscription_auth,
+            &test_redactor(),
+        );
+        reloads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// chela#544: a Codex primary is warmed up (reloaded) exactly once.
+    #[test]
+    fn wrap_with_fallback_warms_up_candidate_credentials_once() {
+        assert_eq!(wrap_counting_primary("chatgpt-codex/gpt-5.5", false), 1);
+    }
+
+    /// chela#544 review (Critical): an Anthropic primary under `--auth
+    /// subscription` must never be reloaded by the warmup — the client reload
+    /// is env-only and would swap the OAuth token for an env key.
+    #[test]
+    fn wrap_with_fallback_warmup_never_reloads_anthropic_subscription_primary() {
+        assert_eq!(wrap_counting_primary("claude-opus-4-6", true), 0);
     }
 
     /// chela#627: no fallback models -> the primary is STILL wrapped, as the
@@ -781,7 +888,7 @@ mod tests {
         let tmp =
             std::env::temp_dir().join(format!("chela-fallback-codex-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).expect("create temp CHELA_HOME");
-        std::env::set_var("CHELA_HOME", &tmp);
+        let home = crate::TestEnvVar::set("CHELA_HOME", &tmp);
         let expires_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -822,7 +929,7 @@ mod tests {
         // CHELA_HOME stays set until after the switch: the Codex reload
         // re-resolves the auth store, and a failed reload would leave the
         // original client in place and prove nothing.
-        std::env::remove_var("CHELA_HOME");
+        drop(home);
 
         assert_eq!(
             wrapped.extra_tools().len(),
