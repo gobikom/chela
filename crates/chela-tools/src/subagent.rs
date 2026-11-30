@@ -347,6 +347,16 @@ impl AgentInput {
     }
 }
 
+fn proposal_payload(input: &AgentInput) -> Result<String, serde_json::Error> {
+    // Match the policy's Value serialization without changing approved input at replay.
+    serde_json::to_value(AgentInput {
+        // Approved output belongs to /proposals, not to a background wake turn.
+        run_in_background: false,
+        ..input.clone()
+    })
+    .map(|value| value.to_string())
+}
+
 fn proposal_notice(id: i64) -> String {
     format!("proposed, not executed (proposal #{id})")
 }
@@ -687,12 +697,7 @@ impl SubagentContext {
             }
             if decision.downgraded_to == Down::Proposal {
                 decision.reason = "proposal_failed";
-                let payload = serde_json::to_string(&AgentInput {
-                    // Approved output belongs to /proposals, not to a background wake turn.
-                    run_in_background: false,
-                    ..input.clone()
-                })
-                .map_err(|e| ToolError::new(e.to_string()))?;
+                let payload = proposal_payload(input).map_err(|e| ToolError::new(e.to_string()))?;
                 let id = attendance
                     .expect("unattended has a sink")
                     .sink
@@ -1407,6 +1412,27 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
+
+    #[test]
+    fn t_proposal_payload_is_canonical() {
+        for (model, timeout_secs) in [(None, None), (Some("m".into()), Some(u64::MAX))] {
+            let input = AgentInput {
+                subagent_type: "fork".into(),
+                description: "canonical payload".into(),
+                prompt: "ไทย \"quoted\"\n</prompt>".into(),
+                run_in_background: true,
+                model,
+                timeout_secs,
+            };
+            let payload = proposal_payload(&input).unwrap();
+            let decoded: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(decoded.to_string(), payload);
+            assert_eq!(decoded["prompt"], input.prompt);
+            assert_eq!(decoded["run_in_background"], false);
+            assert_eq!(decoded["model"], serde_json::json!(input.model));
+            assert_eq!(decoded["timeout_secs"], serde_json::json!(timeout_secs));
+        }
+    }
 
     struct Fixture {
         dir: PathBuf,

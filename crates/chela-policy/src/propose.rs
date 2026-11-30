@@ -224,6 +224,22 @@ mod tests {
         assert_eq!(stored[0].1, input.to_string());
     }
 
+    #[test]
+    fn propose_records_canonical_input() {
+        let (policy, _, sink) = wrapped(true, false);
+        let raw = r#"{"z":1, "command":"ls", "a":{"y":2,"b":3}}"#;
+        let input: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(policy.check("bash", &input, None), proposed(1));
+        let stored = sink.rows.lock().unwrap();
+        assert_eq!(stored.len(), 1);
+        let payload = &stored[0].1;
+        assert_eq!(payload, r#"{"a":{"b":3,"y":2},"command":"ls","z":1}"#);
+        assert_eq!(
+            serde_json::from_str::<Value>(payload).unwrap().to_string(),
+            *payload
+        );
+    }
+
     /// T12b: with an approval channel (`check_with_approval`) an unattended session
     /// never returns `Ask`, so the human is not asked.
     #[test]

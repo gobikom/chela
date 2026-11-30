@@ -159,6 +159,11 @@ impl Unattended {
         self.sink.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire_attendance(&self) {
+        *self.clock.last.lock().unwrap() = Instant::now() - self.clock.idle.unwrap();
+    }
+
     pub(crate) fn spawn_attendance(&self) -> chela_tools::subagent::SpawnAttendance {
         chela_tools::subagent::SpawnAttendance {
             attendance: self.clock.clone(),
@@ -443,6 +448,39 @@ mod tests {
     #[test]
     fn t35_approve_replay_denied() {
         approved_agent_replay(ToolTier::Forbidden, false, false);
+    }
+
+    #[test]
+    fn agent_replay_that_re_proposes_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_at(&dir.path().join("s.db"), "/tmp/reproposed-agent");
+        let u = attached(&store);
+        let id = u
+            .proposal_sink()
+            .record(
+                "agent",
+                r#"{"subagent_type":"fork","description":"d","prompt":"p"}"#,
+                "test",
+                "stored directly",
+            )
+            .unwrap();
+        command(&format!("show {id}"), &u, never, redact);
+        let out = command(
+            &format!("approve {id}"),
+            &u,
+            ran("proposed, not executed (proposal #9)"),
+            redact,
+        );
+        assert!(
+            out.contains("refused") && out.contains("spawn_gate"),
+            "{out}"
+        );
+        let original = row(&store, id);
+        assert_eq!(original.status, "refused");
+        assert_eq!(
+            original.outcome.as_deref(),
+            Some("spawn_gate: proposed, not executed (proposal #9)")
+        );
     }
 
     #[test]

@@ -9060,6 +9060,207 @@ mod tests {
         assert_eq!(*b.lock().unwrap(), ["dropped delta"]);
     }
 
+    #[test]
+    fn t35_cli_replay_event_order_runs() {
+        spawn_replay(false, false, false);
+    }
+
+    #[test]
+    fn t35_cli_replay_event_order_denied() {
+        spawn_replay(true, false, false);
+    }
+
+    #[test]
+    fn t35_cli_replay_runs_while_unattended() {
+        spawn_replay(false, true, false);
+    }
+
+    #[test]
+    fn t35_cli_replay_without_grant_reproposes() {
+        spawn_replay(false, true, true);
+    }
+
+    fn spawn_replay(deny: bool, always_unattended: bool, different_input: bool) {
+        use chela_kernel::{ApiClient, ApiRequest, RuntimeError, StreamOutcome, ToolExecutor};
+        use chela_policy::{TierPolicy, ToolTier};
+        use chela_tools::budget::ProactiveBudget;
+        use chela_tools::subagent::{SubagentContext, STALL};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        struct NoApi;
+        impl ApiClient for NoApi {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                panic!("proposal must not call the model")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child");
+        std::fs::write(&child, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\nif [ \"$1\" = --result ]; then printf '{\"summary\":\"replayed\"}' > \"$2\"; fi\nshift\ndone\n").unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store =
+            chela_context::SessionStore::open_or_create(&dir.path().join("s.db"), "m", "/tmp")
+                .unwrap();
+        let unattended = if always_unattended {
+            super::proposals::Unattended::always_unattended()
+        } else {
+            super::proposals::Unattended::after_idle(60)
+        };
+        assert!(unattended.attach(Some(&store)));
+        let recorder = Arc::new(EventRecorder::new());
+        let emitter =
+            chela_transport::StreamEmitter::new(Box::new(WriteInto(recorder.clone())), "test");
+        let budget = Arc::new(ProactiveBudget::new(Default::default()));
+        let spawn_context = || SubagentContext {
+            chela_bin: child.clone(),
+            parent_model: "m".into(),
+            parent_agent_id: "p".into(),
+            enabled: ["read_file".into(), "bash".into(), "agent".into()].into(),
+            passthrough: vec![],
+            registry: Default::default(),
+            stall: STALL,
+            caller_timeout_floor: STALL,
+            logs_dir: Some(dir.path().into()),
+            cancel: None,
+            on_note: Some(super::subagent_event_sink(emitter.clone(), None)),
+            background: Arc::default(),
+            budget: Some(budget.clone()),
+            approval_tools: ["bash".into()].into(),
+            attendance: Some(unattended.spawn_attendance()),
+        };
+        let mut tool = chela_tools::ChelaToolExecutor::new().with_subagents(spawn_context());
+        let input = r#"{"subagent_type":"fork","description":"d","prompt":"p"}"#;
+        if !always_unattended {
+            unattended.expire_attendance();
+        }
+        let out = tool.execute_call("unattended", "agent", input).unwrap();
+        let rows = store.proposal_book().unwrap().list().unwrap();
+        assert_eq!(rows.len(), 1);
+        let id = rows[0].id;
+        assert_eq!(out, format!("proposed, not executed (proposal #{id})"));
+        assert_eq!(budget.spent().spawns, 0);
+        let invalid = tool.execute_call("invalid", "agent", "{");
+        assert!(invalid.is_err());
+        assert_eq!(budget.spent().spawns, 0);
+        let tier = if deny {
+            ToolTier::Forbidden
+        } else {
+            ToolTier::RequireApproval
+        };
+        let policy = unattended.wrap(Box::new(TierPolicy::new(
+            [("agent".into(), tier)].into(),
+            ToolTier::AutoAllow,
+        )));
+        let observer = super::StreamObserver {
+            emitter: emitter.clone(),
+            context_gauge: Arc::default(),
+            usage: Default::default(),
+        };
+        let mut rt = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            tool,
+            policy,
+            vec![],
+        )
+        .with_observer(Box::new(observer));
+        let mut command = |line: &str| {
+            let arg = super::proposals::proposals_arg(line).unwrap();
+            super::proposals::command(
+                arg,
+                &unattended,
+                |id, name, input| {
+                    if different_input {
+                        // Dispatch directly so the independent policy pass cannot mask
+                        // SpawnReplay's rejection of a different payload for the same ID.
+                        let mut changed: serde_json::Value = serde_json::from_str(input).unwrap();
+                        changed["prompt"] = serde_json::json!("different prompt");
+                        let output = Arc::new(spawn_context())
+                            .dispatch(&format!("proposal-{id}"), &changed.to_string())
+                            .unwrap();
+                        chela_kernel::ApprovedOutcome::Ran { ok: true, output }
+                    } else {
+                        super::proposals::Unattended::replay(&mut rt, id, name, input)
+                    }
+                },
+                str::to_string,
+            )
+        };
+        command(&format!("/proposals show {id}"));
+        let out = command(&format!("/proposals approve {id}"));
+        assert!(rt.session().messages.is_empty());
+        let rows = store.proposal_book().unwrap().list().unwrap();
+        if different_input {
+            assert_eq!(rows.len(), 2, "{out}");
+            assert_eq!(rows[0].id, id);
+            assert_eq!(rows[0].status, "refused");
+            assert_eq!(rows[1].status, "open");
+            let mut expected: serde_json::Value = serde_json::from_str(&rows[0].input).unwrap();
+            expected["prompt"] = serde_json::json!("different prompt");
+            assert_eq!(rows[1].input, expected.to_string());
+            assert_eq!(budget.spent().spawns, 0);
+            assert_eq!(
+                recorder.types(),
+                ["spawn_decision", "spawn_decision", "spawn_decision"]
+            );
+            let replay = recorder.events().last().unwrap();
+            assert_eq!(replay["attempt_id"], format!("proposal-{id}"));
+            assert_eq!(replay["downgraded_to"], "proposal");
+            return;
+        }
+        assert_eq!(rows.len(), 1, "replay must not create another proposal");
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].status, if deny { "refused" } else { "executed" });
+        assert_eq!(budget.spent().spawns, if deny { 0 } else { 1 });
+        let events: Vec<_> = recorder.events().collect();
+        assert_eq!(events[0]["type"], "spawn_decision");
+        assert_eq!(events[0]["downgraded_to"], "proposal");
+        assert_eq!(events[0]["attempt_id"], "unattended");
+        assert_eq!(events[0]["source"], "model");
+        assert_eq!(events[0]["chosen"], "fork");
+        assert_eq!(events[0]["reason"], "unattended");
+        assert_eq!(events[1]["type"], "spawn_decision");
+        assert_eq!(events[1]["downgraded_to"], "refused");
+        assert_eq!(events[1]["attempt_id"], "invalid");
+        assert_eq!(events[1]["reason"], "invalid_input");
+        assert_eq!(events[2]["type"], "policy_evaluated");
+        if deny {
+            assert!(out.contains("refused"));
+            assert_eq!(
+                recorder.types(),
+                [
+                    "spawn_decision",
+                    "spawn_decision",
+                    "policy_evaluated",
+                    "policy_block"
+                ]
+            );
+        } else {
+            assert!(
+                out.contains("executed") && out.contains("replayed"),
+                "{out}"
+            );
+            assert_eq!(
+                recorder.types(),
+                [
+                    "spawn_decision",
+                    "spawn_decision",
+                    "policy_evaluated",
+                    "spawn_decision",
+                    "budget_charge",
+                    "subagent_start",
+                    "subagent_end"
+                ]
+            );
+            assert_eq!(events[3]["attempt_id"], format!("proposal-{id}"));
+            assert_eq!(events[3]["source"], "model");
+            assert_eq!(events[3]["downgraded_to"], "subagent");
+            assert_eq!(events[3]["reason"], "fork_unavailable");
+            assert_eq!(events[4]["call_id"], events[3]["attempt_id"]);
+            assert_eq!(events[5]["call_id"], events[3]["attempt_id"]);
+            assert_eq!(events[6]["call_id"], events[3]["attempt_id"]);
+        }
+    }
+
     /// chela#957: StreamObserver emits a provider warning as a non-fatal
     /// structured `error` event.
     #[test]
