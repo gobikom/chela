@@ -1449,7 +1449,8 @@ chela-tui = 4500
 # 14811 -> 14850 (chela#999 spawn-b1b, loc_bump): spawn decision event mapping and approval/attendance wiring. BASE 14811 at 297c2520, HEAD 14850.
 # 14850 -> 14904 (chela#999 spawn-b1b R1 fix, loc_bump): effective tier classification, exact-call replay and required decision delivery. BASE 14811 at 297c2520, HEAD 14904.
 # 14904 -> 14904 (chela#999 spawn-b1c-v2, loc_bump): replay and event-order coverage; canonical proposal payload lives in chela-tools. BASE 14904 at 5bc0b983, HEAD 14904.
-chela = 14904
+# 14904 -> 14916 (chela#999 spawn-b2, loc_bump): exact +12, with_spawn_policy inserts the L1 spawn table before the dynamic boundary only when the agent tool is offered (PR-12). BASE 14904 at 4add48d9, HEAD 14916.
+chela = 14916
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

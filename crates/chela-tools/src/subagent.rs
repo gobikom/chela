@@ -37,6 +37,8 @@ pub const AGENT_MIN_TIMEOUT_SECS: u64 = 1800;
 pub const MAX_BACKGROUND_AGENTS: usize = 4;
 /// chela#999: accepted background calls that may wait for a slot.
 pub const MAX_BACKGROUND_QUEUE: usize = 8;
+/// chela#999 b2: the most items one fan-out call may hold.
+pub const MAX_FANOUT: usize = MAX_BACKGROUND_AGENTS + MAX_BACKGROUND_QUEUE;
 /// The events log is scanned once per this many polls (the file is read incrementally).
 const SCAN_EVERY: u32 = 10;
 const STDERR_TAIL: u64 = 2048;
@@ -258,6 +260,8 @@ impl Background {
             background: Arc::clone(self),
             started,
             notice: None,
+            round: None,
+            outcome: None,
         })
     }
 
@@ -307,12 +311,108 @@ struct Reservation {
     background: Arc<Background>,
     started: bool,
     notice: Option<String>,
+    /// chela#999 b2: a fan-out member (its round and item index) and how it ended.
+    round: Option<(Arc<Round>, usize)>,
+    outcome: Option<ItemOutcome>,
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.background.unadmit(self.started, self.notice.take());
+        // A round member never pushes its own notice: only the last one pushes the round's.
+        // The round lock is released before `unadmit` takes the state lock.
+        let notice = match self.round.take() {
+            Some((round, index)) => round.finish(index, self.outcome.take()),
+            None => self.notice.take(),
+        };
+        self.background.unadmit(self.started, notice);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ItemStatus {
+    Ok,
+    Error,
+    Refused,
+    Proposed,
+}
+
+/// How one fan-out item ended. `cost` is exact, or `None` when unknown or partial.
+struct ItemOutcome {
+    status: ItemStatus,
+    text: String,
+    cost: Option<f64>,
+}
+
+impl ItemOutcome {
+    /// An item that never ran a child costs an exact 0.
+    fn not_run(status: ItemStatus, text: String) -> Self {
+        Self {
+            status,
+            text,
+            cost: Some(0.0),
+        }
+    }
+}
+
+/// chela#999 b2: one fan-out call. `members` items reached `start_background`; the rest were
+/// decided during the call. The last member's drop renders the one combined notice.
+struct Round {
+    id: String,
+    kind: String,
+    members: usize,
+    state: Mutex<(usize, Vec<Option<ItemOutcome>>)>,
+}
+
+impl Round {
+    /// Record a member's outcome; the round's notice once every member has ended.
+    fn finish(&self, index: usize, outcome: Option<ItemOutcome>) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.1[index] = Some(outcome.unwrap_or(ItemOutcome {
+            status: ItemStatus::Error,
+            text: "the subagent never reported (a panic or a failed thread start)".into(),
+            cost: None,
+        }));
+        state.0 += 1;
+        (state.0 == self.members).then(|| self.render(&state.1))
+    }
+
+    fn render(&self, items: &[Option<ItemOutcome>]) -> String {
+        let count = |s| items.iter().flatten().filter(|o| o.status == s).count();
+        // Fail closed (PR-2): one unknown member cost makes the total unknown.
+        let cost = items
+            .iter()
+            .flatten()
+            .try_fold(0.0, |sum, o| o.cost.map(|c| sum + c))
+            .map_or_else(|| "unknown".to_string(), |c| format!("${c:.2}"));
+        let mut out = format!(
+            "Fan-out round {} ({}) finished: spawned={} ok={} failed={} refused={} proposed={} cost={cost}",
+            self.id,
+            self.kind,
+            self.members,
+            count(ItemStatus::Ok),
+            count(ItemStatus::Error),
+            count(ItemStatus::Refused),
+            count(ItemStatus::Proposed),
+        );
+        for (i, o) in items.iter().enumerate() {
+            if let Some(o) = o {
+                let status = format!("{:?}", o.status).to_lowercase();
+                out.push_str(&format!(
+                    "\n### Item {} ({}#{i}): {status}\n{}",
+                    i + 1,
+                    self.id,
+                    o.text
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// An admitted background attempt: a held slot, or a proposal made at admit time.
+enum Reserved {
+    Slot(Reservation),
+    Proposed(i64),
 }
 
 impl Reservation {
@@ -335,6 +435,9 @@ struct AgentInput {
     model: Option<String>,
     /// Optional total cap in seconds; absent = no total cap (only the stall rule applies).
     timeout_secs: Option<u64>,
+    /// chela#999 b2: fan-out, one background child per item sharing `prompt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    items: Option<Vec<String>>,
 }
 
 impl AgentInput {
@@ -403,6 +506,18 @@ fn parse_input(input: &str) -> Result<AgentInput, ToolError> {
         return Err(ToolError::new(
             "invalid agent input: timeout_secs must be at least 1",
         ));
+    }
+    if let Some(items) = &parsed.items {
+        if items.is_empty() || items.len() > MAX_FANOUT {
+            return Err(ToolError::new(format!(
+                "invalid agent input: items must hold 1 to {MAX_FANOUT} entries"
+            )));
+        }
+        if !parsed.run_in_background {
+            return Err(ToolError::new(
+                "invalid agent input: items requires run_in_background: true",
+            ));
+        }
     }
     Ok(parsed)
 }
@@ -745,7 +860,7 @@ impl SubagentContext {
 
     fn foreground(&self, id: &str, input: AgentInput, approved: bool) -> Result<String, ToolError> {
         match self.gate(id, &input, approved)? {
-            None => self.run_parsed(id, input, approved),
+            None => self.run_parsed(id, input, approved, &mut None),
             Some(id) => Ok(proposal_notice(id)),
         }
     }
@@ -760,21 +875,17 @@ impl SubagentContext {
                 .is_some_and(|a| a.replay.take(call_id, input));
             return self.foreground(call_id, parsed, approved);
         }
-        let chosen = parsed.chosen();
-        let slot = self.background.admit().map_err(|error| {
-            let reason = if self.background.halted() {
-                "stop"
-            } else {
-                "cap"
-            };
-            self.refuse(call_id, chosen, reason, error)
-        })?;
-        let active = slot.started;
-        if active {
-            if let Some(id) = self.gate(call_id, &parsed, false)? {
-                return Ok(proposal_notice(id));
-            }
+        if parsed.items.is_some() {
+            return self.fan_out(call_id, &parsed);
         }
+        let slot = self
+            .admit(call_id, parsed.chosen())
+            .map_err(|(_, error)| error)?;
+        let active = slot.started;
+        let slot = match self.gate_admitted(call_id, &parsed, slot)? {
+            Reserved::Proposed(id) => return Ok(proposal_notice(id)),
+            Reserved::Slot(slot) => slot,
+        };
         self.start_background(call_id, parsed, slot)?;
         Ok(
             json!({"agent_id": call_id, "status": if active { "running" } else { "queued" }})
@@ -782,62 +893,186 @@ impl SubagentContext {
         )
     }
 
+    /// The background path's first step: a slot, or one `refused` decision (cap or stop).
+    fn admit(&self, id: &str, chosen: Chosen) -> Result<Reservation, (&'static str, ToolError)> {
+        self.background.admit().map_err(|error| {
+            let reason = if self.background.halted() {
+                "stop"
+            } else {
+                "cap"
+            };
+            (reason, self.refuse(id, chosen, reason, error))
+        })
+    }
+
+    /// An active slot is gated now; a queued one at its start (B5 D1).
+    fn gate_admitted(
+        &self,
+        id: &str,
+        parsed: &AgentInput,
+        slot: Reservation,
+    ) -> Result<Reserved, ToolError> {
+        if slot.started {
+            if let Some(id) = self.gate(id, parsed, false)? {
+                return Ok(Reserved::Proposed(id));
+            }
+        }
+        Ok(Reserved::Slot(slot))
+    }
+
+    /// chela#999 b2: one attempt per item, in index order, through the background path.
+    /// Members start only after the loop, so the round knows its size before any can end.
+    fn fan_out(self: &Arc<Self>, call_id: &str, parsed: &AgentInput) -> Result<String, ToolError> {
+        let items = parsed.items.as_deref().unwrap_or_default();
+        let n = items.len();
+        let (mut outcomes, mut starts) = (Vec::with_capacity(n), Vec::new());
+        let (mut refused, mut proposed, mut spawned) = (Vec::new(), Vec::new(), Vec::new());
+        let mut full: Option<(&'static str, String)> = None;
+        for (i, item) in items.iter().enumerate() {
+            let id = format!("{call_id}#{i}");
+            let input = AgentInput {
+                prompt: format!("{}\n\n## Item {}/{n}\n{item}", parsed.prompt, i + 1),
+                items: None,
+                ..parsed.clone()
+            };
+            let reserved = match &full {
+                // B6 D3: after a failed admit the rest are refused alike, never re-admitted.
+                Some((reason, text)) => {
+                    Err(self.refuse(&id, input.chosen(), reason, ToolError::new(text.clone())))
+                }
+                None => match self.admit(&id, input.chosen()) {
+                    Ok(slot) => self.gate_admitted(&id, &input, slot),
+                    Err((reason, error)) => {
+                        full = Some((reason, error.to_string()));
+                        Err(error)
+                    }
+                },
+            };
+            outcomes.push(match reserved {
+                Ok(Reserved::Slot(slot)) => {
+                    starts.push((i, id, input, slot));
+                    None
+                }
+                Ok(Reserved::Proposed(pid)) => {
+                    proposed.push(json!({"index": i, "proposal_id": pid}));
+                    Some(ItemOutcome::not_run(
+                        ItemStatus::Proposed,
+                        proposal_notice(pid),
+                    ))
+                }
+                Err(error) => {
+                    refused.push(json!({"index": i, "reason": error.to_string()}));
+                    Some(ItemOutcome::not_run(ItemStatus::Refused, error.to_string()))
+                }
+            });
+        }
+        // k = 0: no round and no notice; this result is the whole answer.
+        let round_id = (!starts.is_empty()).then(|| call_id.to_string());
+        let round = Arc::new(Round {
+            id: call_id.to_string(),
+            kind: parsed.subagent_type.clone(),
+            members: starts.len(),
+            state: Mutex::new((0, outcomes)),
+        });
+        for (i, id, input, mut slot) in starts {
+            let status = if slot.started { "running" } else { "queued" };
+            slot.round = Some((Arc::clone(&round), i));
+            if self.start_background(&id, input, slot).is_ok() {
+                spawned.push(json!({"agent_id": id, "status": status}));
+            }
+        }
+        Ok(json!({"round_id": round_id, "spawned": spawned, "refused": refused, "proposed": proposed}).to_string())
+    }
+
     fn start_background(
         self: &Arc<Self>,
         call_id: &str,
         parsed: AgentInput,
-        mut slot: Reservation,
+        slot: Reservation,
+    ) -> Result<(), ToolError> {
+        let builder = std::thread::Builder::new().name(format!("subagent-{call_id}"));
+        self.start_background_with(call_id, parsed, slot, |run| builder.spawn(run).map(drop))
+    }
+
+    fn start_background_with(
+        self: &Arc<Self>,
+        call_id: &str,
+        parsed: AgentInput,
+        slot: Reservation,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
     ) -> Result<(), ToolError> {
         let kind = parsed.subagent_type.clone();
         let chosen = parsed.chosen();
         let admitted = slot.started;
         let (ctx, id) = (Arc::clone(self), call_id.to_string());
-        std::thread::Builder::new()
-            .name(format!("subagent-{call_id}"))
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if !admitted {
-                        let mut refusal = None;
-                        slot.wait(|| {
-                            refusal = ctx.launch_refusal();
-                            refusal.is_some()
-                        });
-                        if let Some((reason, error)) = refusal {
-                            return Err(ctx.refuse(
-                                &id,
-                                chosen,
-                                reason,
-                                ToolError::new(format!("cancelled while queued: {error}")),
-                            ));
-                        }
-                        if let Some(id) = ctx.gate(&id, &parsed, false)? {
-                            return Ok(proposal_notice(id));
-                        }
+        // Keep the reservation recoverable until the OS accepts the worker thread.
+        let held = Arc::new(Mutex::new(Some(slot)));
+        let worker = Arc::clone(&held);
+        let started = spawn(Box::new(move || {
+            let mut slot = worker.lock().unwrap().take().expect("worker reservation");
+            let mut cost = Some(0.0);
+            let run = || {
+                if !admitted {
+                    let mut refusal = None;
+                    slot.wait(|| {
+                        refusal = ctx.launch_refusal();
+                        refusal.is_some()
+                    });
+                    if let Some((reason, error)) = refusal {
+                        let error = ToolError::new(format!("cancelled while queued: {error}"));
+                        let error = ctx.refuse(&id, chosen, reason, error);
+                        return (ItemStatus::Refused, error.to_string());
                     }
-                    ctx.run_parsed(&id, parsed, false)
-                }))
-                .unwrap_or_else(|_| {
+                    match ctx.gate(&id, &parsed, false) {
+                        Err(error) => return (ItemStatus::Refused, error.to_string()),
+                        Ok(Some(id)) => return (ItemStatus::Proposed, proposal_notice(id)),
+                        Ok(None) => {}
+                    }
+                }
+                match ctx.run_parsed(&id, parsed, false, &mut cost) {
+                    Ok(text) => (ItemStatus::Ok, text),
+                    Err(error) => (ItemStatus::Error, error.to_string()),
+                }
+            };
+            let (status, text) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+                .unwrap_or_else(|payload| {
                     ctx.cost_lost();
-                    Err(ToolError::new("the subagent thread panicked"))
+                    cost = None;
+                    let message = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("non-string panic");
+                    (ItemStatus::Error, format!("{id} panicked: {message}"))
                 });
-                let (status, text) = match result {
-                    Ok(text) => ("ok", text),
-                    Err(error) => ("error", error.to_string()),
+            if slot.round.is_some() {
+                slot.outcome = Some(ItemOutcome { status, text, cost });
+            } else {
+                let status = match status {
+                    ItemStatus::Ok | ItemStatus::Proposed => "ok",
+                    ItemStatus::Error | ItemStatus::Refused => "error",
                 };
                 slot.notice = Some(format!(
                     "Background agent {id} ({kind}) finished: {status}\n{text}"
                 ));
-                drop(slot);
-            })
-            .map_err(|error| {
-                let error = ToolError::new(format!("cannot start a background thread: {error}"));
-                if admitted {
-                    error
-                } else {
-                    self.refuse(call_id, chosen, "interrupted", error)
-                }
-            })?;
-        Ok(())
+            }
+            drop(slot);
+        }));
+        started.map_err(|error| {
+            let error = ToolError::new(format!("cannot start a background thread: {error}"));
+            let error = if admitted {
+                error
+            } else {
+                self.refuse(call_id, chosen, "interrupted", error)
+            };
+            let mut slot = held.lock().unwrap().take().unwrap();
+            slot.outcome = Some(ItemOutcome {
+                status: ItemStatus::Error,
+                text: error.to_string(),
+                cost: None,
+            });
+            error
+        })
     }
 
     /// Several calls at once (B8). Results are in the order of `calls`.
@@ -867,6 +1102,8 @@ impl SubagentContext {
         call_id: &str,
         input: AgentInput,
         approved: bool,
+        // chela#999 b2: set to the child's exact cost once it ran (`None` = unknown).
+        spent: &mut Option<f64>,
     ) -> Result<String, ToolError> {
         if let Some((_, error)) = self.launch_refusal() {
             return Err(error);
@@ -974,6 +1211,7 @@ impl SubagentContext {
             .as_ref()
             .and_then(|r| r.cost.as_ref())
             .and_then(ChildCost::exact_usd);
+        *spent = cost;
         // chela#999 PR-2: every end after a start reports its cost once, here. No result, no
         // cost object, or a partial one is an unknown cost (fail closed under a cap).
         let finish = |status: &'static str| {
@@ -1423,6 +1661,7 @@ mod tests {
                 run_in_background: true,
                 model,
                 timeout_secs,
+                items: None,
             };
             let payload = proposal_payload(&input).unwrap();
             let decoded: serde_json::Value = serde_json::from_str(&payload).unwrap();
@@ -3205,5 +3444,349 @@ mod tests {
         let bad = r#"{"subagent_type":"nope","description":"d","prompt":"p"}"#;
         assert!(ctx.run_blocking("u", bad).is_err());
         assert_eq!(budget.spent().spawns, 0);
+    }
+
+    // chela#999 b2: fan-out rounds (B6 boundary tests).
+
+    /// A child that runs `body` (with `$P` = its prompt file), then reports $0.10.
+    fn fan_script(body: &str) -> String {
+        format!(
+            "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; [ \"$1\" = --prompt-file ] && P=\"$2\"; shift; done\n{body}\n\
+             echo '{{\"status\":\"completed\",\"summary\":\"done\",\"cost\":{{\"usd\":0.1}}}}' > \"$R\""
+        )
+    }
+
+    fn fan_call(n: usize) -> String {
+        let items: Vec<String> = (1..=n).map(|i| format!("x{i}")).collect();
+        format!(
+            r#"{{"subagent_type":"rev","description":"d","prompt":"look","items":{},"run_in_background":true}}"#,
+            json!(items)
+        )
+    }
+
+    fn fan(ctx: &Arc<SubagentContext>, id: &str, input: &str) -> serde_json::Value {
+        serde_json::from_str(&ctx.dispatch(id, input).expect("accepted")).expect("json")
+    }
+
+    fn statuses(out: &serde_json::Value) -> Vec<String> {
+        out["spawned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["status"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn decisions(seen: &Mutex<Vec<SubagentNote>>, id: &str) -> Vec<Decision> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|n| match n {
+                SubagentNote::Decision {
+                    attempt_id,
+                    decision,
+                    ..
+                } if attempt_id == id => Some(*decision),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn count_notes(seen: &Mutex<Vec<SubagentNote>>, end: bool) -> usize {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|n| {
+                if end {
+                    matches!(n, SubagentNote::End { .. })
+                } else {
+                    matches!(n, SubagentNote::Start { .. })
+                }
+            })
+            .count()
+    }
+
+    /// The one round notice, and nothing after it.
+    fn one_notice(ctx: &SubagentContext, head: &str) -> String {
+        let done = notices(ctx, 1);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(done[0].starts_with(head), "{done:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(ctx.background.take().is_empty(), "one notice per round");
+        no_slots(ctx);
+        done[0].clone()
+    }
+
+    fn refused_with(seen: &Mutex<Vec<SubagentNote>>, id: &str, reason: &str) {
+        let got = decisions(seen, id);
+        assert!(
+            matches!(got.as_slice(), [d] if d.downgraded_to == Down::Refused && d.reason == reason),
+            "{id}: {got:?}"
+        );
+    }
+
+    fn limits(ctx: &mut Arc<SubagentContext>, active: usize, queue: usize) {
+        Arc::get_mut(ctx).unwrap().background = Arc::new(Background::with_limits(active, queue));
+    }
+
+    /// T36: N=5, max_spawns=3 (all active): 3 start, 2 refused for budget, one notice.
+    #[test]
+    fn t36_fanout_partial_budget() {
+        let f = Fixture::new("t36-fan", &fan_script(""));
+        let (mut ctx, budget, seen) = budgeted(&f, with_spawns(3));
+        limits(&mut ctx, 8, 4);
+        let out = fan(&ctx, "fan", &fan_call(5));
+        assert_eq!(out["round_id"], "fan");
+        assert_eq!(statuses(&out), ["running"; 3]);
+        assert_eq!(out["refused"].as_array().unwrap().len(), 2, "{out}");
+        one_notice(
+            &ctx,
+            "Fan-out round fan (rev) finished: spawned=3 ok=3 failed=0 refused=2 proposed=0 cost=$0.30",
+        );
+        assert_eq!(budget.spent().spawns, 3);
+        assert_eq!(count_notes(&seen, false), 3);
+        for i in 3..5 {
+            refused_with(&seen, &format!("fan#{i}"), "budget");
+        }
+    }
+
+    /// T-ROUND: no notice while a member still runs; then exactly one.
+    #[test]
+    fn t_round_one_notice() {
+        let f = Fixture::new(
+            "tround",
+            &fan_script(
+                r#"case "$(cat "$P")" in *"Item 2/3"*) sleep 1;; *"Item 3/3"*) sleep 4;; esac"#,
+            ),
+        );
+        let (ctx, _, seen) = budgeted(&f, with_spawns(5));
+        assert_eq!(statuses(&fan(&ctx, "r", &fan_call(3))), ["running"; 3]);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while count_notes(&seen, true) < 2 && Instant::now() < deadline {
+            std::thread::sleep(POLL);
+        }
+        assert_eq!(count_notes(&seen, true), 2);
+        std::thread::sleep(Duration::from_millis(300)); // both ended members have dropped
+        assert!(!ctx.background.has_done(), "a member pushed its own notice");
+        let text = one_notice(
+            &ctx,
+            "Fan-out round r (rev) finished: spawned=3 ok=3 failed=0",
+        );
+        assert!(
+            text.contains("### Item 3 (r#2): ok\n[subagent rev"),
+            "{text}"
+        );
+    }
+
+    /// T-ROUND-EXIT: ok, panic and refused-at-start members still give one notice.
+    #[test]
+    fn t_round_every_exit_one_notice() {
+        let f = Fixture::new(
+            "texit",
+            &fan_script(r#"case "$(cat "$P")" in *"Item 2/3"*) sleep 30;; esac"#),
+        );
+        let (mut ctx, _, seen) = budgeted(&f, with_spawns(5));
+        let bg = Arc::new(Background::with_limits(2, 1));
+        let setup = Arc::get_mut(&mut ctx).unwrap();
+        setup.background = Arc::clone(&bg);
+        let sink = setup.on_note.take().unwrap();
+        setup.on_note = Some(Arc::new(move |note| {
+            match &note {
+                // Member 0 ends ok, then STOP: member 1 is killed, member 2 is still queued.
+                SubagentNote::End { call_id, .. } if call_id == "x#0" => bg.set_halted(true),
+                SubagentNote::End { call_id, .. } if call_id == "x#1" => panic!("member 1"),
+                _ => {}
+            }
+            sink(note)
+        }));
+        assert_eq!(
+            statuses(&fan(&ctx, "x", &fan_call(3))),
+            ["running", "running", "queued"]
+        );
+        let text = one_notice(
+            &ctx,
+            "Fan-out round x (rev) finished: spawned=3 ok=1 failed=1 refused=1 proposed=0 cost=unknown",
+        );
+        assert!(text.contains("### Item 2 (x#1): error\nx#1 panicked: member 1"));
+        assert!(text.contains("### Item 3 (x#2): refused\ncancelled while queued"));
+        refused_with(&seen, "x#2", "stop");
+        ctx.background.set_halted(false);
+    }
+
+    #[test]
+    fn t_round_thread_start_failure_reports_os_error_once() {
+        let f = Fixture::new("tthreadfail", "exit 99");
+        let (ctx, _, seen) = budgeted(&f, with_spawns(5));
+        let mut slot = ctx.background.admit().unwrap();
+        slot.round = Some((
+            Arc::new(Round {
+                id: "failed".into(),
+                kind: "rev".into(),
+                members: 1,
+                state: Mutex::new((0, vec![None])),
+            }),
+            0,
+        ));
+        let os_error = || std::io::Error::from_raw_os_error(libc::EAGAIN);
+        let _ = ctx
+            .start_background_with("failed#0", parse_input(&fan_call(1)).unwrap(), slot, |_| {
+                Err(os_error())
+            })
+            .unwrap_err();
+        let text = one_notice(&ctx, "Fan-out round failed (rev) finished: spawned=1 ok=0 failed=1 refused=0 proposed=0 cost=unknown");
+        assert!(text.contains("### Item 1 (failed#0): error"));
+        assert_eq!(text.matches(&os_error().to_string()).count(), 1, "{text}");
+        assert_eq!(count_notes(&seen, false), 0);
+    }
+
+    /// T-STOPMID: STOP after item 0 started: it is killed, the queued items are refused.
+    #[test]
+    fn t_stop_mid_fanout() {
+        let f = Fixture::new("tstopmid", &fan_script("sleep 30"));
+        let (mut ctx, budget, seen) = budgeted(&f, with_spawns(5));
+        limits(&mut ctx, 1, 11);
+        assert_eq!(
+            statuses(&fan(&ctx, "s", &fan_call(3))),
+            ["running", "queued", "queued"]
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while count_notes(&seen, false) < 1 && Instant::now() < deadline {
+            std::thread::sleep(POLL);
+        }
+        ctx.background.set_halted(true);
+        let text = one_notice(
+            &ctx,
+            "Fan-out round s (rev) finished: spawned=3 ok=0 failed=1 refused=2 proposed=0",
+        );
+        assert!(text.contains("stopped by a hard STOP file"), "{text}");
+        for i in 1..3 {
+            refused_with(&seen, &format!("s#{i}"), "stop");
+        }
+        assert_eq!(budget.spent().spawns, 1);
+        assert_eq!(count_notes(&seen, false), 1);
+        ctx.background.set_halted(false);
+    }
+
+    /// T-FANCAP: 2 slots left, N=4: items 0-1 spawn, items 2 and 3 are refused for cap.
+    #[test]
+    fn t_fanout_cap_refuses_rest() {
+        let f = Fixture::new("tfancap", &fan_script(""));
+        let (mut ctx, budget, seen) = budgeted(&f, with_spawns(5));
+        limits(&mut ctx, 1, 1);
+        let out = fan(&ctx, "c", &fan_call(4));
+        assert_eq!(statuses(&out), ["running", "queued"]);
+        let refused: Vec<_> = out["refused"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(refused, [2, 3]);
+        for i in 2..4 {
+            refused_with(&seen, &format!("c#{i}"), "cap");
+        }
+        one_notice(
+            &ctx,
+            "Fan-out round c (rev) finished: spawned=2 ok=2 failed=0 refused=2",
+        );
+        assert_eq!(budget.spent().spawns, 2);
+    }
+
+    /// T-FANPROP: unattended write-capable fan-out: one canonical single-call row per item,
+    /// no round; replaying one row runs exactly one child.
+    #[test]
+    fn t_fanout_proposals_per_item() {
+        let f = Fixture::new("tfanprop", &writes("done"));
+        let (mut ctx, budget, seen) = budgeted(&f, with_spawns(3));
+        let probe = proposal_probe(&mut ctx, true);
+        limits(&mut ctx, 2, 0);
+        let out = fan(&ctx, "p", &fan_call(2).replace("\"rev\"", "\"fork\""));
+        assert_eq!(out["round_id"], serde_json::Value::Null);
+        assert_eq!(out["proposed"].as_array().unwrap().len(), 2, "{out}");
+        assert!(out["spawned"].as_array().unwrap().is_empty());
+        let rows = probe.rows.lock().unwrap().clone();
+        assert_eq!(rows.len(), 2);
+        for (i, row) in rows.iter().enumerate() {
+            let value: serde_json::Value = serde_json::from_str(row).unwrap();
+            assert_eq!(&value.to_string(), row, "canonical");
+            assert!(value.get("items").is_none(), "{row}");
+            assert_eq!(value["run_in_background"], false);
+            assert_eq!(
+                value["prompt"],
+                format!("look\n\n## Item {}/2\nx{}", i + 1, i + 1)
+            );
+        }
+        no_slots(&ctx);
+        assert!(!ctx.background.has_done());
+        assert_eq!(budget.spent().spawns, 0);
+        let replay = &ctx.attendance.as_ref().unwrap().replay;
+        replay.grant("proposal-7".into(), &rows[0]);
+        assert!(ctx
+            .dispatch("proposal-7", &rows[0])
+            .unwrap()
+            .contains("done"));
+        assert_eq!(count_notes(&seen, false), 1);
+        assert_eq!(budget.spent().spawns, 1);
+        assert_eq!(probe.rows.lock().unwrap().len(), 2);
+    }
+
+    /// T-FANCOST: the round cost is the exact sum, or unknown when any member's is.
+    #[test]
+    fn t_round_cost_sum() {
+        let unknown = r#"if grep -q "Item 2/2" "$P"; then echo '{"status":"completed","summary":"done"}' > "$R"; exit 0; fi"#;
+        for (tag, body, want) in [
+            ("tcost-u", unknown, "cost=unknown"),
+            ("tcost-e", "", "cost=$0.20"),
+        ] {
+            let f = Fixture::new(tag, &fan_script(body));
+            let ctx = capped(&f, 4, 8);
+            fan(&ctx, "k", &fan_call(2));
+            let text = one_notice(&ctx, "Fan-out round k (rev) finished: spawned=2 ok=2");
+            assert!(text.lines().next().unwrap().ends_with(want), "{text}");
+        }
+    }
+
+    /// T-EMPTY′: bad `items` is an input error with exactly one invalid_input decision.
+    #[test]
+    fn t_fanout_input_bounds() {
+        let bg = r#","run_in_background":true"#;
+        for (tag, input) in [
+            ("empty", fan_call(0)),
+            ("thirteen", fan_call(13)),
+            (
+                "fg",
+                fan_call(2).replace(bg, r#","run_in_background":false"#),
+            ),
+            ("omitted", fan_call(2).replace(bg, "")),
+        ] {
+            let f = Fixture::new(&format!("tbounds-{tag}"), "exit 99");
+            let (ctx, budget, seen) = budgeted(&f, with_spawns(5));
+            let error = ctx.dispatch("b", &input).unwrap_err().to_string();
+            assert!(
+                error.starts_with("invalid agent input: items"),
+                "{tag}: {error}"
+            );
+            one_decision(&seen, Down::Refused, "invalid_input");
+            assert_eq!(decisions(&seen, "b").len(), 1);
+            assert_eq!(budget.spent().spawns, 0);
+            no_slots(&ctx);
+        }
+        assert!(parse_input(&fan_call(MAX_FANOUT)).is_ok());
+    }
+
+    /// T-ONE: one item is a round of one with one notice.
+    #[test]
+    fn t_fanout_single() {
+        let f = Fixture::new("tone", &fan_script(""));
+        let (ctx, _, seen) = budgeted(&f, with_spawns(2));
+        let out = fan(&ctx, "one", &fan_call(1));
+        assert_eq!(out["round_id"], "one");
+        assert_eq!(out["spawned"][0]["agent_id"], "one#0");
+        let text = one_notice(
+            &ctx,
+            "Fan-out round one (rev) finished: spawned=1 ok=1 failed=0 refused=0 proposed=0 cost=$0.10",
+        );
+        assert!(text.contains("### Item 1 (one#0): ok"), "{text}");
+        assert_eq!(decisions(&seen, "one#0").len(), 1);
     }
 }

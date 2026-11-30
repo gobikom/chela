@@ -3265,6 +3265,18 @@ fn subagent_system_prompt(
     Ok(out)
 }
 
+/// chela#999 PR-12: with the `agent` tool on, the spawn table goes right before the dynamic
+/// boundary (cache-stable); with it off the sections are returned unchanged.
+fn with_spawn_policy(mut sections: Vec<String>, agent: bool) -> Vec<String> {
+    if let Some(at) = sections
+        .iter()
+        .position(|s| agent && s == chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+    {
+        sections.insert(at, chela_kernel::SPAWN_POLICY.to_string());
+    }
+    sections
+}
+
 fn subagent_event_sink(
     emitter: StreamEmitter,
     hub: Option<Arc<chela_kernel::wake::WakeHub>>,
@@ -3805,6 +3817,7 @@ fn build_runtime_with_emitter(
     } else {
         chela_tools::agent_tool_spec(&agent_registry)
     };
+    system_prompt = with_spawn_policy(system_prompt, agent_spec.is_some());
     for (path, why) in agent_registry.errors() {
         eprintln!("[agents] {} did not load: {why}", path.display());
     }
@@ -9259,6 +9272,266 @@ mod tests {
             assert_eq!(events[5]["call_id"], events[3]["attempt_id"]);
             assert_eq!(events[6]["call_id"], events[3]["attempt_id"]);
         }
+    }
+
+    /// chela#999 b2: a runner wired to an event recorder, with a child that always succeeds.
+    fn fanout_runner(
+        dir: &std::path::Path,
+        max_spawns: u32,
+        attendance: Option<chela_tools::subagent::SpawnAttendance>,
+    ) -> (
+        chela_tools::subagent::SubagentContext,
+        std::sync::Arc<EventRecorder>,
+        chela_transport::StreamEmitter,
+        std::sync::Arc<chela_tools::budget::ProactiveBudget>,
+    ) {
+        use chela_tools::budget::{Limits, ProactiveBudget};
+        use chela_tools::subagent::{Background, SubagentContext, STALL};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        let child = dir.join("child");
+        std::fs::write(&child, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\nif [ \"$1\" = --result ]; then printf '{\"summary\":\"done\"}' > \"$2\"; fi\nshift\ndone\n").unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let recorder = Arc::new(EventRecorder::new());
+        let emitter =
+            chela_transport::StreamEmitter::new(Box::new(WriteInto(recorder.clone())), "test");
+        let budget = Arc::new(ProactiveBudget::new(Limits {
+            max_spawns,
+            ..Limits::default()
+        }));
+        let ctx = SubagentContext {
+            chela_bin: child,
+            parent_model: "m".into(),
+            parent_agent_id: "p".into(),
+            enabled: ["read_file".into(), "bash".into(), "agent".into()].into(),
+            passthrough: vec![],
+            registry: Default::default(),
+            stall: STALL,
+            caller_timeout_floor: STALL,
+            logs_dir: Some(dir.into()),
+            cancel: None,
+            on_note: Some(super::subagent_event_sink(emitter.clone(), None)),
+            // Three run at once, so items 3 and 4 are queued and gated at their start.
+            background: Arc::new(Background::with_limits(3, 8)),
+            budget: Some(budget.clone()),
+            approval_tools: ["bash".into()].into(),
+            attendance,
+        };
+        (ctx, recorder, emitter, budget)
+    }
+
+    const FAN5: &str = r#"{"subagent_type":"fork","description":"d","prompt":"p","items":["a","b","c","d","e"],"run_in_background":true}"#;
+
+    /// T-ORDER-FANOUT: per `<call_id>#<i>`, one spawn_decision before its charge and start;
+    /// a refused item (active or queued) has neither.
+    #[test]
+    fn t_order_fanout_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, recorder, _, budget) = fanout_runner(dir.path(), 3, None);
+        let ctx = std::sync::Arc::new(ctx);
+        ctx.dispatch("fan", FAN5).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !ctx.background.has_done() && std::time::Instant::now() < deadline {
+            ctx.background.wait(std::time::Duration::from_millis(200));
+        }
+        let notices = ctx.background.take();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with(
+                "Fan-out round fan (fork) finished: spawned=5 ok=3 failed=0 refused=2"
+            ),
+            "{notices:?}"
+        );
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        for i in 0..5 {
+            let id = format!("fan#{i}");
+            let at = |ty: &str, key: &str| -> Vec<usize> {
+                (0..events.len())
+                    .filter(|&n| events[n]["type"] == ty && events[n][key] == id.as_str())
+                    .collect()
+            };
+            let decision = at("spawn_decision", "attempt_id");
+            assert_eq!(decision.len(), 1, "{id}: {events:?}");
+            let (charge, start) = (
+                at("budget_charge", "call_id"),
+                at("subagent_start", "call_id"),
+            );
+            if i < 3 {
+                assert_eq!((charge.len(), start.len()), (1, 1), "{id}: {events:?}");
+                assert!(
+                    decision[0] < charge[0] && charge[0] < start[0],
+                    "{id}: {events:?}"
+                );
+            } else {
+                assert!(charge.is_empty() && start.is_empty(), "{id}: {events:?}");
+                assert_eq!(events[decision[0]]["downgraded_to"], "refused");
+                assert_eq!(events[decision[0]]["reason"], "budget");
+            }
+        }
+        assert_eq!(budget.spent().spawns, 3);
+    }
+
+    /// T-OUTERBATCH (B9): outer `agent` = RequireApproval while unattended stores the whole
+    /// batch as one canonical row; nothing reaches the spawn gate; approve is refused.
+    #[test]
+    fn t_fanout_outer_policy_whole_batch() {
+        check_fanout_outer_policy(true);
+    }
+
+    /// T-OUTERBATCH (B10): without an explicit background flag, replay fails validation.
+    #[test]
+    fn t_fanout_outer_policy_whole_batch_omitted_flag() {
+        check_fanout_outer_policy(false);
+    }
+
+    fn check_fanout_outer_policy(background: bool) {
+        use chela_kernel::{ApiClient, ApiRequest, AssistantEvent, RuntimeError, StreamOutcome};
+        use chela_policy::{TierPolicy, ToolTier};
+        struct Script(Vec<Vec<AssistantEvent>>);
+        impl ApiClient for Script {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if self.0.is_empty() {
+                    return Err(RuntimeError::new("script exhausted"));
+                }
+                Ok(StreamOutcome {
+                    events: self.0.remove(0),
+                    provider_finished: true,
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            chela_context::SessionStore::open_or_create(&dir.path().join("s.db"), "m", "/tmp")
+                .unwrap();
+        let unattended = super::proposals::Unattended::always_unattended();
+        assert!(unattended.attach(Some(&store)));
+        let (ctx, recorder, emitter, budget) =
+            fanout_runner(dir.path(), 5, Some(unattended.spawn_attendance()));
+        let policy = unattended.wrap(Box::new(TierPolicy::new(
+            [("agent".into(), ToolTier::RequireApproval)].into(),
+            ToolTier::AutoAllow,
+        )));
+        let mut batch = FAN5.replace(r#","d","e""#, "");
+        if !background {
+            batch = batch.replace(",\"run_in_background\":true", "");
+        }
+        let script = Script(vec![
+            vec![
+                AssistantEvent::ToolUse {
+                    id: "batch".into(),
+                    name: "agent".into(),
+                    input: batch,
+                },
+                AssistantEvent::MessageStop,
+            ],
+            vec![
+                AssistantEvent::TextDelta("noted".into()),
+                AssistantEvent::MessageStop,
+            ],
+        ]);
+        let mut rt = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            script,
+            chela_tools::ChelaToolExecutor::new().with_subagents(ctx),
+            policy,
+            vec![],
+        )
+        .with_observer(Box::new(super::StreamObserver {
+            emitter,
+            context_gauge: std::sync::Arc::default(),
+            usage: Default::default(),
+        }));
+        rt.run_turn("fan out").unwrap();
+        let rows = store.proposal_book().unwrap().list().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row: serde_json::Value = serde_json::from_str(&rows[0].input).unwrap();
+        assert_eq!(row.to_string(), rows[0].input, "canonical");
+        assert_eq!(row["items"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            row.get("run_in_background"),
+            background.then_some(&serde_json::Value::Bool(true))
+        );
+        let launched = |types: Vec<String>| {
+            types
+                .iter()
+                .any(|t| t == "subagent_start" || t == "budget_charge")
+        };
+        assert!(!recorder.types().iter().any(|t| t == "spawn_decision"));
+        assert!(!launched(recorder.types()), "{:?}", recorder.types());
+        assert_eq!(budget.spent().spawns, 0);
+        let id = rows[0].id;
+        let mut command = |line: &str| {
+            super::proposals::command(
+                super::proposals::proposals_arg(line).unwrap(),
+                &unattended,
+                |id, name, input| super::proposals::Unattended::replay(&mut rt, id, name, input),
+                str::to_string,
+            )
+        };
+        command(&format!("/proposals show {id}"));
+        let out = command(&format!("/proposals approve {id}"));
+        let rows = store.proposal_book().unwrap().list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].input, row.to_string());
+        let decisions: Vec<_> = recorder
+            .events()
+            .filter(|event| event["type"] == "spawn_decision")
+            .collect();
+        if background {
+            assert!(out.contains("proposal.background"), "{out}");
+            assert_eq!(rows[0].status, "refused");
+            assert!(decisions.is_empty(), "{decisions:?}");
+        } else {
+            assert!(
+                out.contains("items requires run_in_background: true"),
+                "{out}"
+            );
+            assert_eq!(rows[0].status, "failed");
+            assert_eq!(decisions.len(), 1, "{decisions:?}");
+            assert_eq!(decisions[0]["reason"], "invalid_input");
+        }
+        assert!(!launched(recorder.types()), "{:?}", recorder.types());
+        assert_eq!(budget.spent().spawns, 0);
+    }
+
+    fn prompt_sections() -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        chela_kernel::load_system_prompt(dir.path(), "2026-11-30", "linux", "", "m", false).unwrap()
+    }
+
+    /// T37: with the `agent` tool off the system prompt is unchanged, byte for byte.
+    #[test]
+    fn t37_prompt_agent_off_identical() {
+        let base = prompt_sections();
+        let off = super::with_spawn_policy(base.clone(), false);
+        assert_eq!(off.concat().as_bytes(), base.concat().as_bytes());
+        assert_eq!(off, base);
+        assert!(!off.iter().any(|s| s == chela_kernel::SPAWN_POLICY));
+    }
+
+    #[test]
+    fn t37_prompt_without_boundary_stays_unchanged() {
+        let sections = vec!["static instructions".into(), "dynamic content".into()];
+        assert_eq!(super::with_spawn_policy(sections.clone(), true), sections);
+    }
+
+    /// T37: with it on, the table sits right before the boundary and nothing after moved.
+    #[test]
+    fn t37_prompt_agent_on_table_before_boundary() {
+        let base = prompt_sections();
+        let at = base
+            .iter()
+            .position(|s| s == chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+            .unwrap();
+        let on = super::with_spawn_policy(base.clone(), true);
+        assert_eq!(on[..at], base[..at]);
+        assert_eq!(on[at], chela_kernel::SPAWN_POLICY);
+        assert_eq!(on[at + 1..], base[at..]);
+        assert!(chela_kernel::SPAWN_POLICY.starts_with("# Spawn decision policy"));
+        assert!(chela_kernel::SPAWN_POLICY.ends_with(
+            "The harness may narrow your choice (fork→subagent, →proposal, →refused); a refusal names its reason."
+        ));
     }
 
     /// chela#957: StreamObserver emits a provider warning as a non-fatal

@@ -2609,7 +2609,9 @@ pub fn agent_tool_spec(reg: &agent_defs::AgentRegistry) -> Option<ToolSpec> {
         name: agent_defs::AGENT_TOOL.to_string(),
         description: format!(
             "Run an isolated subagent (not a tmux peer; see agent_send) with its own context and \
-             tools; only its final result returns. subagent_type must be `fork` or one of:{listing}"
+             tools; only its final result returns. See 'Spawn decision policy' in the system \
+             prompt; use `items` for N same-shaped tasks. subagent_type must be `fork` or one \
+             of:{listing}"
         ),
         input_schema: json!({
             "type": "object",
@@ -2619,7 +2621,8 @@ pub fn agent_tool_spec(reg: &agent_defs::AgentRegistry) -> Option<ToolSpec> {
                 "prompt": { "type": "string", "description": "The task for the subagent" },
                 "run_in_background": { "type": "boolean", "description": "Return an id at once; the result arrives later as a notice. May answer status queued when other background agents are running; refused when the queue is full, so wait for a notice." },
                 "model": { "type": "string" },
-                "timeout_secs": { "type": "integer", "minimum": 1, "description": "Optional total cap in seconds. Values below the operator floor are raised. Omit to use only the 600s no-progress limit." }
+                "timeout_secs": { "type": "integer", "minimum": 1, "description": "Optional total cap in seconds. Values below the operator floor are raised. Omit to use only the 600s no-progress limit." },
+                "items": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": subagent::MAX_FANOUT, "description": "Fan-out: one background child per item, each given prompt plus its item. Needs run_in_background: true. Returns at once; one combined notice arrives when all have ended." }
             },
             "required": ["subagent_type", "description", "prompt"],
             "additionalProperties": false

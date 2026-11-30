@@ -47,6 +47,7 @@ pub mod defaults {
     pub const DOING_TASKS: &str = include_str!("default_prompts/doing_tasks.md");
     pub const ACTIONS: &str = include_str!("default_prompts/actions.md");
     pub const PLANNING_GUIDANCE: &str = include_str!("default_prompts/planning_guidance.md");
+    pub const SPAWN_POLICY: &str = include_str!("default_prompts/spawn_policy.md");
 }
 
 /// Load a prompt section by name. Cascade: project `.chela/prompt/<name>.md`
@@ -201,6 +202,10 @@ pub struct SystemPromptBuilder {
 /// chela#577: content lives in `default_prompts/planning_guidance.md`; this
 /// alias preserves the `lib.rs` re-export and `main.rs` usage unchanged.
 pub const PLANNING_GUIDANCE: &str = defaults::PLANNING_GUIDANCE;
+
+/// chela#999 PR-12: the L1 spawn decision table, placed before the dynamic boundary only
+/// when the `agent` tool is offered.
+pub const SPAWN_POLICY: &str = defaults::SPAWN_POLICY;
 
 impl SystemPromptBuilder {
     #[must_use]
