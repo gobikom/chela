@@ -657,8 +657,8 @@ chela-kernel = 12361
 # 15145 -> 15149 (B37 chela#1126, loc_bump, 2026-11-26): exact +4, the OpenAI client's truncation warning is in-band (warn_if_unfinished_after). Measured 15145 at base 13cc8b0, 15149 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 15149 -> 15163 (B40 chela#1120, loc_bump, 2026-11-26): exact +14, the codex runtime client prepends queued credential warnings to its stream as in-band ProviderWarning events. Measured 15149 at base f6dc401, 15163 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 15163 -> 15169 (B40 fix round 1 chela#1120, loc_bump, 2026-11-26): exact +6, a failed codex stream flushes queued credential warnings to stderr. Measured 15163 at the previous head 6023b99, 15169 at this head, via scripts/loc-gate.sh. No cap lowered.
-# chela-tools: chela#999 sync (main 1.49.1 into feat/spawn): cap set to the value measured at the sync head via scripts/loc-gate.sh; no headroom.
-chela-tools = 16575
+# chela-tools: chela#999 sync (main 1.49.1 into feat/spawn): cap set to the value measured at the sync head via scripts/loc-gate.sh; no headroom. 16575 -> 16578 (sync review R1 fix): exact +3, the retry's shutdown mapping applies only to an interrupted stop; measured at this head.
+chela-tools = 16578
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1840,8 +1840,8 @@ chela = 15313
 # 65295 -> 65814 (chela#999 PR-2, loc_bump): ProactiveBudget, measured with scripts/loc-gate.sh. Exactly the chela-tools +317, chela-transport +15 and chela +187 raises above.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 74653
-# chela#999 sync (main 1.49.1 into feat/spawn): total cap set to the value measured at the sync head via scripts/loc-gate.sh; no headroom.
+max = 74656
+# chela#999 sync (main 1.49.1 into feat/spawn): total cap set to the value measured at the sync head via scripts/loc-gate.sh; no headroom. 74653 -> 74656 (sync review R1 fix): exact +3, the chela-tools row above.
 # 67172 -> 67313 (chela#1091 masked edit seed, loc_bump, merged with main dbb37f6): exact +141, all chela-tui (3038 -> 3179, under its own cap 4500). Measured 67313 at this head via scripts/loc-gate.sh. No cap lowered.
 # 67057 -> 67172 (B40 fix round 1 chela#1120, #1129, loc_bump, 2026-11-26): exactly kernel +2, providers +96, tools +6 and chela +11. Measured 67057 at the previous head 6023b99, 67172 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 66919 -> 67057 (B40 chela#1120, #1129, loc_bump, 2026-11-26): exactly kernel +19, providers +103, tools +14 and chela +2 (cap had 0 free). Measured 66919 at base f6dc401, 67057 at this head, via scripts/loc-gate.sh. No cap lowered.

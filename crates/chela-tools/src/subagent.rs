@@ -1211,7 +1211,10 @@ impl SubagentContext {
         .map_err(|e| {
             end("error", None, None);
             // A retry that stopped because shutdown began says so, not "spawn interrupted".
-            if chela_providers::process_group::shutting_down() {
+            // Only that stop: a real spawn error keeps its cause.
+            if e.kind() == std::io::ErrorKind::Interrupted
+                && chela_providers::process_group::shutting_down()
+            {
                 return self.shutdown_error();
             }
             ToolError::new(format!("cannot start {}: {e}", self.chela_bin.display()))

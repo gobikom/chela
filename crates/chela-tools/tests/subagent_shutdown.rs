@@ -201,27 +201,42 @@ fn t_sync_shutdown_refuses_direct_start() {
 }
 
 /// T-SYNC-2: shutdown begins between the retry attempts → the retry stops, no spawn, the
-/// reservation is released, and the failure names the refusal.
+/// reservation is released, and the failure names the refusal. This covers the shutdown
+/// clause of the retry's cancel closure (the attendance clause is not part of the invariant).
+///
+/// The script stays open for write until the call has ended, so no attempt can ever succeed.
+/// With the shutdown clause deleted the loop runs out its five ETXTBSY tries and the error is
+/// the real "Text file busy", not the refusal: that is the mutation this test must catch.
+/// The window is the loop's own: the kill lands about 60 ms in, the loop gives up after about
+/// 250 ms. The thread is joined, so a failure cannot leak a late `kill_all` into the next test.
 #[test]
 fn t_sync_shutdown_stops_attendance_retry() {
     let _turn = Turn::take();
     let f = Fixture::new("retry", "exit 0");
-    let ctx = f.ctx(Background::default(), None, |note| {
+    let firing = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&firing);
+    let ctx = f.ctx(Background::default(), None, move |note| {
         if matches!(note, SubagentNote::Start { .. }) {
             // The first attempt fails ETXTBSY at once, then the loop sleeps 50 ms per try.
-            std::thread::spawn(|| {
+            let thread = std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_millis(60));
                 chela_providers::process_group::kill_all();
             });
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread);
         }
     });
-    let _writer = hold_open_for_write(&f.dir.join("fake-chela"));
+    let writer = hold_open_for_write(&f.dir.join("fake-chela"));
     let started = ctx.dispatch("toolu_1", BG_CALL).expect("accepted");
     assert!(started.contains("running"), "{started}");
     let notices = drain(&ctx);
-    drop(_writer);
+    let thread = firing.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(thread) = thread {
+        thread.join().expect("the kill thread");
+    }
+    drop(writer);
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains(REFUSAL), "{notices:?}");
+    assert!(!notices[0].contains("Text file busy"), "{notices:?}");
     assert_eq!(f.starts(), 0, "the retry spawned again");
     assert_eq!(f.ends(), 1);
     assert!(!ctx.background.outstanding(), "a reservation leaked");
@@ -286,4 +301,41 @@ fn t_sync_shutdown_refuses_fanout_slot() {
         assert_eq!(f.decisions(&format!("toolu_f#{i}")), 1);
     }
     assert!(!ctx.background.outstanding());
+}
+
+/// T-SYNC-5: shutdown has already begun when the call arrives → refused at the gate with
+/// nothing spent: one decision, no budget charge, no Start, no End, no child, nothing held.
+/// Deleting the gate's shutdown checks makes the charge appear (the late refusal in
+/// `run_parsed` comes after it), which is the mutation this test must catch. T-SYNC-1..4
+/// begin shutdown after the gate and carry no budget, so none of them can see it.
+#[test]
+fn t_sync_shutdown_before_the_call_spends_nothing() {
+    let _turn = Turn::take();
+    let f = Fixture::new("before", "exit 0");
+    let budget = Arc::new(ProactiveBudget::new(Limits::default()));
+    let ctx = f.ctx(Background::default(), Some(budget), |_| {});
+    chela_providers::process_group::kill_all();
+    let error = ctx
+        .run_blocking("toolu_1", CALL)
+        .expect_err("refused")
+        .to_string();
+    assert!(error.contains(REFUSAL), "{error}");
+    match ctx.dispatch("toolu_2", BG_CALL) {
+        Err(e) => assert!(e.to_string().contains(REFUSAL), "{e}"),
+        Ok(_) => {
+            let notices = drain(&ctx);
+            assert!(notices.iter().any(|n| n.contains(REFUSAL)), "{notices:?}");
+        }
+    }
+    assert!(f.charges().is_empty(), "a refused call was charged");
+    assert_eq!(f.decisions("toolu_1"), 1);
+    assert_eq!(f.decisions("toolu_2"), 1);
+    assert_eq!(f.starts(), 0, "a child started");
+    assert_eq!(f.starts_noted(), 0);
+    assert_eq!(
+        f.ends(),
+        0,
+        "a refused call began no Start, so it has no End"
+    );
+    assert!(!ctx.background.outstanding(), "a slot leaked");
 }
