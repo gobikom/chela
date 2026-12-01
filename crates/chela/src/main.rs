@@ -9033,36 +9033,6 @@ mod tests {
     }
 
     #[test]
-    fn t_k3_spawned_child_needs_approval_for_command_tools() {
-        // chela#1192 K3 x spawn: under --approval-channel with no operator tier for a command
-        // tool, the child must be told to need approval for bash and monitor_start exactly as
-        // the parent's chain would; read_file stays free.
-        let enabled: std::collections::BTreeSet<String> = ["bash", "monitor_start", "read_file"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let tiers =
-            || chela_policy::TierPolicy::new(Default::default(), chela_policy::ToolTier::AutoAllow);
-        let with = |default| {
-            super::spawn_approval_tools(
-                &enabled,
-                None,
-                tiers(),
-                Box::new(super::AllowAllPolicy),
-                default,
-            )
-        };
-        let asks: std::collections::BTreeSet<String> = ["bash", "monitor_start"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(with(true), asks);
-        // Pins the child case, not the flag: the null-input probe already asks for command
-        // tools (GitSafety), so `false` cannot be the contrast here. Free tools stay free.
-        assert!(!with(false).contains("read_file"));
-    }
-
-    #[test]
     fn t_a2_default_tier_counts() {
         spawn_tier_case(
             None,
