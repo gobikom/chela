@@ -684,6 +684,10 @@ struct CommonOptions {
     /// chela#651 P1b: `--approval-channel` — a human answers on the framed,
     /// authenticated channel. Requires framed input; hardened at startup.
     approval_channel: bool,
+    /// chela#1202: `--approval-parent-tools <csv>` (internal, hidden) — this process is a child of
+    /// an attended parent and decides as the parent does, under the parent's frozen approval set
+    /// and a gate that always refuses. Never set together with `approval_channel`.
+    approval_parent_tools: Option<std::collections::BTreeSet<String>>,
     /// chela#999 PR-1: `--proactive` — timers and background completions may
     /// start a turn at idle (plain `--interactive` only; off by default).
     proactive: bool,
@@ -745,6 +749,8 @@ struct OneShotOptions {
     recall_server: Option<String>,
     tools: Option<Vec<String>>,
     system_prompt_file: Option<std::path::PathBuf>,
+    /// chela#1202: see `CommonOptions::approval_parent_tools`.
+    approval_parent_tools: Option<std::collections::BTreeSet<String>>,
 }
 
 /// chela#412: options for the `--supervise` respawn loop.
@@ -901,6 +907,7 @@ impl Cli {
         let mut session_dir: Option<std::path::PathBuf> = None;
         let mut detach = false;
         let mut approval_channel = false;
+        let mut approval_parent_tools: Option<std::collections::BTreeSet<String>> = None;
         let mut proactive = false;
         let mut wall = None;
         let mut proactive_limits = chela_tools::budget::Limits::default();
@@ -1167,6 +1174,17 @@ impl Cli {
                     approval_channel = true;
                     index += 1;
                 }
+                // chela#1202: internal; the parent's frozen approval set (may be empty).
+                "--approval-parent-tools" => {
+                    approval_parent_tools = Some(
+                        value("--approval-parent-tools")?
+                            .split(',')
+                            .filter(|tool| !tool.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                    );
+                    index += 2;
+                }
                 "--proactive" => {
                     proactive = true;
                     index += 1;
@@ -1342,6 +1360,14 @@ impl Cli {
         // chela#999 PR-1: plain --interactive only in this version.
         if proactive && (session_flag || orchestrate || supervise || result_path.is_some()) {
             return Err("--proactive needs plain --interactive in this version".to_string());
+        }
+        // chela#1202: `--approval-parent-tools` is a spawned child's own flag (it legitimately
+        // pairs with `--result`), but the orchestrate/supervise/attach modes never read it.
+        if approval_parent_tools.is_some() && (orchestrate || supervise || attach_dir.is_some()) {
+            return Err(
+                "--approval-parent-tools cannot be combined with --orchestrate, --supervise or --attach"
+                    .to_string(),
+            );
         }
         if session_flag && (orchestrate || supervise || result_path.is_some()) {
             return Err(
@@ -1534,6 +1560,7 @@ impl Cli {
                 recall_server: recall_server.clone(),
                 tools: tools.clone(),
                 system_prompt_file: system_prompt_file.clone(),
+                approval_parent_tools: approval_parent_tools.clone(),
             }));
         }
 
@@ -1588,6 +1615,12 @@ impl Cli {
         }
         if input_format.is_some() && !interactive {
             return Err("--input-format requires --interactive".to_string());
+        }
+        if approval_channel && approval_parent_tools.is_some() {
+            return Err(
+                "--approval-parent-tools is internal and cannot be combined with --approval-channel"
+                    .to_string(),
+            );
         }
         if approval_channel && input_format.is_none() {
             return Err(
@@ -1647,6 +1680,7 @@ impl Cli {
                 session_dir,
                 detach,
                 approval_channel,
+                approval_parent_tools: approval_parent_tools.clone(),
                 proactive,
                 proactive_limits,
                 proactive_raise_limits,
@@ -1680,6 +1714,7 @@ impl Cli {
             recall_server,
             tools,
             system_prompt_file,
+            approval_parent_tools,
         }))
     }
 
@@ -3203,6 +3238,23 @@ fn agent_child_args(
     args
 }
 
+/// chela#1202: the child's argv tail. `--approval-parent-tools` carries the parent's approval set
+/// iff the parent is attended (`--approval-channel`) or is itself such a child (nesting), so an
+/// unattended parent's argv is byte-identical to before.
+fn child_passthrough(
+    mut args: Vec<String>,
+    attended: bool,
+    approval_tools: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    if attended {
+        args.extend([
+            "--approval-parent-tools".to_string(),
+            approval_tools.iter().cloned().collect::<Vec<_>>().join(","),
+        ]);
+    }
+    args
+}
+
 fn policy_flag(p: PolicyChoice) -> &'static str {
     ["allow-all", "headless"][usize::from(p == PolicyChoice::Headless)]
 }
@@ -3215,7 +3267,7 @@ fn policy_base_chain(
     profile: Option<&str>,
     config_tier: chela_policy::TierPolicy,
     selected: Box<dyn PolicyEngine>,
-    approval_default: bool,
+    forced: &std::collections::BTreeSet<String>,
 ) -> PolicyChain {
     let mut chain = PolicyChain::new().push(GitSafetyPolicy).push(BudgetPolicy);
     if let Some(profile_name) = profile {
@@ -3229,15 +3281,16 @@ fn policy_base_chain(
     if !config_tier.is_empty() {
         chain = chain.push(config_tier);
     }
-    // chela#1192 K3: with a human on the approval channel and no operator tier for any
-    // command tool, command tools default to `require_approval`. Pushed BEFORE `selected`
-    // and never replacing it: a later terminal deny (headless L1/L2, chela#24) still wins
-    // over this Ask, so no non-tier deny is ever turned into an approval.
-    if approval_default {
+    // chela#1192 K3 / chela#1202: the forced set — `approval_set` — defaults to
+    // `require_approval`: the command tools of an attended session with no operator tier for
+    // any of them, or a spawned child's frozen copy of its attended parent's approval set.
+    // Pushed BEFORE `selected` and never replacing it: a later terminal deny (headless L1/L2,
+    // chela#24) still wins over this Ask, so no non-tier deny is ever turned into an approval.
+    if !forced.is_empty() {
         chain = chain.push(chela_policy::TierPolicy::new(
-            chela_policy::COMMAND_TOOLS
+            forced
                 .iter()
-                .map(|tool| ((*tool).to_string(), chela_policy::ToolTier::RequireApproval))
+                .map(|tool| (tool.clone(), chela_policy::ToolTier::RequireApproval))
                 .collect(),
             chela_policy::ToolTier::AutoAllow,
         ));
@@ -3247,12 +3300,8 @@ fn policy_base_chain(
 
 fn spawn_approval_tools(
     enabled: &std::collections::BTreeSet<String>,
-    profile: Option<&str>,
-    tiers: chela_policy::TierPolicy,
-    selected: Box<dyn PolicyEngine>,
-    approval_default: bool,
+    chain: &PolicyChain,
 ) -> std::collections::BTreeSet<String> {
-    let chain = policy_base_chain(profile, tiers, selected, approval_default);
     enabled
         .iter()
         .filter(|tool| {
@@ -3298,6 +3347,46 @@ fn approval_default_for_commands(
         && !tool_tiers
             .keys()
             .any(|tool| chela_policy::is_command_tool(tool))
+}
+
+/// chela#1202: the tools forced to `require_approval` in this process — the frozen approval set
+/// of an attended parent (a spawned child), else the K3 default for command tools, else none.
+fn approval_set(
+    parent_tools: Option<&std::collections::BTreeSet<String>>,
+    approval_channel: bool,
+    tool_tiers: &std::collections::HashMap<String, chela_policy::ToolTier>,
+) -> std::collections::BTreeSet<String> {
+    match parent_tools {
+        Some(set) => set.clone(),
+        None if approval_default_for_commands(approval_channel, tool_tiers) => {
+            chela_policy::COMMAND_TOOLS
+                .iter()
+                .map(|tool| (*tool).to_string())
+                .collect()
+        }
+        None => std::collections::BTreeSet::new(),
+    }
+}
+
+/// chela#1202: the one policy stack both the direct path and the agent/ bridge run:
+/// PhasePolicyLayer(OverridePolicy?(base chain)). One builder so the two cannot drift.
+/// Invariant: phase restrictions wrap overrides, so a phase cannot be overridden.
+fn policy_stack(
+    base: PolicyChain,
+    config_overrides: chela_policy::ConfigOverrides,
+    human_override: Option<String>,
+) -> Box<dyn PolicyEngine> {
+    let with_overrides: Box<dyn PolicyEngine> =
+        if !config_overrides.is_empty() || human_override.is_some() {
+            Box::new(chela_policy::OverridePolicy::new(
+                Box::new(base),
+                config_overrides,
+                human_override,
+            ))
+        } else {
+            Box::new(base)
+        };
+    Box::new(PhasePolicyLayer::new(with_overrides))
 }
 
 /// chela#858: decide which executor carries the MCP registry and whether an
@@ -3881,27 +3970,29 @@ fn build_runtime_with_emitter(
     // chela#286: compose git safety + budget + tier + selected policy into a chain,
     // then wrap with PhasePolicyLayer for plan/act mode. Built after config load
     // because TierPolicy reads tool_tiers from config.
-    let chain = policy_base_chain(
-        options.profile.as_deref(),
-        chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
-        selected_policy,
-        approval_default_for_commands(options.approval_channel, config.tool_tiers()),
+    // chela#1202: `forced` is this process's approval set, built once and used by the direct
+    // path, the agent/ bridge and the spawn gate below.
+    let forced = approval_set(
+        options.approval_parent_tools.as_ref(),
+        options.approval_channel,
+        config.tool_tiers(),
     );
-    // chela#286 Step 6: wrap inner chain with OverridePolicy, then PhasePolicyLayer.
-    // Invariant: phase restrictions wrap overrides → phase cannot be overridden.
-    let config_overrides = chela_policy::load_config_overrides(config.home());
-    let human_override = std::env::var("CHELA_POLICY_OVERRIDE").ok();
-    let with_overrides: Box<dyn PolicyEngine> =
-        if !config_overrides.is_empty() || human_override.is_some() {
-            Box::new(chela_policy::OverridePolicy::new(
-                Box::new(chain),
-                config_overrides,
-                human_override,
-            ))
-        } else {
-            Box::new(chain)
-        };
-    let mut policy_engine: Box<dyn PolicyEngine> = Box::new(PhasePolicyLayer::new(with_overrides));
+    // One builder for the direct path and the agent/ bridge, so `forced` cannot drift apart.
+    let base_chain_for = |selected: Box<dyn PolicyEngine>| {
+        policy_base_chain(
+            options.profile.as_deref(),
+            chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
+            selected,
+            &forced,
+        )
+    };
+    let chain = base_chain_for(selected_policy);
+    // chela#286 Step 6: OverridePolicy, then PhasePolicyLayer (see `policy_stack`).
+    let mut policy_engine = policy_stack(
+        chain,
+        chela_policy::load_config_overrides(config.home()),
+        std::env::var("CHELA_POLICY_OVERRIDE").ok(),
+    );
     // chela#625: --self-test (hermetic) allows only its `echo test` probe. The gate sits
     // outside the override layer, so no policy override can lift its denial.
     if options.hermetic.is_some() {
@@ -4399,6 +4490,16 @@ fn build_runtime_with_emitter(
     // chela#651 P1b: one approval channel for the runtime AND the agent/ bridge;
     // empty (never waits) unless an --approval-channel session installs a gate.
     let approval_channel = std::sync::Arc::new(chela_kernel::approval::ApprovalChannel::default());
+    // chela#1202: a child of an attended parent gets a gate that always refuses. With a gate the
+    // channel decides on the parent's approval path (`check_with_approval`: no override applies),
+    // so the child is never looser than the parent. One Arc: the runtime and the bridge share it.
+    debug_assert!(
+        !(options.approval_channel && options.approval_parent_tools.is_some()),
+        "--approval-channel and --approval-parent-tools are mutually exclusive (parse-time)"
+    );
+    if options.approval_parent_tools.is_some() {
+        approval_channel.install(Box::new(chela_kernel::approval::RefuseGate));
+    }
     // chela#651 P1c review r2: a failed secret-config load must refuse user reads —
     // set on the shared base builder so every executor built from it carries it.
     let secret_scan_unavailable = loaded_secrets.is_none();
@@ -4422,25 +4523,12 @@ fn build_runtime_with_emitter(
         };
         // The same base chain as the direct path, `--profile` tiers included
         // (PR #990 review: the bridge chain used to omit them).
-        let bridge_chain = policy_base_chain(
-            options.profile.as_deref(),
-            chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
-            bridge_selected,
-            approval_default_for_commands(options.approval_channel, config.tool_tiers()),
-        );
-        let bridge_overrides = chela_policy::load_config_overrides(config.home());
-        let bridge_human = std::env::var("CHELA_POLICY_OVERRIDE").ok();
-        let bridge_with_overrides: Box<dyn PolicyEngine> =
-            if !bridge_overrides.is_empty() || bridge_human.is_some() {
-                Box::new(chela_policy::OverridePolicy::new(
-                    Box::new(bridge_chain),
-                    bridge_overrides,
-                    bridge_human,
-                ))
-            } else {
-                Box::new(bridge_chain)
-            };
-        Box::new(PhasePolicyLayer::new(bridge_with_overrides))
+        let bridge_chain = base_chain_for(bridge_selected);
+        policy_stack(
+            bridge_chain,
+            chela_policy::load_config_overrides(config.home()),
+            std::env::var("CHELA_POLICY_OVERRIDE").ok(),
+        )
     };
     let (bridge, executor, mcp_runtime) = select_agent_bridge(
         mcp_registry,
@@ -4503,13 +4591,25 @@ fn build_runtime_with_emitter(
     });
     let executor = match (&agent_spec, &background) {
         (Some(_), Some(background)) => {
-            let passthrough = agent_child_args(
-                &options.trusted_paths,
-                child_policy_args(options.policy, policy_choice),
-                options.profile.as_deref(),
-                options.auth,
-                sandbox_preset,
-                &sandbox_gh,
+            // chela#1202: computed once; the spawn gate and the child's argv carry the same set.
+            let approval_tools = spawn_approval_tools(
+                &allowed,
+                &base_chain_for(match policy_choice {
+                    PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
+                    PolicyChoice::Headless => Box::new(HeadlessPolicy),
+                }),
+            );
+            let passthrough = child_passthrough(
+                agent_child_args(
+                    &options.trusted_paths,
+                    child_policy_args(options.policy, policy_choice),
+                    options.profile.as_deref(),
+                    options.auth,
+                    sandbox_preset,
+                    &sandbox_gh,
+                ),
+                options.approval_channel || options.approval_parent_tools.is_some(),
+                &approval_tools,
             );
             match std::env::current_exe() {
                 Ok(chela_bin) => executor.with_subagents(chela_tools::subagent::SubagentContext {
@@ -4526,22 +4626,7 @@ fn build_runtime_with_emitter(
                     logs_dir: None,
                     cancel: None,
                     on_note: Some(subagent_event_sink(emitter.clone(), wake_hub.clone())),
-                    approval_tools: spawn_approval_tools(
-                        &allowed,
-                        options.profile.as_deref(),
-                        chela_policy::TierPolicy::new(
-                            config.tool_tiers().clone(),
-                            config.default_tier(),
-                        ),
-                        match policy_choice {
-                            PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
-                            PolicyChoice::Headless => Box::new(HeadlessPolicy),
-                        },
-                        approval_default_for_commands(
-                            options.approval_channel,
-                            config.tool_tiers(),
-                        ),
-                    ),
+                    approval_tools,
                     attendance: unattended
                         .as_ref()
                         .map(proposals::Unattended::spawn_attendance),
@@ -5318,6 +5403,49 @@ fn fallback_one_shot_emitter(format: OutputFormat) -> StreamEmitter {
     }
 }
 
+/// chela#1202: the one-shot → common options conversion, its own function so a test can pin that
+/// every field (the parent's approval set included) survives it.
+fn one_shot_common(
+    options: OneShotOptions,
+    output_format: OutputFormat,
+    has_result_path: bool,
+    has_lifetime: bool,
+) -> CommonOptions {
+    CommonOptions {
+        model: options.model,
+        model_registry_path: options.model_registry_path,
+        registry: options.registry,
+        cwd: options.cwd,
+        policy: options.policy,
+        auth: options.auth,
+        output_format,
+        verbose: options.verbose,
+        trusted_paths: options.trusted_paths,
+        sandbox_preset: options.sandbox_preset,
+        sandbox_gh: options.sandbox_gh,
+        fallback_models: options.fallback_models,
+        resume: false,
+        continue_session: false,
+        sessions: false,
+        persist: has_result_path || has_lifetime,
+        profile: options.profile,
+        mcp_allowlist: options.mcp_allowlist,
+        recall_server: options.recall_server,
+        tools: options.tools,
+        system_prompt_file: options.system_prompt_file,
+        hermetic: None,
+        input_format: None,
+        session_dir: None,
+        detach: false,
+        approval_channel: false,
+        approval_parent_tools: options.approval_parent_tools,
+        proactive: has_lifetime,
+        proactive_limits: chela_tools::budget::Limits::default(),
+        proactive_raise_limits: false,
+        unattended_idle_min: None,
+    }
+}
+
 fn run_one_shot_with_lifetime(
     options: OneShotOptions,
     lifetime: Option<&lifetime::Lifetime>,
@@ -5347,38 +5475,12 @@ fn run_one_shot_with_lifetime(
         None
     };
 
-    let common = CommonOptions {
-        model: options.model,
-        model_registry_path: options.model_registry_path,
-        registry: options.registry,
-        cwd: options.cwd,
-        policy: options.policy,
-        auth: options.auth,
+    let common = one_shot_common(
+        options,
         output_format,
-        verbose: options.verbose,
-        trusted_paths: options.trusted_paths,
-        sandbox_preset: options.sandbox_preset,
-        sandbox_gh: options.sandbox_gh,
-        fallback_models: options.fallback_models,
-        resume: false,
-        continue_session: false,
-        sessions: false,
-        persist: validated_result_path.is_some() || lifetime.is_some(),
-        profile: options.profile,
-        mcp_allowlist: options.mcp_allowlist,
-        recall_server: options.recall_server,
-        tools: options.tools,
-        system_prompt_file: options.system_prompt_file,
-        hermetic: None,
-        input_format: None,
-        session_dir: None,
-        detach: false,
-        approval_channel: false,
-        proactive: lifetime.is_some(),
-        proactive_limits: chela_tools::budget::Limits::default(),
-        proactive_raise_limits: false,
-        unattended_idle_min: None,
-    };
+        validated_result_path.is_some(),
+        lifetime.is_some(),
+    );
     let bundle = match build_runtime_with_emitter(common, lifetime_emitter.clone(), lifetime) {
         Ok(b) => b,
         Err(code) => {
@@ -5630,7 +5732,7 @@ fn run_one_shot_with_lifetime(
     // Task-level lifecycle: once per user prompt. In one-shot mode the task
     // and the process overlap — both pairs are emitted (chela#280).
     let task_start = std::time::Instant::now();
-    let (task_prompt, task_prompt_truncated) = truncate_prompt(&options.prompt, log_prompts);
+    let (task_prompt, task_prompt_truncated) = truncate_prompt(&prompt_for_result, log_prompts);
     emitter.emit_lossy(&Event::TaskStart {
         task_number: 1,
         prompt: task_prompt,
@@ -5653,7 +5755,7 @@ fn run_one_shot_with_lifetime(
             let _heartbeat = text_renderer
                 .is_none()
                 .then(|| emitter.start_heartbeat(context_gauge.clone()));
-            runtime.run_turn(options.prompt)
+            runtime.run_turn(prompt_for_result.clone())
         }));
         let (code, detail, completed) = match turn_result {
             Ok(outcome) => {
@@ -5806,7 +5908,7 @@ fn run_one_shot_with_lifetime(
                 let _heartbeat = text_renderer
                     .is_none()
                     .then(|| emitter.start_heartbeat(context_gauge.clone()));
-                runtime.run_turn(options.prompt)
+                runtime.run_turn(prompt_for_result.clone())
             },
         )
     };
@@ -9023,10 +9125,12 @@ mod tests {
         assert_eq!(
             super::spawn_approval_tools(
                 &enabled,
-                profile,
-                tiers,
-                Box::new(super::AllowAllPolicy),
-                false
+                &super::policy_base_chain(
+                    profile,
+                    tiers,
+                    Box::new(super::AllowAllPolicy),
+                    &std::collections::BTreeSet::new()
+                )
             ),
             enabled
         );
@@ -9079,7 +9183,7 @@ mod tests {
             Some("plan"),
             empty_config_tier,
             Box::new(AllowAllPolicy),
-            false,
+            &std::collections::BTreeSet::new(),
         );
         let decision = chain.check("bash", &serde_json::json!({"command": "true"}), None);
         assert!(
@@ -9090,8 +9194,12 @@ mod tests {
             std::collections::HashMap::new(),
             chela_policy::ToolTier::AutoAllow,
         );
-        let chain =
-            super::policy_base_chain(None, empty_config_tier, Box::new(AllowAllPolicy), false);
+        let chain = super::policy_base_chain(
+            None,
+            empty_config_tier,
+            Box::new(AllowAllPolicy),
+            &std::collections::BTreeSet::new(),
+        );
         assert!(matches!(
             chain.check("bash", &serde_json::json!({"command": "true"}), None),
             chela_policy::PolicyDecision::Allow
@@ -9102,8 +9210,9 @@ mod tests {
 
     mod approval_default {
         use super::super::{
-            approval_default_for_commands, bash_unavailable_notice, policy_base_chain,
-            AllowAllPolicy, HeadlessPolicy, PolicyChoice, PolicyContext, PolicyEngine,
+            approval_default_for_commands, approval_set, bash_unavailable_notice,
+            policy_base_chain, AllowAllPolicy, HeadlessPolicy, PolicyChoice, PolicyContext,
+            PolicyEngine,
         };
         use chela_policy::{Approval, PolicyDecision, ToolTier};
         use serde_json::json;
@@ -9137,7 +9246,7 @@ mod tests {
                 profile,
                 chela_policy::TierPolicy::new(config.clone(), ToolTier::AutoAllow),
                 selected,
-                approval_default_for_commands(approval_channel, config),
+                &approval_set(None, approval_channel, config),
             )
         }
 
@@ -11932,6 +12041,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -11971,6 +12081,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -12011,6 +12122,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -12118,6 +12230,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -12320,6 +12433,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
 
@@ -12347,6 +12461,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -12658,6 +12773,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                approval_parent_tools: None,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
                 proactive_raise_limits: false,
@@ -12698,6 +12814,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                approval_parent_tools: None,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
                 proactive_raise_limits: false,
@@ -12751,6 +12868,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                approval_parent_tools: None,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
                 proactive_raise_limits: false,
@@ -14234,6 +14352,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -14268,6 +14387,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -14300,6 +14420,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -14362,6 +14483,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                approval_parent_tools: None,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
                 proactive_raise_limits: false,
@@ -15859,5 +15981,335 @@ truncated-stream gap"
         );
         let parsed = Cli::parse(&args(&["--interactive", "--proactive"]));
         assert!(matches!(&parsed, Ok(Cli::Interactive(o)) if !o.proactive_raise_limits));
+    }
+}
+
+/// chela#1202: a spawned child of an attended parent is never looser than the parent.
+/// Invariant: every tool in the parent's approval set is decided in the child on the approval path
+/// (`ApprovalChannel::decide` with a refusing gate), where no override and no tier source applies.
+#[cfg(test)]
+mod t1202_tests {
+    use super::*;
+    use chela_kernel::approval::{ApprovalChannel, RefuseGate};
+    use chela_policy::{ConfigOverrides, OverrideEntry, PolicyDecision, ToolTier};
+    use std::collections::{BTreeSet, HashMap};
+
+    fn parse_cli(args: &[String]) -> Result<Cli, String> {
+        Cli::parse_with_arm(args, &mut None, |_, _| Ok(()))
+    }
+
+    const TIER: &str = "tier.approval-required";
+
+    fn set(tools: &[&str]) -> BTreeSet<String> {
+        tools.iter().map(|t| (*t).to_string()).collect()
+    }
+
+    fn overrides(policy_id: &str) -> ConfigOverrides {
+        ConfigOverrides::new(vec![OverrideEntry {
+            policy_id: policy_id.to_string(),
+            reason: "t1202".to_string(),
+            expires: None,
+        }])
+    }
+
+    fn cfg(pairs: &[(&str, ToolTier)], default: ToolTier) -> chela_policy::TierPolicy {
+        let tiers: HashMap<String, ToolTier> =
+            pairs.iter().map(|(k, v)| ((*k).to_string(), *v)).collect();
+        chela_policy::TierPolicy::new(tiers, default)
+    }
+
+    /// The child's engine built by the SAME functions `build_runtime_with_emitter` uses.
+    fn engine(
+        profile: Option<&str>,
+        tier: chela_policy::TierPolicy,
+        forced: &BTreeSet<String>,
+        ov: ConfigOverrides,
+        human: Option<&str>,
+    ) -> Box<dyn PolicyEngine> {
+        let base = policy_base_chain(profile, tier, Box::new(AllowAllPolicy), forced);
+        policy_stack(base, ov, human.map(str::to_string))
+    }
+
+    /// Decided as the child decides it: through a channel with the refusing gate installed.
+    fn child_decide(engine: &dyn PolicyEngine, tool: &str, input: &str) -> PolicyDecision {
+        let channel = ApprovalChannel::default();
+        channel.install(Box::new(RefuseGate));
+        channel
+            .decide(engine, tool, input.to_string(), None, &mut |_| {})
+            .0
+    }
+
+    fn denied_by(d: &PolicyDecision, id: &str) -> bool {
+        matches!(d, PolicyDecision::Deny { policy_id, .. } | PolicyDecision::DenyTerminal { policy_id, .. } if policy_id == id)
+    }
+
+    const LS: &str = r#"{"command":"ls"}"#;
+
+    #[test]
+    fn t1202_env_override_cannot_lift_child_approval() {
+        let e = engine(
+            None,
+            cfg(&[], ToolTier::AutoAllow),
+            &set(&["bash"]),
+            ConfigOverrides::default(),
+            Some(TIER),
+        );
+        assert!(denied_by(&child_decide(e.as_ref(), "bash", LS), TIER));
+        // Control: the same engine on the no-gate `check` path IS lifted, so the test bites.
+        assert_eq!(
+            chela_kernel::evaluate_policy(e.as_ref(), "bash", LS, None),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn t1202_config_override_file_cannot_lift_child_approval() {
+        let e = engine(
+            None,
+            cfg(&[], ToolTier::AutoAllow),
+            &set(&["bash"]),
+            overrides(TIER),
+            None,
+        );
+        assert!(denied_by(&child_decide(e.as_ref(), "bash", LS), TIER));
+        assert_eq!(
+            chela_kernel::evaluate_policy(e.as_ref(), "bash", LS, None),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn t1202_disk_tier_auto_allow_cannot_lift_forced_tier() {
+        let e = engine(
+            None,
+            cfg(&[("bash", ToolTier::AutoAllow)], ToolTier::AutoAllow),
+            &set(&["bash"]),
+            ConfigOverrides::default(),
+            None,
+        );
+        assert!(denied_by(&child_decide(e.as_ref(), "bash", LS), TIER));
+    }
+
+    #[test]
+    fn t1202_profile_tier_cannot_lift_forced_tier() {
+        for profile in ["implement", "review"] {
+            let e = engine(
+                Some(profile),
+                cfg(&[], ToolTier::AutoAllow),
+                &set(&["bash"]),
+                ConfigOverrides::default(),
+                None,
+            );
+            let d = child_decide(e.as_ref(), "bash", LS);
+            assert!(!matches!(d, PolicyDecision::Allow), "{profile}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn t1202_non_command_tool_in_parent_set_is_denied() {
+        let input = r#"{"path":"a.txt","content":"x"}"#;
+        let e = engine(
+            None,
+            cfg(&[], ToolTier::AutoAllow),
+            &set(&["write_file"]),
+            ConfigOverrides::default(),
+            Some(TIER),
+        );
+        assert!(denied_by(
+            &child_decide(e.as_ref(), "write_file", input),
+            TIER
+        ));
+    }
+
+    #[test]
+    fn t1202_tool_outside_parent_set_unchanged() {
+        let e = engine(
+            None,
+            cfg(&[], ToolTier::AutoAllow),
+            &set(&["bash"]),
+            ConfigOverrides::default(),
+            None,
+        );
+        assert_eq!(
+            child_decide(e.as_ref(), "read_file", r#"{"path":"README.md"}"#),
+            PolicyDecision::Allow
+        );
+        let empty = engine(
+            None,
+            cfg(&[], ToolTier::AutoAllow),
+            &set(&[]),
+            ConfigOverrides::default(),
+            None,
+        );
+        assert_eq!(
+            child_decide(empty.as_ref(), "bash", LS),
+            PolicyDecision::Allow,
+            "an empty set forces nothing"
+        );
+    }
+
+    #[test]
+    fn t1202_terminal_deny_stays_terminal_in_child() {
+        let e = engine(
+            None,
+            cfg(&[], ToolTier::AutoAllow),
+            &set(&["bash"]),
+            ConfigOverrides::default(),
+            None,
+        );
+        let d = child_decide(e.as_ref(), "bash", r#"{"command":"git push origin main"}"#);
+        assert!(
+            matches!(
+                d,
+                PolicyDecision::Deny { .. } | PolicyDecision::DenyTerminal { .. }
+            ),
+            "{d:?}"
+        );
+        assert!(
+            !denied_by(&d, TIER),
+            "the git-safety deny wins, it never reaches the gate: {d:?}"
+        );
+    }
+
+    #[test]
+    fn t1202_non_object_input_denied() {
+        let e = engine(
+            None,
+            cfg(&[], ToolTier::AutoAllow),
+            &set(&["bash"]),
+            ConfigOverrides::default(),
+            Some(TIER),
+        );
+        for input in ["[1]", "\"ls\"", "not json"] {
+            let d = child_decide(e.as_ref(), "bash", input);
+            assert!(!matches!(d, PolicyDecision::Allow), "{input}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn t1202_parse_approval_parent_tools() {
+        let parsed = parse_cli(&[
+            "-p".to_string(),
+            "x".to_string(),
+            "--approval-parent-tools".to_string(),
+            "write_file,bash".to_string(),
+        ]);
+        let Ok(Cli::OneShot(o)) = parsed else {
+            panic!("must parse: {parsed:?}")
+        };
+        assert_eq!(o.approval_parent_tools, Some(set(&["bash", "write_file"])));
+        let empty = parse_cli(&[
+            "-p".to_string(),
+            "x".to_string(),
+            "--approval-parent-tools".to_string(),
+            String::new(),
+        ]);
+        assert!(
+            matches!(&empty, Ok(Cli::OneShot(o)) if o.approval_parent_tools == Some(BTreeSet::new())),
+            "{empty:?}"
+        );
+        let none = parse_cli(&["-p".to_string(), "x".to_string()]);
+        assert!(matches!(&none, Ok(Cli::OneShot(o)) if o.approval_parent_tools.is_none()));
+        let both = parse_cli(
+            &[
+                "--interactive",
+                "--input-format",
+                "stream-json",
+                "--approval-channel",
+                "--approval-parent-tools",
+                "bash",
+            ]
+            .map(String::from),
+        );
+        assert!(
+            matches!(&both, Err(m) if m.contains("cannot be combined")),
+            "{both:?}"
+        );
+        let missing = parse_cli(&[
+            "-p".to_string(),
+            "x".to_string(),
+            "--approval-parent-tools".to_string(),
+        ]);
+        assert!(missing.is_err(), "flag without value");
+        for mode in [
+            ["--orchestrate"].as_slice(),
+            &["--supervise"],
+            &["--attach", "/x"],
+        ] {
+            let mut args: Vec<String> = mode.iter().map(|s| s.to_string()).collect();
+            args.extend(["--approval-parent-tools", "bash"].map(String::from));
+            let r = parse_cli(&args);
+            assert!(
+                matches!(&r, Err(m) if m.contains("--approval-parent-tools cannot be combined")),
+                "{mode:?}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn t1202_one_shot_conversion_keeps_parent_tools() {
+        let Ok(Cli::OneShot(o)) =
+            parse_cli(&["-p", "x", "--approval-parent-tools", "bash"].map(String::from))
+        else {
+            panic!("must parse")
+        };
+        let common = one_shot_common(o, OutputFormat::Text, false, false);
+        assert_eq!(common.approval_parent_tools, Some(set(&["bash"])));
+        assert!(!common.approval_channel, "a child is never itself attended");
+    }
+
+    #[test]
+    fn t1202_child_passthrough_carries_set_only_when_attended() {
+        let base = vec!["--policy".to_string(), "headless".to_string()];
+        let tools = set(&["write_file", "bash"]);
+        assert_eq!(
+            child_passthrough(base.clone(), false, &tools),
+            base,
+            "unattended argv is unchanged"
+        );
+        let attended = child_passthrough(base.clone(), true, &tools);
+        assert_eq!(&attended[..2], &base[..]);
+        assert_eq!(
+            &attended[2..],
+            ["--approval-parent-tools", "bash,write_file"]
+        );
+        let none = child_passthrough(Vec::new(), true, &BTreeSet::new());
+        assert_eq!(
+            none,
+            ["--approval-parent-tools", ""],
+            "an empty set is still passed"
+        );
+    }
+
+    #[test]
+    fn t1202_approval_set_sources() {
+        let parent = set(&["write_file"]);
+        assert_eq!(
+            approval_set(Some(&parent), false, &HashMap::new()),
+            parent,
+            "the parent's set wins"
+        );
+        assert!(approval_set(None, false, &HashMap::new()).is_empty());
+        let k3 = approval_set(None, true, &HashMap::new());
+        assert!(k3.contains("bash") && k3.iter().all(|t| chela_policy::is_command_tool(t)));
+    }
+
+    #[test]
+    fn t1202_nested_child_set_is_superset() {
+        let s = set(&["bash", "write_file"]);
+        let enabled: BTreeSet<String> =
+            ["bash", "write_file", "read_file"].map(String::from).into();
+        // A child built with set S (permissive config and selected policy): its own set ⊇ S.
+        let own = spawn_approval_tools(
+            &enabled,
+            &policy_base_chain(
+                None,
+                cfg(&[], ToolTier::AutoAllow),
+                Box::new(AllowAllPolicy),
+                &s,
+            ),
+        );
+        assert!(own.is_superset(&s), "{own:?}");
+        assert!(!own.contains("read_file"));
     }
 }

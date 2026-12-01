@@ -6864,7 +6864,8 @@ mod tests {
     #[test]
     fn child_without_an_approval_channel_denies_a_require_approval_tool_at_once() {
         // A subagent child is started without `--approval-channel`, so its bridge has an
-        // empty channel: a RequireApproval tool is denied on the spot, never waited on.
+        // empty channel (no gate here; an attended parent's child adds a refusing
+        // gate): a RequireApproval tool is denied on the spot, never waited on.
         use chela_kernel::approval::ApprovalChannel;
         use chela_kernel::BridgeToolHandler;
         let tiers = [("bash".to_string(), chela_policy::ToolTier::RequireApproval)];

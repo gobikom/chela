@@ -4,7 +4,8 @@
 //! prompt, `--tools` the intersection of the definition and the parent's final enabled
 //! set (never `agent`), the parent's policy flags (`--policy`, `--trusted-path`,
 //! `--profile`, passed through as `passthrough`), no approval channel (a child has no human
-//! to ask, so a tool that needs approval is denied at once), its own events log linked by
+//! to ask, so a tool that needs approval is denied at once; an attended parent's child also
+//! gets `--approval-parent-tools` and a refusing gate, chela#1202), its own events log linked by
 //! `CHELA_PARENT_CALL_ID`. The child's final
 //! text comes back as the tool result; a crash, a stall, a caller cap or an empty result is
 //! an error. No default wall-clock cap: a child is killed only when its events log shows no
@@ -93,7 +94,9 @@ pub struct SubagentContext {
     pub enabled: BTreeSet<String>,
     /// The parent's policy and scope flags for the child (`--policy`, `--trusted-path`,
     /// `--profile`, ...). The runner adds no `--policy` of its own: the child is never
-    /// looser than the parent. It is never given `--approval-channel` either.
+    /// looser than the parent. It is never given `--approval-channel` (it has no human);
+    /// an attended parent adds `--approval-parent-tools <csv>` instead, so the child
+    /// refuses through a `RefuseGate` every tool the parent asks a human about (#1202).
     pub passthrough: Vec<String>,
     pub registry: AgentRegistry,
     /// No-progress limit ([`STALL`] in production; tests shrink it).
