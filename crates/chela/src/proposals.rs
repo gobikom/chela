@@ -157,6 +157,7 @@ impl Unattended {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn expire_attendance(&self) {
         *self.clock.last.lock().unwrap() = Instant::now() - self.clock.idle.unwrap();
     }

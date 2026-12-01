@@ -33,6 +33,7 @@ pub(crate) struct Proactive {
     /// One `Wake` nudge outstanding at a time.
     pub(crate) nudged: Arc<AtomicBool>,
     /// chela#999 PR-2: the session budget (wakes, starts, cost).
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) budget: Option<Arc<ProactiveBudget>>,
     /// chela#999 PR-4: the goal gate holds wakes; the wake thread sends no nudge (G19).
     pub(crate) goal_held: Arc<AtomicBool>,
@@ -226,6 +227,7 @@ pub(crate) struct Unarmed {
 }
 
 pub(crate) enum Setup {
+    #[cfg_attr(not(unix), allow(dead_code))]
     Armed(Proactive),
     Unarmed(Unarmed),
 }
@@ -824,6 +826,7 @@ pub(crate) fn command(
 pub(crate) enum PlainInput {
     Line(String),
     Eof,
+    #[cfg_attr(not(unix), allow(dead_code))]
     Err(std::io::Error),
     /// chela#999 PR-1: a payload-free nudge from the `chela-wake` thread;
     /// the REPL reads the hub itself (only with `--proactive`).

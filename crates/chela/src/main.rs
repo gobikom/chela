@@ -10067,26 +10067,31 @@ mod tests {
         assert_eq!(*b.lock().unwrap(), ["dropped delta"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn t35_cli_replay_event_order_runs() {
         spawn_replay(false, false, false);
     }
 
+    #[cfg(unix)]
     #[test]
     fn t35_cli_replay_event_order_denied() {
         spawn_replay(true, false, false);
     }
 
+    #[cfg(unix)]
     #[test]
     fn t35_cli_replay_runs_while_unattended() {
         spawn_replay(false, true, false);
     }
 
+    #[cfg(unix)]
     #[test]
     fn t35_cli_replay_without_grant_reproposes() {
         spawn_replay(false, true, true);
     }
 
+    #[cfg(unix)]
     fn spawn_replay(deny: bool, always_unattended: bool, different_input: bool) {
         use chela_kernel::{ApiClient, ApiRequest, RuntimeError, StreamOutcome, ToolExecutor};
         use chela_policy::{TierPolicy, ToolTier};
@@ -10272,6 +10277,7 @@ mod tests {
     }
 
     /// chela#999 b2: a runner wired to an event recorder, with a child that always succeeds.
+    #[cfg(unix)]
     fn fanout_runner(
         dir: &std::path::Path,
         max_spawns: u32,
@@ -10317,10 +10323,12 @@ mod tests {
         (ctx, recorder, emitter, budget)
     }
 
+    #[cfg(unix)]
     const FAN5: &str = r#"{"subagent_type":"fork","description":"d","prompt":"p","items":["a","b","c","d","e"],"run_in_background":true}"#;
 
     /// T-ORDER-FANOUT: per `<call_id>#<i>`, one spawn_decision before its charge and start;
     /// a refused item (active or queued) has neither.
+    #[cfg(unix)]
     #[test]
     fn t_order_fanout_events() {
         let dir = tempfile::tempdir().unwrap();
@@ -10370,17 +10378,20 @@ mod tests {
 
     /// T-OUTERBATCH (B9): outer `agent` = RequireApproval while unattended stores the whole
     /// batch as one canonical row; nothing reaches the spawn gate; approve is refused.
+    #[cfg(unix)]
     #[test]
     fn t_fanout_outer_policy_whole_batch() {
         check_fanout_outer_policy(true);
     }
 
     /// T-OUTERBATCH (B10): without an explicit background flag, replay fails validation.
+    #[cfg(unix)]
     #[test]
     fn t_fanout_outer_policy_whole_batch_omitted_flag() {
         check_fanout_outer_policy(false);
     }
 
+    #[cfg(unix)]
     fn check_fanout_outer_policy(background: bool) {
         use chela_kernel::{ApiClient, ApiRequest, AssistantEvent, RuntimeError, StreamOutcome};
         use chela_policy::{TierPolicy, ToolTier};
