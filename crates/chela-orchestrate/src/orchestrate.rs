@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -244,6 +245,28 @@ fn llm_decide(
     task: &Task,
     passthrough: &[String],
 ) -> Decision {
+    llm_decide_if(
+        chela_policy::process_registry::process_tree_supervision_supported(),
+        chela_bin,
+        worker_result,
+        task,
+        passthrough,
+    )
+}
+
+/// chela#1178 T4: refuse before any dir is made or process spawned when the OS cannot
+/// supervise the process tree (fail closed: ABORT).
+fn llm_decide_if(
+    supported: bool,
+    chela_bin: &Path,
+    worker_result: Option<&chela_context::worker_result::WorkerResult>,
+    task: &Task,
+    passthrough: &[String],
+) -> Decision {
+    if !supported {
+        eprintln!("[orchestrate] ERROR: process-tree supervision is unsupported on this OS: ABORT");
+        return Decision::Abort;
+    }
     let Some(result) = worker_result else {
         eprintln!("[orchestrate] no worker result available for LLM decision — aborting");
         return Decision::Abort;
@@ -270,7 +293,7 @@ fn llm_decide(
         task.dedupe_id,
         make_nonce()
     ));
-    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&result_dir) {
+    if let Err(e) = create_private_dir(&result_dir) {
         eprintln!(
             "[orchestrate] ERROR: could not create decision result dir {}: {e} — defaulting to ABORT for task {}",
             result_dir.display(),
@@ -281,11 +304,8 @@ fn llm_decide(
     let result_path = result_dir.join("result-0.json");
 
     // chela#469: prompt (nonce + untrusted output) in a 0600 file, never in /proc-visible argv.
-    let (prompt_path, mut opts) = (result_dir.join("prompt.txt"), std::fs::OpenOptions::new());
-    opts.write(true).create_new(true).mode(0o600);
-    let wrote = opts
-        .open(&prompt_path)
-        .and_then(|mut f| f.write_all(prompt.as_bytes()));
+    let prompt_path = result_dir.join("prompt.txt");
+    let wrote = write_private_file(&prompt_path, prompt.as_bytes());
     let mut cmd = Command::new(chela_bin);
     cmd.arg("--prompt-file").arg(&prompt_path);
     cmd.arg("--profile").arg("orchestrate");
@@ -299,7 +319,11 @@ fn llm_decide(
     let decision = if let Err(e) = wrote {
         eprintln!("[orchestrate] ERROR: could not write the decision prompt: {e} — ABORT");
         Decision::Abort
-    } else if let Err(e) = cmd.status() {
+    } else if let Err(e) = {
+        #[cfg(test)]
+        LLM_SPAWNS.with(|n| n.set(n.get() + 1));
+        cmd.status()
+    } {
         eprintln!("[orchestrate] ERROR: LLM decision subprocess failed to spawn: {e}");
         Decision::Abort
     } else {
@@ -319,6 +343,35 @@ fn llm_decide(
         );
     }
     decision
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Decision subprocess spawns attempted on this thread (pre-spawn gate test).
+    static LLM_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Created (never adopted) 0700. Off unix there is no equivalent guarantee, so refuse.
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(_dir: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(unix)]
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    opts.open(path).and_then(|mut f| f.write_all(bytes))
+}
+
+#[cfg(not(unix))]
+fn write_private_file(_path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 fn parse_decision(
@@ -1008,6 +1061,7 @@ mod tests {
     /// subprocess is never spawned, and the decision dir (holding a partial prompt) is removed.
     /// The write is made to fail for real: a child test process runs under `ulimit -f 0` with
     /// SIGXFSZ ignored, so `write_all` gets EFBIG while mkdir and the 0-byte create still work.
+    #[cfg(unix)]
     #[test]
     fn llm_decide_aborts_without_spawning_when_the_prompt_cannot_be_written() {
         use std::os::unix::fs::PermissionsExt;
@@ -1077,6 +1131,7 @@ mod tests {
 
     /// chela#469: the decision result dir is created fresh (never adopted), 0700, under an
     /// unpredictable name — and a dir pre-planted at the old predictable name is ignored.
+    #[cfg(unix)]
     #[test]
     fn llm_decide_uses_a_fresh_private_unpredictable_result_dir() {
         use std::os::unix::fs::PermissionsExt;
@@ -1404,5 +1459,55 @@ printf '%s' "$dir" > SEEN
         assert_eq!(parse_decision(&abort_path, nonce).unwrap(), Decision::Abort);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// chela#1178 T4: with process-tree supervision unsupported, the decision is refused
+    /// before the dir is made or any subprocess is spawned. A worker result IS supplied, so
+    /// only the gate (not the no-result early exit) can produce the ABORT.
+    #[test]
+    fn llm_decide_refuses_with_zero_spawns_when_supervision_is_unsupported() {
+        let task = Task {
+            dedupe_id: format!("gate{}", std::process::id()),
+            worker_task_id: "w1".into(),
+            prompt: "p".into(),
+            completed: false,
+            line_number: 1,
+        };
+        let result = failed_worker_result();
+        let prefix = format!(
+            "chela-orch-decision-{}-{}",
+            std::process::id(),
+            task.dedupe_id
+        );
+        let made = || {
+            std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                .count()
+        };
+        let before = LLM_SPAWNS.with(std::cell::Cell::get);
+        let d = llm_decide_if(
+            false,
+            Path::new("/nonexistent-chela"),
+            Some(&result),
+            &task,
+            &[],
+        );
+        assert!(matches!(d, Decision::Abort));
+        assert_eq!(LLM_SPAWNS.with(std::cell::Cell::get), before);
+        assert_eq!(made(), 0, "the refusal creates no result dir");
+        // Positive control: the counter sits on the real spawn.
+        #[cfg(unix)]
+        {
+            let _ = llm_decide_if(
+                true,
+                Path::new("/nonexistent-chela"),
+                Some(&result),
+                &task,
+                &[],
+            );
+            assert_eq!(LLM_SPAWNS.with(std::cell::Cell::get), before + 1);
+        }
     }
 }

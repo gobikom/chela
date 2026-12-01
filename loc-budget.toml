@@ -350,7 +350,8 @@
 # 11644 -> 11646 (B40 fix round 1 chela#1129, loc_bump, 2026-11-26): exact +2, doc comments on the shape-only redacted fields. Measured 11644 at the previous head 6023b99, 11646 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11646 -> 11677 (chela#1192 K1 PR-B, loc_bump, 2026-12-01): exact +31, ApiClient::stream_live + Box forwarder, TurnObserver::on_text_delta/on_text_stream_end, the live call in run_turn. Measured 11646 at origin/main 85a0b02, 11677 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11691 -> 11718 (chela#1192 K1 PR-B2, loc_bump, 2026-12-01): exact +27, LiveSink/NoLiveSink/ObserverSink, on_text_discard/on_text_block_end, discard on failed validation. Measured 11718 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 11718
+# 11718 -> 11792 (chela#1178 T4 PR-1b, loc_bump, 2026-12-01): exact +74, the verify command pre-spawn gate run_verify_command_if, a typed refused result (never an interrupt) with its gate and auto-test arms, the unix-only cfg gates on the group helpers, and a spawn counter for the test. Measured 11718 at origin/main d9b7af8, 11792 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 11792
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -938,7 +939,8 @@ chela-hooks = 704
 # Measured 1708. Approved: นุด 2026-10-09 in Claude Code session
 # acbc9219-80f5-4f51-add3-e064f1594f01 (agent-psak), recorded at
 # https://github.com/gobikom/chela/issues/469#issuecomment-6084002207
-chela-orchestrate = 1710
+# 1710 -> 1750 (chela#1178 T4 PR-1b, loc_bump, 2026-12-01): exact +41 over the measured 1709, the llm_decide pre-spawn gate, the unix-only private dir and file helpers that refuse off unix, and a spawn counter for the test. Measured 1709 at origin/main d9b7af8, 1750 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-orchestrate = 1750
 # NEW (chela#440): content-addressable blob store with SQLite metadata.
 # SHA256-keyed blobs, random ref_id, TTL, 2-step GC, degraded mode.
 # Approved: นุด 2026-09-09.
@@ -1830,7 +1832,8 @@ chela = 11308
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 67969
+max = 68106
+# 67969 -> 68106 (chela#1178 T4 PR-1b, loc_bump, 2026-12-01): exact +137, chela-kernel +74 and chela-orchestrate +41 (both raised above) and chela-rpc +22 (the stdio spawn gate, under its own cap 1540). Measured 67969 at origin/main d9b7af8, 68106 at this head via scripts/loc-gate.sh. No cap lowered.
 # 67839 -> 67969 (chela#1178 T4 PR-1a, loc_bump, 2026-12-01): exact +130, chela-transport +84 (raised above) and chela-policy +46 (cfg(unix) gating and the process_tree_supervision_supported check, under its own cap 2780). Measured 67839 at origin/main e4483c9, 67969 at this head via scripts/loc-gate.sh. No cap lowered.
 # 67728 -> 67818 (chela#1192 K1 PR-C, loc_bump, 2026-12-01): exact +90, chela-tools +70 and chela-providers +21 less 1 of counting overlap. Measured 67728 at the PR-B2 head 398891c, 67818 at this head via scripts/loc-gate.sh. No cap lowered.
 # 67818 -> 67839 (chela#1192 K1 PR-C R1 Mediums, loc_bump): chela-tools +18 (boundary at the mapper split, tool index set) and chela-providers +2 (Tracking::discard clears the flag). Measured via scripts/loc-gate.sh. No cap lowered.

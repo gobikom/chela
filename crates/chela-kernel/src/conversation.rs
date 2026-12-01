@@ -1568,6 +1568,10 @@ struct VerifyCommandResult {
     /// torn down) before it could finish — distinct from a timeout or a
     /// non-zero exit.
     cancelled: bool,
+    /// chela#1178 T4: the OS cannot supervise the command's process tree, so it was
+    /// refused before any spawn. Distinct from `cancelled` (an interrupt) and from an
+    /// exit code: a refusal is never an interrupt and never a pass.
+    refused: bool,
     /// chela#675 review r2: honesty markers PREPENDED to the failure preview —
     /// what the output cannot say about itself (lost tail, cap, read error,
     /// surviving leader), mirroring the agent path's
@@ -1577,6 +1581,7 @@ struct VerifyCommandResult {
 
 /// chela#675: signal a process group this process created (the leader was
 /// spawned with `process_group(0)`, so pgid == leader pid).
+#[cfg(unix)]
 fn signal_group(pgid: i32, sig: libc::c_int) {
     // SAFETY: kill(2) on a group this process created; ESRCH means it is gone.
     unsafe {
@@ -1588,6 +1593,7 @@ fn signal_group(pgid: i32, sig: libc::c_int) {
 /// The grace loop may reap the leader before the final SIGKILL; signaling a
 /// recycled pgid would hit an unrelated group, so probe first — the same
 /// order `chela_providers::process_group::terminate` uses.
+#[cfg(unix)]
 fn group_alive(pgid: i32) -> bool {
     // SAFETY: signal-0 probe on a group this process created; ESRCH means gone.
     unsafe { libc::kill(-pgid, 0) == 0 }
@@ -1672,6 +1678,7 @@ const VERIFY_POLL_TICK: std::time::Duration = std::time::Duration::from_millis(1
 /// keeps the partial output even when the pipe stays open past its bound;
 /// past the capture cap the thread stops (and says so) instead of buffering
 /// forever.
+#[cfg(unix)]
 fn spawn_drain<R: std::io::Read + std::os::unix::io::AsRawFd + Send + 'static>(
     pipe: Option<R>,
 ) -> (std::sync::mpsc::Receiver<Vec<u8>>, DrainHandle) {
@@ -1841,6 +1848,7 @@ fn append_passing_caveats(failures: &mut Vec<String>, passing_notes: &[String]) 
 /// chela#675 review: reap the killed child within a bound; `false` means it
 /// did not die in time — the caller reports that via the result's honesty
 /// markers, never by an unbounded wait.
+#[cfg(unix)]
 fn reap_bounded(child: &mut std::process::Child, grace: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + grace;
     while std::time::Instant::now() < deadline {
@@ -1856,10 +1864,65 @@ fn reap_bounded(child: &mut std::process::Child, grace: std::time::Duration) -> 
 /// bypassing tool_executor (intentionally no policy gate, no cache interaction).
 /// Operator-configured commands are kernel-internal, not model-initiated.
 /// 120s timeout matching the bash tool's default — a hung command is killed.
+/// Where the OS cannot supervise the process tree it is refused with zero spawns
+/// (`refused`, see `run_verify_command_if`).
 /// chela#675: the command is its own process group and, when `token` is
 /// installed and cancelled, is torn down like the bash tool's tree
 /// (group SIGTERM → [`TERM_GRACE`] → SIGKILL) instead of running on.
 fn run_verify_command(
+    command: &str,
+    token: Option<&crate::interrupt::CancellationToken>,
+) -> VerifyCommandResult {
+    run_verify_command_if(
+        chela_policy::process_registry::process_tree_supervision_supported(),
+        command,
+        token,
+    )
+}
+
+/// chela#1178 T4: the pre-spawn gate. When the OS cannot supervise the process tree the
+/// command is refused with zero spawns (fail closed), reported as `cancelled` so the
+/// caller stops at the first refused command like it does for an interrupt.
+fn run_verify_command_if(
+    supported: bool,
+    command: &str,
+    token: Option<&crate::interrupt::CancellationToken>,
+) -> VerifyCommandResult {
+    if !supported {
+        return verify_refused();
+    }
+    spawn_verify_command(command, token)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Spawns attempted by `spawn_verify_command` on this thread (pre-spawn gate test).
+    static VERIFY_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn verify_refused() -> VerifyCommandResult {
+    VerifyCommandResult {
+        stdout: String::new(),
+        stderr: "verification command refused: process-tree supervision is unsupported on this OS"
+            .to_string(),
+        return_code: None,
+        timed_out: false,
+        cancelled: false,
+        refused: true,
+        notes: String::new(),
+    }
+}
+
+#[cfg(not(unix))]
+fn spawn_verify_command(
+    _command: &str,
+    _token: Option<&crate::interrupt::CancellationToken>,
+) -> VerifyCommandResult {
+    verify_refused()
+}
+
+#[cfg(unix)]
+fn spawn_verify_command(
     command: &str,
     token: Option<&crate::interrupt::CancellationToken>,
 ) -> VerifyCommandResult {
@@ -1878,6 +1941,8 @@ fn run_verify_command(
         .process_group(0);
     // chela#893: no inherited startup injection, and an empty signal mask.
     chela_policy::child_env::harden_std(&mut cmd);
+    #[cfg(test)]
+    VERIFY_SPAWNS.with(|n| n.set(n.get() + 1));
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -1887,6 +1952,7 @@ fn run_verify_command(
                 return_code: Some(-1),
                 timed_out: false,
                 cancelled: false,
+                refused: false,
                 notes: String::new(),
             };
         }
@@ -1904,6 +1970,7 @@ fn run_verify_command(
                 return_code: Some(-1),
                 timed_out: false,
                 cancelled: true,
+                refused: false,
                 notes: String::new(),
             };
         }
@@ -1962,6 +2029,7 @@ fn run_verify_command(
                     return_code,
                     timed_out: false,
                     cancelled: false,
+                    refused: false,
                     notes: teardown_notes([&stdout_drain.status, &stderr_drain.status], true),
                 };
             }
@@ -1985,6 +2053,7 @@ fn run_verify_command(
                         return_code: None,
                         timed_out: false,
                         cancelled: true,
+                        refused: false,
                         notes,
                     };
                 }
@@ -1999,6 +2068,7 @@ fn run_verify_command(
                         return_code: None,
                         timed_out: true,
                         cancelled: false,
+                        refused: false,
                         notes,
                     };
                 }
@@ -2019,6 +2089,7 @@ fn run_verify_command(
                     return_code: Some(-1),
                     timed_out: false,
                     cancelled: false,
+                    refused: false,
                     notes,
                 };
             }
@@ -3412,7 +3483,15 @@ where
             }
             self.observer.on_verify_command(cmd);
             let result = run_verify_command(cmd, self.interrupt_token.as_ref());
-            if result.cancelled {
+            if result.refused {
+                // chela#1178 T4: refused before spawn. A failed attempt (it counts), never an
+                // interrupt: no turn stopped and retrying `done` cannot make it pass.
+                failures.push(format!(
+                    "verify command REFUSED: `{cmd}`\n{}",
+                    verify_output_body(&result)
+                ));
+                break;
+            } else if result.cancelled {
                 // chela#675: the interrupt tore the command down; the turn
                 // ends Interrupted at the next poll — record why, not a
                 // plain failure.
@@ -6172,12 +6251,18 @@ where
                             return_code: None,
                             timed_out: false,
                             cancelled: true,
+                            refused: false,
                             notes: String::new(),
                         }
                     } else {
                         run_verify_command(test_cmd, self.interrupt_token.as_ref())
                     };
-                    let test_output = if test_result.cancelled {
+                    let test_output = if test_result.refused {
+                        format!(
+                            "\n\n[auto-test: `{test_cmd}` REFUSED]\n{}",
+                            verify_output_body(&test_result)
+                        )
+                    } else if test_result.cancelled {
                         // chela#675 review r3: the honesty markers travel with
                         // the interrupted/timed-out auto-test result too.
                         // chela#675 review r5: captured output is not dropped —
@@ -8923,6 +9008,23 @@ mod tests {
         );
     }
 
+    /// chela#1178 T4: with process-tree supervision unsupported the verification command is
+    /// refused before any spawn (fail closed), reported as refused (never as an interrupt).
+    #[test]
+    fn a_verify_command_is_refused_with_zero_spawns_when_supervision_is_unsupported() {
+        let before = super::VERIFY_SPAWNS.with(std::cell::Cell::get);
+        let result = super::run_verify_command_if(false, "true", None);
+        assert!(result.refused && !result.cancelled && result.return_code.is_none());
+        assert!(result.stderr.contains("refused"));
+        assert_eq!(super::VERIFY_SPAWNS.with(std::cell::Cell::get), before);
+        #[cfg(unix)]
+        {
+            let ran = super::run_verify_command_if(true, "true", None);
+            assert!(!ran.cancelled);
+            assert_eq!(super::VERIFY_SPAWNS.with(std::cell::Cell::get), before + 1);
+        }
+    }
+
     /// chela#1126: a verify command's process group is registered with the forced-exit
     /// sweep while it runs, and unregistered once it has finished.
     #[test]
@@ -9035,6 +9137,7 @@ mod tests {
     /// the partial output says so.
     // chela#1010: off Linux the escapee is a job-control background job (`set -m`: its
     // own process group, as `setsid -f` gives on Linux) and the scan reads `ps`.
+    #[cfg(unix)]
     #[test]
     fn a_setsid_escapee_holding_the_pipe_cannot_hang_the_cancel() {
         use std::time::{Duration, Instant};
@@ -16643,6 +16746,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         /// an escapee-held pipe looked like a plain "interrupted" that took.
         // chela#1010: off Linux the escapee is a job-control background job (`set -m`: its
         // own process group, as `setsid -f` gives on Linux) and the scan reads `ps`.
+        #[cfg(unix)]
         #[test]
         fn a_cancelled_verify_gate_failure_carries_the_honesty_notes() {
             use std::time::{Duration, Instant};
@@ -16745,6 +16849,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         /// chela#675 review r5: the cancelled arm renders a bounded preview of
         /// the output the drains captured before the teardown — an interrupt
         /// must not throw away the only evidence of why the command hung.
+        #[cfg(unix)]
         #[test]
         fn a_cancelled_verify_gate_failure_carries_the_captured_output() {
             use std::time::Duration;
@@ -16881,6 +16986,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 return_code: None,
                 timed_out: false,
                 cancelled: false,
+                refused: false,
                 notes: String::new(),
             };
             result.stdout = "a".repeat(600);
@@ -16911,6 +17017,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         /// bare success that would hide the partial output.
         // chela#1010: off Linux the escapee is a job-control background job (`set -m`: its
         // own process group, as `setsid -f` gives on Linux) and the scan reads `ps`.
+        #[cfg(unix)]
         #[test]
         fn a_passing_verify_gate_with_drain_notes_carries_the_caveat() {
             use std::time::{Duration, Instant};

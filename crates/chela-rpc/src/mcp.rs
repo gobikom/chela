@@ -197,9 +197,37 @@ impl McpClient {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Server spawns attempted on this thread (pre-spawn gate test).
+    static MCP_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl StdioIo {
     /// Spawn the child process and take its piped streams.
     async fn spawn(name: &str, config: &McpServerConfig, command: &str) -> Result<Self, McpError> {
+        Self::spawn_if(
+            chela_policy::process_registry::process_tree_supervision_supported(),
+            name,
+            config,
+            command,
+        )
+        .await
+    }
+
+    /// chela#1178 T4: refuses before the spawn when the OS cannot supervise the process
+    /// tree, so no server runs outside the group tracking that reaps it.
+    async fn spawn_if(
+        supported: bool,
+        name: &str,
+        config: &McpServerConfig,
+        command: &str,
+    ) -> Result<Self, McpError> {
+        if !supported {
+            return Err(McpError::Spawn(format!(
+                "failed to start '{command}': process-tree supervision is unsupported on this OS"
+            )));
+        }
         let mut cmd = Command::new(command);
         cmd.args(&config.args)
             .stdin(Stdio::piped())
@@ -223,6 +251,8 @@ impl StdioIo {
         #[cfg(unix)]
         cmd.process_group(0);
 
+        #[cfg(test)]
+        MCP_SPAWNS.with(|n| n.set(n.get() + 1));
         let mut child = cmd
             .spawn()
             .map_err(|e| McpError::Spawn(format!("failed to start '{command}': {e}")))?;
@@ -862,6 +892,17 @@ def respond(obj):
             timeout_secs,
             verbose: false,
         }
+    }
+
+    /// chela#1178 T4: with process-tree supervision unsupported the server is refused
+    /// before any spawn.
+    #[tokio::test]
+    async fn stdio_spawn_is_refused_with_zero_spawns_when_supervision_is_unsupported() {
+        let config = mock_config(std::path::Path::new("/nonexistent"), None);
+        let before = MCP_SPAWNS.with(std::cell::Cell::get);
+        let err = StdioIo::spawn_if(false, "srv", &config, "python3").await;
+        assert!(matches!(err, Err(McpError::Spawn(_))));
+        assert_eq!(MCP_SPAWNS.with(std::cell::Cell::get), before);
     }
 
     #[tokio::test]

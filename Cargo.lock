@@ -257,6 +257,7 @@ name = "chela-orchestrate"
 version = "1.49.1"
 dependencies = [
  "chela-context",
+ "chela-policy",
  "chela-transport",
  "rusqlite",
  "serde",
