@@ -16,11 +16,19 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock, PoisonError};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use chela_kernel::UserReadRefusal;
@@ -149,6 +157,11 @@ pub struct SessionNote {
 /// identity is its own `fstat`, never a re-open by name. `path` names the file
 /// in a failure note.
 pub(crate) fn record_written(file: &std::fs::File, path: &Path, bytes: &[u8]) {
+    // Off unix no user read can exist (it refuses `read_file.unsupported_os`), so
+    // there is nothing to record and no failure to report.
+    if cfg!(not(unix)) {
+        return;
+    }
     let resolved = crate::user_read::fd_path(file);
     let id = crate::user_read::identity(file).map(|(id, _)| id);
     record(path, resolved, id, bytes);
@@ -288,6 +301,7 @@ fn surfaced(pin: ReadPin, root: &Path) -> ReadPin {
 
 fn note(note: SessionNote) {
     #[cfg(test)]
+    #[cfg(unix)]
     tests::NOTED.with(|n| n.borrow_mut().push(note.clone()));
     NOTES
         .lock()
@@ -374,23 +388,34 @@ fn take_pin(
     let persisted = pin
         .to_text()
         .ok_or_else(|| "unwritable pin".to_string())
-        .and_then(|text| {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(file)
-                .and_then(|mut f| {
-                    let sealed = format!("{text}mac={}\n", mac(&text));
-                    f.write_all(sealed.as_bytes()).and_then(|()| f.sync_all())
-                })
-                .map_err(|e| e.to_string())
-        });
+        .and_then(|text| write_sealed_pin(file, &text, &mac(&text)));
     match persisted {
         Ok(()) => pin,
         Err(e) => ReadPin::Unavailable(format!("cannot persist the read pin: {e}")),
     }
+}
+
+/// Write the sealed pin to `file`, created exclusively with mode 0600.
+#[cfg(unix)]
+fn write_sealed_pin(file: &Path, text: &str, mac: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)
+        .and_then(|mut f| {
+            let sealed = format!("{text}mac={mac}\n");
+            f.write_all(sealed.as_bytes()).and_then(|()| f.sync_all())
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Not unix: there are no file modes to make the pin owner-only, and a weaker
+/// file is not written, so the pin is unavailable (chela#1178, fail closed).
+#[cfg(not(unix))]
+fn write_sealed_pin(_file: &Path, _text: &str, _mac: &str) -> Result<(), String> {
+    Err("owner-only pin files need unix file modes".to_string())
 }
 
 /// The first `git` on `path_var` that is an executable regular file, resolved
@@ -398,6 +423,7 @@ fn take_pin(
 /// this uid could rewrite (itself or any ancestor dir writable) are skipped.
 /// None found: the detail says how many were skipped, and that as root every
 /// path is writable (so the gate cannot pin as root; chela#705).
+#[cfg(unix)]
 fn resolve_git(path_var: &OsStr, root: &Path) -> Result<PathBuf, String> {
     let mut skipped = 0;
     for dir in std::env::split_paths(path_var).filter(|dir| dir.is_absolute()) {
@@ -424,6 +450,7 @@ fn resolve_git(path_var: &OsStr, root: &Path) -> Result<PathBuf, String> {
 
 /// A canonical, executable regular file outside `root` that this uid cannot
 /// rewrite (neither it nor any ancestor dir is writable).
+#[cfg(unix)]
 fn trusted_git(git: &Path, root: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     let Ok(root) = root.canonicalize() else {
@@ -435,10 +462,17 @@ fn trusted_git(git: &Path, root: &Path) -> bool {
         && !git.ancestors().any(writable)
 }
 
+/// Not unix: nothing can be shown unrewritable by this uid, so no git is trusted.
+#[cfg(not(unix))]
+fn trusted_git(_git: &Path, _root: &Path) -> bool {
+    false
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(unix)]
 fn writable(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
     let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -498,6 +532,7 @@ fn not_admitted(requested: &str, why: &str) -> UserReadRefusal {
 fn log(line: &str) {
     let _logged = writeln!(std::io::stderr(), "{line}");
     #[cfg(test)]
+    #[cfg(unix)]
     tests::LOGGED.with(|l| l.borrow_mut().push(line.to_string()));
 }
 
@@ -541,6 +576,7 @@ fn unavailable(detail: &str) -> UserReadRefusal {
 }
 
 /// Kill the process group `process_group(0)` made the child lead.
+#[cfg(unix)]
 fn kill_group(child: &mut std::process::Child) {
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
         // SAFETY: kill(2) on a negative pid signals that process group only.
@@ -555,8 +591,21 @@ fn kill_group(child: &mut std::process::Child) {
     let _reaped = child.wait();
 }
 
+/// Not unix: no git binary can be shown unrewritable by this uid, so none is trusted.
+#[cfg(not(unix))]
+fn resolve_git(_path_var: &OsStr, _root: &Path) -> Result<PathBuf, String> {
+    Err("no trusted git: unix file permissions are needed to vouch for one".to_string())
+}
+
+/// Not unix: refuse before any spawn (no process-group kill can bound git here).
+#[cfg(not(unix))]
+fn run(_cmd: Command, _input: &[u8], _deadline: Instant) -> Result<Run, String> {
+    Err("git is not run on this platform: no process group to bound it".to_string())
+}
+
 /// Run `cmd` with `input` on stdin, bounded by `deadline` end to end (exit AND
 /// both pipes closed, so a grandchild holding a pipe cannot hang the read).
+#[cfg(unix)]
 fn run(mut cmd: Command, input: &[u8], deadline: Instant) -> Result<Run, String> {
     use std::os::unix::process::CommandExt as _;
     // The kernel's environment (provider keys included) never reaches git, and
@@ -783,6 +832,7 @@ fn unborn_or_broken(git: &Path, gitdir: &Path, top: &Path, deadline: Instant) ->
 
 /// The identity of `path` as `fstat` of an fd on it would report it.
 #[cfg(test)]
+#[cfg(unix)]
 pub(crate) fn path_identity(path: &Path) -> std::io::Result<Identity> {
     use std::os::unix::fs::MetadataExt as _;
     let m = std::fs::metadata(path)?;
@@ -1021,8 +1071,11 @@ impl Scratch {
     }
 
     fn fill(root: PathBuf, rules: &[(String, Vec<u8>)], rel: &str) -> std::io::Result<Scratch> {
-        use std::os::unix::fs::DirBuilderExt as _;
-        std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut dir = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+        dir.create(&root)?;
         let scratch = Scratch(root);
         for (dir, body) in rules {
             std::fs::create_dir_all(scratch.0.join(dir))?;
@@ -1048,7 +1101,43 @@ impl Drop for Scratch {
     }
 }
 
+/// chela#1178: the off-unix stubs fail closed. Compile-checked on the
+/// windows-gnu target; it runs once a windows CI target exists.
 #[cfg(test)]
+#[cfg(not(unix))]
+mod non_unix_tests {
+    use super::*;
+
+    #[test]
+    fn the_stubs_refuse() {
+        assert!(resolve_git(OsStr::new(""), Path::new(".")).is_err());
+        assert!(!trusted_git(Path::new("git"), Path::new(".")));
+        assert!(write_sealed_pin(Path::new("pin"), "t", "m").is_err());
+        let cmd = Command::new("git");
+        assert!(run(cmd, b"", Instant::now()).is_err());
+    }
+
+    #[test]
+    fn a_write_records_nothing_and_raises_no_note() {
+        let path = std::env::temp_dir().join(format!("chela-nonunix-w-{}", std::process::id()));
+        let f = std::fs::File::create(&path).expect("create a temp file");
+        record_written(&f, &path, b"x");
+        assert!(!servable(None, &f, b"x"));
+        assert!(WRITTEN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty());
+        assert!(NOTES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty());
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     thread_local! {
         /// The kernel.log lines this test thread wrote (see `super::log`).
@@ -1854,13 +1943,12 @@ mod tests {
     /// the kernel's list cannot drift silently from the ids raised.
     #[test]
     fn every_read_file_refusal_id_is_classified_by_the_kernel() {
-        const NON_BLOCK: [&str; 7] = [
+        const NON_BLOCK: [&str; 6] = [
             "io",
             "not_regular",
             "not_text",
             "path",
             "too_large",
-            "unsupported",
             "secret_path",
         ];
         let sources = [

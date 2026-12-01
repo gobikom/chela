@@ -886,6 +886,7 @@ pub const READ_FILE_BLOCK_IDS: &[&str] = &[
     "read_file.git_object_mismatch",
     "read_file.symlink",
     "read_file.changed",
+    "read_file.unsupported_os",
 ];
 
 /// chela#651 P1c (K3): what a `user_shell` command produced.

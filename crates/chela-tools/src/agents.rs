@@ -907,6 +907,14 @@ mod tests {
     fn agent_tmux_helpers_refuse_before_any_launch_when_unsupported() {
         let launches = || TMUX_LAUNCHES.with(std::cell::Cell::get);
         let before = launches();
+        // A drop guard, so a failed assertion cannot leak the forced state (chela#1216).
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FORCE_UNSUPPORTED.with(|f| f.set(false));
+            }
+        }
+        let _reset = Reset;
         FORCE_UNSUPPORTED.with(|f| f.set(true));
         let send = crate::run_agent_send(
             &serde_json::json!({"target": "peer", "message": "hi"}),
@@ -921,6 +929,11 @@ mod tests {
         assert!(
             list.is_err_and(|e| e == TMUX_REFUSED),
             "list refuses explicitly"
+        );
+        let status = crate::run_agent_status(&serde_json::json!({"target": "peer"}), 4096, None);
+        assert!(
+            status.is_err_and(|e| e == TMUX_REFUSED),
+            "status refuses explicitly, not resolved:false"
         );
         let injected = crate::inject_into_tmux("peer", "hi");
         assert!(

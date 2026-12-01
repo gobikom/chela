@@ -1197,6 +1197,9 @@ fn run_agent_status(
 ) -> Result<RenderedOutput, String> {
     let input: AgentStatusInput =
         serde_json::from_value(input_value.clone()).map_err(|e| e.to_string())?;
+    // chela#1216: a host that cannot supervise tmux refuses explicitly, not as
+    // an `resolved: false` status that reads as "agent not found".
+    agents::tmux_gate()?;
     let target = &input.target;
 
     if !target
@@ -1219,9 +1222,10 @@ fn run_agent_status(
     let idle = session.as_deref().map(agents::tmux_is_idle);
     let command = session.as_deref().and_then(agents::tmux_pane_command);
 
-    // Phase lookup is unconditional — EventLog is keyed by agent_id,
-    // not by live tmux state (review finding: gating on session
-    // silently dropped phase data when tmux was unavailable).
+    // Phase lookup does not depend on the tmux session lookups above: EventLog
+    // is keyed by agent_id. On a host that cannot supervise tmux the whole tool
+    // has already refused (`tmux_gate` at the top), so no phase data is served
+    // there either (chela#1216).
     let last_phase = read_last_phase_from_log(target);
 
     let status = serde_json::json!({

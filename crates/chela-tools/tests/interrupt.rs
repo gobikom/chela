@@ -609,7 +609,6 @@ fn codex_absent_or_empty_usage_is_usage_missing_and_openai_pin() {
 /// A fake `claude` for the `agent/` counting tests (after the QA probe's `sdk-fixture`):
 /// `INIT` answers the initialize request and `TURN` the user message, as shell commands.
 fn fake_claude(dir: &std::path::Path, name: &str, init: &str, turn: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let script = r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
@@ -622,9 +621,19 @@ done
     .replace("TURN", turn);
     let fake = dir.join(name);
     std::fs::write(&fake, script).expect("fake claude");
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    make_executable(&fake);
     fake
 }
+
+/// chmod 755 on unix; elsewhere a no-op (the fake is a `/bin/sh` script that only runs on unix).
+#[cfg(unix)]
+fn make_executable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &std::path::Path) {}
 
 const INIT_OK: &str = r#"echo '{"type":"control_response","success":true}'"#;
 
@@ -1213,7 +1222,6 @@ fn reply_that_arrives_during_a_cancelled_sleep_is_reported_interrupted_not_deliv
 /// tear the whole group down (SIGTERM → 5 s → SIGKILL → reap) within 6 s.
 #[test]
 fn interrupt_tears_down_the_agent_subprocess_group_within_6s() {
-    use std::os::unix::fs::PermissionsExt;
     let (_lock, token) = session_token();
     let dir = std::env::temp_dir().join(format!("chela-int-agent-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
@@ -1224,7 +1232,7 @@ fn interrupt_tears_down_the_agent_subprocess_group_within_6s() {
         format!("#!/bin/sh\ntrap '' TERM\n{marker} &\nwhile :; do sleep 1; done\n"),
     )
     .expect("fake claude");
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    make_executable(&fake);
     let previous_bin = std::env::var_os("CLAUDE_BIN");
     std::env::set_var("CLAUDE_BIN", &fake);
 

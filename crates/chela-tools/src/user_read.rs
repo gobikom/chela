@@ -3,21 +3,30 @@
 //! (the requested path, then the path the opened fd resolves to), read whole,
 //! scanned for secrets, and returned only if it did not change meanwhile.
 
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 use chela_kernel::{UserFileRead, UserReadRefusal};
 
-use crate::user_read_gate::{admit, Gate, Identity};
+use crate::user_read_gate::Gate;
+#[cfg(unix)]
+use crate::user_read_gate::{admit, Identity};
 
 /// The ceiling on a user read (a request's `max_bytes` can only lower it).
 pub const USER_READ_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Where a test may act between the steps (production passes a no-op).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum Stage {
     /// The final component is open; its path is not yet resolved.
     Opened,
@@ -34,6 +43,7 @@ fn refuse(rule: &str, reason: impl Into<String>) -> UserReadRefusal {
 
 /// The requested path as components under `root`, lexically: absolute paths
 /// must lie under `root`, and `..` may not climb out of it.
+#[cfg(unix)]
 fn lexical(root: &Path, requested: &str) -> Result<Vec<PathBuf>, UserReadRefusal> {
     let path = Path::new(requested);
     let relative = if path.is_absolute() {
@@ -62,6 +72,7 @@ fn lexical(root: &Path, requested: &str) -> Result<Vec<PathBuf>, UserReadRefusal
     Ok(parts)
 }
 
+#[cfg(unix)]
 pub(crate) fn open_at(
     dir: Option<&OwnedFd>,
     name: &Path,
@@ -81,6 +92,7 @@ pub(crate) fn open_at(
 
 /// `(st_dev, st_ino, st_ctime ns, st_size)` and whether it is a regular file.
 /// ctime, not mtime: a same-uid process can set mtime, not ctime.
+#[cfg(unix)]
 pub(crate) fn identity(fd: &impl AsRawFd) -> std::io::Result<(Identity, bool)> {
     // SAFETY: an all-zero `stat` is a valid value for fstat to overwrite.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -134,7 +146,7 @@ pub(crate) fn fd_path(fd: &impl AsRawFd) -> std::io::Result<PathBuf> {
 
 /// Elsewhere there is no equivalent wired in: every caller treats an error as
 /// a refusal, so a user read fails closed.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub(crate) fn fd_path(_fd: &impl AsRawFd) -> std::io::Result<PathBuf> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -146,6 +158,7 @@ pub(crate) fn fd_path(_fd: &impl AsRawFd) -> std::io::Result<PathBuf> {
 /// a path (it runs on the requested path before anything is opened, then on
 /// the path the opened fd resolves to); `has_secret` is the #491 content scan;
 /// `gate` is the N2 = B tracked-or-session-written gate on the opened object.
+#[cfg(unix)]
 pub(crate) fn read_user_file(
     root: &Path,
     requested: &str,
@@ -256,7 +269,84 @@ pub(crate) fn read_user_file(
     })
 }
 
+/// chela#1178: this host has no no-follow dirfd walk, no `fstat` identity and no
+/// `fd -> path` resolution, so a user read refuses before anything is opened.
+#[cfg(not(unix))]
+const NO_USER_READ: &str = "read_file is not supported on this platform (it needs a no-follow \
+                             dirfd walk, which only unix hosts have)";
+
+#[cfg(not(unix))]
+pub(crate) fn read_user_file(
+    _root: &Path,
+    _requested: &str,
+    _max_bytes: Option<u64>,
+    _check: &mut dyn FnMut(&Path) -> Result<(), UserReadRefusal>,
+    _has_secret: &dyn Fn(&str) -> bool,
+    _gate: &Gate<'_>,
+    _seam: &mut dyn FnMut(Stage, &Path),
+) -> Result<UserFileRead, UserReadRefusal> {
+    Err(refuse("unsupported_os", NO_USER_READ))
+}
+
+/// Not unix: there is no open-file identity, so the gate cannot key on one.
+#[cfg(not(unix))]
+pub(crate) fn identity(
+    _file: &std::fs::File,
+) -> std::io::Result<(crate::user_read_gate::Identity, bool)> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        NO_USER_READ,
+    ))
+}
+
+/// Not unix: no equivalent is wired in, so every caller refuses.
+#[cfg(not(unix))]
+pub(crate) fn fd_path(_file: &std::fs::File) -> std::io::Result<PathBuf> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        NO_USER_READ,
+    ))
+}
+
+/// chela#1178: off unix the user read refuses before anything is opened, with
+/// its own block id (not the transient `io` one). Compile-checked on the
+/// windows-gnu target; it runs once a windows CI target exists.
 #[cfg(test)]
+#[cfg(not(unix))]
+mod non_unix_tests {
+    use crate::user_read_gate::{Gate, ReadPin};
+
+    #[test]
+    fn the_stubs_refuse_with_the_unsupported_os_block_id() {
+        let gate = Gate {
+            pin: &ReadPin::NotARepo,
+            written: &|_| None,
+        };
+        let r = super::read_user_file(
+            std::path::Path::new("."),
+            "a.txt",
+            None,
+            &mut |_| Ok(()),
+            &|_| false,
+            &gate,
+            &mut |_, _| {},
+        );
+        let refusal = r.expect_err("a user read must refuse off unix");
+        assert_eq!(refusal.policy_id, "read_file.unsupported_os");
+        assert!(chela_kernel::READ_FILE_BLOCK_IDS.contains(&refusal.policy_id.as_str()));
+        // A real file (a directory cannot be opened on windows), so these
+        // asserts always run.
+        let path = std::env::temp_dir().join(format!("chela-nonunix-{}", std::process::id()));
+        let f = std::fs::File::create(&path).expect("create a temp file");
+        assert!(super::identity(&f).is_err());
+        assert!(super::fd_path(&f).is_err());
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::{read_user_file, Stage, USER_READ_MAX_BYTES};
     use crate::user_read_gate::{path_identity, Gate, ReadPin, Written};

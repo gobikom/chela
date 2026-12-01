@@ -5,6 +5,9 @@
 //!
 //! Its own test binary: the session token is process-wide and first-install-wins.
 
+// The fake subagent is a `/bin/sh` script: unix only (chela#1178 T4).
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
