@@ -666,7 +666,11 @@ chela-kernel = 11825
 # 15875 -> 15916 (chela#1178 T4 PR-2 R1 fix, loc_bump, 2026-12-01): exact +41, the R1 findings fixed in one commit: the named sysctl allow list and read denies in the profiles, the confine-tagged leak lines and their refusal arm, the probe wait bound, the seam hook, the root and resolve refusals, the macOS gate reason. Measured 15875 at head 8d06f60, 15916 at this head via scripts/loc-gate.sh. No cap lowered.
 # 15916 -> 15944 (chela#1178 T4 PR-2b, loc_bump, 2026-12-01): exact +28, the macOS reason helpers off_linux_unconfined_reason and isolation_unavailable_reason with the not-requested constant, plus the probe-dir stderr write that cannot panic. Measured 15646 at origin/main 596d3bc2, 15944 at this head via scripts/loc-gate.sh. No cap lowered.
 # 15944 -> 15961 (chela#1178 T4 PR-2b R1 fix, loc_bump, 2026-12-02): exact +17, the confinement remedy helper that drops the user namespaces hint on macOS and the probe dir cleanup message that names the path. Measured 15646 at origin/main 596d3bc2, 15961 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 15961
+# 15961 -> 15968 (chela#1178 T4 PR-3, loc_bump, 2026-12-02): exact +7, the Windows suspended-spawn gate and creation flag in bash.rs and the job-wide kill in kill_process_group. Measured 15961 at origin/main 210009ce, 15968 at this head via scripts/loc-gate.sh. No cap lowered.
+# 15968 -> 15994 (chela#1178 T4 PR-3 R1 fix, loc_bump, 2026-12-02): exactly +26, the refused-spawn kill failure told in the refusal, kill_process_group returning whether the tree ended with the close-job fallback, and reap_within reporting a failed tree kill instead of a clean one. Measured 15968 at the PR head 74428f0, 15994 at this head via scripts/loc-gate.sh. No cap lowered.
+# 15994 -> 16004 (chela#1178 T4 PR-3b Medium fix, loc_bump, 2026-12-02): exactly +10, the refusal_error helper that names a refused child that may still exist whenever the bounded reap timed out (it was silent when start_kill had succeeded), replacing the inline check in the refusal arm. Measured 15994 at the replaced head a5bda57, 16004 at this head via scripts/loc-gate.sh. No cap lowered.
+# 16004 -> 16032 (chela#1178 T4 PR-3b R1 fix, loc_bump, 2026-12-02): exactly +28, the refusal arm counting only a completed wait as a reap (wait error told), and the capture loop's two tree kills carried as tree_kill_failed into a note and reap_failed instead of being dropped. Measured 16004 at the PR head 90b59e0, 16032 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 16032
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -828,7 +832,9 @@ chela-tools = 15961
 # 9887 -> 9931 (chela#1192 K1 PR-B2, loc_bump, 2026-12-01): exact +44, LiveSink replaces live_discarded: Tracking wrapper, text-block boundary in stream_with. Measured 9931 at this head via scripts/loc-gate.sh. No cap lowered.
 # 9931 -> 9954 (chela#1192 K1 PR-C, loc_bump, 2026-12-01): exact +23, OpenAIClient::stream_chat_with, retract_live in try_active (#1201 item 3), dead Codex boundary arm removed (#1201 item 1) (+21) and Tracking::discard clears the flag (+2, R1 Medium). Measured 9931 at the PR-B2 head 398891c, 9954 at this head via scripts/loc-gate.sh. No cap lowered.
 # 9954 -> 10136 (chela#1178 T4 PR-1c, loc_bump, 2026-12-01): exact +182, the spawn_claude pre-spawn gate with its test counter and test, the cfg unix splits of process_group and the non-unix terminate stub, and the unix-only gating of credential and fixture code. Measured 9954 at origin/main 315dc62, 10136 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-providers = 10136
+# 10136 -> 10162 (chela#1178 T4 PR-3, loc_bump, 2026-12-02): exact +26, the Windows terminate in process_group that ends the whole job and reaps the leader, and the non-unix stub narrowed to other OSes. Measured 10136 at origin/main 210009ce, 10162 at this head via scripts/loc-gate.sh. No cap lowered.
+# 10162 -> 10172 (chela#1178 T4 PR-3 R1 fix, loc_bump, 2026-12-02): exactly +10, the Windows terminate falling back to closing the job when TerminateJobObject fails and its error text saying whether the job was terminated. Measured 10162 at the PR head 74428f0, 10172 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-providers = 10172
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1849,7 +1855,11 @@ chela = 11392
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 69213
+max = 69621
+# 69577 -> 69593 (chela#1178 T4 PR-3b Medium fix, loc_bump, 2026-12-02): exactly +16, the chela-tools +10 raise above plus +6 in chela-policy (confine terminates the child before the job handle is dropped, via an attach helper), which stays under its own cap. Measured 69577 at the replaced head a5bda57, 69593 at this head via scripts/loc-gate.sh. No cap lowered.
+# 69593 -> 69621 (chela#1178 T4 PR-3b R1 fix, loc_bump, 2026-12-02): exactly +28, all of it the chela-tools raise above. Measured 69593 at the PR head 90b59e0, 69621 at this head via scripts/loc-gate.sh. No cap lowered.
+# 69498 -> 69577 (chela#1178 T4 PR-3 R1 fix, loc_bump, 2026-12-02): exactly +79, the chela-tools +26 and chela-providers +10 raises above plus +43 in chela-policy (the kill failure told in the refusal, close_tree, thread-enumeration errors, CloseHandle logging), which stays under its own cap. Measured 69498 at the PR head 74428f0, 69577 at this head via scripts/loc-gate.sh. No cap lowered.
+# 69213 -> 69498 (chela#1178 T4 PR-3, loc_bump, 2026-12-02): exact +285, the chela-providers +26 and chela-tools +7 raises above plus +252 in chela-policy (windows_job.rs and the registry wiring), which stays under its own cap. Measured 69213 at origin/main 210009ce, 69498 at this head via scripts/loc-gate.sh. No cap lowered.
 # 69196 -> 69213 (chela#1178 T4 PR-2b R1 fix, loc_bump, 2026-12-02): exactly the chela-tools +17 raise above. Measured 68898 at origin/main 596d3bc2, 69213 at this head via scripts/loc-gate.sh. No cap lowered.
 # 69168 -> 69196 (chela#1178 T4 PR-2b, loc_bump, 2026-12-01): exactly the chela-tools +28 raise above. Measured 68898 at origin/main 596d3bc2, 69196 at this head via scripts/loc-gate.sh. No cap lowered.
 # 68898 -> 69127 (chela#1178 T4 PR-2, loc_bump, 2026-12-01): exact +229, the chela-tools +229 row above. Measured 68898 at origin/main 596d3bc, 69127 at this head via scripts/loc-gate.sh. No cap lowered.

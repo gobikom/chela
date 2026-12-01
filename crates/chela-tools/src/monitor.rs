@@ -1786,6 +1786,18 @@ mod tests {
         }
     }
 
+    /// chela#1178 T4 PR-3: `monitor_start` is NOT converted to the suspended job spawn (its
+    /// pipe reader is unix-only), so on Windows the real gate still refuses it, zero spawns.
+    #[cfg(windows)]
+    #[test]
+    fn start_stays_refused_on_windows() {
+        let mut sup = MonitorSupervisor::new();
+        let before = MONITOR_SPAWNS.with(std::cell::Cell::get);
+        let refused = sup.start(&start_input("echo hi", 5), None);
+        assert!(refused.is_err_and(|e| e.contains("unsupported")));
+        assert_eq!(MONITOR_SPAWNS.with(std::cell::Cell::get), before);
+    }
+
     #[test]
     fn ac1_start_returns_8char_hex_and_check_sees_output() {
         let mut sup = MonitorSupervisor::new();

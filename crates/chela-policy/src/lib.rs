@@ -8,6 +8,10 @@
 
 pub mod child_env;
 
+// chela#1178 T4 PR-3: the Windows job object behind `process_registry`.
+#[cfg(windows)]
+pub mod windows_job;
+
 // Inline rather than its own file so no vendor MANIFEST row is needed (chela#1126).
 pub mod process_registry {
     //! chela#651 P1a-int: the registry of live process groups, so a second terminal signal
@@ -26,11 +30,16 @@ pub mod process_registry {
     /// (and is killed by it) or sees the flag (and is killed by its own registration).
     struct Registry {
         groups: Vec<i32>,
+        /// Windows: the job handle of each group (chela#1178 T4 PR-3), by leader pid.
+        #[cfg(windows)]
+        jobs: Vec<(i32, usize)>,
         shutting_down: bool,
     }
 
     static LIVE: Mutex<Registry> = Mutex::new(Registry {
         groups: Vec::new(),
+        #[cfg(windows)]
+        jobs: Vec::new(),
         shutting_down: false,
     });
 
@@ -56,6 +65,21 @@ pub mod process_registry {
     pub const fn process_tree_supervision_supported() -> bool {
         cfg!(unix)
     }
+
+    /// As [`process_tree_supervision_supported`], for the spawn sites that ALSO create the
+    /// child suspended on Windows (`creation_flags(CREATE_SUSPENDED)`): only `bash` today
+    /// (chela#1178 T4 PR-3); `monitor_start` joins once its pipe reader is ported. `register`
+    /// then puts the child in a kill-on-close job before it runs. A site that does not create
+    /// it suspended must keep using the unix-only check above, or its child would run
+    /// outside the job.
+    #[must_use]
+    pub const fn process_tree_supervision_supported_suspended() -> bool {
+        cfg!(any(unix, windows))
+    }
+
+    /// `CREATE_SUSPENDED` for a Windows spawn site's `creation_flags`.
+    #[cfg(windows)]
+    pub const CREATE_SUSPENDED: u32 = crate::windows_job::CREATE_SUSPENDED;
 
     /// The error a spawn site returns once shutdown has begun.
     #[must_use]
@@ -127,10 +151,48 @@ pub mod process_registry {
             Ok(Self { pgid })
         }
 
-        /// Off unix there is no process-group supervision, so a group can never be tracked:
-        /// refuse (fail closed, chela#1178 T4 B15) instead of running a tree nothing can kill.
-        /// `false`: nothing was killed here, so the caller must not block on the leader.
-        #[cfg(not(unix))]
+        /// Windows: the child was created `CREATE_SUSPENDED`; it is put in a kill-on-close job
+        /// and resumed only then (chela#1178 T4 PR-3). Any failure ends the child and refuses.
+        #[cfg(windows)]
+        fn register(leader_pid: u32) -> Result<Self, (io::Error, bool)> {
+            let pgid = leader_pid as i32;
+            let mut registry = live();
+            if registry.shutting_down {
+                let killed = crate::windows_job::kill_pid(leader_pid);
+                let error = if killed {
+                    shutdown_refusal()
+                } else {
+                    io::Error::other(format!(
+                        "{}; TerminateProcess of the refused child failed, it may still exist",
+                        shutdown_refusal()
+                    ))
+                };
+                return Err((error, killed));
+            }
+            match crate::windows_job::confine(leader_pid) {
+                Ok(job) => {
+                    registry.groups.push(pgid);
+                    registry.jobs.push((pgid, job));
+                    Ok(Self { pgid })
+                }
+                Err((why, killed)) => Err((
+                    io::Error::other(if killed {
+                        format!("process-tree supervision failed, the child was refused: {why}")
+                    } else {
+                        format!(
+                            "process-tree supervision failed, the child was refused: {why}; \
+                             it could not be terminated and may still exist"
+                        )
+                    }),
+                    killed,
+                )),
+            }
+        }
+
+        /// Other non-unix OSes have no process-group supervision, so a group can never be
+        /// tracked: refuse (fail closed, chela#1178 T4 B15) instead of running a tree nothing
+        /// can kill. `false`: nothing was killed here, so the caller must not block on the leader.
+        #[cfg(all(not(unix), not(windows)))]
         fn register(_leader_pid: u32) -> Result<Self, (io::Error, bool)> {
             Err((
                 io::Error::new(
@@ -144,7 +206,16 @@ pub mod process_registry {
 
     impl Drop for TrackedGroup {
         fn drop(&mut self) {
-            live().groups.retain(|pgid| *pgid != self.pgid);
+            let mut registry = live();
+            registry.groups.retain(|pgid| *pgid != self.pgid);
+            // Windows: closing the job ends any member still alive (KILL_ON_JOB_CLOSE).
+            #[cfg(windows)]
+            registry.jobs.retain(|(pgid, job)| {
+                if *pgid == self.pgid {
+                    crate::windows_job::close_job(*job);
+                }
+                *pgid != self.pgid
+            });
         }
     }
 
@@ -226,13 +297,48 @@ pub mod process_registry {
         unsafe { libc::kill(-pgid, signal) == 0 }
     }
 
+    /// Windows: ends the whole job of the tracked leader `pid` (timeout, byte cap, interrupt).
+    /// False when `pid` has no job or the termination failed.
+    #[cfg(windows)]
+    pub fn terminate_tree(pid: u32) -> bool {
+        let registry = live();
+        registry
+            .jobs
+            .iter()
+            .find(|(pgid, _)| *pgid == pid as i32)
+            .is_some_and(|(_, job)| crate::windows_job::terminate_job(*job))
+    }
+
+    /// Windows fallback when [`terminate_tree`] failed: closes the job of `pid`, which ends
+    /// every member still alive (`KILL_ON_JOB_CLOSE`). False when `pid` has no job.
+    #[cfg(windows)]
+    pub fn close_tree(pid: u32) -> bool {
+        let mut registry = live();
+        let before = registry.jobs.len();
+        registry.jobs.retain(|(pgid, job)| {
+            if *pgid == pid as i32 {
+                crate::windows_job::close_job(*job);
+            }
+            *pgid != pid as i32
+        });
+        registry.jobs.len() != before
+    }
+
     /// SIGKILL every live tracked group — the last act before the process exits, so no
     /// tree outlives it. Marks the shutdown in the same critical section: every later
     /// registration is refused (chela#1010).
     pub fn kill_all() {
         let mut registry = live();
         registry.shutting_down = true;
-        // Off unix `register` never tracks a group, so there is nothing to sweep.
+        // Other non-unix OSes: `register` never tracks a group, so there is nothing to sweep.
+        // Windows: a failed termination is only logged here; the backstop is process exit,
+        // which closes every job handle and so ends the members (`KILL_ON_JOB_CLOSE`).
+        #[cfg(windows)]
+        for (pgid, job) in &registry.jobs {
+            if !crate::windows_job::terminate_job(*job) {
+                eprintln!("[chela] exit sweep, job {pgid}: TerminateJobObject failed");
+            }
+        }
         #[cfg(unix)]
         for pgid in &registry.groups {
             if let Some(why) = kill_failure(signal(*pgid, libc::SIGKILL), last_errno()) {

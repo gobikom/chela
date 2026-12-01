@@ -77,12 +77,49 @@ pub async fn terminate(
     }
 }
 
-/// chela#1178 T4: off unix no group is ever tracked (the gated spawn sites refuse first), so
-/// there is nothing to tear down; the stub reports that instead of pretending to signal.
+/// chela#1178 T4 PR-3, Windows: end the whole job (there is no SIGTERM grace for a job
+/// object), then reap the leader within [`REAP_GRACE`].
+///
+/// # Errors
+/// The job could not be terminated, or the leader was not reaped, so a process may exist.
+#[cfg(windows)]
+pub async fn terminate(
+    child: &mut tokio::process::Child,
+    group: &TrackedGroup,
+) -> io::Result<ExitStatus> {
+    let pid = group.pgid() as u32;
+    let mut ended = chela_policy::process_registry::terminate_tree(pid);
+    if !ended {
+        // Fallback: closing the job ends its members (KILL_ON_JOB_CLOSE).
+        ended = chela_policy::process_registry::close_tree(pid);
+    }
+    match tokio::time::timeout(REAP_GRACE, child.wait()).await {
+        Ok(status) if ended => status,
+        Ok(status) => status.and_then(|_| {
+            Err(io::Error::other(
+                "TerminateJobObject failed; a process may still exist",
+            ))
+        }),
+        Err(_) => Err(io::Error::other(format!(
+            "job {} {} but its leader was not reaped within {} ms",
+            group.pgid(),
+            if ended {
+                "was terminated"
+            } else {
+                "could not be terminated"
+            },
+            REAP_GRACE.as_millis()
+        ))),
+    }
+}
+
+/// chela#1178 T4: off unix and Windows no group is ever tracked (the gated spawn sites
+/// refuse first), so there is nothing to tear down; the stub reports that instead of
+/// pretending to signal.
 ///
 /// # Errors
 /// Always: process-tree supervision is unsupported on this OS.
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 pub async fn terminate(
     _child: &mut tokio::process::Child,
     _group: &TrackedGroup,

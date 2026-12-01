@@ -15,3 +15,13 @@ serde_json = { workspace = true }
 # chela#1178 T4: libc is unix-only; the code that uses it is `cfg(unix)` too.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+# chela#1178 T4 PR-3: the Windows job object. Version already in the tree (tokio, mio, ...).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

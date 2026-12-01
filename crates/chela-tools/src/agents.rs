@@ -993,8 +993,12 @@ mod tests {
                 .split("\n#[cfg(test)]\nmod tests {")
                 .next()
                 .unwrap_or(src);
+            // bash.rs uses the `_suspended` variant (it creates the child suspended on
+            // Windows, chela#1178 T4 PR-3); every other wrapper uses the unix-only check.
             assert!(
-                prod.contains("process_tree_supervision_supported()"),
+                prod.contains("process_tree_supervision_supported()")
+                    || (name == "bash.rs"
+                        && prod.contains("process_tree_supervision_supported_suspended()")),
                 "{name}: no wrapper calls the support check"
             );
         }
