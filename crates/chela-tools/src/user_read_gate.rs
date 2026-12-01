@@ -152,16 +152,17 @@ pub struct SessionNote {
     pub errno: i32,
 }
 
+/// Off unix no user read can exist (it refuses `read_file.unsupported_os`), so there is
+/// nothing to record and no failure to report (chela#1221).
+#[cfg(not(unix))]
+pub(crate) fn record_written(_file: &std::fs::File, _path: &Path, _bytes: &[u8]) {}
+
 /// Record what Edit/Write just wrote through `file`, BEFORE it is closed: the
 /// key is the path that fd resolves to (as a user read resolves it) and the
 /// identity is its own `fstat`, never a re-open by name. `path` names the file
 /// in a failure note.
+#[cfg(unix)]
 pub(crate) fn record_written(file: &std::fs::File, path: &Path, bytes: &[u8]) {
-    // Off unix no user read can exist (it refuses `read_file.unsupported_os`), so
-    // there is nothing to record and no failure to report.
-    if cfg!(not(unix)) {
-        return;
-    }
     let resolved = crate::user_read::fd_path(file);
     let id = crate::user_read::identity(file).map(|(id, _)| id);
     record(path, resolved, id, bytes);

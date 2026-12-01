@@ -2429,6 +2429,12 @@ impl ToolExecutor for ChelaToolExecutor {
         max_bytes: Option<u64>,
         check: &mut dyn FnMut(&std::path::Path) -> Result<(), chela_kernel::UserReadRefusal>,
     ) -> Result<chela_kernel::UserFileRead, chela_kernel::UserReadRefusal> {
+        // chela#1221: off unix the refusal comes first, so a missing redactor or an
+        // unreadable cwd cannot report a different id before the stub is reached.
+        #[cfg(not(unix))]
+        {
+            return Err(user_read::unsupported_os());
+        }
         let root = std::env::current_dir().map_err(|e| chela_kernel::UserReadRefusal {
             policy_id: "read_file.io".to_string(),
             reason: format!("cannot resolve the session root: {e}"),

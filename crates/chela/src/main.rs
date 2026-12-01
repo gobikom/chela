@@ -4827,6 +4827,18 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                 Ok(ctx) => {
                     // HEAD check (AC-J): verify worktree matches the handoff SHA.
                     if let Some(ref expected_sha) = ctx.handoff_commit_sha {
+                        // chela#1214: no git spawn where the OS cannot supervise it; the
+                        // check is refused, not skipped.
+                        if let Err(e) =
+                            chela_orchestrate::continue_session::require_head_check_supported(
+                                chela_policy::process_registry::process_tree_supervision_supported(
+                                ),
+                                expected_sha,
+                            )
+                        {
+                            eprintln!("[chela] ERROR: --continue {prior_id}: {e} — aborting");
+                            return ExitCode::PolicyBlock;
+                        }
                         let cwd_str = std::env::current_dir()
                             .map(|p| p.to_string_lossy().into_owned())
                             .unwrap_or_default();

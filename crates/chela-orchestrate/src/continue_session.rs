@@ -28,6 +28,9 @@ pub enum ContinueError {
     NotFound(String),
     /// The working directory's HEAD does not match the handoff commit SHA.
     HeadMismatch { expected: String, actual: String },
+    /// The HEAD check cannot run on this OS (no supervised git), so the handoff commit
+    /// cannot be verified. A refusal, never a silent skip (chela#1214).
+    HeadUnverifiable { expected: String },
     /// Chain depth would exceed the configured maximum.
     DepthExceeded { current_depth: u32, max_depth: u32 },
     /// A store error occurred.
@@ -44,6 +47,11 @@ impl fmt::Display for ContinueError {
                     "git HEAD mismatch: handoff recorded {expected}, cwd is at {actual}"
                 )
             }
+            Self::HeadUnverifiable { expected } => write!(
+                f,
+                "cannot verify the git HEAD against handoff commit {expected}: \
+                 process-tree supervision is unsupported on this OS"
+            ),
             Self::DepthExceeded {
                 current_depth,
                 max_depth,
@@ -86,20 +94,12 @@ pub fn seed_from_prior(
 
     // Verify git HEAD matches the handoff commit SHA (when present).
     if let Some(ref expected_sha) = ctx.handoff_commit_sha {
+        require_head_check_supported(
+            chela_policy::process_registry::process_tree_supervision_supported(),
+            expected_sha,
+        )?;
         let cwd_path = std::path::Path::new(cwd);
-        let actual_head = chela_context::repo_top_level(cwd_path)
-            .and_then(|top| {
-                let output = chela_context::hardened_git(&top)
-                    .args(["rev-parse", "HEAD"])
-                    .current_dir(cwd_path)
-                    .output()
-                    .ok()?;
-                output
-                    .status
-                    .success()
-                    .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
-            })
-            .unwrap_or_default();
+        let actual_head = git_head(true, cwd_path);
 
         if !actual_head.is_empty()
             && !actual_head.starts_with(expected_sha)
@@ -168,4 +168,85 @@ pub fn seed_from_prior(
         session_id,
         owner_token,
     })
+}
+
+/// chela#1178 T4 (chela#1214): the HEAD check needs a supervised git. Where the OS cannot
+/// supervise the process tree it is refused, visibly, because skipping it would resume a
+/// continuation against a different commit than the handoff recorded. Both continue entry
+/// points (`seed_from_prior` and the one-shot `--continue` path in the binary) call this
+/// before any git spawn. `supported` is a parameter so a test can drive the refusal on Linux.
+pub fn require_head_check_supported(
+    supported: bool,
+    expected_sha: &str,
+) -> Result<(), ContinueError> {
+    if supported {
+        Ok(())
+    } else {
+        Err(ContinueError::HeadUnverifiable {
+            expected: expected_sha.to_string(),
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// git spawns attempted on this thread (pre-spawn gate test).
+    static GIT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// chela#1178 T4: the pre-spawn gate (chela#1214), a second layer behind
+/// `require_head_check_supported`. Where the OS cannot supervise the process tree git is
+/// not spawned and the head is "unknown".
+fn git_head(supported: bool, cwd_path: &std::path::Path) -> String {
+    if !supported {
+        return String::new();
+    }
+    #[cfg(test)]
+    GIT_SPAWNS.with(|n| n.set(n.get() + 1));
+    chela_context::repo_top_level(cwd_path)
+        .and_then(|top| {
+            let output = chela_context::hardened_git(&top)
+                .args(["rev-parse", "HEAD"])
+                .current_dir(cwd_path)
+                .output()
+                .ok()?;
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    /// chela#1214: an unsupported OS spawns no git; the positive control shows the
+    /// counter moves when supported.
+    #[test]
+    fn git_head_refuses_before_spawn_when_unsupported() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let before = GIT_SPAWNS.with(std::cell::Cell::get);
+        assert_eq!(git_head(false, &cwd), "");
+        assert_eq!(GIT_SPAWNS.with(std::cell::Cell::get), before);
+        let _ = git_head(true, &cwd);
+        assert!(GIT_SPAWNS.with(std::cell::Cell::get) > before);
+    }
+
+    /// chela#1214: an unverifiable head is refused with a message, not skipped; a
+    /// supported OS passes (positive control).
+    #[test]
+    fn head_check_is_refused_when_unsupported() {
+        let refused = require_head_check_supported(false, "abc123");
+        assert!(matches!(
+            refused,
+            Err(ContinueError::HeadUnverifiable { ref expected }) if expected == "abc123"
+        ));
+        assert!(refused
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported on this OS"));
+        assert!(require_head_check_supported(true, "abc123").is_ok());
+    }
 }

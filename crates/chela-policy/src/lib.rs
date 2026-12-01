@@ -48,10 +48,10 @@ pub mod process_registry {
     /// Whether this OS can supervise a spawned process tree (unix only). Callers MUST check
     /// this before spawn; `register` refuses after spawn, too late (chela#1178 T4). Gated
     /// before spawn: the provider `claude` spawns, the bash, monitor, subagent and sandbox
-    /// probe spawns, the agent tmux helpers, the kernel verify command, the rpc MCP server
-    /// and the orchestrate workers. Not gated here: kernel callback tmux, fixed-argv host
-    /// helpers (git, browser opener), operator hooks, and user_read (PR-1c2); `register`
-    /// stays a backstop.
+    /// probe spawns, the agent tmux helpers, the kernel verify command and callback tmux,
+    /// the rpc MCP server, the orchestrate workers and the continue-session git call. Not
+    /// gated here: the other fixed-argv host helpers (git, browser opener), operator hooks,
+    /// and user_read (it refuses on its own); `register` stays a backstop.
     #[must_use]
     pub const fn process_tree_supervision_supported() -> bool {
         cfg!(unix)

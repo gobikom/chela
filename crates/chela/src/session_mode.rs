@@ -1324,6 +1324,22 @@ fn read_pid(dir: &Path) -> Result<u32, String> {
 /// a JSON object with a `seq` (the spool is serde output, so control bytes are
 /// escaped; anything else is skipped, never forwarded to the terminal).
 fn replay_and_follow(dir: &Path, from_seq: Option<u64>) -> Result<(), String> {
+    replay_and_follow_if(
+        chela_policy::process_registry::process_tree_supervision_supported(),
+        dir,
+        from_seq,
+    )
+}
+
+/// chela#1211: off unix `pid_alive` is false for every pid, which the loop below would
+/// read as "the session has ended". The follow entry refuses first instead; `supported`
+/// is a parameter so a test can drive the refusal on Linux.
+fn replay_and_follow_if(supported: bool, dir: &Path, from_seq: Option<u64>) -> Result<(), String> {
+    if !supported {
+        return Err(
+            "following a session is unsupported on this OS (no process liveness check)".to_string(),
+        );
+    }
     let pid = read_pid(dir)?;
     let mut events = open_session_file(dir, EVENTS_SPOOL, false).map_err(|e| e.to_string())?;
     let input_dir = dir.to_path_buf();
@@ -1429,6 +1445,18 @@ fn session_failure(exit_code: i64, reason: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// chela#1211: an unsupported OS refuses before the pid file is read, so a dead-pid
+    /// `false` can never be reported as an ended session; the positive control reaches
+    /// the pid-file read and fails there.
+    #[test]
+    fn follow_refuses_off_unix_before_reading_the_session() {
+        let dir = std::env::temp_dir().join("chela-follow-gate-no-such-dir");
+        let refused = replay_and_follow_if(false, &dir, None).expect_err("refused");
+        assert!(refused.contains("unsupported on this OS"), "{refused}");
+        let reached = replay_and_follow_if(true, &dir, None).expect_err("no pid file");
+        assert!(reached.contains("no readable pid file"), "{reached}");
+    }
 
     /// chela#1008: off Linux the approval channel cannot be hardened, so it is
     /// refused with a reason that names Linux — never offered unhardened.

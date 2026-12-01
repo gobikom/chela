@@ -9009,6 +9009,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_default_executor_refusal_is_not_a_policy_block() {
+        // chela#1221: the default `read_user_file` refuses with `read_file.unsupported`,
+        // which is deliberately NOT in READ_FILE_BLOCK_IDS (the off-unix stub has its own
+        // block id). The drift test in chela-tools scans only that crate, so pin it here.
+        struct Bare;
+        impl ToolExecutor for Bare {
+            fn execute(&mut self, _name: &str, _input: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+        }
+        let refusal = Bare
+            .read_user_file("x", None, &mut |_| Ok(()))
+            .expect_err("the default refuses");
+        assert_eq!(refusal.policy_id, "read_file.unsupported");
+        assert!(!crate::conversation::READ_FILE_BLOCK_IDS.contains(&refusal.policy_id.as_str()));
+        assert!(crate::conversation::READ_FILE_BLOCK_IDS.contains(&"read_file.unsupported_os"));
+    }
+
     /// chela#1178 T4: with process-tree supervision unsupported the verification command is
     /// refused before any spawn (fail closed), reported as refused (never as an interrupt).
     #[test]

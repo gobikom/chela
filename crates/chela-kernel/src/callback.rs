@@ -121,6 +121,23 @@ pub fn send_delegation_callback(
     outcome: &str,
     detail: &str,
 ) -> Result<CallbackWriteOutcome, String> {
+    send_delegation_callback_if(
+        chela_policy::process_registry::process_tree_supervision_supported(),
+        delegation,
+        outcome,
+        detail,
+    )
+}
+
+/// `supported` is a parameter so a test can drive the unsupported-OS path on Linux
+/// (chela#1214). Off unix a tmux-only callback has no channel left, so it is an `Err`
+/// and never counts as sent; on unix the behaviour is unchanged.
+fn send_delegation_callback_if(
+    supported: bool,
+    delegation: &DelegationInfo,
+    outcome: &str,
+    detail: &str,
+) -> Result<CallbackWriteOutcome, String> {
     let msg = format!(
         "[DELEGATE-{outcome}] task={} {detail}",
         delegation.task_id.as_deref().unwrap_or("unknown"),
@@ -142,11 +159,16 @@ pub fn send_delegation_callback(
     //    divergence (tmux shows safety-net message, file has model's reply).
     if write_outcome != CallbackWriteOutcome::PreservedExisting {
         if let Some(tmux) = &delegation.caller_tmux {
-            if let Err(e) = inject_tmux_message(tmux, &msg) {
+            if let Err(e) = inject_tmux_message_if(supported, tmux, &msg) {
                 if write_outcome == CallbackWriteOutcome::Wrote {
                     eprintln!("[chela] tmux inject failed (reply file still written): {e}");
                 } else {
                     eprintln!("[chela] tmux inject failed (no reply file configured): {e}");
+                    if !supported {
+                        return Err(format!(
+                            "callback not delivered: no reply file configured and {e}"
+                        ));
+                    }
                 }
             }
         }
@@ -268,10 +290,28 @@ fn write_reply_file(validated_dir: &Path, msg: &str) -> Result<CallbackWriteOutc
     Ok(CallbackWriteOutcome::Wrote)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// tmux spawns attempted on this thread (pre-spawn gate test).
+    static TMUX_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Best-effort tmux paste. Mirrors `ping_reply`'s inject: session-exists
-/// check, load-buffer + paste-buffer + separate Enter. Any failure is
-/// swallowed — the reply file above is the durable channel.
-fn inject_tmux_message(target: &str, text: &str) -> Result<(), String> {
+/// check, load-buffer + paste-buffer + separate Enter. A failure is returned as `Err`;
+/// `send_delegation_callback_if` reports it on stderr and carries on, because the reply
+/// file is the durable channel.
+///
+/// chela#1178 T4: the pre-spawn gate (chela#1214). Where the OS cannot supervise the
+/// process tree no tmux process is spawned and the refusal is that same `Err`. `supported`
+/// is a parameter so a test can drive the refusal on Linux.
+fn inject_tmux_message_if(supported: bool, target: &str, text: &str) -> Result<(), String> {
+    if !supported {
+        return Err(
+            "tmux inject refused: process-tree supervision is unsupported on this OS".to_string(),
+        );
+    }
+    #[cfg(test)]
+    TMUX_SPAWNS.with(|n| n.set(n.get() + 1));
     let exists = std::process::Command::new("tmux")
         .args(["has-session", "-t", target])
         .stdout(std::process::Stdio::null())
@@ -597,5 +637,43 @@ mod tests {
             .path()
             .join(".task-state/ping-reply/psak/x1/reply.md")
             .is_file());
+    }
+
+    /// chela#1214: an unsupported OS refuses before any tmux spawn; the positive control
+    /// shows the same call spawns when supported, so zero is not a dead counter.
+    #[test]
+    fn tmux_only_callback_is_not_sent_when_unsupported() {
+        let _env = crate::test_env_lock();
+        let home = TempHome::new("tmux-only-unsupported");
+        let mut deleg = delegation_with_reply("unused");
+        deleg.reply_path = None;
+        deleg.caller_tmux = Some("chela-no-such-session".to_string());
+        let before = TMUX_SPAWNS.with(std::cell::Cell::get);
+        let refused = send_delegation_callback_if(false, &deleg, "DONE", "x");
+        assert!(refused.is_err_and(|e| e.contains("not delivered")));
+        assert_eq!(TMUX_SPAWNS.with(std::cell::Cell::get), before);
+        // supported: the unchanged best-effort result, still `Ok(TmuxOnly)` (positive control)
+        let sent = send_delegation_callback_if(true, &deleg, "DONE", "x");
+        assert_eq!(sent, Ok(CallbackWriteOutcome::TmuxOnly));
+        assert!(TMUX_SPAWNS.with(std::cell::Cell::get) > before);
+        // a reply file keeps the callback durable even when tmux is refused
+        let with_file = delegation_with_reply("~/.task-state/ping-reply/psak/u1");
+        let mut with_file = with_file;
+        with_file.caller_tmux = Some("chela-no-such-session".to_string());
+        assert_eq!(
+            send_delegation_callback_if(false, &with_file, "DONE", "x"),
+            Ok(CallbackWriteOutcome::Wrote)
+        );
+        drop(home);
+    }
+
+    #[test]
+    fn tmux_inject_refuses_before_spawn_when_unsupported() {
+        let before = TMUX_SPAWNS.with(std::cell::Cell::get);
+        let refused = inject_tmux_message_if(false, "chela-no-such-session", "x");
+        assert!(refused.is_err_and(|e| e.contains("unsupported on this OS")));
+        assert_eq!(TMUX_SPAWNS.with(std::cell::Cell::get), before);
+        let _ = inject_tmux_message_if(true, "chela-no-such-session", "x");
+        assert!(TMUX_SPAWNS.with(std::cell::Cell::get) > before);
     }
 }
