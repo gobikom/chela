@@ -5,12 +5,16 @@
 
 use std::io;
 use std::process::ExitStatus;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
+#[cfg(unix)]
 use chela_kernel::interrupt::TERM_GRACE;
+#[cfg(unix)]
+pub use chela_policy::process_registry::signal;
 pub use chela_policy::process_registry::{
-    is_tracked_for_tests, kill_all, shutdown_refusal, shutting_down, signal, track_std_child,
-    TrackedGroup,
+    is_tracked_for_tests, kill_all, shutdown_refusal, shutting_down, track_std_child, TrackedGroup,
 };
 
 /// Leader reap bound after the group SIGKILL. With the 5 s grace and the
@@ -23,6 +27,7 @@ pub const REAP_GRACE: Duration = Duration::from_millis(500);
 ///
 /// # Errors
 /// The leader could not be reaped, so a process may still exist.
+#[cfg(unix)]
 pub async fn terminate(
     child: &mut tokio::process::Child,
     group: &TrackedGroup,
@@ -72,7 +77,23 @@ pub async fn terminate(
     }
 }
 
-#[cfg(test)]
+/// chela#1178 T4: off unix no group is ever tracked (the gated spawn sites refuse first), so
+/// there is nothing to tear down; the stub reports that instead of pretending to signal.
+///
+/// # Errors
+/// Always: process-tree supervision is unsupported on this OS.
+#[cfg(not(unix))]
+pub async fn terminate(
+    _child: &mut tokio::process::Child,
+    _group: &TrackedGroup,
+) -> io::Result<ExitStatus> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "process-tree supervision is unsupported on this OS",
+    ))
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard, PoisonError};

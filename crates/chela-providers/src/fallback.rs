@@ -38,8 +38,32 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use chela_kernel::{
-    ApiClient, ApiRequest, FailedCall, PingContext, RuntimeError, StreamOutcome, TaskState,
+    ApiClient, ApiRequest, FailedCall, LiveSink, NoLiveSink, PingContext, RuntimeError,
+    StreamOutcome, TaskState,
 };
+
+/// Forwards one attempt's live text to the call's sink and records, in the caller's local
+/// flag, that text went out (chela#1192 K1).
+struct Tracking<'a> {
+    inner: &'a mut dyn LiveSink,
+    handed_out: &'a mut bool,
+}
+
+impl LiveSink for Tracking<'_> {
+    fn delta(&mut self, text: &str) {
+        *self.handed_out = true;
+        self.inner.delta(text);
+    }
+    fn discard(&mut self) {
+        // The client retracted its own attempt: the call has nothing handed out any more, so a
+        // retry that follows must not send a second discard.
+        *self.handed_out = false;
+        self.inner.discard();
+    }
+    fn boundary(&mut self) {
+        self.inner.boundary();
+    }
+}
 
 use crate::provider::ProviderKind;
 
@@ -551,7 +575,11 @@ impl FallbackApiClient {
     /// can never succeed. Every retry first rolls the client
     /// back (chela#639 review): a stateful agent/ client that streamed part
     /// of the failed attempt must not be reused dirty.
-    fn try_active(&mut self, request: &ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+    fn try_active(
+        &mut self,
+        request: &ApiRequest,
+        sink: &mut dyn LiveSink,
+    ) -> Result<StreamOutcome, RuntimeError> {
         let name = self.active_model_name();
         let (ping, state) = (self.current_ping.clone(), self.current_task_state.clone());
         let (delegation, spent) = (self.current_delegation.clone(), self.current_budget_spent);
@@ -563,6 +591,20 @@ impl FallbackApiClient {
         client.set_delegation_context(delegation);
         client.set_budget_spent(spent);
         let (mut attempt, mut auth_retry, mut rate_limit_retries) = (0, 0, 0u32);
+        // chela#1192 K1: whether an attempt of THIS call handed text to the sink. Local to the
+        // call, so no other call can see or change it.
+        let mut live_handed_out = false;
+        // An attempt that handed text out is abandoned once its error is known to be retried:
+        // tell the sink NOW, so the consumer drops that preview before the wait, not after it
+        // (chela#1192, #1201 item 3).
+        macro_rules! retract_live {
+            () => {
+                if live_handed_out {
+                    sink.discard();
+                    live_handed_out = false;
+                }
+            };
+        }
         loop {
             // chela#882 Design item 4: hold a permit only for the HTTP call
             // itself — acquired here, dropped right after `stream()`
@@ -571,7 +613,13 @@ impl FallbackApiClient {
             let permit = key
                 .as_deref()
                 .map(|k| self.concurrency.acquire(k, self.provider_concurrency));
-            let result = client.stream(request.clone());
+            let result = client.stream_live(
+                request.clone(),
+                &mut Tracking {
+                    inner: &mut *sink,
+                    handed_out: &mut live_handed_out,
+                },
+            );
             drop(permit);
             let error = match result {
                 Ok(outcome) => return Ok(outcome),
@@ -595,6 +643,7 @@ impl FallbackApiClient {
                     .is_auth_token_expired()
                     .then(|| client.credential_fingerprint())
                     .flatten();
+                retract_live!();
                 client.rollback_failed_turn();
                 self.sleeper.sleep(secs * 1000);
                 match client.reload_credentials() {
@@ -661,6 +710,7 @@ impl FallbackApiClient {
                     max = self.rate_limit_max_retries,
                     secs = wait.as_secs(),
                 );
+                retract_live!();
                 client.rollback_failed_turn();
                 self.sleeper.sleep(wait.as_millis() as u64);
                 continue;
@@ -672,6 +722,7 @@ impl FallbackApiClient {
             {
                 return Err(error);
             }
+            retract_live!();
             client.rollback_failed_turn();
             self.sleeper
                 .sleep(BASE_BACKOFF_MILLIS * (1 << (attempt - 1)));
@@ -687,7 +738,18 @@ impl FallbackApiClient {
 
 impl ApiClient for FallbackApiClient {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
-        self.try_active(&request)
+        self.try_active(&request, &mut NoLiveSink)
+    }
+
+    /// chela#1192 K1: the live sink reaches the active candidate. A retry re-streams from the
+    /// start: before it, an attempt that handed text out is abandoned with `sink.discard()`.
+    /// The final `message` is built from the successful attempt only.
+    fn stream_live(
+        &mut self,
+        request: ApiRequest,
+        sink: &mut dyn LiveSink,
+    ) -> Result<StreamOutcome, RuntimeError> {
+        self.try_active(&request, sink)
     }
 
     /// chela#869 R1: every candidate's failed attempts (the retries above included), each
@@ -2190,6 +2252,216 @@ mod tests {
             "partial, not unknown"
         );
         assert!(fb.take_failed_calls().is_empty(), "drained");
+    }
+
+    /// chela#1192 K1: records one `stream_live` call's sink traffic.
+    #[derive(Default)]
+    struct RecSink(Vec<String>);
+    impl LiveSink for RecSink {
+        fn delta(&mut self, text: &str) {
+            self.0.push(format!("d:{text}"));
+        }
+        fn discard(&mut self) {
+            self.0.push("discard".to_string());
+        }
+    }
+
+    /// A client whose attempts are scripted `(text, ok)`: text goes to the sink first.
+    struct Flaky(Vec<(&'static str, bool)>);
+    impl ApiClient for Flaky {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            self.stream_live(request, &mut NoLiveSink)
+        }
+        fn stream_live(
+            &mut self,
+            _request: ApiRequest,
+            sink: &mut dyn LiveSink,
+        ) -> Result<StreamOutcome, RuntimeError> {
+            let (text, ok) = self.0.remove(0);
+            if !text.is_empty() {
+                sink.delta(text);
+            }
+            if ok {
+                Ok(StreamOutcome {
+                    events: Vec::new(),
+                    provider_finished: true,
+                })
+            } else {
+                Err(err("status: 429 too many requests"))
+            }
+        }
+    }
+
+    fn flaky_fb(script: Vec<(&'static str, bool)>) -> FallbackApiClient {
+        FallbackApiClient::new(
+            "anthropic".to_string(),
+            Box::new(Flaky(script)),
+            "claude-opus-5".to_string(),
+        )
+        .with_sleeper(Box::new(RecordingSleeper::default()))
+    }
+
+    fn live(fb: &mut FallbackApiClient) -> (bool, Vec<String>) {
+        let mut sink = RecSink::default();
+        (fb.stream_live(request(), &mut sink).is_ok(), sink.0)
+    }
+
+    /// chela#1192 K1 (#1201 item 3): the discard goes out BEFORE the retry wait, not after it,
+    /// so the consumer does not show an abandoned attempt's preview for the whole backoff.
+    #[test]
+    fn live_discard_precedes_the_retry_wait() {
+        #[derive(Clone)]
+        struct Shared(Arc<Mutex<Vec<String>>>);
+        impl LiveSink for Shared {
+            fn delta(&mut self, text: &str) {
+                self.0.lock().unwrap().push(format!("d:{text}"));
+            }
+            fn discard(&mut self) {
+                self.0.lock().unwrap().push("discard".to_string());
+            }
+        }
+        struct LogSleeper(Arc<Mutex<Vec<String>>>);
+        impl Sleeper for LogSleeper {
+            fn sleep(&self, millis: u64) {
+                self.0.lock().unwrap().push(format!("sleep {millis}"));
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut fb = FallbackApiClient::new(
+            "anthropic".to_string(),
+            Box::new(Flaky(vec![("a", false), ("b", true)])),
+            "claude-opus-5".to_string(),
+        )
+        .with_sleeper(Box::new(LogSleeper(log.clone())));
+        let mut sink = Shared(log.clone());
+        assert!(fb.stream_live(request(), &mut sink).is_ok());
+        let seen = log.lock().unwrap().clone();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!(seen[..3], ["d:a", "discard", "sleep 200"], "{seen:?}");
+        assert_eq!(seen[3], "d:b");
+    }
+
+    /// chela#1192 K1 B26/B27: a retry after an attempt handed text out calls `discard` once,
+    /// between the attempts' deltas; a retry before any text calls none.
+    #[test]
+    fn live_retry_after_text_discards_once_between_attempts() {
+        let (ok, seen) = live(&mut flaky_fb(vec![("first ", false), ("second", true)]));
+        assert!(ok);
+        assert_eq!(seen, ["d:first ", "discard", "d:second"]);
+        let (ok, seen) = live(&mut flaky_fb(vec![("", false), ("second", true)]));
+        assert!(ok);
+        assert_eq!(
+            seen,
+            ["d:second"],
+            "B27: no text before the retry, no discard"
+        );
+        let (ok, seen) = live(&mut flaky_fb(vec![("a", false), ("", false), ("b", true)]));
+        assert!(ok);
+        assert_eq!(
+            seen,
+            ["d:a", "discard", "d:b"],
+            "a second retry with no text of its own discards nothing more"
+        );
+    }
+
+    /// chela#1192 K1 (R1 Medium): a client that retracts its own attempt (the Anthropic client
+    /// does, before its non-streaming retry) and then fails retryably: exactly one discard.
+    #[test]
+    fn live_abandon_then_a_retryable_failure_discards_once() {
+        struct SelfDiscard(u32);
+        impl ApiClient for SelfDiscard {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.stream_live(request, &mut NoLiveSink)
+            }
+            fn stream_live(
+                &mut self,
+                _request: ApiRequest,
+                sink: &mut dyn LiveSink,
+            ) -> Result<StreamOutcome, RuntimeError> {
+                self.0 += 1;
+                if self.0 == 1 {
+                    sink.delta("a");
+                    sink.discard();
+                    return Err(err("status: 429 too many requests"));
+                }
+                sink.delta("b");
+                Ok(StreamOutcome {
+                    events: Vec::new(),
+                    provider_finished: true,
+                })
+            }
+        }
+        let mut fb = FallbackApiClient::new(
+            "anthropic".to_string(),
+            Box::new(SelfDiscard(0)),
+            "claude-opus-5".to_string(),
+        )
+        .with_sleeper(Box::new(RecordingSleeper::default()));
+        let (ok, seen) = live(&mut fb);
+        assert!(ok);
+        assert_eq!(seen, ["d:a", "discard", "d:b"], "one discard, not two");
+    }
+
+    /// chela#1192 K1 (R1 Medium): a non-retryable error after a delta returns the error and the
+    /// fallback sends NO discard of its own; the kernel's `on_text_stream_end(false)` retracts
+    /// the preview of a call that ends in error.
+    #[test]
+    fn live_terminal_error_after_text_is_left_to_the_kernel() {
+        struct Terminal;
+        impl ApiClient for Terminal {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.stream_live(request, &mut NoLiveSink)
+            }
+            fn stream_live(
+                &mut self,
+                _request: ApiRequest,
+                sink: &mut dyn LiveSink,
+            ) -> Result<StreamOutcome, RuntimeError> {
+                sink.delta("x");
+                Err(err("status: 400 bad request"))
+            }
+        }
+        let mut fb = FallbackApiClient::new(
+            "anthropic".to_string(),
+            Box::new(Terminal),
+            "claude-opus-5".to_string(),
+        )
+        .with_sleeper(Box::new(RecordingSleeper::default()));
+        let (ok, seen) = live(&mut fb);
+        assert!(!ok);
+        assert_eq!(seen, ["d:x"]);
+    }
+
+    /// chela#1192 K1 B29: text, then retries exhausted: each abandoned attempt is discarded; the
+    /// last attempt's text is left for the kernel's `on_text_stream_end(false)` to retract.
+    #[test]
+    fn live_retries_exhausted_after_text_ends_in_error() {
+        let (ok, seen) = live(&mut flaky_fb(vec![
+            ("a", false),
+            ("b", false),
+            ("c", false),
+        ]));
+        assert!(!ok);
+        assert_eq!(seen, ["d:a", "discard", "d:b", "discard", "d:c"]);
+    }
+
+    /// chela#1192 K1 B25/B30: nothing about live text outlives its call: a non-live `stream()`
+    /// that retried after text, and an earlier retried `stream_live`, leave the next call clean.
+    #[test]
+    fn live_state_does_not_outlive_the_call() {
+        let mut fb = flaky_fb(vec![
+            ("x", false),
+            ("x", true), // stream(): retried after text, no sink
+            ("p", false),
+            ("p", true),     // stream_live #1: retried
+            ("clean", true), // stream_live #2
+        ]);
+        assert!(fb.stream(request()).is_ok());
+        let (_, first) = live(&mut fb);
+        assert_eq!(first, ["d:p", "discard", "d:p"]);
+        let (ok, second) = live(&mut fb);
+        assert!(ok);
+        assert_eq!(second, ["d:clean"], "no discard, nothing truncated");
     }
 
     #[test]

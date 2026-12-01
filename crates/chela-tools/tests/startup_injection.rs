@@ -90,6 +90,7 @@ fn ac2_planted_bash_env_not_sourced() {
 
 /// The `sh` fallback: `PATH` holds only `sh` and `env`, so no `bash` is found.
 #[test]
+#[cfg(unix)]
 fn ac4_sh_fallback_scrubbed() {
     let _guard = lock();
     let (ws, _cleanup) = workspace("inject-sh");

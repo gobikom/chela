@@ -13,6 +13,7 @@ use common::{confined, confined_twice, lock, scratch, Cleanup, EnvGuard};
 use std::path::PathBuf;
 
 #[test]
+#[cfg(unix)]
 fn confined_gh_checks_all_existing_store_candidates() {
     let _guard = lock();
     let (ws, allow) = (scratch("gh-candidates-ws"), scratch("gh-candidates-allow"));
@@ -75,6 +76,7 @@ fn confined_gh_checks_all_existing_store_candidates() {
 }
 
 #[test]
+#[cfg(unix)]
 fn confined_gh_token_mode_never_falls_back() {
     use chela_kernel::{
         config::{SandboxGh, SandboxPreset},

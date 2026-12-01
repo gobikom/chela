@@ -94,8 +94,56 @@ pub struct StreamOutcome {
     pub provider_finished: bool,
 }
 
+/// chela#1192 K1: where one `stream_live` call's live text goes. Scoped to the call: a retry
+/// loop calls [`Self::discard`] before it re-streams an attempt that handed text out, so the
+/// consumer retracts that preview. `stream()` uses [`NoLiveSink`], so it cannot affect a sink.
+pub trait LiveSink {
+    /// A raw assistant text delta of the current attempt.
+    fn delta(&mut self, text: &str);
+    /// The current attempt, which already handed out text, is abandoned and will be re-streamed.
+    fn discard(&mut self);
+    /// One text block ended (a tool call follows); the next delta starts a new block.
+    fn boundary(&mut self) {}
+}
+
+/// A [`LiveSink`] that drops everything (non-live callers, e.g. compaction).
+pub struct NoLiveSink;
+
+impl LiveSink for NoLiveSink {
+    fn delta(&mut self, _text: &str) {}
+    fn discard(&mut self) {}
+}
+
+/// Routes a live call into the turn observer.
+struct ObserverSink<'a>(&'a mut dyn TurnObserver);
+
+impl LiveSink for ObserverSink<'_> {
+    fn delta(&mut self, text: &str) {
+        self.0.on_text_delta(text);
+    }
+    fn discard(&mut self) {
+        self.0.on_text_discard();
+    }
+    fn boundary(&mut self) {
+        self.0.on_text_block_end();
+    }
+}
+
 pub trait ApiClient {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError>;
+
+    /// chela#1192 K1: like [`Self::stream`], and also hands each assistant text delta to
+    /// `sink` as it arrives. The returned events are unchanged (still every `TextDelta`), so
+    /// the final message is built exactly as before. Default: no live text, so the call is
+    /// `stream` and `sink` is never called. A wrapper MUST forward this method. The sink is
+    /// scoped to this call: no client keeps state about live text past its return.
+    fn stream_live(
+        &mut self,
+        request: ApiRequest,
+        _sink: &mut dyn LiveSink,
+    ) -> Result<StreamOutcome, RuntimeError> {
+        self.stream(request)
+    }
 
     /// Pass the current structured task state to clients that dispatch tools
     /// through their own bridge (agent/subprocess mode). Direct API clients
@@ -255,6 +303,14 @@ impl ApiClient for Box<dyn ApiClient> {
         (**self).stream(request)
     }
 
+    fn stream_live(
+        &mut self,
+        request: ApiRequest,
+        sink: &mut dyn LiveSink,
+    ) -> Result<StreamOutcome, RuntimeError> {
+        (**self).stream_live(request, sink)
+    }
+
     fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
         (**self).reset_conversation()
     }
@@ -395,6 +451,18 @@ mod box_dyn_api_client_forwarding_tests {
     impl ApiClient for SentinelClient {
         fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             unimplemented!("not exercised by this forwarding guard")
+        }
+
+        fn stream_live(
+            &mut self,
+            _request: ApiRequest,
+            sink: &mut dyn LiveSink,
+        ) -> Result<StreamOutcome, RuntimeError> {
+            sink.delta("sentinel-live");
+            Ok(StreamOutcome {
+                events: Vec::new(),
+                provider_finished: true,
+            })
         }
 
         fn set_task_state_context(&mut self, _task_state: Option<TaskState>) {
@@ -636,6 +704,29 @@ mod box_dyn_api_client_forwarding_tests {
             1,
             "take_failed_calls must forward, or a boxed client's failed calls go uncounted"
         );
+        struct Collect<'a>(&'a mut Vec<String>);
+        impl LiveSink for Collect<'_> {
+            fn delta(&mut self, text: &str) {
+                self.0.push(text.to_string());
+            }
+            fn discard(&mut self) {}
+        }
+        let mut live = Vec::new();
+        boxed
+            .stream_live(
+                ApiRequest {
+                    system_prompt: Vec::new(),
+                    task_state: None,
+                    messages: Vec::new(),
+                },
+                &mut Collect(&mut live),
+            )
+            .unwrap();
+        assert_eq!(
+            live,
+            ["sentinel-live"],
+            "stream_live must forward to the boxed client, not fall back to stream()"
+        );
     }
 }
 
@@ -796,6 +887,7 @@ pub const READ_FILE_BLOCK_IDS: &[&str] = &[
     "read_file.git_object_mismatch",
     "read_file.symlink",
     "read_file.changed",
+    "read_file.unsupported_os",
 ];
 
 /// chela#651 P1c (K3): what a `user_shell` command produced.
@@ -1487,6 +1579,10 @@ struct VerifyCommandResult {
     /// torn down) before it could finish — distinct from a timeout or a
     /// non-zero exit.
     cancelled: bool,
+    /// chela#1178 T4: the OS cannot supervise the command's process tree, so it was
+    /// refused before any spawn. Distinct from `cancelled` (an interrupt) and from an
+    /// exit code: a refusal is never an interrupt and never a pass.
+    refused: bool,
     /// chela#675 review r2: honesty markers PREPENDED to the failure preview —
     /// what the output cannot say about itself (lost tail, cap, read error,
     /// surviving leader), mirroring the agent path's
@@ -1496,6 +1592,7 @@ struct VerifyCommandResult {
 
 /// chela#675: signal a process group this process created (the leader was
 /// spawned with `process_group(0)`, so pgid == leader pid).
+#[cfg(unix)]
 fn signal_group(pgid: i32, sig: libc::c_int) {
     // SAFETY: kill(2) on a group this process created; ESRCH means it is gone.
     unsafe {
@@ -1507,6 +1604,7 @@ fn signal_group(pgid: i32, sig: libc::c_int) {
 /// The grace loop may reap the leader before the final SIGKILL; signaling a
 /// recycled pgid would hit an unrelated group, so probe first — the same
 /// order `chela_providers::process_group::terminate` uses.
+#[cfg(unix)]
 fn group_alive(pgid: i32) -> bool {
     // SAFETY: signal-0 probe on a group this process created; ESRCH means gone.
     unsafe { libc::kill(-pgid, 0) == 0 }
@@ -1591,6 +1689,7 @@ const VERIFY_POLL_TICK: std::time::Duration = std::time::Duration::from_millis(1
 /// keeps the partial output even when the pipe stays open past its bound;
 /// past the capture cap the thread stops (and says so) instead of buffering
 /// forever.
+#[cfg(unix)]
 fn spawn_drain<R: std::io::Read + std::os::unix::io::AsRawFd + Send + 'static>(
     pipe: Option<R>,
 ) -> (std::sync::mpsc::Receiver<Vec<u8>>, DrainHandle) {
@@ -1760,6 +1859,7 @@ fn append_passing_caveats(failures: &mut Vec<String>, passing_notes: &[String]) 
 /// chela#675 review: reap the killed child within a bound; `false` means it
 /// did not die in time — the caller reports that via the result's honesty
 /// markers, never by an unbounded wait.
+#[cfg(unix)]
 fn reap_bounded(child: &mut std::process::Child, grace: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + grace;
     while std::time::Instant::now() < deadline {
@@ -1775,10 +1875,65 @@ fn reap_bounded(child: &mut std::process::Child, grace: std::time::Duration) -> 
 /// bypassing tool_executor (intentionally no policy gate, no cache interaction).
 /// Operator-configured commands are kernel-internal, not model-initiated.
 /// 120s timeout matching the bash tool's default — a hung command is killed.
+/// Where the OS cannot supervise the process tree it is refused with zero spawns
+/// (`refused`, see `run_verify_command_if`).
 /// chela#675: the command is its own process group and, when `token` is
 /// installed and cancelled, is torn down like the bash tool's tree
 /// (group SIGTERM → [`TERM_GRACE`] → SIGKILL) instead of running on.
 fn run_verify_command(
+    command: &str,
+    token: Option<&crate::interrupt::CancellationToken>,
+) -> VerifyCommandResult {
+    run_verify_command_if(
+        chela_policy::process_registry::process_tree_supervision_supported(),
+        command,
+        token,
+    )
+}
+
+/// chela#1178 T4: the pre-spawn gate. When the OS cannot supervise the process tree the
+/// command is refused with zero spawns (fail closed), reported through the typed
+/// `refused` state of `VerifyCommandResult`, never as a cancel or an exit code.
+fn run_verify_command_if(
+    supported: bool,
+    command: &str,
+    token: Option<&crate::interrupt::CancellationToken>,
+) -> VerifyCommandResult {
+    if !supported {
+        return verify_refused();
+    }
+    spawn_verify_command(command, token)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Spawns attempted by `spawn_verify_command` on this thread (pre-spawn gate test).
+    static VERIFY_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn verify_refused() -> VerifyCommandResult {
+    VerifyCommandResult {
+        stdout: String::new(),
+        stderr: "verification command refused: process-tree supervision is unsupported on this OS"
+            .to_string(),
+        return_code: None,
+        timed_out: false,
+        cancelled: false,
+        refused: true,
+        notes: String::new(),
+    }
+}
+
+#[cfg(not(unix))]
+fn spawn_verify_command(
+    _command: &str,
+    _token: Option<&crate::interrupt::CancellationToken>,
+) -> VerifyCommandResult {
+    verify_refused()
+}
+
+#[cfg(unix)]
+fn spawn_verify_command(
     command: &str,
     token: Option<&crate::interrupt::CancellationToken>,
 ) -> VerifyCommandResult {
@@ -1797,6 +1952,8 @@ fn run_verify_command(
         .process_group(0);
     // chela#893: no inherited startup injection, and an empty signal mask.
     chela_policy::child_env::harden_std(&mut cmd);
+    #[cfg(test)]
+    VERIFY_SPAWNS.with(|n| n.set(n.get() + 1));
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -1806,6 +1963,7 @@ fn run_verify_command(
                 return_code: Some(-1),
                 timed_out: false,
                 cancelled: false,
+                refused: false,
                 notes: String::new(),
             };
         }
@@ -1823,6 +1981,7 @@ fn run_verify_command(
                 return_code: Some(-1),
                 timed_out: false,
                 cancelled: true,
+                refused: false,
                 notes: String::new(),
             };
         }
@@ -1881,6 +2040,7 @@ fn run_verify_command(
                     return_code,
                     timed_out: false,
                     cancelled: false,
+                    refused: false,
                     notes: teardown_notes([&stdout_drain.status, &stderr_drain.status], true),
                 };
             }
@@ -1904,6 +2064,7 @@ fn run_verify_command(
                         return_code: None,
                         timed_out: false,
                         cancelled: true,
+                        refused: false,
                         notes,
                     };
                 }
@@ -1918,6 +2079,7 @@ fn run_verify_command(
                         return_code: None,
                         timed_out: true,
                         cancelled: false,
+                        refused: false,
                         notes,
                     };
                 }
@@ -1938,6 +2100,7 @@ fn run_verify_command(
                     return_code: Some(-1),
                     timed_out: false,
                     cancelled: false,
+                    refused: false,
                     notes,
                 };
             }
@@ -2295,6 +2458,21 @@ impl Default for AutoSkillTrigger {
 pub trait TurnObserver {
     fn on_turn_start(&mut self, _turn: u32) {}
     fn on_assistant_text(&mut self, _text: &str) {}
+    /// chela#1192 K1: a raw assistant text delta, live from the provider stream, before the
+    /// response is complete. A preview only: [`Self::on_assistant_text`] stays authoritative.
+    fn on_text_delta(&mut self, _delta: &str) {}
+    /// chela#1192 K1: the live text stream of one provider call ended: `completed` when the
+    /// stream returned a response whose text is what was streamed (its `on_assistant_text`
+    /// calls follow), `false` when it failed, was interrupted, or was dropped, so buffered deltas are to be discarded and, if any were
+    /// already emitted, retracted. One stream spans the whole call: text on both sides of a
+    /// tool call is one stream, while `on_assistant_text` runs once per text block.
+    fn on_text_stream_end(&mut self, _completed: bool) {}
+    /// chela#1192 K1: the attempt that produced the live text so far was abandoned (a retry or
+    /// fallback re-streams, or the response failed validation): retract any emitted preview.
+    fn on_text_discard(&mut self) {}
+    /// chela#1192 K1: one text block ended inside a live call (a tool call follows): release
+    /// what the block still holds, so the next block is redacted on its own, as its `message` is.
+    fn on_text_block_end(&mut self) {}
     fn on_tool_call(&mut self, _id: &str, _name: &str, _input: &str) {}
     fn on_tool_result(&mut self, _id: &str, _output: &str, _is_error: bool) {}
     /// A tool call was denied by the active [`PolicyEngine`], alongside the
@@ -3663,7 +3841,15 @@ where
             }
             self.observer.on_verify_command(cmd);
             let result = run_verify_command(cmd, self.interrupt_token.as_ref());
-            if result.cancelled {
+            if result.refused {
+                // chela#1178 T4: refused before spawn. A failed attempt (it counts), never an
+                // interrupt: no turn stopped and retrying `done` cannot make it pass.
+                failures.push(format!(
+                    "verify command REFUSED: `{cmd}`\n{}",
+                    verify_output_body(&result)
+                ));
+                break;
+            } else if result.cancelled {
                 // chela#675: the interrupt tore the command down; the turn
                 // ends Interrupted at the next poll — record why, not a
                 // plain failure.
@@ -5812,7 +5998,12 @@ where
             // response lands — by then the assistant message may already be pushed.
             let request_estimate = crate::compact::estimate_session_tokens(&self.session);
             let iter_model_t0 = Instant::now();
-            let streamed = self.api_client.stream(request);
+            // chela#1192 K1: `observer` and `api_client` are disjoint fields, so the live sink
+            // borrows only the observer while the client streams.
+            let streamed = self
+                .api_client
+                .stream_live(request, &mut ObserverSink(&mut *self.observer));
+            self.observer.on_text_stream_end(streamed.is_ok());
             self.report_failed_calls(u32::try_from(iterations).ok(), false);
             let outcome = match streamed {
                 Ok(outcome) => outcome,
@@ -6007,6 +6198,9 @@ where
             let iteration = u32::try_from(iterations).ok();
             let (assistant_message, usage, cost_tail) = build_assistant_message(outcome.events)
                 .inspect_err(|_| {
+                    // The stream ended `completed`, but the response is unusable and there
+                    // will be no `message`: retract what was previewed (chela#1192 K1).
+                    self.observer.on_text_discard();
                     self.report_calls(iteration, false, reported, tail, calls.clone())
                 })?;
             self.report_calls(iteration, false, usage, cost_tail, calls);
@@ -6446,12 +6640,18 @@ where
                             return_code: None,
                             timed_out: false,
                             cancelled: true,
+                            refused: false,
                             notes: String::new(),
                         }
                     } else {
                         run_verify_command(test_cmd, self.interrupt_token.as_ref())
                     };
-                    let test_output = if test_result.cancelled {
+                    let test_output = if test_result.refused {
+                        format!(
+                            "\n\n[auto-test: `{test_cmd}` REFUSED]\n{}",
+                            verify_output_body(&test_result)
+                        )
+                    } else if test_result.cancelled {
                         // chela#675 review r3: the honesty markers travel with
                         // the interrupted/timed-out auto-test result too.
                         // chela#675 review r5: captured output is not dropped —
@@ -8312,6 +8512,86 @@ mod tests {
         }
     }
 
+    /// chela#1192 K1: a client's live deltas reach `on_text_delta` BEFORE `on_assistant_text`,
+    /// `on_text_stream_end(true)` closes the stream ahead of the block loop, a client without a
+    /// live sink (default `stream_live`) emits no deltas, and a failed call ends with `false`.
+    #[test]
+    fn live_text_deltas_reach_the_observer_before_the_message() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Log(Rc<RefCell<Vec<String>>>);
+        impl super::TurnObserver for Log {
+            fn on_text_delta(&mut self, delta: &str) {
+                self.0.borrow_mut().push(format!("delta:{delta}"));
+            }
+            fn on_text_stream_end(&mut self, completed: bool) {
+                self.0.borrow_mut().push(format!("end:{completed}"));
+            }
+            fn on_text_discard(&mut self) {
+                self.0.borrow_mut().push("discard".to_string());
+            }
+            fn on_assistant_text(&mut self, text: &str) {
+                self.0.borrow_mut().push(format!("text:{text}"));
+            }
+        }
+        struct Live(bool, bool, bool);
+        impl ApiClient for Live {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.stream_live(_request, &mut super::NoLiveSink)
+            }
+            fn stream_live(
+                &mut self,
+                _request: ApiRequest,
+                sink: &mut dyn super::LiveSink,
+            ) -> Result<StreamOutcome, RuntimeError> {
+                if self.1 {
+                    sink.delta("par");
+                    return Err(RuntimeError::new("boom"));
+                }
+                if self.2 {
+                    // chela#1192: a stream that completes but is no usable response.
+                    sink.delta("Hel");
+                    return Ok(finished(vec![AssistantEvent::TextDelta("Hel".to_string())]));
+                }
+                if self.0 {
+                    sink.delta("Hel");
+                    sink.delta("lo");
+                }
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("Hel".to_string()),
+                    AssistantEvent::TextDelta("lo".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        let run = |client: Live| {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                client,
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_observer(Box::new(Log(seen.clone())));
+            let _ = runtime.run_turn("go");
+            let out = seen.borrow().clone();
+            out
+        };
+        assert_eq!(
+            run(Live(true, false, false)),
+            ["delta:Hel", "delta:lo", "end:true", "text:Hello"]
+        );
+        assert_eq!(run(Live(false, false, false)), ["end:true", "text:Hello"]);
+        assert_eq!(run(Live(false, true, false)), ["delta:par", "end:false"]);
+        assert_eq!(
+            run(Live(false, false, true)),
+            ["delta:Hel", "end:true", "discard"],
+            "a completed stream whose response fails validation retracts its preview"
+        );
+    }
+
     /// chela#957: an in-band provider warning reaches the observer, in order,
     /// and never becomes message content.
     #[test]
@@ -9148,6 +9428,23 @@ mod tests {
         );
     }
 
+    /// chela#1178 T4: with process-tree supervision unsupported the verification command is
+    /// refused before any spawn (fail closed), reported as refused (never as an interrupt).
+    #[test]
+    fn a_verify_command_is_refused_with_zero_spawns_when_supervision_is_unsupported() {
+        let before = super::VERIFY_SPAWNS.with(std::cell::Cell::get);
+        let result = super::run_verify_command_if(false, "true", None);
+        assert!(result.refused && !result.cancelled && result.return_code.is_none());
+        assert!(result.stderr.contains("refused"));
+        assert_eq!(super::VERIFY_SPAWNS.with(std::cell::Cell::get), before);
+        #[cfg(unix)]
+        {
+            let ran = super::run_verify_command_if(true, "true", None);
+            assert!(!ran.cancelled);
+            assert_eq!(super::VERIFY_SPAWNS.with(std::cell::Cell::get), before + 1);
+        }
+    }
+
     /// chela#1126: a verify command's process group is registered with the forced-exit
     /// sweep while it runs, and unregistered once it has finished.
     #[test]
@@ -9260,6 +9557,7 @@ mod tests {
     /// the partial output says so.
     // chela#1010: off Linux the escapee is a job-control background job (`set -m`: its
     // own process group, as `setsid -f` gives on Linux) and the scan reads `ps`.
+    #[cfg(unix)]
     #[test]
     fn a_setsid_escapee_holding_the_pipe_cannot_hang_the_cancel() {
         use std::time::{Duration, Instant};
@@ -17472,6 +17770,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         /// an escapee-held pipe looked like a plain "interrupted" that took.
         // chela#1010: off Linux the escapee is a job-control background job (`set -m`: its
         // own process group, as `setsid -f` gives on Linux) and the scan reads `ps`.
+        #[cfg(unix)]
         #[test]
         fn a_cancelled_verify_gate_failure_carries_the_honesty_notes() {
             use std::time::{Duration, Instant};
@@ -17574,6 +17873,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         /// chela#675 review r5: the cancelled arm renders a bounded preview of
         /// the output the drains captured before the teardown — an interrupt
         /// must not throw away the only evidence of why the command hung.
+        #[cfg(unix)]
         #[test]
         fn a_cancelled_verify_gate_failure_carries_the_captured_output() {
             use std::time::Duration;
@@ -17710,6 +18010,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 return_code: None,
                 timed_out: false,
                 cancelled: false,
+                refused: false,
                 notes: String::new(),
             };
             result.stdout = "a".repeat(600);
@@ -17740,6 +18041,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         /// bare success that would hide the partial output.
         // chela#1010: off Linux the escapee is a job-control background job (`set -m`: its
         // own process group, as `setsid -f` gives on Linux) and the scan reads `ps`.
+        #[cfg(unix)]
         #[test]
         fn a_passing_verify_gate_with_drain_notes_carries_the_caveat() {
             use std::time::{Duration, Instant};

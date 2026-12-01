@@ -17,7 +17,12 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io::Read as _;
+// A raw descriptor. Off unix there are none, so the unix-only readers below are stubs that
+// refuse (chela#1178 T4); the alias keeps their signatures identical.
+#[cfg(unix)]
 use std::os::unix::io::RawFd;
+#[cfg(not(unix))]
+pub type RawFd = i32;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -115,6 +120,19 @@ pub const AUTH_INIT_MAX_BYTES: usize = 256;
 ///
 /// # Errors
 /// The `poll(2)` error (EINTR is retried by the callers' loops).
+#[cfg(not(unix))]
+pub fn wait_readable(_fd: RawFd, _timeout: std::time::Duration) -> std::io::Result<bool> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "poll(2) on a raw fd unsupported on this OS (chela#1178 T4)",
+    ))
+}
+
+/// Unix: `poll(2)` on `fd`.
+///
+/// # Errors
+/// The `poll(2)` error.
+#[cfg(unix)]
 pub fn wait_readable(fd: RawFd, timeout: std::time::Duration) -> std::io::Result<bool> {
     let mut pfd = libc::pollfd {
         fd,
@@ -139,6 +157,16 @@ pub fn wait_readable(fd: RawFd, timeout: std::time::Duration) -> std::io::Result
 /// # Errors
 /// Timeout, EOF, oversize line, read/poll error, or a malformed envelope —
 /// each named; the caller exits non-zero and creates no session.
+#[cfg(not(unix))]
+pub fn read_auth_init(_fd: RawFd, _timeout: std::time::Duration) -> Result<SessionKey, String> {
+    Err("auth_init: raw-fd handshake unsupported on this OS (chela#1178 T4)".to_string())
+}
+
+/// Unix: the bounded raw-fd handshake read described above.
+///
+/// # Errors
+/// As above.
+#[cfg(unix)]
 pub fn read_auth_init(fd: RawFd, timeout: std::time::Duration) -> Result<SessionKey, String> {
     let deadline = std::time::Instant::now() + timeout;
     let mut line = [0u8; AUTH_INIT_MAX_BYTES];
@@ -841,17 +869,20 @@ mod tests {
         assert!(parse_auth_init_line("{\"type\":\"nope\",\"key\":\"\"}").is_err());
     }
 
+    #[cfg(unix)]
     fn pipe() -> (RawFd, RawFd) {
         let mut fds = [0; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         (fds[0], fds[1])
     }
 
+    #[cfg(unix)]
     fn write_all(fd: RawFd, bytes: &[u8]) {
         let n = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
         assert_eq!(n, bytes.len() as isize);
     }
 
+    #[cfg(unix)]
     #[test]
     fn auth_init_times_out_on_an_idle_open_pipe() {
         let (read, write) = pipe();
@@ -865,6 +896,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn auth_init_rejects_eof_and_oversize_and_leaves_later_bytes_unread() {
         let (read, write) = pipe();

@@ -34,6 +34,7 @@
 //! universal safety net (SIGKILL group, stop+join readers, reap child).
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -252,6 +253,12 @@ impl Default for BoundedBuffer {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Counts real monitor spawns on this thread, so a test shows a refusal spawned nothing.
+    static MONITOR_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Read chunk for the reader loops (also the ring's initial capacity).
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 
@@ -279,6 +286,7 @@ impl ReaderHandle {
 
 /// Spawn the nonblocking reader loop for one pipe. `ChildStdout`/`ChildStderr` have
 /// no `set_nonblocking` in std, so O_NONBLOCK is set via `fcntl` on the fd (plan E8).
+#[cfg(unix)]
 pub(crate) fn spawn_reader(
     fd_owner: impl std::os::fd::AsRawFd,
     buf: Arc<Mutex<BoundedBuffer>>,
@@ -324,6 +332,16 @@ pub(crate) fn spawn_reader(
     }
 }
 
+/// chela#1178 T4: no pipe reader off unix. `start` refuses before any spawn there, so no
+/// pipe is ever handed to this; it returns a finished handle that reads nothing.
+#[cfg(not(unix))]
+pub(crate) fn spawn_reader<T>(_owner: T, _buf: Arc<Mutex<BoundedBuffer>>) -> ReaderHandle {
+    ReaderHandle {
+        stop_flag: Arc::new(AtomicBool::new(true)),
+        thread: None,
+    }
+}
+
 /// Bounded final drain after a stop request: read until the pipe is empty
 /// (WouldBlock / EOF / error) so residual bytes land in the ring — accounted as
 /// delivered or `dropped_bytes` — instead of being silently lost when the fd
@@ -331,6 +349,7 @@ pub(crate) fn spawn_reader(
 /// EOF-drain deadline cannot stall the join; whatever the cap leaves in the pipe
 /// is lost with the fd (the documented residual, same as the pre-fix behaviour
 /// but with `cap` more bytes recovered first).
+#[cfg(unix)]
 fn drain_after_stop(
     fd: libc::c_int,
     read_buf: &mut [u8],
@@ -351,14 +370,17 @@ fn drain_after_stop(
 }
 
 /// Close a raw fd on scope exit.
+#[cfg(unix)]
 struct FdGuard(libc::c_int);
 
+#[cfg(unix)]
 impl Drop for FdGuard {
     fn drop(&mut self) {
         unsafe { libc::close(self.0) };
     }
 }
 
+#[cfg(unix)]
 fn set_nonblocking(fd: libc::c_int) {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -583,7 +605,7 @@ impl Drop for MonitorHandle {
             return;
         }
         // SIGKILL the group — safe even if already dead (ESRCH).
-        kill_group(self.pgid, libc::SIGKILL);
+        kill_group(self.pgid, SIGKILL);
         if let Some(r) = self.stdout.as_mut() {
             r.join();
         }
@@ -596,11 +618,26 @@ impl Drop for MonitorHandle {
     }
 }
 
+#[cfg(unix)]
+const SIGKILL: libc::c_int = libc::SIGKILL;
+#[cfg(unix)]
+const SIGTERM: libc::c_int = libc::SIGTERM;
+#[cfg(not(unix))]
+const SIGKILL: i32 = 9;
+#[cfg(not(unix))]
+const SIGTERM: i32 = 15;
+
+#[cfg(unix)]
 fn kill_group(pgid: i32, sig: libc::c_int) {
     if pgid > 0 {
         unsafe { libc::kill(-pgid, sig) };
     }
 }
+
+/// chela#1178 T4: no process group is ever started off unix (`start` refuses first), so
+/// there is nothing to signal.
+#[cfg(not(unix))]
+fn kill_group(_pgid: i32, _sig: i32) {}
 
 /// `monitor_start` input.
 #[derive(Debug, Clone, Deserialize)]
@@ -677,6 +714,30 @@ impl MonitorSupervisor {
         redactor: Option<SecretRedactor>,
         preset: Option<SandboxPreset>,
     ) -> Result<String, String> {
+        self.start_with_preset_if(
+            chela_policy::process_registry::process_tree_supervision_supported(),
+            input,
+            redactor,
+            preset,
+        )
+    }
+
+    /// chela#1178 T4: refuses before the spawn (and before a slot or id is taken) when the
+    /// OS cannot supervise the process tree, so no monitor runs outside the group kill that
+    /// reaps it. `supported` is a parameter so a test can drive the refusal on Linux.
+    pub(crate) fn start_with_preset_if(
+        &mut self,
+        supported: bool,
+        input: &MonitorStartInput,
+        redactor: Option<SecretRedactor>,
+        preset: Option<SandboxPreset>,
+    ) -> Result<String, String> {
+        if !supported {
+            return Err(
+                "monitor_start refused: process-tree supervision is unsupported on this OS"
+                    .to_string(),
+            );
+        }
         if self.shared.closed.load(Ordering::SeqCst) {
             return Err("monitor supervisor is shut down — no new monitors".to_string());
         }
@@ -717,9 +778,12 @@ impl MonitorSupervisor {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        command.process_group(0);
 
+        #[cfg(test)]
+        MONITOR_SPAWNS.with(|n| n.set(n.get() + 1));
         let mut child = command
             .spawn()
             .map_err(|e| format!("monitor_start failed to spawn `{}`: {e}", input.command))?;
@@ -752,7 +816,7 @@ impl MonitorSupervisor {
             stderr_reader = Some(spawn_reader(pipe, Arc::clone(&stderr_buf)));
         }
         if stdout_reader.is_none() || stderr_reader.is_none() {
-            kill_group(pgid, libc::SIGKILL);
+            kill_group(pgid, SIGKILL);
             if let Some(mut r) = stdout_reader {
                 r.join();
             }
@@ -871,7 +935,7 @@ impl MonitorSupervisor {
             .ok_or_else(|| unknown_monitor(monitor_id))?;
 
         // SIGTERM now; the inline grace path below handles grace + SIGKILL + drain.
-        kill_group(handle.pgid, libc::SIGTERM);
+        kill_group(handle.pgid, SIGTERM);
         // (Registry lock still held ONLY for the tombstone-race re-insert below;
         // every wait happens after `drop(inner)` in the success path.)
         let child = handle.child.take();
@@ -945,7 +1009,7 @@ impl Drop for MonitorSupervisor {
         {
             let inner = self.shared.inner.lock().unwrap_or_else(poisoned);
             for handle in inner.active.values() {
-                kill_group(handle.pgid, libc::SIGKILL);
+                kill_group(handle.pgid, SIGKILL);
             }
         }
         // 3. Signal reaper shutdown via Condvar, then join it.
@@ -1195,7 +1259,7 @@ fn terminate_with_grace(
         }
         std::thread::sleep(POLL_SLEEP);
     }
-    kill_group(pgid, libc::SIGKILL);
+    kill_group(pgid, SIGKILL);
     complete_monitor(
         child,
         stdout,
@@ -1410,7 +1474,7 @@ fn reaper_loop(shared: Arc<SupervisorShared>, grace: Duration) {
             let inner = shared.inner.lock().unwrap_or_else(poisoned);
             for id in &expired {
                 if let Some(handle) = inner.active.get(id) {
-                    kill_group(handle.pgid, libc::SIGTERM);
+                    kill_group(handle.pgid, SIGTERM);
                 }
             }
         }
@@ -1598,6 +1662,7 @@ mod tests {
     /// asleep in its WouldBlock poll must survive a stop request — the reader's
     /// final drain recovers them into the ring instead of abandoning them with
     /// the fd (the silent-loss path behind the flaky ac38 shortfalls).
+    #[cfg(unix)]
     #[test]
     fn reader_final_drain_recovers_pipe_residue_after_stop() {
         use std::os::fd::FromRawFd;
@@ -1697,6 +1762,28 @@ mod tests {
             "timeoutSecs": timeout_secs,
         }))
         .expect("valid input")
+    }
+
+    /// chela#1178 T4: with process-tree supervision unsupported, `start_with_preset_if`
+    /// refuses before any spawn and takes no slot; the unix positive control shows the same
+    /// call spawns when supported, so a zero count is not a counter that never moves.
+    #[test]
+    fn start_refuses_before_spawn_when_unsupported() {
+        let mut sup = MonitorSupervisor::new();
+        let before = MONITOR_SPAWNS.with(std::cell::Cell::get);
+        let refused = sup.start_with_preset_if(false, &start_input("true", 5), None, None);
+        assert!(refused.is_err_and(|e| e.contains("unsupported")));
+        assert_eq!(MONITOR_SPAWNS.with(std::cell::Cell::get), before);
+        #[cfg(unix)]
+        {
+            let id = sup
+                .start_with_preset_if(true, &start_input("true", 5), None, None)
+                .expect("positive control: the supported path starts");
+            assert_eq!(MONITOR_SPAWNS.with(std::cell::Cell::get), before + 1);
+            // The refusal took no slot or id: the first real start is id 1.
+            assert_eq!(id, "00000001");
+            let _ = sup.stop(&id);
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -20,7 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use chela_kernel::interrupt::{CancellationToken, TERM_GRACE};
+use chela_kernel::interrupt::CancellationToken;
+#[cfg(unix)]
+use chela_kernel::interrupt::TERM_GRACE;
 use chela_kernel::ToolError;
 use chela_providers::process_group::TrackedGroup;
 use serde::Deserialize;
@@ -635,6 +638,15 @@ impl Progress {
 struct Scratch(PathBuf);
 
 impl Scratch {
+    #[cfg(not(unix))]
+    fn new() -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "a private scratch dir is unsupported on this OS",
+        ))
+    }
+
+    #[cfg(unix)]
     fn new() -> std::io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         let dir = std::env::temp_dir().join(format!(
@@ -1126,6 +1138,31 @@ impl SubagentContext {
         // chela#999 b2: set to the child's exact cost once it ran (`None` = unknown).
         spent: &mut Option<f64>,
     ) -> Result<String, ToolError> {
+        self.run_parsed_if(
+            chela_policy::process_registry::process_tree_supervision_supported(),
+            call_id,
+            input,
+            approved,
+            spent,
+        )
+    }
+
+    /// chela#1178 T4: refuses before the scratch dir and the spawn when the OS cannot
+    /// supervise the process tree, so no subagent runs outside the group kill that reaps it.
+    /// `supported` is a parameter so a test can drive the refusal on Linux.
+    fn run_parsed_if(
+        &self,
+        supported: bool,
+        call_id: &str,
+        input: AgentInput,
+        approved: bool,
+        spent: &mut Option<f64>,
+    ) -> Result<String, ToolError> {
+        if !supported {
+            return Err(ToolError::new(
+                "subagents are refused on this OS: process-tree supervision is unsupported",
+            ));
+        }
         if let Some((_, error)) = self.launch_refusal() {
             return Err(error);
         }
@@ -1170,8 +1207,9 @@ impl SubagentContext {
             .map_err(|e| ToolError::new(format!("cannot create stderr log: {e}")))?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(stderr)
-            .process_group(0);
+            .stderr(stderr);
+        #[cfg(unix)]
+        cmd.process_group(0);
         die_with_parent(&mut cmd)?;
 
         if let Some((_, error)) = self.launch_refusal() {
@@ -1307,7 +1345,7 @@ impl SubagentContext {
         };
         if !exit.success() {
             let how = exit.code().map_or_else(
-                || format!("killed by signal {}", exit.signal().unwrap_or(0)),
+                || format!("killed by signal {}", exit_signal(&exit)),
                 |code| format!("exited {code}"),
             );
             let tail = tail_of(&stderr_path);
@@ -1574,7 +1612,29 @@ fn die_with_group() -> ! {
     }
 }
 
+/// The signal that ended a process; off unix a status always has a code, so 0.
+fn exit_signal(exit: &std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        exit.signal().unwrap_or(0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = exit;
+        0
+    }
+}
+
+/// chela#1178 T4: no group exists off unix (`run_parsed_if` refuses before the spawn), so
+/// the only thing to do is not leave the child running.
+#[cfg(not(unix))]
+fn terminate(child: &mut Child, _pgid: i32) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// SIGTERM the group, [`TERM_GRACE`] for it to exit, then SIGKILL, then reap.
+#[cfg(unix)]
 fn terminate(child: &mut Child, pgid: i32) {
     // SAFETY: kill(2) on a group this process created with process_group(0).
     unsafe { libc::kill(-pgid, libc::SIGTERM) };
@@ -1592,9 +1652,18 @@ fn terminate(child: &mut Child, pgid: i32) {
     let _ = child.wait();
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Counts real spawn attempts on this thread, so a test shows a refusal spawned nothing.
+    static SUBAGENT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// ETXTBSY: another thread's fork can briefly hold a just-written script open.
 fn spawn_with_retry(cmd: &mut Command, cancelled: impl Fn() -> bool) -> std::io::Result<Child> {
     let mut tries = 0;
+    // Once per call, not per ETXTBSY retry: a retry is the same attempt.
+    #[cfg(test)]
+    SUBAGENT_SPAWNS.with(|n| n.set(n.get() + 1));
     loop {
         if cancelled() {
             return Err(std::io::Error::new(
@@ -1603,6 +1672,7 @@ fn spawn_with_retry(cmd: &mut Command, cancelled: impl Fn() -> bool) -> std::io:
             ));
         }
         match cmd.spawn() {
+            #[cfg(unix)]
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 5 => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(50));
@@ -1690,8 +1760,10 @@ fn fallback_warning(read_error: Option<&std::io::Error>, stderr_path: &Path) -> 
     }
 }
 
+#[allow(clippy::mixed_attributes_style)]
 #[cfg(test)]
 mod tests {
+    #![cfg(unix)]
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
@@ -1787,6 +1859,22 @@ mod tests {
             "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
              echo '{{\"status\":\"completed\",\"summary\":\"{summary}\",\"cost\":{{\"usd\":0.5}}}}' > \"$R\""
         )
+    }
+
+    /// chela#1178 T4: with process-tree supervision unsupported, `run_parsed_if` refuses
+    /// before any spawn; the positive control shows the same call spawns when supported,
+    /// so a zero count is not a counter that never moves.
+    #[test]
+    fn run_refuses_before_spawn_when_unsupported() {
+        let f = Fixture::new("gate", "exit 0");
+        let input: AgentInput = serde_json::from_str(CALL).expect("input");
+        let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
+        let refused = f.ctx().run_parsed_if(false, "c", input, false, &mut None);
+        assert!(refused.is_err_and(|e| e.to_string().contains("unsupported")));
+        assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
+        let input: AgentInput = serde_json::from_str(CALL).expect("input");
+        let _ = f.ctx().run_parsed_if(true, "c", input, false, &mut None);
+        assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before + 1);
     }
 
     #[test]

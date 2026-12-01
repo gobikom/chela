@@ -163,6 +163,15 @@ pub enum Event {
     Message {
         text: String,
     },
+    /// chela#1192 K1: a redacted live preview of assistant text, emitted only under
+    /// `--include-partial-messages`. Never authoritative: the full `message` follows.
+    MessageDelta {
+        text: String,
+    },
+    /// chela#1192 K1: every `message_delta` emitted since the last `message` (or reset) is
+    /// void: the provider call that produced it failed or was retried, so no `message`
+    /// will carry that text. Emitted only after at least one `message_delta`.
+    MessageDeltaReset {},
     Heartbeat {
         /// Unix seconds (wall-clock), renamed from `ts` to avoid collision with the
         /// envelope's `ts` field (ISO 8601 string). Semantically accurate: this IS
@@ -664,6 +673,8 @@ impl Event {
             Self::PolicyEvaluated { .. } => "policy_evaluated",
             Self::PolicyOverride { .. } => "policy_override",
             Self::Message { .. } => "message",
+            Self::MessageDelta { .. } => "message_delta",
+            Self::MessageDeltaReset { .. } => "message_delta_reset",
             Self::Heartbeat { .. } => "heartbeat",
             Self::TurnEnd { .. } => "turn_end",
             Self::ProviderUsage { .. } => "provider_usage",
@@ -2276,6 +2287,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     /// A file every write to fails: `/dev/full` (ENOSPC) on Linux; off Linux, which has
     /// no `/dev/full` (chela#1008), the write end of a pipe nobody reads (EPIPE).
     fn unwritable_file() -> std::fs::File {
@@ -2298,6 +2310,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn spool_write_failure_latches_fail_closed() {
         // ENOSPC via RLIMIT_FSIZE=0 is the failure mode the plan names, and it

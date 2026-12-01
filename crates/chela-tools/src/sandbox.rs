@@ -1054,13 +1054,39 @@ fn next_probe_dir() -> std::path::PathBuf {
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Run the probe in its OWN process group and bound it by `limit`.
-fn run_probe(mut command: Command, limit: Duration) -> ProbeResult {
-    use std::os::unix::process::CommandExt;
+fn run_probe(command: Command, limit: Duration) -> ProbeResult {
+    run_probe_if(
+        chela_policy::process_registry::process_tree_supervision_supported(),
+        command,
+        limit,
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts real probe spawns on this thread, so a test shows a refusal spawned nothing.
+    static PROBE_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// chela#1178 T4: refuses before the spawn when the OS cannot supervise the process tree,
+/// so no probe runs outside the group kill that bounds it. The result is `Inconclusive`,
+/// which reports confinement unavailable. `supported` is a parameter so a test can drive
+/// the refusal on Linux.
+fn run_probe_if(supported: bool, mut command: Command, limit: Duration) -> ProbeResult {
+    if !supported {
+        return ProbeResult::Inconclusive(
+            "filesystem confinement probe not started: process-tree supervision is unsupported on this OS"
+                .to_string(),
+        );
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    #[cfg(test)]
+    PROBE_SPAWNS.with(|n| n.set(n.get() + 1));
     match command.spawn() {
         Ok(mut child) => {
             // chela#1062: tracked for the exit sweep while the probe runs.
@@ -1170,6 +1196,7 @@ fn reap_bounded(reap: &mut impl Reap, deadline: Duration) -> bool {
 fn kill_probe_group(mut child: std::process::Child) -> (String, String) {
     // SAFETY: `kill(2)` with the child's own group (`process_group(0)` made it equal to the
     // pid) and SIGKILL; failure is expected when the group is already gone.
+    #[cfg(unix)]
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
@@ -1569,6 +1596,22 @@ fn forced_launcher_refusal() -> Option<String> {
         .clone()
 }
 
+/// chela#1178 T4: the launcher trust check reads unix owner and mode bits. Off unix there is
+/// nothing to trust a launcher by, so it refuses rather than accept an unchecked one.
+#[cfg(not(unix))]
+fn trust_check_owned_by(
+    name: &str,
+    _dirs: &[&str],
+    _workspace: Option<&Path>,
+    _owner: u32,
+) -> Result<PathBuf, TrustError> {
+    Err(TrustError {
+        unchecked: false,
+        message: format!("`{name}` cannot be trust-checked on this OS"),
+    })
+}
+
+#[cfg(unix)]
 fn trust_check_owned_by(
     name: &str,
     dirs: &[&str],
@@ -1968,11 +2011,19 @@ pub(crate) fn user_shell() -> &'static str {
 /// [`user_shell`] for an explicit `PATH` value, so the choice is testable without
 /// mutating the process environment.
 fn user_shell_from(path: Option<&std::ffi::OsStr>) -> &'static str {
-    use std::os::unix::fs::PermissionsExt;
     // An executable regular file only: a 0644 `bash` would fail the spawn with EACCES
-    // instead of falling back to sh (review R1).
+    // instead of falling back to sh (review R1). Off unix there are no mode bits to read.
     let is_exec = |file: PathBuf| {
-        std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(file)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::metadata(file).is_ok_and(|m| m.is_file())
+        }
     };
     let has_bash =
         path.is_some_and(|paths| env::split_paths(paths).any(|dir| is_exec(dir.join("bash"))));
@@ -1983,8 +2034,10 @@ fn user_shell_from(path: Option<&std::ffi::OsStr>) -> &'static str {
     }
 }
 
+#[allow(clippy::mixed_attributes_style)]
 #[cfg(test)]
 mod tests {
+    #![cfg(unix)]
     use super::{
         build_linux_sandbox_command, cached_probe, classify_probe_exit, kill_probe_group,
         next_probe_dir, probe_confinement_at, reap_bounded, run_probe, FilesystemIsolationMode,
@@ -2110,6 +2163,31 @@ mod tests {
             let r = classify_probe_exit(Some(1), "STAGE=userns\n", line);
             assert!(matches!(r, ProbeResult::Inconclusive(_)), "{line}: {r:?}");
         }
+    }
+
+    /// chela#1178 T4: with process-tree supervision unsupported, `run_probe_if` refuses
+    /// before any spawn; the positive control shows the same call spawns when supported,
+    /// so a zero count is not a counter that never moves.
+    #[test]
+    fn probe_refuses_before_spawn_when_unsupported() {
+        let before = super::PROBE_SPAWNS.with(std::cell::Cell::get);
+        let refused = super::run_probe_if(
+            false,
+            std::process::Command::new("true"),
+            Duration::from_secs(5),
+        );
+        assert!(
+            matches!(refused, ProbeResult::Inconclusive(_)),
+            "{refused:?}"
+        );
+        assert_eq!(super::PROBE_SPAWNS.with(std::cell::Cell::get), before);
+        let ran = super::run_probe_if(
+            true,
+            std::process::Command::new("true"),
+            Duration::from_secs(5),
+        );
+        assert!(matches!(ran, ProbeResult::Supported), "{ran:?}");
+        assert_eq!(super::PROBE_SPAWNS.with(std::cell::Cell::get), before + 1);
     }
 
     /// A wedged probe (holds the pipes, sleeps forever, has a background child): inconclusive

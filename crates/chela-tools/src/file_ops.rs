@@ -2991,6 +2991,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_file_with_ctx_rejects_a_trusted_leaf_swapped_to_a_symlink() {
         // A5: same O_NOFOLLOW discipline applies under trusted roots — the leaf

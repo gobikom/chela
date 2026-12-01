@@ -38,6 +38,30 @@ const EXIT_BUDGET: i32 = 6;
 ///
 /// Returns the exit code of the final worker (or 10 on internal error).
 pub fn run_supervise(args: SuperviseArgs) -> i32 {
+    run_supervise_if(
+        chela_policy::process_registry::process_tree_supervision_supported(),
+        args,
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Worker spawns attempted on this thread (pre-spawn gate test).
+    static WORKER_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// chela#1178 T4: the pre-spawn gate. Where the OS cannot supervise the process tree no
+/// worker is spawned and no run row is created (fail closed); the exit is 10, the code a
+/// failed worker spawn already returns. `supported` is a parameter so a test can drive
+/// the refusal on Linux.
+fn run_supervise_if(supported: bool, args: SuperviseArgs) -> i32 {
+    if !supported {
+        let _ = writeln!(
+            std::io::stderr(),
+            "[chela-supervise] ERROR: refused: process-tree supervision is unsupported on this OS"
+        );
+        return 10; // ExitCode::Internal
+    }
     let mut chain_link: u32 = 0;
     let mut continue_session_id: Option<String> = None;
     let mut total_cost_tokens: u64 = 0;
@@ -129,6 +153,8 @@ pub fn run_supervise(args: SuperviseArgs) -> i32 {
             });
         }
 
+        #[cfg(test)]
+        WORKER_SPAWNS.with(|n| n.set(n.get() + 1));
         let status = match cmd.status() {
             Ok(s) => s,
             Err(e) => {
@@ -436,4 +462,41 @@ fn read_cost_from_result(path: &std::path::Path) -> (Option<u64>, bool) {
         .and_then(|c| c.get("output_tokens"))
         .and_then(|t| t.as_u64());
     (tokens, true)
+}
+
+#[cfg(all(test, unix))]
+mod gate_tests {
+    use super::*;
+
+    fn args(bin: &str, dir: &std::path::Path) -> SuperviseArgs {
+        SuperviseArgs {
+            chela_bin: PathBuf::from(bin),
+            prompt: "p".to_string(),
+            result_dir: dir.to_path_buf(),
+            passthrough: Vec::new(),
+            budget_max_tokens: None,
+            db_path: None,
+            chela_home: None,
+        }
+    }
+
+    /// chela#1178 T4: an unsupported OS refuses before any worker spawn; the positive
+    /// control shows the same call spawns when supported, so zero is not a dead counter.
+    #[test]
+    fn supervise_refuses_before_spawn_when_unsupported() {
+        let dir = std::env::temp_dir().join(format!("chela-sup-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = dir.join("runs.db");
+        let with_db = |bin: &str| SuperviseArgs {
+            db_path: Some(db.clone()),
+            ..args(bin, &dir)
+        };
+        let before = WORKER_SPAWNS.with(std::cell::Cell::get);
+        assert_eq!(run_supervise_if(false, with_db("true")), 10);
+        assert_eq!(WORKER_SPAWNS.with(std::cell::Cell::get), before);
+        assert!(!db.exists(), "a refusal must not create the run database");
+        let _ = run_supervise_if(true, with_db("true"));
+        assert!(WORKER_SPAWNS.with(std::cell::Cell::get) > before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

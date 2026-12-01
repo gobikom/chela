@@ -486,6 +486,28 @@ resume(session_id) -> session                           # reattach from SQLite s
     inside the 300 s dedup window makes no provider call: its `input_ack` (accepted) is
     followed directly by `turn_end {stop_reason: "duplicate_skipped"}`, with no `turn_start`
     and no `message`; `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);
+    **live text previews** (chela#1192 K1, opt-in `--include-partial-messages`, with
+    `--interactive`; Codex/Responses, Anthropic and OpenAI-chat providers): the stream adds
+    `message_delta {text}` events ahead of the `message` they preview. Each delta is display-redacted
+    (known values + credential shapes + private-key blocks) at line granularity — text is held
+    back until a newline, before an unclosed `-----BEGIN`, and before a tail that could still become a known
+    value — so the deltas since the last `message_delta_reset` (or the call start), concatenated, are
+    a prefix of the display-redacted `message` text of a call that has one text block. A tool call
+    ends a text block: the held tail is released and the next block is redacted on its own, as its
+    `message` is, so a call with several text blocks streams the blocks back to back (no separator). The Responses
+    stream flushes tool calls after all text, so a Codex call is one block; Anthropic ends a block
+    where a `tool_use` block stops (the mapper's split); an OpenAI-chat call is one block. The contract is per
+    `stream_live` call: no live state outlives it (chela#1192 PR-C, #1201 item 1).
+    `message` stays the authoritative full text: a consumer that ignores `message_delta` sees
+    exactly the previous wire, and without the flag no `message_delta` is ever emitted.
+    `message_delta_reset {}` is sent iff `message_delta` was emitted and its attempt is then
+    abandoned: a retry re-streams (the retry's deltas follow, from its start), the call fails,
+    or the completed response fails validation; every `message_delta` since the last `message`
+    or reset is void. The boundary is scoped to the provider call (`LiveSink::discard`), so a
+    non-live call such as compaction cannot change another call's previews. A latched redactor
+    only stops the preview, it is a consistency check,
+    not a guard. Subprocess (`claude`
+    CLI) paths stay non-live;
     **user requests** (P1c, `--approval-channel` only, queued as work and run between turns
     in arrival order): `user_shell {command}` runs a command the user typed through the
     complete `bash` policy chain with one waiver, the tier rule's `require_approval` (the user

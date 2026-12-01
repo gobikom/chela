@@ -1031,6 +1031,7 @@ fn decode_hex(byte: u8) -> Result<u8, String> {
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg_attr(not(unix), allow(unused_imports))] // Value is used by unix-only tests
     use super::{
         clear_oauth_credentials, code_challenge_s256, credentials_path, generate_pkce_pair,
         generate_state, load_oauth_credentials, loopback_redirect_uri, parse_oauth_callback_query,
@@ -1244,6 +1245,7 @@ mod tests {
         std::fs::remove_dir_all(config_home).expect("cleanup temp dir");
     }
 
+    #[cfg(unix)]
     #[test]
     fn writes_to_chela_store_and_reads_claude_code_store_read_only() {
         let _guard = env_lock();
@@ -1350,6 +1352,7 @@ mod tests {
         std::fs::remove_dir_all(config_home).expect("cleanup temp dir");
     }
 
+    #[cfg(unix)]
     #[test]
     fn fallback_reports_a_corrupt_claude_code_store_instead_of_forcing_relogin() {
         // Regression for PR #20 review F3: `.unwrap_or(None)` made a corrupt foreign
@@ -1712,7 +1715,9 @@ mod tests {
         assert!(parse_oauth_callback_request_target("/wrong?code=abc").is_err());
     }
 
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::io;
 
     /// Write a credential fixture the way a credential store is actually created — 0600.

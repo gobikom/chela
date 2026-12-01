@@ -62,16 +62,26 @@ impl SessionSpool {
     /// Any validation failure or I/O error, with a message naming the rule that
     /// rejected the path.
     pub fn open(dir: &Path, chela_home: Option<&Path>) -> io::Result<Self> {
-        validate_session_dir(dir, chela_home)?;
-        create_private_dir(dir)?;
-        let events = create_private_file(&dir.join(EVENTS_SPOOL))?;
-        create_private_file(&dir.join(INPUT_SPOOL))?;
-        create_private_file(&dir.join(ATTACH_LOCK))?;
-        Ok(Self {
-            dir: dir.to_path_buf(),
-            events,
-            on_failure: None,
-        })
+        // chela#1178 T4: the spool's attach lock and signalling are unix-only; refuse rather
+        // than run a session whose single-writer lock cannot be taken.
+        #[cfg(not(unix))]
+        {
+            let _ = (dir, chela_home);
+            return Err(unsupported_spool());
+        }
+        #[cfg(unix)]
+        {
+            validate_session_dir(dir, chela_home)?;
+            create_private_dir(dir)?;
+            let events = create_private_file(&dir.join(EVENTS_SPOOL))?;
+            create_private_file(&dir.join(INPUT_SPOOL))?;
+            create_private_file(&dir.join(ATTACH_LOCK))?;
+            Ok(Self {
+                dir: dir.to_path_buf(),
+                events,
+                on_failure: None,
+            })
+        }
     }
 
     /// Open an ALREADY-CREATED session dir (the detach child's second half:
@@ -82,13 +92,21 @@ impl SessionSpool {
     /// # Errors
     /// Any identity-check failure, or the I/O error of the open.
     pub fn open_existing(dir: &Path, chela_home: Option<&Path>) -> io::Result<Self> {
-        validate_private_session_dir(dir, chela_home)?;
-        let events = open_no_follow(&dir.join(EVENTS_SPOOL), OpenOptions::new().append(true))?;
-        Ok(Self {
-            dir: dir.to_path_buf(),
-            events,
-            on_failure: None,
-        })
+        #[cfg(not(unix))]
+        {
+            let _ = (dir, chela_home);
+            return Err(unsupported_spool());
+        }
+        #[cfg(unix)]
+        {
+            validate_private_session_dir(dir, chela_home)?;
+            let events = open_no_follow(&dir.join(EVENTS_SPOOL), OpenOptions::new().append(true))?;
+            Ok(Self {
+                dir: dir.to_path_buf(),
+                events,
+                on_failure: None,
+            })
+        }
     }
 
     /// Append one complete `seq`-stamped line (which must end in `\n`) with a
@@ -143,8 +161,17 @@ impl SessionSpool {
     }
 }
 
+#[cfg(not(unix))]
+fn unsupported_spool() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "session spool unsupported on this OS (chela#1178 T4)",
+    )
+}
+
 /// Create a directory that is never wider than 0700 at any instant
 /// (`DirBuilder::mode`, not create-then-chmod), then pin it to exactly 0700.
+#[cfg_attr(not(unix), allow(dead_code))] // only the unix-only spool constructor calls it
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -337,6 +364,12 @@ pub struct AttachLock {
 
 impl AttachLock {
     /// Take the lock and record this pid (`Ok(None)` when busy).
+    #[cfg(not(unix))]
+    fn lock_or(_dir: &Path) -> io::Result<Option<Self>> {
+        Err(unsupported_spool())
+    }
+
+    #[cfg(unix)]
     fn lock_or(dir: &Path) -> io::Result<Option<Self>> {
         let mut options = OpenOptions::new();
         options.read(true).write(true);
@@ -374,6 +407,13 @@ impl AttachLock {
     ///
     /// # Errors
     /// Names the still-held lock or the real I/O cause.
+    #[cfg(not(unix))]
+    pub fn acquire_stealing(_dir: &Path, _timeout: std::time::Duration) -> io::Result<Self> {
+        Err(unsupported_spool())
+    }
+
+    /// Steal mode (unix): see the non-unix stub above for the refusal elsewhere.
+    #[cfg(unix)]
     pub fn acquire_stealing(dir: &Path, timeout: std::time::Duration) -> io::Result<Self> {
         let deadline = std::time::Instant::now() + timeout;
         let lock_path = dir.join(ATTACH_LOCK);
@@ -403,6 +443,7 @@ impl AttachLock {
 /// Read the recorded holder pid (first line only) and deliver `signal`, but
 /// ONLY if the pid's start time (field 22 of /proc/<pid>/stat) matches the one
 /// seen when we first decided to signal it (`known` records it).
+#[cfg(unix)]
 fn signal_holder_checked(path: &Path, known: &mut Option<(i32, u64)>, signal: i32) {
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
@@ -466,7 +507,7 @@ fn proc_start_time(pid: i32) -> Option<u64> {
 }
 
 /// Elsewhere the start time is unknown, so a steal signals nothing (fail closed).
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn proc_start_time(_pid: i32) -> Option<u64> {
     None
 }
@@ -476,10 +517,12 @@ impl Drop for AttachLock {
         // Clear the holder record WHILE still holding the lock, then unlock:
         // writing after the unlock could corrupt the next holder's record.
         let _ = self.file.set_len(0);
+        #[cfg(unix)]
         let _ = flock(&self.file, libc::LOCK_UN);
     }
 }
 
+#[cfg(unix)]
 fn flock(file: &File, operation: i32) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
@@ -600,10 +643,20 @@ pub fn append_input_line(dir: &Path, line: &str) -> io::Result<()> {
     file.write_all(record.as_bytes())
 }
 
+/// Off unix there is no `kill(2)` probe, so no pid is reported alive (chela#1178 T4).
+/// Unreachable while `AttachLock` refuses first. `false` means "cannot probe", not "ended":
+/// PR-1b must make the follow entry point refuse off unix, not rely on this default.
+#[must_use]
+#[cfg(not(unix))]
+pub fn pid_alive(_pid: u32) -> bool {
+    false
+}
+
 /// Report whether a session's kernel pid is alive (`kill -0`). Pids 0 and 1
 /// and values outside `pid_t` are never a session kernel; `EPERM` means the
 /// pid exists (owned by someone else), which is "alive" for this check.
 #[must_use]
+#[cfg(unix)]
 pub fn pid_alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
@@ -784,6 +837,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&parent);
     }
 
+    #[cfg(unix)]
     #[test]
     fn pid_alive_rejects_sentinel_pids() {
         assert!(!pid_alive(0));
@@ -792,6 +846,7 @@ mod tests {
         assert!(pid_alive(std::process::id()));
     }
 
+    #[cfg(unix)]
     /// chela#1008: the pid identity used before signalling an attach holder is
     /// real on this host (Linux `/proc`, macOS `proc_pidinfo`): known and stable
     /// for a live pid, unknown for one that does not exist.
