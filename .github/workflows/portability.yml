@@ -1,0 +1,107 @@
+name: portability
+# chela#1178 P0: measure whole-workspace portability before scoping per-OS work.
+# Separate from ci.yml: its self-hosted PATH hides the hosted toolchain.
+# Manual only: private-repo macOS minutes bill at 10x, Windows at 2x.
+# Green requires both Cargo commands to pass; failures still produce evidence.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: portability-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  portability:
+    name: portability (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Show hosted toolchain
+        shell: bash
+        run: rustc --version && cargo --version
+      - name: Build workspace
+        id: build
+        continue-on-error: true
+        timeout-minutes: 60
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --workspace --locked --keep-going --color never 2>&1 | tee build.log
+      - name: Test workspace
+        id: test
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -o pipefail
+          status=0
+          cargo test --workspace --locked --no-fail-fast --color never 2>&1 | tee test.log || status=$?
+          echo 'completed=true' >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Summarize portability
+        if: always()
+        shell: bash
+        env:
+          BUILD: ${{ steps.build.outcome }}
+          TEST: ${{ steps.test.outcome }}
+          TEST_COMPLETED: ${{ steps.test.outputs.completed }}
+          OS: ${{ runner.os }}
+        run: |
+          {
+            printf '## %s: build=%s test=%s\n\n' "$OS" "$BUILD" "$TEST"
+            if [[ "$BUILD" == success && "$TEST" == success ]]; then
+              echo 'build OK, tests OK'
+            fi
+            if [[ "$TEST" == failure || "$TEST" == cancelled ]] && [[ "$TEST_COMPLETED" != true ]]; then
+              echo 'Test step did not complete; it may have timed out or been killed.'
+            fi
+            logs=()
+            for log in build.log test.log; do
+              if [[ -f "$log" ]]; then
+                logs+=("$log")
+              else
+                printf '%s: no log\n' "$log"
+              fi
+            done
+            if (( ${#logs[@]} )); then
+              printf '\n**Crates that failed to compile:**\n\n'
+              # Cargo prints literal backticks around the crate name.
+              # shellcheck disable=SC2016
+              grep -h -oE 'could not compile `[^`]+`' "${logs[@]}" | sort -u | sed 's/^/    /' || true
+              printf '\n**First compile errors (up to 30 per log):**\n\n'
+              grep -h -m 30 -A 1 -E '^error(\[E[0-9]+\])?:' "${logs[@]}" | sed 's/^/    /' || true
+            fi
+            if [[ -f test.log ]]; then
+              printf '\n**Failing tests:**\n\n'
+              grep -E '^test .+ \.\.\. FAILED[[:space:]]*$|^error: test failed, to rerun pass' test.log | sort -u | sed 's/^/    /' || true
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload full logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: portability-logs-${{ matrix.os }}
+          path: |
+            build.log
+            test.log
+          retention-days: 30
+      - name: Portability verdict
+        if: always()
+        shell: bash
+        env:
+          BUILD: ${{ steps.build.outcome }}
+          TEST: ${{ steps.test.outcome }}
+        run: |
+          if [[ "$BUILD" != success || "$TEST" != success ]]; then
+            echo "::error::not portable: build=$BUILD test=$TEST"
+            exit 1
+          fi
