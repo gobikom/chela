@@ -2,7 +2,8 @@
 //!
 //! Definitions are `.claude/agents/*.md` files: a `---` frontmatter block with `name`,
 //! `description`, optional `tools` and `model`, then the body, which becomes the
-//! subagent's system prompt. Project definitions shadow user ones of the same name.
+//! subagent's system prompt. Project definitions shadow user ones of the same name, and
+//! both shadow the built-in `general-purpose` and `Explore`.
 //! There is no YAML crate in the workspace, so the frontmatter scan is hand-rolled
 //! like `chela_kernel::skills`.
 
@@ -11,6 +12,31 @@ use std::path::{Path, PathBuf};
 
 /// The tool a subagent never receives, so subagents cannot spawn subagents.
 pub const AGENT_TOOL: &str = "agent";
+
+type Builtin = (
+    &'static str,
+    &'static str,
+    Option<&'static [&'static str]>,
+    &'static str,
+);
+
+/// Built-in types (chela#760). `tools: None` inherits the parent's set; either way
+/// `allowed_for` intersects with the parent's and strips `agent`, so a built-in can never
+/// widen a child's tools.
+const BUILTINS: &[Builtin] = &[
+    (
+        "general-purpose",
+        "General-purpose agent for multi-step tasks and searches; inherits the parent's tools.",
+        None,
+        "Complete the task in the prompt. Return a concise final report of what you found or did.",
+    ),
+    (
+        "Explore",
+        "Search agent, intended read-only (bash follows the parent's policy; not enforced by the type).",
+        Some(&["read_file", "grep_search", "glob_search", "bash"]),
+        "Search and read only; never modify files. Return a concise report with file paths and line numbers.",
+    ),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentDef {
@@ -22,6 +48,16 @@ pub struct AgentDef {
     pub body: String,
     pub file_path: PathBuf,
 }
+
+impl AgentDef {
+    /// A file definition that takes the place of a built-in of the same name.
+    #[must_use]
+    pub fn overrides_builtin(&self) -> bool {
+        self.file_path != Path::new(BUILTIN_PATH) && BUILTINS.iter().any(|b| b.0 == self.name)
+    }
+}
+
+const BUILTIN_PATH: &str = "<built-in>";
 
 #[derive(Debug, Default)]
 pub struct AgentRegistry {
@@ -48,7 +84,33 @@ impl AgentRegistry {
         if let Some(home) = home {
             reg.load_dir(&home.join(".claude/agents"), None);
         }
+        reg.add_builtins();
         reg
+    }
+
+    /// chela#760: built-ins come last, so a project or user file of the same name wins.
+    fn add_builtins(&mut self) {
+        for (name, description, tools, body) in BUILTINS {
+            // A file named after a built-in that failed to load must not be replaced
+            // silently by it: the name stays unresolved and the error names the file.
+            if self
+                .errors
+                .iter()
+                .any(|(path, _)| path.file_stem().is_some_and(|stem| stem == *name))
+            {
+                continue;
+            }
+            self.defs
+                .entry((*name).to_string())
+                .or_insert_with(|| AgentDef {
+                    name: (*name).to_string(),
+                    description: (*description).to_string(),
+                    tools: tools.map(|t| t.iter().map(ToString::to_string).collect()),
+                    model: None,
+                    body: (*body).to_string(),
+                    file_path: PathBuf::from(BUILTIN_PATH),
+                });
+        }
     }
 
     fn load_dir(&mut self, dir: &Path, confine_to: Option<&Path>) {
@@ -100,20 +162,108 @@ impl AgentRegistry {
         &self.errors
     }
 
+    /// An exact name always wins. Failing that, a name that matches exactly one definition
+    /// ignoring case resolves to it (chela#1126: `explore` for `Explore`), unless a
+    /// definition file of that name (any case) failed to load: that is an error naming the
+    /// file, never a silent fold onto the built-in.
+    ///
     /// # Errors
-    /// Unknown name: the message lists the known names. There is no fallback agent.
+    /// Unknown name, a case-insensitive match that is not unique, or a broken file of that
+    /// name: the message lists the known names and the load errors (all sanitised) and,
+    /// when one is close, a "did you mean" hint. There is no fallback agent.
     pub fn resolve(&self, name: &str) -> Result<&AgentDef, String> {
-        self.defs.get(name).ok_or_else(|| {
-            let mut message = format!(
-                "unknown subagent_type \"{name}\"; known: {}",
-                self.names().join(", ")
-            );
-            for (path, why) in &self.errors {
-                message.push_str(&format!("; {} did not load: {why}", path.display()));
-            }
-            message
-        })
+        if let Some(def) = self.defs.get(name) {
+            return Ok(def);
+        }
+        let folded = name.to_lowercase();
+        let broken_file = self.errors.iter().any(|(path, _)| {
+            path.file_stem()
+                .is_some_and(|stem| stem.to_string_lossy().to_lowercase() == folded)
+        });
+        let mut same = self.defs.iter().filter(|(k, _)| k.to_lowercase() == folded);
+        let first = if broken_file { None } else { same.next() };
+        if let (Some((_, def)), None) = (first, same.next()) {
+            return Ok(def);
+        }
+        let ambiguous = first.is_some();
+        let known: Vec<String> = self.names().into_iter().map(printable).collect();
+        let mut message = if ambiguous {
+            format!(
+                "subagent_type \"{}\" matches more than one definition when case is ignored; known: {}",
+                printable(name),
+                known.join(", ")
+            )
+        } else {
+            format!(
+                "unknown subagent_type \"{}\"; known: {}",
+                printable(name),
+                known.join(", ")
+            )
+        };
+        if let Some(close) = self.did_you_mean(&folded, ambiguous) {
+            message.push_str(&format!("; did you mean \"{}\"?", printable(&close)));
+        }
+        for (path, why) in &self.errors {
+            message.push_str(&format!(
+                "; {} did not load: {}",
+                printable(&path.display().to_string()),
+                printable(why)
+            ));
+        }
+        Err(message)
     }
+
+    /// The known name closest to `folded` (edit distance 2 or less), as a hint. `None` when
+    /// the match is `ambiguous` (the name already matches several definitions; naming one
+    /// would be arbitrary) or when nothing is close.
+    fn did_you_mean(&self, folded: &str, ambiguous: bool) -> Option<String> {
+        if ambiguous {
+            return None;
+        }
+        self.defs
+            .keys()
+            .map(|k| (edit_distance(folded, &k.to_lowercase()), k))
+            .filter(|(distance, _)| *distance <= 2)
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, k)| k.clone())
+    }
+}
+
+/// A string for an error message: control, bidi and invisible format characters (zero-width
+/// space and joiners, word joiner and invisible operators, BOM) removed, so a definition
+/// file's name, a load error or the model's text cannot rewrite the terminal or hide a
+/// character (chela#1126). Capped at 80 characters.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{feff}'
+                )
+        })
+        .take(80)
+        .collect()
+}
+
+/// Levenshtein distance over chars; names are short, so the quadratic table is fine.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
 }
 
 fn project_root(cwd: &Path) -> PathBuf {
@@ -300,6 +450,193 @@ mod tests {
         dir
     }
 
+    // chela#760: built-in definitions.
+    #[test]
+    fn builtin_general_purpose_resolves_with_no_agents_dir() {
+        let root = scratch("builtin");
+        let reg = AgentRegistry::discover(&root, Some(&root.join("home")));
+        let def = reg.resolve("general-purpose").expect("built-in");
+        assert!(def.tools.is_none(), "inherits the parent's set");
+        assert!(!def.body.is_empty());
+        assert!(reg.resolve("Explore").is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_definition_overrides_builtin_project_then_user() {
+        let root = scratch("override");
+        let home = root.join("home");
+        write(
+            &home.join(".claude/agents"),
+            "g.md",
+            "---\nname: general-purpose\n---\nuser",
+        );
+        let proj = root.join("proj");
+        let reg = AgentRegistry::discover(&proj, Some(&home));
+        assert_eq!(reg.resolve("general-purpose").expect("u").body, "user");
+        write(
+            &proj.join(".claude/agents"),
+            "g.md",
+            "---\nname: general-purpose\n---\nproject",
+        );
+        let reg = AgentRegistry::discover(&proj, Some(&home));
+        assert_eq!(reg.resolve("general-purpose").expect("p").body, "project");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builtins_never_widen_tools_and_never_get_agent() {
+        let root = scratch("widen");
+        let reg = AgentRegistry::discover(&root, None);
+        let parent = set(&["read_file", "write_file", "agent", "bash"]);
+        for name in ["general-purpose", "Explore"] {
+            let (allowed, _) = allowed_for(reg.resolve(name).expect(name), &parent);
+            assert!(allowed.is_subset(&parent), "{name}");
+            assert!(!allowed.contains(AGENT_TOOL), "{name}");
+        }
+        let (gp, _) = allowed_for(reg.resolve("general-purpose").expect("gp"), &parent);
+        assert_eq!(gp, set(&["read_file", "write_file", "bash"]));
+        let (explore, _) = allowed_for(reg.resolve("Explore").expect("e"), &parent);
+        assert!(!explore.contains("write_file"), "{explore:?}");
+        let (explore, dropped) = allowed_for(reg.resolve("Explore").expect("e"), &set(&["bash"]));
+        assert_eq!(explore, set(&["bash"]));
+        assert!(dropped.contains(&"read_file".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_malformed_file_named_after_a_builtin_does_not_fall_back_to_it() {
+        let root = scratch("badbuiltin");
+        write(
+            &root.join(".claude/agents"),
+            "general-purpose.md",
+            "just text, no frontmatter",
+        );
+        let reg = AgentRegistry::discover(&root, None);
+        let error = reg
+            .resolve("general-purpose")
+            .expect_err("not the built-in");
+        assert!(error.contains("general-purpose.md"), "{error}");
+        assert!(error.contains("did not load"), "{error}");
+        assert!(reg.resolve("Explore").is_ok(), "other built-ins stay");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unknown_type_error_lists_builtins_and_files() {
+        let root = scratch("unknownlist");
+        write(
+            &root.join(".claude/agents"),
+            "a.md",
+            "---\nname: alpha\n---\nb",
+        );
+        let reg = AgentRegistry::discover(&root, None);
+        let error = reg.resolve("nope").expect_err("unknown");
+        for name in ["alpha", "general-purpose", "Explore"] {
+            assert!(error.contains(name), "{error}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // chela#1126: case-insensitive resolve.
+    #[test]
+    fn a_unique_case_insensitive_match_resolves_and_an_exact_one_wins() {
+        let builtin_root = scratch("fold-builtin");
+        let reg = AgentRegistry::discover(&builtin_root, Some(&builtin_root.join("home")));
+        assert_eq!(reg.resolve("explore").expect("folded").name, "Explore");
+        assert_eq!(reg.resolve("EXPLORE").expect("folded").name, "Explore");
+        assert_eq!(reg.resolve("Explore").expect("exact").name, "Explore");
+
+        let root = scratch("fold");
+        write(&root.join(".git"), "keep", "");
+        let agents = root.join(".claude/agents");
+        write(&agents, "a1.md", "---\nname: Rev\n---\nupper");
+        write(&agents, "a2.md", "---\nname: rev\n---\nlower");
+        let reg = AgentRegistry::discover(&root, None);
+        assert_eq!(reg.resolve("rev").expect("exact").body, "lower");
+        assert_eq!(reg.resolve("Rev").expect("exact").body, "upper");
+        let error = reg.resolve("REV").expect_err("two folded matches");
+        assert!(
+            error.contains("known:") && error.contains("Rev") && error.contains("rev"),
+            "{error}"
+        );
+        assert!(!error.contains("did you mean"), "{error}");
+        assert!(
+            error.contains("matches more than one definition"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// chela#1126 review: a project file that fails to parse is not masked by the
+    /// built-in of the same name in another case.
+    #[test]
+    fn a_broken_file_is_not_folded_onto_the_builtin() {
+        let root = scratch("broken-fold");
+        write(&root.join(".git"), "keep", "");
+        write(
+            &root.join(".claude/agents"),
+            "explore.md",
+            "no frontmatter at all",
+        );
+        let reg = AgentRegistry::discover(&root, Some(&root.join("home")));
+        assert_eq!(reg.errors().len(), 1, "the file did not load");
+        let error = reg.resolve("explore").expect_err("must not fold");
+        assert!(
+            error.contains("did not load") && error.contains("explore.md"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// chela#1126 review: file names and load errors in the message are sanitised too, and
+    /// zero-width characters do not survive.
+    #[test]
+    fn load_errors_and_zero_width_characters_are_sanitised() {
+        let root = scratch("sanitise-err");
+        write(&root.join(".git"), "keep", "");
+        write(
+            &root.join(".claude/agents"),
+            "bad\u{1b}[2J\u{202e}name.md",
+            "no frontmatter",
+        );
+        let reg = AgentRegistry::discover(&root, Some(&root.join("home")));
+        let error = reg.resolve("zzzz\u{200b}zzzz").expect_err("unknown");
+        assert!(error.contains("did not load"), "{error}");
+        assert!(
+            !error
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{200b}')),
+            "{error:?}"
+        );
+        assert_eq!(printable("a\u{200b}b\u{feff}c\u{2060}d"), "abcd");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_near_miss_gets_a_hint_and_a_far_miss_does_not() {
+        let root = scratch("near");
+        let reg = AgentRegistry::discover(&root, Some(&root.join("home")));
+        let error = reg.resolve("explor").expect_err("near miss");
+        assert!(error.contains("did you mean \"Explore\"?"), "{error}");
+        let error = reg.resolve("zzzzzzzz").expect_err("far miss");
+        assert!(!error.contains("did you mean"), "{error}");
+        assert!(error.contains("known:"), "{error}");
+    }
+
+    #[test]
+    fn the_unknown_name_and_the_listed_names_are_sanitised() {
+        let reg = AgentRegistry::default();
+        let error = reg
+            .resolve("x\u{1b}[2J\u{202e}evil\nline")
+            .expect_err("unknown");
+        assert!(
+            !error.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{error:?}"
+        );
+        assert_eq!(printable("a\u{1b}b\u{202e}c"), "abc");
+    }
+
     #[test]
     fn t_a1_fork_name_reserved() {
         let root = scratch("reserved-fork");
@@ -333,7 +670,10 @@ mod tests {
             "---\nname: alpha\n---\nbody",
         );
         let reg = AgentRegistry::discover(&root, None);
-        assert!(reg.resolve("beta").expect_err("x").contains("known: alpha"));
+        assert!(reg
+            .resolve("beta")
+            .expect_err("x")
+            .contains("known: Explore, alpha, general-purpose"));
         assert_eq!(reg.resolve("alpha").expect("alpha").body, "body");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -406,7 +746,7 @@ mod tests {
         write(&agents, "noname.md", "---\ndescription: d\n---\nb");
         write(&agents, "badtools.md", "---\nname: bt\ntools: \"\"\n---\nb");
         let reg = AgentRegistry::discover(&root, None);
-        assert!(reg.is_empty());
+        assert_eq!(reg.names(), ["Explore", "general-purpose"]);
         assert_eq!(reg.errors().len(), 3);
         let error = reg.resolve("bt").expect_err("bt");
         assert!(error.contains("badtools.md"), "{error}");

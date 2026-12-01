@@ -4,6 +4,24 @@ Benchmark harness (Plan A T4, design §8.1). Caps and isolation are enforced in 
 flags, no retries, disposable cred-scrubbed workdirs inside a bwrap sandbox (the OS-sandbox
 issue #3 is closed), a verify_cmd allowlist and 600 s stall detection. Tasks live in tasks/.
 
+**Verifiers.** `run.py` grades s3, b4 and f1 with the AST verifiers (tree-sitter, `verify_ast/`, design in
+`DESIGN-ast-verifiers.md`) and the other tasks with the regex verifiers in `verify/`.
+`python3 -m verify_ast.compare` runs regex vs AST over every case, every disagreement explained in
+`verify_ast/explained.toml`. Remaining: the removal of the regex verifiers once that is decided.
+
+**CI (B44, chela#1122, #1127, #1096).** `.github/workflows/bench.yml` runs on a PR or a push to main that touches
+`bench/**`, `ci/**`, `scripts/**`, `tools/**` or `.github/workflows/**` (`test_b31` scans the last four for `report.py`
+callers), on `[self-hosted, goko]`. Three steps: install gate dependencies (PyYAML is pip-installed, hash-pinned, only when
+the runner lacks it; there is no pip install of the AST wheels), `BENCH_REQUIRE_BWRAP=1 BENCH_MAX_SKIPS=0 python3 -m pytest bench -q -rs -p no:cacheprovider --durations=25`
+(the bwrap tests must run, and any skip fails the session: `bench/conftest.py` reads `BENCH_MAX_SKIPS`; unset, a local
+run is unaffected), and `cd bench && python3 -m verify_ast.compare` (exit 1 on an unexplained or stale disagreement or
+an empty result; there is no floor on the case count). The AST wheels are pinned for linux aarch64 (Colima VM) and linux
+x86_64 (the runner); see `vendor-wheels/README.md`.
+
+**Required check.** A path-filtered workflow cannot be a required branch-protection check (a PR that does not touch
+those paths never gets a run). A red `bench` run does not block a merge by itself: whoever merges a PR that triggered it
+must check that the `bench` check is green.
+
 ## Arms
 
 Every arm gets a byte-identical prompt, fixture, sandbox layout, task timeout and turn cap.
@@ -16,6 +34,51 @@ Per arm, only the harness binary, the model id and the NAMES of the env vars it 
 | `chela-glm` | pinned chela build | glm-5.3 | GLM_API_KEY, GLM_BASE_URL |
 | `claude-code-glm` | Claude Code `-p` | glm-5.3 | ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN |
 | `chela-agent-sdk` | chela `agent/` route | agent/claude-sonnet-5 | (subscription creds, not a baseline arm) |
+| `chela-codex` | pinned chela build | chatgpt-codex/gpt-6.2-sol | (subscription OAuth, paired arm) |
+| `codex-sol` | codex CLI, `-m gpt-6.2-sol` | gpt-6.2-sol | (subscription OAuth, paired arm) |
+
+**Paired arms** (`PAIRED_ARMS`: `chela-codex`, `codex-sol`) run the same model through two
+harnesses, so a gap between them is a harness gap. They are not in `FAIR_ARMS`: codex has no
+turn cap, no env_pass and no stream parser. Both authenticate with subscription OAuth, no API key.
+- `chela-codex` needs `--chela-bin` like the other chela arms. Each run gets a private staged
+  auth dir (mode 0700): only `default.json` is copied from `$CHELA_HOME/codex-auth` (default
+  `~/.chela/codex-auth`), the stage is bound read-write at `~/.chela/codex-auth` inside the
+  sandbox, and the real store is never bound. After the run the file is written back only if it
+  still parses as a valid auth file (so a token refresh survives), then the stage is removed.
+  Log in once with chela on the host first. `~/.codex` is not bound.
+- `codex-sol` stages `auth.json` only (no `config.toml`, so the operator's MCP/profile config is
+  not exposed) into a private dir bound at `~/.codex`; the codex CLI honours `CODEX_HOME`, and
+  the default is `~/.codex`. Same write-back rule. Like `codex`, it is not an `ARM_META` arm:
+  `codex exec` prints plain text, so its record carries `model` set to the pair model,
+  `metrics_unavailable: true`, `turn_cap: null` and `turn_cap_unsupported: true`, and the run
+  prints a caveat that cost and token comparisons need chela-codex only.
+- Preflight (in main, before any run): the auth file exists and parses, the identity probe works,
+  and `CHELA_HOME` is absolute with no symlinked `codex-auth`. A failure stops the campaign.
+- An auth failure during a run is infra (`infra_signature: "auth"`, `error: infra_error:auth`):
+  excluded from the pass rate, and the arm stops after 2 in a row.
+- A CLI usage error is infra too (`infra_signature: "harness_usage"`, `error:
+  infra_error:harness_usage`): a codex or paired arm that exits nonzero with a small output (under
+  4096 bytes, however long it ran) holding one of clap's line-start formats (`error: unexpected
+  argument '`, `error: unrecognized subcommand '`, `error: invalid value '...' for '`, `Usage:
+  codex`). It is decided after the scope check and verify: a run that changed any file other than
+  the arm's own state dirs, or whose verify passed, is a counted run, never infra, and a scope
+  violation or unreadable path clears an auth signature the same way. It is excluded like an auth
+  record, and the arm stops after 1, since it repeats on every run; check the installed CLI
+  version. The stop counts are `INFRA_STOP_AFTER` in run.py.
+- `codex` and `codex-sol` run `codex exec ... -s workspace-write`: codex's own workspace-write
+  sandbox, nested inside bwrap (codex-cli 0.172.0 removed `--full-auto`; checked against that
+  version). It keeps tool commands offline, as `--full-auto` did, while the codex process itself
+  still reaches the API; verified with codex-cli 0.172.0. `--no-sandbox` is refused for plain
+  `codex` too, as defense in depth.
+- `report.py` with no `--arms` uses the paired arms present when the file holds none of the
+  default arms (it prints `arms chosen: ...` on stderr, and warns when one paired arm has no
+  records); "no record matches --arms" never exits 0.
+- Token values loaded from the auth files, and JWT-shaped strings, are redacted from records.
+- `report.py` refuses a report mixing paired and fair arms unless `--allow-mixed` is given, and
+  pair deltas are labelled order-insensitively.
+- Turn cap: `CHELA_MAX_ITERATIONS` for chela-codex; `codex exec` has no cap flag.
+- The model id is `gpt-6.2-sol`, chosen by the owner. chela passes the id through after the `chatgpt-codex/` prefix, but its price table does not list it, so chela-codex cost is expected to be unpriced: the record sets `cost_unpriced_expected` and the report shows `unpriced` in the cost cell (it is not a missing or weakened cost, and `$ per pass` leaves it out).
+- `--no-sandbox` is refused for both, and for plain `codex` too: its argv turns codex's own sandbox off, so bwrap is the only one.
 
 - **Empty config.** The sandbox HOME is an empty tmpfs. No arm binds `~/.claude.json`, a
   credentials file, user skills, MCP servers or plugins. Claude Code then reports no MCP servers
@@ -71,7 +134,9 @@ over fewer runs than were counted say so ("(2 of 3 runs)"). Every record is vali
 `task_id`, `rep`, `harness` and the numeric fields, which must be at most 10^15), and a bad one
 stops the report with its file:line. A record with no `rep` (the files before November 2026) is
 counted but never paired in a delta. An arm with no counted run stops the report; with
-`--allow-mixed` it is warned about at the top and the exit is still non-zero. Runs whose diff was withheld or whose values were redacted are counted
+`--allow-mixed` it is warned about at the top and the exit is still non-zero. Exit 0 means a clean report was printed: not
+MIXED and no `WARNING:` line. A report with `WARNING:` lines at the top (an incomplete campaign, a missing `campaign_end`,
+legacy records, withheld or redacted fields) exits 4 and must be read. Runs whose diff was withheld or whose values were redacted are counted
 in warnings at the top. Record text
 is escaped, so Markdown in it (pipes, links, code, emphasis, HTML) renders literally.
 `--max-runs` must cover tasks × arms × reps, or the campaign aborts before the first run.
@@ -98,9 +163,9 @@ unreadable fails the run (`UNREADABLE_AFTER_RUN`), never an infra error. Any oth
 a driver bug and stops the campaign; run as a script, its message and traceback are printed
 redacted and the exit is 1. The JSONL always ends with a `campaign_end` trailer, which
 gives planned, attempted, counted, skipped and errored counts. `run.py` exits non-zero when no
-run was counted. `report.py` warns when a file does not end with a trailer (also when a later
+run was counted (exit codes: see "Driver exit codes"). `report.py` warns when a file does not end with a trailer (also when a later
 campaign was appended and killed) or fewer runs were attempted than planned. A row holding
-`campaign_end` must be exactly that trailer (its seven keys, integer counts that add up, a
+`campaign_end` must be exactly that trailer (its seven keys, plus `aborted_at` and `error` together on an incomplete campaign; integer counts that add up, a
 `complete` that matches them), and its counts must match the rows since the previous trailer
 in that file, counted as `run.py` counts them (skipped, else errored, else counted); anything
 else stops the report with its file:line. Other readers of
@@ -134,11 +199,28 @@ a value. Deliberate encoding by a hostile harness (base64, reversal, shards unde
 or anything else computed from the value) is out of scope. The defence there is never giving a
 bench run real production credentials.
 
-After the scope check, the harness's scope-exempt dirs (`.sandbox-home/`, `.codex/`, ...)
+After the scope check, the harness's scope-exempt dirs (`.sandbox-home/`, `.sandbox-root/`, `.codex/`, ...)
 are deleted before verify runs, so a file planted there cannot satisfy a recursive verify. A
 task may not name such a dir or anything under it in `allowed_edits`. When verify then fails,
 `scope_exempt_removed_before_verify` records the dirs and the verify result, since the verify
-may have depended on them.
+may have depended on them. Only the arm state dirs are deleted: `__pycache__` and
+`node_modules/.vitest-cache` are scope-exempt but stay (and are not inspected), so a recursive verify
+can still read a file planted there.
+
+Driver exit codes (`run.py`; rows and the `campaign_end` trailer are written before any of them):
+
+| Code | Meaning |
+|---|---|
+| `0` | the campaign finished: every arm has a counted run and every planned run was attempted |
+| `1` | a refusal before the first run, no run counted at all, or a crash (a driver bug; message printed redacted) |
+| `5` | `EXIT_CAMPAIGN_INCOMPLETE`: an arm has no counted run, or the trailer says `complete: false` (an arm was auth- or usage-stopped); other arms' rows are kept |
+| `130` | interrupted (KeyboardInterrupt) |
+
+When an exception ends a campaign, the `campaign_end` trailer carries
+`aborted_at` (`task/arm/rN`) and `error` (the exception class, never its message), and `report.py`
+prints them in the incomplete-campaign warning. An arm in neither `ARM_META` nor the paired arms
+(`codex`, `thclaws`; `dummy` is exempt; `chela-agent-sdk` is probed) gets a driver warning, not an error. `load_task` refuses a field of the wrong
+type (`fixture`, `timeout_secs`, `prompt`, `verify_cmd`, `verify_script`) before any run starts.
 
 **Fairness gate** (chela#777). `report.py` stops, with a non-zero exit, unless the
 fair-comparison invariant holds for the counted runs of the reported arms, one arm included:
@@ -146,6 +228,22 @@ fair-comparison invariant holds for the counted runs of the reported arms, one a
   `task_sha256` and `fixture_sha256`;
 - within an arm, all agree on `harness_sha256`, `model` and `model_reported` (an absent key
   and a `null` one differ); a claude-code* or chela* run needs both model identities;
+- stream lines (B26, chela#1103): what a non-JSON line means depends on the arm's declared stream
+  (`STREAM_KIND` in `run.py`). A stream-json arm (claude-code*, chela*) counts every one (bar the B32 info lines, below) as a
+  `stream_parse_errors` and keeps up to 3 redacted, clipped samples in `stream_parse_error_samples`
+  (the archived chela-codex records hold only the count, so the 4-7 failing lines per run were not
+  named before B32 and were not filtered). `codex-sol` runs `codex exec --json` (codex-cli 0.172.0): a line
+  that opens `{` and does not parse is an error, other plain stdout lines are `stream_noise_lines`,
+  information only. B34 (chela#1123): the harness's stderr is captured apart from stdout (`stderr=PIPE`, drained by a reader thread so neither stream can block the other; the same 8 MB cap, `stderr_truncated` when exceeded), so the stream parser sees stdout only. chela prints every `[tag]` diagnostic on stderr, so those lines arrive there now. Stderr is recorded as information only: `stderr_lines` (count of non-empty lines), `stderr_kinds` (the B32 bucketing below, over all non-warning lines: redacted, bidi and zero-width stripped, digits folded, 20 kinds plus `_other`; only the first 2000 non-warning lines are bucketed in detail, the rest count under `_other`), `stderr_warning_lines` and `stderr_warning_samples` (lines matching B32's warn/error/fail guard, at most 3 redacted samples: the first warning and the last two; not in `stderr_kinds`, so the kind counts plus `stderr_warning_lines` add up to `stderr_lines`). A stderr warning does not weaken a run: a non-zero exit, a missing event stream, a harness error, a timeout and a stall already do, and stderr warnings never weakened the codex arms (plain `codex` writes its whole progress transcript there). `report.py` weakens a run only for a malformed value (`stderr_lines=malformed`, `stderr_kinds=malformed`, `stderr_warning_lines=malformed`, `stderr_truncated=malformed`). The auth and usage-error signatures still read stderr (the tail of stdout and of stderr for auth; stdout plus stderr, under 4096 bytes together and neither truncated, for a usage error). Plain `codex` stdout stays unparsed; `codex_usage` and `stream_no_events` read stdout only. The B32 classifier below stays as the fallback for an info line that still lands on a chela-* stdout. Reader failures: any exception in the stderr reader is recorded as `stderr_read_error` (type name and errno) and the pipe is still drained to EOF; it weakens the run (`stderr_read_error=<type>`). If a background child still holds the pipe when the 2 s join ends, `stderr_incomplete` is set (information only: a detached child is common, so it does not weaken; the usage-error signature is skipped for such a run). `stderr_truncated` and `stderr_incomplete` are listed in a `Stderr notes` section of the report. The auth signature reads a rolling tail of the last 2000 bytes of stderr (not the capped first 8 MB), and from stdout the error-typed JSON events (type containing error or fail), plus the plain stdout tail only when stderr was empty: with stderr present, an agent's own result text (`HTTP 401`) never turns a task fail into `infra_error:auth`. A json or jsonl stream with no parsed event on stdout sets `stream_no_events` whatever stderr held, so a run that died with only stderr output is weakened. A `stderr_kinds` key that holds a folded secret fragment is counted under `_withheld` and a warning sample that does is replaced by the withheld marker (B32 round 2 protection, shared). B32 (chela#1123): on a chela-* arm only (claude-code* keeps the strict count), a non-JSON line `[tag] text` is `stream_info_lines`, information only, when the tag is in `INFO_TAGS` and the text fully matches one benign message shape in `INFO_SHAPES` (`run.py`; the shapes come from the print sites in `crates/`): `[skills] discovered N skills: ...` and `no filesystem skills; built-in fallback active: ...`; `[cost] no pricing for model=...; cost is reported as n/a` and `model=... pricing_source=...`; `[prompt] system prompt: N chars (~N tokens, N sections)` and `override loaded: '...' from ...`; `[compact] trigger=... occupancy N%: ... — N -> N est. tokens, exhausted=false, ratio=...` and `N → N tokens`. Everything else is still a parse error and weakens the run: any other text under those tags, every `[agents]` line, `[compact]` lines about a lossy summary or a fallback, `[chela]`, `[git]`, `[agent_sdk]`, a malformed tag (`[skills]` with no space, `[SKILLS] x`), a line holding `{"` (an event fused onto an info prefix), and JSON that does not parse. A second guard looks anywhere in the text for warn, error, fail, panic, fatal, exception, traceback, cannot, could not, unable, denied, timeout, abort, did not load, unavailable or must be; it wins over the allowlist (a false parse error only weakens a run, a false info line would hide a failure). A json or jsonl stream with no parsed event sets `stream_no_events` (B34). `stream_info_kinds` holds, per distinct kind (bidi and zero-width characters stripped first, then redacted, digits folded, first 40 chars; a key that still holds a digit-folded secret fragment of 8+ chars is counted under `_withheld`), a count and the first line as a redacted, clipped sample; at most 20 kinds, later new kinds count under `_other` (a flagged line never does). `report.py` weakens a run whose `stream_info_lines` is not a non-negative int, or whose `stream_info_kinds` is not `{count, sample}` entries adding up to it (`stream_info_lines=malformed` / `stream_info_kinds=malformed`). The Campaign A re-check in `test_b32.py` uses a synthetic fixture built from the sample lines; the rerun on the real `campA-*.jsonl` is pending. Plain `codex` declares no JSON stream and counts nothing: the plain `codex` arm no longer records `stream_parse_errors`, because its stdout is prose and every line would have counted as an error. A `codex-sol` run whose stream held no parseable event is weakened (`stream_no_events`), and a noise line holding `{"type"` counts as a parse error (an event interleaved with stderr). `verify_detail` keeps the redacted, clipped stdout and stderr of the AST verifier and of a `verify_script`. A `verify_script` runs through a small wrapper (`SCRIPT_WRAPPER` in `run.py`) that prints `VERDICT: accept` / `VERDICT: reject` for its exit 0 / 1, on a saved copy of stdout while fd 1 points at stderr (so a child process cannot break or forge the marker). Exit 0 / 1 without that marker (a bwrap or interpreter failure), or any other exit code, is `VERIFY_ERROR`, never a reject, and its `verify_detail` always starts `no verdict marker; exit code <rc>`. An uncaught exception is classified by where it came from: a failure caused by what the run left in the workdir rejects (exit 1): `FileNotFoundError`, `NotADirectoryError`, `IsADirectoryError` or `PermissionError` whose `filename` is under the cwd, `yaml.YAMLError`, `UnicodeDecodeError`, `RecursionError`. Everything else is `VERIFY_ERROR`: a missing executable (`subprocess`), a path outside the workdir, an error with no filename, an `ImportError`, a bug in the verifier. In a run with no sandbox, `verify_detail` keeps only the last output line (the exception class and message). A missing `verify_ast/` package, one with no `.py` file, or an unreadable source or wheel pin file fails the run (infra error); its error name is not hashed into `task_sha256`. `codex_usage` (sum of
+  `turn.completed` usage) is information only, never `tokens`.
+- `scope_exempt_changes` is a 20-entry sample; `scope_exempt_summary` counts every exempt change per
+  category, and a truncated sample is not "unknown" when the summary names only categories exempt for
+  the arm and adds up to `scope_exempt_count`. `scope_exempt_removed_before_verify` weakens a run while
+  the exempt set is not accounted for that way, and also when a removed state dir held more than the
+  sample cap (`EXEMPT_SAMPLE_MAX`, 20) of changes per `scope_exempt_summary`: the summary proves how the
+  changes are categorised, not that verify did not need that much removed state (B29, chela#1112). A
+  removed dir with no integer entry in the summary also keeps the flag. A removed dir at or under the cap, beside a larger one that was not removed, does not weaken the run. Since B41 `run.py` writes the record for a passing run too when a removed dir's summary entry is above the cap (it used to write it on a failure only), so a pass cannot read as if the removed state had been fully seen; a pass with every removed dir at or under the cap carries no record, as before. Records from before B41 load and are judged by the same rules.
+- s3, b4 and f1 are graded by the AST verifiers (`verify_ast:` in the task YAML); f1 joined in B41 (#1122), when `compare.py` came to cover it. The regex `verify/check_*.py` files stay as the compare oracle.
 - no run carries a weakening signal (a non-zero or unknown exit, a timeout or stall, partial or
   missing metrics, stream parse errors, no sandbox, a reported model that is not the configured
   one, an inconclusive verify, an error after the harness ran, a scope-exempt change that is
@@ -164,17 +262,117 @@ the report with its file:line (`turn_cap` a positive integer, `task_timeout_secs
 positive number, the three hashes 64 lowercase hex digits, `sandbox` and `stream_data_complete`
 booleans, `model`/`model_reported` non-empty strings, `harness_exit_code` and
 `harness_reported_exit_code` integers, never booleans, `scope_exempt_changes` a list of distinct strings
-and `scope_exempt_count` an integer no smaller than it; `null` means unknown and weakens the run).
+and `scope_exempt_count` an integer no smaller than it, `scope_unreadable` a list of strings and
+`scope_unreadable_count` an integer >= 0 and no smaller than its sample; `null` means unknown and weakens the run).
+`scope_unreadable` (a sample of 5) and `scope_unreadable_count` are written when a path in the work
+tree was unreadable both before and after the run: the scope check could not compare it, so the
+run is recorded as weakened rather than failed (the unreadable path is not the agent's doing).
+These two keys, like the scope check itself, are recorded only for tasks that declare
+`allowed_edits`. A path unreadable only after the run still fails it (`UNREADABLE_AFTER_RUN`). `tree_hashes` also
+records an empty directory as a `dir:empty` entry, so one the run created outside `allowed_edits`
+is a `SCOPE_VIOLATION`, except an arm's own empty state directory (`.sandbox-tmp`, `.codex`, ...,
+recorded without its trailing slash), which is scope-exempt like the files under it; an empty directory that gains or loses its files is not a change of its
+own.
 So do a duplicate key in one object, a bare `NaN`/`Infinity` and an integer past the JSON
 parser's digit limit. `fixture_sha256` hashes every fixture file in full with its executable bits,
 and every directory, empty ones included (the scope hashes read only the head of a file over
 64 MiB); a fixture it
 cannot hash (unreadable, or over 1 GiB) gets `null` and `fixture_hash_incomplete`.
+`fixture_digest_version` (an integer, 2 today) names the algorithm that produced the digest: a row
+with a digest and no version, or another version, is weakened, and one task's runs must agree on
+it. A row with neither field is unchanged (`fixture_sha256` unknown).
 
 The `WEAKENING` table in `report.py` lists every signal. `--allow-mixed` prints the report anyway
 under a MIXED banner, with "Weakened runs", "Mixed arms" and "Shared keys that differ" sections
 at the end. Do not publish a MIXED report's comparisons. Results files written before these keys
 existed (no `turn_cap`, `task_sha256`, ...) only render with `--allow-mixed`.
+
+`report.py` exit codes: `0` a clean report (no `WARNING:` line); `1` the report stopped (every refusal, with a message,
+and an arm with no counted run even under `--allow-mixed`); `2` a command-line error; `3` a MIXED
+report was printed under `--allow-mixed`; `4` a report that is not MIXED was printed with `WARNING:`
+lines at the top. Precedence: 1 > 3 > 4 > 0. A script can tell a printed MIXED or warned report
+from a clean one by the code, and from a refusal by the missing report.
+
+Audit of the exit code 4 (B31, chela#1070): no caller in `ci/`, `.github/`, `scripts/` or `bench/` reads
+`report.py`'s exit code (only prose in this README names the script), so the 0 -> 4 change broke nothing
+in the repo. A script outside the repo that treated non-zero as failure sees 4 for a warned report: check
+the code (`4` = printed with warnings) rather than non-zero.
+
+Re-audit (B36, chela#1127): a grep of `bench/`, `scripts/`, `ci/` and `.github/` for `report.py` / `bench.report` finds
+no caller that runs it or reads its exit code. The only hits are prose and comments (this README, `run.py`,
+`scope_exempt.py`, `fixture_version.py`, the tests, and a docstring of `results/2026-11-01/phase1_merge_infra_reruns.py`).
+Nothing is broken, so the exit codes are unchanged. A future CI step must test for `4` (warned report) explicitly.
+
+B36 (chela#1127): after the harness has been waited for, `run.py` sends SIGKILL to its process group (`reap_group`; the
+harness is started with `start_new_session=True`, so the group id is its pid), before the tree is hashed, so a child
+left in that group cannot keep writing into the workdir after the hash. It then polls signal 0 on the group for up to
+2 s until the group is gone; a group whose remaining members are all zombies (state `Z` in `/proc/<pid>/stat`, where
+`/proc` exists) counts as dead. It refuses a pid <= 1 and our own group and never crashes. The timeout and stall kills
+in the poll loop go through the same guard. Records:
+
+- `killpg_reaped: true` (information only): SIGKILL reached live members, so the harness did leave a child behind.
+- `killpg_error` (weakens the run): killpg failed (EPERM or another OSError) or the group was still alive after the
+  wait (`group still alive after SIGKILL`). A child may still be writing, so the run is not a clean measurement.
+  `report.py` lists both keys in a `Reap notes` section next to `Stderr notes`.
+
+Residual risks, stated plainly. A child that left the group (`setsid`) is out of reach of killpg. For that,
+`run.py` hashes the tree a second time right before verify starts and compares it with the scope-check hash: a
+difference sets `tree_changed_after_hash` (up to 10 sanitised paths; `tree_changed_after_hash_count` holds the total)
+and weakens the run. Escapees are detected only up to the start of verify; a write after that point is not seen. Under
+bwrap, `--unshare-pid --die-with-parent` gives extra protection: the sandbox's pid namespace ends every process in it
+when the sandbox exits. Also, if every group member is gone the pid could in theory be reused by an unrelated group
+leader between `wait()` and `killpg`; the window is microseconds and the group id of a live harness cannot be
+reused while any member lives.
+
+Tests: `test_b36.py` starts a real detached grandchild (`sleep 30 &`) and proves it is gone, runs the real sandbox
+(`NO_SANDBOX=False`, the real `tree_hashes` as a spy) on a tiny tree, and runs a sandboxed `sleep &` to check that
+no process with its command line survives the run (an end-state check: bwrap's own pid namespace also ends it, so the
+test cannot tell the two mechanisms apart, and the pid file is useless since the namespace hides host pids). Those two
+tests need a working bwrap. Without one they skip with the first 200 characters of the probe's stderr as the reason;
+`BENCH_REQUIRE_BWRAP=1` turns that skip into a failure, so a campaign host cannot lose them silently. Colima VM run:
+`colima ssh -- bash -c 'cd <repo> && BENCH_REQUIRE_BWRAP=1 python3 -m pytest bench -q -p no:cacheprovider'`.
+
+B36 (chela#1122): a `verify_script` whose script closes the saved stdout copy loses the `VERDICT:` marker. The wrapper now
+prints `VERDICT-FALLBACK: accept|reject` on stderr in that case. Trust level: none. stderr is shared with the script and
+every process it starts, so anyone can print that line. A run whose only marker is the fallback stays `VERIFY_ERROR`
+(never a PASS, never a quiet reject); `verify_detail` (control and bidi characters stripped) gains `unauthenticated fallback marker on stderr: <word> (not
+trusted)`, or `... disagrees with the exit code` when the word and the exit code differ, for a human reader. The AST
+verifier cli has no saved fd (it prints the marker once, directly) and gets no fallback. The AST verifiers also read a
+brace-less gate (`if (!isRedisHealthy()) return ...;`) in s3 and b4, and a b4 `Promise.race` wrapped in a guard or a helper
+is a conservative reject (the eval must be an unconditional direct statement of the try body).
+
+B39 (chela#1132): the s3 and b4 guard condition must be exactly the negated health check `!isRedisHealthy()` in BOTH the
+regex and the AST verifiers (whitespace and redundant parentheses allowed). The positive test, `|| x`, `&& x`, a wrapping
+call (`foo(isRedisHealthy())`), `!!`, `?.()` and an argument are rejected: the task requires failing open on every outage,
+so even `!isRedisHealthy() && x` (open only when `x` holds) is wrong.
+
+`report.py` also prints "Auth write-back and codex usage (information only)" when a counted run has
+`auth_writeback` or `codex_usage`: per arm, how many runs wrote the refreshed login back
+(`written` / `unchanged` / `rejected` / none) and the sum of the `turn.completed` usage of the runs that
+reported all three counts. It is never `tokens`, is not priced and enters no total. The `codex exec --json`
+usage shape (`input_tokens`, `cached_input_tokens`, `output_tokens`, codex-cli 0.172.0) is not confirmed
+against a live run in this repo (no recorded stream): an absent or odd value leaves the run unpriced and
+unchanged, as before.
+
+**`task_sha256` changed in B31 for `verify_ast:` tasks (s3, b4).** The digest now covers every file
+under `verify_ast/` (by relative path, so the PyYAML pin and any data file count) instead of the `*.py`
+file names and bytes only, so a `verify_ast:` task has a different `task_sha256` after B31 than before. Do
+not compare or merge records from before and after B31 for those tasks (the fairness gate would report the
+task identity as differing): re-run them. Campaign A (`bench/results/2026-11-26`, run at 7bfc6d6) is
+pre-B31. Tasks with no `verify_ast` keep their digest (f1 had none until B41, see below). Also new: an oversize file (above `TREE_HASH_MAX`)
+is hashed by head, size and mtime, and a loader failure of the AST verifier (a wheel that does not load,
+PyYAML included) is `VERIFY_ERROR`, never a reject.
+
+**`task_sha256` of f1 changed in B41.** f1 gained `verify_ast:` (and the `verify_ast/` digest covers the f1 checker), so a pre-B41 f1 record fails the fairness gate against a B41 one: re-run f1 rather than merge it.
+
+**Open audit (chela#1070): which empty directories do the real arms create?** `tree_hashes` records an
+empty directory as `dir:empty`, and one outside an arm's exempt prefixes is a `SCOPE_VIOLATION`; a
+directory that gains only an exempt child (`d` -> `d/__pycache__`) also counts as changed since B31.
+Nobody has run the real arms to list the empty directories they create (or that a fixture ships and the
+arm fills with caches); that needs live quota, so it stays open. Until it is done, a surprising
+SCOPE_VIOLATION naming a directory is evidence for the audit, not necessarily a task edit. B31 also
+records FIFOs and sockets (`special:`) and a directory's permission bits (`rel/` entries, only when the
+directory exists before and after) in the tree hash.
 
 `bench/validate_stream.py <file>` checks a chela stream-json log against the event schema.
 

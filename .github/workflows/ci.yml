@@ -1,6 +1,7 @@
 name: ci
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 permissions:
@@ -46,6 +47,7 @@ env:
 jobs:
   check:
     runs-on: [self-hosted, goko]
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     # A backstop, not a performance target. Per-test defences only cover the failure modes
     # someone anticipated; a job-level bound covers the ones nobody did, which is the whole
     # point (chela#36 — during PR #29 a harness bug made a mutation run hang instead of going
@@ -91,7 +93,8 @@ jobs:
     # this repo enforces that. The `concurrency:` groups above (#916) dedupe runs of one ref
     # or SHA only; they do not stop two refs running on two runners at once.
     # Re-measure before changing this value; do not size it from a recent window.
-    timeout-minutes: 60
+    # 90m keeps the 60m execution budget above plus three 10m slot waits.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # chela#708: one target dir per gate run's owner — per runner here, the checkout's own
@@ -136,8 +139,10 @@ jobs:
       # none of them degrades to a pass when a dependency goes missing.
       - name: gates-wired self-test
         run: ci/test-gates-wired.sh
+      - name: PR-guard workflow shape self-test (Actions-cost batch)
+        run: ci/test-guard-workflow.sh
       - name: gate-dependency self-test
-        run: ci/test-gate-dependencies.sh
+        run: bash scripts/ci-heavy.sh ci/test-gate-dependencies.sh
       - name: claim-drift gate
         run: scripts/claim-drift-gate.sh
       - name: claim-drift self-test
@@ -155,7 +160,7 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all --check
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: bash scripts/ci-heavy.sh cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo check
         run: cargo check --workspace --all-targets --locked
       - name: cargo test
@@ -172,7 +177,7 @@ jobs:
         # CI runs the confinement tests to completion instead of stepping over them.
         env:
           CHELA_REQUIRE_CONFINEMENT: "1"
-        run: cargo test --workspace --locked
+        run: bash scripts/ci-heavy.sh cargo test --workspace --locked
       - name: LOC gate
         run: scripts/loc-gate.sh
       - name: LOC gate self-test
@@ -336,7 +341,7 @@ jobs:
       - name: executor/bench separation gate
         # Refs arrive as env values, never as interpolated code. See the note above.
         # chela#647: rule B (branch-name) is NOT applied here — PR metadata must not steer a
-        # pull_request check (merger-policy GATE-INTEGRITY-VERIFIED). bench-branch-guard.yml
+        # pull_request check (merger-policy GATE-INTEGRITY-VERIFIED). gate-rules-guard.yml
         # (pull_request_target, base-branch code) enforces it instead.
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}

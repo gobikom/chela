@@ -278,7 +278,20 @@ resume(session_id) -> session                           # reattach from SQLite s
   - **(chela#868/#869 R1) Counting rules.** A call with no model is unpriced everywhere
     (bin ledger and kernel `Spend`) — this supersedes the plan's "model-less call priced at
     the turn's model" rule; production always wraps the client in `FallbackApiClient`, whose
-    active model is always named. A provider attempt that fails counts as a call once its
+    active model is always named. **(chela#1003) The serving model.** A call is tagged and
+    priced at the model its own response names whenever it names one; the requested (active)
+    model is the fallback only. On the Anthropic HTTP path that is `message_start.message.model`
+    (the non-streaming retry: the body's `model`), on the OpenAI chat-completions path the
+    first chunk's `model`. A response naming the requested id (ASCII case and a `[1m]` suffix
+    aside) or its dated snapshot (`<requested>-YYYYMMDD` or `-YYYY-MM-DD`, the id an alias
+    resolves to) is the requested model and keeps its tag and its registry price; any other
+    name is another model, recorded as the turn's one call at that name (a failed attempt
+    whose stream named one is recorded at it too). The name is provider text, used as a
+    pricing key and a tag only: characters outside the model-id set are replaced and the
+    length is capped, and a name that matches no price is unpriced (never $0, never the
+    requested model's price). The ChatGPT/Codex Responses path is not tagged: a
+    `chatgpt-codex/` call is unpriced by rule, and a bare response id would lose that prefix.
+    A provider attempt that fails counts as a call once its
     stream has opened (HTTP 200, events begun); a connect failure or an HTTP error status
     does not. An attempt that opened and then failed (mid-stream error, truncation retried
     without streaming, a fallback hop) counts with its usage only when Anthropic sent a
@@ -355,7 +368,16 @@ resume(session_id) -> session                           # reattach from SQLite s
     streamed content but no `message_delta` is kept, priced from its `assistant` reading when
     one reported its input side, else `usage_missing`. A failed turn keeps a started call too.
     A result-only call is at the ghosts' model when they name exactly one; when they name
-    several it has no model and is `usage_missing`. A turn that ends at a clean EOF with no
+    several it has no model and is `usage_missing`. **(chela#1003)** When the `result` of
+    such a turn carries `modelUsage`, its keys (`<synthetic>` aside) name the serving models
+    and take precedence over the ghosts: one key is the call's model, priced at the `result`
+    total under the rules below; several keys, each entry with its own readable counts
+    (`inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens`, an
+    input side reported, no unreadable field), are one call per model, each with its own
+    usage at its own rate, so the turn costs their sum and an unpriced model leaves it
+    partial; if any entry lacks whole counts the split is unknown and the turn is one
+    `usage_missing` call with no model. `costUSD` in an entry is never used. As for the
+    total, this holds only on the subprocess's first `result`. A turn that ends at a clean EOF with no
     `result` keeps its started calls, and each stream's last call, unless its usage is final,
     is `usage_missing` as on a failed turn. The ghost, `message_delta` and `message_stop`
     handling applies only when the SDK sends `stream_event` frames. The `result` frame's usage
@@ -440,7 +462,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     `kernel.yama.ptrace_scope` ≥ 1), `unknown_request`, `action_mismatch` and `invalid_transition` (below);
     **interactive approval** (P1b, `--approval-channel` only): when the tier rule's
     `require_approval` is the only thing between a tool call and running it, the kernel emits
-    `approval_request {id, tool, action, action_hash, tier, rule, reason}` (one channel for the direct tool loop, skill bash steps and the `agent/` bridge) and waits (bounded:
+    `approval_request {id, tool, action, action_hash, tier, rule, reason, action_display?, reason_display?, hidden_parts?}` (the optional `*_display` fields are masked copies for the operator-visible prompt, with `hidden_parts` counting what they hide; `action` and `action_hash` stay as hashed; one channel for the direct tool loop, skill bash steps and the `agent/` bridge) and waits (bounded:
     600 s, `CHELA_APPROVAL_TIMEOUT_SECS`; expiry is a deny with reason `timeout`; an interrupt
     or a session dir nobody has attached to is a deny too). The answer is the frame
     `approval_answer {request_id, action_hash, decision: allow|allow_session|edit|deny,
@@ -452,7 +474,18 @@ resume(session_id) -> session                           # reattach from SQLite s
     only) is a new action that goes through the whole policy chain again, and `allow_session`
     pre-answers the same (rule, normalised action) for the rest of the session. A deny from any
     other layer (forbidden, git-safety, secret, phase, hook, headless) is never asked, and no
-    other mode ever waits;
+    other mode ever waits. **Default tier (chela#1192):** with `--approval-channel`, when the
+    operator's `tool_tiers` names no command tool (`bash`, `monitor_start`), those tools default
+    to `require_approval`, so a UI gets an `approval_request` without configuring a tier; an
+    explicit tier on either (`auto_allow`, `forbidden`, `require_approval`) wins, and without
+    the flag nothing changes. This only adds an Ask: when credentials are on disk and no
+    `--sandbox` confinement is active, headless denies `bash` terminally (chela#24) and that
+    deny is never turned into a request. chela says so once at startup as
+    `error {code: "bash_unavailable", fatal: false}` (held after `process_start` like
+    `policy_waived`); start with `--sandbox <preset>` to make bash approvable. A prompt re-sent
+    inside the 300 s dedup window makes no provider call: its `input_ack` (accepted) is
+    followed directly by `turn_end {stop_reason: "duplicate_skipped"}`, with no `turn_start`
+    and no `message`; `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);
     **user requests** (P1c, `--approval-channel` only, queued as work and run between turns
     in arrival order): `user_shell {command}` runs a command the user typed through the
     complete `bash` policy chain with one waiver, the tier rule's `require_approval` (the user

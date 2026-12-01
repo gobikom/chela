@@ -70,6 +70,69 @@ pub use types::{
     Usage,
 };
 
+/// chela#1003: the model a response says served it, when that is not the model the request
+/// named — `None` when the response names nothing, names `<synthetic>`, or names the requested
+/// model (ASCII case and a `[1m]` suffix aside), including its dated snapshot (`<requested>`
+/// plus `-YYYYMMDD` or `-YYYY-MM-DD`: the id an alias resolves to, which must keep the
+/// alias's registry price and tag). The name is provider text: it is used as a pricing key
+/// and a tag only, so every character outside the model-id set is replaced and the length is
+/// capped before it can reach a log line — such a name matches no price and stays unpriced.
+#[must_use]
+pub fn serving_model(requested: &str, named: &str) -> Option<String> {
+    let named = named.trim();
+    let requested = requested.trim().trim_end_matches("[1m]");
+    if named.is_empty() || named == "<synthetic>" || named.eq_ignore_ascii_case(requested) {
+        return None;
+    }
+    let dated = named
+        .get(..requested.len())
+        .filter(|head| head.eq_ignore_ascii_case(requested))
+        .and_then(|_| named[requested.len()..].strip_prefix('-'))
+        .is_some_and(|date| {
+            let digits = date.bytes().filter(u8::is_ascii_digit).count();
+            let dashes = date.bytes().filter(|b| *b == b'-').count();
+            digits == 8 && ((dashes == 0 && date.len() == 8) || (dashes == 2 && date.len() == 10))
+        });
+    if dated && !requested.is_empty() {
+        return None;
+    }
+    let keep = |c: char| c.is_ascii_alphanumeric() || "._:/@[]-".contains(c);
+    Some(
+        named
+            .chars()
+            .take(128)
+            .map(|c| if keep(c) { c } else { '?' })
+            .collect(),
+    )
+}
+
+/// chela#1003: when the response named another model than `requested` ([`serving_model`]),
+/// record the call at that model — an [`AssistantEvent::SubprocessCall`] carrying the stream's
+/// final usage (`None` when it reported none: usage-missing), placed before the stop. The
+/// kernel then reports this one call instead of a call at the active model.
+///
+/// [`AssistantEvent::SubprocessCall`]: chela_kernel::AssistantEvent::SubprocessCall
+pub fn tag_serving_model(
+    events: &mut Vec<chela_kernel::AssistantEvent>,
+    requested: &str,
+    named: Option<&str>,
+) {
+    use chela_kernel::AssistantEvent;
+    let Some(model) = named.and_then(|named| serving_model(requested, named)) else {
+        return;
+    };
+    let usage = events.iter().rev().find_map(|event| match event {
+        AssistantEvent::Usage(usage) => Some(*usage),
+        _ => None,
+    });
+    let stop = events
+        .iter()
+        .rposition(|event| matches!(event, AssistantEvent::MessageStop))
+        .unwrap_or(events.len());
+    let model = Some(model);
+    events.insert(stop, AssistantEvent::SubprocessCall { model, usage });
+}
+
 /// Runs `body`, which MUST panic, and returns the panic message.
 ///
 /// The default hook is silenced first: the caller is about to inspect a message that may
@@ -145,4 +208,96 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
     test_env_mutex()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod serving_model_tests {
+    use super::{serving_model, tag_serving_model};
+    use chela_kernel::AssistantEvent;
+
+    #[test]
+    fn the_requested_model_and_its_dated_snapshot_are_not_another_model() {
+        for (requested, named) in [
+            ("claude-opus-5", "claude-opus-5"),
+            ("claude-opus-5[1m]", "claude-opus-5"),
+            ("glm-5.3", "GLM-5.3"),
+            ("claude-sonnet-5-5", "claude-sonnet-5-5-20260301"),
+            ("gpt-6.1-terra", "gpt-6.1-terra-2026-04-14"),
+            ("claude-opus-5", ""),
+            ("claude-opus-5", "  "),
+            ("claude-opus-5", "<synthetic>"),
+        ] {
+            assert_eq!(
+                serving_model(requested, named),
+                None,
+                "{requested} / {named}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_model_is_named_and_a_version_step_is_not_a_date() {
+        for (requested, named) in [
+            ("claude-haiku-5-5", "claude-opus-5"),
+            ("claude-opus-5", "claude-opus-5-5"),
+            ("claude-opus-5", "claude-opus-5-2026030"),
+            ("claude-opus-5", "claude-opus-5-2026-0301"),
+            ("claude-opus-5", "claude-opus-5-fast"),
+            ("", "20260301"),
+        ] {
+            assert_eq!(
+                serving_model(requested, named).as_deref(),
+                Some(named),
+                "{requested} / {named}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hostile_name_is_made_inert_and_bounded() {
+        let named = "evil\u{1b}[31m\r\n::error::x y\u{202e}";
+        let tag = serving_model("claude-opus-5", named).expect("another model");
+        assert_eq!(tag, "evil?[31m??::error::x?y?");
+        let long = serving_model("m", &"a".repeat(500)).expect("another model");
+        assert_eq!(long.len(), 128);
+    }
+
+    #[test]
+    fn the_tag_carries_the_final_usage_and_sits_before_the_stop() {
+        let usage = chela_context::TokenUsage {
+            input_tokens: 7,
+            output_tokens: 3,
+            ..Default::default()
+        };
+        let mut events = vec![
+            AssistantEvent::TextDelta("hi".to_string()),
+            AssistantEvent::Usage(usage),
+            AssistantEvent::MessageStop,
+        ];
+        tag_serving_model(&mut events, "claude-haiku-5-5", Some("claude-opus-5"));
+        assert_eq!(events.len(), 4);
+        assert!(matches!(
+            &events[2],
+            AssistantEvent::SubprocessCall { model: Some(m), usage: Some(u) }
+                if m == "claude-opus-5" && *u == usage
+        ));
+        assert!(matches!(events[3], AssistantEvent::MessageStop));
+
+        // No usage reported: the call is still named, as usage-missing.
+        let mut bare = vec![AssistantEvent::MessageStop];
+        tag_serving_model(&mut bare, "claude-haiku-5-5", Some("claude-opus-5"));
+        assert!(matches!(
+            &bare[0],
+            AssistantEvent::SubprocessCall {
+                model: Some(_),
+                usage: None
+            }
+        ));
+
+        // The requested model, or no name at all: nothing is added.
+        let mut same = vec![AssistantEvent::MessageStop];
+        tag_serving_model(&mut same, "claude-opus-5", Some("claude-opus-5-20260301"));
+        tag_serving_model(&mut same, "claude-opus-5", None);
+        assert_eq!(same.len(), 1);
+    }
 }

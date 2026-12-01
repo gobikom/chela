@@ -502,6 +502,106 @@ $FIRST
         if: always()
         run: "true"
 YML
+wf accept-draft-guard <<YML
+jobs:
+  check:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    steps:
+$FIRST
+YML
+reset_markers
+if run_tool accept-draft-guard 0 --workflow "$SCRATCH/accept-draft-guard.yml"; then
+  if marker first; then pass 'accept-draft-guard: the literal job guard runs locally'
+  else fail 'accept-draft-guard: the step did not run'; fi
+fi
+
+# H1–H12 plus regressions for the R1 launch and cleanup failures.
+for row in {1..16}; do
+  slot_home="$SCRATCH/slot-$row"
+  slot="$slot_home/ops/bin/ci-slot"
+  slot_tmp="$slot_home/tmp"
+  counter="$slot_home/count"
+  mkdir -p "${slot%/*}" "$slot_tmp"
+  expected=42
+  behavior=exit
+  slot_path=$PATH
+  home_env=("HOME=$slot_home")
+  case $row in
+    1) ;; # Missing.
+    2) mkdir "$slot" ;;
+    3) ln -s "$slot_home/missing" "$slot" ;;
+    4) touch "$slot" ;;
+    5) printf '#!/nonexistent/ci-heavy-fixture\n' > "$slot" ;;
+    6) printf '#!/bin/bash\nexit 126\n' > "$slot" ;; # Also fails under root, which can read mode 0100.
+    7) printf '#!/bin/bash\nexit 2\n' > "$slot" ;;
+    13) home_env=(-u HOME) ;;
+    14) home_env=(HOME=) ;;
+    8|9|10|11|12|15|16)
+      cat > "$slot" <<'SH'
+#!/bin/bash
+printf '%s\n' "$@" > "$HOME/argv"
+[[ $# -ge 6 && $1 == --exclusive && $2 == chela-ci && $3 == --max-wait && $4 == 600 && $5 == -- ]] || exit 2
+shift 5
+if [[ ${HOME##*/} == slot-15 ]]; then
+  # Fail the start write before exec, by dropping the inherited write fd.
+  marker_fd=$5
+  [[ $marker_fd =~ ^[0-9]+$ ]] || exit 99
+  exec {marker_fd}>&-
+fi
+exec "$@"
+SH
+      case $row in
+        9) expected=143; behavior=signal ;;
+        10) expected=2 ;;
+        11)
+          mkdir "$slot_home/bin"
+          printf '#!/bin/bash\nexit 1\n' > "$slot_home/bin/mktemp"
+          chmod 700 "$slot_home/bin/mktemp"
+          slot_path="$slot_home/bin:$PATH"
+          ;;
+        12) ln -s "$PWD" "$slot_tmp/workspace"; slot_tmp="$slot_tmp/workspace" ;;
+        16) behavior=clean-temp ;;
+      esac
+      ;;
+  esac
+  if [[ -f $slot ]]; then chmod 700 "$slot"; fi
+  if [[ $row == 6 ]]; then chmod 100 "$slot"; fi
+  workspace_before=$(git status --porcelain --ignored)
+  slot_rc=0
+  slot_output=$(env "${home_env[@]}" RUNNER_TEMP= TMPDIR="$slot_tmp" PATH="$slot_path" bash scripts/ci-heavy.sh \
+    bash -c 'printf "ran\n" >> "$1"; case $2 in signal) kill -TERM "$$";; clean-temp) rm -rf -- "$4";; esac; exit "$3"' \
+    _ "$counter" "$behavior" "$expected" "$slot_tmp" 2>&1) || slot_rc=$?
+  if [[ $workspace_before != "$(git status --porcelain --ignored)" ]]; then
+    fail "H12: H$row modified the workspace"
+  fi
+  if [[ $slot_rc != "$expected" ]] || ! [[ -f $counter && $(wc -l < "$counter") == 1 ]]; then
+    fail "H$row: expected one run and status $expected, got status $slot_rc: $slot_output"
+  elif (( row <= 7 || (row >= 11 && row <= 15) )); then
+    if [[ $slot_output == *'::warning::ci-slot unavailable ('* ]]; then pass "H$row: unthrottled exactly once"
+    else fail "H$row: missing fallback warning: $slot_output"; fi
+  elif [[ $slot_output == *'::warning::ci-slot unavailable'* ]] || ! test -f "$slot_home/argv"; then
+    fail "H$row: did not stay in the slot: $slot_output"
+  elif ! diff -q <(printf '%s\n' --exclusive chela-ci --max-wait 600 --) <(head -n 5 "$slot_home/argv") >/dev/null; then
+    fail "H$row: unexpected slot arguments"
+  else
+    pass "H$row: slotted exactly once, status $slot_rc"
+  fi
+  if [[ $row -ge 11 && $row -le 14 && -e $slot_home/argv ]]; then fail "H$row: invoked slot without safe marker storage"; fi
+done
+usage_rc=0
+usage_output=$(bash scripts/ci-heavy.sh 2>&1) || usage_rc=$?
+if [[ $usage_rc == 2 && $usage_output == '::error::ci-heavy usage:'* ]]; then
+  pass 'ci-heavy usage: no command is an annotated error'
+else
+  fail "ci-heavy usage: unexpected status $usage_rc: $usage_output"
+fi
+refuse_case refuse-near-miss-draft-guard "job key 'if' is not supported" <<YML
+jobs:
+  check:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == true
+    steps:
+$FIRST
+YML
 refuse_case refuse-job-if "job key 'if' is not supported" <<YML
 jobs:
   check:
@@ -1068,7 +1168,8 @@ for f in $DRIFT_STUBBED; do
   printf '#!/bin/sh\nexit 0\n' > "$DRIFTREPO/$f"
   chmod +x "$DRIFTREPO/$f"
 done
-for f in ci/test-gate-dependencies.sh ci/update-loc-baselines.sh scripts/loc-gate.sh scripts/loc-count.py; do
+for f in ci/test-gate-dependencies.sh ci/update-loc-baselines.sh scripts/loc-gate.sh scripts/loc-count.py \
+         scripts/ci-heavy.sh; do
   cp -p "$f" "$DRIFTREPO/$f"
 done
 printf '#!/bin/sh\npython3 -c "import yaml"\n' > "$DRIFTREPO/ci/needs-yaml.sh"
@@ -1116,8 +1217,17 @@ summary() { printf '%s\n' "$OUT" | sed -n '/^LOCAL-GATES summary/,$p'; }
 DEPS_WORDING='allowlisted as dependency-free but exits non-zero'
 SAVED_TOOL=$TOOL
 TOOL="$DRIFTREPO/tools/local-gates.sh"
+# The copied heavy step must not contend with real jobs for the host slot.
+mkdir -p "$SCRATCH/drift-home/ops/bin"
+cat > "$SCRATCH/drift-home/ops/bin/ci-slot" <<'SH'
+#!/bin/bash
+shift 5
+exec "$@"
+SH
+chmod +x "$SCRATCH/drift-home/ops/bin/ci-slot"
 
 # Control: in sync, nothing is named — the drift wording is not printed unconditionally.
+RUN_ENV=(HOME="$SCRATCH/drift-home")
 if run_tool "drift-control" 0; then
   if grep -qE 'ADVISORY|DRIFT' <<<"$(summary)"; then fail "drift-control: drift reported on synced baselines"
   elif ! grep -qE '^  PASS .*LOC baselines drift check' <<<"$(summary)"; then fail "drift-control: the drift step is not PASS"
@@ -1129,6 +1239,7 @@ fi
 # dependency problem; the advisory step still does not fail the run.
 drift_budget $((DRIFT_TEST_LOC + 1))
 drift_commit drifted
+RUN_ENV=(HOME="$SCRATCH/drift-home")
 if run_tool "drift-named" 0; then
   if grep -qF "$DEPS_WORDING" <<<"$OUT"; then
     fail "drift-named: drift reported as a gate-dependency failure"
@@ -1149,6 +1260,7 @@ sed -i 's/^set -euo pipefail$/&\npython3 -c "import yaml"/' "$DRIFTREPO/ci/updat
 grep -qx 'python3 -c "import yaml"' "$DRIFTREPO/ci/update-loc-baselines.sh" ||
   cant_run "could not plant the dependency in the drift repo's update-loc-baselines.sh"
 drift_commit needs-yaml
+RUN_ENV=(HOME="$SCRATCH/drift-home")
 if run_tool "drift-real-dep" 1; then
   if ! grep -qF "ci/update-loc-baselines.sh is $DEPS_WORDING" <<<"$OUT"; then
     fail "drift-real-dep: a real dependency problem is not reported by the harness"

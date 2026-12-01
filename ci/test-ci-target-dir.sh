@@ -4,7 +4,8 @@
 # (bad cap values, symlinks, a missing du) — T1-T8 below. chela#925: every ::error:: value is
 # one CR-free line and mkdir -p failure is annotated — T12-T16; chela#708 item 3: that failure
 # also names the nearest existing ancestor, what it is and its disk usage, and a probe that
-# cannot run never changes its exit — T16, T16b-T16e; every control byte is shown
+# cannot run never changes its exit — T16, T16b-T16e; chela#1026: the walk ends on a relative
+# path too and df's whole stderr is shown — T16f, T16g; every control byte is shown
 # visibly, xpg_echo cannot split a line, and a control byte in GITHUB_ENV is refused — T17-T19. Sizes use whole 1M files so
 # `du -sm`, which rounds the total up, is deterministic on any block size.
 set -euo pipefail
@@ -469,6 +470,52 @@ exact_line() {
   else fail "$1: got $(printf '%q' "$OUT"), want $(printf '%q' "$2")"; fi
 }
 
+# T16g (chela#1026 item 2): df's whole stderr is shown, not its first line only — on the one
+# diagnostics line, CR, LF and ESC visible, and a `::warning::` inside it never starts a line.
+fresh_cap_case
+mkdir -p "$SCRATCH/home/.cache"; : > "$SCRATCH/home/.cache/chela-ci"
+rm -f -- "$nodn/df"
+printf '%s\n' '#!/bin/sh' 'printf "df: first line\r\n\033[31msecond line\n::warning::forged\n" >&2' 'exit 9' > "$nodn/df"; chmod 755 "$nodn/df"
+if run cap-T16g-df-multiline 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" PATH="$nodn"; then
+  if ! grep -qxF "mkdir diagnostics: disk for $SCRATCH/home/.cache/chela-ci: df unavailable (exit 9): df: first line\r\n\x1b[31msecond line\n::warning::forged" <<<"$OUT"; then
+    fail "cap-T16g: df's multi-line error is not shown whole on one escaped line: $OUT"
+  elif [ "$(grep -c '^::' <<<"$OUT")" -ne 1 ]; then fail "cap-T16g: not exactly one annotation line: $OUT"
+  elif [[ "$OUT" == *$'\r'* ]] || [[ "$OUT" == *$'\033'* ]]; then fail "cap-T16g: a raw CR or ESC reached the log: $OUT"
+  elif [ -s "$envf" ]; then fail "cap-T16g: GITHUB_ENV was written despite the mkdir failure"
+  else pass "cap-T16g: multi-line df stderr shown whole on one line, CR/LF/ESC visible, one annotation"; fi
+fi
+rm -f -- "$nodn/df"
+
+# T16f (chela#1026 item 1): a relative HOME that does not exist, from a cwd nothing can be
+# created in. The parent walk reaches a path with no slash left; it must stop there (at `.`)
+# instead of looping. The script runs under a watchdog: a hang is a failure, not a stuck job.
+# Skipped as root, where mkdir in a mode-0555 directory succeeds.
+if [ "$(id -u)" -ne 0 ]; then
+  fresh_cap_case
+  ro="$SCRATCH/ro-cwd"; mkdir -p "$ro"; chmod 555 "$ro"
+  CASES=$((CASES + 1))
+  (cd "$ro" && exec env -i PATH="$PATH" HOME=relative-missing GITHUB_ACTIONS=true \
+    RUNNER_NAME="$runner" GITHUB_ENV="$envf" bash "$SCRIPT") > "$SCRATCH/t16f.out" 2>&1 &
+  t16f_pid=$!
+  (sleep 20; kill -9 "$t16f_pid" 2>/dev/null) > /dev/null 2>&1 &
+  t16f_dog=$!
+  t16f_rc=0; wait "$t16f_pid" 2>/dev/null || t16f_rc=$?
+  kill "$t16f_dog" 2>/dev/null || true; wait "$t16f_dog" 2>/dev/null || true
+  OUT=$(cat "$SCRATCH/t16f.out")
+  chmod 755 "$ro"
+  if [ "$t16f_rc" -ne 1 ]; then
+    fail "cap-T16f: exit $t16f_rc, expected 1 (137 = killed by the 20s watchdog: the parent walk hung): $OUT"
+  elif [ "$(grep -c '^::' <<<"$OUT")" -ne 1 ] || ! grep -qxF "::error::could not create relative-missing/.cache/chela-ci/$runner/target; the cargo target dir cannot be used" <<<"$OUT"; then
+    fail "cap-T16f: not exactly the one mkdir ::error:: line: $OUT"
+  elif ! grep -qxF "mkdir diagnostics: nearest existing ancestor .: directory, not writable" <<<"$OUT"; then
+    fail "cap-T16f: the walk did not end at the current directory: $OUT"
+  elif [ -s "$envf" ]; then fail "cap-T16f: GITHUB_ENV was written despite the mkdir failure"
+  else pass "cap-T16f: relative missing HOME -> one ::error::, exit 1, no hang, nothing exported"; fi
+else
+  SKIPS="$SKIPS cap-T16f"
+  echo "CI-TARGET-DIR-TEST skip: cap-T16f (running as root: mkdir in a mode-0555 directory succeeds)"
+fi
+
 # T17: the hostile value in each named variable, one case per variable.
 fresh_cap_case
 if run cap-T17-cap 1 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" CHELA_CI_TARGET_CAP_MB="$HOSTILE"; then
@@ -497,6 +544,13 @@ if run cap-T18-xpg-echo-ok 0 BASHOPTS=xpg_echo GITHUB_ACTIONS=true RUNNER_NAME="
   if [ "$(cat "$envf")" = "CARGO_TARGET_DIR=$dir" ] && grep -qxF "cargo target dir for runner $runner: $dir" <<<"$OUT"; then
     pass "cap-T18-xpg-echo-ok: the success path is unchanged under xpg_echo"
   else fail "cap-T18-xpg-echo-ok: export or log changed under xpg_echo: $OUT"; fi
+fi
+
+# chela#1014 (plan T18): a bare C1 byte (0x9b CSI, 0x85 NEL) not led by 0xc2, and an overlong
+# form of 0x9b, are not well-formed UTF-8 — each byte shows as a visible \xHH; Thai is kept.
+STRAY=$'ไทย\x9bก\x85ข\xe0\x82\x9bค'
+if run local-1014-stray-c1 1 CARGO_TARGET_DIR="/x$STRAY"; then
+  exact_line local-1014-stray-c1 '::error::CARGO_TARGET_DIR is set (/xไทย\x9bก\x85ข\xe0\x82\x9bค) outside GitHub Actions; a local gate run builds into its own checkout'"'"'s target/, never a dir another run can share'
 fi
 
 # T19: a GITHUB_ENV path carrying LF (bash would name it raw in its own redirection error) is

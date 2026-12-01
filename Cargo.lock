@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "chela"
-version = "1.48.0"
+version = "1.49.1"
 dependencies = [
  "chela-context",
  "chela-hooks",
@@ -214,8 +214,9 @@ dependencies = [
 
 [[package]]
 name = "chela-context"
-version = "1.48.0"
+version = "1.49.1"
 dependencies = [
+ "chela-transport",
  "libc",
  "rusqlite",
  "serde",
@@ -225,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "chela-hooks"
-version = "1.48.0"
+version = "1.49.1"
 dependencies = [
  "chela-policy",
  "libc",
@@ -237,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "chela-kernel"
-version = "1.48.0"
+version = "1.49.1"
 dependencies = [
  "chela-context",
  "chela-hooks",
@@ -253,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "chela-orchestrate"
-version = "1.48.0"
+version = "1.49.1"
 dependencies = [
  "chela-context",
  "chela-transport",
@@ -265,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "chela-policy"
-version = "1.48.0"
+version = "1.49.1"
 dependencies = [
  "libc",
  "serde",
@@ -274,12 +275,14 @@ dependencies = [
 
 [[package]]
 name = "chela-providers"
-version = "1.48.0"
+version = "1.49.1"
 dependencies = [
  "base64 0.22.1",
  "chela-context",
  "chela-kernel",
+ "chela-policy",
  "chela-rpc",
+ "chela-transport",
  "futures-util",
  "libc",
  "reqwest",
@@ -293,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "chela-rpc"
-version = "1.48.0"
+version = "1.49.1"
 dependencies = [
  "chela-policy",
  "futures-util",
@@ -306,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "chela-store"
-version = "1.48.0"
+version = "1.49.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -317,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "chela-tools"
-version = "1.48.0"
+version = "1.49.1"
 dependencies = [
  "chela-context",
  "chela-hooks",
@@ -326,6 +329,7 @@ dependencies = [
  "chela-providers",
  "chela-rpc",
  "chela-store",
+ "chela-transport",
  "futures-util",
  "glob",
  "libc",
@@ -341,9 +345,11 @@ dependencies = [
 
 [[package]]
 name = "chela-transport"
-version = "1.48.0"
+version = "1.49.1"
 dependencies = [
+ "chela-policy",
  "libc",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
@@ -352,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "chela-tui"
-version = "1.48.0"
+version = "1.49.1"
 dependencies = [
  "chela-transport",
  "ratatui",

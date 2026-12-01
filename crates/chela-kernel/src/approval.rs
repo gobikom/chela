@@ -28,16 +28,38 @@ pub struct ApprovalRequest {
     /// The tier rule that asked (`tier.approval-required`).
     pub rule: String,
     pub reason: String,
+    /// chela#1129 (groundwork): `action` with credential SHAPES masked. Shape-only: a known
+    /// secret value without a credential shape is NOT masked here, and the gate that builds
+    /// the request has no session redactor, so do not treat this as safe for a non-approval
+    /// sink until the caller has run [`Self::with_redactor`] (as `SessionGate` does for its
+    /// display copy). `action` stays exact: the approver decides on it and a session rule is
+    /// keyed on it.
+    pub action_redacted: String,
+    /// Like `action_redacted` (same shape-only limit), for `reason`.
+    pub reason_redacted: String,
 }
 
 impl ApprovalRequest {
+    /// Both redacted copies recomputed with `redactor`, so known secret values are masked too.
+    #[must_use]
+    pub fn with_redactor(mut self, redactor: &chela_context::redactor::SecretRedactor) -> Self {
+        self.action_redacted = redactor.redact_for_display(&self.action);
+        self.reason_redacted = redactor.redact_for_display(&self.reason);
+        self
+    }
+
     #[must_use]
     pub fn new(id: String, tool: &str, input: &Value, rule: &str, reason: &str) -> Self {
+        let shapes =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new());
+        let action = chela_policy::normalised_action(tool, input);
         Self {
             id,
             tool: tool.to_string(),
             input: input.to_string(),
-            action: chela_policy::normalised_action(tool, input),
+            action_redacted: shapes.redact_for_display(&action),
+            reason_redacted: shapes.redact_for_display(reason),
+            action,
             rule: rule.to_string(),
             reason: reason.to_string(),
         }
@@ -280,4 +302,33 @@ pub fn edited_call_note(input: &str) -> String {
     format!(
         "\n[chela] the user edited this call before answering; the call evaluated was: {summary}"
     )
+}
+
+#[cfg(test)]
+mod redacted_copy_tests {
+    use super::*;
+
+    /// chela#1129: the redacted copies mask credential shapes while `action` and `reason`
+    /// stay exact, and `with_redactor` also masks a known (non-shaped) secret value.
+    #[test]
+    fn the_redacted_copies_mask_secrets_beside_the_exact_text() {
+        let token = format!("ghp_{}", "a".repeat(36));
+        let input = serde_json::json!({ "command": format!("curl -H 'x: {token}' fake-host") });
+        let reason = format!("needs approval for {token}");
+        let request = ApprovalRequest::new("a-0".to_string(), "bash", &input, "r", &reason);
+        assert!(request.action.contains(&token) && request.reason.contains(&token));
+        assert!(!request.action_redacted.contains(&token), "{request:?}");
+        assert!(!request.reason_redacted.contains(&token), "{request:?}");
+        assert!(request.action_redacted.contains("[REDACTED:"));
+
+        let known = serde_json::json!({ "command": "echo fake-plain-secret-value" });
+        let request = ApprovalRequest::new("a-1".to_string(), "bash", &known, "r", "why");
+        assert!(request.action_redacted.contains("fake-plain-secret-value"));
+        let redactor = chela_context::redactor::SecretRedactor::new(
+            &[("k".to_string(), "fake-plain-secret-value".to_string())].into(),
+        );
+        let request = request.with_redactor(&redactor);
+        assert!(!request.action_redacted.contains("fake-plain-secret-value"));
+        assert!(request.action.contains("fake-plain-secret-value"));
+    }
 }

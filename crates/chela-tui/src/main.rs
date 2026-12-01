@@ -9,6 +9,7 @@ mod approval;
 mod events;
 mod input;
 mod plain;
+mod scrub;
 mod thai;
 mod thai_words;
 mod wrap;
@@ -600,7 +601,24 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
                 notice(app, &why);
             }
             KeyCode::Enter => {
-                let edited = app.input.take();
+                let mut edited = app.input.take();
+                // chela#1091: the buffer holds the masked copy; put the hidden parts back,
+                // or refuse and keep the buffer.
+                let spans = app
+                    .live
+                    .pending_approval
+                    .as_ref()
+                    .and_then(|a| a.hidden_spans.clone());
+                if let Some(spans) = spans {
+                    match approval::reinsert(&edited, &spans) {
+                        Ok(full) => edited = full,
+                        Err(why) => {
+                            app.input.insert(&edited);
+                            notice(app, &format!("not sent: {why}"));
+                            return Ok(());
+                        }
+                    }
+                }
                 let draft = app
                     .live
                     .pending_approval
@@ -677,6 +695,20 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
         }
         KeyCode::Char('y') => send_approval_answer(app, "allow", None),
         KeyCode::Char('a') => send_approval_answer(app, "allow_session", None),
+        // chela#1091: a masked action whose hidden parts cannot be put back uniquely is
+        // not editable; there is no raw fallback.
+        KeyCode::Char('e')
+            if app
+                .live
+                .pending_approval
+                .as_ref()
+                .is_some_and(|a| a.display_action.is_some() && a.hidden_spans.is_none()) =>
+        {
+            notice(
+                app,
+                "this action was altered for display and its hidden parts cannot be restored after an edit: allow (y/a) or deny (n/d)",
+            );
+        }
         KeyCode::Char('e') if editable => {
             let draft = app.input.take();
             let seed = app
@@ -712,6 +744,12 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The last (decision, edited_command) the card produced, for tests (the wire is T3).
+    static LAST_ANSWER: std::cell::RefCell<Option<(String, Option<String>)>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Builds the exact `approval_answer` JSON (tested in `approval.rs`) for display —
 /// T2 never writes it to chela's plain stdin: without `--approval-channel` that pipe
 /// is read as the next user prompt, so raw JSON there would corrupt the session
@@ -719,6 +757,10 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
 fn send_approval_answer(app: &mut App, decision: &str, edited_command: Option<&str>) {
     if let Some(appr) = app.live.pending_approval.take() {
         let _shape = appr.answer_json(decision, edited_command);
+        #[cfg(test)]
+        LAST_ANSWER.with(|l| {
+            *l.borrow_mut() = Some((decision.to_string(), edited_command.map(str::to_string)))
+        });
         app.pending.push(vec![Span::styled(
             format!(
                 "  ↳ {} {decision} — not sent (T3 wires the approval channel)",
@@ -1292,12 +1334,18 @@ fn draw_approval(
             Line::from(fit_spans(
                 vec![
                     ("why   ".to_string(), dim),
-                    (one_line(&appr.reason), Style::new()),
-                ],
+                    (one_line(appr.shown_reason()), Style::new()),
+                ]
+                .into_iter()
+                .chain(
+                    (appr.hidden_parts > 0)
+                        .then(|| (format!("  {}", events::hidden_note(appr.hidden_parts)), dim)),
+                )
+                .collect(),
                 w,
             )),
         ];
-        lines.extend(action_rows(&appr.action, w));
+        lines.extend(action_rows(appr.shown_action(), w));
         // A terminal shorter than VIEWPORT_ROWS shrinks the inline viewport, and
         // `Paragraph` would drop the trailing rows — action lines, the "+N more" count,
         // the hint row — with no sign. Show that the card does not fit instead, and
@@ -1305,7 +1353,7 @@ fn draw_approval(
         // Too narrow is the same failure in the other direction: each row would be cut
         // to its label and an ellipsis, so the card is refused there too.
         let tall = inner.height as usize >= lines.len() && status.height > 0;
-        let readable = action_readable(&appr.action, w);
+        let readable = action_readable(appr.shown_action(), w);
         let fits = tall && readable;
         if fits {
             f.render_widget(Paragraph::new(lines), inner);
@@ -1365,6 +1413,13 @@ fn draw_approval(
             Span::styled("esc", dim),
             Span::styled(" back to the card", dim),
         ];
+        if appr.hidden_spans.is_some() {
+            // The seed is the masked copy; submit puts the hidden parts back.
+            hints.push(Span::styled(
+                "  hidden parts stay hidden: keep every [REDACTED] marker or remove them all",
+                dim,
+            ));
+        }
     } else if !appr.malformed.is_empty() {
         hints = vec![
             Span::styled("n/d", events::fg(Color::Red).add_modifier(Modifier::BOLD)),
@@ -1402,7 +1457,7 @@ fn draw_approval(
             Span::styled("a", events::fg(Color::Green).add_modifier(Modifier::BOLD)),
             Span::styled(" allow session  ", dim),
         ];
-        if appr.editable {
+        if appr.editable && !(appr.display_action.is_some() && appr.hidden_spans.is_none()) {
             hints.push(Span::styled(
                 "e",
                 events::fg(Color::Cyan).add_modifier(Modifier::BOLD),
@@ -1505,6 +1560,29 @@ mod approval_card_tests {
         assert!(
             text.contains("rm -rf /tmp/definitely-not-clipped"),
             "action line was clipped out of the rendered buffer:\n{text}"
+        );
+    }
+
+    /// chela#1075 B21: the card shows the masked copy and `[N parts hidden]`; the raw action
+    /// (what y/a approve) is not on screen.
+    #[test]
+    fn approval_card_shows_the_masked_copy_with_a_hidden_note() {
+        let fake = format!("ghp_{}", "F".repeat(36));
+        let mut app = app_with_pending(&format!("curl -H Authorization: {fake}"));
+        {
+            let appr = app.live.pending_approval.as_mut().unwrap();
+            appr.display_action = Some("curl -H Authorization: [REDACTED:auth-header]".into());
+            appr.display_reason = Some("seen [REDACTED:github-token]".into());
+            appr.hidden_parts = 2;
+        }
+        let text = rendered_text(&mut app);
+        assert!(!text.contains(&fake), "{text}");
+        assert!(text.contains("[REDACTED:auth-header]"), "{text}");
+        assert!(text.contains("[2 parts hidden]"), "{text}");
+        let appr = app.live.pending_approval.as_ref().unwrap();
+        assert!(
+            appr.action.contains(&fake),
+            "raw action kept for the answer"
         );
     }
 
@@ -1947,6 +2025,133 @@ mod approval_card_tests {
             let text = rendered_text(&mut app);
             assert!(text.contains("send edited action"), "{text}");
             assert!(!text.contains(" allow "), "{text}");
+        });
+    }
+
+    /// chela#1091: the edit hint says the hidden parts stay hidden, only when the buffer is masked.
+    #[test]
+    fn edit_mode_says_hidden_parts_stay_hidden() {
+        with_ascii(false, || {
+            let note = "hidden parts stay hidden";
+            let mut app = masked_app();
+            app.live.pending_approval.as_mut().unwrap().editing = true;
+            let text = rendered_text_at(&mut app, 120, VIEWPORT_ROWS);
+            assert!(text.contains(note), "{text}");
+            let mut app = app_with_pending("echo hi");
+            app.live.pending_approval.as_mut().unwrap().editing = true;
+            assert!(!rendered_text_at(&mut app, 120, VIEWPORT_ROWS).contains(note));
+        });
+    }
+
+    const FAKE: &str = "ghp_FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+
+    /// A card as `events` builds it from a producer frame with one masked token.
+    fn masked_app() -> App {
+        let raw = format!("curl -H X {FAKE} url");
+        let mut app = app_with_pending(&raw);
+        let appr = app.live.pending_approval.as_mut().unwrap();
+        let shown = "curl -H X [REDACTED:github-token] url".to_string();
+        appr.hidden_spans = approval::build_hidden_spans(&raw, &shown);
+        appr.edit_seed = events::sanitize(shown.clone());
+        appr.display_action = Some(shown);
+        appr.hidden_parts = 1;
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        on_approval_key(KeyEvent::new(code, KeyModifiers::NONE), app).unwrap()
+    }
+
+    /// chela#1091 E2/E5/E6: the buffer never holds the secret; a kept marker is restored on
+    /// submit; a partial, altered or typed marker is refused and the buffer kept.
+    #[test]
+    fn masked_edit_buffer_hides_the_secret_and_submit_restores_or_refuses() {
+        with_ascii(false, || {
+            LAST_ANSWER.with(|l| *l.borrow_mut() = None);
+            let mut app = masked_app();
+            press(&mut app, KeyCode::Char('e'));
+            assert!(app.live.pending_approval.as_ref().unwrap().editing);
+            let text = rendered_text_at(&mut app, 120, VIEWPORT_ROWS);
+            assert!(text.contains("[REDACTED:github-token]"), "{text}");
+            assert!(!text.contains(FAKE) && !text.contains("FFFFFFFF"), "{text}");
+            // Broken marker: refused, buffer and card kept.
+            app.input.insert(" [REDACTED:");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.live.pending_approval.is_some());
+            assert!(app
+                .last_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("not sent"));
+            let kept = app.input.view().0.join("");
+            assert_eq!(kept, "curl -H X [REDACTED:github-token] url [REDACTED:");
+            assert!(app.live.pending_approval.as_ref().unwrap().editing);
+            let text = rendered_text_at(&mut app, 120, VIEWPORT_ROWS);
+            assert!(!text.contains(FAKE) && !text.contains("FFFFFFFF"), "{text}");
+            LAST_ANSWER.with(|l| assert!(l.borrow().is_none(), "nothing sent on refusal"));
+            // Remove the fragment: submit goes through with the marker restored.
+            for _ in 0.." [REDACTED:".chars().count() {
+                app.input.backspace();
+            }
+            let appr = app.live.pending_approval.as_ref().unwrap();
+            let sent = approval::reinsert(
+                &app.input.view().0.join(""),
+                appr.hidden_spans.as_ref().unwrap(),
+            );
+            assert_eq!(sent.unwrap(), format!("curl -H X {FAKE} url"));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.live.pending_approval.is_none());
+            // E2: the sent command carries the raw span; no widget does.
+            LAST_ANSWER.with(|l| {
+                assert_eq!(
+                    l.borrow().clone(),
+                    Some(("edit".to_string(), Some(format!("curl -H X {FAKE} url"))))
+                )
+            });
+            let text = rendered_text_at(&mut app, 120, VIEWPORT_ROWS);
+            assert!(!text.contains(FAKE) && !text.contains("FFFFFFFF"), "{text}");
+            assert!(!app
+                .pending
+                .iter()
+                .flatten()
+                .any(|sp| sp.content.contains(FAKE)));
+            // E4: removing every marker is sent as typed.
+            let mut app = masked_app();
+            press(&mut app, KeyCode::Char('e'));
+            app.input.take();
+            app.input.insert("echo hi");
+            press(&mut app, KeyCode::Enter);
+            LAST_ANSWER.with(|l| {
+                assert_eq!(
+                    l.borrow().clone(),
+                    Some(("edit".to_string(), Some("echo hi".to_string())))
+                )
+            });
+            // A typed marker is refused.
+            let mut app = masked_app();
+            press(&mut app, KeyCode::Char('e'));
+            app.input.take();
+            app.input.insert("echo [REDACTED:other]");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.live.pending_approval.is_some(), "typed marker refused");
+        });
+    }
+
+    /// chela#1091 E7: a masked action with no unique map cannot be edited; deny still works.
+    #[test]
+    fn masked_action_without_a_map_refuses_edit_and_deny_works() {
+        with_ascii(false, || {
+            let mut app = masked_app();
+            app.live.pending_approval.as_mut().unwrap().hidden_spans = None;
+            press(&mut app, KeyCode::Char('e'));
+            assert!(!app.live.pending_approval.as_ref().unwrap().editing);
+            assert!(app
+                .last_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("cannot be restored"));
+            press(&mut app, KeyCode::Char('n'));
+            assert!(app.live.pending_approval.is_none());
         });
     }
 

@@ -116,6 +116,10 @@ _TRANSPARENT_PREFIXES = {
 
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
+# Only these exact wrappers execute the next command (possibly through another
+# wrapper). Still count the wrapper itself as an invoked script.
+_COMMAND_WRAPPERS = {"scripts/ci-heavy.sh"}
+
 # `command` is transparent — `command scripts/x.sh` really does run the script — but
 # `command -v X` and `command -V X` ask only WHERE X is and never execute it. Without this,
 # the generic flag-skipping below steps over the `-v` and reads X as the command word, so a
@@ -149,11 +153,11 @@ def invokes(script, path):
                 if probing and token in _PROBE_FLAGS:
                     break  # `command -v X` locates X; nothing in this segment runs it
                 continue
-            # This is the command word for this segment. Nothing after it can be in
-            # command position, so the segment is decided either way.
-            return_now = names(token)
-            if return_now:
+            if names(token):
                 return True
+            if token.removeprefix("./") in _COMMAND_WRAPPERS:
+                after_prefix, probing = False, False
+                continue
             break
     return False
 
@@ -195,6 +199,12 @@ _FIXTURES = [
      "live command with a trailing comment"),
     ("bash scripts/loc-gate.sh", "scripts/loc-gate.sh", True, "run through an interpreter"),
     ("bash -x scripts/loc-gate.sh", "scripts/loc-gate.sh", True, "interpreter with a flag"),
+    ("bash scripts/ci-heavy.sh ci/test-loc-gate.sh",
+     "ci/test-loc-gate.sh", True, "CI slot wrapper executes its command"),
+    ("bash scripts/ci-heavy.sh echo ci/test-loc-gate.sh",
+     "ci/test-loc-gate.sh", False, "argument to a wrapped command is still data"),
+    ("bash scripts/ci-heavy.sh bash -e ci/test-loc-gate.sh",
+     "ci/test-loc-gate.sh", True, "wrapped interpreter with a flag"),
     ("if scripts/loc-gate.sh; then echo ok; fi", "scripts/loc-gate.sh", True,
      "as the condition of an if"),
     ("FOO=bar scripts/loc-gate.sh", "scripts/loc-gate.sh", True,

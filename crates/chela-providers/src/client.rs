@@ -483,6 +483,19 @@ impl AnthropicClient {
         &self.auth
     }
 
+    /// chela#1110: a non-reversible fingerprint of the credential (never the credential), so a
+    /// reload that kept the same rejected token is detectable (see `fallback.rs` `try_active`).
+    /// `None` when there is no credential.
+    #[must_use]
+    pub fn credential_fingerprint(&self) -> Option<String> {
+        let fingerprints: Vec<String> = [self.auth.api_key(), self.auth.bearer_token()]
+            .into_iter()
+            .flatten()
+            .map(Credential::concurrency_fingerprint)
+            .collect();
+        (!fingerprints.is_empty()).then(|| fingerprints.join("+"))
+    }
+
     pub async fn send_message(
         &self,
         request: &MessageRequest,
@@ -1174,6 +1187,33 @@ mod tests {
         assert!(super::TOKEN_EXCHANGE_TIMEOUT.as_secs() > 0);
         // A read bound shorter than the connect bound would abort healthy slow handshakes.
         assert!(super::READ_TIMEOUT > super::CONNECT_TIMEOUT);
+    }
+
+    /// chela#1110: the fingerprint follows each credential and never contains one.
+    #[test]
+    fn anthropic_client_fingerprint_tracks_credentials_without_exposing_them() {
+        let with = |auth| AnthropicClient::from_auth(auth).credential_fingerprint();
+        let a = with(AuthSource::BearerToken(Credential::new("fake-token-AAAA")));
+        assert_eq!(
+            a,
+            with(AuthSource::BearerToken(Credential::new("fake-token-AAAA")))
+        );
+        assert_ne!(
+            a,
+            with(AuthSource::BearerToken(Credential::new("fake-token-BBBB")))
+        );
+        let both = with(AuthSource::ApiKeyAndBearer {
+            api_key: Credential::new("fake-key"),
+            bearer_token: Credential::new("fake-token-AAAA"),
+        })
+        .expect("some");
+        assert_ne!(
+            Some(both.clone()),
+            a,
+            "the api key is part of the fingerprint"
+        );
+        assert!(!both.contains("fake"));
+        assert_eq!(with(AuthSource::None), None);
     }
 
     #[test]

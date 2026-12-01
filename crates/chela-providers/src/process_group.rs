@@ -1,58 +1,21 @@
-//! chela#651 P1a-int: process groups a session interrupt tears down — the bash
-//! tool's tree and the `agent/` subprocess. One teardown for both, and a
-//! registry of the live groups so a second terminal signal can SIGKILL them
-//! before the process exits.
+//! chela#651 P1a-int: the interrupt teardown for process groups — the bash tool's tree
+//! and the `agent/` subprocess. The registry of live groups itself is in
+//! `chela_policy::process_registry` (chela#1126: so the kernel and the MCP client can reach
+//! it too) and is re-exported here, so existing callers are unchanged.
 
 use std::io;
 use std::process::ExitStatus;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use chela_kernel::interrupt::TERM_GRACE;
+pub use chela_policy::process_registry::{
+    is_tracked_for_tests, kill_all, shutdown_refusal, shutting_down, signal, track_std_child,
+    TrackedGroup,
+};
 
 /// Leader reap bound after the group SIGKILL. With the 5 s grace and the
 /// 100 ms interrupt poll the teardown stays ≤ 6 s.
 pub const REAP_GRACE: Duration = Duration::from_millis(500);
-
-static LIVE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-
-fn live() -> MutexGuard<'static, Vec<i32>> {
-    LIVE.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// A live process group (`process_group(0)`, so pgid == leader pid),
-/// registered until dropped.
-pub struct TrackedGroup {
-    pgid: i32,
-}
-
-impl TrackedGroup {
-    #[must_use]
-    pub fn new(leader_pid: u32) -> Self {
-        let pgid = leader_pid as i32;
-        live().push(pgid);
-        Self { pgid }
-    }
-}
-
-impl Drop for TrackedGroup {
-    fn drop(&mut self) {
-        live().retain(|pgid| *pgid != self.pgid);
-    }
-}
-
-fn signal(pgid: i32, signal: libc::c_int) -> bool {
-    // SAFETY: kill(2) on a group this process created; ESRCH means it is gone.
-    unsafe { libc::kill(-pgid, signal) == 0 }
-}
-
-/// SIGKILL every live tracked group — the second terminal signal's last act
-/// before `_exit`, so no tree outlives a forced exit.
-pub fn kill_all() {
-    for pgid in live().iter() {
-        signal(*pgid, libc::SIGKILL);
-    }
-}
 
 /// The interrupt teardown: group SIGTERM; up to [`TERM_GRACE`] for the WHOLE
 /// group to exit (the leader is reaped as soon as it does); SIGKILL whatever
@@ -64,7 +27,7 @@ pub async fn terminate(
     child: &mut tokio::process::Child,
     group: &TrackedGroup,
 ) -> io::Result<ExitStatus> {
-    signal(group.pgid, libc::SIGTERM);
+    signal(group.pgid(), libc::SIGTERM);
     let deadline = Instant::now() + TERM_GRACE;
     let mut status = None;
     let mut wait_error = None;
@@ -80,14 +43,14 @@ pub async fn terminate(
                 }
             }
         }
-        if status.is_some() && !signal(group.pgid, 0) {
+        if status.is_some() && !signal(group.pgid(), 0) {
             gone = true; // leader reaped and no member left
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     if !gone {
-        signal(group.pgid, libc::SIGKILL);
+        signal(group.pgid(), libc::SIGKILL);
     }
     if let Some(error) = wait_error {
         // Still try to reap the killed leader; report the error only if that fails.
@@ -103,7 +66,7 @@ pub async fn terminate(
         Ok(status) => status,
         Err(_) => Err(io::Error::other(format!(
             "process group {} was killed but its leader was not reaped within {} ms",
-            group.pgid,
+            group.pgid(),
             REAP_GRACE.as_millis()
         ))),
     }
@@ -112,6 +75,7 @@ pub async fn terminate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     /// `kill_all` reaches every tracked group in the process, so these tests take turns.
     static SERIAL: Mutex<()> = Mutex::new(());
@@ -127,8 +91,18 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .expect("spawn");
-        let group = TrackedGroup::new(child.id().expect("pid"));
+        let group = TrackedGroup::new(child.id().expect("pid")).expect("registered");
         (child, group)
+    }
+
+    /// Clears the shutdown flag when the test ends, panic included, so a `kill_all` here
+    /// cannot refuse the spawns of a later test in this binary.
+    struct ShutdownReset;
+
+    impl Drop for ShutdownReset {
+        fn drop(&mut self) {
+            chela_policy::process_registry::reset_shutdown_for_tests();
+        }
     }
 
     /// Members of the group that are still RUNNING (zombies excluded: a
@@ -146,7 +120,7 @@ mod tests {
                     return false;
                 };
                 let fields: Vec<&str> = after.split_whitespace().collect();
-                fields.len() > 2 && fields[0] != "Z" && fields[2] == group.pgid.to_string()
+                fields.len() > 2 && fields[0] != "Z" && fields[2] == group.pgid().to_string()
             })
     }
 
@@ -160,7 +134,7 @@ mod tests {
         assert!(out.status.success(), "ps failed: {out:?}");
         String::from_utf8_lossy(&out.stdout).lines().any(|line| {
             let mut fields = line.split_whitespace();
-            fields.next() == Some(group.pgid.to_string().as_str())
+            fields.next() == Some(group.pgid().to_string().as_str())
                 && fields.next().is_some_and(|state| !state.starts_with('Z'))
         })
     }
@@ -180,7 +154,7 @@ mod tests {
         let rt = runtime();
         let _context = rt.enter(); // tokio's Command spawns inside a runtime
         let (mut child, group) = spawn_group("trap '' TERM; sleep 30 & while :; do sleep 1; done");
-        let pgid = group.pgid;
+        let pgid = group.pgid();
         std::thread::sleep(Duration::from_millis(300)); // let the trap install
         assert!(group_alive(&group), "positive control: the group runs");
         let start = Instant::now();
@@ -192,9 +166,12 @@ mod tests {
             "{took:?}"
         );
         assert!(!group_alive(&group), "a member survived the teardown");
-        assert!(live().contains(&pgid));
+        assert!(is_tracked_for_tests(pgid));
         drop(group);
-        assert!(!live().contains(&pgid), "dropped group still registered");
+        assert!(
+            !is_tracked_for_tests(pgid),
+            "dropped group still registered"
+        );
     }
 
     /// The grace covers the WHOLE group: the leader dies on SIGTERM at once,
@@ -229,6 +206,7 @@ mod tests {
     #[test]
     fn kill_all_kills_every_tracked_group() {
         let _serial = serial();
+        let _reset = ShutdownReset;
         let rt = runtime();
         let _context = rt.enter(); // tokio's Command spawns inside a runtime
         let (mut child, group) = spawn_group("(trap '' TERM; sleep 30) & sleep 30");

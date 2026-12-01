@@ -694,6 +694,24 @@ impl SubagentContext {
         }
     }
 
+    /// chela#1010: the error of a start refused because shutdown has begun.
+    fn shutdown_error(&self) -> ToolError {
+        ToolError::new(format!(
+            "cannot start {}: {}",
+            self.chela_bin.display(),
+            chela_providers::process_group::shutdown_refusal()
+        ))
+    }
+
+    /// [`Self::launch_refusal`], or the shutdown refusal. Checked before any charge or slot
+    /// wait, so a call that arrives after shutdown began is refused with nothing spent.
+    fn start_refusal(&self) -> Option<(&'static str, ToolError)> {
+        self.launch_refusal().or_else(|| {
+            chela_providers::process_group::shutting_down()
+                .then(|| ("shutdown", self.shutdown_error()))
+        })
+    }
+
     fn refuse(
         &self,
         id: &str,
@@ -762,7 +780,7 @@ impl SubagentContext {
 
     fn gate(&self, id: &str, input: &AgentInput, approved: bool) -> Result<Option<i64>, ToolError> {
         let chosen = input.chosen();
-        if let Some((reason, error)) = self.launch_refusal() {
+        if let Some((reason, error)) = self.start_refusal() {
             return Err(self.refuse(id, chosen, reason, error));
         }
         let def = self.definition(&input.subagent_type);
@@ -826,7 +844,7 @@ impl SubagentContext {
                 decision.reason = "unattended";
                 return Ok(Some(id));
             }
-            if let Some((reason, error)) = self.launch_refusal() {
+            if let Some((reason, error)) = self.start_refusal() {
                 decision.reason = reason;
                 return Err(error);
             }
@@ -1015,7 +1033,7 @@ impl SubagentContext {
                 if !admitted {
                     let mut refusal = None;
                     slot.wait(|| {
-                        refusal = ctx.launch_refusal();
+                        refusal = ctx.start_refusal();
                         refusal.is_some()
                     });
                     if let Some((reason, error)) = refusal {
@@ -1174,8 +1192,15 @@ impl SubagentContext {
                 child_log,
             });
         };
+        // chela#1010 + chela#999 sync: shutdown refuses the start. The one gate decision
+        // stands; this is a run failure with exactly one End note.
+        if chela_providers::process_group::shutting_down() {
+            end("error", None, None);
+            return Err(self.shutdown_error());
+        }
         let mut child = spawn_with_retry(&mut cmd, || {
             self.launch_refusal().is_some()
+                || chela_providers::process_group::shutting_down()
                 || (!approved
                     && !tools.is_disjoint(&self.approval_tools)
                     && self
@@ -1185,12 +1210,29 @@ impl SubagentContext {
         })
         .map_err(|e| {
             end("error", None, None);
+            // A retry that stopped because shutdown began says so, not "spawn interrupted".
+            // Only that stop: a real spawn error keeps its cause.
+            if e.kind() == std::io::ErrorKind::Interrupted
+                && chela_providers::process_group::shutting_down()
+            {
+                return self.shutdown_error();
+            }
             ToolError::new(format!("cannot start {}: {e}", self.chela_bin.display()))
         })?;
         let pid = child.id();
         // Tracked from the spawn on, not from the wait (chela#1008): a one-shot exit's
         // sweep must not miss a child that is already running.
-        let group = TrackedGroup::new(pid);
+        // chela#1010: refused once shutdown has begun — the registration killed the
+        // group; reap the leader and fail the call.
+        let group = TrackedGroup::new(pid).map_err(|refused| {
+            let _ = child.kill();
+            let _ = child.wait();
+            end("error", None, None);
+            ToolError::new(format!(
+                "cannot start {}: {refused}",
+                self.chela_bin.display()
+            ))
+        })?;
         let cap = effective_caller_cap(
             input.timeout_secs,
             self.caller_timeout_floor,
@@ -2093,6 +2135,20 @@ mod tests {
             .to_string();
         // chela#897 R3 (code-reviewer): the parse-error arm is as loud as the read arm.
         assert!(error.contains("result.json unparseable at"), "{error}");
+    }
+
+    #[test]
+    fn general_purpose_runs_without_a_definition_file_and_never_gets_agent() {
+        let f = Fixture::new("gp", &writes("done"));
+        std::fs::remove_dir_all(f.dir.join("proj/.claude")).expect("no agents dir");
+        let input = r#"{"subagent_type":"general-purpose","description":"d","prompt":"p"}"#;
+        let out = f.ctx().run_blocking("c", input).expect("built-in runs");
+        assert!(out.contains("done"), "{out}");
+        let argv = f.argv();
+        assert!(
+            argv.contains("--tools bash,read_file --system-prompt-file"),
+            "{argv}"
+        );
     }
 
     #[test]

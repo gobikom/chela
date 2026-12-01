@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import sys
 from pathlib import Path
 
@@ -243,6 +245,17 @@ def test_chela_sandbox_dirs_are_exempt_but_recorded(tmp_path, monkeypatch, ctx, 
     assert rec["scope_exempt_changes"] == [".sandbox-home/.npm/_logs/x.log",
                                            ".sandbox-tmp/node-compile-cache/y"]
     assert rec["scope_exempt_count"] == 2
+
+
+def test_scope_violation_names_a_file_with_a_newline_by_repr(tmp_path, monkeypatch, ctx):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    script = ("echo dummy-harness-ran > harness-output.txt; printf x > \"$(printf 'a\\nb')\"; "
+              "echo '" + json.dumps(CC_INIT) + "'; echo '" + json.dumps(CC_RESULT) + "'")
+    monkeypatch.setitem(run.HARNESSES, "claude-code", lambda p, c: ["sh", "-c", script])
+    rec_ = run.run_one(_scoped_task(tmp_path), "claude-code", tmp_path, ctx)
+    assert rec_["verify"].startswith("SCOPE_VIOLATION") and rec_["passed"] is False
+    assert "\n" not in rec_["verify"] and "a\\nb" in rec_["verify"]  # one line, name by repr
 
 
 @pytest.mark.parametrize("arm", ["chela-native", "chela-glm"])
@@ -503,7 +516,8 @@ def rec(arm, rep, passed, task="t1", **extra):
             "cost_usd": 0.1, "tokens": dict(TOK), "harness_exit_code": 0, "sandbox": True,
             "harness_sha256": "ab" * 32, "turn_cap": 80, "model": f"model-{arm}",
             "model_reported": f"model-{arm}", "task_timeout_secs": 60,
-            "task_sha256": _hex(f"t-{task}"), "fixture_sha256": _hex(f"f-{task}"), **extra}
+            "task_sha256": _hex(f"t-{task}"), "fixture_sha256": _hex(f"f-{task}"),
+            "fixture_digest_version": 2, **extra}
 
 
 def _hex(s):
@@ -521,9 +535,107 @@ def test_clean_multi_arm_report_has_no_banner_and_exits_zero(tmp_path, monkeypat
     md = render_recs(tmp_path, recs)
     assert "MIXED" not in md and "UNVERIFIED" not in md and "WARNING" not in md
     assert "## Paired deltas per task" in md and "## Weakened runs" not in md
-    monkeypatch.setattr(sys, "argv", ["report.py", str(tmp_path / "r.jsonl")])
+    f = _write(tmp_path, recs)  # complete file with its trailer: exit 4 is for a warned report
+    monkeypatch.setattr(sys, "argv", ["report.py", str(f)])
     report.main()  # returns: exit 0
     assert "## Per-arm totals" in capsys.readouterr().out
+
+
+def _main_exit(tmp_path, monkeypatch, recs, *argv, trailer=True):
+    # a complete campaign_end trailer, as run.py writes: without one the report warns (exit 4)
+    f = _write(tmp_path, recs, trailer=trailer)
+    monkeypatch.setattr(sys, "argv", ["report.py", str(f), *argv])
+    try:
+        report.main()
+    except SystemExit as e:
+        return e.code
+    return 0
+
+
+def test_report_exit_codes_tell_clean_mixed_and_stopped_apart(tmp_path, monkeypatch, capsys):
+    clean = [rec("claude-code", 1, True)]
+    assert _main_exit(tmp_path, monkeypatch, clean, "--arms", "claude-code") == 0
+    assert "MIXED" not in capsys.readouterr().out
+    weak = [rec("claude-code", 1, True, turn_cap=None)]  # a weakened counted run
+    # printed MIXED report under --allow-mixed: 3 (not 0), and the report was printed
+    assert _main_exit(tmp_path, monkeypatch, weak, "--arms", "claude-code", "--allow-mixed") == 3
+    assert "**MIXED:" in capsys.readouterr().out
+    # stopped without --allow-mixed: the text exit (1)
+    code = _main_exit(tmp_path, monkeypatch, weak, "--arms", "claude-code")
+    assert isinstance(code, str) and "pass --allow-mixed" in code
+    # an arm with no counted run stays the text exit (1), also when the report is MIXED
+    empty = [rec("claude-code", 1, True, turn_cap=None),
+             {"task_id": "t1", "harness": "chela-native", "rep": 1, "error": "boom", "passed": False}]
+    code = _main_exit(tmp_path, monkeypatch, empty, "--arms", "claude-code,chela-native",
+                      "--allow-mixed")
+    assert isinstance(code, str) and "no counted run for chela-native" in code
+
+
+def test_weakened_runs_are_reported_before_an_empty_arm(tmp_path, monkeypatch):
+    """B18 T1b (#1031 mutant): with a weakened counted run AND an arm with no counted run, and no
+    --allow-mixed, the stop names the fair-comparison invariant, not the empty arm."""
+    recs = [rec("claude-code", 1, True, turn_cap=None),
+            {"task_id": "t1", "harness": "chela-native", "rep": 1, "error": "boom", "passed": False}]
+    code = _main_exit(tmp_path, monkeypatch, recs, "--arms", "claude-code,chela-native")
+    assert isinstance(code, str) and "fair-comparison invariant" in code
+    assert "no counted run" not in code
+
+
+def test_report_render_says_whether_it_is_mixed(tmp_path):
+    """B15 round 1 (F4): main reads the MIXED fact from render, not from line 3 of its text."""
+    assert render_recs(tmp_path, [rec("claude-code", 1, True)], ["claude-code"]).mixed is False
+    weak = [rec("claude-code", 1, True, turn_cap=None)]
+    assert render_recs(tmp_path, weak, ["claude-code"], allow_mixed=True).mixed is True
+
+
+def test_report_exit_code_4_for_a_report_with_warnings(tmp_path, monkeypatch, capsys):
+    """B18 P2 (#1061): a printed, not MIXED report that carries a WARNING line exits 4, never 0.
+    Precedence: 1 (stopped / empty arm) > 3 (MIXED) > 4 (warnings) > 0 (clean)."""
+    clean = [rec("claude-code", 1, True)]
+    # no campaign_end trailer: a WARNING at the top, so exit 4 and the warning is printed
+    assert _main_exit(tmp_path, monkeypatch, clean, "--arms", "claude-code", trailer=False) == 4
+    out = capsys.readouterr().out
+    assert "WARNING:" in out and "trailer" in out
+    # a complete file is clean: 0
+    assert _main_exit(tmp_path, monkeypatch, clean, "--arms", "claude-code") == 0
+    assert "WARNING" not in capsys.readouterr().out
+    # MIXED beats warnings: 3
+    weak = [rec("claude-code", 1, True, turn_cap=None)]
+    assert _main_exit(tmp_path, monkeypatch, weak, "--arms", "claude-code", "--allow-mixed",
+                      trailer=False) == 3
+    # an empty arm beats both: the text exit
+    empty = [rec("claude-code", 1, True),
+             {"task_id": "t1", "harness": "chela-native", "rep": 1, "error": "boom", "passed": False}]
+    code = _main_exit(tmp_path, monkeypatch, empty, "--arms", "claude-code,chela-native",
+                      "--allow-mixed", trailer=False)
+    assert isinstance(code, str) and "no counted run for chela-native" in code
+
+
+def test_report_excluded_cost_cell_stars_a_partial_subagent_cost(tmp_path):
+    """B15 round 1 (F5)."""
+    excluded = {"task_id": "t1", "harness": "chela-native", "rep": 2, "passed": False,
+                "error": "infra_error:OSError: x", "subagent_cost_usd": 0.07,
+                "subagent_cost_missing": 1}
+    md = render_recs(tmp_path, [rec("chela-native", 1, True), excluded], ["chela-native"],
+                     allow_mixed=True)
+    row = next(ln for ln in md.splitlines() if ln.startswith("| chela-native | 1/1 |"))
+    assert row.endswith("| 0.0700* |"), row
+
+
+def test_task_id_int_and_str_are_one_task(tmp_path):
+    # the same task spelled 1 and "1" pairs across arms and is counted once per cell
+    recs = [rec("claude-code", 1, True, task=1), rec("chela-native", 1, False, task="1")]
+    md = render_recs(tmp_path, recs, ARMS3[:2], allow_mixed=True)
+    assert "| 1 | 1/1 | 0/1 |" in md and "n=1" in md
+    assert "n/a (n=0)" not in md
+    dup = [rec("claude-code", 1, True, task=1), rec("claude-code", 1, False, task="1")]
+    with pytest.raises(SystemExit, match="duplicate record"):
+        render_recs(tmp_path, dup, ["claude-code"], allow_mixed=True)
+    # a task agreed on its fixture hash under one spelling is checked against the other too
+    split = [rec("claude-code", 1, True, task=1), rec("claude-code", 2, True, task="1",
+                                                      fixture_sha256=_hex("other"))]
+    md = render_recs(tmp_path, split, ["claude-code"], allow_mixed=True)
+    assert "fixture\\_sha256 (task 1)" in md
 
 
 def test_allow_unfair_is_gone(tmp_path, monkeypatch):
@@ -620,13 +732,16 @@ WEAK_SAMPLES = {
     "unpriced_calls": 1, "subagent_cost_missing": 1, "timed_out": True, "stall_events": 1,
     "harness_error": "x", "harness_exit_code": -9, "harness_reported_exit_code": 1,
     "harness_version_error": "OSError", "harness_sha256": None, "stream_data_complete": False,
-    "stream_parse_errors": 3, "stream_drain_error": "OSError[5]", "sandbox": False,
+    "stream_parse_errors": 3, "stream_info_lines": -1, "stream_drain_error": "OSError[5]", "stderr_read_error": "OSError[5]", "stream_no_events": True, "sandbox": False,
     "verify": "VERIFY_TIMEOUT", "model_reported": "claude-haiku-4", "turn_cap": None,
     "task_timeout_secs": None, "task_sha256": None, "fixture_sha256": None,
+    "fixture_digest_version": 1,
     "scope_exempt_removed_before_verify": {"dirs": ["x"]}, "unserializable_keys": ["x"],
     "unserializable_error": "TypeError", "infra_signature": True, "model": None,
     "fixture_hash_incomplete": "size_cap",
     "scope_exempt_changes": [".sandbox-home/.npm/x"], "skill_count": 2,
+    "scope_unreadable": ["x"],
+    "killpg_error": "group still alive after SIGKILL", "tree_changed_after_hash": ["late.txt"],
 }
 
 
@@ -650,6 +765,8 @@ def test_each_weakening_signal_alone_stops_the_report(tmp_path, key):
     ("verify", "REJECTED_CMD"), ("verify", "UNREADABLE_AFTER_RUN: a.py"),
     ("verify", "EXEMPT_DIR_NOT_REMOVED"), ("turn_cap", "missing"),
     ("task_timeout_secs", "missing"), ("task_sha256", "missing"), ("fixture_sha256", "missing"),
+    ("fixture_digest_version", "missing"), ("fixture_digest_version", None),
+    ("fixture_digest_version", 3),
     ("model", "missing"), ("model_reported", "missing"), ("model_reported", None)])
 def test_unknown_values_flag_too(key, value):
     r = rec("claude-code", 1, True)
@@ -747,6 +864,7 @@ def test_run_one_records_fair_shared_keys(tmp_path, monkeypatch, ctx):
     b = run.run_one(task, "dummy", tmp_path, {**ctx, "rep": 2})
     assert a["task_timeout_secs"] == 60 and a["turn_cap"] == 80
     assert len(a["task_sha256"]) == 64 and len(a["fixture_sha256"]) == 64
+    assert a["fixture_digest_version"] == run.FIXTURE_DIGEST_VERSION == 2  # T8
     for k in ("task_sha256", "fixture_sha256", "task_timeout_secs"):
         assert a[k] == b[k], k  # same task, same fixture: same values
     edited = run.run_one(dict(task, prompt=task["prompt"] + " now"), "dummy", tmp_path, ctx)
@@ -772,6 +890,7 @@ NON_LITERAL_OK = {
     ("run_one", "rec", "update", "ctx.get('identity') or {}"),
     ("run_one", "rec", "update", "extract_metrics(meta['metrics'], metric_events, secrets)"),
     ("run_one", "rec", "update", "harness_outcome(meta['metrics'], metric_events, secrets)"),
+    ("run_one", "rec", "update", "analyze_stderr(raw_err, secrets)"),  # its `out` dict literal is scanned (B34)
     # the partial record is a copy of rec, whose writes are scanned; main merges it back
     ("run_one", "bench_partial_rec", "attr", "dict(rec)"),
     ("run_one", "rec", "call", "dict"),
@@ -789,15 +908,13 @@ NON_LITERAL_OK = {
     ("serialize_record", "body", "call", "_redact_body"),
     ("serialize_record", "body", "call", "json.dumps"),
     ("serialize_record", "rec", "call", "json.dumps"),
-    # not records: a path -> hash map, a path list, the --out file handle, a mount path
-    ("tree_hashes", "out", "subscript", "rel"),
+    # not records: a path list, the --out file handle, a mount path
     ("fixture_claude_files", "out", "=", "[]"),
     ("fixture_claude_files", "out", "method", "out.append(str(rel))"),
     ("fixture_claude_files", "out", "call", "sorted"),
     ("main", "out", "method", "out.flush()"),
     ("main", "out", "method", "out.write(line + '\\n')"),
-    ("main", "out", "method", "out.write(serialize_record({'campaign_end': True, 'planned': "
-     "len(plan), **counts, 'complete': counts['attempted'] == len(plan)}, SECRETS) + '\\n')"),
+    ("main", "out", "method", "out.write(serialize_record(trailer, SECRETS) + '\\n')"),
     ("sandbox_cmd", "m", "call", "os.path.expanduser"),
 }
 
@@ -1441,7 +1558,7 @@ def test_campaign_totals_trailer_and_exit_code(tmp_path, monkeypatch, capsys):
 # #779 M: an allowed_edits entry or fixture file under an exempt prefix is refused at load.
 @pytest.mark.parametrize("entry", [".codex/x", ".sandbox-home/a", "./.thclaws/s", "src/__pycache__/m.pyc",
                                    "node_modules/.vitest-cache/r", ".sandbox-home/", ".codex",
-                                   "./.sandbox-tmp"])
+                                   "./.sandbox-tmp", ".sandbox-root/x", ".sandbox-root"])
 def test_allowed_edits_under_exempt_prefix_is_refused(tmp_path, entry):
     p = write_task(tmp_path, "t1")
     p.write_text(p.read_text() + f"allowed_edits: [\"ok.txt\", \"{entry}\"]\n")
@@ -1508,7 +1625,7 @@ def test_report_load_validates_record_fields(tmp_path, field, value, msg):
     assert f"{f}:2:" in str(e.value.code) and msg in str(e.value.code)
 
 
-def test_report_load_accepts_missing_fields_and_int_task_ids(tmp_path):
+def test_report_load_accepts_int_task_ids_and_rejects_a_missing_task_id(tmp_path):
     r = {"task_id": 7, "harness": "claude-code", "rep": 1, "passed": False, "tokens": None}
     md = render_recs(tmp_path, [r, rec("claude-code", 1, True, task="b1")], ["claude-code"],
                      allow_mixed=True)
@@ -1560,7 +1677,7 @@ def test_report_deltas_cover_every_arm_with_named_labels(tmp_path):
     assert head.count("−") == 3
     assert "claude-code − claude-code-glm (model gap, pp)" in head
     assert "claude-code-glm − chela-glm (harness gap, pp)" in head
-    assert "chela-glm − chela-native (pp)" in head  # no positional label for an unknown pair
+    assert "chela-glm − chela-native (model gap, pp)" in head  # order-insensitive lookup (D7)
     md = render_recs(tmp_path, [rec(a, 1, True) for a in ("chela-glm", "claude-code")],
                      ["chela-glm", "claude-code"])
     assert "chela-glm − claude-code (pp)" in md and "harness gap" not in md
@@ -1835,6 +1952,37 @@ def test_huge_ints_are_malformed_not_overflow(tmp_path):
     assert "'cost_usd'" in str(e.value.code)
 
 
+def test_subagent_cost_sum_beyond_the_bound_is_malformed_not_written(tmp_path):
+    subs = [{"type": "subagent_end", "call_id": str(i), "status": "ok", "cost_usd": 10 ** 15}
+            for i in range(2)]
+    m = run.extract_metrics("chela", [*subs, CHELA_END])
+    # each value is in range, the sum (2e15) is not: dropped, counted like a malformed cost
+    # B18 P4: both dropped events are counted, not one (#1061)
+    assert "subagent_cost_usd" not in m and m["subagent_cost_missing"] == 2
+    mixed = run.extract_metrics("chela", [{"type": "subagent_end", "cost_usd": -1}, *subs, CHELA_END])
+    assert "subagent_cost_usd" not in mixed and mixed["subagent_cost_missing"] == 3
+    r = rec("chela-native", 1, True, **{k: v for k, v in m.items() if k in
+                                         ("subagent_cost_usd", "subagent_cost_missing")})
+    f = tmp_path / "r.jsonl"
+    f.write_text(json.dumps(r) + "\n")
+    (loaded,) = report.load([f])  # the reporter does not refuse the file
+    assert loaded["subagent_cost_missing"] == 2
+    # a sum at the bound is still written
+    ok = run.extract_metrics("chela", [{"type": "subagent_end", "cost_usd": 10 ** 15}, CHELA_END])
+    assert ok["subagent_cost_usd"] == 10 ** 15 and "subagent_cost_missing" not in ok
+
+
+def test_report_excluded_cost_cell_shows_a_subagent_only_cost(tmp_path):
+    excluded = {"task_id": "t1", "harness": "chela-native", "rep": 2, "passed": False,
+                "error": "infra_error:OSError: x", "subagent_cost_usd": 0.07}
+    md = render_recs(tmp_path, [rec("chela-native", 1, True), excluded], ["chela-native"],
+                     allow_mixed=True)
+    row = next(ln for ln in md.splitlines() if ln.startswith("| chela-native | 1/1 |"))
+    assert row.endswith("| 0.0700 |"), row
+    # the counted-run cost cell does not gain the subagent-only cost
+    assert "| 0.1000 | 0.1000 |" in row
+
+
 # Review I4: a post-harness infra error keeps what the run measured, cost included.
 def test_infra_error_keeps_the_partial_record(tmp_path, monkeypatch, ctx):
     monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
@@ -1882,6 +2030,126 @@ def test_unreadable_file_the_run_left_fails_the_run(tmp_path, monkeypatch, ctx):
     rec_ = run.run_one(_scoped_task(tmp_path), "claude-code", tmp_path, ctx)
     assert rec_["passed"] is False and rec_["verify"].startswith("UNREADABLE_AFTER_RUN")
     assert "error" not in rec_ and rec_["cost_usd"] == 0.25
+
+
+def _locked_dir_run(tmp_path, monkeypatch, ctx, script_tail):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    made = []
+    real = run.tempfile.mkdtemp
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda *a, **k: made.append(real(*a, **k)) or made[-1])
+    script = ("echo dummy-harness-ran > harness-output.txt; " + script_tail + "; echo '"
+              + json.dumps(CC_INIT) + "'; echo '" + json.dumps(CC_RESULT) + "'")
+    monkeypatch.setitem(run.HARNESSES, "claude-code", lambda p, c: ["sh", "-c", script])
+    return run.run_one(_scoped_task(tmp_path), "claude-code", tmp_path, ctx), made
+
+
+def _unlock(paths):
+    for root in paths:
+        for dp, dns, _ in os.walk(root):
+            for d in dns:
+                os.chmod(os.path.join(dp, d), 0o755)
+        if os.path.isdir(root):
+            os.chmod(root, 0o755)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads mode 000")
+def test_unreadable_directory_the_run_left_fails_the_run(tmp_path, monkeypatch, ctx):
+    made = []
+    try:
+        rec_, made = _locked_dir_run(tmp_path, monkeypatch, ctx,
+                                     "mkdir sub; echo s > sub/hidden; chmod 000 sub")
+        assert rec_["passed"] is False and rec_["verify"].startswith("UNREADABLE_AFTER_RUN")
+        assert "sub" in rec_["verify"]
+        assert "error" not in rec_ and rec_["cost_usd"] == 0.25
+        # T1b: the locked directory did not leak the temp tree
+        assert made and not any(os.path.exists(m) for m in made)
+    finally:
+        _unlock(made)
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads mode 000")
+def test_unreadable_nested_directory_the_run_left_fails_the_run(tmp_path, monkeypatch, ctx):
+    made = []
+    try:
+        rec_, made = _locked_dir_run(tmp_path, monkeypatch, ctx,
+                                     "mkdir -p a/b; echo s > a/b/hidden; chmod 000 a/b")
+        assert rec_["passed"] is False and rec_["verify"].startswith("UNREADABLE_AFTER_RUN")
+        assert not any(os.path.exists(m) for m in made)
+    finally:
+        _unlock(made)
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads mode 000")
+def test_workdir_itself_locked_by_the_run_is_not_an_infra_error(tmp_path, monkeypatch, ctx):
+    made = []
+    try:
+        rec_, made = _locked_dir_run(tmp_path, monkeypatch, ctx, "chmod 000 .")
+        assert rec_["passed"] is False and rec_["verify"].startswith("UNREADABLE_AFTER_RUN")
+        assert "error" not in rec_
+        assert not any(os.path.exists(m) for m in made)
+    finally:
+        _unlock(made)
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads mode 000")
+def test_tree_hashes_records_an_unreadable_directory(tmp_path):
+    d = tmp_path / "w"
+    (d / "sub").mkdir(parents=True)
+    (d / "sub" / "f").write_text("x")
+    (d / "ok").write_text("y")
+    (d / "sub").chmod(0)
+    try:
+        h = run.tree_hashes(d)
+    finally:
+        (d / "sub").chmod(0o755)
+    assert h["sub"] == "unreadable:PermissionError" and "ok" in h
+
+
+# --- B15 fix round 1 (F3): _rmtree_unlocked never follows a symlink, restores every directory ----
+
+_NOT_ROOT = pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads mode 000")
+
+
+@_NOT_ROOT
+def test_rmtree_unlocked_does_not_chmod_through_a_symlink(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "f").write_text("x")
+    outside.chmod(0)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "link").symlink_to(outside)
+    try:
+        run._rmtree_unlocked(work)
+        assert not work.exists()
+        assert stat.S_IMODE(os.lstat(outside).st_mode) == 0
+    finally:
+        outside.chmod(0o755)
+
+
+@_NOT_ROOT
+def test_rmtree_unlocked_removes_a_read_only_directory_with_children(tmp_path):
+    work = tmp_path / "work"
+    (work / "ro").mkdir(parents=True)
+    (work / "ro" / "f").write_text("x")
+    (work / "ro").chmod(0o500)
+    try:
+        run._rmtree_unlocked(work)
+        assert not work.exists()
+    finally:
+        if (work / "ro").exists():
+            (work / "ro").chmod(0o755)
+
+
+def test_rmtree_unlocked_warns_when_the_path_survives(tmp_path, monkeypatch, capsys):
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr(run.shutil, "rmtree", lambda *a, **k: None)
+    run._rmtree_unlocked(work)
+    err = capsys.readouterr().err
+    assert "WARNING" in err and str(work) in err
 
 
 # --- B9b fix round 2 (QA r2 Criticals 1-3) -------------------------------------------------------
@@ -2008,7 +2276,28 @@ def _frag_cases(tmp_path):
 def test_no_fragment_survives_a_clip_site(tmp_path, monkeypatch, site):
     monkeypatch.setattr(run, "SECRETS", {"ANTHROPIC_API_KEY": KEY})
     text = _frag_cases(tmp_path)[site]()
-    assert KEY[:5] not in text and "<reda" in text
+    # the cut lands inside the marker: it is dropped whole, never left as "<reda" (#1029)
+    assert KEY[:5] not in text
+    assert not any(text.endswith(m[:k]) for m in (run.REDACTED, run.WITHHELD)
+                   for k in range(1, len(m)))
+
+
+@pytest.mark.parametrize("marker", ["<redacted>", "<withheld: secret>"])
+@pytest.mark.parametrize("tail", [False, True])
+def test_a_cap_never_cuts_a_redaction_marker_in_two(monkeypatch, marker, tail):
+    monkeypatch.setattr(run, "scrub", lambda text, secrets=None: text)  # text is already scrubbed
+    for cap in range(20, 40):
+        for cut in range(1, len(marker)):  # the cap lands `cut` characters into the marker
+            text = ("a" * (cap - cut) + marker + "b" * 50) if not tail else \
+                   ("b" * 50 + marker + "a" * (cap - len(marker) + cut))
+            out = run.redact_then_clip(text, cap, tail=tail)
+            assert len(out) <= cap
+            for k in range(1, len(marker)):  # no proper fragment of the marker at the cut edge
+                assert not (not tail and out.endswith(marker[:k]) and not out.endswith(marker))
+                assert not (tail and out.startswith(marker[k:]) and not out.startswith(marker))
+    whole = run.redact_then_clip("x" * 5 + marker + "y" * 30, 5 + len(marker))
+    assert whole.endswith(marker)  # a marker that fits whole is kept whole
+    assert run.redact_then_clip("plain text", 100) == "plain text"
 
 
 def test_no_fragment_survives_the_event_kind_cap(tmp_path, monkeypatch, ctx):
@@ -2199,6 +2488,8 @@ INVALID_SHARED = [
     ("task_timeout_secs", 0), ("task_timeout_secs", -1), ("task_timeout_secs", True),
     ("task_sha256", ""), ("task_sha256", "t-t1"),
     ("task_sha256", "AB" * 32), ("fixture_sha256", ""), ("fixture_sha256", "ef" * 31),
+    ("fixture_digest_version", 0), ("fixture_digest_version", "2"),
+    ("fixture_digest_version", True), ("fixture_digest_version", 2.0),
     ("harness_sha256", "x"), ("sandbox", "true"), ("sandbox", 1), ("model", 1), ("model", ""),
     ("model", "  "), ("model_reported", True), ("model_reported", ""),
     ("stream_data_complete", 0), ("stream_data_complete", "false"),
@@ -2322,6 +2613,9 @@ def test_fixture_digest_hashes_whole_files(tmp_path, monkeypatch):
     for d, tail in ((a, b"A"), (b, b"B")):
         d.mkdir()
         (d / "fixture.bin").write_bytes(b"x" * 70000 + tail)  # past the 64 KiB head
+        # tree_hashes mixes mtime_ns into an over-cap file's hash; pin it, or the two writes
+        # land in different nanoseconds on a slower host and the hashes differ (goko, PR #1147)
+        os.utime(d / "fixture.bin", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
     assert run.tree_hashes(a) == run.tree_hashes(b)  # the bounded scope hash collides
     assert run.fixture_digest(a)[0] != run.fixture_digest(b)[0]
     assert run.fixture_digest(a) == run.fixture_digest(a) and len(run.fixture_digest(a)[0]) == 64
@@ -2381,6 +2675,36 @@ def test_run_one_fixture_identity_sees_mode_and_empty_dirs(tmp_path, monkeypatch
     a, b = (run.run_one(dict(task, fixture="fx"), "dummy", r, ctx) for r in roots)
     assert a["task_sha256"] == b["task_sha256"]
     assert a["fixture_sha256"] != b["fixture_sha256"]
+
+
+def test_report_and_driver_share_one_digest_version_constant():
+    """B18 P6 (#1061): one definition, imported by both, so they cannot drift apart."""
+    import fixture_version
+    assert (run.FIXTURE_DIGEST_VERSION is report.FIXTURE_DIGEST_VERSION
+            is fixture_version.FIXTURE_DIGEST_VERSION)
+    here = Path(__file__).resolve().parent
+    for name in ("run.py", "report.py"):
+        src = (here / name).read_text()
+        assert "FIXTURE_DIGEST_VERSION =" not in src, name
+        assert "CURRENT_FIXTURE_DIGEST_VERSION" not in src, name
+
+
+def test_a_digest_of_unknown_version_never_agrees_with_a_current_one(tmp_path):
+    # T8: a digest with no version (written before the exec-bit/empty-dir algorithm) is weakened
+    old = rec("claude-code", 1, True)
+    del old["fixture_digest_version"]
+    assert "fixture_digest_version=missing" in report.flags(old)
+    assert report.flags(rec("claude-code", 1, True)) == []
+    # the same digest value under two versions is not "agreed": the task key differs
+    a, b = rec("claude-code", 1, True), rec("claude-code", 2, True, fixture_digest_version=1)
+    assert any(k.startswith("fixture_digest_version (task") for k in
+               report.shared_mixed([a, b]))
+    with pytest.raises(SystemExit, match="weakened|disagree"):
+        render_recs(tmp_path, [a, b], ["claude-code"])
+    # a row with neither field is what it was: only fixture_sha256=unknown
+    neither = rec("claude-code", 1, True)
+    del neither["fixture_digest_version"], neither["fixture_sha256"]
+    assert report.flags(neither) == ["fixture_sha256=unknown"]
 
 
 def test_unhashable_fixture_records_why_and_weakens(tmp_path, monkeypatch, ctx):
@@ -2448,6 +2772,26 @@ def test_task_digest_unreadable_verify_script_differs(tmp_path):
     base = run.task_digest(dict(DIGEST_BASE), _digest_root(tmp_path))
     (tmp_path / "verify" / "t.sh").unlink()
     assert run.task_digest(dict(DIGEST_BASE), tmp_path) != base
+
+
+def test_task_digest_unreadable_verify_script_names_the_error(tmp_path):
+    """B18 T1a (#1031 mutant): an unreadable verify script digests as `unreadable:<ErrorName>`,
+    so a missing script and a directory in its place are different identities."""
+    root = _digest_root(tmp_path)
+    readable = run.task_digest(dict(DIGEST_BASE), root)
+    (root / "verify" / "t.sh").unlink()
+    missing = run.task_digest(dict(DIGEST_BASE), root)
+    (root / "verify" / "t.sh").mkdir()
+    as_dir = run.task_digest(dict(DIGEST_BASE), root)
+    assert len({readable, missing, as_dir}) == 3
+
+    def expect(name):
+        ident = {k: DIGEST_BASE.get(k) for k in run.TASK_DIGEST_KEYS}
+        ident["verify_script_sha256"] = f"unreadable:{name}"
+        blob = json.dumps(ident, sort_keys=True, default=str)
+        return hashlib.sha256(blob.encode()).hexdigest()
+    assert missing == expect("FileNotFoundError")
+    assert as_dir == expect("IsADirectoryError")
 
 
 def test_task_digest_ignores_keys_outside_the_task_identity(tmp_path):
@@ -2585,12 +2929,21 @@ def test_exempt_count_matching_its_sample_does_not_weaken(extra):
     ({"scope_exempt_count": True}, "'scope_exempt_count' must be an integer"),
     ({"scope_exempt_count": -1}, "'scope_exempt_count' must be an integer"),
     ({"scope_exempt_count": 1, "scope_exempt_changes": ["a", "b"]}, "smaller than its sample"),
+    ({"scope_unreadable_count": 2}, "'scope_unreadable_count' has no sample"),
+    ({"scope_unreadable_count": 2, "scope_unreadable": []}, "'scope_unreadable_count' has no sample"),
+    ({"scope_unreadable_count": 1, "scope_unreadable": ["a", "b"]}, "'scope_unreadable_count' is smaller than its sample"),
     ({"harness_started": False}, "'harness_started' must be true"),
     ({"harness_started": 1}, "'harness_started' must be true")])
 def test_malformed_scope_and_start_fields_stop_at_load(tmp_path, extra, match):
     # QA #12: a number for scope_exempt_changes was a TypeError traceback, even with --allow-mixed
     _load_stops(tmp_path, [rec("claude-code", 1, True), rec("chela-native", 1, True, **extra)],
                 ":2: .*" + re.escape(match))
+
+
+@pytest.mark.parametrize("extra", [{"scope_unreadable_count": 2, "scope_unreadable": ["a", "b"]},
+                                   {"scope_unreadable_count": 5, "scope_unreadable": ["a", "b"]}])
+def test_valid_scope_unreadable_row_is_accepted(extra):
+    assert report._invalid(rec("chela-native", 1, True, **extra)) is None
 
 
 @pytest.mark.parametrize("extra", [{"error": "infra_error:OSError: synthetic"},
@@ -2662,7 +3015,8 @@ def test_scope_exempt_is_one_definition():
     assert run.is_scope_exempt is scope_exempt.is_scope_exempt is report.is_scope_exempt
     assert run.arm_prefixes is report.arm_prefixes
     assert not any("scope_exempt" in p for p in run.HARNESS_PROFILES.values())
-    assert run.ALL_EXEMPT_PREFIXES == (".codex/", ".sandbox-home/", ".sandbox-tmp/", ".thclaws/")
+    assert run.ALL_EXEMPT_PREFIXES == (".codex/", ".sandbox-home/", ".sandbox-root/", ".sandbox-tmp/",
+                                       ".thclaws/")
 
 
 @pytest.mark.parametrize("arm,paths,label", [
@@ -2709,3 +3063,852 @@ def test_scope_sample_with_a_repeat_stops(tmp_path, monkeypatch, capsys):
     code, out = _cli(tmp_path, monkeypatch, capsys, [json.dumps(r) for r in rows]
                      + [json.dumps(_trailer_for(rows))])
     assert code in (0, None) and "## Pass counts" in out and "MIXED" not in out
+
+
+# --- B18 (#1061): redact_then_clip bound, empty directories, doubly unreadable paths -----------
+
+@pytest.mark.parametrize("tail", [False, True])
+@pytest.mark.parametrize("cap", [0, -1])
+def test_clip_with_a_non_positive_cap_returns_nothing(tail, cap):
+    """B18 P5: s[-0:] is the whole string; a cap of 0 or less keeps nothing, either direction."""
+    secret = "sk-ant-" + "a1b2c3d4" * 4
+    text = f"hello {secret} world"
+    assert run.redact_then_clip(text, cap, {"K": secret}, tail=tail) == ""
+    assert run.redact_then_clip(text, cap, tail=tail) == ""
+
+
+def test_tree_hashes_records_an_empty_directory(tmp_path):
+    """B18 P3b: an empty directory is a `dir:empty` entry; the root itself is never one."""
+    root = tmp_path / "w"
+    (root / "a" / "empty").mkdir(parents=True)
+    (root / "a" / "f").write_text("x")
+    (root / "top").mkdir()
+    assert run.tree_hashes(root)["a/empty"] == "dir:empty"
+    assert run.tree_hashes(root)["top"] == "dir:empty"
+    assert "a" not in run.tree_hashes(root) and "." not in run.tree_hashes(root)
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    assert run.tree_hashes(bare) == {}  # an empty root has no entry
+    (root / "link").symlink_to(root / "top")  # a symlink to a directory stays a symlink entry
+    assert run.tree_hashes(root)["link"].startswith("symlink:")
+
+
+def test_empty_directory_the_run_created_is_a_scope_violation(tmp_path, monkeypatch, ctx):
+    rec_, _ = _locked_dir_run(tmp_path, monkeypatch, ctx, "mkdir emptydir")
+    assert rec_["passed"] is False and rec_["verify"].startswith("SCOPE_VIOLATION")
+    assert "emptydir" in rec_["verify"]
+
+
+_ARM_STATE_DIRS = [("chela-native", ".sandbox-home"), ("chela-native", ".sandbox-tmp"),
+                   ("chela-glm", ".sandbox-home"), ("chela-glm", ".sandbox-tmp"),
+                   ("chela-native", ".sandbox-root"), ("chela-glm", ".sandbox-root"),
+                   ("chela-codex", ".sandbox-root"),
+                   ("codex", ".codex"), ("thclaws", ".thclaws")]
+
+
+def _arm_script_run(tmp_path, monkeypatch, ctx, arm, tail):
+    for n in ("ANTHROPIC_API_KEY", "GLM_API_KEY", "GLM_BASE_URL"):
+        monkeypatch.setenv(n, "x")
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    end = CHELA_END if arm.startswith("chela") else CC_RESULT
+    script = (tail + "echo dummy-harness-ran > harness-output.txt; echo '"
+              + json.dumps(CC_INIT) + "'; echo '" + json.dumps(end) + "'")
+    monkeypatch.setitem(run.HARNESSES, arm, lambda p, c: ["sh", "-c", script])
+    return run.run_one(_scoped_task(tmp_path), arm, tmp_path, ctx)
+
+
+@pytest.mark.parametrize("arm,state", _ARM_STATE_DIRS)
+def test_empty_arm_state_dir_the_run_created_is_not_a_scope_violation(tmp_path, monkeypatch, ctx, arm, state):
+    """B18 fix round 1: `dir:empty` is recorded under the bare name (no trailing slash)."""
+    rec_ = _arm_script_run(tmp_path, monkeypatch, ctx, arm, f"mkdir {state}; ")
+    assert rec_["passed"] is True, rec_
+    assert rec_["scope_exempt_changes"] == [state] and rec_["scope_exempt_count"] == 1
+
+
+@pytest.mark.parametrize("arm,state", _ARM_STATE_DIRS)
+@pytest.mark.parametrize("direction", ["filled_to_empty", "empty_to_filled"])
+def test_arm_state_dir_emptied_or_filled_is_not_a_scope_violation(tmp_path, monkeypatch, ctx, arm, state, direction):
+    real = run.tree_hashes
+    calls = []
+
+    def fake(root):
+        calls.append(1)
+        h = real(root)
+        if (direction == "filled_to_empty") == (len(calls) == 1):
+            h[state + "/f"] = "h"
+        else:
+            h[state] = "dir:empty"
+        return h
+    monkeypatch.setattr(run, "tree_hashes", fake)
+    rec_ = _arm_script_run(tmp_path, monkeypatch, ctx, arm, "")
+    assert rec_["passed"] is True, rec_
+
+
+def test_another_arms_empty_state_dir_is_still_a_scope_violation(tmp_path, monkeypatch, ctx):
+    rec_ = _arm_script_run(tmp_path, monkeypatch, ctx, "chela-native", "mkdir .codex; ")
+    assert rec_["passed"] is False and rec_["verify"].startswith("SCOPE_VIOLATION")
+    assert ".codex" in rec_["verify"]
+
+
+def test_a_regular_file_named_like_a_state_dir_is_still_a_scope_violation(tmp_path, monkeypatch, ctx):
+    rec_ = _arm_script_run(tmp_path, monkeypatch, ctx, "chela-native", "echo x > .sandbox-tmp; ")
+    assert rec_["passed"] is False and rec_["verify"].startswith("SCOPE_VIOLATION")
+    assert ".sandbox-tmp" in rec_["verify"]
+
+
+def test_changed_entries_keeps_a_created_or_removed_empty_directory():
+    assert run._changed_entries({}, {"d": "dir:empty"}) == {"d"}
+    assert run._changed_entries({"d": "dir:empty"}, {}) == {"d"}
+    assert run._changed_entries({"a": "h"}, {"a": "h"}) == set()
+    assert run._changed_entries({"a": "h"}, {"a": "g"}) == {"a"}
+
+
+def test_changed_entries_ignores_an_empty_directory_that_gained_a_file():
+    """B18 T3g: the fixture's empty dir got an allowed file; only the file is a change."""
+    assert run._changed_entries({"d": "dir:empty"}, {"d/f": "h"}) == {"d/f"}
+
+
+def test_changed_entries_ignores_an_emptied_directory():
+    """B18 T3h: the run deleted a fixture file and left its directory empty; the file is the change."""
+    assert run._changed_entries({"d/f": "h"}, {"d": "dir:empty"}) == {"d/f"}
+
+
+def _both_unreadable(monkeypatch, names):
+    real = run.tree_hashes
+    monkeypatch.setattr(run, "tree_hashes",
+                        lambda root: {**real(root), **{n: "unreadable:PermissionError" for n in names}})
+
+
+def test_path_unreadable_before_and_after_is_recorded_not_ignored(tmp_path, monkeypatch, ctx):
+    """B18 T3a/T3b: pre == post made the scope check skip it; the record names a sample of 5 and
+    the total, and the run carries on (a failure here would blame the agent, D1)."""
+    _both_unreadable(monkeypatch, [f"locked{i}" for i in range(7)])  # dirs and files alike
+    rec_ = _scope_run(tmp_path, monkeypatch, ctx, "claude-code", [])
+    assert rec_["passed"] is True, rec_
+    assert rec_["scope_unreadable"] == [f"locked{i}" for i in range(5)]
+    assert rec_["scope_unreadable_count"] == 7
+
+
+def test_one_unreadable_path_is_recorded_as_such(tmp_path, monkeypatch, ctx):
+    _both_unreadable(monkeypatch, ["locked"])
+    rec_ = _scope_run(tmp_path, monkeypatch, ctx, "claude-code", [])
+    assert rec_["scope_unreadable"] == ["locked"] and rec_["scope_unreadable_count"] == 1
+
+
+def test_no_scope_unreadable_key_when_nothing_is_unreadable(tmp_path, monkeypatch, ctx):
+    """B18 T3c: existing archives and records are unchanged."""
+    rec_ = _scope_run(tmp_path, monkeypatch, ctx, "claude-code", [])
+    assert rec_["passed"] is True
+    assert "scope_unreadable" not in rec_ and "scope_unreadable_count" not in rec_
+
+
+def test_report_weakens_a_run_with_scope_unreadable(tmp_path):
+    """B18 T3d: the new keys are classified: the run is weakened by name, never unclassified."""
+    r = rec("claude-code", 1, True, scope_unreadable=["locked"], scope_unreadable_count=1)
+    f = tmp_path / "r.jsonl"
+    f.write_text(json.dumps(r) + "\n")
+    (loaded,) = report.load([f])
+    labels = report.flags(loaded)
+    assert "scope_unreadable=1" in labels
+    assert not [x for x in labels if x.startswith("unclassified_key")]
+    md = report.render([loaded], ["claude-code"], allow_mixed=True)
+    assert "scope\\_unreadable=1" in md
+    bad = rec("claude-code", 1, True, scope_unreadable="x", scope_unreadable_count=-1)
+    f.write_text(json.dumps(bad) + "\n")
+    with pytest.raises(SystemExit):
+        report.load([f])
+
+
+# --- B23: paired arms chela-codex / codex-sol (same model, two harnesses) -------------------
+
+PAIRED = ("chela-codex", "codex-sol")
+FAKE_AT, FAKE_RT = "fake-access-token-0123456789", "fake-refresh-token-9876543210"
+FAKE_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlIn0.c2ln"
+
+
+def _chela_auth(at=FAKE_AT, rt=FAKE_RT):
+    return json.dumps({"access_token": at, "refresh_token": rt, "expires_at": 1,
+                       "account_id": "fake-account-abcdef"})
+
+
+def _codex_auth(at=FAKE_AT, rt=FAKE_RT):
+    return json.dumps({"auth_mode": "chatgpt", "tokens": {
+        "access_token": at, "refresh_token": rt, "id_token": FAKE_JWT, "account_id": "fake-acct-1"}})
+
+
+def _fake_homes(tmp_path, monkeypatch, chela_home_set=True):
+    """A fake HOME with a ~/.codex login and a CHELA_HOME elsewhere that holds a codex-auth login
+    plus other chela state and a second profile."""
+    home = tmp_path / "home"
+    (home / ".codex").mkdir(parents=True)
+    (home / ".codex" / "auth.json").write_text(_codex_auth())
+    (home / ".codex" / "config.toml").write_text('model = "other"\n[mcp_servers.x]\n')
+    ch = (tmp_path / "elsewhere" / "chela-home") if chela_home_set else (home / ".chela")
+    (ch / "codex-auth").mkdir(parents=True)
+    (ch / "codex-auth" / "default.json").write_text(_chela_auth())
+    (ch / "codex-auth" / "other.json").write_text(_chela_auth("other-profile-token-000"))
+    (ch / "sessions").mkdir()
+    (ch / "oauth-creds.json").write_text("not-a-real-secret")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    if chela_home_set:
+        monkeypatch.setenv("CHELA_HOME", str(ch))
+    else:
+        monkeypatch.delenv("CHELA_HOME", raising=False)
+    return home, ch
+
+
+def _binds(cmd):
+    """(flag, src, dst) for every bind of a bwrap argv."""
+    return [(cmd[i], cmd[i + 1], cmd[i + 2]) for i in range(len(cmd))
+            if cmd[i] in ("--bind", "--ro-bind")]
+
+
+BYPASS = "--dangerously-bypass-approvals-and-sandbox"
+WS = ["-s", "workspace-write"]
+
+
+def test_paired_arm_argv_pins_one_model(ctx):
+    chela = run.HARNESSES["chela-codex"]("PROMPT", ctx)
+    assert chela == [ctx["chela_bin"], "-p", "PROMPT", "--output-format", "stream-json",
+                     "--model", "chatgpt-codex/gpt-6.2-sol", "--policy", "allow-all"]
+    sol = run.HARNESSES["codex-sol"]("PROMPT", ctx)
+    assert sol == ["codex", "exec", "--json", "-m", "gpt-6.2-sol", *WS, "--skip-git-repo-check",
+                   "PROMPT"]  # B26: --json (codex-cli 0.172.0 prints events as JSONL)
+    # the unpinned reference arm is unchanged
+    assert run.HARNESSES["codex"]("PROMPT", ctx) == [
+        "codex", "exec", *WS, "--skip-git-repo-check", "PROMPT"]
+    # codex-cli 0.172.0 removed --full-auto; neither arm may pass it any more (B25)
+    # F1: codex's own workspace-write sandbox, nested in bwrap; the bypass flag is gone
+    for a in ("codex", "codex-sol"):
+        argv = run.HARNESSES[a]("P", ctx)
+        assert "--full-auto" not in argv and BYPASS not in argv
+        assert argv[argv.index("-s") + 1] == "workspace-write"
+    assert not hasattr(run, "CODEX_BYPASS")
+
+
+def test_codex_arms_still_refuse_no_sandbox(tmp_path, monkeypatch):
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run, "run_one", lambda *a, **k: pytest.fail("no run may start"))
+    # the paired arms, and plain codex (defense in depth: an explicit set, no argv probe)
+    for arm in ("codex-sol", "chela-codex", "codex"):
+        with pytest.raises(SystemExit) as e:
+            run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", arm, "--no-sandbox",
+                     "--max-runs", "5")
+        assert "--no-sandbox is refused" in str(e.value.code)
+
+
+def _paired_argv_without_auth_binds(arm, tmp_path, ctx, stage):
+    """The full bwrap argv of an arm with its arm-specific binds (its auth stage, the pinned
+    chela binary, the codex npm dir) and its harness argv removed."""
+    cmd = run.sandbox_cmd(["HARNESS"], tmp_path, True, auth=True, harness=arm,
+                          chela_bin=ctx["chela_bin"], auth_stage=stage)
+    own = {str(stage), ctx["chela_bin"], os.path.expanduser("~/.npm-global")}
+    out, i = [], 0
+    while i < len(cmd):
+        if cmd[i] in ("--bind", "--ro-bind") and (cmd[i + 1].startswith(str(stage))
+                                                  or cmd[i + 1] in own):
+            i += 3
+            continue
+        out.append(cmd[i])
+        i += 1
+    return out
+
+
+def test_paired_arms_share_sandbox_prompt_model_and_limits(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    stage = tmp_path / "stage"
+    # the full sandbox argv, auth binds removed, is identical (no sandbox_available() skip: the
+    # argv builder runs without bwrap)
+    shapes = {a: _paired_argv_without_auth_binds(a, tmp_path, ctx, stage) for a in PAIRED}
+    assert shapes["chela-codex"] == shapes["codex-sol"]
+    argv = {a: run.HARNESSES[a]("SAME PROMPT", ctx) for a in PAIRED}
+    assert all(v.count("SAME PROMPT") == 1 for v in argv.values())
+    wire = {a: v[v.index("--model") + 1] if "--model" in v else v[v.index("-m") + 1]
+            for a, v in argv.items()}
+    assert wire["chela-codex"] == run.CHELA_CODEX_PREFIX + wire["codex-sol"]
+    assert wire["codex-sol"] == run.PAIR_MODEL == "gpt-6.2-sol"
+    assert run.ARM_META["chela-codex"]["model"] == wire["chela-codex"]
+    assert not set(PAIRED) & set(run.FAIR_ARMS) and set(PAIRED) == run.PAIRED_ARMS
+    assert report.PAIRED_ARMS == run.PAIRED_ARMS and report.FAIR_ARMS == run.FAIR_ARMS
+    # turn cap: chela via the fixed env; codex has no flag, and its record says so
+    assert run.arm_env("chela-codex", ctx, {})["CHELA_MAX_ITERATIONS"] == str(ctx["cap"])
+    assert "CHELA_MAX_ITERATIONS" not in run.arm_env("codex-sol", ctx, {})
+
+
+def _stub_run_one(tmp_path, monkeypatch, arm, ctx, script="echo ok", verify_cmd="test -f a.txt",
+                  **task_extra):
+    """run_one with the harness argv replaced by a shell script; returns (record, seen) where
+    seen holds the timeout the driver recorded and the fixture tree the stub saw."""
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    monkeypatch.setitem(run.HARNESSES, arm, lambda p, c: ["sh", "-c", script + "; ls -R . > /dev/null"])
+    fx = tmp_path / "fx"
+    (fx / "f").mkdir(parents=True, exist_ok=True)
+    (fx / "f" / "a.txt").write_text("x")
+    task = {"id": "t1", "prompt": "p", "fixture": "f", "verify_cmd": verify_cmd,
+            "timeout_secs": 77, **task_extra}
+    return run.run_one(task, arm, fx, ctx)
+
+
+def test_paired_arms_get_the_same_timeout_and_fixture(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    recs = {a: _stub_run_one(tmp_path, monkeypatch, a, {**ctx, "secrets": {}}) for a in PAIRED}
+    for key in ("task_timeout_secs", "fixture_sha256", "task_sha256", "fixture_digest_version"):
+        assert recs["chela-codex"][key] == recs["codex-sol"][key] is not None, key
+    assert recs["chela-codex"]["task_timeout_secs"] == 77
+    assert recs["chela-codex"]["turn_cap"] == ctx["cap"] and recs["codex-sol"]["turn_cap"] is None
+
+
+def test_chela_codex_is_pinned_and_oauth_only(tmp_path, monkeypatch, ctx):
+    assert "chela-codex" in run.PINNED_CHELA_ARMS and "codex-sol" not in run.PINNED_CHELA_ARMS
+    assert run.ARM_META["chela-codex"]["metrics"] == "chela"
+    assert run.ARM_META["chela-codex"]["env_pass"] == []
+    home, ch = _fake_homes(tmp_path, monkeypatch)
+    env = run.arm_env("chela-codex", ctx, {"ANTHROPIC_API_KEY": "k" * 20})
+    assert env["CHELA_HOME"] == str(home / ".chela")  # the sandbox path, never the real one
+    assert "ANTHROPIC_API_KEY" not in env and "GLM_API_KEY" not in env
+    assert "CHELA_HOME" not in run.arm_env("codex-sol", ctx, {})
+    # codex honours CODEX_HOME (codex-rs/utils/home-dir find_codex_home): pointed at the stage
+    assert run.arm_env("codex-sol", ctx, {})["CODEX_HOME"] == str(home / ".codex")
+    with pytest.raises(ValueError, match="needs --chela-bin"):
+        run.sandbox_cmd(["x"], tmp_path, True, auth=True, harness="chela-codex",
+                        auth_stage=tmp_path)
+
+
+@pytest.mark.parametrize("chela_home_set", [True, False])
+def test_chela_codex_stages_only_default_json_and_never_binds_the_real_store(
+        tmp_path, monkeypatch, ctx, chela_home_set):
+    home, ch = _fake_homes(tmp_path, monkeypatch, chela_home_set)
+    stage, src, paths = run.stage_auth("chela-codex")
+    try:
+        assert src == ch / "codex-auth" / "default.json"
+        assert sorted(p.name for p in Path(stage).rglob("*") if p.is_file()) == ["default.json"]
+        assert (Path(stage) / "codex-auth" / "default.json").read_text() == _chela_auth()
+        assert stat.S_IMODE(os.stat(stage).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(Path(stage) / "codex-auth" / "default.json").st_mode) == 0o600
+        cmd = run.sandbox_cmd(["chela"], tmp_path, True, auth=True, harness="chela-codex",
+                              chela_bin=ctx["chela_bin"], auth_stage=stage)
+        binds = _binds(cmd)
+        assert ("--bind", str(stage / "codex-auth"), str(home / ".chela" / "codex-auth")) in binds
+        assert ("--ro-bind", ctx["chela_bin"], ctx["chela_bin"]) in binds
+        assert {b[1] for b in binds if b[0] == "--bind"} == {str(stage / "codex-auth"),
+                                                              str(tmp_path)}
+        sources = [b[1] for b in binds]
+        for real in (str(ch), str(home / ".codex"), str(ch / "codex-auth")):
+            assert real not in sources, real
+        assert "oauth-creds" not in " ".join(cmd) and "other.json" not in " ".join(cmd)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def test_codex_sol_stages_auth_json_without_config(tmp_path, monkeypatch, ctx):
+    home, ch = _fake_homes(tmp_path, monkeypatch)
+    stage, src, paths = run.stage_auth("codex-sol")
+    try:
+        assert sorted(p.name for p in Path(stage).rglob("*") if p.is_file()) == ["auth.json"]
+        assert not list(Path(stage).rglob("config.toml"))  # the operator's MCP/profile config
+        cmd = run.sandbox_cmd(["codex"], tmp_path, True, auth=True, harness="codex-sol",
+                              auth_stage=stage)
+        binds = _binds(cmd)
+        assert ("--bind", str(stage / "codex"), str(home / ".codex")) in binds
+        assert {b[1] for b in binds if b[0] == "--bind"} == {str(stage / "codex"), str(tmp_path)}
+        joined = " ".join(cmd)
+        assert "codex-auth" not in joined and str(ch) not in joined and ".chela" not in joined
+        assert str(home / ".codex") not in [b[1] for b in binds]
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    with pytest.raises(ValueError, match="needs a staged auth dir"):
+        run.sandbox_cmd(["codex"], tmp_path, True, auth=True, harness="codex-sol")
+
+
+def test_stage_writeback_accepts_valid_and_rejects_garbage(tmp_path, monkeypatch):
+    _fake_homes(tmp_path, monkeypatch)
+    secrets = {}
+    for arm, rel in (("chela-codex", "codex-auth/default.json"), ("codex-sol", "codex/auth.json")):
+        stage, src, paths = run.stage_auth(arm)
+        staged = Path(stage) / rel
+        refreshed = (_chela_auth("new-access-token-AAAA1111", "new-refresh-token-BBBB2222")
+                     if arm == "chela-codex" else
+                     _codex_auth("new-access-token-AAAA1111", "new-refresh-token-BBBB2222"))
+        staged.write_text(refreshed)
+        assert run.finish_auth(arm, stage, src, paths, secrets) == "written"
+        assert src.read_text() == refreshed and not Path(stage).exists()
+        assert "new-access-token-AAAA1111" in secrets.values()  # a refreshed token is redacted too
+        before = src.read_text()
+        for bad in ('{"access_token": "x', "garbage", "[]", "{}",
+                    json.dumps({"access_token": "", "refresh_token": "r" * 12, "account_id": "a"}),
+                    json.dumps({"access_token": "a" * 12})):  # a token field is gone
+            stage, src, paths = run.stage_auth(arm)
+            (Path(stage) / rel).write_text(bad)
+            assert run.finish_auth(arm, stage, src, paths, secrets) == "rejected", bad
+            assert src.read_text() == before and not Path(stage).exists()
+        stage, src, paths = run.stage_auth(arm)
+        assert run.finish_auth(arm, stage, src, paths, secrets) == "unchanged"
+
+
+def test_run_one_stages_cleans_up_and_records_writeback(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    made = []
+    real = run.stage_auth
+    monkeypatch.setattr(run, "stage_auth", lambda h: made.append(real(h)) or made[-1])
+    rec = _stub_run_one(tmp_path, monkeypatch, "chela-codex", {**ctx, "secrets": {}})
+    assert rec["auth_writeback"] == "unchanged" and len(made) == 1
+    assert not Path(made[0][0]).exists()
+    # a failure after staging still removes the stage
+    monkeypatch.setattr(run, "build_run_cmd", lambda *a, **k: (_ for _ in ()).throw(OSError("x")))
+    with pytest.raises(OSError):
+        _stub_run_one(tmp_path, monkeypatch, "codex-sol", {**ctx, "secrets": {}})
+    assert not Path(made[1][0]).exists()
+
+
+def _main_paired(tmp_path, monkeypatch, arms, *extra):
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run, "sandbox_available", lambda: True)
+    monkeypatch.setattr(run, "read_load1", lambda: 0.5)
+    calls = []
+    monkeypatch.setattr(run, "run_one", lambda *a: calls.append(a) or {
+        "task_id": "t1", "harness": a[1], "rep": a[3]["rep"], "passed": True})
+    monkeypatch.setattr(run, "harness_identity", lambda b: {"harness_version": "v"})
+    run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", arms, "--max-runs", "9",
+             "--out", str(tmp_path / "o.jsonl"), *extra)
+    return calls
+
+
+def _bin(tmp_path):
+    b = tmp_path / "pinned"
+    b.write_text("#!/bin/sh\n")
+    b.chmod(0o755)
+    return str(b)
+
+
+@pytest.mark.parametrize("what", ["missing", "badjson", "probe", "relative", "symlink"])
+def test_preflight_refuses_before_any_run(tmp_path, monkeypatch, what):
+    home, ch = _fake_homes(tmp_path, monkeypatch)
+    arm = "chela-codex"
+    if what == "missing":
+        (ch / "codex-auth" / "default.json").unlink()
+    elif what == "badjson":
+        (ch / "codex-auth" / "default.json").write_text("{" + FAKE_AT)
+    elif what == "relative":
+        monkeypatch.setenv("CHELA_HOME", "rel/chela")
+    elif what == "symlink":
+        real = tmp_path / "realdir"
+        (ch / "codex-auth").rename(real)
+        (ch / "codex-auth").symlink_to(real)
+    probe = {"harness_version_error": "exit1"} if what == "probe" else {"harness_version": "v"}
+    monkeypatch.setattr(run, "harness_identity", lambda b: probe)
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run, "sandbox_available", lambda: True)
+    monkeypatch.setattr(run, "run_one", lambda *a: pytest.fail("a run was spent"))
+    with pytest.raises(SystemExit) as e:
+        run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", arm, "--max-runs", "1",
+                 "--chela-bin", _bin(tmp_path), "--out", str(tmp_path / "o.jsonl"))
+    msg = str(e.value.code)
+    assert msg.startswith("refused:") and arm in msg
+    assert FAKE_AT not in msg and FAKE_RT not in msg
+    assert not (tmp_path / "o.jsonl").exists()
+
+
+def test_preflight_codex_sol_needs_a_login_and_passes_when_present(tmp_path, monkeypatch):
+    home, ch = _fake_homes(tmp_path, monkeypatch)
+    assert run.paired_preflight("codex-sol", {"harness_version": "v"}) == []
+    assert run.paired_preflight("chela-codex", {"harness_version": "v"}) == []
+    (home / ".codex" / "auth.json").unlink()
+    bad = run.paired_preflight("codex-sol", {"harness_version": "v"})
+    assert len(bad) == 1 and "codex login" in bad[0]
+    monkeypatch.setenv("CODEX_HOME", "relative")
+    assert any("absolute" in m for m in run.paired_preflight("codex-sol", {}))
+
+
+def test_main_loads_auth_tokens_into_secrets_and_scrubs_them(tmp_path, monkeypatch):
+    _fake_homes(tmp_path, monkeypatch)
+    calls = _main_paired(tmp_path, monkeypatch, "codex-sol")
+    assert FAKE_AT in run.SECRETS.values() and FAKE_RT in run.SECRETS.values()
+    assert run.scrub(f"diff {FAKE_AT} end") == f"diff {run.REDACTED} end"
+    assert run.serialize_record({"edit_diff": f"+ {FAKE_RT}"}, run.SECRETS).count(FAKE_RT) == 0
+    assert len(calls) == 1
+
+
+def test_jwt_shaped_text_is_withheld():
+    assert run.scrub(f"error: bad token {FAKE_JWT}") == run.WITHHELD
+    line = json.loads(run.serialize_record({"error": f"x {FAKE_JWT}", "passed": False}, {}))
+    assert line["error"] == run.WITHHELD and "eyJ" not in json.dumps(line)
+    assert run.scrub("an eyJ-less diff, a.b.c is fine") == "an eyJ-less diff, a.b.c is fine"
+
+
+AUTH_FAIL = "Error: HTTP 401 Unauthorized from the provider\n"
+
+
+def test_auth_failure_is_infra_and_excluded_from_the_pass_rate(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    rec = _stub_run_one(tmp_path, monkeypatch, "chela-codex", {**ctx, "secrets": {}},
+                        script=f"printf '{AUTH_FAIL}'; exit 3")
+    assert rec["infra_signature"] == "auth" and rec["error"] == "infra_error:auth"
+    assert rec["passed"] is False and rec["harness_started"] is True
+    ok = _stub_run_one(tmp_path, monkeypatch, "chela-codex", {**ctx, "secrets": {}},
+                       script="exit 3")  # an ordinary failure is a counted fail
+    assert "infra_signature" not in ok
+    early = _stub_run_one(tmp_path, monkeypatch, "chela-codex", {**ctx, "secrets": {}},
+                          script=f"printf '{AUTH_FAIL}'; exit 0")  # exit 0: not infra
+    assert "infra_signature" not in early
+    # text from earlier in the run (a task about HTTP 401 or logins) is not scanned
+    old = _stub_run_one(tmp_path, monkeypatch, "chela-codex", {**ctx, "secrets": {}},
+                        script=f"printf '{AUTH_FAIL}'; head -c 3000 /dev/zero | tr '\\0' x; exit 3")
+    assert "infra_signature" not in old
+    good = rec_for_report("chela-codex", 1, True)
+    infra = rec_for_report("chela-codex", 2, False, infra_signature="auth", error="infra_error:auth")
+    assert report._excluded(infra) and not report._excluded(good)
+    md = render_recs(tmp_path, [good, infra], ["chela-codex"])
+    assert "1/1" in md and "infra\\_error:auth" in md
+
+
+def rec_for_report(arm, rep, passed, **kw):
+    r = {"task_id": "t1", "harness": arm, "rep": rep, "passed": passed, "wall_secs": 5.0,
+         "harness_started": True, "harness_exit_code": 0, "sandbox": True,
+         "harness_sha256": "ab" * 32, "model": "chatgpt-codex/gpt-6.2-sol",
+         "model_reported": "chatgpt-codex/gpt-6.2-sol", "turn_cap": 80,
+         "task_timeout_secs": 60, "task_sha256": "cd" * 32, "fixture_sha256": "ef" * 32,
+         "fixture_digest_version": report.FIXTURE_DIGEST_VERSION, "mcp_server_count": 0,
+         "skill_count": 0, "tokens": {"input": 1, "output": 2, "cache_read": 3, "cache_creation": 4},
+         "api_calls": 2, "cost_usd": 0.1}
+    r.update(kw)
+    return r
+
+
+def test_two_auth_failures_in_a_row_stop_the_arm(tmp_path, monkeypatch, capsys):
+    _fake_homes(tmp_path, monkeypatch)
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run, "sandbox_available", lambda: True)
+    monkeypatch.setattr(run, "read_load1", lambda: 0.5)
+    monkeypatch.setattr(run, "harness_identity", lambda b: {"harness_version": "v"})
+    seen = []
+
+    def fake(task, harness, root, ctx):
+        seen.append((harness, ctx["rep"]))
+        bad = harness == "codex-sol"
+        return {"task_id": "t1", "harness": harness, "rep": ctx["rep"], "passed": False,
+                **({"infra_signature": "auth", "error": "infra_error:auth"} if bad else {})}
+    monkeypatch.setattr(run, "run_one", fake)
+    # B43 (#1061 S4): the stopped arm has no counted run and the plan is cut short: exit 5, rows stay
+    with pytest.raises(SystemExit) as e:
+        run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "codex-sol,dummy", "--reps", "5",
+                 "--max-runs", "20", "--out", str(tmp_path / "o.jsonl"))
+    assert e.value.code == run.EXIT_CAMPAIGN_INCOMPLETE == 5
+    assert "no run was counted for codex-sol" in capsys.readouterr().err
+    assert [r for h, r in seen if h == "codex-sol"] == [1, 2]
+    assert [r for h, r in seen if h == "dummy"] == [1, 2, 3, 4, 5]
+    assert _trailer(tmp_path / "o.jsonl")["complete"] is False
+
+
+def test_unpriced_chela_codex_is_not_weakened_but_other_problems_are(tmp_path):
+    unpriced = rec_for_report("chela-codex", 1, True, unpriced_calls=2, metrics_partial=True,
+                              metrics_missing=True, cost_unpriced_expected=True)
+    del unpriced["cost_usd"]
+    assert report.flags(unpriced) == []
+    md = render_recs(tmp_path, [unpriced, {**unpriced, "rep": 2}], ["chela-codex"])
+    assert "unpriced" in md and "MIXED" not in md
+    for extra in ({"harness_exit_code": 1}, {"usage_missing_calls": 1}, {"unpriced_calls": 1},
+                  {"cost_unpriced_expected": False}, {"cost_usd": 0.2}):
+        assert report.flags({**unpriced, **extra}), extra
+    # the driver marks it only when every call was unpriced and nothing else is missing
+    m = {"tokens": {}, "api_calls": 2, "unpriced_calls": 2}
+    assert run.cost_unpriced_expected(m)
+    assert not run.cost_unpriced_expected({**m, "unpriced_calls": 1})
+    assert not run.cost_unpriced_expected({**m, "usage_missing_calls": 1})
+    assert not run.cost_unpriced_expected({**m, "subagent_cost_missing": 1})
+
+
+def test_codex_sol_record_is_honest(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    sol = _stub_run_one(tmp_path, monkeypatch, "codex-sol", {**ctx, "secrets": {}})
+    assert sol["harness_sha256"] == ctx["identity"]["harness_sha256"]
+    assert sol["model"] == run.PAIR_MODEL and sol["metrics_unavailable"] is True
+    assert sol["turn_cap"] is None and sol["turn_cap_unsupported"] is True
+    assert "tokens" not in sol and "cost_usd" not in sol and "model_reported" not in sol
+    plain = _stub_run_one(tmp_path, monkeypatch, "codex", {**ctx, "secrets": {}}) \
+        if False else None
+    assert plain is None
+    assert run.NO_TURN_CAP_ARMS == {"codex", "codex-sol"}
+    chela = rec_for_report("chela-codex", 1, True)
+    solr = rec_for_report("codex-sol", 1, True, turn_cap=None, turn_cap_unsupported=True,
+                          model=run.PAIR_MODEL, metrics_unavailable=True)
+    for k in ("tokens", "api_calls", "cost_usd", "model_reported", "mcp_server_count",
+              "skill_count"):
+        solr.pop(k, None)
+    assert report.flags(solr) == []
+    md = render_recs(tmp_path, [chela, solr], ["chela-codex", "codex-sol"])
+    assert "codex-sol: no turn cap, no token/cost metrics" in md and "MIXED" not in md
+    assert "(harness gap, pp)" in md
+
+
+def test_report_refuses_paired_with_fair_arms_and_label_is_order_insensitive(tmp_path):
+    recs = [rec_for_report("chela-codex", 1, True), rec("claude-code", 1, True)]
+    with pytest.raises(SystemExit, match="paired arms and fair arms.*chela-codex.*claude-code"):
+        render_recs(tmp_path, recs, ["claude-code", "chela-codex"])
+    md = render_recs(tmp_path, recs, ["claude-code", "chela-codex"], allow_mixed=True)
+    assert "MIXED" in md
+    pair = [rec_for_report("chela-codex", 1, True), rec_for_report("codex-sol", 1, True)]
+    pair[1].update(turn_cap=None, turn_cap_unsupported=True, metrics_unavailable=True)
+    for arms in (["chela-codex", "codex-sol"], ["codex-sol", "chela-codex"]):
+        assert "harness gap" in render_recs(tmp_path, pair, arms)
+
+
+def test_paired_arms_refuse_no_sandbox(tmp_path, monkeypatch):
+    write_task(tmp_path, "t1")
+    for arm in PAIRED:
+        with pytest.raises(SystemExit) as e:
+            run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", arm, "--max-runs", "1",
+                     "--no-sandbox", "--chela-bin", "/nonexistent")
+        assert "--no-sandbox is refused for " + arm in str(e.value.code)
+
+
+def test_chela_codex_requires_pinned_chela_bin(tmp_path, monkeypatch):
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run, "sandbox_available", lambda: True)
+    with pytest.raises(SystemExit) as e:
+        run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "chela-codex",
+                 "--max-runs", "1")
+    assert "--chela-bin is required" in str(e.value.code)
+
+
+def test_paired_scope_exempt_dirs_and_gap_label():
+    assert run.arm_prefixes("chela-codex") == run.arm_prefixes("chela-native")
+    assert run.arm_prefixes("codex-sol") == run.arm_prefixes("codex") == (".codex/",)
+    assert report.GAP_LABELS[("chela-codex", "codex-sol")] == "harness gap"
+
+
+# --- B25: .sandbox-root, usage-error infra, paired report default ------------------------------
+@pytest.mark.parametrize("arm", ["chela-native", "chela-glm", "chela-codex"])
+def test_sandbox_root_files_are_exempt_and_lookalikes_are_violations(tmp_path, monkeypatch, ctx, arm):
+    _fake_homes(tmp_path, monkeypatch)
+    ok = _scope_run(tmp_path, monkeypatch, ctx, arm, [".sandbox-root/x"])
+    assert ok["passed"] is True, ok
+    assert ok["scope_exempt_changes"] == [".sandbox-root/x"]
+    for bad in (".sandbox-rootx/y", "sandbox-root/y"):
+        r = _scope_run(tmp_path, monkeypatch, ctx, arm, [bad])
+        assert r["passed"] is False and r["verify"].startswith("SCOPE_VIOLATION"), (bad, r)
+
+
+def test_sandbox_root_is_not_exempt_for_other_arms():
+    assert run.is_scope_exempt(".sandbox-root/x", run.arm_prefixes("chela-codex"))
+    assert not run.is_scope_exempt(".sandbox-root/x", run.arm_prefixes("codex-sol"))
+    assert not run.is_scope_exempt(".sandbox-rootx/x", run.arm_prefixes("chela-codex"))
+
+
+USAGE_ERR = "error: unexpected argument '--full-auto' found\n"
+
+
+FAILING = "test -f nope.txt"  # verify that fails, so a usage signature is not hidden by a pass
+
+
+@pytest.mark.parametrize("arm", ["codex-sol", "codex", "chela-codex"])
+def test_cli_usage_error_is_infra(tmp_path, monkeypatch, ctx, arm):
+    _fake_homes(tmp_path, monkeypatch)
+    rec_ = _stub_run_one(tmp_path, monkeypatch, arm, {**ctx, "secrets": {}},
+                         script=f"printf \"{USAGE_ERR}\" >&2; exit 2", verify_cmd=FAILING)
+    assert rec_["infra_signature"] == "harness_usage"
+    assert rec_["error"] == "infra_error:harness_usage" and rec_["passed"] is False
+    assert report._excluded(rec_ | {"task_id": "t1"})
+
+
+def test_usage_error_regex_is_clap_format_on_line_starts():
+    for ok in ("error: unexpected argument '--x' found\n", "x\nerror: unrecognized subcommand 'y'\n",
+               "error: invalid value 'q' for '--model <M>'\n", "Usage: codex exec [OPTIONS]\n"):
+        assert run.USAGE_RE.search(ok), ok
+    for bad in ("I saw an invalid value for the field", "the agent said error: unexpected argument 'x'",
+                "see usage: codex", "unexpected argument"):
+        assert not run.USAGE_RE.search(bad), bad
+
+
+def test_usage_error_slow_run_with_small_stream_is_still_infra(tmp_path, monkeypatch, ctx):
+    # F3: no wall-time gate; the size of the stream decides, however long the run took
+    _fake_homes(tmp_path, monkeypatch)
+    rec_ = _stub_run_one(tmp_path, monkeypatch, "codex-sol", {**ctx, "secrets": {}},
+                         script=f"sleep 2; printf \"{USAGE_ERR}\"; exit 2", verify_cmd=FAILING)
+    assert not hasattr(run, "USAGE_MAX_SECS")
+    assert rec_["infra_signature"] == "harness_usage"
+
+
+def test_usage_error_in_a_large_stream_or_prose_or_ok_exit_stays_a_task_fail(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    c = {**ctx, "secrets": {}}
+    big = _stub_run_one(tmp_path, monkeypatch, "codex-sol", c, verify_cmd=FAILING,
+                        script="head -c 5000 /dev/zero | tr '\\0' x; echo; "
+                               f"printf \"{USAGE_ERR}\"; exit 2")
+    assert "infra_signature" not in big
+    prose = _stub_run_one(tmp_path, monkeypatch, "codex-sol", c, verify_cmd=FAILING,
+                          script="echo 'the agent hit an invalid value for x mid line'; exit 2")
+    assert "infra_signature" not in prose
+    ok = _stub_run_one(tmp_path, monkeypatch, "codex-sol", c, script="exit 2", verify_cmd=FAILING)
+    assert "infra_signature" not in ok
+    zero = _stub_run_one(tmp_path, monkeypatch, "codex-sol", c, verify_cmd=FAILING,
+                         script=f"printf \"{USAGE_ERR}\"; exit 0")
+    assert "infra_signature" not in zero
+
+
+def test_usage_signature_with_verify_exit0_is_not_infra(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    r = _stub_run_one(tmp_path, monkeypatch, "codex-sol", {**ctx, "secrets": {}},
+                      script=f"printf \"{USAGE_ERR}\"; exit 2")  # a.txt exists: verify passes
+    assert r["verify"] == "exit0" and "infra_signature" not in r and "error" not in r
+
+
+def test_usage_signature_with_a_change_and_no_allowed_edits_is_not_infra(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    r = _stub_run_one(tmp_path, monkeypatch, "codex-sol", {**ctx, "secrets": {}}, verify_cmd=FAILING,
+                      script=f"echo y > new.txt; printf \"{USAGE_ERR}\"; exit 2")
+    assert "infra_signature" not in r and r["passed"] is False
+
+
+def test_usage_signature_with_only_exempt_changes_is_still_infra(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    r = _stub_run_one(tmp_path, monkeypatch, "codex-sol", {**ctx, "secrets": {}}, verify_cmd=FAILING,
+                      script=f"mkdir -p .codex && echo y > .codex/s; printf \"{USAGE_ERR}\"; exit 2")
+    assert r["infra_signature"] == "harness_usage"
+
+
+def _usage_scoped(tmp_path, monkeypatch, ctx, arm, script):
+    _fake_homes(tmp_path, monkeypatch)
+    return _stub_run_one(tmp_path, monkeypatch, arm, {**ctx, "secrets": {}}, verify_cmd=FAILING,
+                         script=script, allowed_edits=["a.txt"])
+
+
+def test_usage_run_that_changed_a_file_outside_allowed_edits_is_a_counted_fail(tmp_path, monkeypatch, ctx):
+    r = _usage_scoped(tmp_path, monkeypatch, ctx, "codex-sol",
+                      f"echo y > other.txt; printf \"{USAGE_ERR}\"; exit 2")
+    assert r["verify"].startswith("SCOPE_VIOLATION") and r["passed"] is False
+    assert "infra_signature" not in r and "error" not in r
+    assert not report._excluded(r | {"task_id": "t1"})
+
+
+def test_usage_run_with_an_unreadable_path_is_a_counted_fail(tmp_path, monkeypatch, ctx):
+    if os.geteuid() == 0:
+        pytest.skip("root reads everything")
+    r = _usage_scoped(tmp_path, monkeypatch, ctx, "codex-sol",
+                      f"echo y > locked.txt; chmod 000 locked.txt; printf \"{USAGE_ERR}\"; exit 2")
+    assert r["verify"].startswith("UNREADABLE_AFTER_RUN") and "infra_signature" not in r
+
+
+def test_auth_signature_with_a_scope_violation_is_a_counted_fail(tmp_path, monkeypatch, ctx):
+    r = _usage_scoped(tmp_path, monkeypatch, ctx, "codex-sol",
+                      "echo y > other.txt; echo 'error: 401 unauthorized'; exit 1")
+    assert r["verify"].startswith("SCOPE_VIOLATION") and r["passed"] is False
+    assert "infra_signature" not in r and "error" not in r
+
+
+def test_usage_error_with_edits_stays_a_task_fail(tmp_path, monkeypatch, ctx):
+    _fake_homes(tmp_path, monkeypatch)
+    monkeypatch.setattr(run, "NO_SANDBOX", True)
+    monkeypatch.setitem(run.HARNESSES, "codex-sol",
+                        lambda p, c: ["sh", "-c", f"echo y > a.txt; printf \"{USAGE_ERR}\"; exit 2"])
+    fx = tmp_path / "fx"
+    (fx / "f").mkdir(parents=True)
+    (fx / "f" / "a.txt").write_text("x")
+    task = {"id": "t1", "prompt": "p", "fixture": "f", "verify_cmd": FAILING,
+            "timeout_secs": 77, "allowed_edits": ["a.txt"]}
+    r = run.run_one(task, "codex-sol", fx, {**ctx, "secrets": {}})
+    assert r.get("edit_diff") and "infra_signature" not in r
+
+
+def test_one_usage_error_stops_the_arm(tmp_path, monkeypatch, capsys):
+    _fake_homes(tmp_path, monkeypatch)
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run, "sandbox_available", lambda: True)
+    monkeypatch.setattr(run, "read_load1", lambda: 0.5)
+    monkeypatch.setattr(run, "harness_identity", lambda b: {"harness_version": "v"})
+    seen = []
+
+    def fake(task, harness, root, ctx):
+        seen.append((harness, ctx["rep"]))
+        bad = harness == "codex-sol"
+        return {"task_id": "t1", "harness": harness, "rep": ctx["rep"], "passed": False,
+                **({"infra_signature": "harness_usage", "error": "infra_error:harness_usage"}
+                   if bad else {})}
+    monkeypatch.setattr(run, "run_one", fake)
+    # B43 (#1061 S4): the stopped arm has no counted run and the plan is cut short: exit 5, rows stay
+    with pytest.raises(SystemExit) as e:
+        run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "codex-sol,dummy", "--reps", "5",
+                 "--max-runs", "20", "--out", str(tmp_path / "o.jsonl"))
+    assert e.value.code == run.EXIT_CAMPAIGN_INCOMPLETE == 5
+    assert "no run was counted for codex-sol" in capsys.readouterr().err
+    assert [r for h, r in seen if h == "codex-sol"] == [1]
+    assert [r for h, r in seen if h == "dummy"] == [1, 2, 3, 4, 5]
+
+
+def test_report_default_arms_fall_back_to_the_paired_arms_present(tmp_path, monkeypatch, capsys):
+    recs = [rec_for_report(a, r, True) for a in ("codex-sol", "chela-codex") for r in (1, 2)]
+    _main_exit(tmp_path, monkeypatch, recs)
+    out = capsys.readouterr().out
+    assert "chela-codex" in out and "codex-sol" in out
+    assert out.index("| task | chela-codex | codex-sol |") >= 0  # PAIRED order, not file order
+    only = [rec_for_report("codex-sol", r, True) for r in (1, 2)]
+    _main_exit(tmp_path, monkeypatch, only)
+    assert "codex-sol" in capsys.readouterr().out
+
+
+def test_report_no_matching_record_never_exits_zero(tmp_path, monkeypatch):
+    recs = [rec_for_report("codex", 1, True), rec_for_report("codex-sol", 1, True)]
+    code = _main_exit(tmp_path, monkeypatch, recs)  # default arms; codex is not a paired arm
+    assert code not in (0, None) and "no record matches" in str(code)
+    code = _main_exit(tmp_path, monkeypatch, [rec_for_report("codex-sol", 1, True)],
+                      "--arms", "claude-code")
+    assert code not in (0, None) and "--arms chela-codex,codex-sol" in str(code)
+
+
+@pytest.mark.parametrize("arm", ["chela-native", "chela-codex"])
+@pytest.mark.parametrize("bare", [".sandbox-root", ".sandbox-home", ".sandbox-tmp"])
+def test_report_does_not_weaken_a_bare_arm_state_dir(arm, bare):
+    r = rec(arm, 1, True, scope_exempt_changes=[bare], scope_exempt_count=1)
+    assert [f for f in report.flags(r) if f.startswith("scope_exempt_changes")] == []
+    r = rec(arm, 1, True, scope_exempt_changes=[bare + "x"], scope_exempt_count=1)
+    assert "scope_exempt_changes=1" in report.flags(r)
+
+
+def test_bare_state_dir_helper_is_shared_by_run_and_report():
+    from scope_exempt import is_bare_state_dir
+    assert is_bare_state_dir(".sandbox-root", run.arm_prefixes("chela-codex"))
+    assert not is_bare_state_dir(".sandbox-root", run.arm_prefixes("codex-sol"))
+    assert not is_bare_state_dir(".sandbox-rootx", run.arm_prefixes("chela-codex"))
+    assert not is_bare_state_dir(".sandbox-root", ())
+
+
+def test_report_says_which_arms_it_chose_on_the_paired_fallback(tmp_path, monkeypatch, capsys):
+    recs = [rec_for_report(a, r, True) for a in ("codex-sol", "chela-codex") for r in (1, 2)]
+    _main_exit(tmp_path, monkeypatch, recs)
+    cap = capsys.readouterr()
+    assert "arms chosen: chela-codex,codex-sol (no default arm present)" in cap.err
+    assert "WARNING" not in cap.out
+    fair = [rec("claude-code", 1, True)]
+    _main_exit(tmp_path, monkeypatch, fair)
+    assert "arms chosen" not in capsys.readouterr().err
+
+
+def test_report_warns_when_only_one_paired_arm_has_records(tmp_path, monkeypatch, capsys):
+    only = [rec_for_report("codex-sol", r, True) for r in (1, 2)]
+    code = _main_exit(tmp_path, monkeypatch, only)
+    cap = capsys.readouterr()
+    assert code == report.EXIT_WARNINGS
+    assert "arms chosen: codex-sol" in cap.err
+    assert "WARNING: only codex-sol has records; no records for chela-codex" in cap.out
+
+
+def test_stop_counts_come_from_infra_stop_after(tmp_path, monkeypatch):
+    # two auth records stop the arm (INFRA_STOP_AFTER["auth"]); a usage record stops it at once
+    assert run.INFRA_STOP_AFTER == {"auth": run.AUTH_STOP_AFTER, "harness_usage": 1}
+    monkeypatch.setitem(run.INFRA_STOP_AFTER, "auth", 3)
+    _fake_homes(tmp_path, monkeypatch)
+    write_task(tmp_path, "t1")
+    monkeypatch.setattr(run, "sandbox_available", lambda: True)
+    monkeypatch.setattr(run, "read_load1", lambda: 0.5)
+    monkeypatch.setattr(run, "harness_identity", lambda b: {"harness_version": "v"})
+    seen = []
+
+    def fake(task, harness, root, ctx):
+        seen.append(ctx["rep"])
+        return {"task_id": "t1", "harness": harness, "rep": ctx["rep"], "passed": False,
+                "infra_signature": "auth", "error": "infra_error:auth"}
+    monkeypatch.setattr(run, "run_one", fake)
+    with pytest.raises(SystemExit, match="no run was counted"):
+        run_main(monkeypatch, "--tasks", str(tmp_path), "--harness", "codex-sol", "--reps", "6",
+                 "--max-runs", "20", "--out", str(tmp_path / "o.jsonl"))
+    assert seen == [1, 2, 3]

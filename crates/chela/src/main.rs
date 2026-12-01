@@ -267,30 +267,40 @@ fn close_inherited_fds() {
 
 /// chela#1008: the kernel's own fd list, not a `getdtablesize()` bound — that is only
 /// the soft limit, and an fd inherited above a lowered limit would stay open.
+///
+/// chela#1010: a failed or possibly truncated listing is an error and `main` exits on
+/// it, as the detach path does — no CLI work runs with inherited fds of unknown extent.
 #[cfg(target_os = "macos")]
-fn close_inherited_fds() {
-    let fds = match session_mode::open_fds() {
-        Ok(fds) => fds,
-        Err(error) => {
-            // As on Linux when /proc/self/fd is unreadable: say so rather than pass silently.
-            eprintln!("chela: close_inherited_fds: cannot list open fds ({error}); inherited fds are NOT closed");
-            return;
-        }
-    };
-    for fd in fds.into_iter().filter(|fd| *fd > 2) {
+fn close_inherited_fds() -> std::io::Result<()> {
+    for fd in session_mode::open_fds()?.into_iter().filter(|fd| *fd > 2) {
         // SAFETY: fd came from this process's own fd list; an already-closed
         // number is a harmless EBADF no-op.
         unsafe {
             libc::close(fd);
         }
     }
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn close_inherited_fds() {}
 
 fn main() -> ProcessExitCode {
+    let code = run_main();
+    // chela#1120: a credential warning no stream carried (a fallback candidate that never
+    // ran, a failed login) still reaches the user before exit.
+    chela_providers::codex_auth::flush_pending_warnings_to_stderr();
+    code
+}
+
+fn run_main() -> ProcessExitCode {
+    #[cfg(not(target_os = "macos"))]
     close_inherited_fds();
+    #[cfg(target_os = "macos")]
+    if let Err(error) = close_inherited_fds() {
+        eprintln!("chela: cannot list open fds ({error}); refusing to run with inherited fds open");
+        return exit(ExitCode::Internal);
+    }
     // chela#1008: a macOS subagent dies with its parent (no PR_SET_PDEATHSIG there).
     #[cfg(target_os = "macos")]
     if let Err(message) = chela_tools::subagent::watch_parent_from_env() {
@@ -347,7 +357,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             ProcessExitCode::SUCCESS
         }
         Ok(Cli::Version) => {
-            println!("chela {}", env!("CARGO_PKG_VERSION"));
+            println!("chela {}", chela_policy::BUILD_VERSION);
             ProcessExitCode::SUCCESS
         }
         Ok(Cli::Login) => match run_login_command() {
@@ -1940,10 +1950,15 @@ fn run_login_codex_command() -> Result<(), ExitCode> {
         }
     };
 
-    chela_providers::codex_auth_store::save_for_profile("default", &auth).map_err(|error| {
-        eprintln!("chela: could not save codex auth: {error}");
-        ExitCode::Internal
-    })?;
+    // chela#1120: no turn observer here, so the queued warn-once lines go to stderr (the
+    // failure paths are covered by the flush at process exit in `main`).
+    chela_providers::codex_auth::flush_pending_warnings_to_stderr();
+    chela_providers::codex_auth_store::save_login_for_profile("default", &auth).map_err(
+        |error| {
+            eprintln!("chela: could not save codex auth: {error}");
+            ExitCode::Internal
+        },
+    )?;
     println!("Codex login successful.");
     Ok(())
 }
@@ -1954,6 +1969,114 @@ struct StreamObserver {
     emitter: StreamEmitter,
     context_gauge: Arc<AtomicU8>,
     usage: UsageLedger,
+    /// chela#1042: tool calls and results are redacted (known values + credential shapes)
+    /// before they reach any sink the emitter writes: stdout, the event log, the spool.
+    redactor: chela_context::redactor::SecretRedactor,
+}
+
+/// Object keys whose string value is a credential whole, whatever its shape.
+const AUTH_HEADER_KEYS: [&str; 4] = [
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "private-token",
+];
+
+/// chela#1043: `value` with every string leaf redacted, and the value under an auth-header
+/// key replaced whole. Leaves are redacted unescaped, so a known value holding a quote or
+/// a backslash is found even though the JSON text spells it escaped.
+fn redact_json_leaves(
+    redactor: &chela_context::redactor::SecretRedactor,
+    value: &serde_json::Value,
+) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => Value::String(redactor.redact_for_display(s)),
+        // A number or bool is judged by its text; it stays itself unless that text changed.
+        Value::Number(_) | Value::Bool(_) => {
+            let text = value.to_string();
+            let red = redactor.redact_for_display(&text);
+            if red == text {
+                value.clone()
+            } else {
+                Value::String(red)
+            }
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| redact_json_leaves(redactor, v))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    let is_auth = AUTH_HEADER_KEYS.iter().any(|h| k.eq_ignore_ascii_case(h));
+                    let v = if is_auth && !v.is_null() {
+                        Value::String("[REDACTED:auth-header]".into())
+                    } else {
+                        redact_json_leaves(redactor, v)
+                    };
+                    (redactor.redact_for_display(k), v)
+                })
+                .collect(),
+        ),
+        Value::Null => Value::Null,
+    }
+}
+
+/// chela#1043: a tool call's `input` as an operator-visible sink may show it — known values
+/// and credential shapes redacted. An input with nothing to redact is returned byte-identical
+/// (no re-serialisation); valid JSON in gives valid JSON out (the TUI and other clients parse
+/// `input`); anything else is redacted as text. Fail-closed: when redaction changed anything,
+/// neither the raw input nor an un-re-redacted rewrite is returned. Text that is not JSON
+/// (a truncated object, say) comes back as the text-pass result, not wrapped as a JSON string.
+fn redact_tool_input(redactor: &chela_context::redactor::SecretRedactor, input: &str) -> String {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(input) else {
+        return redactor.redact_for_display(input);
+    };
+    // chela#1075: a null under an auth-header key holds no secret, but the text pass flags the
+    // key and would turn the object into invalid JSON. The text pass therefore sees the input
+    // without null-valued auth keys; a result that changed anything is built from that same
+    // probe (those keys are dropped, a redacted result is not byte-identical anyway).
+    let probe = strip_null_auth(&parsed);
+    let probe_text = if probe == parsed {
+        input.to_string()
+    } else {
+        probe.to_string()
+    };
+    let text_pass = redactor.redact_for_display(&probe_text);
+    let walked = redact_json_leaves(redactor, &probe);
+    if walked == probe && text_pass == probe_text {
+        return input.to_string();
+    }
+    let candidate = if walked == probe {
+        text_pass
+    } else {
+        redactor.redact_for_display(&walked.to_string())
+    };
+    if serde_json::from_str::<serde_json::Value>(&candidate).is_ok() {
+        candidate
+    } else {
+        serde_json::Value::String(candidate).to_string()
+    }
+}
+
+/// `value` without the object entries whose key is an auth-header key and whose value is null.
+fn strip_null_auth(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(strip_null_auth).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, v)| {
+                    !(v.is_null() && AUTH_HEADER_KEYS.iter().any(|h| k.eq_ignore_ascii_case(h)))
+                })
+                .map(|(k, v)| (k.clone(), strip_null_auth(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// chela#758: sums of the `provider_usage` events this process emitted. chela#868: each call
@@ -2089,6 +2212,19 @@ fn cost_summary(
     }
 }
 
+impl StreamObserver {
+    /// chela#1132: the fallback lines to `out`; a warning lost on both channels (not a broken
+    /// pipe) fails the delivery, not silently.
+    fn warn_to(&mut self, out: &mut impl std::io::Write, message: &str) {
+        let redacted = redacted_warning(&self.redactor, message);
+        for line in provider_warning_fallback(&self.emitter, redacted) {
+            if chela_kernel::compact::write_warning_best_effort(out, &format!("{line}\n")) {
+                self.emitter.note_delivery_failure();
+            }
+        }
+    }
+}
+
 impl TurnObserver for StreamObserver {
     fn on_provider_usage(
         &mut self,
@@ -2116,7 +2252,7 @@ impl TurnObserver for StreamObserver {
 
     fn on_assistant_text(&mut self, text: &str) {
         self.emitter.emit_lossy(&Event::Message {
-            text: text.to_string(),
+            text: self.redactor.redact_for_display(text),
         });
     }
 
@@ -2124,15 +2260,16 @@ impl TurnObserver for StreamObserver {
         self.emitter.emit_lossy(&Event::ToolCall {
             id: id.to_string(),
             name: name.to_string(),
-            input: input.to_string(),
+            input: redact_tool_input(&self.redactor, input),
         });
     }
 
     fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
-        // `output` is already rendered by chela-context; nothing is reformatted here.
+        // `output` is already rendered by chela-context; nothing is reformatted here beyond
+        // chela#1042: the whole text is redacted for every sink the emitter writes.
         self.emitter.emit_lossy(&Event::ToolResult {
             id: id.to_string(),
-            output: output.to_string(),
+            output: self.redactor.redact_for_display(output),
             is_error,
         });
     }
@@ -2140,7 +2277,7 @@ impl TurnObserver for StreamObserver {
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
         self.emitter.emit_lossy(&Event::PolicyBlock {
             policy_id: policy_id.to_string(),
-            reason: reason.to_string(),
+            reason: self.redactor.redact_for_display(reason),
         });
     }
     fn on_policy_evaluated(
@@ -2155,8 +2292,8 @@ impl TurnObserver for StreamObserver {
             tool_name: tool_name.to_string(),
             verdict: verdict.to_string(),
             policy_id: policy_id.to_string(),
-            reason: reason.map(|s| s.to_string()),
-            input_summary: input_summary.map(|s| s.to_string()),
+            reason: reason.map(|s| self.redactor.redact_for_display(s)),
+            input_summary: input_summary.map(|s| self.redactor.redact_for_display(s)),
         });
     }
     fn on_policy_override(
@@ -2170,7 +2307,7 @@ impl TurnObserver for StreamObserver {
             tool_name: tool_name.to_string(),
             original_policy_id: original_policy_id.to_string(),
             override_source: override_source.to_string(),
-            override_reason: override_reason.to_string(),
+            override_reason: self.redactor.redact_for_display(override_reason),
         });
     }
     fn on_context_usage(&mut self, pct: u8) {
@@ -2180,7 +2317,7 @@ impl TurnObserver for StreamObserver {
         self.emitter.emit_lossy(&Event::TurnRetry {
             attempt,
             max,
-            reason: reason.to_string(),
+            reason: self.redactor.redact_for_display(reason),
             backoff_secs,
         });
     }
@@ -2223,11 +2360,7 @@ impl TurnObserver for StreamObserver {
     /// chela#957: a non-fatal provider diagnostic becomes a structured,
     /// non-fatal `error` event (stream-json NDJSON, or the log in text mode).
     fn on_provider_warning(&mut self, message: &str) {
-        self.emitter.emit_lossy(&Event::Error {
-            code: "provider_warning".to_string(),
-            fatal: false,
-            message: message.to_string(),
-        });
+        self.warn_to(&mut std::io::stderr(), message);
     }
     fn on_memory_error(&mut self, event: &chela_kernel::conversation::MemoryErrorEvent) {
         // chela#560 review round 1 (Important): memory failures were
@@ -2427,17 +2560,141 @@ impl TurnObserver for CompositeObserver {
 struct VerboseObserver {
     use_color: bool,
     max_width: usize,
+    /// chela#1012: every `[result]`/`[error]` line passes `redact_for_display` before the cut.
+    redactor: chela_context::redactor::SecretRedactor,
+    /// Where `[result]`/`[error]` lines go: stderr, or a capture in tests.
+    out: SharedWriter,
+}
+
+/// A writer shared by an observer and whoever reads what it wrote (stderr in production).
+type SharedWriter = Arc<Mutex<dyn std::io::Write + Send>>;
+
+/// chela#1012 + chela#1014: tool output as the terminal may show it — redacted, each line
+/// made control/bidi-free, then redacted again (B11 r2: the result is a fixed point of the
+/// redaction). Line breaks stay, so a first-line preview still shows only the first line.
+fn display_safe(redactor: &chela_context::redactor::SecretRedactor, output: &str) -> String {
+    let redacted = redactor.redact_for_display(output);
+    let lines: Vec<String> = redacted
+        .lines()
+        .map(chela_transport::text::sanitize_one_line)
+        .collect();
+    // B11 r2 (N1): redact again what the terminal will show, so a secret re-joined by a
+    // stripped character cannot print whole.
+    redactor.redact_for_display(&lines.join("\n"))
+}
+
+/// chela#1075: a tool name, policy id or verdict as a one-line label — an id can come from
+/// config or an MCP server, so it is made control/bidi-free and redacted like any other text.
+fn label_safe(redactor: &chela_context::redactor::SecretRedactor, label: &str) -> String {
+    const MAX: usize = 128;
+    let shown = display_safe(redactor, &chela_transport::text::sanitize_one_line(label));
+    if shown.trim().is_empty() {
+        return "<unprintable>".to_string();
+    }
+    match shown.char_indices().nth(MAX) {
+        Some((at, _)) => format!("{}…", &shown[..at]),
+        None => shown,
+    }
+}
+
+/// chela#1012 review: the observer a session runs with. `-v` (non-text output) adds a
+/// `VerboseObserver` writing to `verbose_out`, holding the SESSION's redactor.
+fn session_observer(
+    text_renderer: Option<&Arc<Mutex<TextRenderer>>>,
+    stream_observer: Box<dyn TurnObserver>,
+    verbose: bool,
+    secret_redactor: &chela_context::redactor::SecretRedactor,
+    verbose_out: SharedWriter,
+) -> Box<dyn TurnObserver> {
+    if let Some(renderer) = text_renderer {
+        // In text mode, StreamObserver still runs (writes to log-only emitter),
+        // and VerboseObserver is skipped (text mode IS the verbose output).
+        let text_observer: Box<dyn TurnObserver> = Box::new(TextObserver {
+            renderer: renderer.clone(),
+            tool_starts: HashMap::new(),
+            redactor: secret_redactor.clone(),
+        });
+        Box::new(CompositeObserver {
+            a: stream_observer,
+            b: text_observer,
+        })
+    } else if verbose {
+        Box::new(CompositeObserver {
+            a: stream_observer,
+            b: Box::new(VerboseObserver::new(secret_redactor.clone(), verbose_out)),
+        })
+    } else {
+        stream_observer
+    }
 }
 
 impl VerboseObserver {
-    fn new() -> Self {
+    fn new(redactor: chela_context::redactor::SecretRedactor, out: SharedWriter) -> Self {
         use std::io::IsTerminal;
         let use_color = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
         let max_width = terminal_width().unwrap_or(120);
         Self {
             use_color,
             max_width,
+            redactor,
+            out,
         }
+    }
+
+    /// chela#1012 (B8): the tag and body of a tool-result line — the WHOLE output redacted
+    /// (known values + credential shapes) and made control-free, then cut to the width.
+    fn result_line(&self, output: &str, is_error: bool) -> (&'static str, String) {
+        let tag = if is_error { "[error] " } else { "[result] " };
+        let shown = display_safe(&self.redactor, output);
+        (tag, self.truncate(&shown, tag.len()).into_owned())
+    }
+
+    /// The `[text] ` prefix and body of an assistant-text line; `None` for blank text.
+    fn text_line(&self, text: &str) -> Option<(&'static str, String)> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let prefix = "[text] ";
+        let shown = display_safe(&self.redactor, trimmed);
+        Some((prefix, self.truncate(&shown, prefix.len()).into_owned()))
+    }
+
+    /// The `[tool:NAME] ` prefix and body of a tool-call line.
+    fn tool_line(&self, name: &str, input: &str) -> (String, String) {
+        let prefix = format!("[tool:{}] ", label_safe(&self.redactor, name));
+        let summary = display_safe(
+            &self.redactor,
+            &summarize_tool_input(&redact_tool_input(&self.redactor, input)),
+        );
+        let body = self.truncate(&summary, prefix.len()).into_owned();
+        (prefix, body)
+    }
+
+    /// The `[blocked:ID] ` prefix and body of a policy-block line.
+    fn blocked_line(&self, policy_id: &str, reason: &str) -> (String, String) {
+        let prefix = format!("[blocked:{}] ", label_safe(&self.redactor, policy_id));
+        let shown = display_safe(&self.redactor, reason);
+        let body = self.truncate(&shown, prefix.len()).into_owned();
+        (prefix, body)
+    }
+
+    /// The `[policy] TOOL: VERDICT (ID)` line of a policy evaluation.
+    fn policy_evaluated_line(&self, tool_name: &str, verdict: &str, policy_id: &str) -> String {
+        let r = &self.redactor;
+        let (tool, verdict, id) = (
+            label_safe(r, tool_name),
+            label_safe(r, verdict),
+            label_safe(r, policy_id),
+        );
+        format!("[policy] {tool}: {verdict} ({id})")
+    }
+
+    /// The `[verify:cmd] ` prefix and body of a verify-command line.
+    fn verify_command_line(&self, command: &str) -> (&'static str, String) {
+        let prefix = "[verify:cmd] ";
+        let shown = display_safe(&self.redactor, command);
+        (prefix, self.truncate(&shown, prefix.len()).into_owned())
     }
 
     fn truncate<'a>(&self, s: &'a str, prefix_len: usize) -> std::borrow::Cow<'a, str> {
@@ -2484,36 +2741,39 @@ fn terminal_width() -> Option<usize> {
 }
 
 impl TurnObserver for VerboseObserver {
+    /// chela#1126: a no-op on purpose. `VerboseObserver` is only ever composed with the
+    /// stream observer (`session_observer`), which owns provider warnings (event, or the
+    /// redacted stderr fallback); the trait default would print them a second time and
+    /// without the session's known-value redactor.
+    fn on_provider_warning(&mut self, _message: &str) {}
+
     fn on_turn_start(&mut self, turn: u32) {
         eprintln!("{}", self.dim(&format!("[turn {turn}]")));
     }
 
     fn on_assistant_text(&mut self, text: &str) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return;
+        if let Some((prefix, body)) = self.text_line(text) {
+            eprintln!("{}{body}", self.dim(prefix));
         }
-        let prefix = "[text] ";
-        let body = self.truncate(trimmed, prefix.len());
-        eprintln!("{}{body}", self.dim(prefix));
     }
 
     fn on_tool_call(&mut self, _id: &str, name: &str, input: &str) {
-        let prefix = format!("[tool:{name}] ");
-        let summary = summarize_tool_input(input);
-        let body = self.truncate(&summary, prefix.len());
+        let (prefix, body) = self.tool_line(name, input);
         eprintln!("{}{body}", self.dim(&prefix));
     }
 
     fn on_tool_result(&mut self, _id: &str, output: &str, is_error: bool) {
-        let tag = if is_error { "[error] " } else { "[result] " };
-        let body = self.truncate(output, tag.len());
-        eprintln!("{}{body}", self.dim(tag));
+        let (tag, body) = self.result_line(output, is_error);
+        let line = format!("{}{body}", self.dim(tag));
+        let mut out = self
+            .out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = writeln!(out, "{line}");
     }
 
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
-        let prefix = format!("[blocked:{policy_id}] ");
-        let body = self.truncate(reason, prefix.len());
+        let (prefix, body) = self.blocked_line(policy_id, reason);
         eprintln!("{}{body}", self.dim(&prefix));
     }
 
@@ -2525,7 +2785,7 @@ impl TurnObserver for VerboseObserver {
         _reason: Option<&str>,
         _input_summary: Option<&str>,
     ) {
-        let prefix = format!("[policy] {tool_name}: {verdict} ({policy_id})");
+        let prefix = self.policy_evaluated_line(tool_name, verdict, policy_id);
         eprintln!("{}", self.dim(&prefix));
     }
     fn on_compact(&mut self, before: usize, after: usize) {
@@ -2559,8 +2819,8 @@ impl TurnObserver for VerboseObserver {
         );
     }
     fn on_verify_command(&mut self, command: &str) {
-        let display = self.truncate(command, "[verify:cmd] ".len());
-        eprintln!("{}{display}", self.dim("[verify:cmd] "));
+        let (prefix, display) = self.verify_command_line(command);
+        eprintln!("{}{display}", self.dim(prefix));
     }
 }
 
@@ -2641,9 +2901,73 @@ impl Drop for RendererGuard<'_> {
 
 /// Maps kernel turn callbacks onto text renderer calls, providing human-readable
 /// ANSI output when `--output-format text` is active (chela#226).
+/// chela#1014 review: a provider warning's text is off-process — one control/bidi-free line
+/// (defence in depth: the providers already sanitize what they emit).
+fn provider_warning_line(message: &str) -> String {
+    format!(
+        "[chela] provider warning: {}",
+        chela_transport::scrub::scrub_one_line(message)
+    )
+}
+
+/// A provider warning made one control/bidi-free line FIRST, then redacted, so a known value
+/// split by an escape or bidi character is rejoined before the redactor looks for it.
+fn redacted_warning(redactor: &chela_context::redactor::SecretRedactor, message: &str) -> String {
+    redactor.redact_for_display(&chela_transport::text::sanitize_one_line(message))
+}
+
+/// chela#1126: emits a provider warning as a non-fatal `error` event; when the event
+/// cannot be delivered (the sink is closed or failing) the warning must not vanish, so the
+/// stderr line is returned for the caller to print. `redacted` is already redacted; the line
+/// is scrubbed to one control-free line like the text-mode path. A broken pipe is the
+/// consumer going away, not a delivery failure, as in `emit_lossy`; any other error is
+/// named first (`chela: failed to emit event: ...`, as `emit_lossy` prints it) and recorded.
+fn provider_warning_fallback(emitter: &StreamEmitter, redacted: String) -> Vec<String> {
+    let line = provider_warning_line(&redacted);
+    let event = Event::Error {
+        code: "provider_warning".to_string(),
+        fatal: false,
+        message: redacted,
+    };
+    match emitter.emit(&event) {
+        Ok(()) => Vec::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => vec![line],
+        Err(error) => {
+            emitter.note_delivery_failure();
+            vec![
+                format!(
+                    "chela: failed to emit event: {}",
+                    chela_transport::scrub::scrub_one_line(&error.to_string())
+                ),
+                line,
+            ]
+        }
+    }
+}
+
 struct TextObserver {
     renderer: Arc<Mutex<TextRenderer>>,
     tool_starts: HashMap<String, std::time::Instant>,
+    /// chela#1012: an error result's text is redacted (known values + credential shapes)
+    /// before the renderer previews and cuts it. Not an `Option`: no observer without one.
+    redactor: chela_context::redactor::SecretRedactor,
+}
+
+impl TextObserver {
+    /// chela#1132: the warning's stderr line to `out`; a lost write (not a broken pipe) is a
+    /// delivery failure on the renderer, not silence.
+    fn warn_to(&mut self, out: &mut impl std::io::Write, message: &str) {
+        let line = format!("{}\n", self.provider_warning_text(message));
+        if chela_kernel::compact::write_warning_best_effort(out, &line) {
+            lock_renderer(&self.renderer).note_delivery_failure();
+        }
+    }
+
+    /// The stderr line for a provider warning: sanitised, redacted (known values + shapes),
+    /// then scrubbed again. Pure, so a test can read it without a stderr capture.
+    fn provider_warning_text(&self, message: &str) -> String {
+        provider_warning_line(&redacted_warning(&self.redactor, message))
+    }
 }
 
 impl TurnObserver for TextObserver {
@@ -2653,7 +2977,8 @@ impl TurnObserver for TextObserver {
     fn on_tool_call(&mut self, id: &str, name: &str, input: &str) {
         self.tool_starts
             .insert(id.to_string(), std::time::Instant::now());
-        lock_renderer(&self.renderer).render_tool_call(name, input);
+        let shown = redact_tool_input(&self.redactor, input);
+        lock_renderer(&self.renderer).render_tool_call(&label_safe(&self.redactor, name), &shown);
     }
     fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
         let elapsed = self
@@ -2661,10 +2986,19 @@ impl TurnObserver for TextObserver {
             .remove(id)
             .map(|start| start.elapsed())
             .unwrap_or_default();
-        lock_renderer(&self.renderer).render_tool_result(output, is_error, elapsed);
+        // chela#1012: redact the whole output first, so the renderer's 60-char cut never
+        // shows a prefix of a secret (B4/B10), and strip controls/bidi (chela#1014). Every
+        // size — the success `(N chars)` and the batch aggregate (addendum F) — counts the
+        // raw output, so those lines stay byte-identical (B7).
+        let shown = if is_error {
+            display_safe(&self.redactor, output)
+        } else {
+            String::new()
+        };
+        lock_renderer(&self.renderer).render_tool_result_shown(output, &shown, is_error, elapsed);
     }
     fn on_assistant_text(&mut self, text: &str) {
-        lock_renderer(&self.renderer).render_message(text);
+        lock_renderer(&self.renderer).render_message(&self.redactor.redact_for_display(text));
     }
     fn on_context_usage(&mut self, pct: u8) {
         lock_renderer(&self.renderer).render_context_usage(pct);
@@ -2695,7 +3029,10 @@ impl TurnObserver for TextObserver {
         });
     }
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
-        lock_renderer(&self.renderer).render_policy_block(policy_id, reason);
+        lock_renderer(&self.renderer).render_policy_block(
+            &label_safe(&self.redactor, policy_id),
+            &display_safe(&self.redactor, reason),
+        );
     }
     /// chela#936: a compaction outcome (a blocked `/compact` and its reason,
     /// an overridden veto, injected resume context) reaches the pane, not
@@ -2724,7 +3061,7 @@ impl TurnObserver for TextObserver {
     /// chela#957: text mode's emitter is log-only, so the warning also gets
     /// a best-effort stderr line here.
     fn on_provider_warning(&mut self, message: &str) {
-        let _ = writeln!(std::io::stderr(), "[chela] provider warning: {message}");
+        self.warn_to(&mut std::io::stderr(), message);
     }
     fn on_verify_started(&mut self, attempt: u32) {
         eprintln!("[verify] starting verification (attempt {attempt})");
@@ -2746,6 +3083,7 @@ impl TurnObserver for TextObserver {
         eprintln!("[verify] running: {command}");
     }
     fn on_turn_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff_secs: f64) {
+        let reason = self.redactor.redact_for_display(reason);
         lock_renderer(&self.renderer).render_error(
             "turn_retry",
             &format!("attempt {attempt}/{max} after {reason} — backoff {backoff_secs:.1}s"),
@@ -2877,6 +3215,7 @@ fn policy_base_chain(
     profile: Option<&str>,
     config_tier: chela_policy::TierPolicy,
     selected: Box<dyn PolicyEngine>,
+    approval_default: bool,
 ) -> PolicyChain {
     let mut chain = PolicyChain::new().push(GitSafetyPolicy).push(BudgetPolicy);
     if let Some(profile_name) = profile {
@@ -2890,6 +3229,19 @@ fn policy_base_chain(
     if !config_tier.is_empty() {
         chain = chain.push(config_tier);
     }
+    // chela#1192 K3: with a human on the approval channel and no operator tier for any
+    // command tool, command tools default to `require_approval`. Pushed BEFORE `selected`
+    // and never replacing it: a later terminal deny (headless L1/L2, chela#24) still wins
+    // over this Ask, so no non-tier deny is ever turned into an approval.
+    if approval_default {
+        chain = chain.push(chela_policy::TierPolicy::new(
+            chela_policy::COMMAND_TOOLS
+                .iter()
+                .map(|tool| ((*tool).to_string(), chela_policy::ToolTier::RequireApproval))
+                .collect(),
+            chela_policy::ToolTier::AutoAllow,
+        ));
+    }
     chain.push_boxed(selected)
 }
 
@@ -2898,8 +3250,9 @@ fn spawn_approval_tools(
     profile: Option<&str>,
     tiers: chela_policy::TierPolicy,
     selected: Box<dyn PolicyEngine>,
+    approval_default: bool,
 ) -> std::collections::BTreeSet<String> {
-    let chain = policy_base_chain(profile, tiers, selected);
+    let chain = policy_base_chain(profile, tiers, selected, approval_default);
     enabled
         .iter()
         .filter(|tool| {
@@ -2910,6 +3263,41 @@ fn spawn_approval_tools(
         })
         .cloned()
         .collect()
+}
+
+/// chela#1192 K3: the one-time startup notice for the case a human CANNOT approve bash —
+/// headless policy with credentials on disk and no active confinement denies bash
+/// terminally (chela#24), so the default `require_approval` tier never gets to ask.
+/// Says how to make bash approvable instead of leaving a UI to wonder where its card went.
+fn bash_unavailable_notice(
+    approval_channel: bool,
+    policy_choice: PolicyChoice,
+    ctx: &PolicyContext,
+) -> Option<String> {
+    (approval_channel
+        && policy_choice == PolicyChoice::Headless
+        && ctx.has_credentials
+        && !ctx.confinement_active)
+        .then(|| {
+            "credentials are on disk and confinement is off: bash is denied for this run \
+             (chela#24) and cannot be approved. Start with --sandbox <preset> to make bash \
+             approvable."
+                .to_string()
+        })
+}
+
+/// chela#1192 K3: whether `--approval-channel` runs get the default `require_approval`
+/// tier for command tools — only when the operator's `tool_tiers` names none of them
+/// (an explicit `auto_allow`/`forbidden`/`require_approval` on `bash` or `monitor_start`
+/// always wins).
+fn approval_default_for_commands(
+    approval_channel: bool,
+    tool_tiers: &std::collections::HashMap<String, chela_policy::ToolTier>,
+) -> bool {
+    approval_channel
+        && !tool_tiers
+            .keys()
+            .any(|tool| chela_policy::is_command_tool(tool))
 }
 
 /// chela#858: decide which executor carries the MCP registry and whether an
@@ -3497,6 +3885,7 @@ fn build_runtime_with_emitter(
         options.profile.as_deref(),
         chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
         selected_policy,
+        approval_default_for_commands(options.approval_channel, config.tool_tiers()),
     );
     // chela#286 Step 6: wrap inner chain with OverridePolicy, then PhasePolicyLayer.
     // Invariant: phase restrictions wrap overrides → phase cannot be overridden.
@@ -3626,12 +4015,10 @@ fn build_runtime_with_emitter(
                 // Forward guard (review, chela#247): the Claude Code request shape is keyed on
                 // the token prefix. If Anthropic ever changes the format, say so here instead
                 // of letting the operator meet the opaque 429 again.
-                if !auth.is_subscription_oauth() {
-                    eprintln!(
-                        "[auth] WARNING: stored OAuth token does not look like an Anthropic \
-                         subscription token (expected sk-ant-oat…); the request will not get \
-                         the Claude Code shape and will likely be refused (chela#247)"
-                    );
+                if let Some(warning) =
+                    chela_tools::fallback_client::subscription_token_warning(&auth)
+                {
+                    eprintln!("{warning}");
                 }
                 auth
             }
@@ -3971,6 +4358,15 @@ fn build_runtime_with_emitter(
     if let Some(warning) = warning {
         emitter.emit_lossy(&warning);
     }
+    if let Some(message) =
+        bash_unavailable_notice(options.approval_channel, policy_choice, &policy_context)
+    {
+        emitter.emit_lossy(&Event::Error {
+            code: "bash_unavailable".to_string(),
+            fatal: false,
+            message,
+        });
+    }
     if let Some(message) = chela_policy::allow_all_waiver_message(
         policy_choice == PolicyChoice::AllowAll && options.hermetic.is_none(),
         policy_was_explicit,
@@ -4030,6 +4426,7 @@ fn build_runtime_with_emitter(
             options.profile.as_deref(),
             chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
             bridge_selected,
+            approval_default_for_commands(options.approval_channel, config.tool_tiers()),
         );
         let bridge_overrides = chela_policy::load_config_overrides(config.home());
         let bridge_human = std::env::var("CHELA_POLICY_OVERRIDE").ok();
@@ -4140,6 +4537,10 @@ fn build_runtime_with_emitter(
                             PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
                             PolicyChoice::Headless => Box::new(HeadlessPolicy),
                         },
+                        approval_default_for_commands(
+                            options.approval_channel,
+                            config.tool_tiers(),
+                        ),
                     ),
                     attendance: unattended
                         .as_ref()
@@ -4296,6 +4697,15 @@ fn build_runtime_with_emitter(
                 allowed.clone(),
             ) {
                 Ok(client) => {
+                    // chela#1088: a reload keeps the subscription token's origin.
+                    let client = match chela_tools::fallback_client::subscription_oauth_for(
+                        &model_for_pricing,
+                        options.auth == Some(AuthChoice::Subscription),
+                        &config,
+                    ) {
+                        Some(oauth) => client.with_subscription_reload(oauth),
+                        None => client,
+                    };
                     let client = client.with_redactor(secret_redactor.clone());
                     let client = apply_bridge_and_extra_tools(client, bridge, extra_tools);
                     Box::new(client)
@@ -4592,37 +5002,19 @@ fn build_runtime_with_emitter(
             None
         };
 
-    let observer: Box<dyn TurnObserver> = if let Some(ref renderer) = text_renderer {
-        let text_observer: Box<dyn TurnObserver> = Box::new(TextObserver {
-            renderer: renderer.clone(),
-            tool_starts: HashMap::new(),
-        });
-        // In text mode, StreamObserver still runs (writes to log-only emitter),
-        // and VerboseObserver is skipped (text mode IS the verbose output).
-        let stream_observer: Box<dyn TurnObserver> = Box::new(StreamObserver {
-            emitter: emitter.clone(),
-            context_gauge: context_gauge.clone(),
-            usage: usage_ledger.clone(),
-        });
-        Box::new(CompositeObserver {
-            a: stream_observer,
-            b: text_observer,
-        })
-    } else {
-        let stream_observer: Box<dyn TurnObserver> = Box::new(StreamObserver {
-            emitter: emitter.clone(),
-            context_gauge: context_gauge.clone(),
-            usage: usage_ledger.clone(),
-        });
-        if options.verbose {
-            Box::new(CompositeObserver {
-                a: stream_observer,
-                b: Box::new(VerboseObserver::new()),
-            })
-        } else {
-            stream_observer
-        }
-    };
+    let stream_observer: Box<dyn TurnObserver> = Box::new(StreamObserver {
+        emitter: emitter.clone(),
+        context_gauge: context_gauge.clone(),
+        usage: usage_ledger.clone(),
+        redactor: secret_redactor.clone(),
+    });
+    let observer = session_observer(
+        text_renderer.as_ref(),
+        stream_observer,
+        options.verbose,
+        &secret_redactor,
+        Arc::new(Mutex::new(std::io::stderr())),
+    );
     runtime = runtime.with_observer(observer);
     runtime = runtime.with_context_window(model_context_window);
 
@@ -5229,7 +5621,7 @@ fn run_one_shot_with_lifetime(
         cwd: std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: chela_policy::BUILD_VERSION.to_string(),
         interactive: false,
         skill_count,
         mcp_server_count,
@@ -5448,11 +5840,11 @@ fn run_one_shot_with_lifetime(
             let text_failed = text_renderer
                 .as_ref()
                 .is_some_and(|r| lock_renderer(r).delivery_failed());
-            let final_code = if emitter.delivery_failed() || text_failed {
-                ExitCode::Internal
-            } else {
-                exit_code_for_completed_turn(summary.ended)
-            };
+            let final_code = final_exit_code(
+                exit_code_for_completed_turn(summary.ended),
+                emitter.delivery_failed() || text_failed,
+                chela_kernel::compact::warning_delivery_failed(),
+            );
 
             // chela#412: migration decision when context is exhausted.
             // Must run BEFORE TaskEnd/ProcessEnd so the events carry the
@@ -5791,7 +6183,7 @@ fn warn_on_binary_version_mismatch() {
         return;
     };
     if let Some(warning) = version_mismatch_warning(
-        env!("CARGO_PKG_VERSION"),
+        chela_policy::BUILD_VERSION,
         &disk_version,
         &exe.display().to_string(),
     ) {
@@ -6064,7 +6456,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         cwd: std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: chela_policy::BUILD_VERSION.to_string(),
         interactive: true,
         skill_count: skill_summaries.len(),
         mcp_server_count,
@@ -7834,6 +8226,26 @@ fn exit_code_for_completed_turn(ended: TurnEnd) -> ExitCode {
     }
 }
 
+/// chela#1132: whether the event stream or the text renderer lost a write. Deliberately NOT the
+/// stderr-warning flag, which only [`final_exit_code`] may fold in (success only).
+fn delivery_failed_any(
+    emitter: &StreamEmitter,
+    text_renderer: Option<&Arc<Mutex<TextRenderer>>>,
+) -> bool {
+    emitter.delivery_failed() || text_renderer.is_some_and(|r| lock_renderer(r).delivery_failed())
+}
+
+/// chela#1132: the one-shot exit code. A lost event/renderer write outranks every outcome (as
+/// before). A warning lost to a broken stderr only turns a would-be success into Internal: it
+/// never rewrites a Migrated, ContextExhausted or other already-reported outcome.
+fn final_exit_code(base: ExitCode, stream_failed: bool, warning_lost: bool) -> ExitCode {
+    if stream_failed || (warning_lost && base == ExitCode::Clean) {
+        ExitCode::Internal
+    } else {
+        base
+    }
+}
+
 fn task_outcome_for(ended: TurnEnd) -> TaskOutcome {
     match ended {
         TurnEnd::Done => TaskOutcome::Done,
@@ -7956,8 +8368,8 @@ pub(crate) fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static s
 fn stderr_error_line(error_code: &str, message: &str) -> String {
     format!(
         "❌ [{}] {}",
-        chela_transport::text::sanitize_one_line(error_code),
-        chela_transport::text::sanitize_one_line(message)
+        chela_transport::scrub::scrub_one_line(error_code),
+        chela_transport::scrub::scrub_one_line(message)
     )
 }
 
@@ -7981,9 +8393,9 @@ fn fail_aware(
         }
     }
     // Delivery outranks the reported outcome — same check as run_one_shot / run_interactive.
-    let text_failed = text_renderer.is_some_and(|r| lock_renderer(r).delivery_failed());
+    let failed_before = delivery_failed_any(emitter, text_renderer);
     let base = fail_turn(emitter, code, error_code, message, turn);
-    if emitter.delivery_failed() || text_failed {
+    if failed_before || emitter.delivery_failed() {
         ExitCode::Internal
     } else {
         base
@@ -8319,6 +8731,9 @@ mod tests {
         let line = super::stderr_error_line("provider_error", "x\x1b]52;c;ZXZpbA==\x07\ry\nz");
         assert_eq!(line, "❌ [provider_error] x]52;c;ZXZpbA== y z");
         assert!(!line.chars().any(char::is_control), "{line:?}");
+        // T17 (chela#1014): a bidi override cannot reorder the line either.
+        let line = super::stderr_error_line("provider_error", "ok \u{202E}gnp.exe\u{2066}");
+        assert_eq!(line, "❌ [provider_error] ok gnp.exe");
     }
 
     #[test]
@@ -8606,7 +9021,13 @@ mod tests {
     fn spawn_tier_case(profile: Option<&str>, tool: &str, tiers: chela_policy::TierPolicy) {
         let enabled = [tool.to_owned()].into_iter().collect();
         assert_eq!(
-            super::spawn_approval_tools(&enabled, profile, tiers, Box::new(super::AllowAllPolicy)),
+            super::spawn_approval_tools(
+                &enabled,
+                profile,
+                tiers,
+                Box::new(super::AllowAllPolicy),
+                false
+            ),
             enabled
         );
     }
@@ -8654,8 +9075,12 @@ mod tests {
             std::collections::HashMap::new(),
             chela_policy::ToolTier::AutoAllow,
         );
-        let chain =
-            super::policy_base_chain(Some("plan"), empty_config_tier, Box::new(AllowAllPolicy));
+        let chain = super::policy_base_chain(
+            Some("plan"),
+            empty_config_tier,
+            Box::new(AllowAllPolicy),
+            false,
+        );
         let decision = chain.check("bash", &serde_json::json!({"command": "true"}), None);
         assert!(
             !matches!(decision, chela_policy::PolicyDecision::Allow),
@@ -8665,11 +9090,296 @@ mod tests {
             std::collections::HashMap::new(),
             chela_policy::ToolTier::AutoAllow,
         );
-        let chain = super::policy_base_chain(None, empty_config_tier, Box::new(AllowAllPolicy));
+        let chain =
+            super::policy_base_chain(None, empty_config_tier, Box::new(AllowAllPolicy), false);
         assert!(matches!(
             chain.check("bash", &serde_json::json!({"command": "true"}), None),
             chela_policy::PolicyDecision::Allow
         ));
+    }
+
+    // ---- chela#1192 K3: approval-channel default tier (decision matrix B1-B13) ----
+
+    mod approval_default {
+        use super::super::{
+            approval_default_for_commands, bash_unavailable_notice, policy_base_chain,
+            AllowAllPolicy, HeadlessPolicy, PolicyChoice, PolicyContext, PolicyEngine,
+        };
+        use chela_policy::{Approval, PolicyDecision, ToolTier};
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        const CRED: &str = "/home/u/.chela/credentials.json";
+
+        fn ctx(has_credentials: bool, confinement_active: bool) -> PolicyContext {
+            PolicyContext {
+                has_credentials,
+                credential_paths: [std::path::PathBuf::from(CRED)].into_iter().collect(),
+                cwd: std::path::PathBuf::from("/work"),
+                confinement_active,
+                ..PolicyContext::default()
+            }
+        }
+
+        fn tiers(pairs: &[(&str, ToolTier)]) -> HashMap<String, ToolTier> {
+            pairs.iter().map(|(k, v)| ((*k).to_string(), *v)).collect()
+        }
+
+        /// The chain exactly as both call sites build it (direct + agent/ bridge share
+        /// `approval_default_for_commands` + `policy_base_chain`).
+        fn chain(
+            profile: Option<&str>,
+            config: &HashMap<String, ToolTier>,
+            selected: Box<dyn PolicyEngine>,
+            approval_channel: bool,
+        ) -> chela_policy::PolicyChain {
+            policy_base_chain(
+                profile,
+                chela_policy::TierPolicy::new(config.clone(), ToolTier::AutoAllow),
+                selected,
+                approval_default_for_commands(approval_channel, config),
+            )
+        }
+
+        fn ls() -> serde_json::Value {
+            json!({"command": "ls"})
+        }
+
+        fn asks(a: &Approval) -> bool {
+            matches!(a, Approval::Ask { rule_id, .. } if rule_id == "tier.approval-required")
+        }
+
+        fn is_headless_deny(a: &Approval, id: &str) -> bool {
+            matches!(a, Approval::Decided(PolicyDecision::DenyTerminal { policy_id, .. }
+                | PolicyDecision::Deny { policy_id, .. }) if policy_id == id)
+        }
+
+        #[test]
+        fn approval_default_asks_for_bash_without_credentials() {
+            // B1
+            let c = chain(None, &HashMap::new(), Box::new(HeadlessPolicy), true);
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
+            assert!(asks(&got), "{got:?}");
+        }
+
+        #[test]
+        fn approval_default_never_overrides_headless_l1() {
+            // B2: credentials on disk, confinement off -> terminal deny, never Ask.
+            let c = chain(None, &HashMap::new(), Box::new(HeadlessPolicy), true);
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(true, false)));
+            assert!(
+                is_headless_deny(&got, "headless.bash-capability"),
+                "{got:?}"
+            );
+        }
+
+        #[test]
+        fn approval_default_never_overrides_headless_l2() {
+            // B3: confined, but the command reads a credential path -> deny, never Ask.
+            let c = chain(None, &HashMap::new(), Box::new(HeadlessPolicy), true);
+            let cmd = json!({"command": format!("cat {CRED}")});
+            let got = c.check_with_approval("bash", &cmd, Some(&ctx(true, true)));
+            assert!(
+                is_headless_deny(&got, "headless.credential-path"),
+                "{got:?}"
+            );
+        }
+
+        #[test]
+        fn approval_default_asks_when_confined() {
+            // B4
+            let c = chain(None, &HashMap::new(), Box::new(HeadlessPolicy), true);
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(true, true)));
+            assert!(asks(&got), "{got:?}");
+        }
+
+        #[test]
+        fn explicit_auto_allow_suppresses_default() {
+            // B5
+            let cfg = tiers(&[("bash", ToolTier::AutoAllow)]);
+            let c = chain(None, &cfg, Box::new(HeadlessPolicy), true);
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
+            assert_eq!(got, Approval::Decided(PolicyDecision::Allow));
+        }
+
+        #[test]
+        fn explicit_forbidden_still_terminal() {
+            // B6
+            let cfg = tiers(&[("bash", ToolTier::Forbidden)]);
+            let c = chain(None, &cfg, Box::new(HeadlessPolicy), true);
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
+            assert!(is_headless_deny(&got, "tier.forbidden"), "{got:?}");
+        }
+
+        #[test]
+        fn unrelated_tier_config_keeps_default() {
+            // B7: the default is keyed on command-tool keys, not on "config empty".
+            let cfg = tiers(&[("write_file", ToolTier::RequireApproval)]);
+            assert!(approval_default_for_commands(true, &cfg));
+            let c = chain(None, &cfg, Box::new(HeadlessPolicy), true);
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
+            assert!(asks(&got), "{got:?}");
+        }
+
+        #[test]
+        fn monitor_start_asks_like_bash() {
+            // B8
+            let c = chain(None, &HashMap::new(), Box::new(HeadlessPolicy), true);
+            let got = c.check_with_approval(
+                "monitor_start",
+                &json!({"command": "tail -f x"}),
+                Some(&ctx(false, false)),
+            );
+            assert!(asks(&got), "{got:?}");
+            let cfg = tiers(&[("monitor_start", ToolTier::AutoAllow)]);
+            assert!(
+                !approval_default_for_commands(true, &cfg),
+                "an operator tier on any command tool suppresses the default"
+            );
+        }
+
+        #[test]
+        fn profile_review_plus_default_single_request() {
+            // B9: one Ask (the first is kept), not two.
+            let c = chain(
+                Some("review"),
+                &HashMap::new(),
+                Box::new(HeadlessPolicy),
+                true,
+            );
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
+            assert!(asks(&got), "{got:?}");
+        }
+
+        #[test]
+        fn profile_orchestrate_unchanged() {
+            // B10
+            let with = chain(
+                Some("orchestrate"),
+                &HashMap::new(),
+                Box::new(AllowAllPolicy),
+                true,
+            );
+            let without = chain(
+                Some("orchestrate"),
+                &HashMap::new(),
+                Box::new(AllowAllPolicy),
+                false,
+            );
+            let c = ctx(false, false);
+            let a = with.check_with_approval("bash", &ls(), Some(&c));
+            assert_eq!(a, without.check_with_approval("bash", &ls(), Some(&c)));
+            assert!(
+                matches!(a, Approval::Decided(PolicyDecision::DenyTerminal { .. })),
+                "{a:?}"
+            );
+        }
+
+        #[test]
+        fn allow_all_with_channel_asks() {
+            // B12
+            let c = chain(None, &HashMap::new(), Box::new(AllowAllPolicy), true);
+            let got = c.check_with_approval("bash", &ls(), Some(&ctx(true, false)));
+            assert!(asks(&got), "{got:?}");
+        }
+
+        #[test]
+        fn non_command_tools_are_untouched_by_the_default() {
+            let c = chain(None, &HashMap::new(), Box::new(HeadlessPolicy), true);
+            for tool in ["read_file", "write_file", "edit_file", "grep_search"] {
+                let got = c.check_with_approval(tool, &json!({}), Some(&ctx(false, false)));
+                assert_eq!(got, Approval::Decided(PolicyDecision::Allow), "{tool}");
+            }
+        }
+
+        #[test]
+        fn no_channel_decisions_identical_matrix() {
+            // B11: without --approval-channel every decision equals the pre-change chain
+            // (no injected layer), over the whole matrix of contexts, tools and configs.
+            let configs = [
+                HashMap::new(),
+                tiers(&[("bash", ToolTier::AutoAllow)]),
+                tiers(&[("bash", ToolTier::Forbidden)]),
+                tiers(&[("bash", ToolTier::RequireApproval)]),
+                tiers(&[("write_file", ToolTier::RequireApproval)]),
+            ];
+            let cred_cmd = json!({"command": format!("cat {CRED}")});
+            for profile in [None, Some("review"), Some("plan"), Some("orchestrate")] {
+                for cfg in &configs {
+                    for (creds, conf) in [(false, false), (true, false), (true, true)] {
+                        for allow_all in [false, true] {
+                            let pick = || -> Box<dyn PolicyEngine> {
+                                if allow_all {
+                                    Box::new(AllowAllPolicy)
+                                } else {
+                                    Box::new(HeadlessPolicy)
+                                }
+                            };
+                            let new = chain(profile, cfg, pick(), false);
+                            // The pre-change construction, spelled out.
+                            let mut old = chela_policy::PolicyChain::new()
+                                .push(chela_policy::GitSafetyPolicy)
+                                .push(chela_policy::BudgetPolicy);
+                            if let Some(p) = profile {
+                                if let Some(t) = chela_policy::profile_tiers(p) {
+                                    old = old.push(chela_policy::TierPolicy::new(
+                                        t,
+                                        chela_policy::profile_default_tier(p),
+                                    ));
+                                }
+                            }
+                            let ct =
+                                chela_policy::TierPolicy::new(cfg.clone(), ToolTier::AutoAllow);
+                            if !ct.is_empty() {
+                                old = old.push(ct);
+                            }
+                            let old = old.push_boxed(pick());
+                            let c = ctx(creds, conf);
+                            for (tool, input) in [
+                                ("bash", ls()),
+                                ("bash", cred_cmd.clone()),
+                                ("monitor_start", ls()),
+                                ("write_file", json!({})),
+                            ] {
+                                assert_eq!(
+                                    new.check_with_approval(tool, &input, Some(&c)),
+                                    old.check_with_approval(tool, &input, Some(&c)),
+                                    "profile={profile:?} cfg={cfg:?} creds={creds} conf={conf} \
+                                     allow_all={allow_all} tool={tool}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn default_is_off_without_the_channel() {
+            assert!(!approval_default_for_commands(false, &HashMap::new()));
+            assert!(approval_default_for_commands(true, &HashMap::new()));
+        }
+
+        #[test]
+        fn startup_warns_bash_unavailable_under_approval_channel() {
+            let msg = bash_unavailable_notice(true, PolicyChoice::Headless, &ctx(true, false))
+                .expect("notice");
+            assert!(msg.contains("--sandbox"), "{msg}");
+            assert!(msg.contains("chela#24"), "{msg}");
+        }
+
+        #[test]
+        fn no_notice_without_channel_or_when_bash_is_askable() {
+            let c = ctx(true, false);
+            assert!(bash_unavailable_notice(false, PolicyChoice::Headless, &c).is_none());
+            assert!(
+                bash_unavailable_notice(true, PolicyChoice::Headless, &ctx(true, true)).is_none()
+            );
+            assert!(
+                bash_unavailable_notice(true, PolicyChoice::Headless, &ctx(false, false)).is_none()
+            );
+            assert!(bash_unavailable_notice(true, PolicyChoice::AllowAll, &c).is_none());
+        }
     }
 
     #[test]
@@ -9167,6 +9877,7 @@ mod tests {
             emitter: emitter.clone(),
             context_gauge: Arc::default(),
             usage: Default::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
         };
         let mut rt = chela_kernel::ConversationRuntime::new(
             chela_context::Session::new(),
@@ -9440,6 +10151,7 @@ mod tests {
             emitter,
             context_gauge: std::sync::Arc::default(),
             usage: Default::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
         }));
         rt.run_turn("fan out").unwrap();
         let rows = store.proposal_book().unwrap().list().unwrap();
@@ -9534,6 +10246,254 @@ mod tests {
         ));
     }
 
+    struct ClosedSink(std::io::ErrorKind);
+    impl std::io::Write for ClosedSink {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(self.0, "sink closed"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(self.0, "sink closed"))
+        }
+    }
+
+    /// chela#1132: only a would-be success is turned Internal by a lost warning.
+    #[test]
+    fn a_lost_warning_only_turns_success_into_internal() {
+        use chela_transport::ExitCode as E;
+        assert_eq!(super::final_exit_code(E::Clean, false, true), E::Internal);
+        assert_eq!(super::final_exit_code(E::Clean, false, false), E::Clean);
+        for kept in [E::ContextExhausted, E::Migrated, E::TaskFailed] {
+            assert_eq!(super::final_exit_code(kept, false, true), kept);
+            assert_eq!(super::final_exit_code(kept, true, true), E::Internal);
+        }
+    }
+
+    /// chela#1132: a stderr write that fails is recorded on the emitter, not dropped; a
+    /// broken pipe is not a loss.
+    #[test]
+    fn stream_observer_records_a_lost_warning_write() {
+        let mk = || super::StreamObserver {
+            emitter: chela_transport::StreamEmitter::new(
+                Box::new(ClosedSink(std::io::ErrorKind::BrokenPipe)),
+                "test-agent",
+            ),
+            context_gauge: Default::default(),
+            usage: Default::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+        };
+        let mut broken_pipe = mk();
+        broken_pipe.warn_to(&mut ClosedSink(std::io::ErrorKind::BrokenPipe), "w");
+        assert!(!broken_pipe.emitter.delivery_failed());
+        let mut lost = mk();
+        lost.warn_to(&mut ClosedSink(std::io::ErrorKind::StorageFull), "w");
+        assert!(lost.emitter.delivery_failed());
+    }
+
+    /// chela#1126: a warning that cannot be delivered as an event falls back to a scrubbed
+    /// stderr line, naming the I/O error unless the pipe merely broke; a delivered one
+    /// prints nothing.
+    #[test]
+    fn an_undeliverable_provider_warning_falls_back_to_a_scrubbed_stderr_line() {
+        let failing = chela_transport::StreamEmitter::new(
+            Box::new(ClosedSink(std::io::ErrorKind::Other)),
+            "test-agent",
+        );
+        let lines = super::provider_warning_fallback(&failing, "slow\u{1b}[2J down".to_string());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with("chela: failed to emit event:")
+                && lines[0].contains("sink closed"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("provider warning") && lines[1].contains("slow"),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains('\u{1b}')), "{lines:?}");
+        assert!(failing.delivery_failed(), "the loss is also recorded");
+
+        let broken = chela_transport::StreamEmitter::new(
+            Box::new(ClosedSink(std::io::ErrorKind::BrokenPipe)),
+            "test-agent",
+        );
+        let lines = super::provider_warning_fallback(&broken, "gone".to_string());
+        assert_eq!(
+            lines.len(),
+            1,
+            "a broken pipe prints only the warning: {lines:?}"
+        );
+        assert!(lines[0].contains("provider warning") && lines[0].contains("gone"));
+        assert!(
+            !broken.delivery_failed(),
+            "a broken pipe is not a delivery failure"
+        );
+
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let working = chela_transport::StreamEmitter::new(
+            Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+            "test-agent",
+        );
+        assert!(super::provider_warning_fallback(&working, "ok".to_string()).is_empty());
+    }
+
+    /// Runs `f` with fd 2 pointing at a temp file and returns what was written to it.
+    /// Only direct `io::stderr()` writes land there (the harness captures `eprintln!`), which
+    /// is what the warning paths use; callers filter by a unique marker.
+    fn capture_fd2(f: impl FnOnce()) -> String {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        /// Puts fd 2 back when dropped, also when `f` panics.
+        struct Restore(libc::c_int);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: dup2/close on this process's own descriptors.
+                unsafe {
+                    libc::dup2(self.0, 2);
+                    libc::close(self.0);
+                }
+            }
+        }
+        let _guard = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A private (0600), uniquely named file, removed on drop.
+        let file = tempfile::NamedTempFile::new().expect("capture file");
+        let fd = std::os::fd::AsRawFd::as_raw_fd(file.as_file());
+        // SAFETY: dup/dup2 on this process's own descriptors; the guard restores fd 2.
+        let saved = unsafe { libc::dup(2) };
+        assert!(saved >= 0);
+        {
+            let _restore = Restore(saved);
+            unsafe { libc::dup2(fd, 2) };
+            f();
+        }
+        std::fs::read_to_string(file.path()).unwrap_or_default()
+    }
+
+    /// B37 review: a known value split by a bidi or escape character is rejoined by the
+    /// sanitiser before the redactor runs, so it is redacted on the text-mode warning line.
+    #[test]
+    fn a_known_value_split_by_bidi_is_redacted_in_a_provider_warning() {
+        let known = format!("vk{}", "u".repeat(20));
+        let secrets: std::collections::HashMap<String, String> =
+            [("VK".to_string(), known.clone())].into();
+        let observer = super::TextObserver {
+            renderer: std::sync::Arc::new(std::sync::Mutex::new(
+                chela_transport::text::TextRenderer::new(),
+            )),
+            tool_starts: std::collections::HashMap::new(),
+            redactor: chela_context::redactor::SecretRedactor::new(&secrets),
+        };
+        let (head, tail) = known.split_at(10);
+        for mid in ['\u{202E}', '\u{200B}'] {
+            let line = observer.provider_warning_text(&format!("x {head}{mid}{tail} y"));
+            assert!(!line.contains(&known) && !line.contains(head), "{line:?}");
+            assert!(line.contains("[REDACTED:VK]"), "{line:?}");
+        }
+    }
+
+    /// B37 (#1075): the text-mode provider-warning line, through a real fd-2 write: one
+    /// line, prefixed, redacted (known value + credential shape) and control-free.
+    #[test]
+    fn the_text_observer_provider_warning_reaches_stderr_redacted() {
+        use chela_kernel::TurnObserver;
+        let known = format!("vk{}", "t".repeat(20));
+        let ghp = format!("ghp_{}", "N".repeat(36));
+        let secrets: std::collections::HashMap<String, String> =
+            [("VK".to_string(), known.clone())].into();
+        let mut observer = super::TextObserver {
+            renderer: std::sync::Arc::new(std::sync::Mutex::new(
+                chela_transport::text::TextRenderer::new(),
+            )),
+            tool_starts: std::collections::HashMap::new(),
+            redactor: chela_context::redactor::SecretRedactor::new(&secrets),
+        };
+        let message = format!("B37MARK slow\u{1b}[2J\u{202E} {known} {ghp}");
+        let text = capture_fd2(|| observer.on_provider_warning(&message));
+        let marked: Vec<&str> = text.lines().filter(|l| l.contains("B37MARK")).collect();
+        assert_eq!(marked.len(), 1, "{text:?}");
+        assert!(
+            marked[0].starts_with("[chela] provider warning: B37MARK"),
+            "{text:?}"
+        );
+        assert!(
+            !text.contains(&known) && !text.contains(&ghp) && !text.contains('\u{1b}'),
+            "{text:?}"
+        );
+        assert!(!text.contains('\u{202E}'), "{text:?}");
+        assert!(marked[0].contains("[REDACTED:"), "{text:?}");
+    }
+
+    /// B37 (#1129): a null auth key nested in an array or object keeps the structure when a
+    /// sibling secret is redacted.
+    #[test]
+    fn redact_tool_input_null_auth_nested_keeps_structure() {
+        let red = chela_context::redactor::SecretRedactor::new(&Default::default());
+        let ghp = format!("ghp_{}", "G".repeat(36));
+        for input in [
+            format!(r#"[{{"authorization":null,"cmd":"echo {ghp}"}}]"#),
+            format!(r#"{{"a":{{"x-api-key":null,"c":"{ghp}"}}}}"#),
+        ] {
+            let out = super::redact_tool_input(&red, &input);
+            let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+            assert_eq!(v.is_array(), input.starts_with('['), "{out}");
+            assert!(!v.is_string() && !out.contains(&ghp), "{out}");
+        }
+    }
+
+    /// chela#1126 review: under `-v` with stream-json the session observer is the stream
+    /// observer plus `VerboseObserver`. A delivered warning prints nothing; an undelivered
+    /// one prints exactly once, and a known value that is not credential-shaped is redacted.
+    #[test]
+    fn a_verbose_stream_session_prints_an_undelivered_warning_once_and_redacted() {
+        let secret = format!("plain{}", "q".repeat(20));
+        let secrets: std::collections::HashMap<String, String> =
+            [("MY_SECRET".to_string(), secret.clone())].into();
+        let redactor = chela_context::redactor::SecretRedactor::new(&secrets);
+        let composite = |emitter: chela_transport::StreamEmitter| {
+            let stream = super::StreamObserver {
+                emitter,
+                context_gauge: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                usage: UsageLedger::default(),
+                redactor: redactor.clone(),
+            };
+            let out: super::SharedWriter =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            super::CompositeObserver {
+                a: Box::new(stream),
+                b: Box::new(super::VerboseObserver::new(redactor.clone(), out)),
+            }
+        };
+        let message = format!("B35MARK slow {secret}");
+
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let mut delivered = composite(chela_transport::StreamEmitter::new(
+            Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+            "test-agent",
+        ));
+        let text = capture_fd2(|| {
+            chela_kernel::TurnObserver::on_provider_warning(&mut delivered, &message);
+        });
+        assert!(
+            !text.lines().any(|l| l.contains("B35MARK")),
+            "delivered: no stderr line: {text:?}"
+        );
+        assert_eq!(recorder.events().count(), 1);
+
+        let mut failed = composite(chela_transport::StreamEmitter::new(
+            Box::new(ClosedSink(std::io::ErrorKind::Other)),
+            "test-agent",
+        ));
+        let text = capture_fd2(|| {
+            chela_kernel::TurnObserver::on_provider_warning(&mut failed, &message);
+        });
+        let marked: Vec<&str> = text.lines().filter(|l| l.contains("B35MARK")).collect();
+        assert_eq!(marked.len(), 1, "{text:?}");
+        assert!(
+            !text.contains(&secret) && marked[0].contains("[REDACTED:MY_SECRET]"),
+            "{text:?}"
+        );
+    }
+
     /// chela#957: StreamObserver emits a provider warning as a non-fatal
     /// structured `error` event.
     #[test]
@@ -9547,6 +10507,7 @@ mod tests {
             emitter,
             context_gauge: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
             usage: UsageLedger::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
         };
         chela_kernel::TurnObserver::on_provider_warning(&mut observer, "dropped delta");
         let events: Vec<serde_json::Value> = recorder.events().collect();
@@ -9555,6 +10516,393 @@ mod tests {
         assert_eq!(events[0]["code"], "provider_warning");
         assert_eq!(events[0]["fatal"], false);
         assert_eq!(events[0]["message"], "dropped delta");
+    }
+
+    /// chela#1042/#1043: a `StreamObserver` over a recording emitter whose redactor knows
+    /// `known` as `(name, value)` secrets; `log` swaps in the event-log file emitter (its stdout is the real one).
+    fn redacting_stream_observer(
+        known: &[(&str, &str)],
+        log: Option<&std::path::Path>,
+    ) -> (super::StreamObserver, std::sync::Arc<EventRecorder>) {
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let emitter = match log {
+            Some(path) => {
+                chela_transport::StreamEmitter::with_log_file(path, "test-agent").expect("log file")
+            }
+            None => chela_transport::StreamEmitter::new(
+                Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+                "test-agent",
+            ),
+        };
+        let secrets: std::collections::HashMap<String, String> = known
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let observer = super::StreamObserver {
+            emitter,
+            context_gauge: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            usage: UsageLedger::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&secrets),
+        };
+        (observer, recorder)
+    }
+
+    /// B16 T1 (AC1, chela#1042): stream-json `tool_result.output` carries neither a known
+    /// value nor a credential shape.
+    #[test]
+    fn stream_tool_result_output_is_redacted() {
+        use chela_kernel::TurnObserver;
+        let known = format!("plain{}", "q".repeat(20));
+        let ghp = format!("ghp_{}", "A".repeat(36));
+        let (mut observer, recorder) = redacting_stream_observer(&[("MY_SECRET", &known)], None);
+        observer.on_tool_result("t1", &format!("out {known} and {ghp}"), false);
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let out = events[0]["output"].as_str().expect("output");
+        assert!(!out.contains(&known) && !out.contains(&ghp), "{out}");
+        assert!(out.contains("[REDACTED:"), "{out}");
+    }
+
+    /// B16 T2 (AC2, chela#1042): the event-log file line is redacted too.
+    #[test]
+    fn event_log_tool_result_line_is_redacted() {
+        use chela_kernel::TurnObserver;
+        let dir = std::env::temp_dir().join(format!("chela-b16-t2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("events.jsonl");
+        let known = format!("plain{}", "r".repeat(20));
+        let ghp = format!("ghp_{}", "B".repeat(36));
+        let (mut observer, _recorder) = redacting_stream_observer(&[("K", &known)], Some(&log));
+        observer.on_tool_result("t1", &format!("out {known} {ghp}"), false);
+        observer.on_tool_call(
+            "t2",
+            "bash",
+            &format!(r#"{{"command":"echo {known} {ghp}"}}"#),
+        );
+        drop(observer);
+        let text = std::fs::read_to_string(&log).expect("log file");
+        assert!(text.lines().count() >= 2, "{text}");
+        assert!(!text.contains(&known) && !text.contains(&ghp), "{text}");
+        assert!(text.contains("[REDACTED:"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// B16 T3 (AC3, chela#1043): stream-json `tool_call.input` is redacted, stays valid
+    /// JSON, and an input with no secret is byte-identical.
+    #[test]
+    fn stream_tool_call_input_is_redacted_and_stays_valid_json() {
+        use chela_kernel::TurnObserver;
+        let tok = "Z".repeat(32);
+        let (mut observer, recorder) = redacting_stream_observer(&[], None);
+        let bearer =
+            format!(r#"{{"command":"curl -H \"Authorization: Bearer {tok}\" https://x"}}"#);
+        observer.on_tool_call("t1", "bash", &bearer);
+        let clean = r#"{"command":"ls  -la","n":  1}"#;
+        observer.on_tool_call("t2", "bash", clean);
+        // A known value holding a quote: in the JSON text it is escaped, so only the
+        // string-leaf walk can find it.
+        let quoted = format!("pa\"ss{}", "w".repeat(20));
+        let (mut obs2, rec2) = redacting_stream_observer(&[("Q", &quoted)], None);
+        let escaped = serde_json::json!({"command": format!("echo {quoted}")}).to_string();
+        obs2.on_tool_call("t3", "bash", &escaped);
+        // A non-JSON input is redacted as text.
+        let ghp = format!("ghp_{}", "C".repeat(36));
+        observer.on_tool_call("t4", "x", &format!("raw {ghp}"));
+
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        let first = events[0]["input"].as_str().unwrap();
+        assert!(
+            serde_json::from_str::<serde_json::Value>(first).is_ok(),
+            "{first}"
+        );
+        assert!(!first.contains(&tok), "{first}");
+        assert_eq!(
+            events[1]["input"], clean,
+            "no-secret input must be byte-identical"
+        );
+        let third: Vec<serde_json::Value> = rec2.events().collect();
+        let q = third[0]["input"].as_str().unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(q).is_ok(), "{q}");
+        assert!(!q.contains("ss") || !q.contains(&"w".repeat(20)), "{q}");
+        assert!(q.contains("[REDACTED:Q]"), "{q}");
+        let raw = events[2]["input"].as_str().unwrap();
+        assert!(!raw.contains(&ghp) && raw.contains("[REDACTED:"), "{raw}");
+    }
+
+    /// B16 T3b: `redact_tool_input` unit cases (auth-header key, leaf walk).
+    #[test]
+    fn redact_tool_input_header_keys_and_leaf_walk() {
+        let red = chela_context::redactor::SecretRedactor::new(&Default::default());
+        let input = r#"{"headers":{"Authorization":"opaque-value-123","X-Api-Key":"abc"},"url":"https://x"}"#;
+        let out = super::redact_tool_input(&red, input);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert_eq!(
+            v["headers"]["Authorization"], "[REDACTED:auth-header]",
+            "{out}"
+        );
+        assert_eq!(v["url"], "https://x");
+    }
+
+    fn redactor_knowing(value: &str) -> chela_context::redactor::SecretRedactor {
+        let secrets: std::collections::HashMap<String, String> =
+            [("PIN".to_string(), value.to_string())].into();
+        chela_context::redactor::SecretRedactor::new(&secrets)
+    }
+
+    /// B1 (fix round 1): a known secret held by a number leaf is redacted; JSON stays JSON.
+    #[test]
+    fn redact_tool_input_known_number_leaf() {
+        let red = redactor_knowing("48151623420");
+        let out = super::redact_tool_input(&red, r#"{"pin":48151623420,"n":7}"#);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert!(!out.contains("48151623420"), "{out}");
+        assert_eq!(v["n"], 7, "a clean number stays a number: {out}");
+    }
+
+    /// B2: a number leaf and a redacted string leaf together.
+    #[test]
+    fn redact_tool_input_number_and_string_leaf() {
+        let known = format!("vk{}", "m".repeat(20));
+        let secrets: std::collections::HashMap<String, String> = [
+            ("A".to_string(), "48151623420".to_string()),
+            ("B".to_string(), known.clone()),
+        ]
+        .into();
+        let red = chela_context::redactor::SecretRedactor::new(&secrets);
+        let input = format!(r#"{{"pin":48151623420,"c":"{known}"}}"#);
+        let out = super::redact_tool_input(&red, &input);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+            "{out}"
+        );
+        assert!(
+            !out.contains("48151623420") && !out.contains(&known),
+            "{out}"
+        );
+    }
+
+    /// B3: a non-string value under an auth-header key is replaced whole; null stays null.
+    #[test]
+    fn redact_tool_input_auth_key_non_string() {
+        let red = chela_context::redactor::SecretRedactor::new(&Default::default());
+        for input in [
+            r#"{"authorization":123456789}"#,
+            r#"{"authorization":{"v":"xyzzy"}}"#,
+            r#"{"x-api-key":true}"#,
+            r#"{"x-api-key":["xyzzy"]}"#,
+        ] {
+            let out = super::redact_tool_input(&red, input);
+            let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+            let (_, val) = v.as_object().unwrap().iter().next().unwrap();
+            assert_eq!(val, "[REDACTED:auth-header]", "{out}");
+        }
+        // The leaf walk keeps null (the shape-preserving result is pinned below).
+        let null: serde_json::Value = serde_json::from_str(r#"{"authorization":null}"#).unwrap();
+        assert_eq!(super::redact_json_leaves(&red, &null), null);
+    }
+
+    /// B21 gap 4 (chela#1075): a null under an auth-header key holds no secret, so the input
+    /// is returned byte-identical (still a JSON object, never a JSON string of redacted text).
+    #[test]
+    fn redact_tool_input_null_auth_value_keeps_the_object_shape() {
+        let red = chela_context::redactor::SecretRedactor::new(&Default::default());
+        for input in [
+            r#"{"authorization":null}"#,
+            r#"{"headers":{"Authorization":null,"x":"y"}}"#,
+            r#"{"x-api-key": null, "private-token": null}"#,
+        ] {
+            let out = super::redact_tool_input(&red, input);
+            assert_eq!(out, input, "byte-identical");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert!(v.is_object(), "{out}");
+        }
+        // A real secret next to a null auth key is still redacted and the result is an object.
+        let ghp = format!("ghp_{}", "F".repeat(36));
+        let out = super::redact_tool_input(
+            &red,
+            &format!(r#"{{"authorization":null,"cmd":"echo {ghp}"}}"#),
+        );
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert!(v.is_object(), "{out}");
+        assert!(!out.contains(&ghp), "{out}");
+        // A real value under an auth key is still replaced whole, as an object.
+        let out = super::redact_tool_input(&red, &format!(r#"{{"authorization":"{ghp}"}}"#));
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert_eq!(v["authorization"], "[REDACTED:auth-header]", "{out}");
+    }
+
+    /// B21 round 1: input that is not JSON (here a truncated object) is redacted as text,
+    /// never wrapped, and a secret in it is hidden.
+    #[test]
+    fn redact_tool_input_truncated_json_is_redacted_as_text() {
+        let red = chela_context::redactor::SecretRedactor::new(&Default::default());
+        let ghp = format!("ghp_{}", "F".repeat(36));
+        let input = format!(r#"{{"authorization":null,"cmd":"echo {ghp}"#);
+        let out = super::redact_tool_input(&red, &input);
+        assert!(!out.contains(&ghp), "{out}");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&out).is_err(),
+            "text, not a JSON string: {out}"
+        );
+    }
+
+    /// B4: a known secret inside an object key.
+    #[test]
+    fn redact_tool_input_secret_in_key() {
+        let known = format!("vk{}", "q".repeat(20));
+        let red = redactor_knowing(&known);
+        let out = super::redact_tool_input(&red, &format!(r#"{{"{known}":1}}"#));
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+            "{out}"
+        );
+        assert!(!out.contains(&known), "{out}");
+    }
+
+    /// B5: when the text pass finds a span no leaf shows and its output is not JSON, the
+    /// raw input is never returned: the redacted text comes back as a JSON string.
+    #[test]
+    fn redact_tool_input_never_returns_raw_when_text_pass_breaks_json() {
+        // The known value holds JSON syntax (`","`), so no single leaf shows it whole but
+        // the serialised text does; the text pass then yields text that is not JSON.
+        let known = r#"kk12345","zz678901"#;
+        let red = redactor_knowing(known);
+        let input = r#"["kk12345","zz678901"]"#;
+        assert_ne!(
+            red.redact_for_display(input),
+            input,
+            "premise: text pass fires"
+        );
+        let out = super::redact_tool_input(&red, input);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert!(
+            !out.contains("kk12345") && !out.contains("zz678901"),
+            "{out}"
+        );
+        let _ = v;
+    }
+
+    /// B6/B7: nothing to redact is byte-identical; non-JSON is redacted as text.
+    #[test]
+    fn redact_tool_input_clean_and_text_inputs() {
+        let known = format!("vk{}", "z".repeat(20));
+        let red = redactor_knowing(&known);
+        let clean = "{ \"a\" : 1,  \"b\":[true] }";
+        assert_eq!(super::redact_tool_input(&red, clean), clean);
+        let out = super::redact_tool_input(&red, &format!("echo {known}"));
+        assert!(!out.contains(&known), "{out}");
+    }
+
+    /// Fix round 1 (I2): every free-text field a `StreamObserver` emits is redacted.
+    #[test]
+    fn stream_observer_redacts_every_free_text_field() {
+        use chela_kernel::TurnObserver;
+        let known = format!("vk{}", "r".repeat(20));
+        let ghp = format!("ghp_{}", "L".repeat(36));
+        let (mut observer, recorder) = redacting_stream_observer(&[("VK", &known)], None);
+        let body = format!("leak {known} {ghp}");
+        observer.on_assistant_text(&body);
+        observer.on_policy_block("P1", &body);
+        observer.on_policy_evaluated("bash", "deny", "P1", Some(&body), Some(&body));
+        observer.on_policy_override("bash", "P1", "operator", &body);
+        observer.on_turn_retry(1, 3, &body, 0.5);
+        observer.on_provider_warning(&body);
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        assert_eq!(events.len(), 6, "{events:?}");
+        for e in &events {
+            let line = e.to_string();
+            assert!(!line.contains(&known) && !line.contains(&ghp), "{line}");
+            assert!(line.contains("[REDACTED:"), "{line}");
+        }
+    }
+
+    /// B16 T5 (AC5, chela#1043): `[tool:]`, `[text]`, `[blocked:]` and `[verify:cmd]` lines
+    /// carry no secret placed in their body. The bodies come from pure fns on the observer
+    /// (stderr is not captured), which the `on_*` callbacks print unchanged.
+    #[test]
+    fn verbose_lines_redact_secrets_in_every_body() {
+        let known = format!("vk{}", "m".repeat(20));
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        let secrets: std::collections::HashMap<String, String> =
+            [("VK".to_string(), known.clone())].into();
+        let observer = super::VerboseObserver::new(
+            chela_context::redactor::SecretRedactor::new(&secrets),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new())),
+        );
+        let leaks = |body: &str| body.contains(&known) || body.contains(&ghp);
+        let (_, tool) =
+            observer.tool_line("bash", &format!(r#"{{"command":"echo {known} {ghp}"}}"#));
+        let (_, text) = observer
+            .text_line(&format!("the key is {known} {ghp}"))
+            .unwrap();
+        let (_, blocked) = observer.blocked_line("P1", &format!("denied {known} {ghp}"));
+        let (_, verify) = observer.verify_command_line(&format!("run {known} {ghp}"));
+        for (what, body) in [
+            ("tool", tool),
+            ("text", text),
+            ("blocked", blocked),
+            ("verify:cmd", verify),
+        ] {
+            assert!(!leaks(&body), "{what}: {body}");
+            assert!(body.contains("[REDACTED:"), "{what}: {body}");
+        }
+    }
+
+    /// chela#1075: a tool name, policy id and verdict are one-line, control/bidi-free and
+    /// redacted wherever the verbose observer prints them.
+    #[test]
+    fn verbose_labels_are_sanitised_and_redacted() {
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        let observer = super::VerboseObserver::new(
+            chela_context::redactor::SecretRedactor::new(&Default::default()),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new())),
+        );
+        let hostile = "x\u{1b}[2J\u{202E}y\nz";
+        let (tool, _) = observer.tool_line(hostile, "{}");
+        let (blocked, _) = observer.blocked_line(hostile, "r");
+        let policy = observer.policy_evaluated_line(hostile, hostile, &format!("id-{ghp}"));
+        for line in [&tool, &blocked, &policy] {
+            assert!(
+                !line.contains('\u{1b}') && !line.contains('\u{202E}'),
+                "{line:?}"
+            );
+            assert!(!line.contains('\n'), "{line:?}");
+            assert!(!line.contains(&ghp), "{line:?}");
+        }
+        assert_eq!(tool, "[tool:x[2Jy z] ");
+        assert!(policy.contains("[REDACTED:github-token]"), "{policy}");
+    }
+
+    /// chela#1075 I2: empty labels name themselves, long ones are capped, and the text
+    /// observer's tool-call and policy-block paths sanitise like the verbose ones.
+    #[test]
+    fn label_safe_caps_names_empty_and_the_text_observer_sanitises() {
+        let red = chela_context::redactor::SecretRedactor::new(&Default::default());
+        assert_eq!(super::label_safe(&red, "\u{1b}\u{202E}"), "<unprintable>");
+        let long = super::label_safe(&red, &"a".repeat(500));
+        assert_eq!(long.chars().count(), 129, "{long}");
+        assert!(long.ends_with('…'));
+        assert_eq!(super::label_safe(&red, "bash"), "bash");
+
+        let renderer = std::sync::Arc::new(std::sync::Mutex::new(
+            chela_transport::text::TextRenderer::new(),
+        ));
+        renderer.lock().unwrap().record_lines();
+        let mut obs = super::TextObserver {
+            renderer: renderer.clone(),
+            tool_starts: std::collections::HashMap::new(),
+            redactor: red,
+        };
+        use chela_kernel::TurnObserver;
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        obs.on_tool_call("1", &format!("ba\u{1b}[2Jsh{ghp}"), "{}");
+        obs.on_policy_block("P\u{202E}1", &format!("no\u{1b}[2J {ghp}"));
+        let lines = renderer.lock().unwrap().recorded_lines().join("\n");
+        assert!(
+            !lines.contains('\u{1b}') && !lines.contains('\u{202E}'),
+            "{lines:?}"
+        );
+        assert!(!lines.contains(&ghp), "{lines:?}");
     }
 
     /// chela#651 P1b: `--approval-channel` needs a framed, authenticated session and
@@ -9947,7 +11295,10 @@ mod tests {
             let start = prod.find(name).expect("fn exists");
             &prod[start..start + prod[start..].find("\n}\n").expect("fn end")]
         };
-        let main = fn_body("\nfn main() -> ProcessExitCode {");
+        // chela#999 sync: main 1.49.1 split `main` into a wrapper (`run_main`, then the final
+        // warning flush) and `run_main`, which now holds the boundary.
+        assert!(fn_body("\nfn main() -> ProcessExitCode {").contains("run_main()"));
+        let main = fn_body("\nfn run_main() -> ProcessExitCode {");
         let call = main
             .find("lifetime::Lifetime::panic_boundary(")
             .expect("main calls the boundary");
@@ -13062,8 +14413,12 @@ truncated-stream gap"
     #[test]
     fn truncate_handles_multibyte_utf8() {
         let observer = super::VerboseObserver {
+            out: std::sync::Arc::new(std::sync::Mutex::new(std::io::sink())),
             use_color: false,
             max_width: 30,
+            redactor: chela_context::redactor::SecretRedactor::new(
+                &std::collections::HashMap::new(),
+            ),
         };
         let thai = "สวัสดีครับนี่คือข้อความภาษาไทยที่ยาวมาก";
         let result = observer.truncate(thai, 8);
@@ -13074,10 +14429,186 @@ truncated-stream gap"
     }
 
     #[test]
+    fn verbose_observer_redacts_before_truncate() {
+        // T8 (B8, AC4): `-v` redacts the WHOLE output first, then cuts it to the
+        // width — a secret straddling the cut shows no >=4-char fragment.
+        let secret = format!("v{}", "y".repeat(39));
+        let secrets: std::collections::HashMap<String, String> =
+            [("V".to_string(), secret.clone())].into_iter().collect();
+        let observer = super::VerboseObserver {
+            out: std::sync::Arc::new(std::sync::Mutex::new(std::io::sink())),
+            use_color: false,
+            max_width: 40,
+            redactor: chela_context::redactor::SecretRedactor::new(&secrets),
+        };
+        let ghp = format!("ghp_{}", "J".repeat(36));
+        for is_error in [true, false] {
+            let (tag, body) =
+                observer.result_line(&format!("{}{secret}", "e".repeat(20)), is_error);
+            assert_eq!(tag, if is_error { "[error] " } else { "[result] " });
+            assert!(!body.contains("yyyy"), "{body}");
+            let (_, body) = observer.result_line(&format!("{}{ghp}", "e".repeat(20)), is_error);
+            assert!(!body.contains("JJJJ") && !body.contains("ghp_"), "{body}");
+        }
+    }
+
+    /// A capture the `-v` observer writes into, readable after the call.
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// T22 (chela#1012 review item 7): the session wiring with `-v` drives
+    /// `VerboseObserver::on_tool_result` with the SESSION's redactor — a known value, a
+    /// credential shape, and control/bidi bytes (item 3) never reach the writer.
+    #[test]
+    fn verbose_session_observer_writes_redacted_control_free_result() {
+        struct Nop;
+        impl chela_kernel::TurnObserver for Nop {}
+        let secret = format!("plain{}", "q".repeat(20));
+        let secrets: std::collections::HashMap<String, String> =
+            [("MY_SECRET".to_string(), secret.clone())]
+                .into_iter()
+                .collect();
+        let redactor = chela_context::redactor::SecretRedactor::new(&secrets);
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        let output = format!("\x1b]52;c;ZXZpbA==\x07 {secret} \u{202E}{ghp}\u{9b}31m\rX");
+        for verbose in [true, false] {
+            let capture = Capture::default();
+            let out: super::SharedWriter =
+                std::sync::Arc::new(std::sync::Mutex::new(capture.clone()));
+            let mut observer =
+                super::session_observer(None, Box::new(Nop), verbose, &redactor, out);
+            observer.on_tool_result("t1", &output, true);
+            let written = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+            if !verbose {
+                assert_eq!(written, "", "no -v, no verbose line");
+                continue;
+            }
+            assert!(written.starts_with("[error] "), "{written:?}");
+            assert!(written.contains("[REDACTED:"), "{written:?}");
+            assert!(
+                !written.contains(&secret) && !written.contains("KKKK"),
+                "{written:?}"
+            );
+            let body = written.trim_end_matches('\n');
+            assert!(!body.chars().any(char::is_control), "{written:?}");
+            assert!(!body.contains('\u{202E}'), "{written:?}");
+            assert_eq!(written.matches('\n').count(), 1, "one line: {written:?}");
+        }
+    }
+
+    fn redactor_of(pairs: &[(&str, &str)]) -> chela_context::redactor::SecretRedactor {
+        let secrets: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        chela_context::redactor::SecretRedactor::new(&secrets)
+    }
+
+    /// B11 r2 T3 (N1, B2): a known value or token split by a stripped character is not
+    /// re-joined on the plain preview path nor on `-v` `[error]`/`[result]`; nor is a token
+    /// with a NUL after every character (UTF-16LE bytes).
+    #[test]
+    fn display_safe_rejoined_known_value_is_redacted() {
+        let known = "QAKnownSyntheticValue917234567";
+        let redactor = redactor_of(&[("K", known)]);
+        let tok = format!("ghp_{}", "J".repeat(36));
+        let utf16: String = format!("TOKEN={tok}")
+            .chars()
+            .flat_map(|c| [c, '\0'])
+            .collect();
+        let observer = super::VerboseObserver {
+            out: std::sync::Arc::new(std::sync::Mutex::new(std::io::sink())),
+            use_color: false,
+            max_width: 400,
+            redactor: redactor.clone(),
+        };
+        for sep in ["\u{200B}", "\u{0}"] {
+            let input = format!(
+                "fail: {}{sep}{} / {}{sep}{}",
+                &tok[..20],
+                &tok[20..],
+                &known[..9],
+                &known[9..]
+            );
+            for shown in [
+                super::display_safe(&redactor, &input),
+                observer.result_line(&input, true).1,
+                observer.result_line(&input, false).1,
+            ] {
+                assert!(
+                    !shown.contains(&tok) && !shown.contains(known),
+                    "{sep:?} {shown:?}"
+                );
+            }
+        }
+        for shown in [
+            super::display_safe(&redactor, &utf16),
+            observer.result_line(&utf16, false).1,
+        ] {
+            assert!(!shown.contains(&tok), "{shown:?}");
+        }
+    }
+
+    /// B11 r2 T4 (B3): a known value that itself holds a TAB or CR is still redacted — the
+    /// pre-sanitize pass stays (guards against sanitize-then-scrub only).
+    #[test]
+    fn display_safe_known_value_with_control_char_still_redacted() {
+        for known in ["abc\tdefSECRETvalue", "abc\rdefSECRETvalue"] {
+            let redactor = redactor_of(&[("K", known)]);
+            let shown = super::display_safe(&redactor, &format!("x {known} y"));
+            assert_eq!(shown, "x [REDACTED:K] y", "{known:?}");
+        }
+    }
+
+    /// B11 r2 T7 (B4, B5): a colour sequence between halves is not re-joined; benign text
+    /// is unchanged by `display_safe`.
+    #[test]
+    fn display_safe_keeps_colour_split_and_benign_text() {
+        let redactor = redactor_of(&[]);
+        let half = "J".repeat(18);
+        assert_eq!(
+            super::display_safe(&redactor, &format!("ghp_{half}\u{1b}[31m{half}")),
+            format!("ghp_{half}[31m{half}")
+        );
+        let benign = "ไทย 👨\u{200D}💻 a\u{200C}b\nline two";
+        assert_eq!(super::display_safe(&redactor, benign), benign);
+    }
+
+    /// T23 (chela#1014 review item 1): a provider warning line is control/bidi-free.
+    #[test]
+    fn provider_warning_line_is_control_free() {
+        let line = super::provider_warning_line("x\x1b]52;c;ZXZpbA==\x07\ry\u{202E}z");
+        assert_eq!(line, "[chela] provider warning: x]52;c;ZXZpbA== yz");
+        // Addendum D: credential shapes are scrubbed on both stderr helpers.
+        let tok = format!("ghp_{}", "P".repeat(36));
+        assert_eq!(
+            super::provider_warning_line(&tok),
+            "[chela] provider warning: [REDACTED:github-token]"
+        );
+        assert_eq!(
+            super::stderr_error_line("e", &format!("bad {tok}")),
+            "❌ [e] bad [REDACTED:github-token]"
+        );
+    }
+
+    #[test]
     fn truncate_handles_emoji() {
         let observer = super::VerboseObserver {
+            out: std::sync::Arc::new(std::sync::Mutex::new(std::io::sink())),
             use_color: false,
             max_width: 10,
+            redactor: chela_context::redactor::SecretRedactor::new(
+                &std::collections::HashMap::new(),
+            ),
         };
         let emoji = "🎉🎊🎈🎁🎂🎄🎃🎅🤶🦌🍰🧁🥂🍾";
         let result = observer.truncate(emoji, 0);
@@ -13489,16 +15020,301 @@ truncated-stream gap"
         }
 
         fn recording_observer() -> (Arc<Mutex<TextRenderer>>, TextObserver) {
+            recording_observer_with(&[])
+        }
+
+        /// A recording observer whose redactor knows `known` as `(name, value)` secrets.
+        fn recording_observer_with(
+            known: &[(&str, &str)],
+        ) -> (Arc<Mutex<TextRenderer>>, TextObserver) {
             // `new()` (the only public constructor) colours only on a tty;
             // the asserts below match the text inside any colour codes.
             let mut renderer = TextRenderer::new();
             renderer.record_lines();
             let renderer = Arc::new(Mutex::new(renderer));
+            let secrets: std::collections::HashMap<String, String> = known
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
             let observer = TextObserver {
                 renderer: renderer.clone(),
                 tool_starts: std::collections::HashMap::new(),
+                redactor: chela_context::redactor::SecretRedactor::new(&secrets),
             };
             (renderer, observer)
+        }
+
+        /// chela#1012: the recorded lines after one tool call whose result is `output`.
+        fn error_preview(observer_known: &[(&str, &str)], output: &str, is_error: bool) -> String {
+            use chela_kernel::TurnObserver;
+            let (renderer, mut observer) = recording_observer_with(observer_known);
+            observer.on_tool_call("t1", "bash", r#"{"command":"x"}"#);
+            observer.on_tool_result("t1", output, is_error);
+            let lines = renderer.lock().unwrap().recorded_lines().to_vec();
+            lines.join("\n")
+        }
+
+        /// chela#1012 (AC1): no window of `min` chars of `secret` appears in `shown`.
+        fn assert_no_fragment(shown: &str, secret: &str, min: usize) {
+            let chars: Vec<char> = secret.chars().collect();
+            for start in 0..=chars.len().saturating_sub(min) {
+                let frag: String = chars[start..start + min].iter().collect();
+                assert!(
+                    !shown.contains(&frag),
+                    "fragment {frag:?} leaked in {shown:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn text_observer_error_preview_redacts_known_value() {
+            // T1 (B1): a non-pattern known value is replaced by the known-value pass.
+            let secret = format!("plain{}", "q".repeat(20));
+            let shown = error_preview(&[("MY_SECRET", &secret)], &format!("boom {secret}"), true);
+            assert!(!shown.contains(&secret), "{shown}");
+            assert!(shown.contains("[REDACTED:"), "{shown}");
+        }
+
+        #[test]
+        fn text_observer_error_preview_redacts_github_token_shape() {
+            // T2 (B2, AC2): an empty redactor still scrubs the ghp_/github_pat_ shapes.
+            let ghp = format!("ghp_{}", "A".repeat(36));
+            let shown = error_preview(&[], &format!("auth failed: {ghp}"), true);
+            assert_no_fragment(&shown, &ghp, 4);
+            let pat = format!("github_pat_{}", "B".repeat(40));
+            let shown = error_preview(&[], &format!("x {pat}"), true);
+            assert!(!shown.contains(&"B".repeat(8)), "{shown}");
+        }
+
+        #[test]
+        fn text_observer_error_preview_redacts_bearer_and_auth_header() {
+            // T3 (B3): bearer and Authorization header values never show.
+            let tok = format!("tok{}", "Z".repeat(30));
+            let shown = error_preview(&[], &format!("Authorization: Bearer {tok}"), true);
+            assert!(!shown.contains(&"Z".repeat(8)), "{shown}");
+            let shown = error_preview(&[], &format!("curl -H 'authorization: {tok}'"), true);
+            assert!(!shown.contains(&"Z".repeat(8)), "{shown}");
+        }
+
+        #[test]
+        fn error_preview_secret_straddling_cut_never_shows_prefix() {
+            // T4 (B4): a 40-char known secret starting at char 50 straddles the
+            // renderer's 60-char cut — no >=4-char fragment of it may show.
+            let secret = format!("k{}", "w".repeat(39));
+            let output = format!("{}{secret} tail", "e".repeat(50));
+            let shown = error_preview(&[("K", &secret)], &output, true);
+            assert_no_fragment(&shown, &secret, 4);
+            // The same for a pattern-only shape (empty redactor).
+            let ghp = format!("ghp_{}", "C".repeat(36));
+            let output = format!("{}{ghp}", "e".repeat(50));
+            let shown = error_preview(&[], &output, true);
+            assert_no_fragment(&shown, &ghp, 4);
+        }
+
+        #[test]
+        fn error_preview_multibyte_near_cut_is_char_safe() {
+            // T6 (B6): Thai text around a redacted token near the cut renders without panic.
+            let ghp = format!("ghp_{}", "D".repeat(36));
+            let output = format!("{}{ghp}ทดสอบ", "ก".repeat(55));
+            let shown = error_preview(&[], &output, true);
+            assert!(shown.contains("ก"), "{shown}");
+            assert_no_fragment(&shown, &ghp, 4);
+        }
+
+        /// B16 T4 (AC4, chela#1043): the recorded lines after one bash tool CALL with `input`.
+        fn tool_call_line(known: &[(&str, &str)], input: &str) -> String {
+            use chela_kernel::TurnObserver;
+            let (renderer, mut observer) = recording_observer_with(known);
+            observer.on_tool_call("t1", "bash", input);
+            let lines = renderer.lock().unwrap().recorded_lines().to_vec();
+            lines.join("\n")
+        }
+
+        #[test]
+        fn text_observer_tool_call_line_redacts_bearer_and_known_value() {
+            let tok = "Y".repeat(32);
+            let input =
+                format!(r#"{{"command":"curl -H \"Authorization: Bearer {tok}\" https://x"}}"#);
+            let shown = tool_call_line(&[], &input);
+            assert!(shown.contains("├─ bash:"), "{shown}");
+            assert_no_fragment(&shown, &tok, 4);
+            // A known value, close enough to the front to sit inside the 40-char cut.
+            let known = format!("kv{}", "x".repeat(18));
+            let input = format!(r#"{{"command":"echo {known}"}}"#);
+            let shown = tool_call_line(&[("KV", &known)], &input);
+            assert_no_fragment(&shown, &known, 4);
+            // With a `description` present the description shows, the command does not.
+            let input = format!(r#"{{"command":"echo {known}","description":"say hi"}}"#);
+            let shown = tool_call_line(&[("KV", &known)], &input);
+            assert!(shown.contains("say hi"), "{shown}");
+            assert_no_fragment(&shown, &known, 4);
+            // A secret typed into the description itself.
+            let ghp = format!("ghp_{}", "H".repeat(36));
+            let input = format!(r#"{{"command":"x","description":"use {ghp}"}}"#);
+            let shown = tool_call_line(&[], &input);
+            assert_no_fragment(&shown, &ghp, 4);
+        }
+
+        /// B16 T7-style: a call carrying a secret, then a success result — the count
+        /// still comes from the raw output.
+        #[test]
+        fn tool_call_redaction_leaves_success_char_count_raw() {
+            use chela_kernel::TurnObserver;
+            let (renderer, mut observer) = recording_observer_with(&[]);
+            let ghp = format!("ghp_{}", "J".repeat(36));
+            observer.on_tool_call("t1", "bash", &format!(r#"{{"command":"echo {ghp}"}}"#));
+            let output = format!("ok {ghp}");
+            observer.on_tool_result("t1", &output, false);
+            let shown = renderer
+                .lock()
+                .unwrap()
+                .recorded_lines()
+                .to_vec()
+                .join("\n");
+            assert!(
+                shown.contains(&format!("({} chars)", output.chars().count())),
+                "{shown}"
+            );
+            assert!(!shown.contains("ghp_"), "{shown}");
+        }
+
+        /// Fix round 1 (I2): assistant text, policy block, turn retry and provider warning
+        /// lines of the text pane carry no secret.
+        #[test]
+        fn text_observer_redacts_message_policy_retry_and_warning() {
+            use chela_kernel::TurnObserver;
+            let known = format!("vk{}", "s".repeat(20));
+            let ghp = format!("ghp_{}", "M".repeat(36));
+            let (renderer, mut observer) = recording_observer_with(&[("VK", &known)]);
+            let body = format!("leak {known} {ghp}");
+            observer.on_assistant_text(&body);
+            observer.on_policy_block("P1", &body);
+            observer.on_turn_retry(1, 3, &body, 0.5);
+            let shown = renderer
+                .lock()
+                .unwrap()
+                .recorded_lines()
+                .to_vec()
+                .join("\n");
+            assert!(!shown.contains(&known) && !shown.contains(&ghp), "{shown}");
+            assert!(shown.contains("[REDACTED:"), "{shown}");
+            let warning = observer.provider_warning_text(&body);
+            assert!(
+                !warning.contains(&known) && !warning.contains(&ghp),
+                "{warning}"
+            );
+        }
+
+        #[test]
+        fn text_observer_success_line_unchanged() {
+            // T7 (B7): a success result counts the RAW output's chars (no redaction shift).
+            let ghp = format!("ghp_{}", "E".repeat(36));
+            let output = format!("ok {ghp}");
+            let shown = error_preview(&[], &output, false);
+            let want = format!("({} chars)", output.chars().count());
+            assert!(shown.contains(&want), "{shown}");
+            assert!(!shown.contains("ghp_"), "{shown}");
+        }
+
+        #[test]
+        fn error_preview_second_secret_shifted_into_window_redacted() {
+            // T10 (B10): redacting a long first secret pulls a second one into
+            // the 60-char window — the second is redacted too.
+            let first = format!("ghp_{}", "F".repeat(36));
+            let second = format!("ghp_{}", "G".repeat(36));
+            let output = format!("{first} {second}");
+            let shown = error_preview(&[], &output, true);
+            assert_no_fragment(&shown, &first, 4);
+            assert_no_fragment(&shown, &second, 4);
+        }
+
+        #[test]
+        fn text_observer_empty_error_output_unchanged() {
+            // T12 (B12): an empty error output renders the same empty reason.
+            let shown = error_preview(&[], "", true);
+            assert!(shown.contains("\"\""), "{shown}");
+        }
+
+        #[test]
+        fn error_preview_strips_controls_after_redaction() {
+            // T24 (chela#1014 review item 3): an OSC 52 / bidi / C1 first line cannot drive
+            // the terminal; the redaction marker survives; only the first line is shown.
+            let ghp = format!("ghp_{}", "M".repeat(36));
+            let output = format!("\x1b]52;c;ZXZpbA==\x07 \u{202E}{ghp}\u{9b}\rX\nsecond line");
+            let shown = error_preview(&[], &output, true);
+            let last = shown.lines().last().unwrap();
+            assert!(
+                last.contains("]52;c;ZXZpbA== [REDACTED:github-token] X"),
+                "{last:?}"
+            );
+            assert!(
+                !shown.contains('\x1b') && !shown.contains('\x07'),
+                "{shown:?}"
+            );
+            assert!(
+                !shown.contains('\u{202E}') && !shown.contains('\u{9b}'),
+                "{shown:?}"
+            );
+            assert!(!shown.contains("second line"), "{shown:?}");
+            // Addendum C: a lone CR (not a `.lines()` break) cannot rewind the line.
+            assert!(!shown.contains('\r'), "{shown:?}");
+        }
+
+        /// T28 (chela#1012 addendum F, codex QA r1 #6): a batch-suppressed run's size counts
+        /// the RAW outputs, as base did — redacting the preview must not shrink it.
+        #[test]
+        fn batch_suppressed_size_counts_raw_output() {
+            use chela_kernel::TurnObserver;
+            let ghp = format!("ghp_{}", "N".repeat(36));
+            let output = format!("{} {ghp}\n", "e".repeat(30)).repeat(40);
+            let kb_line = |lines: Vec<String>| {
+                lines
+                    .into_iter()
+                    .find(|l| l.contains("KB total"))
+                    .expect("batch summary line")
+            };
+            let (renderer, mut observer) = recording_observer_with(&[]);
+            for i in 0..5 {
+                let id = format!("t{i}");
+                observer.on_tool_call(&id, "bash", r#"{"command":"x"}"#);
+                observer.on_tool_result(&id, &output, true);
+            }
+            observer.on_tool_call("t9", "read_file", r#"{"path":"x"}"#);
+            let got = kb_line(renderer.lock().unwrap().recorded_lines().to_vec());
+            let mut base = TextRenderer::new();
+            base.record_lines();
+            for _ in 0..5 {
+                base.render_tool_call("bash", r#"{"command":"x"}"#);
+                base.render_tool_result(&output, true, std::time::Duration::ZERO);
+            }
+            base.render_tool_call("read_file", r#"{"path":"x"}"#);
+            let want = kb_line(base.recorded_lines().to_vec());
+            let size = |l: &str| l[l.find('(').unwrap()..l.find("KB").unwrap()].to_string();
+            assert_eq!(size(&got), size(&want), "{got} vs {want}");
+            assert!(
+                want.contains(&format!(
+                    "({:.1}KB",
+                    (3 * output.chars().count()) as f64 / 1024.0
+                )),
+                "{want}"
+            );
+        }
+
+        #[test]
+        fn suppressed_error_prints_no_content() {
+            // T13 (B13): a batch-suppressed error result prints no content at all.
+            use chela_kernel::TurnObserver;
+            let (renderer, mut observer) = recording_observer();
+            let ghp = format!("ghp_{}", "H".repeat(36));
+            for i in 0..5 {
+                let id = format!("t{i}");
+                observer.on_tool_call(&id, "bash", &format!(r#"{{"command":"cat f{i}"}}"#));
+                observer.on_tool_result(&id, &format!("fail {ghp}"), true);
+            }
+            observer.on_tool_call("z", "read_file", r#"{"path":"x"}"#);
+            let shown = renderer.lock().unwrap().recorded_lines().join("\n");
+            assert!(!shown.contains("ghp_"), "{shown}");
+            assert!(!shown.contains(&"H".repeat(4)), "{shown}");
         }
 
         #[test]

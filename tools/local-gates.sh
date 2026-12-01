@@ -84,7 +84,8 @@
 #     script kills what is left in each step's process group after the last step, before it
 #     exits. A process that left the group (setsid, a daemon) is not reached.
 #
-# Anything else the workflow asks for that cannot be honoured is refused: a step or job `if:`,
+# Anything else the workflow asks for that cannot be honoured is refused: a step `if:` or a
+# job `if:` other than the literal CI draft guard,
 # `continue-on-error`, `defaults:`, `container:`/`services:`/`strategy:`/`needs:`, a shell
 # other than bash or sh, a non-string scalar where the runner reads a string (YAML turns
 # `true` into "True"), `${{ }}` in `run:` or `working-directory:`, a working directory that
@@ -326,7 +327,11 @@ def refusals(doc, job, steps, run_steps, skipped):
     found = []
     if "defaults" in doc:
         found.append("workflow `defaults:` is not supported")
-    for key in sorted(map(str, set(job) - JOB_KEYS)):
+    allowed_job_keys = JOB_KEYS
+    # A local run is never a draft pull_request event. Do not evaluate arbitrary expressions.
+    if job.get("if") == "github.event_name != 'pull_request' || github.event.pull_request.draft == false":
+        allowed_job_keys = JOB_KEYS | {"if"}
+    for key in sorted(map(str, set(job) - allowed_job_keys)):
         found.append(f"job key {key!r} is not supported")
     timeout = job.get("timeout-minutes")
     if timeout is not None and (isinstance(timeout, bool)

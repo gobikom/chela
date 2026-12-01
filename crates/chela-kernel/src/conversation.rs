@@ -1786,6 +1786,9 @@ fn run_verify_command(
     use std::process::Command;
     use std::time::{Duration, Instant};
 
+    // chela#1126: the group is registered below with `chela_policy::process_registry` (the
+    // tracker `chela_providers::process_group` re-exports), so a forced exit reaches it
+    // as well as its own 120 s deadline and the cancellation token.
     let mut cmd = Command::new("bash");
     cmd.arg("-c")
         .arg(command)
@@ -1803,6 +1806,23 @@ fn run_verify_command(
                 return_code: Some(-1),
                 timed_out: false,
                 cancelled: false,
+                notes: String::new(),
+            };
+        }
+    };
+    // Refused only once shutdown has begun: the group is killed by the registration. That
+    // is reported as `cancelled`, so the caller stops at the first refused command like it
+    // does for an interrupt. The registration is dropped as soon as the leader is reaped
+    // (`group` below), so a sweep cannot hit a recycled pgid while the pipes are collected.
+    let group = match chela_policy::process_registry::track_std_child(&mut child) {
+        Ok(group) => std::cell::Cell::new(Some(group)),
+        Err(e) => {
+            return VerifyCommandResult {
+                stdout: String::new(),
+                stderr: e.to_string(),
+                return_code: Some(-1),
+                timed_out: false,
+                cancelled: true,
                 notes: String::new(),
             };
         }
@@ -1837,6 +1857,7 @@ fn run_verify_command(
         }
         let _ = child.kill();
         let reaped = reap_bounded(child, VERIFY_REAP_GRACE);
+        drop(group.take());
         let stdout = collect_drain(&stdout_rx, VERIFY_DRAIN_BOUND, &stdout_drain);
         let stderr = collect_drain(&stderr_rx, VERIFY_DRAIN_BOUND, &stderr_drain);
         let notes = teardown_notes([&stdout_drain.status, &stderr_drain.status], reaped);
@@ -1846,6 +1867,7 @@ fn run_verify_command(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                drop(group.take());
                 let stdout = collect_drain(&stdout_rx, VERIFY_DRAIN_BOUND, &stdout_drain);
                 let stderr = collect_drain(&stderr_rx, VERIFY_DRAIN_BOUND, &stderr_drain);
                 let return_code = if status.success() {
@@ -2279,9 +2301,20 @@ pub trait TurnObserver {
     /// `is_error` tool_result the model receives. This is the operator/stream
     /// signal; the tool_result is the model-facing one — both fire on a denial.
     fn on_policy_block(&mut self, _policy_id: &str, _reason: &str) {}
-    /// chela#957: a non-fatal provider diagnostic from this response. The
-    /// provider also wrote it to stderr best-effort, so the default is a no-op.
-    fn on_provider_warning(&mut self, _message: &str) {}
+    /// chela#957: a non-fatal provider diagnostic from this response. Since chela#1000
+    /// the provider writes nothing itself, so an observer that does not override this
+    /// would drop it: the default is the stderr fallback (credential shapes redacted, control
+    /// bytes stripped), chela#1126. It is the right behaviour for [`NoopObserver`] and for an
+    /// embedded host with no observer of its own. An observer composed with another that
+    /// already reports warnings must override this with a no-op, or the warning prints
+    /// twice and, with no known-value redactor here, a secret that is not pattern-shaped
+    /// would reach stderr unredacted.
+    fn on_provider_warning(&mut self, message: &str) {
+        let _lost = crate::compact::write_warning_best_effort(
+            &mut std::io::stderr(),
+            &crate::compact::provider_warning_stderr_line(message),
+        );
+    }
     /// chela#651 P1b: a tier `Ask` is about to be put to the human.
     fn on_approval_request(&mut self, _request: &ApprovalRequest) {}
     /// chela#286: every tool-call policy outcome (allow AND deny) for audit.
@@ -5933,12 +5966,8 @@ where
                 } else {
                     vec![ContentBlock::Text { text: full_text }]
                 };
-                if !outcome.provider_finished {
-                    eprintln!(
-                        "[run_turn] warning: subprocess stream ended without \
-                         provider_finished — response may be truncated"
-                    );
-                }
+                // chela#1126: a truncated stream's warning is an in-band `ProviderWarning`
+                // event (agent_sdk), already delivered by the loop above for both branches.
 
                 let assistant_message = ConversationMessage::assistant(blocks);
                 self.session.push(assistant_message.clone());
@@ -8230,6 +8259,59 @@ mod tests {
         );
     }
 
+    /// chela#1126 (B37): an unfinished agent/ stream's in-band warning reaches the observer
+    /// exactly once, with or without a subprocess tool call (no second, kernel-side line).
+    #[test]
+    fn unfinished_subprocess_stream_warns_the_observer_exactly_once() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Warnings(Rc<RefCell<Vec<String>>>);
+        impl super::TurnObserver for Warnings {
+            fn on_provider_warning(&mut self, message: &str) {
+                self.0.borrow_mut().push(message.to_string());
+            }
+        }
+        struct Unfinished(bool);
+        impl ApiClient for Unfinished {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                let mut events = vec![AssistantEvent::TextDelta("partial".to_string())];
+                if self.0 {
+                    events.push(AssistantEvent::SubprocessToolCall {
+                        name: "set_task_goal".to_string(),
+                        input: r#"{"goal":"g","acceptance_criteria":[]}"#.to_string(),
+                    });
+                }
+                events.push(AssistantEvent::ProviderWarning(
+                    "claude exited without result event".to_string(),
+                ));
+                events.push(AssistantEvent::MessageStop);
+                Ok(StreamOutcome {
+                    events,
+                    provider_finished: false,
+                })
+            }
+        }
+        for with_tool in [false, true] {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                Unfinished(with_tool),
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_observer(Box::new(Warnings(seen.clone())));
+            let _ = runtime.run_turn("go");
+            assert_eq!(
+                seen.borrow().len(),
+                1,
+                "with_tool={with_tool}: {:?}",
+                seen.borrow()
+            );
+        }
+    }
+
     /// chela#957: an in-band provider warning reaches the observer, in order,
     /// and never becomes message content.
     #[test]
@@ -9066,6 +9148,43 @@ mod tests {
         );
     }
 
+    /// chela#1126: a verify command's process group is registered with the forced-exit
+    /// sweep while it runs, and unregistered once it has finished.
+    #[test]
+    fn a_verify_command_group_is_tracked_while_it_runs() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "chela-1126-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        // bash is its own group leader (`process_group(0)`), so `$$` is the pgid.
+        let command = format!("echo $$ > '{}'; sleep 2; true", pid_file.display());
+        let runner = std::thread::spawn(move || super::run_verify_command(&command, None));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pgid = loop {
+            if let Some(pgid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+            {
+                break pgid;
+            }
+            assert!(std::time::Instant::now() < deadline, "no pid written");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(
+            chela_policy::process_registry::is_tracked_for_tests(pgid),
+            "the verify command's group is registered while it runs"
+        );
+        runner.join().expect("runner");
+        assert!(
+            !chela_policy::process_registry::is_tracked_for_tests(pgid),
+            "and unregistered when it finishes"
+        );
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
     /// chela#675: a kernel verification subprocess is bound by the interrupt —
     /// the token cancels it, its process group is torn down (SIGTERM → grace
     /// → SIGKILL, so background children of the command die too), the wait
@@ -9139,12 +9258,13 @@ mod tests {
     /// the group is killed. The drain must be bounded or the turn hangs
     /// forever — the collector abandons the pipe at VERIFY_DRAIN_BOUND and
     /// the partial output says so.
-    // Linux-only (chela#1008): needs util-linux `setsid` and /proc.
-    #[cfg(target_os = "linux")]
+    // chela#1010: off Linux the escapee is a job-control background job (`set -m`: its
+    // own process group, as `setsid -f` gives on Linux) and the scan reads `ps`.
     #[test]
     fn a_setsid_escapee_holding_the_pipe_cannot_hang_the_cancel() {
         use std::time::{Duration, Instant};
 
+        #[cfg(target_os = "linux")]
         fn survivor_pids(marker: &str) -> Vec<i32> {
             std::fs::read_dir("/proc")
                 .expect("/proc")
@@ -9160,6 +9280,23 @@ mod tests {
                 .map(|(pid, _)| pid)
                 .collect()
         }
+        #[cfg(not(target_os = "linux"))]
+        fn survivor_pids(marker: &str) -> Vec<i32> {
+            let out = std::process::Command::new("ps")
+                .args(["-A", "-o", "pid=,stat=,command="])
+                .output()
+                .expect("ps");
+            assert!(out.status.success(), "ps failed: {out:?}");
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|line| line.contains(marker))
+                .filter_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let pid: i32 = fields.next()?.parse().ok()?;
+                    (!fields.next()?.starts_with('Z')).then_some(pid)
+                })
+                .collect()
+        }
         fn kill_survivors(marker: &str) {
             for pid in survivor_pids(marker) {
                 // SAFETY: killing a sleep spawned by this very test.
@@ -9171,7 +9308,11 @@ mod tests {
         // `setsid -f` forks into a new session (outside the command's process
         // group, so the group SIGKILL misses it) while keeping stdout/stderr
         // pointing at the pipes. The `exec` marker sleep is the killed leader.
-        let command = "setsid -f sleep 2987651; exec sleep 2987652";
+        let command = if cfg!(target_os = "linux") {
+            "setsid -f sleep 2987651; exec sleep 2987652"
+        } else {
+            "set -m; sleep 2987651 & exec sleep 2987652"
+        };
 
         let token = crate::interrupt::CancellationToken::new();
         let canceler = token.clone();
@@ -17329,12 +17470,13 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         /// round-2 fix computed the notes but the cancelled/timed-out
         /// consumer arms dropped them, so a stop that abandoned a drain on
         /// an escapee-held pipe looked like a plain "interrupted" that took.
-        // Linux-only (chela#1008): needs util-linux `setsid` and /proc.
-        #[cfg(target_os = "linux")]
+        // chela#1010: off Linux the escapee is a job-control background job (`set -m`: its
+        // own process group, as `setsid -f` gives on Linux) and the scan reads `ps`.
         #[test]
         fn a_cancelled_verify_gate_failure_carries_the_honesty_notes() {
             use std::time::{Duration, Instant};
 
+            #[cfg(target_os = "linux")]
             fn survivor_pids(marker: &str) -> Vec<i32> {
                 std::fs::read_dir("/proc")
                     .expect("/proc")
@@ -17348,6 +17490,23 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     })
                     .filter(|(_, cmdline)| cmdline.replace('\0', " ").contains(marker))
                     .map(|(pid, _)| pid)
+                    .collect()
+            }
+            #[cfg(not(target_os = "linux"))]
+            fn survivor_pids(marker: &str) -> Vec<i32> {
+                let out = std::process::Command::new("ps")
+                    .args(["-A", "-o", "pid=,stat=,command="])
+                    .output()
+                    .expect("ps");
+                assert!(out.status.success(), "ps failed: {out:?}");
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter(|line| line.contains(marker))
+                    .filter_map(|line| {
+                        let mut fields = line.split_whitespace();
+                        let pid: i32 = fields.next()?.parse().ok()?;
+                        (!fields.next()?.starts_with('Z')).then_some(pid)
+                    })
                     .collect()
             }
             fn kill_survivors(marker: &str) {
@@ -17368,7 +17527,12 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             )
             .with_verify_config(VerifyConfig {
                 verify_before_done: true,
-                verify_commands: vec!["setsid -f sleep 3187651; exec sleep 3187652".to_string()],
+                verify_commands: vec![if cfg!(target_os = "linux") {
+                    "setsid -f sleep 3187651; exec sleep 3187652"
+                } else {
+                    "set -m; sleep 3187651 & exec sleep 3187652"
+                }
+                .to_string()],
                 verify_require_all_acs: false,
                 max_verify_attempts: 5,
                 test_after_edit: None,
@@ -17574,12 +17738,13 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         /// pipe) still discloses the caveat — the gate passes, and the done
         /// tool_result carries "[verify passed with caveats]" instead of a
         /// bare success that would hide the partial output.
-        // Linux-only (chela#1008): needs util-linux `setsid` and /proc.
-        #[cfg(target_os = "linux")]
+        // chela#1010: off Linux the escapee is a job-control background job (`set -m`: its
+        // own process group, as `setsid -f` gives on Linux) and the scan reads `ps`.
         #[test]
         fn a_passing_verify_gate_with_drain_notes_carries_the_caveat() {
             use std::time::{Duration, Instant};
 
+            #[cfg(target_os = "linux")]
             fn survivor_pids(marker: &str) -> Vec<i32> {
                 std::fs::read_dir("/proc")
                     .expect("/proc")
@@ -17593,6 +17758,23 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     })
                     .filter(|(_, cmdline)| cmdline.replace('\0', " ").contains(marker))
                     .map(|(pid, _)| pid)
+                    .collect()
+            }
+            #[cfg(not(target_os = "linux"))]
+            fn survivor_pids(marker: &str) -> Vec<i32> {
+                let out = std::process::Command::new("ps")
+                    .args(["-A", "-o", "pid=,stat=,command="])
+                    .output()
+                    .expect("ps");
+                assert!(out.status.success(), "ps failed: {out:?}");
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter(|line| line.contains(marker))
+                    .filter_map(|line| {
+                        let mut fields = line.split_whitespace();
+                        let pid: i32 = fields.next()?.parse().ok()?;
+                        (!fields.next()?.starts_with('Z')).then_some(pid)
+                    })
                     .collect()
             }
             fn kill_survivors(marker: &str) {
@@ -17613,7 +17795,12 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             )
             .with_verify_config(VerifyConfig {
                 verify_before_done: true,
-                verify_commands: vec!["setsid -f sleep 3187653; echo hi".to_string()],
+                verify_commands: vec![if cfg!(target_os = "linux") {
+                    "setsid -f sleep 3187653; echo hi"
+                } else {
+                    "set -m; sleep 3187653 & echo hi"
+                }
+                .to_string()],
                 verify_require_all_acs: false,
                 max_verify_attempts: 5,
                 test_after_edit: None,

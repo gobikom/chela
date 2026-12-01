@@ -48,7 +48,8 @@ GUARDED_FILES=(
   ci/test-workflow-ref-write-gate.sh
   scripts/ci-integrity-guard.sh
   ci/test-ci-integrity-guard.sh
-  .github/workflows/ci-integrity-guard.yml
+  ci/test-guard-workflow.sh
+  .github/workflows/gate-rules-guard.yml
 )
 is_guarded_file() {
   local g
