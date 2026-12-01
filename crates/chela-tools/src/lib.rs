@@ -4426,6 +4426,14 @@ impl ApiClient for ChatGptCodexRuntimeClient {
     }
 
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+        self.stream_live(request, &mut chela_kernel::NoLiveSink)
+    }
+
+    fn stream_live(
+        &mut self,
+        request: ApiRequest,
+        sink: &mut dyn chela_kernel::LiveSink,
+    ) -> Result<StreamOutcome, RuntimeError> {
         let responses_request = self.build_request(&request);
 
         // chela#1120: a failed stream has no events to carry the credential warnings, so
@@ -4435,7 +4443,7 @@ impl ApiClient for ChatGptCodexRuntimeClient {
         let streamed = block_on_counted(
             &self.runtime,
             &mut self.failed_calls,
-            self.client.stream(&responses_request),
+            self.client.stream_with(&responses_request, sink),
         )
         .inspect_err(flush)?;
         let (mut events, provider_finished) = count_failed_call(&mut self.failed_calls, streamed)

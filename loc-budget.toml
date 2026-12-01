@@ -348,7 +348,9 @@
 # 11610 -> 11625 (B38 fix round 1 chela#1132, loc_bump, 2026-11-26): exact +15, write_warning_best_effort returns the loss and spares a broken pipe; test reset hook. Measured 11610 at the previous head 11d7e56, 11625 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11625 -> 11644 (B40 chela#1129, loc_bump, 2026-11-26): exact +19, ApprovalRequest gains action_redacted/reason_redacted and with_redactor. Measured 11625 at base f6dc401, 11644 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11644 -> 11646 (B40 fix round 1 chela#1129, loc_bump, 2026-11-26): exact +2, doc comments on the shape-only redacted fields. Measured 11644 at the previous head 6023b99, 11646 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 11646
+# 11646 -> 11677 (chela#1192 K1 PR-B, loc_bump, 2026-12-01): exact +31, ApiClient::stream_live + Box forwarder, TurnObserver::on_text_delta/on_text_stream_end, the live call in run_turn. Measured 11646 at origin/main 85a0b02, 11677 at this head via scripts/loc-gate.sh. No cap lowered.
+# 11691 -> 11718 (chela#1192 K1 PR-B2, loc_bump, 2026-12-01): exact +27, LiveSink/NoLiveSink/ObserverSink, on_text_discard/on_text_block_end, discard on failed validation. Measured 11718 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 11718
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -651,7 +653,8 @@ chela-kernel = 11646
 # 15145 -> 15149 (B37 chela#1126, loc_bump, 2026-11-26): exact +4, the OpenAI client's truncation warning is in-band (warn_if_unfinished_after). Measured 15145 at base 13cc8b0, 15149 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 15149 -> 15163 (B40 chela#1120, loc_bump, 2026-11-26): exact +14, the codex runtime client prepends queued credential warnings to its stream as in-band ProviderWarning events. Measured 15149 at base f6dc401, 15163 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 15163 -> 15169 (B40 fix round 1 chela#1120, loc_bump, 2026-11-26): exact +6, a failed codex stream flushes queued credential warnings to stderr. Measured 15163 at the previous head 6023b99, 15169 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 15169
+# 15169 -> 15176 (chela#1192 K1 PR-B, loc_bump, 2026-12-01): exact +7, ChatGptCodex stream_live override. Measured 15169 at origin/main 85a0b02, 15176 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 15176
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -809,7 +812,9 @@ chela-tools = 15169
 # 9728 -> 9738 (B30 chela#1075, loc_bump): exact +10, a stream error event whose code is empty or prints as nothing is labelled with the event type. Measured +10 against base e31a58c (9526 -> 9536), summed onto B19 main 9728 at the merge. No cap lowered.
 # 9738 -> 9761 (B40 chela#1120, loc_bump, 2026-11-26): exact +103 (cap had 80 free): device-poll 5xx run (+17), per-profile lock for compare-and-clear/save (+53), warn-once queue and stderr fallback (+33). Measured 9658 at base f6dc401, 9761 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 9761 -> 9857 (B40 fix round 1 chela#1120, loc_bump, 2026-11-26): exact +96, lock ownership token, 0600, atomic stale takeover, fail-open trace and the locked login save (+78), suppressed-count queue and stderr flush (+14), 5xx exhaustion through codex_status_error and run reset (+5). Measured 9761 at the previous head 6023b99, 9857 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-providers = 9857
+# 9857 -> 9887 (chela#1192 K1 PR-B, loc_bump, 2026-12-01): exact +30, ResponsesApiClient::stream_with (live text sink) and FallbackApiClient::stream_live. Measured 9857 at origin/main 85a0b02, 9887 at this head via scripts/loc-gate.sh. No cap lowered.
+# 9887 -> 9931 (chela#1192 K1 PR-B2, loc_bump, 2026-12-01): exact +44, LiveSink replaces live_discarded: Tracking wrapper, text-block boundary in stream_with. Measured 9931 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-providers = 9931
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -873,7 +878,8 @@ chela-providers = 9857
 # 4674 -> 4683 (B6b chela#894/#965/#705, loc_bump): exact +9, hardened git refuses every transport (protocol.allow never, an empty GIT_ALLOW_PROTOCOL) and lazy fetch. Measured 4674 at base 369c200, 4683 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 4683 -> 4704 (B11 chela#1012/#1014/#1017, loc_bump): exact +21, SecretRedactor::redact_for_display: known-value and credential-shape spans found on the original text and merged (the patterns themselves live in chela-transport's scrub). Measured 4683 at base 7ae9989, 4704 at head after B11 fix round 2, via scripts/loc-gate.sh (base and head both measured). No cap lowered.
 # 4704 -> 4737 (B30 chela#1075 + fix round 1, loc_bump): exact +33, a known value inside an existing redaction marker is skipped, so a value containing REDACTED does not nest (marker_ranges). Fix round 1 (C1): a marker counts only when its label is one this redactor emits, and a known value is skipped only when it lies entirely inside one (marker_ranges, is_pattern_label). Measured 4704 at base e31a58c, 4737 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-context = 4737
+# 4737 -> 4834 (chela#1192 K1 PR-B, loc_bump, 2026-12-01): exact +97, StreamingRedactor (line-granular live display redaction). Measured 4737 at origin/main 85a0b02, 4834 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-context = 4842
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1036,7 +1042,8 @@ chela-policy = 2780
 # 5571 -> 5610 (B21 fix round 1 chela#1075, loc_bump): exact +39, the auth-header value bounded to a scheme word and one token, and the marker skip. Measured 5571 at fd71b97, 5610 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 5610 -> 5620 (B21 fix round 2 chela#1075, loc_bump): exact +10, an unquoted header token also ends at a shell metacharacter. Measured 5610 at ff6f8e0, 5620 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 5620 -> 5674 (B30 chela#1075 + fix round 1, loc_bump): exact +54, a bare status word after an auth-header name stays readable (is_benign_header_value), and sanitize_one_line keeps Arabic number signs and well-formed emoji tag sequences (emoji_tag_len). Fix round 1: only the England, Scotland and Wales tag payloads are kept, with an 8-character lookahead (emoji_tag_len), and scrub exposes is_pattern_label. Measured 5620 at base e31a58c, 5674 at this head, via scripts/loc-gate.sh. No cap lowered.
-chela-transport = 5674
+# 5674 -> 5680 (chela#1192 K1 PR-B, loc_bump, 2026-12-01): exact +6, Event::MessageDelta. Measured 5674 at origin/main 85a0b02, 5680 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-transport = 5685
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -1498,7 +1505,10 @@ chela-tui = 4500
 # 11149 -> 11151 (B40 chela#1120, loc_bump, 2026-11-26): exact +2, the login command flushes queued credential warnings to stderr. Measured 11149 at base f6dc401, 11151 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11151 -> 11162 (B40 fix round 1 chela#1120, loc_bump, 2026-11-26): exact +11, main flushes pending credential warnings at exit, the login failure path and the locked login save, and the framed child flushes before its exit. Measured 11151 at the previous head 6023b99, 11162 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 11162 -> 11220 (chela#1192 K3 #1196, loc_bump, 2026-12-01): exact +58, the default require_approval tier for command tools under --approval-channel (approval_default_for_commands, policy_base_chain layer) and the bash_unavailable startup notice. Measured 11162 at origin/main d9057b2, 11220 at this head via scripts/loc-gate.sh. No cap lowered.
-chela = 11220
+# 11220 -> 11269 (chela#1192 K1 PR-B, loc_bump, 2026-12-01): exact +49, --include-partial-messages, StreamObserver/CompositeObserver delta hooks. Measured 11220 at origin/main 85a0b02, 11269 at this head via scripts/loc-gate.sh. No cap lowered.
+# 11273 -> 11300 (chela#1192 K1 PR-B2, loc_bump, 2026-12-01): exact +27, on_text_discard/on_text_block_end forwarding and the shared retract.
+# 11300 -> 11308 (chela#1192 K1 PR-B2 R1 fix, loc_bump, 2026-12-01): exact +8, the call-scoped wire_emitted flag so a retraction after finish() still resets. Measured 11308 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 11308
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1817,7 +1827,10 @@ chela = 11220
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 67371
+max = 67728
+# 67642 -> 67719 (chela#1192 K1 PR-B2, loc_bump, 2026-12-01): exact +77 over the prior cap, the live sink replaces the client flag (kernel +27, providers +23, chela +27). Measured 67719 at this head via scripts/loc-gate.sh. No cap lowered.
+# 67719 -> 67728 (chela#1192 K1 PR-B2 R1 fix, loc_bump, 2026-12-01): exact +9, chela +8 (wire_emitted) and the rest rounding of the same change. Measured 67728 at this head via scripts/loc-gate.sh. No cap lowered.
+# 67371 -> 67591 (chela#1192 K1 PR-B, loc_bump, 2026-12-01): exact +220, the six crates raised above (+97 context, +31 kernel, +30 providers, +7 tools, +6 transport, +49 chela). Measured 67591 at this head via scripts/loc-gate.sh. No cap lowered.
 # 67313 -> 67371 (chela#1192 K3 #1196, loc_bump, 2026-12-01): exact +58, all chela (11162 -> 11220, under the total cap). Measured 67371 at this head via scripts/loc-gate.sh. No cap lowered.
 # 67172 -> 67313 (chela#1091 masked edit seed, loc_bump, merged with main dbb37f6): exact +141, all chela-tui (3038 -> 3179, under its own cap 4500). Measured 67313 at this head via scripts/loc-gate.sh. No cap lowered.
 # 67057 -> 67172 (B40 fix round 1 chela#1120, #1129, loc_bump, 2026-11-26): exactly kernel +2, providers +96, tools +6 and chela +11. Measured 67057 at the previous head 6023b99, 67172 at this head, via scripts/loc-gate.sh. No cap lowered.

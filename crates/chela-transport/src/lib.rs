@@ -131,6 +131,15 @@ pub enum Event {
     Message {
         text: String,
     },
+    /// chela#1192 K1: a redacted live preview of assistant text, emitted only under
+    /// `--include-partial-messages`. Never authoritative: the full `message` follows.
+    MessageDelta {
+        text: String,
+    },
+    /// chela#1192 K1: every `message_delta` emitted since the last `message` (or reset) is
+    /// void: the provider call that produced it failed or was retried, so no `message`
+    /// will carry that text. Emitted only after at least one `message_delta`.
+    MessageDeltaReset {},
     Heartbeat {
         /// Unix seconds (wall-clock), renamed from `ts` to avoid collision with the
         /// envelope's `ts` field (ISO 8601 string). Semantically accurate: this IS
@@ -586,6 +595,8 @@ impl Event {
             Self::PolicyEvaluated { .. } => "policy_evaluated",
             Self::PolicyOverride { .. } => "policy_override",
             Self::Message { .. } => "message",
+            Self::MessageDelta { .. } => "message_delta",
+            Self::MessageDeltaReset { .. } => "message_delta_reset",
             Self::Heartbeat { .. } => "heartbeat",
             Self::TurnEnd { .. } => "turn_end",
             Self::ProviderUsage { .. } => "provider_usage",

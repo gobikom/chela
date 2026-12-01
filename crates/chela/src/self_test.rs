@@ -222,6 +222,7 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
         session_dir: None,
         detach: false,
         approval_channel: false,
+        include_partial_messages: false,
     }) {
         Ok(b) => b,
         Err(code) => {

@@ -93,8 +93,56 @@ pub struct StreamOutcome {
     pub provider_finished: bool,
 }
 
+/// chela#1192 K1: where one `stream_live` call's live text goes. Scoped to the call: a retry
+/// loop calls [`Self::discard`] before it re-streams an attempt that handed text out, so the
+/// consumer retracts that preview. `stream()` uses [`NoLiveSink`], so it cannot affect a sink.
+pub trait LiveSink {
+    /// A raw assistant text delta of the current attempt.
+    fn delta(&mut self, text: &str);
+    /// The current attempt, which already handed out text, is abandoned and will be re-streamed.
+    fn discard(&mut self);
+    /// One text block ended (a tool call follows); the next delta starts a new block.
+    fn boundary(&mut self) {}
+}
+
+/// A [`LiveSink`] that drops everything (non-live callers, e.g. compaction).
+pub struct NoLiveSink;
+
+impl LiveSink for NoLiveSink {
+    fn delta(&mut self, _text: &str) {}
+    fn discard(&mut self) {}
+}
+
+/// Routes a live call into the turn observer.
+struct ObserverSink<'a>(&'a mut dyn TurnObserver);
+
+impl LiveSink for ObserverSink<'_> {
+    fn delta(&mut self, text: &str) {
+        self.0.on_text_delta(text);
+    }
+    fn discard(&mut self) {
+        self.0.on_text_discard();
+    }
+    fn boundary(&mut self) {
+        self.0.on_text_block_end();
+    }
+}
+
 pub trait ApiClient {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError>;
+
+    /// chela#1192 K1: like [`Self::stream`], and also hands each assistant text delta to
+    /// `sink` as it arrives. The returned events are unchanged (still every `TextDelta`), so
+    /// the final message is built exactly as before. Default: no live text, so the call is
+    /// `stream` and `sink` is never called. A wrapper MUST forward this method. The sink is
+    /// scoped to this call: no client keeps state about live text past its return.
+    fn stream_live(
+        &mut self,
+        request: ApiRequest,
+        _sink: &mut dyn LiveSink,
+    ) -> Result<StreamOutcome, RuntimeError> {
+        self.stream(request)
+    }
 
     /// Pass the current structured task state to clients that dispatch tools
     /// through their own bridge (agent/subprocess mode). Direct API clients
@@ -254,6 +302,14 @@ impl ApiClient for Box<dyn ApiClient> {
         (**self).stream(request)
     }
 
+    fn stream_live(
+        &mut self,
+        request: ApiRequest,
+        sink: &mut dyn LiveSink,
+    ) -> Result<StreamOutcome, RuntimeError> {
+        (**self).stream_live(request, sink)
+    }
+
     fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
         (**self).reset_conversation()
     }
@@ -394,6 +450,18 @@ mod box_dyn_api_client_forwarding_tests {
     impl ApiClient for SentinelClient {
         fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             unimplemented!("not exercised by this forwarding guard")
+        }
+
+        fn stream_live(
+            &mut self,
+            _request: ApiRequest,
+            sink: &mut dyn LiveSink,
+        ) -> Result<StreamOutcome, RuntimeError> {
+            sink.delta("sentinel-live");
+            Ok(StreamOutcome {
+                events: Vec::new(),
+                provider_finished: true,
+            })
         }
 
         fn set_task_state_context(&mut self, _task_state: Option<TaskState>) {
@@ -634,6 +702,29 @@ mod box_dyn_api_client_forwarding_tests {
             boxed.take_failed_calls().len(),
             1,
             "take_failed_calls must forward, or a boxed client's failed calls go uncounted"
+        );
+        struct Collect<'a>(&'a mut Vec<String>);
+        impl LiveSink for Collect<'_> {
+            fn delta(&mut self, text: &str) {
+                self.0.push(text.to_string());
+            }
+            fn discard(&mut self) {}
+        }
+        let mut live = Vec::new();
+        boxed
+            .stream_live(
+                ApiRequest {
+                    system_prompt: Vec::new(),
+                    task_state: None,
+                    messages: Vec::new(),
+                },
+                &mut Collect(&mut live),
+            )
+            .unwrap();
+        assert_eq!(
+            live,
+            ["sentinel-live"],
+            "stream_live must forward to the boxed client, not fall back to stream()"
         );
     }
 }
@@ -2285,6 +2376,21 @@ impl Default for AutoSkillTrigger {
 pub trait TurnObserver {
     fn on_turn_start(&mut self, _turn: u32) {}
     fn on_assistant_text(&mut self, _text: &str) {}
+    /// chela#1192 K1: a raw assistant text delta, live from the provider stream, before the
+    /// response is complete. A preview only: [`Self::on_assistant_text`] stays authoritative.
+    fn on_text_delta(&mut self, _delta: &str) {}
+    /// chela#1192 K1: the live text stream of one provider call ended: `completed` when the
+    /// stream returned a response whose text is what was streamed (its `on_assistant_text`
+    /// calls follow), `false` when it failed, was interrupted, or was dropped, so buffered deltas are to be discarded and, if any were
+    /// already emitted, retracted. One stream spans the whole call: text on both sides of a
+    /// tool call is one stream, while `on_assistant_text` runs once per text block.
+    fn on_text_stream_end(&mut self, _completed: bool) {}
+    /// chela#1192 K1: the attempt that produced the live text so far was abandoned (a retry or
+    /// fallback re-streams, or the response failed validation): retract any emitted preview.
+    fn on_text_discard(&mut self) {}
+    /// chela#1192 K1: one text block ended inside a live call (a tool call follows): release
+    /// what the block still holds, so the next block is redacted on its own, as its `message` is.
+    fn on_text_block_end(&mut self) {}
     fn on_tool_call(&mut self, _id: &str, _name: &str, _input: &str) {}
     fn on_tool_result(&mut self, _id: &str, _output: &str, _is_error: bool) {}
     /// A tool call was denied by the active [`PolicyEngine`], alongside the
@@ -5430,7 +5536,12 @@ where
             // response lands — by then the assistant message may already be pushed.
             let request_estimate = crate::compact::estimate_session_tokens(&self.session);
             let iter_model_t0 = Instant::now();
-            let streamed = self.api_client.stream(request);
+            // chela#1192 K1: `observer` and `api_client` are disjoint fields, so the live sink
+            // borrows only the observer while the client streams.
+            let streamed = self
+                .api_client
+                .stream_live(request, &mut ObserverSink(&mut *self.observer));
+            self.observer.on_text_stream_end(streamed.is_ok());
             self.report_failed_calls(u32::try_from(iterations).ok(), false);
             let outcome = match streamed {
                 Ok(outcome) => outcome,
@@ -5625,6 +5736,9 @@ where
             let iteration = u32::try_from(iterations).ok();
             let (assistant_message, usage, cost_tail) = build_assistant_message(outcome.events)
                 .inspect_err(|_| {
+                    // The stream ended `completed`, but the response is unusable and there
+                    // will be no `message`: retract what was previewed (chela#1192 K1).
+                    self.observer.on_text_discard();
                     self.report_calls(iteration, false, reported, tail, calls.clone())
                 })?;
             self.report_calls(iteration, false, usage, cost_tail, calls);
@@ -7891,6 +8005,86 @@ mod tests {
                 seen.borrow()
             );
         }
+    }
+
+    /// chela#1192 K1: a client's live deltas reach `on_text_delta` BEFORE `on_assistant_text`,
+    /// `on_text_stream_end(true)` closes the stream ahead of the block loop, a client without a
+    /// live sink (default `stream_live`) emits no deltas, and a failed call ends with `false`.
+    #[test]
+    fn live_text_deltas_reach_the_observer_before_the_message() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Log(Rc<RefCell<Vec<String>>>);
+        impl super::TurnObserver for Log {
+            fn on_text_delta(&mut self, delta: &str) {
+                self.0.borrow_mut().push(format!("delta:{delta}"));
+            }
+            fn on_text_stream_end(&mut self, completed: bool) {
+                self.0.borrow_mut().push(format!("end:{completed}"));
+            }
+            fn on_text_discard(&mut self) {
+                self.0.borrow_mut().push("discard".to_string());
+            }
+            fn on_assistant_text(&mut self, text: &str) {
+                self.0.borrow_mut().push(format!("text:{text}"));
+            }
+        }
+        struct Live(bool, bool, bool);
+        impl ApiClient for Live {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.stream_live(_request, &mut super::NoLiveSink)
+            }
+            fn stream_live(
+                &mut self,
+                _request: ApiRequest,
+                sink: &mut dyn super::LiveSink,
+            ) -> Result<StreamOutcome, RuntimeError> {
+                if self.1 {
+                    sink.delta("par");
+                    return Err(RuntimeError::new("boom"));
+                }
+                if self.2 {
+                    // chela#1192: a stream that completes but is no usable response.
+                    sink.delta("Hel");
+                    return Ok(finished(vec![AssistantEvent::TextDelta("Hel".to_string())]));
+                }
+                if self.0 {
+                    sink.delta("Hel");
+                    sink.delta("lo");
+                }
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("Hel".to_string()),
+                    AssistantEvent::TextDelta("lo".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        let run = |client: Live| {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                client,
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_observer(Box::new(Log(seen.clone())));
+            let _ = runtime.run_turn("go");
+            let out = seen.borrow().clone();
+            out
+        };
+        assert_eq!(
+            run(Live(true, false, false)),
+            ["delta:Hel", "delta:lo", "end:true", "text:Hello"]
+        );
+        assert_eq!(run(Live(false, false, false)), ["end:true", "text:Hello"]);
+        assert_eq!(run(Live(false, true, false)), ["delta:par", "end:false"]);
+        assert_eq!(
+            run(Live(false, false, true)),
+            ["delta:Hel", "end:true", "discard"],
+            "a completed stream whose response fails validation retracts its preview"
+        );
     }
 
     /// chela#957: an in-band provider warning reaches the observer, in order,

@@ -119,6 +119,9 @@ OPTIONS:
                           the session closed (exit 10).
         --detach              With --session-dir: self-daemonise after the auth_init
                           handshake; prints a detached+pid JSON line once ready.
+        --include-partial-messages  Also emit message_delta events (live text previews)
+                          before each message; `message` stays the authoritative
+                          full text. Off by default: the wire is unchanged.
         --approval-channel    With --input-format stream-json: a human answers on this
                           authenticated channel (user_shell, plan_decision and
                           approval_answer frames are refused without it). The kernel
@@ -605,6 +608,8 @@ struct CommonOptions {
     /// chela#651 P1b: `--approval-channel` — a human answers on the framed,
     /// authenticated channel. Requires framed input; hardened at startup.
     approval_channel: bool,
+    /// chela#1192 K1: `--include-partial-messages` — emit `message_delta` previews.
+    include_partial_messages: bool,
 }
 
 /// chela#651 P1a: input framing choice. Only `StreamJson` exists today; the
@@ -809,6 +814,7 @@ impl Cli {
         let mut session_dir: Option<std::path::PathBuf> = None;
         let mut detach = false;
         let mut approval_channel = false;
+        let mut include_partial_messages = false;
         let mut from_seq: Option<u64> = None;
         let mut steal = false;
         let mut attach_dir: Option<std::path::PathBuf> = None;
@@ -1045,6 +1051,10 @@ impl Cli {
                 }
                 "--approval-channel" => {
                     approval_channel = true;
+                    index += 1;
+                }
+                "--include-partial-messages" => {
+                    include_partial_messages = true;
                     index += 1;
                 }
                 "--from-seq" => {
@@ -1340,6 +1350,9 @@ impl Cli {
         if input_format.is_some() && !interactive {
             return Err("--input-format requires --interactive".to_string());
         }
+        if include_partial_messages && !interactive {
+            return Err("--include-partial-messages requires --interactive".to_string());
+        }
         if approval_channel && input_format.is_none() {
             return Err(
                 "--approval-channel requires --input-format stream-json (an authenticated, \
@@ -1398,6 +1411,7 @@ impl Cli {
                 session_dir,
                 detach,
                 approval_channel,
+                include_partial_messages,
             }));
         }
 
@@ -1719,6 +1733,12 @@ struct StreamObserver {
     /// chela#1042: tool calls and results are redacted (known values + credential shapes)
     /// before they reach any sink the emitter writes: stdout, the event log, the spool.
     redactor: chela_context::redactor::SecretRedactor,
+    /// chela#1192 K1: `Some` only under `--include-partial-messages`; holds the live-preview state.
+    partial: Option<chela_context::redactor::StreamingRedactor>,
+    /// A `message_delta` went out since the last reset or `message`. `finish()` clears the
+    /// redactor's own record, so a retraction after a block boundary or a validation failure
+    /// must ask this flag, not `has_emitted()`.
+    wire_emitted: bool,
 }
 
 /// Object keys whose string value is a credential whole, whatever its shape.
@@ -1943,6 +1963,18 @@ fn cost_summary(
 }
 
 impl StreamObserver {
+    /// chela#1192 K1: drop buffered preview text; if any was emitted, tell the consumer to
+    /// discard it (`message_delta_reset`). Nothing emitted, nothing sent.
+    fn retract_partial(&mut self) {
+        let Some(partial) = self.partial.as_mut() else {
+            return;
+        };
+        partial.reset();
+        if std::mem::take(&mut self.wire_emitted) {
+            self.emitter.emit_lossy(&Event::MessageDeltaReset {});
+        }
+    }
+
     /// chela#1132: the fallback lines to `out`; a warning lost on both channels (not a broken
     /// pipe) fails the delivery, not silently.
     fn warn_to(&mut self, out: &mut impl std::io::Write, message: &str) {
@@ -1980,7 +2012,46 @@ impl TurnObserver for StreamObserver {
         self.emitter.emit_lossy(&Event::TurnStart { turn });
     }
 
+    fn on_text_delta(&mut self, delta: &str) {
+        let Some(partial) = self.partial.as_mut() else {
+            return;
+        };
+        if let Some(text) = partial.push(delta) {
+            self.wire_emitted = true;
+            self.emitter.emit_lossy(&Event::MessageDelta { text });
+        }
+    }
+
+    fn on_text_stream_end(&mut self, completed: bool) {
+        let Some(partial) = self.partial.as_mut() else {
+            return;
+        };
+        if completed {
+            if let Some(text) = partial.finish() {
+                self.wire_emitted = true;
+                self.emitter.emit_lossy(&Event::MessageDelta { text });
+            }
+        } else {
+            self.retract_partial();
+        }
+    }
+
+    fn on_text_discard(&mut self) {
+        self.retract_partial();
+    }
+
+    fn on_text_block_end(&mut self) {
+        let Some(partial) = self.partial.as_mut() else {
+            return;
+        };
+        if let Some(text) = partial.finish() {
+            self.wire_emitted = true;
+            self.emitter.emit_lossy(&Event::MessageDelta { text });
+        }
+    }
+
     fn on_assistant_text(&mut self, text: &str) {
+        self.wire_emitted = false; // the final `message` supersedes every preview of the call
         self.emitter.emit_lossy(&Event::Message {
             text: self.redactor.redact_for_display(text),
         });
@@ -2161,6 +2232,22 @@ impl TurnObserver for CompositeObserver {
     fn on_assistant_text(&mut self, text: &str) {
         self.a.on_assistant_text(text);
         call_b_safe!(self, on_assistant_text, text);
+    }
+    fn on_text_delta(&mut self, delta: &str) {
+        self.a.on_text_delta(delta);
+        call_b_safe!(self, on_text_delta, delta);
+    }
+    fn on_text_stream_end(&mut self, completed: bool) {
+        self.a.on_text_stream_end(completed);
+        call_b_safe!(self, on_text_stream_end, completed);
+    }
+    fn on_text_discard(&mut self) {
+        self.a.on_text_discard();
+        call_b_safe!(self, on_text_discard);
+    }
+    fn on_text_block_end(&mut self) {
+        self.a.on_text_block_end();
+        call_b_safe!(self, on_text_block_end);
     }
     fn on_tool_call(&mut self, id: &str, name: &str, input: &str) {
         self.a.on_tool_call(id, name, input);
@@ -4477,6 +4564,10 @@ fn build_runtime_with_emitter(
         context_gauge: context_gauge.clone(),
         usage: usage_ledger.clone(),
         redactor: secret_redactor.clone(),
+        partial: options
+            .include_partial_messages
+            .then(|| chela_context::redactor::StreamingRedactor::new(secret_redactor.clone())),
+        wire_emitted: false,
     });
     let observer = session_observer(
         text_renderer.as_ref(),
@@ -4669,6 +4760,7 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         session_dir: None,
         detach: false,
         approval_channel: false,
+        include_partial_messages: false,
     }) {
         Ok(b) => b,
         Err(code) => {
@@ -8384,6 +8476,8 @@ mod tests {
             context_gauge: Default::default(),
             usage: Default::default(),
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+            partial: None,
+            wire_emitted: false,
         };
         let mut broken_pipe = mk();
         broken_pipe.warn_to(&mut ClosedSink(std::io::ErrorKind::BrokenPipe), "w");
@@ -8559,6 +8653,8 @@ mod tests {
                 context_gauge: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
                 usage: UsageLedger::default(),
                 redactor: redactor.clone(),
+                partial: None,
+                wire_emitted: false,
             };
             let out: super::SharedWriter =
                 std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
@@ -8612,6 +8708,8 @@ mod tests {
             context_gauge: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
             usage: UsageLedger::default(),
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+            partial: None,
+            wire_emitted: false,
         };
         chela_kernel::TurnObserver::on_provider_warning(&mut observer, "dropped delta");
         let events: Vec<serde_json::Value> = recorder.events().collect();
@@ -8647,8 +8745,234 @@ mod tests {
             context_gauge: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
             usage: UsageLedger::default(),
             redactor: chela_context::redactor::SecretRedactor::new(&secrets),
+            partial: None,
+            wire_emitted: false,
         };
         (observer, recorder)
+    }
+
+    /// chela#1192 K1: with `--include-partial-messages` the deltas go out as `message_delta`
+    /// events, redacted, and add up to the final `message`; through a `CompositeObserver` the
+    /// hooks still arrive (chela#627 wrapper trap); a failed stream drops what it buffered.
+    #[test]
+    fn message_delta_events_are_redacted_and_add_up_to_the_message() {
+        use chela_kernel::TurnObserver;
+        let known = format!("plain{}", "z".repeat(20));
+        let (mut observer, recorder) = redacting_stream_observer(&[("K", &known)], None);
+        observer.partial = Some(chela_context::redactor::StreamingRedactor::new(
+            observer.redactor.clone(),
+        ));
+        let full = format!("one\nkey {known} end\ntail");
+        let mut composite = super::CompositeObserver {
+            a: Box::new(observer),
+            b: Box::new(chela_kernel::NoopObserver),
+        };
+        for chunk in [&full[..6], &full[6..20], &full[20..]] {
+            composite.on_text_delta(chunk);
+        }
+        composite.on_text_stream_end(true);
+        composite.on_assistant_text(&full);
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        let deltas: String = events
+            .iter()
+            .filter(|e| e["type"] == "message_delta")
+            .map(|e| e["text"].as_str().unwrap().to_string())
+            .collect();
+        let message = events
+            .iter()
+            .find(|e| e["type"] == "message")
+            .expect("message");
+        assert!(!deltas.contains(&known), "{deltas}");
+        assert_eq!(deltas, message["text"].as_str().unwrap());
+        let first = events.iter().position(|e| e["type"] == "message_delta");
+        let last = events.iter().position(|e| e["type"] == "message");
+        assert!(first < last, "deltas precede the message: {events:?}");
+    }
+
+    /// chela#1192 K1: the default wire is unchanged — no `message_delta` without the flag — and
+    /// a failed stream emits nothing for what it buffered.
+    #[test]
+    fn message_delta_is_off_by_default_and_a_failed_stream_emits_nothing() {
+        use chela_kernel::TurnObserver;
+        let (mut off, recorder) = redacting_stream_observer(&[], None);
+        off.on_text_delta("hello\nworld\n");
+        off.on_text_stream_end(true);
+        assert_eq!(recorder.events().count(), 0);
+
+        let (mut on, recorder) = redacting_stream_observer(&[], None);
+        on.partial = Some(chela_context::redactor::StreamingRedactor::new(
+            on.redactor.clone(),
+        ));
+        on.on_text_delta("partial no newline");
+        on.on_text_stream_end(false);
+        on.on_text_stream_end(true);
+        assert_eq!(recorder.events().count(), 0);
+    }
+
+    /// chela#1192 K1: a failed or retried call that already emitted `message_delta` is
+    /// retracted on the wire with one `message_delta_reset`; nothing emitted, nothing retracted.
+    #[test]
+    fn discarded_stream_after_emitted_text_emits_one_reset() {
+        use chela_kernel::TurnObserver;
+        let (mut on, recorder) = redacting_stream_observer(&[], None);
+        on.partial = Some(chela_context::redactor::StreamingRedactor::new(
+            on.redactor.clone(),
+        ));
+        on.on_text_delta("held, no newline");
+        on.on_text_stream_end(false);
+        assert_eq!(
+            recorder.events().count(),
+            0,
+            "nothing emitted, nothing to retract"
+        );
+        on.on_text_delta("sent line\nheld");
+        on.on_text_stream_end(false);
+        on.on_text_stream_end(false);
+        let kinds: Vec<String> = recorder
+            .events()
+            .map(|e| e["type"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(kinds, ["message_delta", "message_delta_reset"]);
+    }
+
+    /// chela#1192 K1: `finish()` clears the redactor's own record, so a retraction after the
+    /// completed stream fails validation, or after a block boundary, must still reset once.
+    #[test]
+    fn retraction_after_finish_still_resets_once() {
+        use chela_kernel::TurnObserver;
+        let kinds = |recorder: &EventRecorder| -> Vec<String> {
+            recorder
+                .events()
+                .map(|e| e["type"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // completed stream, then the response fails validation
+        let (mut on, recorder) = redacting_stream_observer(&[], None);
+        on.partial = Some(chela_context::redactor::StreamingRedactor::new(
+            on.redactor.clone(),
+        ));
+        on.on_text_delta("sent line\ntail");
+        on.on_text_stream_end(true);
+        on.on_text_discard();
+        on.on_text_discard();
+        assert_eq!(
+            kinds(&recorder),
+            ["message_delta", "message_delta", "message_delta_reset"]
+        );
+        // a block boundary, then the attempt is abandoned
+        let (mut on, recorder) = redacting_stream_observer(&[], None);
+        on.partial = Some(chela_context::redactor::StreamingRedactor::new(
+            on.redactor.clone(),
+        ));
+        on.on_text_delta("block one\n");
+        on.on_text_block_end();
+        on.on_text_delta("block two\n");
+        on.on_text_discard();
+        assert_eq!(kinds(&recorder).last().unwrap(), "message_delta_reset");
+        assert_eq!(
+            kinds(&recorder)
+                .iter()
+                .filter(|k| *k == "message_delta_reset")
+                .count(),
+            1
+        );
+        // a delivered `message` supersedes the previews: a later discard sends nothing
+        let (mut on, recorder) = redacting_stream_observer(&[], None);
+        on.partial = Some(chela_context::redactor::StreamingRedactor::new(
+            on.redactor.clone(),
+        ));
+        on.on_text_delta("done line\n");
+        on.on_text_stream_end(true);
+        on.on_assistant_text("done line\n");
+        on.on_text_discard();
+        assert!(!kinds(&recorder).contains(&"message_delta_reset".to_string()));
+    }
+
+    /// chela#1192 K1 B26/B30: `on_text_discard` retracts mid-call, and the next attempt's text
+    /// then streams from a clean buffer; a later call with no discard sends no reset.
+    #[test]
+    fn discard_between_attempts_resets_once_and_the_next_attempt_is_clean() {
+        use chela_kernel::TurnObserver;
+        let (mut on, recorder) = redacting_stream_observer(&[], None);
+        on.partial = Some(chela_context::redactor::StreamingRedactor::new(
+            on.redactor.clone(),
+        ));
+        on.on_text_delta("first attempt\ntail");
+        on.on_text_discard();
+        on.on_text_discard();
+        on.on_text_delta("second attempt\n");
+        on.on_text_stream_end(true);
+        let seen: Vec<(String, String)> = recorder
+            .events()
+            .map(|e| {
+                (
+                    e["type"].as_str().unwrap().to_string(),
+                    e["text"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("message_delta".to_string(), "first attempt\n".to_string()),
+                ("message_delta_reset".to_string(), String::new()),
+                ("message_delta".to_string(), "second attempt\n".to_string()),
+            ]
+        );
+    }
+
+    /// chela#1192 K1 B31 + multi-block: a secret split across two attempts never appears (the
+    /// discard resets the redactor), and a text-block boundary releases the first block's tail
+    /// on its own, so a `\b`-anchored token opening the next block is redacted as in `message`.
+    #[test]
+    fn block_boundary_and_discard_keep_secrets_out_of_previews() {
+        use chela_kernel::TurnObserver;
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnopqrstuv";
+        let (mut on, recorder) = redacting_stream_observer(&[], None);
+        on.partial = Some(chela_context::redactor::StreamingRedactor::new(
+            on.redactor.clone(),
+        ));
+        on.on_text_delta("word");
+        on.on_text_block_end();
+        on.on_text_delta(&format!("{jwt}\n"));
+        on.on_text_stream_end(true);
+        let wire: String = recorder
+            .events()
+            .filter_map(|e| e["text"].as_str().map(str::to_string))
+            .collect();
+        assert!(!wire.contains(jwt), "the token must be redacted: {wire}");
+        assert!(wire.starts_with("word"));
+
+        let (mut on, recorder) = redacting_stream_observer(&[], None);
+        on.partial = Some(chela_context::redactor::StreamingRedactor::new(
+            on.redactor.clone(),
+        ));
+        on.on_text_delta(&jwt[..30]);
+        on.on_text_discard();
+        // The retry re-streams the whole text; attempt 1's held half is gone with the reset.
+        on.on_text_delta(&format!("{jwt}\n"));
+        on.on_text_stream_end(true);
+        let wire: String = recorder
+            .events()
+            .filter_map(|e| e["text"].as_str().map(str::to_string))
+            .collect();
+        assert!(!wire.contains(&jwt[10..]), "no part of the secret: {wire}");
+    }
+
+    #[test]
+    fn include_partial_messages_flag_parses_and_defaults_off() {
+        let flag = |extra: &[&str]| {
+            let mut argv = vec!["--interactive"];
+            argv.extend_from_slice(extra);
+            match Cli::parse(&args(&argv)).unwrap() {
+                Cli::Interactive(options) => options.include_partial_messages,
+                other => panic!("expected interactive, got {other:?}"),
+            }
+        };
+        assert!(flag(&["--include-partial-messages"]));
+        assert!(!flag(&[]));
+        let err = Cli::parse(&args(&["-p", "x", "--include-partial-messages"])).unwrap_err();
+        assert!(err.contains("requires --interactive"), "{err}");
     }
 
     /// B16 T1 (AC1, chela#1042): stream-json `tool_result.output` carries neither a known
@@ -10647,6 +10971,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                include_partial_messages: false,
             })
         );
     }
@@ -10683,6 +11008,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                include_partial_messages: false,
             })
         );
     }
@@ -10732,6 +11058,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                include_partial_messages: false,
             })
         );
     }
@@ -11800,6 +12127,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                include_partial_messages: false,
             })
         );
     }

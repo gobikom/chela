@@ -160,7 +160,7 @@ impl SecretRedactor {
 
     /// Find the longest tail of `text` that is a prefix of any secret value.
     /// Returns `Some(safe_end)` — the byte index to truncate at — if found.
-    fn longest_suffix_prefix_overlap(&self, text: &str) -> Option<usize> {
+    pub(crate) fn longest_suffix_prefix_overlap(&self, text: &str) -> Option<usize> {
         let bytes = text.as_bytes();
         let mut longest_overlap = 0usize;
 
@@ -197,6 +197,120 @@ impl std::fmt::Debug for SecretRedactor {
         f.debug_struct("SecretRedactor")
             .field("entry_count", &self.entries.len())
             .finish()
+    }
+}
+
+/// chela#1192 K1: line-granular display redaction of a text stream. Raw provider deltas go
+/// in; only text that is a prefix of `redact_for_display(<everything pushed>)` comes out, so a
+/// preview can never show a byte the final `message` redacts. Emission stops at the last `\n`,
+/// before any unclosed `-----BEGIN`, and before a tail that could still become a known value.
+/// If a later chunk changes an already-emitted span, it latches and stops emitting until
+/// [`Self::finish`] or [`Self::reset`].
+#[derive(Debug, Clone)]
+pub struct StreamingRedactor {
+    redactor: SecretRedactor,
+    raw: String,
+    emitted: String,
+    safe_seen: usize,
+    latched: bool,
+}
+
+impl StreamingRedactor {
+    #[must_use]
+    pub fn new(redactor: SecretRedactor) -> Self {
+        Self {
+            redactor,
+            raw: String::new(),
+            emitted: String::new(),
+            safe_seen: 0,
+            latched: false,
+        }
+    }
+
+    #[must_use]
+    pub fn latched(&self) -> bool {
+        self.latched
+    }
+
+    /// Whether any text has been handed out since the last reset.
+    #[must_use]
+    pub fn has_emitted(&self) -> bool {
+        !self.emitted.is_empty()
+    }
+
+    /// Drop the buffered text (a failed or retried stream) without emitting it.
+    pub fn reset(&mut self) {
+        self.raw.clear();
+        self.emitted.clear();
+        self.safe_seen = 0;
+        self.latched = false;
+    }
+
+    /// Add a raw delta; returns the newly safe redacted text, if any.
+    pub fn push(&mut self, raw: &str) -> Option<String> {
+        self.raw.push_str(raw);
+        if self.latched {
+            return None;
+        }
+        let end = self.safe_end();
+        if end <= self.safe_seen {
+            return None;
+        }
+        self.safe_seen = end;
+        let redacted = self.redactor.redact_for_display(&self.raw[..end]);
+        self.advance(redacted)
+    }
+
+    /// The stream ended: emit the rest of `redact_for_display(everything)` and reset, so the
+    /// emitted deltas add up to exactly the `message` text. `None` when latched or nothing is left.
+    pub fn finish(&mut self) -> Option<String> {
+        let out = if self.latched {
+            None
+        } else {
+            let redacted = self.redactor.redact_for_display(&self.raw);
+            self.advance(redacted)
+        };
+        self.reset();
+        out
+    }
+
+    fn advance(&mut self, redacted: String) -> Option<String> {
+        if !redacted.starts_with(self.emitted.as_str()) {
+            self.latched = true;
+            return None;
+        }
+        let tail = redacted[self.emitted.len()..].to_string();
+        self.emitted = redacted;
+        (!tail.is_empty()).then_some(tail)
+    }
+
+    fn safe_end(&self) -> usize {
+        let mut end = self.raw.rfind('\n').map_or(0, |at| at + 1);
+        // An unclosed `-----BEGIN` (case-insensitive, like the scrub pattern) holds the rest back.
+        let lower = self.raw.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(at) = lower[from..].find("-----begin") {
+            let begin = from + at;
+            if lower[begin..].contains("-----end") {
+                from = begin + "-----begin".len();
+            } else {
+                end = end.min(begin);
+                break;
+            }
+        }
+        if let Some(keep) = self
+            .redactor
+            .longest_suffix_prefix_overlap(&self.raw[..end])
+        {
+            end = keep;
+        }
+        // Release whole lines only: a credential pattern can match once the rest of its line
+        // arrives, starting inside text a mid-line cut already sent.
+        end = self.raw[..end].rfind('\n').map_or(0, |at| at + 1);
+        while !self.raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        end
     }
 }
 
@@ -517,5 +631,118 @@ mod tests {
             r.redact_for_display("postgres://user:pass@localhost/db"),
             "postgres://[REDACTED:userinfo]@localhost/db"
         );
+    }
+
+    /// chela#1192 K1: after EVERY chunk the text emitted so far is a prefix of the final display
+    /// redaction and holds no secret byte; at the end it equals it. A fixed-seed loop over random
+    /// split points of the secret-bearing corpora.
+    /// Review #1199: a cut forced mid-line (unclosed `-----BEGIN`, or the known-value overlap
+    /// guard) must fall back to the line start, or a pattern that matches once the line
+    /// completes starts inside text already sent.
+    #[test]
+    fn streaming_redactor_releases_whole_lines_only() {
+        let r = SecretRedactor::new(&secrets(&[("ML", "PASSWORD1\nline2")]));
+        let mut sr = StreamingRedactor::new(r.clone());
+        let mut out = String::new();
+        for chunk in [
+            "token sk-ant-short-----beginXXXXXXXXXXXXXXXXXXXX\n",
+            "ghp_ABCDEFGHIJKLMNO",
+            "PASSWORD1\n",
+            "line2\n",
+        ] {
+            out.extend(sr.push(chunk));
+            assert!(
+                out.is_empty() || out.ends_with('\n'),
+                "mid-line release: {out:?}"
+            );
+        }
+        out.extend(sr.finish());
+        assert!(
+            !out.contains("sk-ant-short") && !out.contains("ghp_"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_redactor_prefix_property() {
+        let a36 = "A".repeat(36);
+        let body = "MHcCAQEEI".to_string() + &"b".repeat(40);
+        let multiline = "multi-line-secret-1\nmulti-line-secret-2";
+        let known = secrets(&[("API", "sk-live-0123456789SECRET"), ("ML", multiline)]);
+        let corpora = [
+            "intro line\nthe key is sk-live-0123456789SECRET ok\ntail line\n".to_string(),
+            format!("a\n{multiline}\nb\n"),
+            format!("pre\n-----BEGIN RSA PRIVATE KEY-----\n{body}\n{body}\n-----END RSA PRIVATE KEY-----\npost\n"),
+            format!("pre\n-----BEGIN EC PRIVATE KEY-----\n{body}\nno end marker"),
+            format!("curl -H \"Authorization: Bearer {a36}\" next\nmore text\n"),
+            format!("token ghp_{a36} end\nplain\n"),
+            "plain prose, no secrets at all\nsecond line\nthird".to_string(),
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (n, corpus) in corpora.iter().enumerate() {
+            let r = SecretRedactor::new(&known);
+            let want = r.redact_for_display(corpus);
+            for _ in 0..600 {
+                let mut sr = StreamingRedactor::new(r.clone());
+                let mut out = String::new();
+                let mut rest = corpus.as_str();
+                while !rest.is_empty() {
+                    let mut cut = 1 + (next() as usize) % rest.len().min(24);
+                    while !rest.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    if let Some(d) = sr.push(&rest[..cut]) {
+                        out.push_str(&d);
+                    }
+                    assert!(
+                        want.starts_with(&out),
+                        "corpus {n}: {out:?} not a prefix of {want:?}"
+                    );
+                    for secret in ["SECRET", "secret-1", "secret-2", &a36, "MHcC"] {
+                        assert!(!out.contains(secret), "corpus {n} leaked {secret}: {out:?}");
+                    }
+                    rest = &rest[cut..];
+                }
+                let latched = sr.latched();
+                if let Some(d) = sr.finish() {
+                    out.push_str(&d);
+                }
+                if !latched {
+                    assert_eq!(
+                        out, want,
+                        "corpus {n}: final deltas differ from the message"
+                    );
+                }
+            }
+        }
+    }
+
+    /// B20: an open private-key block is held back until its END marker (or `finish`).
+    #[test]
+    fn private_key_held_until_end() {
+        let mut sr = StreamingRedactor::new(SecretRedactor::new(&HashMap::new()));
+        assert_eq!(sr.push("intro\n").as_deref(), Some("intro\n"));
+        assert_eq!(sr.push("-----BEGIN RSA PRIVATE KEY-----\nMHcCAQ\n"), None);
+        assert_eq!(sr.push("MORE\n"), None);
+        let tail = sr.push("-----END RSA PRIVATE KEY-----\nafter\n").unwrap();
+        assert_eq!(tail, "[REDACTED:private-key]\nafter\n");
+        assert!(!sr.latched());
+    }
+
+    /// No clean emission point yet: nothing comes out until a newline, and `finish` yields the rest.
+    #[test]
+    fn streaming_redactor_waits_for_newline_then_finish_flushes() {
+        let mut sr = StreamingRedactor::new(SecretRedactor::new(&HashMap::new()));
+        assert_eq!(sr.push("no newline yet"), None);
+        assert_eq!(sr.finish().as_deref(), Some("no newline yet"));
+        assert_eq!(sr.push("again\n").as_deref(), Some("again\n"));
+        sr.reset();
+        assert_eq!(sr.finish(), None);
     }
 }

@@ -181,6 +181,17 @@ impl ResponsesApiClient {
         &self,
         request: &ResponsesApiRequest,
     ) -> Result<(Vec<AssistantEvent>, bool), ApiError> {
+        self.stream_with(request, &mut chela_kernel::NoLiveSink)
+            .await
+    }
+
+    /// [`Self::stream`], handing each `response.output_text.delta` text to `on_delta` as its
+    /// frame is parsed (chela#1192 K1). The returned events are the same either way.
+    pub async fn stream_with(
+        &self,
+        request: &ResponsesApiRequest,
+        sink: &mut dyn chela_kernel::LiveSink,
+    ) -> Result<(Vec<AssistantEvent>, bool), ApiError> {
         // A bare routing prefix (`chatgpt-codex/`) strips to an empty wire
         // model — reject it here rather than sending `"model": ""` and
         // relying on the server's 400 (plan edge case, chela#222). Kept
@@ -241,6 +252,7 @@ impl ResponsesApiClient {
         // sequence split across chunks cannot corrupt a frame.
         let mut buffer = Vec::new();
         let mut events = Vec::new();
+        let mut text_open = false;
         let mut tool_calls: Vec<PendingCall> = Vec::new();
         let mut completed = false;
         // First server-side error event seen (response.failed/error/incomplete):
@@ -260,6 +272,7 @@ impl ResponsesApiClient {
             while let Some((pos, sep_len)) = next_sse_boundary(&buffer) {
                 let frame: Vec<u8> = buffer.drain(..pos + sep_len).collect();
                 let frame_text = String::from_utf8_lossy(&frame);
+                let seen = events.len();
                 parse_sse_frame(
                     &frame_text,
                     &mut events,
@@ -267,6 +280,20 @@ impl ResponsesApiClient {
                     &mut completed,
                     &mut stream_error,
                 );
+                for event in &events[seen..] {
+                    match event {
+                        AssistantEvent::TextDelta(delta) => {
+                            sink.delta(delta);
+                            text_open = true;
+                        }
+                        // A tool call ends the text block before it (chela#1192 K1).
+                        AssistantEvent::ToolUse { .. } if text_open => {
+                            sink.boundary();
+                            text_open = false;
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
 
@@ -1984,6 +2011,71 @@ mod tests {
         let (pos, len) = next_sse_boundary(&buf).expect("boundary");
         assert_eq!(len, 4);
         assert_eq!(&buf[..pos], b"data: x");
+    }
+
+    /// chela#1192 K1: over a real loopback SSE response, `stream_with` hands each text delta to
+    /// the sink as its frame arrives (a tool-argument delta is not text), and the returned
+    /// events equal what plain `stream` returns.
+    #[test]
+    fn stream_with_hands_text_deltas_to_the_sink() {
+        struct Collect<'a>(&'a mut Vec<String>);
+        impl chela_kernel::LiveSink for Collect<'_> {
+            fn delta(&mut self, text: &str) {
+                self.0.push(text.to_string());
+            }
+            fn discard(&mut self) {}
+        }
+        use std::io::{Read, Write};
+        const SSE: &str = concat!(
+            "event: response.output_text.delta\ndata: {\"delta\":\"Hel\"}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"delta\":\"{}\"}\n\n",
+            "event: response.output_text.delta\ndata: {\"delta\":\"lo\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+        );
+        let run = |live: bool| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().expect("accept");
+                let mut buffer = [0u8; 8192];
+                let _ = conn.read(&mut buffer);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n",
+                    SSE.len()
+                );
+                let _ = conn.write_all(head.as_bytes());
+                let _ = conn.write_all(SSE.as_bytes());
+                let _ = conn.flush();
+            });
+            let client = ResponsesApiClient::new(Credential::new("token"), "account".to_string())
+                .without_system_proxy()
+                .with_base_url(format!("http://{addr}/responses"));
+            let request = ResponsesApiRequest {
+                model: "gpt-5.5".to_string(),
+                input: vec![],
+                tools: vec![],
+                prompt_cache_key: "k".to_string(),
+            };
+            let runtime = tokio::runtime::Runtime::new().expect("rt");
+            let mut deltas = Vec::new();
+            let outcome = if live {
+                runtime.block_on(client.stream_with(&request, &mut Collect(&mut deltas)))
+            } else {
+                runtime.block_on(client.stream(&request))
+            };
+            server.join().expect("server");
+            (outcome.expect("stream"), deltas)
+        };
+        let ((live_events, live_done), deltas) = run(true);
+        let ((plain_events, plain_done), none) = run(false);
+        assert_eq!(deltas, ["Hel", "lo"]);
+        assert!(none.is_empty());
+        assert_eq!(
+            live_events, plain_events,
+            "the sink must not change the events"
+        );
+        assert_eq!((live_done, plain_done), (true, true));
     }
 
     #[test]
