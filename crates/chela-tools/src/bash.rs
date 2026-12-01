@@ -512,7 +512,7 @@ struct CappedRun {
 /// future but left the child running.
 async fn run_capped(command: TokioCommand, timeout_ms: u64) -> io::Result<CappedRun> {
     run_capped_if(
-        chela_policy::process_registry::process_tree_supervision_supported(),
+        chela_policy::process_registry::process_tree_supervision_supported_suspended(),
         command,
         timeout_ms,
     )
@@ -548,6 +548,10 @@ async fn run_capped_if(
     // process along.
     #[cfg(unix)]
     command.process_group(0);
+    // chela#1178 T4 PR-3: created suspended, so `TrackedGroup::new` below puts it in the
+    // kill-on-close job before it runs one instruction.
+    #[cfg(windows)]
+    command.creation_flags(chela_policy::process_registry::CREATE_SUSPENDED);
     let mut child = command.spawn()?;
     #[cfg(test)]
     tests::BASH_SPAWN_COUNT.with(|n| n.set(n.get() + 1));
@@ -582,9 +586,17 @@ async fn run_capped_if(
     let group = match child.id().map(TrackedGroup::new).transpose() {
         Ok(group) => group,
         Err(refused) => {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_millis(REAP_GRACE_MS), child.wait()).await;
-            return Err(refused);
+            let kill = child.start_kill();
+            // Only a completed `wait()` is a reap: a timeout AND a failed wait both leave a
+            // child that may still exist.
+            let waited =
+                tokio::time::timeout(Duration::from_millis(REAP_GRACE_MS), child.wait()).await;
+            let wait_error = match &waited {
+                Ok(Err(error)) => Some(error),
+                _ => None,
+            };
+            let reaped = matches!(waited, Ok(Ok(_)));
+            return Err(refusal_error(refused, &kill, reaped, wait_error));
         }
     };
     let outcome = capture_streams(&mut child, deadline).await;
@@ -633,6 +645,15 @@ async fn run_capped_if(
             vec![format!("chela: could not reap the child: {error}")],
         ),
     };
+    // A tree kill the capture loop issued failed: the leader's exit says nothing about its
+    // descendants, so the run is told, never reported as a clean kill.
+    let mut reap_failed = reap_failed;
+    if capture.tree_kill_failed {
+        reap_failed = true;
+        notes.push(String::from(
+            "chela: the process tree could not be terminated; descendants may still exist",
+        ));
+    }
     if let Some(Incomplete::ReadError(read_error)) = &capture.incomplete {
         notes.push(format!(
             "chela: reading the child's output failed ({read_error}); the output above is \
@@ -717,6 +738,31 @@ struct Reap {
     killed_at_deadline: bool,
 }
 
+/// The error for a spawn refused after shutdown began. When the bounded reap timed out the
+/// child may still exist, whether or not `start_kill` succeeded, and the error says so
+/// (with the `start_kill` failure when there was one). A reaped child is a plain refusal.
+fn refusal_error(
+    refused: io::Error,
+    kill: &io::Result<()>,
+    reaped: bool,
+    wait_error: Option<&io::Error>,
+) -> io::Error {
+    if reaped {
+        return refused;
+    }
+    let mut detail = match kill {
+        Err(error) => format!("; killing it failed ({error})"),
+        Ok(()) => String::new(),
+    };
+    if let Some(error) = wait_error {
+        detail.push_str(&format!("; waiting for it failed ({error})"));
+    }
+    io::Error::new(
+        refused.kind(),
+        format!("{refused}{detail}; the refused child may still exist"),
+    )
+}
+
 /// Collect the child, never past `deadline` plus [`REAP_GRACE_MS`].
 ///
 /// `capture_streams` can return with the child STILL RUNNING — see the note on `deadline` in
@@ -735,8 +781,18 @@ async fn reap_within(child: &mut tokio::process::Child, deadline: tokio::time::I
         };
     }
 
-    kill_process_group(child);
+    let tree_ended = kill_process_group(child);
     match tokio::time::timeout(Duration::from_millis(REAP_GRACE_MS), child.wait()).await {
+        // A tree kill that failed is told, never reported as a clean kill (the leader's own
+        // exit says nothing about its descendants).
+        Ok(status) if !tree_ended => Reap {
+            status: status.and_then(|_| {
+                Err(io::Error::other(
+                    "the process tree could not be terminated; descendants may still exist",
+                ))
+            }),
+            killed_at_deadline: true,
+        },
         Ok(status) => Reap {
             status,
             killed_at_deadline: true,
@@ -775,6 +831,8 @@ struct CaptureOutcome {
     incomplete: Option<Incomplete>,
     timed_out: bool,
     user_interrupted: bool,
+    /// A tree kill issued by the capture loop failed: descendants may still exist.
+    tree_kill_failed: bool,
 }
 
 /// Reads until both pipes are at EOF, the byte cap is hit, or `deadline` passes.
@@ -797,6 +855,7 @@ async fn capture_streams(
     let mut stderr_open = true;
     let mut incomplete: Option<Incomplete> = None;
     let mut timed_out = false;
+    let mut tree_kill_failed = false;
     let mut stdout_chunk = vec![0u8; CAPTURE_CHUNK_BYTES];
     let mut stderr_chunk = vec![0u8; CAPTURE_CHUNK_BYTES];
 
@@ -836,13 +895,14 @@ async fn capture_streams(
         // are RETURNED rather than thrown away, for the same reason the timeout path keeps
         // them: discarding real output and reporting only an errno is a silent truncation.
         if let Some(error) = read_error {
-            kill_process_group(child);
+            let tree_ended = kill_process_group(child);
             return Ok(CaptureOutcome {
                 stdout,
                 stderr,
                 incomplete: Some(Incomplete::ReadError(error.to_string())),
                 timed_out: false,
                 user_interrupted: false,
+                tree_kill_failed: !tree_ended,
             });
         }
         if user_interrupted {
@@ -854,7 +914,7 @@ async fn capture_streams(
             }
             // Best-effort: a child that exited between the deadline firing and this call
             // yields `InvalidInput`, which is not a failure of anything.
-            kill_process_group(child);
+            tree_kill_failed |= !kill_process_group(child);
             break;
         }
     }
@@ -865,6 +925,7 @@ async fn capture_streams(
         incomplete,
         timed_out,
         user_interrupted,
+        tree_kill_failed,
     })
 }
 
@@ -875,7 +936,9 @@ async fn capture_streams(
 /// tears down that namespace only if the signal reaches it, and the orphan survived in
 /// review. The group kill covers both shapes; the direct kill stays as a fallback for the
 /// case where the group is somehow unavailable.
-fn kill_process_group(child: &mut tokio::process::Child) {
+fn kill_process_group(child: &mut tokio::process::Child) -> bool {
+    #[allow(unused_mut)]
+    let mut tree_ended = true;
     if let Some(pid) = child.id() {
         // Negative pid = the whole process group, which `process_group(0)` made equal to
         // the child's own pid.
@@ -888,10 +951,19 @@ fn kill_process_group(child: &mut tokio::process::Child) {
                 libc::kill(group, libc::SIGKILL);
             }
         }
-        #[cfg(not(unix))]
+        // Windows: the whole job, not just the leader (chela#1178 T4 PR-3).
+        #[cfg(windows)]
+        {
+            // A failed TerminateJobObject falls back to closing the job (KILL_ON_JOB_CLOSE);
+            // only when both fail is the tree reported as not ended.
+            tree_ended = chela_policy::process_registry::terminate_tree(pid)
+                || chela_policy::process_registry::close_tree(pid);
+        }
+        #[cfg(not(any(unix, windows)))]
         let _ = pid;
     }
     let _ = child.start_kill();
+    tree_ended
 }
 
 fn pipe_missing(stream: &str) -> io::Error {
@@ -3076,6 +3148,37 @@ mod tests {
         assert_eq!(
             spawns_after, spawns_before,
             "the refusal must come from the first resolve's status, before any spawn"
+        );
+    }
+
+    #[test]
+    fn refusal_names_a_child_that_may_still_exist_whenever_the_reap_timed_out() {
+        let refused = || std::io::Error::other("shutdown");
+        // Reaped: a plain refusal, whatever start_kill said.
+        assert_eq!(
+            super::refusal_error(refused(), &Ok(()), true, None).to_string(),
+            "shutdown"
+        );
+        let failed = Err(std::io::Error::other("denied"));
+        assert_eq!(
+            super::refusal_error(refused(), &failed, true, None).to_string(),
+            "shutdown"
+        );
+        // Reap timed out after a successful start_kill: the case that used to be silent.
+        let text = super::refusal_error(refused(), &Ok(()), false, None).to_string();
+        assert!(text.contains("the refused child may still exist"), "{text}");
+        // Reap timed out and start_kill failed: both are said.
+        let text = super::refusal_error(refused(), &failed, false, None).to_string();
+        assert!(text.contains("killing it failed (denied)"), "{text}");
+        assert!(text.contains("the refused child may still exist"), "{text}");
+        // The wait itself failed (not a timeout): that is not a reap either, and is said.
+        let wait_failed = std::io::Error::other("ECHILD");
+        let text = super::refusal_error(refused(), &Ok(()), false, Some(&wait_failed)).to_string();
+        assert!(text.contains("waiting for it failed (ECHILD)"), "{text}");
+        assert!(text.contains("the refused child may still exist"), "{text}");
+        assert_eq!(
+            super::refusal_error(refused(), &Ok(()), false, None).kind(),
+            std::io::ErrorKind::Other
         );
     }
 
