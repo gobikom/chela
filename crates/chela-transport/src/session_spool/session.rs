@@ -645,7 +645,7 @@ pub fn append_input_line(dir: &Path, line: &str) -> io::Result<()> {
 
 /// Off unix there is no `kill(2)` probe, so no pid is reported alive (chela#1178 T4).
 /// Unreachable while `AttachLock` refuses first. `false` means "cannot probe", not "ended":
-/// PR-1b must make the follow entry point refuse off unix, not rely on this default.
+/// The follow entry refuses off unix first and never relies on this default (chela#1211).
 #[must_use]
 #[cfg(not(unix))]
 pub fn pid_alive(_pid: u32) -> bool {

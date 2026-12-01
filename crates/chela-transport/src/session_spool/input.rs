@@ -116,10 +116,10 @@ impl std::fmt::Debug for SessionKey {
 /// `{"type":"auth_init","key":"<44-char base64>"}` (~70 bytes).
 pub const AUTH_INIT_MAX_BYTES: usize = 256;
 
-/// Wait up to `timeout` for `fd` to become readable (or hung up).
+/// Off unix there is no `poll(2)` on a raw fd, so this always fails closed.
 ///
 /// # Errors
-/// The `poll(2)` error (EINTR is retried by the callers' loops).
+/// Always `ErrorKind::Unsupported` (chela#1211).
 #[cfg(not(unix))]
 pub fn wait_readable(_fd: RawFd, _timeout: std::time::Duration) -> std::io::Result<bool> {
     Err(std::io::Error::new(

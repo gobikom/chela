@@ -275,6 +275,12 @@ pub(crate) fn read_user_file(
 const NO_USER_READ: &str = "read_file is not supported on this platform (it needs a no-follow \
                              dirfd walk, which only unix hosts have)";
 
+/// The off-unix refusal; the executor returns it before it resolves anything (#1221).
+#[cfg(not(unix))]
+pub(crate) fn unsupported_os() -> UserReadRefusal {
+    refuse("unsupported_os", NO_USER_READ)
+}
+
 #[cfg(not(unix))]
 pub(crate) fn read_user_file(
     _root: &Path,
@@ -285,7 +291,7 @@ pub(crate) fn read_user_file(
     _gate: &Gate<'_>,
     _seam: &mut dyn FnMut(Stage, &Path),
 ) -> Result<UserFileRead, UserReadRefusal> {
-    Err(refuse("unsupported_os", NO_USER_READ))
+    Err(unsupported_os())
 }
 
 /// Not unix: there is no open-file identity, so the gate cannot key on one.
