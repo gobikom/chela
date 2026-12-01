@@ -7,6 +7,7 @@
 //! No `--input-format` flag: this is the plain line REPL (`run_interactive`'s
 //! direct path), not session mode's framed protocol — plain mode needs no
 //! `auth_init` handshake and no signed frames.
+#![cfg(unix)]
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

@@ -661,7 +661,8 @@ chela-kernel = 11825
 # 15264 -> 15529 (chela#1178 T4 PR-1c, loc_bump, 2026-12-01): exact +265, the pre-spawn gates and zero-spawn seams of bash, monitor, subagent and the sandbox probe, the one checked tmux command seam for the agent helpers, their non-unix stubs, and the cfg unix splits of the process-group helpers. Measured 15264 at origin/main 315dc62, 15529 at this head via scripts/loc-gate.sh. No cap lowered.
 # 15529 -> 15633 (chela#1178 T4 PR-1c2 v2, loc_bump, 2026-12-01): exact +104, the +93 non-unix fail-closed stubs for user_read/user_read_gate (read, identity, fd_path, git resolve/run, pin file), the cfg unix splits and the run_agent_status tmux gate, plus the +11 review fixes (own unsupported_os block id, record_written off-unix early return, stale comment). Measured 15529 at origin/main ffa2570, 15633 at this head via scripts/loc-gate.sh. No cap lowered.
 # 15633 -> 15644 (chela#1178 T4 PR-1d1, loc_bump, 2026-12-01): exact +11, the unsupported_os helper, the off-unix early return in read_user_file, and the cfg split of record_written. Measured 15633 at origin/main e050eb3, 15644 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 15644
+# 15644 -> 15646 (chela#1178 T4 PR-1d2, loc_bump, 2026-12-01): exact +2, the allow unreachable_code note on read_user_file off unix. Measured 15644 at origin/main c037ceb, 15646 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 15646
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -948,7 +949,8 @@ chela-hooks = 704
 # 1710 -> 1750 (chela#1178 T4 PR-1b, loc_bump, 2026-12-01): exact +41 over the measured 1709, the llm_decide pre-spawn gate, the unix-only private dir and file helpers that refuse off unix, and a spawn counter for the test. Measured 1709 at origin/main d9b7af8, 1750 at this head via scripts/loc-gate.sh. No cap lowered.
 # 1750 -> 1802 (chela#1178 T4 PR-1c, loc_bump, 2026-12-01): exact +52, the run_supervise_if pre-spawn gate for the worker spawn with its spawn counter. Measured 1750 at origin/main 315dc62, 1802 at this head via scripts/loc-gate.sh. No cap lowered.
 # 1802 -> 1841 (chela#1178 T4 PR-1d1, loc_bump, 2026-12-01): exact +39, the continue-session git pre-spawn gate git_head with its test spawn counter (+13), and the R1 fix: require_head_check_supported, the HeadUnverifiable error and its test, so an unverifiable head is refused and not skipped (+26). Measured 1802 at origin/main e050eb3, 1841 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-orchestrate = 1841
+# 1841 -> 1857 (chela#1178 T4 PR-1d2, loc_bump, 2026-12-01): exact +16, the wip_commit_if pre-spawn gate that spawns no git where the OS cannot supervise the process tree. Measured 1841 at origin/main c037ceb, 1857 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-orchestrate = 1857
 # NEW (chela#440): content-addressable blob store with SQLite metadata.
 # SHA256-keyed blobs, random ref_id, TTL, 2-step GC, degraded mode.
 # Approved: นุด 2026-09-09.
@@ -1522,7 +1524,9 @@ chela-tui = 4500
 # 11273 -> 11300 (chela#1192 K1 PR-B2, loc_bump, 2026-12-01): exact +27, on_text_discard/on_text_block_end forwarding and the shared retract.
 # 11300 -> 11308 (chela#1192 K1 PR-B2 R1 fix, loc_bump, 2026-12-01): exact +8, the call-scoped wire_emitted flag so a retraction after finish() still resets. Measured 11308 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11308 -> 11335 (chela#1178 T4 PR-1d1, loc_bump, 2026-12-01): exact +27, the replay_and_follow_if pre-spawn gate that refuses the session follow entry off unix (+15), and the R1 fix that refuses the one-shot continue HEAD check where git cannot be supervised (+12). Measured 11308 at origin/main e050eb3, 11335 at this head via scripts/loc-gate.sh. No cap lowered.
-chela = 11335
+# 11335 -> 11384 (chela#1178 T4 PR-1d2, loc_bump, 2026-12-01): exact +49, the cfg unix gates on the interactive, attach, mcp and session modules, the off-unix refuse_unsupported_mode helpers with their message pin, and the cfg gates in self_test. Measured 11335 at origin/main c037ceb, 11384 at this head via scripts/loc-gate.sh. No cap lowered.
+# 11384 -> 11392 (chela#1178 T4 PR-1d2 R1 fix, loc_bump, 2026-12-01): exact +8, the off-unix self-test refusal arm (+3) and the warning that surfaces the WIP checkpoint refusal where git cannot be supervised (+5). Measured 11384 at the R1 head, 11392 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 11392
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1841,7 +1845,9 @@ chela = 11335
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 68823
+max = 68898
+# 68890 -> 68898 (chela#1178 T4 PR-1d2 R1 fix, loc_bump, 2026-12-01): exact +8, the chela +8 row above. Measured 68890 at the R1 head, 68898 at this head via scripts/loc-gate.sh. No cap lowered.
+# 68823 -> 68890 (chela#1178 T4 PR-1d2, loc_bump, 2026-12-01): exact +67, the sum of the chela +49, chela-tools +2 and chela-orchestrate +16 rows. Measured 68823 at origin/main c037ceb, 68890 at this head via scripts/loc-gate.sh. No cap lowered.
 # 68714 -> 68823 (chela#1178 T4 PR-1d1, loc_bump, 2026-12-01): exact +109, chela-kernel +32, chela-orchestrate +39, chela-tools +11 and chela +27 (all raised above). Measured 68714 at origin/main e050eb3, 68823 at this head via scripts/loc-gate.sh. No cap lowered.
 # 68609 -> 68714 (chela#1178 T4 PR-1c2 v2, loc_bump, 2026-12-01): exact +105, chela-kernel +1 and chela-tools +104 (both raised above). Measured 68609 at origin/main ffa2570, 68714 at this head via scripts/loc-gate.sh. No cap lowered.
 # 68106 -> 68609 (chela#1178 T4 PR-1c, loc_bump, 2026-12-01): exact +503, chela-providers +182, chela-tools +265 and chela-orchestrate +52 (all raised above) and chela-policy +4 (doc comments, under its own cap 2780). Measured 68106 at origin/main 315dc62, 68609 at this head via scripts/loc-gate.sh. No cap lowered.

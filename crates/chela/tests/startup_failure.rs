@@ -5,6 +5,7 @@
 //! stderr. Stream-json is unchanged: the cause travels as an `error` event (then `turn_end`)
 //! on stdout, and no `❌` line is printed. `--sessions` stops through the same channel with exit 0 and must
 //! print no failure line (a review of PR #648 caught a stray `❌ ` there).
+#![cfg(unix)]
 
 use std::path::Path;
 use std::process::{Command, Output};

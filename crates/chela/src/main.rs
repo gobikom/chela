@@ -42,11 +42,15 @@ use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 
+#[cfg(unix)]
 mod interactive_signals;
 mod logs;
+#[cfg(unix)]
 mod mcp_cli;
+#[cfg(unix)]
 mod plain_input;
 mod self_test;
+#[cfg(unix)]
 mod session_mode;
 
 /// `--auth subscription` is an Anthropic OAuth credential (chela#103 M4). Before chela#473 it
@@ -324,10 +328,18 @@ fn run_main() -> ProcessExitCode {
             Ok(()) => ProcessExitCode::SUCCESS,
             Err(code) => exit(code),
         },
+        #[cfg(unix)]
         Ok(Cli::SelfTest) => ProcessExitCode::from(self_test::run()),
+        #[cfg(not(unix))]
+        Ok(Cli::SelfTest) => refuse_unsupported_mode("self-test"),
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::Store(cmd)) => exit(run_store(cmd)),
+        #[cfg(unix)]
         Ok(Cli::Mcp(args)) => ProcessExitCode::from(mcp_cli::run(&args)),
+        // chela#1178 T4: the MCP config editor relies on unix file modes, O_NOFOLLOW and
+        // flock; it refuses off unix rather than editing a config without them.
+        #[cfg(not(unix))]
+        Ok(Cli::Mcp(_)) => refuse_unsupported_mode("mcp"),
         Ok(Cli::OneShot(options)) => {
             let code = run_one_shot(options);
             // chela#1008: Linux takes a still-running background subagent down with
@@ -340,14 +352,27 @@ fn run_main() -> ProcessExitCode {
         Ok(Cli::Interactive(options)) => {
             // chela#651 P1b: harden before any thread or child exists; a refusal is a
             // usage error that names the reason.
-            if options.approval_channel {
-                if let Err(message) = session_mode::harden_for_approval_channel() {
-                    return usage_failure(&message);
+            #[cfg(unix)]
+            {
+                if options.approval_channel {
+                    if let Err(message) = session_mode::harden_for_approval_channel() {
+                        return usage_failure(&message);
+                    }
                 }
+                exit(run_interactive(options))
             }
-            exit(run_interactive(options))
+            // chela#1178 T4: plain and framed interactive mode need a tty, signals and fd
+            // hardening that exist only on unix; refuse before any work (fail closed).
+            #[cfg(not(unix))]
+            {
+                let _ = options;
+                refuse_unsupported_mode("interactive mode")
+            }
         }
+        #[cfg(unix)]
         Ok(Cli::Attach(options)) => exit(session_mode::run_attach(options)),
+        #[cfg(not(unix))]
+        Ok(Cli::Attach(_)) => refuse_unsupported_mode("attach"),
         Ok(Cli::Orchestrate(opts)) => {
             let chela_bin = std::env::var_os("CHELA_BIN")
                 .map(std::path::PathBuf::from)
@@ -390,6 +415,21 @@ fn run_main() -> ProcessExitCode {
         }
         Err(message) => usage_failure(&message),
     }
+}
+
+/// The one stderr line a refused mode prints (chela#1178 T4).
+// Off unix only its test calls it on a unix host; the refusal itself is `cfg(not(unix))`.
+#[cfg_attr(unix, allow(dead_code))]
+fn unsupported_mode_message(mode: &str) -> String {
+    format!("{mode} is unsupported on this OS (chela#1178 T4)")
+}
+
+/// Refuses a mode this OS cannot run safely: one stderr line, exit 2 (`PolicyBlock`), no
+/// work done. Never an emulation (chela#1178 T4).
+#[cfg(not(unix))]
+fn refuse_unsupported_mode(mode: &str) -> ProcessExitCode {
+    eprintln!("chela: {}", unsupported_mode_message(mode));
+    exit(ExitCode::PolicyBlock)
 }
 
 fn usage_failure(message: &str) -> ProcessExitCode {
@@ -5050,6 +5090,11 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                         } else {
                             eprintln!("[chela] WARNING: migration decided but no session store — continuation will fail downstream");
                         }
+                        if !chela_policy::process_registry::process_tree_supervision_supported() {
+                            if let Some(e) = &wip.error {
+                                eprintln!("[chela] WARNING: no WIP checkpoint: {e}");
+                            }
+                        }
                         eprintln!(
                                 "[chela] context exhausted — migrating (chain depth {chain_depth}, wip_sha={:?})",
                                 wip.sha
@@ -5354,6 +5399,7 @@ fn warn_on_binary_version_mismatch() {
     }
 }
 
+#[cfg(unix)]
 fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#651 P1a: framed input is a different loop entirely (reader
     // thread, demux, spools). Plain-line mode falls through UNCHANGED — the
@@ -7534,6 +7580,25 @@ fn build_emitter(format: OutputFormat) -> EmitterConfig {
 
 #[cfg(test)]
 mod tests {
+    // chela#1178 T4: the one stderr line a refused mode prints (pinned on every host).
+    #[test]
+    fn the_unsupported_mode_line_names_the_mode_and_the_issue() {
+        assert_eq!(
+            super::unsupported_mode_message("attach"),
+            "attach is unsupported on this OS (chela#1178 T4)"
+        );
+    }
+
+    // chela#1178 T4: off unix a refusal exits 2 (`PolicyBlock`), never a clean exit.
+    #[cfg(not(unix))]
+    #[test]
+    fn a_refused_mode_exits_with_policy_block() {
+        assert_eq!(
+            format!("{:?}", super::refuse_unsupported_mode("attach")),
+            format!("{:?}", super::exit(super::ExitCode::PolicyBlock))
+        );
+    }
+
     // chela#877: the early-error stderr fallback renders a hostile provider
     // body as inert text on one line, like `TextRenderer::render_error`.
     #[test]
@@ -8549,6 +8614,7 @@ mod tests {
     /// Runs `f` with fd 2 pointing at a temp file and returns what was written to it.
     /// Only direct `io::stderr()` writes land there (the harness captures `eprintln!`), which
     /// is what the warning paths use; callers filter by a unique marker.
+    #[cfg(unix)]
     fn capture_fd2(f: impl FnOnce()) -> String {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         /// Puts fd 2 back when dropped, also when `f` panics.
@@ -8603,6 +8669,7 @@ mod tests {
 
     /// B37 (#1075): the text-mode provider-warning line, through a real fd-2 write: one
     /// line, prefixed, redacted (known value + credential shape) and control-free.
+    #[cfg(unix)]
     #[test]
     fn the_text_observer_provider_warning_reaches_stderr_redacted() {
         use chela_kernel::TurnObserver;
@@ -8653,6 +8720,7 @@ mod tests {
     /// chela#1126 review: under `-v` with stream-json the session observer is the stream
     /// observer plus `VerboseObserver`. A delivered warning prints nothing; an undelivered
     /// one prints exactly once, and a known value that is not credential-shaped is redacted.
+    #[cfg(unix)]
     #[test]
     fn a_verbose_stream_session_prints_an_undelivered_warning_once_and_redacted() {
         let secret = format!("plain{}", "q".repeat(20));

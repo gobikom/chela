@@ -10,6 +10,7 @@
 //! the skill file only needs to be registered-but-unreadable: `SkillRegistry::discover`
 //! stats the file (permission-independent) during startup, then the per-turn
 //! `std::fs::read_to_string` denies access deterministically — no mock API server needed.
+#![cfg(unix)]
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;

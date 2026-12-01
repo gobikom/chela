@@ -4,6 +4,7 @@
 //! `policy_waived` (allow-all with a credential present) and `mcp_init_failed`, or the
 //! fatal cause of a startup failure. Those events used to take seq 0. Now they are held
 //! and written right after `process_start` (ordering, never renumbering).
+#![cfg(unix)]
 
 use std::io::Write;
 use std::path::Path;

@@ -107,6 +107,23 @@ pub struct WipCommitResult {
 ///
 /// Uses [`chela_context::git_cmd::hardened_git`] for all git operations.
 pub fn wip_commit(cwd: &Path, session_id: &str) -> WipCommitResult {
+    wip_commit_if(
+        chela_policy::process_registry::process_tree_supervision_supported(),
+        cwd,
+        session_id,
+    )
+}
+
+/// chela#1178 T4: the pre-spawn gate. Where the OS cannot supervise the process tree no
+/// git is spawned and the checkpoint is refused with a message, never skipped silently.
+fn wip_commit_if(supported: bool, cwd: &Path, session_id: &str) -> WipCommitResult {
+    if !supported {
+        return WipCommitResult {
+            sha: None,
+            committed: false,
+            error: Some("WIP commit is unsupported on this OS (chela#1178 T4)".to_string()),
+        };
+    }
     let Some(top_level) = chela_context::git_cmd::repo_top_level(cwd) else {
         return WipCommitResult {
             sha: None,
@@ -200,6 +217,18 @@ pub fn wip_commit(cwd: &Path, session_id: &str) -> WipCommitResult {
 
 #[cfg(test)]
 mod tests {
+    /// chela#1178 T4: an unsupported OS refuses before any git spawn, with a message.
+    #[test]
+    fn wip_commit_refuses_when_unsupported() {
+        let dir = std::env::temp_dir();
+        let r = super::wip_commit_if(false, &dir, "s");
+        assert!(r.sha.is_none() && !r.committed);
+        assert!(r
+            .error
+            .expect("refusal message")
+            .contains("unsupported on this OS"));
+    }
+
     use super::*;
 
     #[test]

@@ -9,7 +9,7 @@
 //! - With the human channel the kernel is non-dumpable, so a same-uid process (an
 //!   MCP server, a provider, a tool child) cannot open `/proc/<kernel>/fd/0` to inject
 //!   lines; and K never appears in the event stream, the spool, stderr or kernel.log.
-
+#![cfg(unix)]
 // chela#1008: most tests here need `--approval-channel`, which is refused off Linux, so
 // their helpers go unused on macOS.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
