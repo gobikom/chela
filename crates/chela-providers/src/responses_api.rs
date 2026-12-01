@@ -252,7 +252,6 @@ impl ResponsesApiClient {
         // sequence split across chunks cannot corrupt a frame.
         let mut buffer = Vec::new();
         let mut events = Vec::new();
-        let mut text_open = false;
         let mut tool_calls: Vec<PendingCall> = Vec::new();
         let mut completed = false;
         // First server-side error event seen (response.failed/error/incomplete):
@@ -281,17 +280,10 @@ impl ResponsesApiClient {
                     &mut stream_error,
                 );
                 for event in &events[seen..] {
-                    match event {
-                        AssistantEvent::TextDelta(delta) => {
-                            sink.delta(delta);
-                            text_open = true;
-                        }
-                        // A tool call ends the text block before it (chela#1192 K1).
-                        AssistantEvent::ToolUse { .. } if text_open => {
-                            sink.boundary();
-                            text_open = false;
-                        }
-                        _ => {}
+                    // No boundary here: this stream's `ToolUse` events exist only after the
+                    // loop (`flush_tool_calls`), so a Codex call is one text block (#1201 item 1).
+                    if let AssistantEvent::TextDelta(delta) = event {
+                        sink.delta(delta);
                     }
                 }
             }

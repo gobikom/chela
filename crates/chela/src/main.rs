@@ -8866,9 +8866,9 @@ mod tests {
         ));
         on.on_text_delta("block one\n");
         on.on_text_block_end();
-        on.on_text_delta("block two\n");
+        // No new text after the boundary: only the block-end path's `wire_emitted` can reset.
         on.on_text_discard();
-        assert_eq!(kinds(&recorder).last().unwrap(), "message_delta_reset");
+        assert_eq!(kinds(&recorder), ["message_delta", "message_delta_reset"]);
         assert_eq!(
             kinds(&recorder)
                 .iter()

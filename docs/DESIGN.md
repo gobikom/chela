@@ -466,7 +466,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     followed directly by `turn_end {stop_reason: "duplicate_skipped"}`, with no `turn_start`
     and no `message`; `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);
     **live text previews** (chela#1192 K1, opt-in `--include-partial-messages`, with
-    `--interactive`; Codex/Responses provider only in this release): the stream adds
+    `--interactive`; Codex/Responses, Anthropic and OpenAI-chat providers): the stream adds
     `message_delta {text}` events ahead of the `message` they preview. Each delta is display-redacted
     (known values + credential shapes + private-key blocks) at line granularity — text is held
     back until a newline, before an unclosed `-----BEGIN`, and before a tail that could still become a known
@@ -474,8 +474,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     a prefix of the display-redacted `message` text of a call that has one text block. A tool call
     ends a text block: the held tail is released and the next block is redacted on its own, as its
     `message` is, so a call with several text blocks streams the blocks back to back (no separator). The Responses
-    stream flushes tool calls after all text, so today a Codex call has one block; the boundary is
-    for providers that interleave (chela#1192 PR-C).
+    stream flushes tool calls after all text, so a Codex call is one block; Anthropic ends a block
+    where a `tool_use` block stops (the mapper's split); an OpenAI-chat call is one block. The contract is per
+    `stream_live` call: no live state outlives it (chela#1192 PR-C, #1201 item 1).
     `message` stays the authoritative full text: a consumer that ignores `message_delta` sees
     exactly the previous wire, and without the flag no `message_delta` is ever emitted.
     `message_delta_reset {}` is sent iff `message_delta` was emitted and its attempt is then

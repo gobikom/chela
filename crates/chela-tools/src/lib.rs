@@ -3337,6 +3337,14 @@ impl ApiClient for AnthropicRuntimeClient {
     }
 
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+        self.stream_live(request, &mut chela_kernel::NoLiveSink)
+    }
+
+    fn stream_live(
+        &mut self,
+        request: ApiRequest,
+        sink: &mut dyn chela_kernel::LiveSink,
+    ) -> Result<StreamOutcome, RuntimeError> {
         if self.model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
             // chela#560 (C2): strip the internal boundary marker — it is a
             // cache-split signal, not model content.
@@ -3471,8 +3479,10 @@ impl ApiClient for AnthropicRuntimeClient {
                 .map_err(to_runtime_error)?;
             open = Some(None);
             let mut stream_events = Vec::new();
+            let mut live = LiveText::default();
 
             while let Some(event) = stream.next_event().await.map_err(to_runtime_error)? {
+                live.feed(&event, sink);
                 let wire_usage = match &event {
                     ApiStreamEvent::MessageStart(start) => Some(&start.message.usage),
                     ApiStreamEvent::MessageDelta(delta) => Some(&delta.usage),
@@ -3524,6 +3534,8 @@ impl ApiClient for AnthropicRuntimeClient {
                 });
             }
 
+            // The truncated stream's text is abandoned: the retry's `message` replaces it.
+            live.abandon(sink);
             retry_issued = request_issued();
             let response = self
                 .client
@@ -3998,6 +4010,81 @@ fn build_anthropic_request(
     msg_request
 }
 
+/// chela#1192 K1: the live text of one Anthropic stream, per `stream_live` call. Hands text out
+/// as its frames arrive (`message_start` / `content_block_start` text, then `text_delta`s, the
+/// same text `assistant_events_from_stream` keeps) and ends a text block where the mapper does:
+/// at a tool block's `content_block_stop`. State lives in the call, never in the client.
+#[derive(Default)]
+struct LiveText {
+    handed: bool,
+    open: bool,
+    /// Indices of tool blocks started but not yet stopped: the mapper files a tool under its
+    /// index and emits `ToolUse` only at that index's `content_block_stop`, so that is where a
+    /// text block ends, not where the tool starts.
+    tools: std::collections::BTreeSet<u32>,
+}
+
+impl LiveText {
+    fn text(&mut self, text: &str, sink: &mut dyn chela_kernel::LiveSink) {
+        if !text.is_empty() {
+            sink.delta(text);
+            self.handed = true;
+            self.open = true;
+        }
+    }
+
+    fn block(
+        &mut self,
+        index: u32,
+        block: &OutputContentBlock,
+        sink: &mut dyn chela_kernel::LiveSink,
+    ) {
+        match block {
+            OutputContentBlock::Text { text } => self.text(text, sink),
+            OutputContentBlock::ToolUse { .. } => {
+                self.tools.insert(index);
+            }
+            _ => {}
+        }
+    }
+
+    fn feed(&mut self, event: &ApiStreamEvent, sink: &mut dyn chela_kernel::LiveSink) {
+        match event {
+            ApiStreamEvent::MessageStart(start) => {
+                for (position, block) in start.message.content.iter().enumerate() {
+                    self.block(u32::try_from(position).unwrap_or(u32::MAX), block, sink);
+                }
+            }
+            ApiStreamEvent::ContentBlockStart(start) => {
+                self.block(start.index, &start.content_block, sink);
+            }
+            ApiStreamEvent::ContentBlockDelta(delta) => {
+                if let ContentBlockDelta::TextDelta { text } = &delta.delta {
+                    self.text(text, sink);
+                }
+            }
+            ApiStreamEvent::ContentBlockStop(stop) => {
+                // Always forget the tool; only a still-open text block needs the boundary.
+                let was_tool = self.tools.remove(&stop.index);
+                if was_tool && std::mem::take(&mut self.open) {
+                    sink.boundary();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The attempt is abandoned (the truncated stream is retried without streaming): retract
+    /// what it handed out, once.
+    fn abandon(&mut self, sink: &mut dyn chela_kernel::LiveSink) {
+        if std::mem::take(&mut self.handed) {
+            sink.discard();
+        }
+        self.open = false;
+        self.tools.clear();
+    }
+}
+
 /// Emit a text block, or hand back a tool block for the caller to file under its index.
 ///
 /// Returns the tool rather than storing it because the two callers file it differently: the
@@ -4207,6 +4294,14 @@ impl ApiClient for OpenAIRuntimeClient {
     }
 
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+        self.stream_live(request, &mut chela_kernel::NoLiveSink)
+    }
+
+    fn stream_live(
+        &mut self,
+        request: ApiRequest,
+        sink: &mut dyn chela_kernel::LiveSink,
+    ) -> Result<StreamOutcome, RuntimeError> {
         // chela#560 (C2): strip the internal boundary marker before joining.
         let system = join_system_sections(&request.system_prompt);
 
@@ -4246,7 +4341,7 @@ impl ApiClient for OpenAIRuntimeClient {
         let streamed = block_on_counted(
             &self.runtime,
             &mut self.failed_calls,
-            self.client.stream_chat(&chat_request),
+            self.client.stream_chat_with(&chat_request, sink),
         )?;
         let (mut events, provider_finished) =
             count_failed_call(&mut self.failed_calls, streamed).map_err(map_provider_error)?;
@@ -5715,6 +5810,156 @@ mod tests {
             !sys_text.contains("__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"),
             "boundary marker must not leak to the wire"
         );
+    }
+
+    /// chela#1192 K1: the text `LiveText` hands out equals the `TextDelta` text the mapper keeps;
+    /// a tool block after text ends the block once; `abandon` discards once and only if text went.
+    #[test]
+    fn anthropic_live_text_matches_the_mapped_text_and_abandons_once() {
+        use super::{assistant_events_from_stream, AssistantEvent, LiveText};
+        use chela_providers::{
+            ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent,
+            ContentBlockStopEvent, OutputContentBlock, StreamEvent,
+        };
+        #[derive(Default)]
+        struct Rec(Vec<String>);
+        impl chela_kernel::LiveSink for Rec {
+            fn delta(&mut self, text: &str) {
+                self.0.push(format!("d:{text}"));
+            }
+            fn discard(&mut self) {
+                self.0.push("discard".into());
+            }
+            fn boundary(&mut self) {
+                self.0.push("boundary".into());
+            }
+        }
+        let text = |i: u32, t: &str| {
+            StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+                index: i,
+                delta: ContentBlockDelta::TextDelta {
+                    text: t.to_string(),
+                },
+            })
+        };
+        let events = vec![
+            text(0, "Hel"),
+            text(0, ""),
+            text(0, "lo"),
+            StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+                index: 1,
+                content_block: OutputContentBlock::ToolUse {
+                    id: "t".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({}),
+                },
+            }),
+            StreamEvent::ContentBlockStop(ContentBlockStopEvent { index: 1 }),
+        ];
+        let mut sink = Rec::default();
+        let mut live = LiveText::default();
+        for event in &events {
+            live.feed(event, &mut sink);
+        }
+        assert_eq!(sink.0, ["d:Hel", "d:lo", "boundary"]);
+        let (mapped, _) = assistant_events_from_stream(events);
+        let mapped_text: String = mapped
+            .iter()
+            .filter_map(|e| match e {
+                AssistantEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mapped_text, "Hello");
+        live.abandon(&mut sink);
+        live.abandon(&mut sink);
+        assert_eq!(sink.0.iter().filter(|e| *e == "discard").count(), 1);
+        let mut none = Rec::default();
+        LiveText::default().abandon(&mut none);
+        assert!(none.0.is_empty(), "no text, no discard");
+    }
+
+    /// chela#1192 K1 (R1 Medium): frames a provider need not keep in Anthropic's order. Text
+    /// arriving between a tool block's start and its stop belongs to the SAME final text block
+    /// (the mapper files `ToolUse` at the stop), so no boundary may fall before the stop: a
+    /// boundary at the tool's start would end the block early and `finish()` would release a
+    /// tail the one-block final text still holds back.
+    #[test]
+    fn anthropic_live_boundary_follows_the_mapper_not_the_tool_start() {
+        use super::{assistant_events_from_stream, AssistantEvent, LiveText};
+        use chela_providers::{
+            ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent,
+            ContentBlockStopEvent, OutputContentBlock, StreamEvent,
+        };
+        #[derive(Default)]
+        struct Rec(Vec<String>);
+        impl chela_kernel::LiveSink for Rec {
+            fn delta(&mut self, text: &str) {
+                self.0.push(format!("d:{text}"));
+            }
+            fn discard(&mut self) {
+                self.0.push("discard".into());
+            }
+            fn boundary(&mut self) {
+                self.0.push("boundary".into());
+            }
+        }
+        let text = |t: &str| {
+            StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+                index: 0,
+                delta: ContentBlockDelta::TextDelta {
+                    text: t.to_string(),
+                },
+            })
+        };
+        let tool_start = || {
+            StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+                index: 1,
+                content_block: OutputContentBlock::ToolUse {
+                    id: "t".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({}),
+                },
+            })
+        };
+        let stop = |i: u32| StreamEvent::ContentBlockStop(ContentBlockStopEvent { index: i });
+        // text, tool start, MORE text, tool stop, text again.
+        let events = vec![
+            text("token: AAAA"),
+            tool_start(),
+            text("BBBB\n"),
+            stop(1),
+            text("after"),
+        ];
+        let mut sink = Rec::default();
+        let mut live = LiveText::default();
+        for event in &events {
+            live.feed(event, &mut sink);
+        }
+        assert_eq!(
+            sink.0,
+            ["d:token: AAAA", "d:BBBB\n", "boundary", "d:after"],
+            "the boundary falls at the stop, after the text that arrived in between"
+        );
+        // The mapper agrees: one text block "token: AAAABBBB\n", then ToolUse, then "after".
+        let (mapped, _) = assistant_events_from_stream(events);
+        let shape: Vec<&str> = mapped
+            .iter()
+            .filter_map(|e| match e {
+                AssistantEvent::TextDelta(t) => Some(t.as_str()),
+                AssistantEvent::ToolUse { .. } => Some("<tool>"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shape, ["token: AAAA", "BBBB\n", "<tool>", "after"]);
+        // A tool that never stops (truncated stream) is flushed at the end by the mapper: no
+        // boundary mid-stream, and a stop for an index that never started is not one either.
+        let mut sink = Rec::default();
+        let mut live = LiveText::default();
+        for event in [text("x"), tool_start(), text("y"), stop(7)] {
+            live.feed(&event, &mut sink);
+        }
+        assert_eq!(sink.0, ["d:x", "d:y"]);
     }
 
     /// chela#475: thinking blocks are parsed and DROPPED — the surrounding text and tool

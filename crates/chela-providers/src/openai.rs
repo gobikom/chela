@@ -67,6 +67,19 @@ impl OpenAIClient {
         &self,
         request: &OpenAIChatRequest,
     ) -> Result<(Vec<AssistantEvent>, bool), ApiError> {
+        self.stream_chat_with(request, &mut chela_kernel::NoLiveSink)
+            .await
+    }
+
+    /// [`Self::stream_chat`], handing each non-empty `delta.content` to `sink` as its frame is
+    /// parsed (chela#1192 K1). The returned events are the same either way. A chat stream is
+    /// never retried inside this call, so an error leaves nothing for `sink.discard()` here:
+    /// the caller's retraction (the fallback layer, or the kernel on a failed call) covers it.
+    pub async fn stream_chat_with(
+        &self,
+        request: &OpenAIChatRequest,
+        sink: &mut dyn chela_kernel::LiveSink,
+    ) -> Result<(Vec<AssistantEvent>, bool), ApiError> {
         let url = format!("{}/chat/completions", self.base_url);
 
         let mut headers = HeaderMap::new();
@@ -160,6 +173,14 @@ impl OpenAIClient {
                             return Err(error);
                         }
                         if let Ok(chunk) = serde_json::from_str::<OpenAIStreamChunk>(data) {
+                            // Same text, same order as `openai_chunks_to_events` keeps.
+                            for choice in &chunk.choices {
+                                if let Some(text) =
+                                    choice.delta.content.as_deref().filter(|t| !t.is_empty())
+                                {
+                                    sink.delta(text);
+                                }
+                            }
                             chunks.push(chunk);
                         }
                     }
@@ -696,5 +717,128 @@ mod plan_note_tests {
                 "[plan] plan-1-a: the user cancelled the plan; stop executing its steps.".into()
             ))
         );
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    struct Collect<'a>(&'a mut Vec<String>);
+    impl chela_kernel::LiveSink for Collect<'_> {
+        fn delta(&mut self, text: &str) {
+            self.0.push(text.to_string());
+        }
+        fn discard(&mut self) {}
+    }
+
+    /// chela#1192 K1: the live deltas are the `TextDelta` events' text, in order; an empty
+    /// `content` and a tool-call chunk hand out nothing; the sink changes no event.
+    #[test]
+    fn live_deltas_equal_the_final_text_and_change_no_event() {
+        use std::io::{Read, Write};
+        const SSE: &str = concat!(
+            "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",",
+            "\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let run = |live: bool| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().expect("accept");
+                let mut buffer = [0u8; 8192];
+                let _ = conn.read(&mut buffer);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n",
+                    SSE.len()
+                );
+                let _ = conn.write_all(head.as_bytes());
+                let _ = conn.write_all(SSE.as_bytes());
+                let _ = conn.flush();
+            });
+            let client =
+                OpenAIClient::new(Credential::new("key")).with_base_url(format!("http://{addr}"));
+            let request = OpenAIChatRequest {
+                model: "m".to_string(),
+                messages: vec![],
+                tools: None,
+                max_tokens: None,
+                max_completion_tokens: None,
+                stream: true,
+                stream_options: None,
+            };
+            let runtime = tokio::runtime::Runtime::new().expect("rt");
+            let mut deltas = Vec::new();
+            let outcome = if live {
+                runtime.block_on(client.stream_chat_with(&request, &mut Collect(&mut deltas)))
+            } else {
+                runtime.block_on(client.stream_chat(&request))
+            };
+            server.join().expect("server");
+            (outcome.expect("stream"), deltas)
+        };
+        let ((live_events, live_done), deltas) = run(true);
+        let ((plain_events, plain_done), none) = run(false);
+        let final_text: String = live_events
+            .iter()
+            .filter_map(|e| match e {
+                AssistantEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, ["Hel", "lo"]);
+        assert_eq!(deltas.concat(), final_text);
+        assert!(none.is_empty());
+        assert_eq!(live_events, plain_events);
+        assert_eq!((live_done, plain_done), (true, true));
+    }
+
+    /// chela#1192 K1 (R1 Medium): an HTTP 200 stream that fails with an error frame AFTER a
+    /// delta returns the error; the delta was handed out and the caller retracts it.
+    #[test]
+    fn an_error_frame_after_a_delta_is_an_error_with_the_delta_handed_out() {
+        use std::io::{Read, Write};
+        const SSE: &str = concat!(
+            "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+            "data: {\"error\":{\"type\":\"overloaded\",\"message\":\"try later\"}}\n\n",
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut buffer = [0u8; 8192];
+            let _ = conn.read(&mut buffer);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n",
+                SSE.len()
+            );
+            let _ = conn.write_all(head.as_bytes());
+            let _ = conn.write_all(SSE.as_bytes());
+            let _ = conn.flush();
+        });
+        let client =
+            OpenAIClient::new(Credential::new("key")).with_base_url(format!("http://{addr}"));
+        let request = OpenAIChatRequest {
+            model: "m".to_string(),
+            messages: vec![],
+            tools: None,
+            max_tokens: None,
+            max_completion_tokens: None,
+            stream: true,
+            stream_options: None,
+        };
+        let runtime = tokio::runtime::Runtime::new().expect("rt");
+        let mut deltas = Vec::new();
+        let outcome =
+            runtime.block_on(client.stream_chat_with(&request, &mut Collect(&mut deltas)));
+        server.join().expect("server");
+        assert!(outcome.is_err(), "the error frame is an error");
+        assert_eq!(deltas, ["Hel"]);
     }
 }
