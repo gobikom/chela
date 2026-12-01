@@ -77,6 +77,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+#[path = "sandbox_macos.rs"]
+mod macos;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum FilesystemIsolationMode {
@@ -633,6 +636,33 @@ pub(crate) fn unconfined_warn_count() -> usize {
 pub(crate) const NO_UNSHARE_REASON: &str =
     "filesystem confinement unavailable (requires Linux with `unshare`)";
 
+/// macOS, a call that asked for no filesystem confinement: nothing is unavailable, the
+/// call simply runs unconfined, so the reason must not say "requires Linux".
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) const NOT_REQUESTED_REASON: &str = "filesystem confinement not requested for this call";
+
+/// The reason an unconfined off-Linux call names. macOS names its own cause (the probe
+/// verdict) and, when it has none, that confinement was not requested; every other host
+/// keeps the fixed "requires Linux" text.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn off_linux_unconfined_reason(macos: bool, fallback_reason: Option<&str>) -> &str {
+    if macos {
+        fallback_reason.unwrap_or(NOT_REQUESTED_REASON)
+    } else {
+        NO_UNSHARE_REASON
+    }
+}
+
+/// Why namespace or network isolation (`what`) is unavailable. Only Linux has `unshare`,
+/// so macOS must not be told to install it.
+fn isolation_unavailable_reason(what: &str, macos: bool) -> String {
+    if macos {
+        format!("{what} isolation unavailable (not supported on macOS)")
+    } else {
+        format!("{what} isolation unavailable (requires Linux with `unshare`)")
+    }
+}
+
 pub(crate) fn warn_unconfined(reason: &str) {
     let mut seen = UNCONFINED_WARNED.lock().unwrap_or_else(|e| e.into_inner());
     if seen.as_deref() == Some(reason) {
@@ -762,6 +792,20 @@ pub(crate) fn force_probe_reason(reason: Option<&str>) -> PriorProbe {
     seen.last_inconclusive = reason.map(|r| (Instant::now(), r.to_string()));
     seen.in_flight = false; // a seed must never wedge the single-flight flag
     previous
+}
+
+/// chela#1178 T4 PR-2: the verdict [`force_probe_reason`] seeded into the shared state, so the
+/// macOS backend honours the same test seam as the Linux probe. `None` when nothing was seeded.
+#[cfg(test)]
+pub(crate) fn seeded_probe_reason() -> Option<Option<String>> {
+    let seen = PROBE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.supported {
+        Some(None)
+    } else {
+        seen.last_inconclusive
+            .as_ref()
+            .map(|(_, reason)| Some(reason.clone()))
+    }
 }
 
 /// chela#910 R1 review: restore a prior returned by [`force_probe_reason`] exactly —
@@ -962,6 +1006,16 @@ fn classify_probe_exit(code: Option<i32>, stdout: &str, stderr: &str) -> ProbeRe
         .lines()
         .rev()
         .find_map(|line| line.trim().strip_prefix("STAGE="));
+    // chela#1178 T4 PR-2: the macOS probe tags a leak it proved (a read or write outside the
+    // workspace was allowed). That is a definitive refusal, never "will retry". No Linux probe
+    // script prints this tag, so the Linux path is unchanged.
+    if stage == Some("confine") {
+        return ProbeResult::Refused(format!(
+            "filesystem confinement did not hold (re-checked every {}s): {}",
+            PROBE_RETHROTTLE.as_secs(),
+            last_line(stderr)
+        ));
+    }
     let kernel_stage = matches!(stage, Some("userns") | Some("mount"));
     let lower = stderr.to_ascii_lowercase();
     let denied = ["operation not permitted", "permission denied", "apparmor"]
@@ -1447,8 +1501,11 @@ pub fn resolve_sandbox_status_for_request(request: &SandboxRequest, cwd: &Path) 
     // able to do it, which is settled by probing, and the probe only runs when it is asked
     // for. The launcher below emits the confinement prelude on exactly this condition, and
     // `couples_filesystem_active_to_the_built_command` pins the two together.
-    let (filesystem_active, confinement_reason) =
-        resolve_filesystem_confinement(request, namespace_supported);
+    let (filesystem_active, confinement_reason) = if cfg!(target_os = "macos") {
+        macos::resolve(request)
+    } else {
+        resolve_filesystem_confinement(request, namespace_supported)
+    };
     // The trust error above already says why; the generic "requires unshare" line after it
     // contradicted it (a trusted-launcher failure is not a missing `unshare`).
     if let Some(reason) = confinement_reason {
@@ -1475,12 +1532,16 @@ pub fn resolve_sandbox_status_for_request(request: &SandboxRequest, cwd: &Path) 
     let trust_reported = cfg!(target_os = "linux") && launcher_trust.is_err();
     if request.enabled && request.namespace_restrictions && !namespace_supported && !trust_reported
     {
-        fallback_reasons
-            .push("namespace isolation unavailable (requires Linux with `unshare`)".to_string());
+        fallback_reasons.push(isolation_unavailable_reason(
+            "namespace",
+            cfg!(target_os = "macos"),
+        ));
     }
     if request.enabled && request.network_isolation && !network_supported && !trust_reported {
-        fallback_reasons
-            .push("network isolation unavailable (requires Linux with `unshare`)".to_string());
+        fallback_reasons.push(isolation_unavailable_reason(
+            "network",
+            cfg!(target_os = "macos"),
+        ));
     }
     if request.enabled
         && request.filesystem_mode == FilesystemIsolationMode::AllowList
@@ -1528,6 +1589,21 @@ pub fn build_linux_sandbox_command(
     status: &SandboxStatus,
 ) -> Option<LinuxSandboxCommand> {
     build_launcher(command, cwd, status, &TRUSTED_BIN_DIRS)
+}
+
+/// chela#1178 T4 PR-2: the one launcher the tools build. Linux calls the function above
+/// unchanged, macOS the Seatbelt backend; any other OS has none.
+#[must_use]
+pub fn build_os_sandbox_command(
+    command: &str,
+    cwd: &Path,
+    status: &SandboxStatus,
+) -> Option<LinuxSandboxCommand> {
+    if cfg!(target_os = "macos") {
+        macos::build(command, cwd, status)
+    } else {
+        build_linux_sandbox_command(command, cwd, status)
+    }
 }
 
 /// Directories the launcher's binaries come from, never `$PATH` (chela#900): a confined
@@ -2044,6 +2120,38 @@ mod tests {
         ProbeResult, ProbeState, Reap, SandboxConfig, PROBE_WAIT_BOUND,
     };
     use std::path::Path;
+
+    /// chela#1178 T4 PR-2b: an unconfined macOS call names its own cause, never "requires
+    /// Linux"; every other host keeps the fixed text; isolation text never sends a macOS
+    /// operator to `unshare`.
+    #[test]
+    fn off_linux_reasons_name_the_host_not_unshare() {
+        assert_eq!(
+            super::off_linux_unconfined_reason(true, None),
+            "filesystem confinement not requested for this call"
+        );
+        assert_eq!(
+            super::off_linux_unconfined_reason(true, Some("seatbelt denied")),
+            "seatbelt denied"
+        );
+        assert_eq!(
+            super::off_linux_unconfined_reason(false, None),
+            super::NO_UNSHARE_REASON
+        );
+        assert_eq!(
+            super::off_linux_unconfined_reason(false, Some("ignored")),
+            super::NO_UNSHARE_REASON
+        );
+        assert!(!super::NOT_REQUESTED_REASON.contains("Linux"));
+        assert_eq!(
+            super::isolation_unavailable_reason("network", true),
+            "network isolation unavailable (not supported on macOS)"
+        );
+        assert_eq!(
+            super::isolation_unavailable_reason("namespace", false),
+            "namespace isolation unavailable (requires Linux with `unshare`)"
+        );
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Barrier, Condvar, Mutex};
     use std::time::{Duration, Instant};

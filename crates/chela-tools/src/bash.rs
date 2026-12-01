@@ -64,7 +64,7 @@ const CAPTURE_CHUNK_BYTES: usize = 64 * 1024;
 const REAP_GRACE_MS: u64 = 2_000;
 
 use crate::sandbox::{
-    base_command, build_linux_sandbox_command, isolate_launcher_env, launcher_refusal,
+    base_command, build_os_sandbox_command, isolate_launcher_env, launcher_refusal,
     resolve_sandbox_status_for_request, warn_unconfined, FilesystemIsolationMode, SandboxConfig,
     SandboxStatus,
 };
@@ -432,8 +432,13 @@ pub(crate) fn execute_bash_with_gh(
     // whether or not it asked: one stderr warning, and CHELA_REQUIRE_CONFINEMENT refuses.
     // (A preset that asked for confinement was refused just above.)
     #[cfg(not(target_os = "linux"))]
-    if off_linux_switch_applies() {
-        proceed_unconfined(crate::sandbox::NO_UNSHARE_REASON)?;
+    if !sandbox_status.filesystem_active && off_linux_switch_applies() {
+        // macOS names its own cause (the probe verdict, else "not requested").
+        let reason = crate::sandbox::off_linux_unconfined_reason(
+            cfg!(target_os = "macos"),
+            sandbox_status.fallback_reason.as_deref(),
+        );
+        proceed_unconfined(reason)?;
     }
 
     if input.run_in_background.unwrap_or(false) {
@@ -1230,6 +1235,15 @@ pub fn preset_sandbox_status(
     resolve_sandbox_status_for_request(&request, cwd)
 }
 
+/// The remedy named in the operator-preset refusal: user namespaces are a Linux remedy.
+fn confinement_remedy(macos: bool) -> &'static str {
+    if macos {
+        "use --sandbox danger-full-access"
+    } else {
+        "enable user namespaces or use --sandbox danger-full-access"
+    }
+}
+
 pub(crate) fn require_operator_confinement(
     preset: Option<chela_kernel::config::SandboxPreset>,
     status: &SandboxStatus,
@@ -1241,9 +1255,10 @@ pub(crate) fn require_operator_confinement(
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "operator sandbox preset '{}' requires filesystem confinement: {}; enable user namespaces or use --sandbox danger-full-access",
+                "operator sandbox preset '{}' requires filesystem confinement: {}; {}",
                 preset.as_str(),
-                status.fallback_reason.as_deref().unwrap_or("unavailable")
+                status.fallback_reason.as_deref().unwrap_or("unavailable"),
+                confinement_remedy(cfg!(target_os = "macos"))
             ),
         ));
     }
@@ -1294,7 +1309,7 @@ pub(crate) fn prepare_command(
         prepare_sandbox_dirs(cwd);
     }
 
-    if let Some(launcher) = build_linux_sandbox_command(command, cwd, sandbox_status) {
+    if let Some(launcher) = build_os_sandbox_command(command, cwd, sandbox_status) {
         notes.extend(launcher.refusal.clone());
         let trusted = launcher.env.clone();
         // The one host-side constructor (chela#903): every launcher mode is cleared and rebuilt
@@ -1398,7 +1413,7 @@ mod tests {
     /// The reason an unconfined run names: the forced probe verdict on Linux; off Linux
     /// the launcher is never built, so always the fixed "requires Linux" one (chela#1008).
     fn expected_reason(forced: &'static str) -> &'static str {
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             forced
         } else {
             crate::sandbox::NO_UNSHARE_REASON
@@ -1539,10 +1554,22 @@ mod tests {
             let message = error.to_string();
             assert!(message.contains("test probe unavailable"));
             assert!(message.contains(preset.as_str()));
-            assert!(message.contains("enable user namespaces"));
+            assert!(message.contains(super::confinement_remedy(cfg!(target_os = "macos"))));
             assert!(message.contains("--sandbox danger-full-access"));
         }
         assert!(require_operator_confinement(None, &status).is_ok());
+    }
+
+    #[test]
+    fn confinement_remedy_names_user_namespaces_only_off_macos() {
+        assert_eq!(
+            super::confinement_remedy(false),
+            "enable user namespaces or use --sandbox danger-full-access"
+        );
+        assert_eq!(
+            super::confinement_remedy(true),
+            "use --sandbox danger-full-access"
+        );
     }
 
     fn input(command: &str) -> BashCommandInput {
@@ -2675,7 +2702,7 @@ mod tests {
     /// a non-Linux call runs unconfined with ONE stderr warning naming Linux, and
     /// `CHELA_REQUIRE_CONFINEMENT` (a truthy or an unrecognized value) refuses it with
     /// nothing spawned. An operator preset that asks for confinement is refused outright.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn off_linux_every_call_is_unconfined_and_warned_or_refused() {
         let _guard = crate::test_env_lock();
@@ -2721,6 +2748,40 @@ mod tests {
             );
         }
         drop(restore);
+        OFF_LINUX_SWITCH.with(|on| on.set(false));
+    }
+
+    /// chela#1178 T4 PR-2: on macOS the gate keys on `filesystem_active`. An inactive preset
+    /// is refused with the probe's own reason (never the Linux-only text); an active one runs
+    /// confined with no unconfined warning. Runs in the macOS portability dispatch.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_gate_names_the_probe_reason_and_skips_an_active_call() {
+        let _guard = crate::test_env_lock();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        OFF_LINUX_SWITCH.with(|on| on.set(true));
+        {
+            let _restore = RestoreEnvAndProbe::new(None, Some("chela#1178 forced seatbelt denial"));
+            let refused =
+                execute_bash_with_preset(input("printf nope"), Some(SandboxPreset::ReadOnly))
+                    .expect_err("an inactive preset is refused");
+            let message = refused.to_string();
+            assert!(
+                message.contains("forced seatbelt denial") && !message.contains("requires Linux"),
+                "{message}"
+            );
+        }
+        {
+            let _restore = RestoreEnvAndProbe::new(None, None);
+            let output =
+                execute_bash_with_preset(input("printf ok"), Some(SandboxPreset::WorkspaceWrite))
+                    .expect("an active preset runs confined");
+            assert_eq!(output.stdout, "ok");
+            assert!(
+                !output.stderr.contains("WITHOUT filesystem confinement"),
+                "{output:?}"
+            );
+        }
         OFF_LINUX_SWITCH.with(|on| on.set(false));
     }
 
