@@ -165,9 +165,22 @@ impl Scratch {
             .map_or(0, |d| d.as_nanos());
         let path =
             std::env::temp_dir().join(format!("chela-self-test-{}-{nanos}", std::process::id()));
-        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-            .create(&path)?;
-        Ok(Self(path))
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+                .create(&path)?;
+            Ok(Self(path))
+        }
+        // chela#1178 T4: a private (0700) scratch dir cannot be made off unix; refuse
+        // rather than run the self-test in a world-readable one.
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "self-test scratch directory needs unix file modes (chela#1178 T4)",
+            ))
+        }
     }
 }
 

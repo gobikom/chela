@@ -4,6 +4,7 @@
 //! process (an MCP server, a provider, a tool) cannot read the session key from
 //! `/proc/<kernel>/mem`, `environ` or a core dump. Linux marks a non-dumpable
 //! process's `/proc/<pid>` entries as owned by root, which is what this test checks.
+#![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt;

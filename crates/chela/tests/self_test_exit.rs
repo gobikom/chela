@@ -367,6 +367,7 @@ fn a_policy_override_cannot_lift_the_probe_gate() {
 
 // chela#625: agent/ models run tools inside the Claude Code subprocess, out of the policy's
 // reach — the self-test refuses to start one (the fake `claude` must never run).
+#[cfg(unix)]
 #[test]
 fn an_agent_model_is_refused_before_it_can_run() {
     // Both spellings route to the subprocess: build_runtime strips `chela/` first.

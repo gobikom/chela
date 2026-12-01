@@ -11,6 +11,7 @@
 //! the delegation prefix does not exist, so `ping_reply` falls back to the reply file only.
 //! chela#1025: "does not exist" is made true by a test-owned tmux socket dir — the child
 //! never asks the ambient or the default server, which could hold a session of that name.
+#![cfg(unix)]
 
 mod common;
 

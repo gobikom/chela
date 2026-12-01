@@ -5,6 +5,7 @@
 //! `provider_usage` lines inside it and that its cost is the pricing function applied to those
 //! sums (turns) or the sum of its turns' costs (tasks, process). chela#869: a close whose calls
 //! could none of them be priced logs no cost at all — unknown, never $0.
+#![cfg(unix)]
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

@@ -10,6 +10,7 @@
 //! - B14: the child's `process_start` carries the parent's tool_use id, and the parent's
 //!   log has `subagent_start` / `subagent_end` for it.
 //! - B1: an unknown `subagent_type` is a tool error and starts no child.
+#![cfg(unix)]
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

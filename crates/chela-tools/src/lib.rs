@@ -2484,6 +2484,8 @@ impl ToolExecutor for ChelaToolExecutor {
 
     /// chela#651 P1c (K4): the user's `read_file` under the session root (the
     /// process cwd), scanned with this executor's #491 redactor.
+    // chela#1178 T4: off unix the early refusal below makes the body unreachable by design.
+    #[cfg_attr(not(unix), allow(unreachable_code))]
     fn read_user_file(
         &mut self,
         path: &str,

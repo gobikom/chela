@@ -6,6 +6,7 @@
 //! that warning — the observer's — and none from the provider's parser; in
 //! stream-json mode the warning is an `error` event with `fatal: false`.
 //! Fixtures are synthetic: the stored token is a fake, the mock is loopback.
+#![cfg(unix)]
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
