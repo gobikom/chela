@@ -11,6 +11,7 @@
 use chela_context::{ContentBlock, ConversationMessage};
 use chela_kernel::{AssistantEvent, RuntimeError, TokenUsage};
 use serde_json::{json, Value};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -377,6 +378,31 @@ fn occupancy_of(usage: TokenUsage) -> u32 {
         .saturating_add(usage.cache_read_input_tokens)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Counts real `claude` spawns, so a test shows a refusal spawned nothing.
+    static CLAUDE_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// chela#1178 T4: the pre-spawn gate for both `claude` subprocess sites. Off unix the
+/// process tree cannot be supervised, so it refuses BEFORE the spawn rather than run a
+/// subprocess nothing can reap. `supported` is a parameter so a test can drive the
+/// refusal on Linux.
+fn spawn_claude(
+    supported: bool,
+    cmd: &mut tokio::process::Command,
+) -> io::Result<tokio::process::Child> {
+    if !supported {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "process-tree supervision is unsupported on this OS",
+        ));
+    }
+    #[cfg(test)]
+    CLAUDE_SPAWNS.with(|n| n.set(n.get() + 1));
+    cmd.spawn()
+}
+
 /// Read one `usage` object off the claude CLI's stream-json wire.
 ///
 /// # Which `usage` object, and why it is not the obvious one
@@ -546,13 +572,16 @@ pub async fn stream(
     // this for plain mode's subagent teardown). A one-shot `-p` run installs
     // no token and keeps sharing chela's foreground group.
     let session = chela_kernel::interrupt::session_token();
+    #[cfg(unix)]
     if session.is_some() {
         cmd.process_group(0);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude: {e}")))?;
+    let mut child = spawn_claude(
+        chela_policy::process_registry::process_tree_supervision_supported(),
+        &mut cmd,
+    )
+    .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude: {e}")))?;
     let group = register_group(&mut child, session.is_some())
         .await
         .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude: {e}")))?;
@@ -1233,13 +1262,16 @@ impl AgentSession {
         // chela#651 P1a-int: session mode and plain `--interactive` alike
         // (chela#827 PR-A) — see the comment on the other call site above.
         let in_session = chela_kernel::interrupt::session_token().is_some();
+        #[cfg(unix)]
         if in_session {
             cmd.process_group(0);
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude (bridge): {e}")))?;
+        let mut child = spawn_claude(
+            chela_policy::process_registry::process_tree_supervision_supported(),
+            &mut cmd,
+        )
+        .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude (bridge): {e}")))?;
         let group = register_group(&mut child, in_session)
             .await
             .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude (bridge): {e}")))?;
@@ -2065,6 +2097,23 @@ impl AgentSession {
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
+
+    /// chela#1178 T4: an unsupported OS refuses before the spawn; the unix positive
+    /// control shows the counter moves, so zero is not a dead counter.
+    #[tokio::test]
+    async fn spawn_claude_refuses_before_spawn_when_unsupported() {
+        let before = super::CLAUDE_SPAWNS.with(std::cell::Cell::get);
+        let mut cmd = tokio::process::Command::new("true");
+        let refused = super::spawn_claude(false, &mut cmd);
+        assert!(refused.is_err_and(|e| e.kind() == std::io::ErrorKind::Unsupported));
+        assert_eq!(super::CLAUDE_SPAWNS.with(std::cell::Cell::get), before);
+        #[cfg(unix)]
+        {
+            let mut child = super::spawn_claude(true, &mut cmd).expect("spawns");
+            let _ = child.wait().await;
+            assert_eq!(super::CLAUDE_SPAWNS.with(std::cell::Cell::get), before + 1);
+        }
+    }
 
     /// chela#1014 addendum E (codex QA r1 #5): SDK stderr is credential-scrubbed and
     /// control-free — a token, TAB, U+061C and U+2060 go; ZWNJ/ZWJ stay. The subtype

@@ -1537,6 +1537,7 @@ mod tests {
     /// store was mis-shaped, unreadable or in the wrong place would make `from_env` return
     /// `MissingApiKey` for the wrong reason and this test would go green having proved nothing
     /// (brief HC-3).
+    #[cfg(unix)]
     #[test]
     fn saved_oauth_is_not_consulted_even_with_a_readable_claude_code_store() {
         let _guard = env_lock();

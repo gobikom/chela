@@ -15,6 +15,7 @@ use std::time::Duration;
 use chela_providers::process_group::TrackedGroup;
 
 use chela_context::redactor::SecretRedactor;
+#[cfg(unix)]
 use chela_policy::child_env::clear_signal_mask;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -328,6 +329,17 @@ fn check_gh_store_mounts(
     Ok(())
 }
 
+/// chela#1178 T4: the token read is symlink-safe through unix `openat`; off unix it is
+/// refused rather than done with a weaker open.
+#[cfg(not(unix))]
+fn gh_token(_path: &std::path::Path, _cwd: &std::path::Path) -> io::Result<String> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "sandbox.gh_token_file: unsupported on this OS",
+    ))
+}
+
+#[cfg(unix)]
 fn gh_token(path: &std::path::Path, cwd: &std::path::Path) -> io::Result<String> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
@@ -493,22 +505,45 @@ struct CappedRun {
 /// bounded from the outside. Killing on the deadline here also fixes a second, quieter
 /// problem in the old shape: wrapping `output()` in `tokio::time::timeout` abandoned the
 /// future but left the child running.
-async fn run_capped(mut command: TokioCommand, timeout_ms: u64) -> io::Result<CappedRun> {
+async fn run_capped(command: TokioCommand, timeout_ms: u64) -> io::Result<CappedRun> {
+    run_capped_if(
+        chela_policy::process_registry::process_tree_supervision_supported(),
+        command,
+        timeout_ms,
+    )
+    .await
+}
+
+/// chela#1178 T4: refuses before the spawn when the OS cannot supervise the process tree,
+/// so no command runs outside the group kill that bounds it. `supported` is a parameter so
+/// a test can drive the refusal on Linux.
+async fn run_capped_if(
+    supported: bool,
+    mut command: TokioCommand,
+    timeout_ms: u64,
+) -> io::Result<CappedRun> {
+    if !supported {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "bash: process-tree supervision is unsupported on this OS",
+        ));
+    }
     if chela_providers::process_group::shutting_down() {
         return Err(chela_providers::process_group::shutdown_refusal());
     }
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // Its own process group, so the deadline and the byte cap can kill the whole tree.
-        // Killing just the direct child is not enough once the sandbox is on: `unshare
-        // --fork --pid` makes the real command PID 1 of a new PID namespace, so killing the
-        // `unshare` wrapper left `sleep infinity` running forever while the tool call
-        // returned `timed_out: true` — the hang this issue exists to close, moved one
-        // process along.
-        .process_group(0)
-        .spawn()?;
+        .stderr(Stdio::piped());
+    // Its own process group, so the deadline and the byte cap can kill the whole tree.
+    // Killing just the direct child is not enough once the sandbox is on: `unshare
+    // --fork --pid` makes the real command PID 1 of a new PID namespace, so killing the
+    // `unshare` wrapper left `sleep infinity` running forever while the tool call
+    // returned `timed_out: true` — the hang this issue exists to close, moved one
+    // process along.
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn()?;
     #[cfg(test)]
     tests::BASH_SPAWN_COUNT.with(|n| n.set(n.get() + 1));
 
@@ -839,12 +874,17 @@ fn kill_process_group(child: &mut tokio::process::Child) {
     if let Some(pid) = child.id() {
         // Negative pid = the whole process group, which `process_group(0)` made equal to
         // the child's own pid.
-        let group = -(pid as i32);
-        // SAFETY: `kill(2)` with a group id and SIGKILL. Failure is expected and ignored
-        // when the group has already exited.
-        unsafe {
-            libc::kill(group, libc::SIGKILL);
+        #[cfg(unix)]
+        {
+            let group = -(pid as i32);
+            // SAFETY: `kill(2)` with a group id and SIGKILL. Failure is expected and ignored
+            // when the group has already exited.
+            unsafe {
+                libc::kill(group, libc::SIGKILL);
+            }
         }
+        #[cfg(not(unix))]
+        let _ = pid;
     }
     let _ = child.start_kill();
 }
@@ -863,6 +903,19 @@ fn trim_to_cap(stdout: &mut Vec<u8>, stderr: &mut Vec<u8>) {
     stderr.truncate(stderr.len() - from_stderr);
     let from_stdout = (excess - from_stderr).min(stdout.len());
     stdout.truncate(stdout.len() - from_stdout);
+}
+
+/// The signal that ended a process; off unix a status always has a code, so 0.
+fn exit_signal(status: &ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::ExitStatusExt::signal(status).unwrap_or(0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        0
+    }
 }
 
 /// Map an outcome to `return_code_interpretation`.
@@ -888,10 +941,7 @@ fn interpret_return_code(
         None => status.and_then(|status| match status.code() {
             Some(0) => None,
             Some(code) => Some(format!("exit_code:{code}")),
-            None => Some(format!(
-                "signal:{}",
-                std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or(0)
-            )),
+            None => Some(format!("signal:{}", exit_signal(&status))),
         }),
     }
 }
@@ -1274,7 +1324,10 @@ pub(crate) fn prepare_command(
         }
         notes.extend(isolate_launcher_env(&mut prepared, &trusted, extra_env));
         // SAFETY: `clear_signal_mask` makes one async-signal-safe call.
-        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut prepared, clear_signal_mask) };
+        #[cfg(unix)]
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut prepared, clear_signal_mask);
+        }
         return prepared;
     }
 
@@ -1285,7 +1338,10 @@ pub(crate) fn prepare_command(
         prepared.envs(extra);
     }
     // SAFETY: `clear_signal_mask` makes one async-signal-safe call.
-    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut prepared, clear_signal_mask) };
+    #[cfg(unix)]
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut prepared, clear_signal_mask);
+    }
     prepared
 }
 
@@ -1365,6 +1421,38 @@ mod tests {
     /// This thread's [`BASH_SPAWN_COUNT`].
     fn bash_spawn_count() -> usize {
         BASH_SPAWN_COUNT.with(std::cell::Cell::get)
+    }
+
+    /// chela#1178 T4: with process-tree supervision unsupported, `run_capped_if` refuses
+    /// before any spawn; the unix positive control shows the same call does spawn when
+    /// supported, so a zero count is not a counter that never moves.
+    #[test]
+    fn run_capped_refuses_before_spawn_when_unsupported() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let before = bash_spawn_count();
+        let refused = rt.block_on(super::run_capped_if(
+            false,
+            tokio::process::Command::new("true"),
+            5_000,
+        ));
+        assert_eq!(
+            refused.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::Unsupported)
+        );
+        assert_eq!(bash_spawn_count(), before, "a refusal must spawn nothing");
+        #[cfg(unix)]
+        {
+            let ran = rt.block_on(super::run_capped_if(
+                true,
+                tokio::process::Command::new("true"),
+                5_000,
+            ));
+            assert!(ran.is_ok(), "positive control: the supported path runs");
+            assert_eq!(bash_spawn_count(), before + 1);
+        }
     }
 
     /// chela#924: a spawn on ANOTHER thread between the two reads — what an unlocked
@@ -1781,6 +1869,7 @@ mod tests {
     /// → `unwrap_or(true)`) confines the default path to the workspace, and the fixture
     /// — outside it — becomes unreadable. Verified by hand; see PR body for the captured
     /// failure output.
+    #[cfg(unix)]
     #[test]
     fn default_unconfined_bash_can_read_the_credential_store() {
         let unique = format!("{}-{:?}", std::process::id(), std::thread::current().id())
@@ -2369,6 +2458,7 @@ mod tests {
     /// Every outcome gets its own label, and none of them is the `None` that means a clean
     /// exit 0. `reap_failed` and `output_read_error` had no coverage at all — deleting
     /// either arm left the suite green.
+    #[cfg(unix)]
     #[test]
     fn every_incomplete_outcome_has_its_own_interpretation() {
         use super::{interpret_return_code, Incomplete};

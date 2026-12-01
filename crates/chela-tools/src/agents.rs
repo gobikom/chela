@@ -23,6 +23,46 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+/// The one place a tmux command is built (chela#1178 T4 PR-1c). Every agent
+/// helper starts here, so the supervision gate cannot be skipped per site.
+pub(crate) const TMUX_REFUSED: &str =
+    "agent tools are refused on this OS: process-tree supervision is unsupported";
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TMUX_LAUNCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static FORCE_UNSUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn tmux_supported() -> bool {
+    let supported = chela_policy::process_registry::process_tree_supervision_supported();
+    #[cfg(test)]
+    let supported = supported && !FORCE_UNSUPPORTED.with(std::cell::Cell::get);
+    supported
+}
+
+/// Refusal as a typed result for entry points that surface it to the model.
+pub(crate) fn tmux_gate() -> Result<(), String> {
+    if tmux_supported() {
+        Ok(())
+    } else {
+        Err(TMUX_REFUSED.to_string())
+    }
+}
+
+/// A tmux `Command`, or `Unsupported` before anything is built or spawned.
+pub(crate) fn tmux_command() -> std::io::Result<std::process::Command> {
+    if !tmux_supported() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            TMUX_REFUSED,
+        ));
+    }
+    #[cfg(test)]
+    TMUX_LAUNCHES.with(|c| c.set(c.get() + 1));
+    Ok(std::process::Command::new("tmux"))
+}
+
 /// One discoverable agent: a live tmux session plus whatever the agent YAML
 /// (if any) adds. Serialize directly — `agent_list` renders this as-is.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -121,7 +161,8 @@ pub fn resolve_session(target: &str, agents_dir: Option<&Path>) -> Option<String
 /// outside tmux (agent_send treats that as "no self-session to refuse").
 pub fn self_session() -> Option<String> {
     std::env::var("TMUX").ok().filter(|v| !v.is_empty())?;
-    let out = std::process::Command::new("tmux")
+    let out = tmux_command()
+        .ok()?
         .args(["display-message", "-p", "#{session_name}"])
         .output()
         .ok()?;
@@ -136,7 +177,8 @@ pub fn self_session() -> Option<String> {
 /// session's CURRENT window, which can change between commands — this locks
 /// the delivery to the pane that was addressed at resolution time.
 pub fn pane_target(session: &str) -> Option<String> {
-    let out = std::process::Command::new("tmux")
+    let out = tmux_command()
+        .ok()?
         .args([
             "display-message",
             "-t",
@@ -166,7 +208,8 @@ pub fn pane_command(session: &str) -> Option<String> {
 }
 
 pub(crate) fn tmux_list_sessions() -> Option<Vec<String>> {
-    let out = std::process::Command::new("tmux")
+    let out = tmux_command()
+        .ok()?
         .args(["list-sessions", "-F", "#{session_name}"])
         .output()
         .ok()?;
@@ -195,7 +238,8 @@ fn tmux_has_session(name: &str) -> bool {
 }
 
 pub(crate) fn tmux_pane_command(session: &str) -> Option<String> {
-    let out = std::process::Command::new("tmux")
+    let out = tmux_command()
+        .ok()?
         .args([
             "display-message",
             "-t",
@@ -217,10 +261,10 @@ pub(crate) fn tmux_pane_command(session: &str) -> Option<String> {
 /// busy: claiming an agent is idle when its pane could not be inspected is
 /// the dangerous direction.
 pub(crate) fn tmux_is_idle(session: &str) -> bool {
-    let Ok(out) = std::process::Command::new("tmux")
-        .args(["capture-pane", "-t", session, "-p", "-S", "-1"])
-        .output()
-    else {
+    let Ok(out) = tmux_command().and_then(|mut c| {
+        c.args(["capture-pane", "-t", session, "-p", "-S", "-1"])
+            .output()
+    }) else {
         return false;
     };
     if !out.status.success() {
@@ -280,7 +324,8 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> std::borrow::Cow<'
 /// log-only consumers see where and to whom without the JSON envelope.
 pub(crate) fn tmux_deliver_named(target: &str, text: &str, uuid: &str) -> Result<(), String> {
     let buf = format!("chela-send-{uuid}");
-    let load = std::process::Command::new("tmux")
+    let mut load_cmd = tmux_command().map_err(|_| TMUX_REFUSED.to_string())?;
+    let load = load_cmd
         .args(["load-buffer", "-b", &buf, "-"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -315,7 +360,8 @@ pub(crate) fn tmux_deliver_named(target: &str, text: &str, uuid: &str) -> Result
         ));
     }
 
-    let paste = std::process::Command::new("tmux")
+    let paste = tmux_command()
+        .map_err(|_| TMUX_REFUSED.to_string())?
         .args(["paste-buffer", "-d", "-b", &buf, "-t", target])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -324,11 +370,13 @@ pub(crate) fn tmux_deliver_named(target: &str, text: &str, uuid: &str) -> Result
     if !paste.success() {
         // `-d` only deletes on a successful paste; a failed one can leak the
         // named buffer. Best-effort cleanup — never masks the real error.
-        let _ = std::process::Command::new("tmux")
-            .args(["delete-buffer", "-b", &buf])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        if let Ok(mut cleanup) = tmux_command() {
+            let _ = cleanup
+                .args(["delete-buffer", "-b", &buf])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
         return Err(format!(
             "tmux paste-buffer failed (buffer {buf}, target {target}) — session may have disappeared"
         ));
@@ -337,7 +385,8 @@ pub(crate) fn tmux_deliver_named(target: &str, text: &str, uuid: &str) -> Result
     // Separate Enter after a delay, per the skill's race findings: a buffered
     // newline is literal text to a bracketed-paste TUI, not a submit.
     std::thread::sleep(std::time::Duration::from_millis(500));
-    let enter = std::process::Command::new("tmux")
+    let enter = tmux_command()
+        .map_err(|_| TMUX_REFUSED.to_string())?
         .args(["send-keys", "-t", target, "Enter"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -848,6 +897,93 @@ mod tests {
         assert_eq!(self_session(), None, "no TMUX env → no self session");
         if let Some(v) = saved {
             std::env::set_var("TMUX", v);
+        }
+    }
+
+    /// chela#1178 T4: with the gate forced to Unsupported, every agent helper
+    /// refuses explicitly and launches nothing; the positive control shows the
+    /// seam counts a real launch when supported, so zero is not a dead counter.
+    #[test]
+    fn agent_tmux_helpers_refuse_before_any_launch_when_unsupported() {
+        let launches = || TMUX_LAUNCHES.with(std::cell::Cell::get);
+        let before = launches();
+        FORCE_UNSUPPORTED.with(|f| f.set(true));
+        let send = crate::run_agent_send(
+            &serde_json::json!({"target": "peer", "message": "hi"}),
+            4096,
+            None,
+        );
+        assert!(
+            send.is_err_and(|e| e == TMUX_REFUSED),
+            "send refuses explicitly"
+        );
+        let list = crate::run_agent_list(&serde_json::json!({}), 4096, None);
+        assert!(
+            list.is_err_and(|e| e == TMUX_REFUSED),
+            "list refuses explicitly"
+        );
+        let injected = crate::inject_into_tmux("peer", "hi");
+        assert!(
+            injected.starts_with("refused:") && injected.contains(TMUX_REFUSED),
+            "{injected}"
+        );
+        assert!(!injected.contains("unknown session") && !injected.contains("unavailable"));
+        assert_eq!(
+            tmux_deliver_named("peer", "hi", "u").unwrap_err(),
+            TMUX_REFUSED
+        );
+        assert!(self_session().is_none() && pane_target("peer").is_none());
+        assert!(tmux_list_sessions().is_none() && tmux_pane_command("peer").is_none());
+        assert!(!tmux_is_idle("peer"));
+        assert_eq!(launches(), before, "a refusal launched nothing");
+        FORCE_UNSUPPORTED.with(|f| f.set(false));
+        #[cfg(unix)]
+        {
+            let _ = tmux_command().expect("supported path hands out a command");
+            assert_eq!(launches(), before + 1);
+        }
+    }
+
+    /// Backstop only (the behavioral test above proves the runtime gate): no
+    /// production source builds a tmux command outside the one seam.
+    #[test]
+    fn tmux_commands_are_built_only_by_the_seam() {
+        for (name, src) in [
+            ("agents.rs", include_str!("agents.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+        ] {
+            // agents.rs: production plus its one cfg(test) probe sit before `mod tests`;
+            // lib.rs: test-only helpers (private tmux server) start at its first cfg(test) item.
+            let cut = if name == "agents.rs" {
+                "\n#[cfg(test)]\nmod tests {"
+            } else {
+                "\n#[cfg(test)]\n"
+            };
+            let prod = src.split(cut).next().unwrap_or(src);
+            let hits = prod.matches("Command::new(\"tmux\")").count();
+            let allowed = usize::from(name == "agents.rs") * 2; // the seam + cfg(test) probe
+            assert_eq!(hits, allowed, "{name}: tmux built outside tmux_command");
+        }
+    }
+
+    /// Backstop: each production wrapper of a gated `_if` seam passes the real
+    /// support check, so none can be wired to a constant.
+    #[test]
+    fn gated_wrappers_pass_the_real_support_check() {
+        for (name, src) in [
+            ("bash.rs", include_str!("bash.rs")),
+            ("monitor.rs", include_str!("monitor.rs")),
+            ("subagent.rs", include_str!("subagent.rs")),
+            ("sandbox.rs", include_str!("sandbox.rs")),
+        ] {
+            let prod = src
+                .split("\n#[cfg(test)]\nmod tests {")
+                .next()
+                .unwrap_or(src);
+            assert!(
+                prod.contains("process_tree_supervision_supported()"),
+                "{name}: no wrapper calls the support check"
+            );
         }
     }
 }

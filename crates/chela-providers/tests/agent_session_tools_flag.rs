@@ -3,6 +3,9 @@
 //! `bypassPermissions` they're still callable and never reach chela's PolicyAwareBridge /
 //! HookPolicyEngine. `AgentSession::spawn` must pass `--tools ""` so only the bridge's own
 //! `mcp__chela__*` tools remain reachable.
+//!
+//! Unix only: it drives a fake `claude` shell script (chela#1178 T4: no spawn off unix).
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use tokio::sync::Mutex;

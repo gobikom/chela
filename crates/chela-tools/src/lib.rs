@@ -939,22 +939,31 @@ fn run_ping_reply(
 /// mirroring the workspace skill's sequence — a buffered newline would be
 /// literal text to a bracketed-paste TUI, not a submit (agent-devops#765).
 fn inject_into_tmux(target: &str, text: &str) -> String {
-    let exists = std::process::Command::new("tmux")
-        .args(["has-session", "-t", target])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if !exists {
-        return format!("unknown session: {target} — file reply only");
+    // Refused is its own state: not "unknown session", not "tmux unavailable".
+    if let Err(refusal) = agents::tmux_gate() {
+        return format!("refused: {refusal} — file reply only");
     }
-    let load = std::process::Command::new("tmux")
-        .args(["load-buffer", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+    let probe = agents::tmux_command().and_then(|mut c| {
+        c.args(["has-session", "-t", target])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+    });
+    match probe {
+        Ok(status) if status.success() => {}
+        // A probe that ran and found no session.
+        Ok(_) => return format!("unknown session: {target} — file reply only"),
+        // A probe that could not run (spawn error) is a different fact.
+        Err(_) => return String::from("tmux unavailable — file reply only"),
+    }
+    let load = agents::tmux_command()
+        .and_then(|mut c| {
+            c.args(["load-buffer", "-"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        })
         .and_then(|mut child| {
             use std::io::Write as _;
             if let Some(mut stdin) = child.stdin.take() {
@@ -967,11 +976,13 @@ fn inject_into_tmux(target: &str, text: &str) -> String {
         Ok(status) => return format!("tmux load-buffer failed ({status}) — file reply only"),
         Err(_) => return String::from("tmux unavailable — file reply only"),
     }
-    let pasted = std::process::Command::new("tmux")
-        .args(["paste-buffer", "-t", target])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+    let pasted = agents::tmux_command()
+        .and_then(|mut c| {
+            c.args(["paste-buffer", "-t", target])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+        })
         .map(|status| status.success())
         .unwrap_or(false);
     if !pasted {
@@ -981,11 +992,13 @@ fn inject_into_tmux(target: &str, text: &str) -> String {
     // findings; 500ms is the settled compromise between swallowed-Enter and
     // visible lag.
     std::thread::sleep(std::time::Duration::from_millis(500));
-    let _ = std::process::Command::new("tmux")
-        .args(["send-keys", "-t", target, "Enter"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    if let Ok(mut c) = agents::tmux_command() {
+        let _ = c
+            .args(["send-keys", "-t", target, "Enter"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
     format!("injected into {target}")
 }
 
@@ -1016,6 +1029,10 @@ fn run_agent_send(
     let message = agents::truncate_chars(&input.message, agents::AGENT_SEND_MAX_CHARS);
 
     let agent_id = std::env::var("CHELA_AGENT_ID").unwrap_or_else(|_| "chela".to_string());
+
+    // Refused before any tmux command is built: not a missing tmux, not an
+    // unknown session.
+    agents::tmux_gate()?;
 
     // Distinguish a broken environment from a genuinely absent target:
     // "tmux unavailable" tells the model to check the server; "not found"
@@ -1050,13 +1067,15 @@ fn run_agent_send(
 
     // S7: has-session re-check immediately before delivery — the resolution
     // above raced against a dying session, this is the last gate.
-    let live = std::process::Command::new("tmux")
-        .args(["has-session", "-t", &session])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|st| st.success())
-        .unwrap_or(false);
+    let live = agents::tmux_command()
+        .and_then(|mut c| {
+            c.args(["has-session", "-t", &session])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+        })
+        .map_err(|e| format!("tmux has-session failed to run: {e}"))?
+        .success();
     if !live {
         return render(
             &serde_json::json!({
@@ -1123,11 +1142,13 @@ fn run_agent_send(
     match agents::pane_command(&session) {
         Some(cmd) if cmd.contains("codex") => {
             std::thread::sleep(std::time::Duration::from_millis(500));
-            let _ = std::process::Command::new("tmux")
-                .args(["send-keys", "-t", &pane, "Enter"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            if let Ok(mut c) = agents::tmux_command() {
+                let _ = c
+                    .args(["send-keys", "-t", &pane, "Enter"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
             platform_note = " (codex double-enter sent)".to_string();
         }
         Some(_) => {}
@@ -1162,6 +1183,7 @@ fn run_agent_list(
 ) -> Result<RenderedOutput, String> {
     let _input: AgentListInput =
         serde_json::from_value(input_value.clone()).map_err(|e| e.to_string())?;
+    agents::tmux_gate()?;
     let listing = agents::list_agents(agents_dir);
     render(&serde_json::json!({ "agents": listing }), max_chars)
 }

@@ -1881,8 +1881,8 @@ fn run_verify_command(
 }
 
 /// chela#1178 T4: the pre-spawn gate. When the OS cannot supervise the process tree the
-/// command is refused with zero spawns (fail closed), reported as `cancelled` so the
-/// caller stops at the first refused command like it does for an interrupt.
+/// command is refused with zero spawns (fail closed), reported through the typed
+/// `refused` state of `VerifyCommandResult`, never as a cancel or an exit code.
 fn run_verify_command_if(
     supported: bool,
     command: &str,
