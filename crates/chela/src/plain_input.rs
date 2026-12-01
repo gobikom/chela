@@ -22,19 +22,9 @@ use std::sync::{Arc, Mutex};
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::steering::SteeringInbox;
 
-use crate::interactive_signals::{cancel_running_turn_or_hint, elog};
+use crate::interactive_signals::cancel_running_turn_or_hint;
 
-/// Maps onto the REPL loop's old `read_line` outcomes. A `Line` is one
-/// effective input unit: a raw kernel line or an assembled paste body
-/// (embedded newlines possible, no trailing newline).
-pub(crate) enum PlainInput {
-    Line(String),
-    Eof,
-    Err(std::io::Error),
-    /// chela#999 PR-1: a payload-free nudge from the `chela-wake` thread;
-    /// the REPL reads the hub itself (only with `--proactive`).
-    Wake,
-}
+pub(crate) use crate::proactive::PlainInput;
 
 /// chela#999 PR-1: the wake thread holds a second sender, so a reader that
 /// dies by panic no longer closes the channel; send `Eof` on unwind instead.

@@ -42,6 +42,16 @@ use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 
+/// chela#651 P1a (L2 I2): best-effort diagnostics only — never let a failed `eprintln!` turn a
+/// signal-handling bug into a panic (session mode's stderr can be a log file on a full disk).
+/// Defined here, ahead of the `mod` items, so it is in scope in every module on every OS.
+macro_rules! elog {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 #[cfg(unix)]
 mod interactive_signals;
 mod lifetime;
@@ -5183,9 +5193,7 @@ fn build_runtime_with_emitter(
         ) {
             Some(restore) => log_proactive_restore(&restore, Some(budget), &emitter),
             None => {
-                interactive_signals::elog!(
-                    "[proactive] budget is not persisted (persistence is off)"
-                )
+                elog!("[proactive] budget is not persisted (persistence is off)")
             }
         }
     }
@@ -5292,21 +5300,19 @@ fn log_proactive_restore(
     emitter: &chela_transport::StreamEmitter,
 ) {
     if let Some(problem) = &restore.problem {
-        interactive_signals::elog!("[proactive] {problem}: no new wakes or agents this session");
+        elog!("[proactive] {problem}: no new wakes or agents this session");
     }
     for (name, stored) in &restore.clamped {
-        interactive_signals::elog!(
-            "[proactive] {name} kept at stored {stored} (use --proactive-raise-limits to raise)"
-        );
+        elog!("[proactive] {name} kept at stored {stored} (use --proactive-raise-limits to raise)");
     }
     if let Some((from, to)) = &restore.raised {
         let (from, to) = (format!("{from:?}"), format!("{to:?}"));
-        interactive_signals::elog!("[proactive] limits raised: {from} -> {to}");
+        elog!("[proactive] limits raised: {from} -> {to}");
         emitter.emit_lossy(&chela_transport::Event::BudgetRaised { from, to });
     }
     if restore.resumed {
         if let Some(budget) = budget {
-            interactive_signals::elog!("[proactive] budget restored: {}", budget.status());
+            elog!("[proactive] budget restored: {}", budget.status());
         }
     }
 }
@@ -6644,7 +6650,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         Ok(dir) => Some(dir),
         Err(e) => {
             if goal_check {
-                interactive_signals::elog!(
+                elog!(
                     "chela: [proactive] cwd unreadable ({e}): goal base commit and diff disabled"
                 );
             }
@@ -7304,7 +7310,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         let leftover = steering_inbox.close();
                         if !leftover.is_empty() {
                             if steering_ack {
-                                interactive_signals::elog!(
+                                elog!(
                                     "chela: steering arrived after the last step; running it as the next prompt"
                                 );
                             }
@@ -7442,13 +7448,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         let leftover = steering_inbox.close();
         if !leftover.is_empty() {
             if matches!(&outcome, Ok(summary) if summary.ended == TurnEnd::Interrupted) {
-                interactive_signals::elog!(
+                elog!(
                     "chela: steering dropped: turn was stopped ({})",
                     leftover.len()
                 );
             } else {
                 if steering_ack {
-                    interactive_signals::elog!(
+                    elog!(
                         "chela: steering arrived after the last step; running it as the next prompt"
                     );
                 }
@@ -7770,7 +7776,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#839 (review R1): a steer queued as the next prompt (B3) cannot
     // run once the loop is exiting — say so instead of vanishing.
     if pending_prompt.is_some() {
-        interactive_signals::elog!("chela: steering dropped: chela is exiting");
+        elog!("chela: steering dropped: chela is exiting");
     }
     // chela#347 (AC3): interactive process exit (EOF, /exit, /quit, delivery
     // failure, auth/policy break). A delegation whose task never reached a

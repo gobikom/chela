@@ -20,6 +20,9 @@
 //! site in main.rs mirrors the construction below (see the `chela#720` comment
 //! there).
 
+// The hook commands are `sh -c` scripts: unix only (chela#1178 T4).
+#![cfg(unix)]
+
 use std::path::PathBuf;
 
 use chela_hooks::{HookConfig, HookEngine, HookPolicyEngine, HooksSection};

@@ -5,7 +5,7 @@
 //! (Invariant PROACTIVE-BOUNDED), and (chela#999 PR-4) only while the session goal
 //! is active (Invariant GOAL-GATED-WAKE). Without the flag nothing here runs.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
@@ -20,9 +20,6 @@ use chela_kernel::ConversationRuntime;
 use chela_tools::budget::{Kind, ProactiveBudget};
 use chela_tools::subagent::Background;
 use chela_transport::Event;
-
-use crate::interactive_signals::elog;
-use crate::plain_input::PlainInput;
 
 const POLL: Duration = Duration::from_millis(250);
 
@@ -819,6 +816,20 @@ pub(crate) fn command(
     }
 }
 
+/// What the REPL reads next: one input unit, EOF, a read error, or a wake nudge. Lives here, not
+/// in the unix-only `plain_input`, so the wake plumbing compiles on every OS (#1224 R1).
+/// Maps onto the REPL loop's old `read_line` outcomes. A `Line` is one
+/// effective input unit: a raw kernel line or an assembled paste body
+/// (embedded newlines possible, no trailing newline).
+pub(crate) enum PlainInput {
+    Line(String),
+    Eof,
+    Err(std::io::Error),
+    /// chela#999 PR-1: a payload-free nudge from the `chela-wake` thread;
+    /// the REPL reads the hub itself (only with `--proactive`).
+    Wake,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,6 +937,7 @@ mod tests {
 
     /// T-H8 (B8): a symlink is not followed and a file over 64 bytes is not
     /// read; both are Soft, which never halts. 64 bytes is still read.
+    #[cfg(unix)]
     #[test]
     fn stop_read_is_bounded_and_never_follows_a_symlink() {
         let home = tempfile::tempdir().expect("tmp");

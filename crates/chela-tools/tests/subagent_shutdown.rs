@@ -9,6 +9,9 @@
 //! Its own test binary: the shutdown flag is process-wide, so the tests here take turns and
 //! clear it again (`reset_shutdown_for_tests`, the chela#1126 hook).
 
+// The fake subagent is a `/bin/sh` script: unix only (chela#1178 T4).
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

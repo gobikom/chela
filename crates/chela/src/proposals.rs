@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -17,8 +16,6 @@ use chela_context::SessionStore;
 use chela_kernel::ApprovedOutcome;
 use chela_policy::{ApprovalPass, Attendance, PolicyEngine, ProposalSink, ProposePolicy};
 use chela_transport::text::sanitize_one_line;
-
-use crate::interactive_signals::elog;
 
 /// The longest outcome kept in the row and printed.
 const OUTCOME_MAX_CHARS: usize = 4000;
