@@ -1878,6 +1878,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     /// A file every write to fails: `/dev/full` (ENOSPC) on Linux; off Linux, which has
     /// no `/dev/full` (chela#1008), the write end of a pipe nobody reads (EPIPE).
     fn unwritable_file() -> std::fs::File {
@@ -1900,6 +1901,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn spool_write_failure_latches_fail_closed() {
         // ENOSPC via RLIMIT_FSIZE=0 is the failure mode the plan names, and it

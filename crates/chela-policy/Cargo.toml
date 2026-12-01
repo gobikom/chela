@@ -11,4 +11,7 @@ test-support = []
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+
+# chela#1178 T4: libc is unix-only; the code that uses it is `cfg(unix)` too.
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

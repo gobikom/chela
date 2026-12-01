@@ -242,6 +242,7 @@ impl Reader {
         match source {
             InputSource::Stdin => {
                 let mut splitter = LineSplitter::default();
+                #[cfg_attr(not(unix), allow(unused_mut))]
                 let mut chunk = vec![0u8; 64 * 1024];
                 loop {
                     if self.context.demux.is_halted() {
@@ -251,9 +252,17 @@ impl Reader {
                         Ok(false) => {}
                         Ok(true) => {
                             // SAFETY: reads into a valid buffer of chunk.len().
+                            #[cfg(unix)]
                             let n =
                                 unsafe { libc::read(0, chunk.as_mut_ptr().cast(), chunk.len()) };
+                            // Off unix `wait_readable` always errors, so this arm is never
+                            // reached; the session would end with an "unsupported" reason if it somehow were.
+                            #[cfg(not(unix))]
+                            let n: isize = 0;
                             if n == 0 {
+                                #[cfg(not(unix))]
+                                return "stdin read unsupported on this OS".to_string();
+                                #[cfg(unix)]
                                 return "input source ended (stdin EOF)".to_string();
                             }
                             if n < 0 {

@@ -38,6 +38,7 @@ pub fn startup_injection_keys() -> Vec<OsString> {
 ///
 /// # Errors
 /// The `sigemptyset` or `pthread_sigmask` failure, which aborts the spawn.
+#[cfg(unix)]
 pub fn clear_signal_mask() -> io::Result<()> {
     // SAFETY: sigemptyset/pthread_sigmask on a local set, between fork and exec.
     unsafe {
@@ -51,6 +52,17 @@ pub fn clear_signal_mask() -> io::Result<()> {
             return Err(io::Error::from_raw_os_error(rc));
         }
     }
+    Ok(())
+}
+
+/// Off unix there is no POSIX signal mask to inherit, so there is nothing to clear: a no-op
+/// that grants nothing (chela#1178 T4).
+///
+/// # Errors
+/// Never.
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)] // same signature as the unix fn, which can fail
+pub fn clear_signal_mask() -> io::Result<()> {
     Ok(())
 }
 

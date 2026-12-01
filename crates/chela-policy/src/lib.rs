@@ -45,6 +45,14 @@ pub mod process_registry {
         live().shutting_down
     }
 
+    /// Whether this OS can supervise a spawned process tree (unix only). Callers MUST check
+    /// this before spawn; `register` refuses after spawn, too late (chela#1178 T4). No site
+    /// calls it until PR-1b wires every spawn site; until then `register` is only a backstop.
+    #[must_use]
+    pub const fn process_tree_supervision_supported() -> bool {
+        cfg!(unix)
+    }
+
     /// The error a spawn site returns once shutdown has begun.
     #[must_use]
     pub fn shutdown_refusal() -> io::Error {
@@ -94,6 +102,7 @@ pub mod process_registry {
         /// As [`Self::new`]; a refusal also says whether the group's SIGKILL was delivered
         /// (or the group was already gone), i.e. whether the leader will exit and can be
         /// waited for without blocking.
+        #[cfg(unix)]
         fn register(leader_pid: u32) -> Result<Self, (io::Error, bool)> {
             let pgid = leader_pid as i32;
             let mut registry = live();
@@ -113,6 +122,20 @@ pub mod process_registry {
             registry.groups.push(pgid);
             Ok(Self { pgid })
         }
+
+        /// Off unix there is no process-group supervision, so a group can never be tracked:
+        /// refuse (fail closed, chela#1178 T4 B15) instead of running a tree nothing can kill.
+        /// `false`: nothing was killed here, so the caller must not block on the leader.
+        #[cfg(not(unix))]
+        fn register(_leader_pid: u32) -> Result<Self, (io::Error, bool)> {
+            Err((
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "process-tree supervision unsupported on this OS (chela#1178 T4)",
+                ),
+                false,
+            ))
+        }
     }
 
     impl Drop for TrackedGroup {
@@ -121,12 +144,14 @@ pub mod process_registry {
         }
     }
 
+    #[cfg(unix)]
     fn last_errno() -> i32 {
         io::Error::last_os_error().raw_os_error().unwrap_or(0)
     }
 
     /// `None` when the SIGKILL landed or the group was already gone (ESRCH); otherwise the
     /// reason the group may still be running.
+    #[cfg(unix)]
     fn kill_failure(delivered: bool, errno: i32) -> Option<String> {
         if delivered || errno == libc::ESRCH {
             return None;
@@ -151,9 +176,13 @@ pub mod process_registry {
         })
     }
 
-    /// `None` once the leader is reaped. `killed`: the SIGKILL landed, so a plain `wait` is
-    /// bounded; otherwise poll for at most [`REFUSAL_REAP_BOUND`].
+    /// `None` once the leader is reaped. `killed`: SIGKILL landed, so `wait` is bounded; else
+    /// poll at most [`REFUSAL_REAP_BOUND`]. Off unix only the leader ends: `None` != tree gone.
     fn reap_after_refusal(child: &mut std::process::Child, killed: bool) -> Option<String> {
+        // Off unix the registration kills nothing (it is refused outright), so end the leader
+        // here; the bounded poll below then reaps it.
+        #[cfg(not(unix))]
+        let kill_error = if killed { None } else { child.kill().err() };
         if killed {
             return child
                 .wait()
@@ -165,7 +194,11 @@ pub mod process_registry {
             match child.try_wait() {
                 Ok(Some(_)) => return None,
                 Ok(None) if Instant::now() >= deadline => {
-                    return Some("leader not reaped".to_string())
+                    #[cfg(not(unix))]
+                    if let Some(e) = kill_error {
+                        return Some(format!("leader not reaped (kill failed: {e})"));
+                    }
+                    return Some("leader not reaped".to_string());
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
                 Err(e) => return Some(format!("leader wait failed: {e}")),
@@ -183,6 +216,7 @@ pub mod process_registry {
     }
 
     /// `kill(-pgid, signal)`; false when it was not delivered (errno says why).
+    #[cfg(unix)]
     pub fn signal(pgid: i32, signal: libc::c_int) -> bool {
         // SAFETY: kill(2) on a group this process created; ESRCH means it is gone.
         unsafe { libc::kill(-pgid, signal) == 0 }
@@ -194,6 +228,8 @@ pub mod process_registry {
     pub fn kill_all() {
         let mut registry = live();
         registry.shutting_down = true;
+        // Off unix `register` never tracks a group, so there is nothing to sweep.
+        #[cfg(unix)]
         for pgid in &registry.groups {
             if let Some(why) = kill_failure(signal(*pgid, libc::SIGKILL), last_errno()) {
                 eprintln!("[chela] exit sweep, group {pgid}: {why}");
@@ -201,8 +237,11 @@ pub mod process_registry {
         }
     }
 
+    // chela#1178 T4: these tests spawn `sleep` in process groups and use libc.
     #[cfg(test)]
+    #[cfg(unix)]
     mod tests {
+
         use super::*;
 
         /// `kill_all` reaches every tracked group in the process, so these tests take turns.
@@ -2167,6 +2206,19 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // chela#1178 T4: the pre-spawn check reports what `register` can do on this OS.
+    #[cfg(unix)]
+    #[test]
+    fn process_tree_supervision_is_supported_on_unix() {
+        assert!(super::process_registry::process_tree_supervision_supported());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn process_tree_supervision_is_unsupported_off_unix() {
+        assert!(!super::process_registry::process_tree_supervision_supported());
+    }
+
     /// chela#651 P1c (K4): the user's read_file applies the #491/#517 secret
     /// rules to a PATH: name markers, `.env`, and configured credential paths,
     /// secret sources and secret dirs; an ordinary path passes.
