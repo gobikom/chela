@@ -1574,8 +1574,8 @@ chela-tui = 4500
 # 11384 -> 11392 (chela#1178 T4 PR-1d2 R1 fix, loc_bump, 2026-12-01): exact +8, the off-unix self-test refusal arm (+3) and the warning that surfaces the WIP checkpoint refusal where git cannot be supervised (+5). Measured 11384 at the R1 head, 11392 at this head via scripts/loc-gate.sh. No cap lowered.
 # 15478 -> 15566 (chela#999 release 1.50.0, loc_bump, 2026-12-01): merge of origin/main e050eb3 into feat/spawn 2211c84; the sum of both sides, re-measured at this head via scripts/loc-gate.sh. No cap lowered.
 # 15566 -> 15593 (chela#999 release 1.50.0 resync, loc_bump, 2026-12-01): exact +27, main c037ceb (T4 PR-1d1, #1222) merged into the release branch; its main-side raise re-measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
-# 15593 -> 15650 (chela#999 release 1.50.0 resync 2, loc_bump, 2026-12-01): exact +57, main 596d3bc (T4 PR-1d2, #1225) merged into the release branch; its main-side raise re-measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
-chela = 15650
+# 15593 -> 15647 (chela#999 release 1.50.0 resync 2, loc_bump, 2026-12-01; corrected 2026-12-02): exact +54, main 596d3bc (T4 PR-1d2, #1225) merged into the release branch; its main-side raise re-measured on the merged tree via scripts/loc-gate.sh, which prints chela 15647 at a9bd5140 (the earlier 15650 over-stated it by 3). No cap lowered.
+chela = 15647
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
