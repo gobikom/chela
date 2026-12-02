@@ -124,6 +124,9 @@ pub struct LoopConfig {
     /// chela#882 PR-C: in-process cap on requests in flight at once per
     /// provider key (`FallbackApiClient`'s `ConcurrencyRegistry`).
     pub provider_concurrency: u32,
+    /// agent-devops#1476 F3: wait budget (secs) of one provider call. Max 100 so the
+    /// whole turn-retry ladder stays under the 600 s pool deadline.
+    pub provider_call_budget_secs: u64,
 }
 
 /// chela#882 PR-C: these five defaults must stay equal to chela-providers'
@@ -136,6 +139,7 @@ const DEFAULT_RATE_LIMIT_BACKOFF_MIN_SECS: u64 = 15;
 const DEFAULT_RATE_LIMIT_BACKOFF_MAX_SECS: u64 = 60;
 const DEFAULT_RETRY_AFTER_MAX_SECS: u64 = 120;
 const DEFAULT_PROVIDER_CONCURRENCY: u32 = 3;
+const DEFAULT_PROVIDER_CALL_BUDGET_SECS: u64 = 100;
 
 impl Default for LoopConfig {
     fn default() -> Self {
@@ -149,6 +153,7 @@ impl Default for LoopConfig {
             rate_limit_backoff_max_secs: DEFAULT_RATE_LIMIT_BACKOFF_MAX_SECS,
             retry_after_max_secs: DEFAULT_RETRY_AFTER_MAX_SECS,
             provider_concurrency: DEFAULT_PROVIDER_CONCURRENCY,
+            provider_call_budget_secs: DEFAULT_PROVIDER_CALL_BUDGET_SECS,
         }
     }
 }
@@ -486,6 +491,10 @@ impl ChelaConfig {
         if let Some(v) = object.get("provider_concurrency") {
             self.loop_config.provider_concurrency =
                 ranged_u64(v, "provider_concurrency", 1, 64)? as u32;
+        }
+        if let Some(v) = object.get("provider_call_budget_secs") {
+            self.loop_config.provider_call_budget_secs =
+                ranged_u64(v, "provider_call_budget_secs", 1, 100)?;
         }
         if let Some(oauth) = object.get("oauth") {
             self.oauth = Some(parse_oauth(oauth)?);
@@ -1502,6 +1511,20 @@ mod tests {
         assert_eq!(loop_config.rate_limit_backoff_max_secs, 60);
         assert_eq!(loop_config.retry_after_max_secs, 120);
         assert_eq!(loop_config.provider_concurrency, 3);
+        assert_eq!(loop_config.provider_call_budget_secs, 100);
+    }
+
+    /// agent-devops#1476 T9: the budget key accepts its whole range and nothing above it.
+    #[test]
+    fn config_provider_call_budget_range() {
+        for (value, ok) in [(1, true), (60, true), (100, true), (101, false)] {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            let result = config.apply_file(
+                &json!({ "provider_call_budget_secs": value }),
+                &PathBuf::from("config.json"),
+            );
+            assert_eq!(result.is_ok(), ok, "provider_call_budget_secs={value}");
+        }
     }
 
     /// chela#882 PR-C C2: below-min, above-max and wrong-type are each
@@ -1529,6 +1552,9 @@ mod tests {
             ("provider_concurrency", json!(65)),
             ("provider_concurrency", json!(-1)),
             ("provider_concurrency", json!("3")),
+            ("provider_call_budget_secs", json!(0)),
+            ("provider_call_budget_secs", json!(101)),
+            ("provider_call_budget_secs", json!("100")),
         ];
         for (key, value) in cases {
             let mut config = ChelaConfig::defaults_in(nowhere());

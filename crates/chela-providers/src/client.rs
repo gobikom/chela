@@ -46,7 +46,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// long but healthy streaming turn, which is the failure mode a naive `timeout()` introduces;
 /// `read_timeout` bounds only silence. A connection that establishes and then stalls
 /// mid-response previously had no bound at all.
-const READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// agent-devops#1476 F3: 120 -> 60 s so 3 kernel attempts x (call budget + this) fit the 600 s
+/// pool deadline.
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Total time allowed for the OAuth token exchange.
 ///

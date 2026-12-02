@@ -212,6 +212,7 @@ rejected at config load, never silently clamped:
 | `rate_limit_backoff_max_secs` | 60 | 1–600, and ≥ `rate_limit_backoff_min_secs` |
 | `retry_after_max_secs` | 120 | 1–600 |
 | `provider_concurrency` | 3 | 1–64 |
+| `provider_call_budget_secs` | 100 | 1–100 |
 
 When the response carries a `Retry-After` header, the wait is that value,
 capped at `retry_after_max_secs` and floored at 1 second (chela#907 — a
@@ -220,6 +221,12 @@ Without a `Retry-After` header, the wait follows an exponential backoff
 between `rate_limit_backoff_min_secs` and `rate_limit_backoff_max_secs`. Either
 way the wait is bounded on both sides: at least 1s, at most the configured
 ceiling.
+
+`provider_call_budget_secs` (agent-devops#1476) is the wait budget of one provider call:
+the backoff, `Retry-After` and auth sleeps plus the time of attempts that failed. A wait
+that does not fit in what is left ends the call at once with `provider_budget_exhausted`
+(attempts, seconds spent and budget named), which the turn loop does not retry. It does
+not cover a connection that hangs before the first response byte, nor a healthy stream.
 
 `provider_concurrency` caps how many requests for the same provider credential
 are in flight at once, inside one chela process. A subagent (the `agent` tool)

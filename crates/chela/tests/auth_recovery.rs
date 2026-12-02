@@ -56,6 +56,16 @@ impl Sandbox {
 
     /// Run chela with `args`, feeding `stdin`, against the mock at `base_url`.
     fn run(&self, base_url: &str, args: &[&str], stdin: &str) -> Output {
+        self.run_with_backoff(base_url, args, stdin, "0,0,0")
+    }
+
+    fn run_with_backoff(
+        &self,
+        base_url: &str,
+        args: &[&str],
+        stdin: &str,
+        backoff: &str,
+    ) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
             .args(args)
             .current_dir(self.0.join("cwd"))
@@ -67,7 +77,7 @@ impl Sandbox {
             .env("CHELA_MODEL", "claude-opus-5")
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")
             .env("ANTHROPIC_BASE_URL", base_url)
-            .env("CHELA_AUTH_BACKOFF_SECS", "0,0,0")
+            .env("CHELA_AUTH_BACKOFF_SECS", backoff)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -313,4 +323,34 @@ fn interactive_recovers_when_the_auth_failure_clears() {
     );
     assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
     assert_eq!(requests.load(Ordering::SeqCst), 3);
+}
+
+/// agent-devops#1476 T9b (Invariant: an auth failure keeps its error class), through the real
+/// binary: the first auth wait (2 s) does not fit the 1 s wait budget, so the run ends at once
+/// with the ORIGINAL auth error: exit 3 and a `provider_auth` event, one request, no retry.
+#[test]
+fn auth_wait_over_the_budget_still_exits_3() {
+    let sandbox = Sandbox::new("budget");
+    std::fs::write(
+        sandbox.0.join("chela-home").join("config.json"),
+        r#"{"provider_call_budget_secs":1}"#,
+    )
+    .expect("write config");
+    let (url, requests) = mock_provider(usize::MAX);
+    let out = sandbox.run_with_backoff(
+        &url,
+        &["-p", "hi", "--output-format", "stream-json"],
+        "",
+        "2,2,2",
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(3), "stderr:\n{err}");
+    assert_eq!(requests.load(Ordering::SeqCst), 1, "stderr:\n{err}");
+    let evs = events(&out);
+    assert!(
+        of_type(&evs, "error")
+            .iter()
+            .any(|e| e["code"] == "provider_auth"),
+        "no provider_auth error event: {evs:?}"
+    );
 }
