@@ -20,6 +20,9 @@
 //! a rate-limited response, never switching model. A per-provider-key
 //! in-process concurrency cap ([`ConcurrencyRegistry`]) bounds how many
 //! requests sharing one [`ApiClient::concurrency_key`] are in flight at once.
+//! agent-devops#1476 F3: every sleep above (model-level, rate-limit, auth) is gated by one
+//! per-`stream()` wait budget ([`DEFAULT_PROVIDER_CALL_BUDGET_SECS`]); a wait that does not
+//! fit fails at once with the non-transient `provider_budget_exhausted`.
 //!
 //! ## Error strings
 //!
@@ -92,6 +95,11 @@ pub const DEFAULT_RATE_LIMIT_MAX_RETRIES: u32 = 6;
 pub const DEFAULT_RATE_LIMIT_BACKOFF_MIN_SECS: u64 = 15;
 pub const DEFAULT_RATE_LIMIT_BACKOFF_MAX_SECS: u64 = 60;
 pub const DEFAULT_RETRY_AFTER_MAX_SECS: u64 = 120;
+/// agent-devops#1476 F3: wait budget of ONE `stream()` call: backoff and `Retry-After` sleeps
+/// plus the time of attempts that failed. Time spent on a stream that succeeds is not counted.
+/// 3 kernel attempts x (100 + the largest provider `READ_TIMEOUT`, 60 s) + kernel backoff stays
+/// under the 600 s pool deadline.
+pub const DEFAULT_PROVIDER_CALL_BUDGET_SECS: u64 = 100;
 /// chela#882 Design item 4 — default in-process cap on requests in flight at
 /// once per [`ApiClient::concurrency_key`]. PR-C promotes this to the
 /// `provider_concurrency` config key via
@@ -219,6 +227,21 @@ impl Sleeper for RealSleeper {
     }
 }
 
+/// agent-devops#1476 F3: injectable wall clock, next to [`Sleeper`], so the time of a failed
+/// attempt (which counts toward the call's wait budget) can be driven by a test without waiting.
+pub trait Clock: Send {
+    fn now(&self) -> std::time::Instant;
+}
+
+/// The production [`Clock`].
+pub struct RealClock;
+
+impl Clock for RealClock {
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+}
+
 /// chela#882 Design item 3: injectable jitter source for rate-limit backoff
 /// spacing (`delay = base * factor()`, factor in `[0.8, 1.2]`). Tests inject a
 /// fixed value; production spreads concurrent retries using the system clock.
@@ -309,6 +332,8 @@ pub struct FallbackApiClient {
     /// chela#882 Design item 4: in-process per-provider-key concurrency cap.
     concurrency: Arc<ConcurrencyRegistry>,
     provider_concurrency: u32,
+    provider_call_budget_secs: u64,
+    clock: Box<dyn Clock>,
 }
 
 impl FallbackApiClient {
@@ -335,6 +360,8 @@ impl FallbackApiClient {
             jitter: Box::new(SystemJitter),
             concurrency: Arc::new(ConcurrencyRegistry::new()),
             provider_concurrency: DEFAULT_PROVIDER_CONCURRENCY,
+            provider_call_budget_secs: DEFAULT_PROVIDER_CALL_BUDGET_SECS,
+            clock: Box::new(RealClock),
         }
     }
 
@@ -364,6 +391,13 @@ impl FallbackApiClient {
     #[must_use]
     pub fn with_sleeper(mut self, sleeper: Box<dyn Sleeper>) -> Self {
         self.sleeper = sleeper;
+        self
+    }
+
+    /// Replace the clock that times each attempt (tests inject a fake).
+    #[must_use]
+    pub fn with_clock(mut self, clock: Box<dyn Clock>) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -464,6 +498,14 @@ impl FallbackApiClient {
         self.rate_limit_backoff_min_secs = backoff_min_secs;
         self.rate_limit_backoff_max_secs = backoff_max_secs;
         self.retry_after_max_secs = retry_after_max_secs;
+        self
+    }
+
+    /// agent-devops#1476 F3: override the per-call wait budget (config
+    /// `provider_call_budget_secs`, 1..=100).
+    #[must_use]
+    pub fn with_provider_call_budget(mut self, secs: u64) -> Self {
+        self.provider_call_budget_secs = secs;
         self
     }
 
@@ -591,12 +633,35 @@ impl FallbackApiClient {
         client.set_delegation_context(delegation);
         client.set_budget_spent(spent);
         let (mut attempt, mut auth_retry, mut rate_limit_retries) = (0, 0, 0u32);
+        // agent-devops#1476 F3: what this call has spent waiting. `spent` grows by every sleep
+        // and by the time of every attempt that failed; a successful stream returns first.
+        let budget = Duration::from_secs(self.provider_call_budget_secs);
+        let (mut spent, mut calls) = (Duration::ZERO, 0u32);
         // chela#1192 K1: whether an attempt of THIS call handed text to the sink. Local to the
         // call, so no other call can see or change it.
         let mut live_handed_out = false;
         // An attempt that handed text out is abandoned once its error is known to be retried:
         // tell the sink NOW, so the consumer drops that preview before the wait, not after it
         // (chela#1192, #1201 item 3).
+        // Sleep `$wait` only if it fits in what is left of the budget; otherwise end the call
+        // now with the visible, non-transient `provider_budget_exhausted` (never the kernel's retry).
+        macro_rules! wait_within_budget {
+            ($wait:expr, $error:expr) => {{
+                let wait: Duration = $wait;
+                if spent + wait > budget {
+                    return Err(RuntimeError::provider_budget_exhausted(
+                        provider_name_for_model(&name),
+                        &name,
+                        calls,
+                        spent.as_secs(),
+                        budget.as_secs(),
+                        &one_line($error),
+                    ));
+                }
+                self.sleeper.sleep(wait.as_millis() as u64);
+                spent += wait;
+            }};
+        }
         macro_rules! retract_live {
             () => {
                 if live_handed_out {
@@ -613,6 +678,8 @@ impl FallbackApiClient {
             let permit = key
                 .as_deref()
                 .map(|k| self.concurrency.acquire(k, self.provider_concurrency));
+            let attempt_started = self.clock.now();
+            calls += 1;
             let result = client.stream_live(
                 request.clone(),
                 &mut Tracking {
@@ -625,10 +692,16 @@ impl FallbackApiClient {
                 Ok(outcome) => return Ok(outcome),
                 Err(error) => error,
             };
+            spent += self.clock.now().saturating_duration_since(attempt_started);
             if error.is_auth_failure() {
                 let Some(&secs) = self.auth_backoff_secs.get(auth_retry) else {
                     return Err(error);
                 };
+                // Invariant: an auth failure keeps its error class. The budget only shortens the
+                // auth ladder: a wait that does not fit ends the call with the ORIGINAL error.
+                if spent + Duration::from_secs(secs) > budget {
+                    return Err(error);
+                }
                 auth_retry += 1;
                 let _ = writeln!(
                     std::io::stderr(),
@@ -645,7 +718,7 @@ impl FallbackApiClient {
                     .flatten();
                 retract_live!();
                 client.rollback_failed_turn();
-                self.sleeper.sleep(secs * 1000);
+                wait_within_budget!(Duration::from_secs(secs), &error);
                 match client.reload_credentials() {
                     // A failed reload keeps the full backoff, even on token_expired (B3).
                     Err(reload) => {
@@ -712,7 +785,7 @@ impl FallbackApiClient {
                 );
                 retract_live!();
                 client.rollback_failed_turn();
-                self.sleeper.sleep(wait.as_millis() as u64);
+                wait_within_budget!(wait, &error);
                 continue;
             }
             attempt += 1;
@@ -724,8 +797,10 @@ impl FallbackApiClient {
             }
             retract_live!();
             client.rollback_failed_turn();
-            self.sleeper
-                .sleep(BASE_BACKOFF_MILLIS * (1 << (attempt - 1)));
+            wait_within_budget!(
+                Duration::from_millis(BASE_BACKOFF_MILLIS * (1 << (attempt - 1))),
+                &error
+            );
         }
     }
 
@@ -1205,6 +1280,8 @@ mod tests {
         /// successful reload changes it to (`None` = reload keeps it).
         credential: Option<String>,
         reload_to: Option<String>,
+        /// agent-devops#1476: advances a fake clock by this much on every `stream()`.
+        tick: Option<(Arc<Mutex<Duration>>, Duration)>,
     }
 
     impl ScriptedClient {
@@ -1227,7 +1304,15 @@ mod tests {
                 stream_probe: None,
                 credential: None,
                 reload_to: None,
+                tick: None,
             }
+        }
+
+        /// agent-devops#1476 T10: every attempt of this client "takes" `each` on `clock`.
+        #[must_use]
+        fn with_tick(mut self, clock: &FakeClock, each: Duration) -> Self {
+            self.tick = Some((clock.offset.clone(), each));
+            self
         }
 
         /// chela#927: give this client a credential fingerprint, and
@@ -1296,6 +1381,9 @@ mod tests {
         fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             *self.attempts.lock().unwrap() += 1;
             self.log.lock().unwrap().push("stream".to_string());
+            if let Some((offset, each)) = &self.tick {
+                *offset.lock().unwrap() += *each;
+            }
             if let Some((registry, key, out)) = &self.stream_probe {
                 out.lock().unwrap().push(registry.in_flight(key));
             }
@@ -1377,6 +1465,28 @@ mod tests {
         }
     }
 
+    /// agent-devops#1476 T10: a clock that only moves when a scripted attempt moves it.
+    #[derive(Clone)]
+    struct FakeClock {
+        base: std::time::Instant,
+        offset: Arc<Mutex<Duration>>,
+    }
+
+    impl FakeClock {
+        fn new() -> Self {
+            Self {
+                base: std::time::Instant::now(),
+                offset: Arc::new(Mutex::new(Duration::ZERO)),
+            }
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now(&self) -> std::time::Instant {
+            self.base + *self.offset.lock().unwrap()
+        }
+    }
+
     #[derive(Clone, Default)]
     struct RecordingSleeper {
         slept: Arc<Mutex<Vec<u64>>>,
@@ -1426,7 +1536,10 @@ mod tests {
                 idx += 1;
             }
         }
+        // agent-devops#1476: pre-existing tests exercise the unchanged backoff values; the budget
+        // tests set their own via `with_provider_call_budget`.
         fb.with_sleeper(Box::new(sleeper))
+            .with_provider_call_budget(100_000)
     }
 
     fn request() -> ApiRequest {
@@ -1491,6 +1604,10 @@ mod tests {
         assert_eq!(
             loop_config.rate_limit_max_retries,
             DEFAULT_RATE_LIMIT_MAX_RETRIES
+        );
+        assert_eq!(
+            loop_config.provider_call_budget_secs,
+            DEFAULT_PROVIDER_CALL_BUDGET_SECS
         );
         assert_eq!(
             loop_config.rate_limit_backoff_min_secs,
@@ -1666,6 +1783,198 @@ mod tests {
             "an error without is_rate_limited() must use the OLD model-level \
              backoff, never the new rate-limit schedule"
         );
+    }
+
+    fn budget_client(
+        budget: u64,
+        outcomes: Vec<Result<StreamOutcome, RuntimeError>>,
+    ) -> (FallbackApiClient, ScriptedClient, RecordingSleeper) {
+        let sleeper = RecordingSleeper::default();
+        let client = ScriptedClient::new("glm-5.3", outcomes);
+        let fb = wrapper(vec![client.clone()], vec![1], sleeper.clone())
+            .with_jitter(Box::new(FixedJitter(1.0)))
+            .with_rate_limit_config(6, 1, 2, 120)
+            .with_provider_call_budget(budget);
+        (fb, client, sleeper)
+    }
+
+    /// agent-devops#1476 T1/B1: a `Retry-After` larger than what is left fails now, without sleeping.
+    #[test]
+    fn budget_retry_after_over_remaining_fails_without_sleeping() {
+        let hint = Some(Duration::from_secs(90));
+        let (mut fb, client, sleeper) = budget_client(30, vec![Err(rate_limited_err("429", hint))]);
+        let error = fb.stream(request()).expect_err("must fail");
+        assert!(error.is_provider_budget_exhausted(), "{error}");
+        assert!(
+            sleeper.slept.lock().unwrap().is_empty(),
+            "no sleep may start"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("attempts=1") && message.contains("spent=0s"),
+            "{message}"
+        );
+        assert_eq!(client.attempts(), 1);
+    }
+
+    /// agent-devops#1476 T3/B3: success on the last retry that fits in the budget is Ok.
+    #[test]
+    fn budget_success_on_last_fitting_retry_is_ok() {
+        let hint = Some(Duration::from_secs(5));
+        let (mut fb, _client, sleeper) = budget_client(
+            11,
+            vec![
+                Err(rate_limited_err("429", hint)),
+                Err(rate_limited_err("429", hint)),
+                Ok(ok_outcome()),
+            ],
+        );
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![5_000, 5_000]);
+    }
+
+    /// agent-devops#1476: waits add up. Two 5 s waits fit in 12 s, the third does not, and the
+    /// error carries the attempt count and the seconds spent.
+    #[test]
+    fn budget_accumulates_across_waits() {
+        let hint = Some(Duration::from_secs(5));
+        let (mut fb, client, sleeper) = budget_client(12, vec![Err(rate_limited_err("429", hint))]);
+        let error = fb.stream(request()).expect_err("must fail");
+        assert!(error.is_provider_budget_exhausted(), "{error}");
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![5_000, 5_000]);
+        let message = error.to_string();
+        assert!(
+            message.contains("attempts=3") && message.contains("spent=10s"),
+            "{message}"
+        );
+        assert!(message.contains("budget=12s"), "{message}");
+        assert_eq!(client.attempts(), 3);
+    }
+
+    /// agent-devops#1476 T9 (Invariant: an auth failure keeps its error class): at the default
+    /// budget and the real 30/60/120 s ladder the 120 s wait does not fit, so the call ends at
+    /// once with the ORIGINAL auth error (exit 3), never `provider_budget_exhausted`.
+    #[test]
+    fn budget_auth_wait_that_does_not_fit_keeps_the_auth_class() {
+        assert_eq!(AUTH_BACKOFF_SECS, [30, 60, 120]);
+        let (mut fb, client, sleeper) =
+            budget_client(DEFAULT_PROVIDER_CALL_BUDGET_SECS, vec![auth_err()]);
+        let error = fb.stream(request()).expect_err("must fail");
+        assert!(error.is_auth_failure(), "{error}");
+        assert!(!error.is_provider_budget_exhausted(), "{error}");
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![30_000, 60_000]);
+        assert_eq!(client.attempts(), 3);
+    }
+
+    /// agent-devops#1476 T10 (Invariant: wall time of every attempt counts toward `spent`): each
+    /// failed attempt takes 40 s on the fake clock, with 1 s waits. 40+1+40+1+40 = 122 s, so the
+    /// third wait cannot fit in 100 s. Deleting the `spent +=` line leaves spent at 2 s and the
+    /// call runs on to `rate_limit_retries_exhausted`, so this goes red (checked by mutation).
+    #[test]
+    fn budget_counts_failed_attempt_time() {
+        let hint = Some(Duration::from_secs(1));
+        let clock = FakeClock::new();
+        let sleeper = RecordingSleeper::default();
+        let client = ScriptedClient::new("glm-5.3", vec![Err(rate_limited_err("429", hint))])
+            .with_tick(&clock, Duration::from_secs(40));
+        let mut fb = FallbackApiClient::new(
+            "provider-0".to_string(),
+            Box::new(client.clone()),
+            client.name.clone(),
+        )
+        .with_sleeper(Box::new(sleeper.clone()))
+        .with_jitter(Box::new(FixedJitter(1.0)))
+        .with_rate_limit_config(6, 1, 2, 120)
+        .with_provider_call_budget(100)
+        .with_clock(Box::new(clock));
+        let error = fb.stream(request()).expect_err("must fail");
+        assert!(error.is_provider_budget_exhausted(), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("attempts=3") && message.contains("spent=122s"),
+            "{message}"
+        );
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![1_000, 1_000]);
+        assert_eq!(client.attempts(), 3);
+    }
+
+    /// agent-devops#1476 T11: the boundary is `spent + wait <= budget`. A wait that lands exactly
+    /// on the budget is slept; one millisecond more is refused.
+    #[test]
+    fn budget_exact_fit_is_slept_and_one_ms_over_is_not() {
+        let exact = Some(Duration::from_secs(5));
+        let (fb, _client, sleeper) = budget_client(
+            10,
+            vec![
+                Err(rate_limited_err("429", exact)),
+                Err(rate_limited_err("429", exact)),
+                Ok(ok_outcome()),
+            ],
+        );
+        let mut fb = fb.with_clock(Box::new(FakeClock::new()));
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![5_000, 5_000]);
+
+        let over = Some(Duration::from_millis(5_001));
+        let (fb, client, sleeper) = budget_client(
+            10,
+            vec![
+                Err(rate_limited_err("429", over)),
+                Err(rate_limited_err("429", over)),
+                Ok(ok_outcome()),
+            ],
+        );
+        let mut fb = fb.with_clock(Box::new(FakeClock::new()));
+        let error = fb.stream(request()).expect_err("must fail");
+        assert!(error.is_provider_budget_exhausted(), "{error}");
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![5_001]);
+        assert_eq!(client.attempts(), 2);
+    }
+
+    /// agent-devops#1476 T5/B5: a provider error that is not retried is returned unchanged, with no
+    /// wait and no budget wrapping.
+    #[test]
+    fn budget_leaves_non_retried_errors_alone() {
+        let (mut fb, client, sleeper) = budget_client(1, ScriptedClient::provider_down_502());
+        let error = fb.stream(request()).expect_err("must fail");
+        assert!(!error.is_provider_budget_exhausted());
+        assert!(error.to_string().contains("502 Bad Gateway"), "{error}");
+        assert!(sleeper.slept.lock().unwrap().is_empty());
+        assert_eq!(client.attempts(), 1);
+    }
+
+    /// agent-devops#1476 T6/B6: the kernel's turn retry never sees this error as retryable.
+    #[test]
+    fn budget_error_is_not_transient() {
+        let error = RuntimeError::provider_budget_exhausted("z.ai", "glm-5.3", 3, 90, 100, "429");
+        assert!(!error.is_transient() && !error.is_rate_limited() && !error.is_auth_failure());
+        assert_eq!(error.kind(), "provider_budget_exhausted");
+    }
+
+    /// agent-devops#1476 T7: the default budget is inside its configurable range and the kernel
+    /// key's ceiling is the default, so a config can lower the budget but never raise it.
+    #[test]
+    fn budget_default_is_the_ceiling() {
+        assert_eq!(DEFAULT_PROVIDER_CALL_BUDGET_SECS, 100);
+        // The largest provider read timeout bounds the "486 s" claim: 3 x (100 + max) + 6 < 600.
+        let max_read = [
+            crate::client::READ_TIMEOUT,
+            crate::responses_api::READ_TIMEOUT,
+            crate::openai::READ_TIMEOUT,
+        ]
+        .into_iter()
+        .max()
+        .unwrap();
+        assert!(
+            3 * (DEFAULT_PROVIDER_CALL_BUDGET_SECS + max_read.as_secs()) + 6 < 600,
+            "{max_read:?}"
+        );
+        let mut config =
+            chela_kernel::ChelaConfig::defaults_in("/tmp/chela-providers-test-home-budget");
+        let over = serde_json::json!({ "provider_call_budget_secs": DEFAULT_PROVIDER_CALL_BUDGET_SECS + 1 });
+        assert!(config
+            .apply_file(&over, &std::path::PathBuf::from("config.json"))
+            .is_err());
     }
 
     /// chela#882: once the configured retry budget is exhausted, the error

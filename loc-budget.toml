@@ -358,7 +358,8 @@
 # 11793 -> 11825 (chela#1178 T4 PR-1d1, loc_bump, 2026-12-01): exact +32, the callback tmux pre-spawn gate inject_tmux_message_if with its test spawn counter (+17), and the R1 fix that makes a tmux-only callback an Err where it cannot be delivered, send_delegation_callback_if (+15). Measured 11793 at origin/main e050eb3, 11825 at this head via scripts/loc-gate.sh. No cap lowered.
 # 12382 -> 12530 (chela#999 release 1.50.0, loc_bump, 2026-12-01): merge of origin/main e050eb3 into feat/spawn 2211c84; the sum of both sides, re-measured at this head via scripts/loc-gate.sh. No cap lowered.
 # 12530 -> 12562 (chela#999 release 1.50.0 resync, loc_bump, 2026-12-01): exact +32, main c037ceb (T4 PR-1d1, #1222) merged into the release branch; its main-side raise re-measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 12562
+# 12562 -> 12596 (chela#1237 release 1.50.0 resync 5, loc_bump, 2026-12-03): exact +34, main ee1eef8 (agent-devops#1476 F3, #1238) merged into the release branch; its main-side raise (11825 -> 11859) re-measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 12596
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -687,7 +688,8 @@ chela-kernel = 12562
 # 15994 -> 16004 (chela#1178 T4 PR-3b Medium fix, loc_bump, 2026-12-02): exactly +10, the refusal_error helper that names a refused child that may still exist whenever the bounded reap timed out (it was silent when start_kill had succeeded), replacing the inline check in the refusal arm. Measured 15994 at the replaced head a5bda57, 16004 at this head via scripts/loc-gate.sh. No cap lowered.
 # 16004 -> 16032 (chela#1178 T4 PR-3b R1 fix, loc_bump, 2026-12-02): exactly +28, the refusal arm counting only a completed wait as a reap (wait error told), and the capture loop's two tree kills carried as tree_kill_failed into a note and reap_failed instead of being dropped. Measured 16004 at the PR head 90b59e0, 16032 at this head via scripts/loc-gate.sh. No cap lowered.
 # 17375 -> 17446 (chela#999 release 1.50.0 resync 4, loc_bump, 2026-12-02): exact +71, main b41ff08 (T4 PR-3, #1235) merged into the release branch; its main-side raise (15961 -> 16032) re-measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 17446
+# 17446 -> 17447 (chela#1237 release 1.50.0 resync 5, loc_bump, 2026-12-03): exact +1, main ee1eef8 (#1238) merged into the release branch; its main-side raise (16032 -> 16033) re-measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 17447
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -851,7 +853,9 @@ chela-tools = 17446
 # 9954 -> 10136 (chela#1178 T4 PR-1c, loc_bump, 2026-12-01): exact +182, the spawn_claude pre-spawn gate with its test counter and test, the cfg unix splits of process_group and the non-unix terminate stub, and the unix-only gating of credential and fixture code. Measured 9954 at origin/main 315dc62, 10136 at this head via scripts/loc-gate.sh. No cap lowered.
 # 10136 -> 10162 (chela#1178 T4 PR-3, loc_bump, 2026-12-02): exact +26, the Windows terminate in process_group that ends the whole job and reaps the leader, and the non-unix stub narrowed to other OSes. Measured 10136 at origin/main 210009ce, 10162 at this head via scripts/loc-gate.sh. No cap lowered.
 # 10162 -> 10172 (chela#1178 T4 PR-3 R1 fix, loc_bump, 2026-12-02): exactly +10, the Windows terminate falling back to closing the job when TerminateJobObject fails and its error text saying whether the job was terminated. Measured 10162 at the PR head 74428f0, 10172 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-providers = 10172
+# 10172 -> 10220 (agent-devops#1476 F3, loc_bump, 2026-12-02): exact +48, the per-call wait budget in FallbackApiClient::try_active (the budget fields, builder, wait_within_budget gate at the three sleep sites, attempt-time accounting) and the READ_TIMEOUT 120 -> 60 constants and 3 lines of module doc. Measured at origin/main b41ff08 and at this head via scripts/loc-gate.sh. No cap lowered.
+# 10220 -> 10246 (agent-devops#1476 F3 R1 fix, loc_bump, 2026-12-02): exactly +26, the Clock trait with RealClock and the with_clock builder (the injectable attempt clock that lets a test drive the time of a failed attempt), the auth arm returning the original auth error when its wait does not fit the budget, and the doc line on the 60 s READ_TIMEOUT (the openai.rs 120 -> 60 constant is the same line count). Measured 10220 at the PR head 4178870, 10246 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-providers = 10246
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1894,8 +1898,9 @@ chela = 15647
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 65215 -> 65295 (chela#999 PR-1 v2, loc_bump): hard STOP held by level, measured with scripts/loc-gate.sh. Exactly the chela-tools +23 and chela +57 raises above; 65213 at a73b783, 65293 at this head.
 # 65295 -> 65814 (chela#999 PR-2, loc_bump): ProactiveBudget, measured with scripts/loc-gate.sh. Exactly the chela-tools +317, chela-transport +15 and chela +187 raises above.
+# 77095 -> 77204 (chela#1237 release 1.50.0 resync 5, loc_bump, 2026-12-03): exact +109, main ee1eef8 (#1238) merged into the release branch: chela-kernel +34, chela-tools +1, chela-providers +74 (10172 -> 10246, auto-merged from main). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 [total]
-max = 77095
+max = 77204
 # 76687 -> 77095 (chela#999 release 1.50.0 resync 4, loc_bump, 2026-12-02): exact +408, main b41ff08 (#1235) merged in; main's total raise (69213 -> 69621) re-measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 76375 -> 76687 (chela#999 release 1.50.0 resync 3, loc_bump, 2026-12-02): exact +312, main 210009c (#1228) merged in; the chela-tools +315 row above net of the merge. Measured 76687 at this head via scripts/loc-gate.sh. No cap lowered.
 # 76300 -> 76375 (chela#999 release 1.50.0 resync 2, loc_bump, 2026-12-01): exact +75 = chela +57, chela-tools +2 and chela-orchestrate +16 (its row carries main's raise), main 596d3bc merged in. Measured 76375 at this head via scripts/loc-gate.sh. No cap lowered.

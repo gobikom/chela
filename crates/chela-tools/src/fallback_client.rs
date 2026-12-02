@@ -358,6 +358,7 @@ fn build_fallback_client(
         loop_config.retry_after_max_secs,
     )
     .with_provider_concurrency(loop_config.provider_concurrency)
+    .with_provider_call_budget(loop_config.provider_call_budget_secs)
 }
 
 /// Fold `groups` into `fb` via `build`, one model at a time. Split out of

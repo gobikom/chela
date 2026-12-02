@@ -37,7 +37,9 @@ use crate::types::ToolDefinition;
 
 const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// agent-devops#1476 F3: 120 -> 60 s so 3 kernel attempts x (call budget + this) fit the 600 s
+/// pool deadline.
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MODEL_PREFIX: &str = "chatgpt-codex/";
 
 /// Process-wide cache-routing key for every Responses API request

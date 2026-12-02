@@ -1395,6 +1395,33 @@ impl RuntimeError {
         }
     }
 
+    /// agent-devops#1476 F3: one provider call spent its wait budget (backoff and
+    /// `Retry-After` sleeps plus failed attempts), or the next wait would not fit in
+    /// what was left. `is_transient()` is false, so the turn loop never retries it:
+    /// stacking another 3 attempts on top would break the pool-deadline bound.
+    #[must_use]
+    pub fn provider_budget_exhausted(
+        provider: &str,
+        model: &str,
+        attempts: u32,
+        spent_secs: u64,
+        budget_secs: u64,
+        last_error: &str,
+    ) -> Self {
+        Self::of_known_kind(
+            format!(
+                "provider_budget_exhausted: attempts={attempts} spent={spent_secs}s \
+                 budget={budget_secs}s on {provider}/{model}; last error: {last_error}"
+            ),
+            "provider_budget_exhausted",
+        )
+    }
+
+    #[must_use]
+    pub fn is_provider_budget_exhausted(&self) -> bool {
+        self.known_kind == Some("provider_budget_exhausted")
+    }
+
     /// chela#512: a context-overflow error survived compaction — the session
     /// is too large for `compact_now` to bring back under the window, so
     /// re-sending the same message is guaranteed to hit the same 413. The
@@ -17444,6 +17471,34 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             runtime
                 .run_turn("turn 3 (after exhaustion)")
                 .expect("conversation must remain usable after a non-retryable error");
+        }
+
+        /// agent-devops#1476 T8: `provider_budget_exhausted` is terminal for the turn loop: one
+        /// rollback, no `turn_retry`, so the budget bound is not multiplied by a retry ladder.
+        #[test]
+        fn provider_budget_exhausted_is_not_retried_by_turn_loop() {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let rollbacks = Arc::new(Mutex::new(0));
+            let client = FlakyClient {
+                fail_on: 2,
+                call: 0,
+                error: RuntimeError::provider_budget_exhausted(
+                    "z.ai", "glm-5.3", 3, 90, 100, "429",
+                ),
+                seen_message_counts: seen,
+                rollbacks: rollbacks.clone(),
+            };
+            let mut runtime = runtime_with(client);
+            runtime.run_turn("turn 1").expect("turn 1 ok");
+            let err = runtime
+                .run_turn("turn 2")
+                .expect_err("budget error ends the turn");
+            assert!(err.is_provider_budget_exhausted() && !err.is_transient());
+            assert_eq!(
+                *rollbacks.lock().unwrap(),
+                1,
+                "rolled back once, never retried"
+            );
         }
 
         /// Plan test #10: delegation/ping state restored to PRE-TURN values,

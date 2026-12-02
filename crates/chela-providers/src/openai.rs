@@ -19,7 +19,7 @@ use crate::types::ToolDefinition;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// OpenAI Chat Completions API client.
 pub struct OpenAIClient {
