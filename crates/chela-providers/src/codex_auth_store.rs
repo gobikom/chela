@@ -6,7 +6,8 @@
 //! and the official Codex CLI's store is a read-only import source.
 //!
 //! Storage: `$CHELA_HOME/codex-auth/<profile>.json` (0600 on Unix, written
-//! atomically via tmp + rename).
+//! atomically via tmp + rename). chela#1240: the xAI Grok credential uses the same code
+//! under `$CHELA_HOME/grok-auth/`, selected by [`AuthStore`].
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,11 +16,57 @@ use crate::codex_auth::{CodexAuth, CODEX_CLIENT_ID, CODEX_ISSUER};
 use crate::error::ApiError;
 
 /// Skew applied by [`resolve_for_profile`] when deciding whether to refresh.
-const REFRESH_SKEW_SECS: i64 = 60;
+pub(crate) const REFRESH_SKEW_SECS: i64 = 60;
 
-fn codex_auth_dir() -> Result<PathBuf, ApiError> {
+/// chela#1240: which subscription credential store a call reads and writes. Both share the
+/// hardened file, permission and lock code below; only the directory and the hints differ.
+/// The `pub fn *_for_profile` functions are the Codex store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthStore {
+    /// `$CHELA_HOME/codex-auth/` — ChatGPT/Codex subscription (chela#222).
+    Codex,
+    /// `$CHELA_HOME/grok-auth/` — xAI Grok subscription (chela#1240).
+    Grok,
+}
+
+impl AuthStore {
+    fn dir_name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex-auth",
+            Self::Grok => "grok-auth",
+        }
+    }
+
+    /// The command that recreates this store's credential, as quoted in error text.
+    #[must_use]
+    pub fn login_hint(self) -> &'static str {
+        match self {
+            Self::Codex => "`chela login codex`",
+            Self::Grok => "`chela login grok`",
+        }
+    }
+
+    /// The short name used in warning text.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Grok => "grok",
+        }
+    }
+
+    /// How a rejected refresh token is described: Codex answers 401; xAI normally answers an
+    /// RFC 6749 400, and a 401 with the same error code is treated alike.
+    fn rejected(self) -> &'static str {
+        match self {
+            Self::Codex => "the refresh token was rejected (401)",
+            Self::Grok => "the refresh token was rejected",
+        }
+    }
+}
+
+fn auth_dir(store: AuthStore) -> Result<PathBuf, ApiError> {
     chela_kernel::default_home()
-        .map(|home| home.join("codex-auth"))
+        .map(|home| home.join(store.dir_name()))
         .map_err(|error| ApiError::Io(std::io::Error::other(error.to_string())))
 }
 
@@ -39,8 +86,14 @@ fn sanitize_profile_name(profile: &str) -> String {
     }
 }
 
+/// The Codex store path (kept for the pre-existing tests).
+#[cfg(test)]
 fn profile_path(profile: &str) -> Result<PathBuf, ApiError> {
-    Ok(codex_auth_dir()?.join(format!("{}.json", sanitize_profile_name(profile))))
+    profile_path_in(AuthStore::Codex, profile)
+}
+
+fn profile_path_in(store: AuthStore, profile: &str) -> Result<PathBuf, ApiError> {
+    Ok(auth_dir(store)?.join(format!("{}.json", sanitize_profile_name(profile))))
 }
 
 fn load_auth_file(path: &Path) -> Result<Option<CodexAuth>, ApiError> {
@@ -171,19 +224,34 @@ fn ensure_private_dir(dir: &Path) -> Result<(), ApiError> {
 
 /// Load the saved [`CodexAuth`] for a named profile, or `Ok(None)` if absent.
 pub fn load_for_profile(profile: &str) -> Result<Option<CodexAuth>, ApiError> {
-    load_auth_file(&profile_path(profile)?)
+    load_in(AuthStore::Codex, profile)
+}
+
+/// [`load_for_profile`] for any [`AuthStore`].
+pub fn load_in(store: AuthStore, profile: &str) -> Result<Option<CodexAuth>, ApiError> {
+    load_auth_file(&profile_path_in(store, profile)?)
 }
 
 /// Persist [`CodexAuth`] atomically (tmp + rename) with 0600 perms on Unix.
 pub fn save_for_profile(profile: &str, auth: &CodexAuth) -> Result<(), ApiError> {
-    save_auth_file(&profile_path(profile)?, auth)
+    save_in(AuthStore::Codex, profile, auth)
+}
+
+/// [`save_for_profile`] for any [`AuthStore`].
+pub(crate) fn save_in(store: AuthStore, profile: &str, auth: &CodexAuth) -> Result<(), ApiError> {
+    save_auth_file(&profile_path_in(store, profile)?, auth)
 }
 
 /// Remove the stored auth for a profile. Used when the refresh token is
 /// revoked — keeping a dead token on disk only produces a confusing 401
 /// on the next run instead of the actionable "run `chela login codex`".
 pub fn clear_for_profile(profile: &str) -> Result<(), ApiError> {
-    let path = profile_path(profile)?;
+    clear_in(AuthStore::Codex, profile)
+}
+
+/// [`clear_for_profile`] for any [`AuthStore`].
+pub(crate) fn clear_in(store: AuthStore, profile: &str) -> Result<(), ApiError> {
+    let path = profile_path_in(store, profile)?;
     if path.exists() {
         std::fs::remove_file(&path).map_err(ApiError::Io)?;
     }
@@ -290,9 +358,9 @@ fn acquire_lock(
 /// threads and processes, so a rotation landing between the read and the write is not lost.
 /// Best effort: when the lock cannot be taken the caller proceeds unlocked, as before, rather
 /// than failing a refresh, and one warn-once line names the reason and the profile.
-fn lock_profile(profile: &str) -> ProfileLock {
+fn lock_profile(store: AuthStore, profile: &str) -> ProfileLock {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let reason = match profile_path(profile) {
+    let reason = match profile_path_in(store, profile) {
         Ok(path) => match acquire_lock(&path.with_extension("lock"), LOCK_STALE, LOCK_WAIT) {
             Ok(lock) => return lock,
             Err(reason) => reason,
@@ -302,8 +370,9 @@ fn lock_profile(profile: &str) -> ProfileLock {
     crate::codex_auth::warn_once(
         &WARNED,
         &format!(
-            "codex credential profile `{profile}` was not locked ({reason}); continuing \
-             unlocked, so a concurrent refresh could overwrite it"
+            "{} credential profile `{profile}` was not locked ({reason}); continuing \
+             unlocked, so a concurrent refresh could overwrite it",
+            store.label()
         ),
     );
     ProfileLock {
@@ -315,8 +384,13 @@ fn lock_profile(profile: &str) -> ProfileLock {
 /// Saves a freshly logged-in credential under the profile lock, so it cannot interleave with
 /// a refresh's compare-and-save.
 pub fn save_login_for_profile(profile: &str, auth: &CodexAuth) -> Result<(), ApiError> {
-    let _lock = lock_profile(profile);
-    save_for_profile(profile, auth)
+    save_login_in(AuthStore::Codex, profile, auth)
+}
+
+/// [`save_login_for_profile`] for any [`AuthStore`].
+pub fn save_login_in(store: AuthStore, profile: &str, auth: &CodexAuth) -> Result<(), ApiError> {
+    let _lock = lock_profile(store, profile);
+    save_in(store, profile, auth)
 }
 
 /// Compare-and-clear (chela#1088): re-reads the store and removes it only while it still
@@ -325,20 +399,40 @@ pub fn save_login_for_profile(profile: &str, auth: &CodexAuth) -> Result<(), Api
 /// An unreadable store is an error and is never deleted, since it may hold a credential
 /// another process just wrote.
 fn clear_if_unchanged(profile: &str, sent: &str) -> Result<Option<CodexAuth>, ApiError> {
-    clear_if_unchanged_with(profile, sent, clear_for_profile)
+    clear_if_unchanged_in(AuthStore::Codex, profile, sent)
+}
+
+/// [`clear_if_unchanged`] for any [`AuthStore`].
+pub(crate) fn clear_if_unchanged_in(
+    store: AuthStore,
+    profile: &str,
+    sent: &str,
+) -> Result<Option<CodexAuth>, ApiError> {
+    clear_if_unchanged_with_in(store, profile, sent, |profile| clear_in(store, profile))
 }
 
 /// [`clear_if_unchanged`] with the delete injected (a test seam for a delete that fails).
+#[cfg(test)]
 fn clear_if_unchanged_with(
     profile: &str,
     sent: &str,
     clear: impl FnOnce(&str) -> Result<(), ApiError>,
 ) -> Result<Option<CodexAuth>, ApiError> {
-    let _lock = lock_profile(profile);
-    match load_for_profile(profile) {
+    clear_if_unchanged_with_in(AuthStore::Codex, profile, sent, clear)
+}
+
+/// [`clear_if_unchanged_with`] for any [`AuthStore`].
+fn clear_if_unchanged_with_in(
+    store: AuthStore,
+    profile: &str,
+    sent: &str,
+    clear: impl FnOnce(&str) -> Result<(), ApiError>,
+) -> Result<Option<CodexAuth>, ApiError> {
+    let _lock = lock_profile(store, profile);
+    match load_in(store, profile) {
         Err(error) => Err(ApiError::Auth(format!(
-            "the refresh token was rejected (401) and the stored credential could not be \
-             re-read, so it was kept: {error}"
+            "{} and the stored credential could not be re-read, so it was kept: {error}",
+            store.rejected()
         ))),
         Ok(Some(stored)) if stored.refresh_token != sent && !stored.refresh_token.is_empty() => {
             Ok(Some(stored))
@@ -347,8 +441,10 @@ fn clear_if_unchanged_with(
             // chela#1110: a dead token left on disk is reported, not ignored.
             clear(profile).map_err(|error| {
                 ApiError::Auth(format!(
-                    "the refresh token was rejected (401) but the stored credential could not be \
-                     deleted ({error}); remove it by hand, then run `chela login codex`"
+                    "{} but the stored credential could not be deleted ({error}); remove it by \
+                     hand, then run {}",
+                    store.rejected(),
+                    store.login_hint()
                 ))
             })?;
             Ok(None)
@@ -359,13 +455,23 @@ fn clear_if_unchanged_with(
 /// Persists a refreshed credential unless the store was rotated by another process since
 /// `sent` was read, so a kept or older credential never overwrites a newer one.
 fn save_refreshed(profile: &str, sent: &str, auth: &CodexAuth) -> Result<(), ApiError> {
-    let _lock = lock_profile(profile);
-    if let Some(stored) = load_for_profile(profile)? {
+    save_refreshed_in(AuthStore::Codex, profile, sent, auth)
+}
+
+/// [`save_refreshed`] for any [`AuthStore`].
+pub(crate) fn save_refreshed_in(
+    store: AuthStore,
+    profile: &str,
+    sent: &str,
+    auth: &CodexAuth,
+) -> Result<(), ApiError> {
+    let _lock = lock_profile(store, profile);
+    if let Some(stored) = load_in(store, profile)? {
         if stored.refresh_token != sent {
             return Ok(());
         }
     }
-    save_for_profile(profile, auth)
+    save_in(store, profile, auth)
 }
 
 /// Import auth from the official Codex CLI's `~/.codex/auth.json` (different
@@ -428,7 +534,7 @@ pub fn extract_jwt_exp(jwt: &str) -> Option<i64> {
     payload.get("exp")?.as_i64()
 }
 
-fn decode_jwt_payload(jwt: &str) -> Option<serde_json::Value> {
+pub(crate) fn decode_jwt_payload(jwt: &str) -> Option<serde_json::Value> {
     use base64::Engine;
     let payload_b64 = jwt.split('.').nth(1)?;
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64.as_bytes());
@@ -469,12 +575,12 @@ pub async fn refresh_access_token(profile: &str, auth: &CodexAuth) -> Result<Cod
 const REFRESH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// chela#544 / #1072: total bound for the token refresh call. Without it one
 /// hung token endpoint hangs startup (and every later refresh) forever.
-const REFRESH_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REFRESH_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A client with connect and total timeouts; never falls back to an untimed one. A build
 /// failure is an [`ApiError::Auth`] (chela#1088): a mid-session reload can recover from it,
 /// which a panic would not allow.
-fn refresh_http_client(total: Duration) -> Result<reqwest::Client, ApiError> {
+pub(crate) fn refresh_http_client(total: Duration) -> Result<reqwest::Client, ApiError> {
     client_or_auth_error(
         reqwest::Client::builder()
             .connect_timeout(REFRESH_CONNECT_TIMEOUT)
@@ -1216,6 +1322,41 @@ mod tests {
             .expect("no dir");
         assert!(error.contains("could not be created"), "{error}");
         assert!(!error.contains("chela-nolock"), "{error}");
+    }
+
+    /// chela#1240 B12: the store selector leaves the Codex directory, hint and wrappers where
+    /// they were; Grok gets its own sibling directory.
+    #[test]
+    fn codex_store_dir_unchanged() {
+        let _guard = crate::test_env_lock();
+        let home = ChelaHome::new("chela-codex-dir-unchanged");
+        assert_eq!(
+            profile_path("default").unwrap(),
+            home.1.join("codex-auth").join("default.json")
+        );
+        assert_eq!(
+            profile_path_in(AuthStore::Grok, "default").unwrap(),
+            home.1.join("grok-auth").join("default.json")
+        );
+        assert_eq!(AuthStore::Codex.login_hint(), "`chela login codex`");
+        assert_eq!(AuthStore::Grok.login_hint(), "`chela login grok`");
+        stage_profile("default", "fake-old-rt");
+        assert!(home.1.join("codex-auth").join("default.json").exists());
+        assert!(load_in(AuthStore::Grok, "default").unwrap().is_none());
+        let fake = || ApiError::Io(std::io::Error::other("fake"));
+        let Err(ApiError::Auth(message)) =
+            clear_if_unchanged_with("default", "fake-old-rt", |_| Err(fake()))
+        else {
+            panic!("a failed delete is an Auth error");
+        };
+        assert_eq!(
+            message,
+            format!(
+                "the refresh token was rejected (401) but the stored credential could not be \
+                 deleted ({}); remove it by hand, then run `chela login codex`",
+                fake()
+            )
+        );
     }
 
     #[test]

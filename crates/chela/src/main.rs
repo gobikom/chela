@@ -69,6 +69,7 @@ USAGE:
     chela --interactive [--model <model>] [--cwd <dir>]
     chela login               # writes a credential v1 does NOT consume — see AUTH
     chela login codex         # ChatGPT/Codex subscription device-code login
+    chela login grok          # xAI Grok subscription device-code login
     chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
     chela mcp list|add|remove|check\n    chela --help | --version
 
@@ -146,7 +147,9 @@ AUTH:
     An agent/ model authenticates through the subprocess. A chatgpt-codex/ model authenticates
     via a ChatGPT subscription: `chela login codex` (device-code flow), or auto-import from the
     official Codex CLI's ~/.codex/auth.json; tokens are stored at
-    $CHELA_HOME/codex-auth/default.json and refreshed automatically. Otherwise:
+    $CHELA_HOME/codex-auth/default.json and refreshed automatically. `chela login grok` stores
+    an xAI Grok subscription token (device-code flow) at $CHELA_HOME/grok-auth/default.json;
+    no model uses it yet. Otherwise:
     ANTHROPIC_API_KEY, else ANTHROPIC_AUTH_TOKEN, else exit 3. No stored credential is read —
     chela's own or otherwise — unless --auth subscription: then a bare Anthropic model (and
     every Anthropic --fallback candidate) uses the stored OAuth token, and the request is sent
@@ -325,6 +328,10 @@ fn run_main() -> ProcessExitCode {
             Err(code) => exit(code),
         },
         Ok(Cli::LoginCodex) => match run_login_codex_command() {
+            Ok(()) => ProcessExitCode::SUCCESS,
+            Err(code) => exit(code),
+        },
+        Ok(Cli::LoginGrok) => match run_login_grok_command() {
             Ok(()) => ProcessExitCode::SUCCESS,
             Err(code) => exit(code),
         },
@@ -720,6 +727,8 @@ enum Cli {
     Version,
     Login,
     LoginCodex,
+    /// chela#1240: xAI Grok subscription device-code login.
+    LoginGrok,
     /// chela#545: post-deploy smoke test.
     SelfTest,
     Logs(logs::LogsOptions),
@@ -797,8 +806,18 @@ impl Cli {
                     }
                     return Ok(Self::LoginCodex);
                 }
+                if args[1] == "grok" {
+                    if args.len() > 2 {
+                        return Err(format!(
+                            "login grok takes no further arguments, got {:?}",
+                            &args[2..]
+                        ));
+                    }
+                    return Ok(Self::LoginGrok);
+                }
                 return Err(format!(
-                    "unknown login target {:?} — supported: `login` (claude-sub), `login codex`",
+                    "unknown login target {:?} — supported: `login` (claude-sub), `login codex`, \
+                     `login grok`",
                     args[1]
                 ));
             }
@@ -1762,6 +1781,61 @@ fn run_login_codex_command() -> Result<(), ExitCode> {
     )?;
     println!("Codex login successful.");
     Ok(())
+}
+
+/// `chela login grok` — xAI Grok subscription device-code flow (chela#1240). Same shape as
+/// [`run_login_codex_command`]: only the user code and URL are printed, and the credential is
+/// saved under `$CHELA_HOME/grok-auth/default.json`.
+fn run_login_grok_command() -> Result<(), ExitCode> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| {
+        eprintln!("chela: {error}");
+        ExitCode::Internal
+    })?;
+    let failed = |error: chela_providers::ApiError| {
+        eprintln!(
+            "chela: login grok failed: {}",
+            chela_providers::sanitize_for_terminal(&error.to_string())
+        );
+        ExitCode::ProviderAuth
+    };
+
+    let (info, poll) = runtime
+        .block_on(chela_providers::login_grok::start_device_flow())
+        .map_err(failed)?;
+    println!(
+        "{}",
+        grok_device_prompt(&info.user_code, &info.verification_uri)
+    );
+    println!("Waiting for authorization...");
+    let auth = runtime.block_on(poll).map_err(failed)?;
+
+    // No turn observer here: queued warn-once lines (e.g. the version fallback) go to stderr.
+    chela_providers::codex_auth::flush_pending_warnings_to_stderr();
+    chela_providers::codex_auth_store::save_login_in(
+        chela_providers::codex_auth_store::AuthStore::Grok,
+        "default",
+        &auth,
+    )
+    .map_err(|error| {
+        eprintln!(
+            "chela: Grok login succeeded but the token was not stored: {} — fix the $CHELA_HOME \
+             directory permissions and run `chela login grok` again",
+            chela_providers::sanitize_for_terminal(&error.to_string())
+        );
+        ExitCode::Internal
+    })?;
+    println!("Grok login successful.");
+    Ok(())
+}
+
+/// The line that tells the user where to approve the Grok login. Both values come from the
+/// server, so they are sanitised before they reach the terminal.
+fn grok_device_prompt(user_code: &str, uri: &str) -> String {
+    format!(
+        "Enter code {} at {}",
+        chela_providers::sanitize_for_terminal(user_code),
+        chela_providers::sanitize_for_terminal(uri)
+    )
 }
 
 /// Maps kernel turn callbacks onto wire events, so each is emitted when it happens rather
@@ -7580,6 +7654,24 @@ fn build_emitter(format: OutputFormat) -> EmitterConfig {
 
 #[cfg(test)]
 mod tests {
+    /// chela#1240: the Grok device prompt shows the code and URL, and a control character
+    /// the server put in either cannot act on the terminal.
+    #[test]
+    fn grok_device_prompt_sanitises_server_values() {
+        let line = super::grok_device_prompt("ABCD-EFGH", "https://accounts.example/device");
+        assert_eq!(
+            line,
+            "Enter code ABCD-EFGH at https://accounts.example/device"
+        );
+        let line = super::grok_device_prompt("AB\x1b[2JCD", "https://x.example/\x1b]0;evil\x07");
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(line.contains("AB\\x1b[2JCD"), "{line}");
+        assert!(
+            line.contains("https://x.example/\\x1b]0;evil\\x07"),
+            "{line}"
+        );
+    }
+
     // chela#1178 T4: the one stderr line a refused mode prints (pinned on every host).
     #[test]
     fn the_unsupported_mode_line_names_the_mode_and_the_issue() {
@@ -11016,6 +11108,24 @@ truncated-stream gap"
         // Unknown login targets name the supported set rather than
         // silently aliasing to the claude-sub flow.
         assert!(Cli::parse(&args(&["login", "unknown"])).is_err());
+    }
+
+    /// chela#1240: `login grok` parses, takes no extras, and the unknown-target message
+    /// lists it.
+    #[test]
+    fn login_grok_parses_and_rejects_extras() {
+        assert_eq!(Cli::parse(&args(&["login", "grok"])), Ok(Cli::LoginGrok));
+        let extra = Cli::parse(&args(&["login", "grok", "x"])).expect_err("extra");
+        assert!(
+            extra.contains("login grok takes no further arguments"),
+            "{extra}"
+        );
+        let unknown = Cli::parse(&args(&["login", "unknown"])).expect_err("unknown");
+        assert!(
+            unknown.contains("`login codex`") && unknown.contains("`login grok`"),
+            "{unknown}"
+        );
+        assert!(super::USAGE.contains("chela login grok"));
     }
 
     #[test]
