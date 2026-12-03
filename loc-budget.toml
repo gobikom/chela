@@ -863,7 +863,8 @@ chela-tools = 17447
 # 10220 -> 10246 (agent-devops#1476 F3 R1 fix, loc_bump, 2026-12-02): exactly +26, the Clock trait with RealClock and the with_clock builder (the injectable attempt clock that lets a test drive the time of a failed attempt), the auth arm returning the original auth error when its wait does not fit the budget, and the doc line on the 60 s READ_TIMEOUT (the openai.rs 120 -> 60 constant is the same line count). Measured 10220 at the PR head 4178870, 10246 at this head via scripts/loc-gate.sh. No cap lowered.
 # 10246 -> 10787 (chela#1240 PR-1, loc_bump, 2026-12-02): exact +541, the xAI Grok subscription login: AuthStore selector threading codex-auth vs grok-auth through the shared 0600/0700 atomic store, lock and compare-and-save (Codex paths and texts unchanged), grok_auth.rs constants, validated client-version fetch and shared status_error_from_body scrub, login_grok.rs device-code poll (RFC 8628 pending/slow_down, bounded 5xx, 408/429), token parse and refresh with invalid_grant clear. Measured 10246 at origin/main ee1eef8, 10787 at code head da47c57 (the loc_bump commit ffa09d9 on top) via scripts/loc-gate.sh. No cap lowered.
 # 10787 -> 10817 (chela#1240 PR-1 R1 fix, loc_bump, 2026-12-03): exact +30, the expired-without-refresh-token error in resolve_grok_with, the refreshed-but-not-saved error wrap, the poll sleep capped at the deadline, and doc wording on account_id, rejected, MAX_CONSECUTIVE_5XX and resolve_grok_for_profile. Measured 10787 at the R1 head ffa09d9, 10817 at the fix commit adf296e via scripts/loc-gate.sh. No cap lowered.
-chela-providers = 10817
+# 10817 -> 10822 (chela#1243, loc_bump, 2026-12-03): exact +5, lock_profile creates the store dir (ensure_private_dir) before taking the profile lock, so a first login is locked instead of warning NotFound. Measured 10817 at origin/main ee59d47, 10822 at fix commit 516b8d1 via scripts/loc-gate.sh. No cap lowered.
+chela-providers = 10822
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1944,7 +1945,8 @@ chela = 15717
 # 77842 -> 77845 (chela#1224, 8ba577a0bd59, loc_bump): exact +3, fix(test): gate unix-only spawn/fan-out fixtures with cfg(unix) (chela#1224 R2); chela +3. Measured 76369 at fd623b648a3a and 76372 at 8ba577a0bd59, via scripts/loc-count.py.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 77845
+max = 77850
+# 70371 -> 70376 (chela#1243, loc_bump, 2026-12-03): exactly +5, the chela-providers +5 raise above. Measured 70371 at origin/main ee59d47, 70376 at fix commit 516b8d1 via scripts/loc-gate.sh. No cap lowered.
 # 70325 -> 70371 (chela#1240 PR-1 R1 fix, loc_bump, 2026-12-03): exactly +46, the chela-providers +30 and chela +16 raises above. Measured 70325 at the R1 head ffa09d9, 70371 at the fix commit adf296e via scripts/loc-gate.sh. No cap lowered.
 # 69704 -> 69730 (agent-devops#1476 F3 R1 fix, loc_bump, 2026-12-02): exactly +26, all of it the chela-providers raise above. Measured 69704 at the PR head 4178870, 69730 at this head via scripts/loc-gate.sh. No cap lowered.
 # 69730 -> 70325 (chela#1240 PR-1, loc_bump, 2026-12-02): exactly +595, the chela-providers +541 and chela +54 raises above. Measured 69730 at origin/main ee1eef8, 70325 at code head da47c57 (the loc_bump commit ffa09d9 on top) via scripts/loc-gate.sh. No cap lowered.
@@ -2320,7 +2322,7 @@ chela-policy = 2187
 # 9806 -> 9818 (chela#1132): stale baseline re-synced to the measured test LOC (B38 fix round 1: the new tests).
 # 9818 -> 9932 (chela#1120): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B40; the new tests).
 # 9932 -> 10071 (chela#1120): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B40 fix round 1; the new tests).
-chela-providers = 11429
+chela-providers = 11465
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 # 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.
