@@ -361,9 +361,14 @@ fn acquire_lock(
 fn lock_profile(store: AuthStore, profile: &str) -> ProfileLock {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let reason = match profile_path_in(store, profile) {
-        Ok(path) => match acquire_lock(&path.with_extension("lock"), LOCK_STALE, LOCK_WAIT) {
-            Ok(lock) => return lock,
-            Err(reason) => reason,
+        // chela#1243: the lock file lives in the store directory, which does not exist yet
+        // on a first login; create it (0700, same helper as the save) before locking.
+        Ok(path) => match path.parent().map(ensure_private_dir) {
+            Some(Err(error)) => format!("the credential directory could not be created: {error}"),
+            _ => match acquire_lock(&path.with_extension("lock"), LOCK_STALE, LOCK_WAIT) {
+                Ok(lock) => return lock,
+                Err(reason) => reason,
+            },
         },
         Err(_) => "the profile path could not be resolved".to_string(),
     };
@@ -1079,6 +1084,43 @@ mod tests {
                 None => std::env::remove_var("CHELA_HOME"),
             }
             std::fs::remove_dir_all(&self.1).ok();
+        }
+    }
+
+    /// chela#1243: on a first login the store directory does not exist yet. The lock must
+    /// still be taken (it used to fail with NotFound and warn), the directory comes out 0700,
+    /// and no lock file is left behind. Checked for both stores.
+    #[test]
+    fn first_login_into_an_empty_store_is_locked() {
+        let _guard = crate::test_env_lock();
+        let home = ChelaHome::new("chela-first-login-lock");
+        for (store, dir) in [
+            (AuthStore::Codex, "codex-auth"),
+            (AuthStore::Grok, "grok-auth"),
+        ] {
+            let dir = home.1.join(dir);
+            assert!(!dir.exists(), "precondition: {dir:?} starts absent");
+            let lock = lock_profile(store, "default");
+            assert!(
+                lock.path.is_some(),
+                "{store:?}: the first-login lock was not taken"
+            );
+            drop(lock);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "{store:?}: store dir mode");
+            }
+            save_login_in(store, "default", &fake_auth()).expect("first login saves");
+            assert!(
+                !dir.join("default.lock").exists(),
+                "{store:?}: lock file left behind"
+            );
+            assert!(
+                dir.join("default.json").exists(),
+                "{store:?}: credential saved"
+            );
         }
     }
 
