@@ -190,6 +190,8 @@ traceability.
 | crates/chela-providers/src/codex_auth.rs | ChatGPT/Codex OAuth token model — CodexAuth struct with is_expired, shared CLIENT_ID/ISSUER constants (#222). Ported from thClaws. No claw-code counterpart |
 | crates/chela-providers/src/codex_auth_store.rs | ChatGPT/Codex token persistence — atomic save/load, ~/.codex/auth.json import, JWT exp extraction, token refresh (#222). Ported from thClaws. No claw-code counterpart |
 | crates/chela-providers/src/login_codex.rs | ChatGPT/Codex device-code OAuth flow — 5-step flow against auth.openai.com, account_id extraction from JWT (#222). Ported from thClaws. No claw-code counterpart |
+| crates/chela-providers/src/grok_auth.rs | xAI Grok subscription auth constants (issuer, Grok CLI public client id, scope), the validated Grok CLI version lookup with a floor fallback, and the grok-labelled scrubbed status error (chela#1240). Written fresh. No claw-code counterpart |
+| crates/chela-providers/src/login_grok.rs | xAI Grok RFC 8628 device-code login against auth.x.ai, token-set parsing, refresh with compare-and-clear, and resolve for the grok-auth store (chela#1240). Written fresh. No claw-code counterpart |
 | crates/chela-providers/src/responses_api.rs | OpenAI Responses API streaming client — chatgpt.com/backend-api/codex endpoint, flat tool schema, function_call/function_call_output history (#222). No claw-code counterpart |
 | crates/chela-rpc/src/jsonrpc.rs | JSON-RPC 2.0 request/response types for MCP communication (v1.1, #186). No claw-code counterpart |
 | crates/chela-rpc/src/mcp.rs | MCP client — stdio transport, tool discovery, tool call dispatch (v1.1, #186). No claw-code counterpart |

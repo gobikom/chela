@@ -32,7 +32,7 @@ fn err(message: impl Into<String>) -> ApiError {
 /// chela#544: bound connect and read so a hung issuer cannot hang login. `read_timeout`, not
 /// a total timeout, so a slow-but-alive poll is not cut. A build failure is an
 /// [`ApiError::Auth`], not a panic (chela#1088).
-fn login_http_client() -> Result<reqwest::Client, ApiError> {
+pub(crate) fn login_http_client() -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .read_timeout(std::time::Duration::from_secs(30))
@@ -106,7 +106,7 @@ pub async fn start_device_flow() -> Result<
 const MAX_CONSECUTIVE_5XX: u32 = 5;
 
 /// A poll failure that only means "try again": a timeout or a connect error.
-fn poll_error_is_transient(error: &reqwest::Error) -> bool {
+pub(crate) fn poll_error_is_transient(error: &reqwest::Error) -> bool {
     error.is_timeout() || error.is_connect()
 }
 
@@ -133,7 +133,7 @@ async fn poll_for_auth(
 /// chela#1110: the server-supplied poll interval, floored at one second so a `0` cannot turn
 /// the poll into a hot loop. Applied by [`poll_for_auth`] only: the private
 /// [`poll_for_auth_at`] seam stays unclamped so tests can poll with no delay.
-fn clamp_interval(interval: u64) -> u64 {
+pub(crate) fn clamp_interval(interval: u64) -> u64 {
     interval.max(1)
 }
 

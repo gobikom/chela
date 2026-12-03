@@ -158,10 +158,24 @@ fn scrub_body(body: &str, secrets: &[&str]) -> String {
 /// credentials this request carried: a server that echoes one back does not get it into the
 /// error text.
 pub(crate) async fn codex_status_error(response: reqwest::Response, secrets: &[&str]) -> ApiError {
-    use reqwest::StatusCode;
     let status = response.status();
     let retry_after = crate::error::retry_after_from_headers(response.headers());
-    let body = scrub_body(&crate::error::read_error_body(response).await, secrets);
+    let body = crate::error::read_error_body(response).await;
+    status_error_from_body(status, retry_after, &body, secrets, "codex")
+}
+
+/// The body of [`codex_status_error`] for a caller that already read the response body (the
+/// xAI device poll reads it once to look at the RFC 8628 `error` code first, chela#1240). The
+/// one scrub path: `raw_body` is redacted of `secrets` and credential shapes, then capped.
+pub(crate) fn status_error_from_body(
+    status: reqwest::StatusCode,
+    retry_after: Option<std::time::Duration>,
+    raw_body: &str,
+    secrets: &[&str],
+    provider: &str,
+) -> ApiError {
+    use reqwest::StatusCode;
+    let body = scrub_body(raw_body, secrets);
     let retryable = status.is_server_error()
         || status == StatusCode::REQUEST_TIMEOUT
         || (status == StatusCode::TOO_MANY_REQUESTS
@@ -172,7 +186,7 @@ pub(crate) async fn codex_status_error(response: reqwest::Response, secrets: &[&
         message: Some(body.clone()),
         body,
         retryable,
-        provider: Some("codex".to_string()),
+        provider: Some(provider.to_string()),
         rate_limit: Box::new(RateLimitInfo {
             code: None,
             retry_after,
@@ -180,14 +194,17 @@ pub(crate) async fn codex_status_error(response: reqwest::Response, secrets: &[&
     }
 }
 
+/// Also the on-disk shape of the xAI Grok subscription credential (chela#1240): there
+/// `account_id` is the access-token JWT `sub` claim, or empty.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CodexAuth {
     pub access_token: String,
     pub refresh_token: String,
     /// Unix epoch seconds — when the access_token expires.
     pub expires_at: i64,
-    /// `chatgpt_account_id` extracted from the access_token JWT. Required on
-    /// every API request via the `chatgpt-account-id` header.
+    /// Codex: the ChatGPT account id (`chatgpt_account_id` from the access_token JWT),
+    /// required on every API request via the `chatgpt-account-id` header. Grok: the
+    /// access-token JWT `sub` claim — a non-authoritative label that may be empty.
     pub account_id: String,
 }
 
