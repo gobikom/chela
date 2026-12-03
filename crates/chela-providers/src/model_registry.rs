@@ -209,7 +209,9 @@ pub fn parse(content: &str) -> Result<Registry, String> {
             alias,
             &mut registry.warnings,
         )?;
-        if !["anthropic", "openai-codex", "zai", "agent"].contains(&text(entry, "provider")?) {
+        if !["anthropic", "openai-codex", "zai", "agent", "xai-grok"]
+            .contains(&text(entry, "provider")?)
+        {
             return Err(format!("alias {alias}: invalid provider"));
         }
         let target = text(entry, "model")?;
@@ -595,6 +597,15 @@ mod lookup_tests {
         ));
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn xai_grok_is_an_allowed_provider() {
+        let registry = parse(
+            "version: 1\naliases:\n  grok-default: {provider: xai-grok, model: grok-sub/grok-4.7, auth: subscription-oauth}\nfallbacks: {}\nplatform_defaults: {}\n",
+        )
+        .expect("xai-grok");
+        assert_eq!(registry.aliases["grok-default"].model, "grok-sub/grok-4.7");
+    }
+
     #[test]
     fn invalid_fields_and_chain_of_chain_fail_closed() {
         let base = include_str!("../tests/fixtures/models.v1.yaml");

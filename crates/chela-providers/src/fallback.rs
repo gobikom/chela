@@ -28,7 +28,7 @@
 //!
 //! Classification matches the strings chela's own providers render —
 //! `{provider} returned 502 …` (`ApiError::Api`, where `{provider}` is
-//! `"anthropic"`, `"zai"`, `"codex"`, `"openai"`, or `"api"` for unlabeled
+//! `"anthropic"`, `"zai"`, `"codex"`, `"grok"`, `"openai"`, or `"api"` for unlabeled
 //! errors — chela#486), `http error: error sending request …` (reqwest
 //! transport, the 2026-08-16 ZAI incident) — plus explicit `status:`/`http`
 //! contexts. Bare numbers never match (R4: a body containing "502" is not a
@@ -433,23 +433,28 @@ impl FallbackApiClient {
         }
     }
 
-    /// chela#544: reload every ChatGPT/Codex candidate once at startup, so an
-    /// expired file-based token is refreshed (or warned about) at launch, not
-    /// on the first mid-session hop. Never fatal — warnings only.
+    /// chela#544: reload every file-based subscription candidate once at startup, so an
+    /// expired token is refreshed (or warned about) at launch, not on the first
+    /// mid-session hop. Never fatal — warnings only.
     ///
-    /// Only Codex is warmed. Env-resolved and OAuth clients were resolved at
-    /// build time, and an Anthropic reload is env-only: under `--auth
-    /// subscription` it would swap the stored OAuth token for an env key (or
-    /// warn on every launch). Does not call the aggregate `reload_credentials`.
+    /// Codex and Grok are warmed, each on its own profile. Env-resolved and OAuth
+    /// clients were resolved at build time, and an Anthropic reload is env-only:
+    /// under `--auth subscription` it would swap the stored OAuth token for an env
+    /// key (or warn on every launch). Does not call the aggregate `reload_credentials`.
     pub fn warm_up_credentials(&mut self) {
-        // Every Codex candidate resolves the same profile, so after the first
-        // failure the rest would repeat the same (possibly slow) refresh: skip
-        // them and say so once.
+        self.warm_file_auth(ProviderKind::ChatGptCodex, "ChatGPT/Codex");
+        self.warm_file_auth(ProviderKind::Grok, "Grok");
+    }
+
+    /// Every candidate of `kind` resolves the same profile, so after the first
+    /// failure the rest would repeat the same (possibly slow) refresh: skip them
+    /// and say so once. A failure of one kind does not skip the other.
+    fn warm_file_auth(&mut self, kind: ProviderKind, label: &str) {
         let mut skipped = 0_usize;
         let mut failed = false;
         for group in &mut self.groups {
             for model in &mut group.models {
-                if ProviderKind::detect(&model.model_name) != ProviderKind::ChatGptCodex {
+                if ProviderKind::detect(&model.model_name) != kind {
                     continue;
                 }
                 if failed {
@@ -470,7 +475,7 @@ impl FallbackApiClient {
         if skipped > 0 {
             let _ = writeln!(
                 std::io::stderr(),
-                "[chela] WARNING: skipping credential warmup for {skipped} more ChatGPT/Codex candidate(s) after the first failure"
+                "[chela] WARNING: skipping credential warmup for {skipped} more {label} candidate(s) after the first failure"
             );
         }
     }
@@ -731,6 +736,7 @@ impl FallbackApiClient {
                     Ok(()) if rejected.is_some() && client.credential_fingerprint() == rejected => {
                         let login = match provider_name_for_model(&name) {
                             "codex" => "run `chela login codex`",
+                            "grok" => "run `chela login grok`",
                             "anthropic" => "run `chela login` (or set a fresh ANTHROPIC_API_KEY)",
                             _ => "refresh the provider credential",
                         };
@@ -1030,6 +1036,7 @@ const STATUS_CONTEXTS: &[&str] = &[
     "anthropic returned ",
     "zai returned ",
     "codex returned ",
+    "grok returned ",
     "openai returned ",
 ];
 const PROVIDER_PHRASES: &[&str] = &[
@@ -1147,6 +1154,7 @@ pub fn provider_name_for_model(model: &str) -> &'static str {
         ProviderKind::Anthropic => "anthropic",
         ProviderKind::GLM => "zai",
         ProviderKind::ChatGptCodex => "codex",
+        ProviderKind::Grok => "grok",
         ProviderKind::OpenAI => "openai",
     }
 }
@@ -2851,6 +2859,11 @@ mod tests {
                 "run `chela login codex`",
                 "run `chela login`",
             ),
+            (
+                "grok-sub/grok-4.7",
+                "run `chela login grok`",
+                "run `chela login codex`",
+            ),
         ] {
             let client =
                 ScriptedClient::new(model, vec![expired_err()]).with_credential("fp-a", None);
@@ -3288,6 +3301,21 @@ mod tests {
     }
 
     #[test]
+    fn warm_up_credentials_reloads_grok_independently_of_codex() {
+        let codex = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![Ok(ok_outcome())]);
+        let grok = ScriptedClient::new("grok-sub/grok-4.7", vec![Ok(ok_outcome())]);
+        codex.fail_reload("codex expired");
+        let mut fb = wrapper(
+            vec![codex.clone(), grok.clone()],
+            vec![1, 1],
+            RecordingSleeper::default(),
+        );
+        fb.warm_up_credentials();
+        assert_eq!(codex.reloads(), 1);
+        assert_eq!(grok.reloads(), 1, "a Codex failure does not skip Grok");
+    }
+
+    #[test]
     fn warm_up_credentials_is_not_fatal_when_codex_reload_fails() {
         let codex = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![Ok(ok_outcome())]);
         let anthropic = ScriptedClient::new("claude-sonnet-5", vec![Ok(ok_outcome())]);
@@ -3359,6 +3387,7 @@ mod tests {
         assert_eq!(provider_name_for_model("claude-opus-4-6"), "anthropic");
         assert_eq!(provider_name_for_model("glm-5.2"), "zai");
         assert_eq!(provider_name_for_model("chatgpt-codex/gpt-5.5"), "codex");
+        assert_eq!(provider_name_for_model("grok-sub/grok-4.7"), "grok");
         assert_eq!(provider_name_for_model("gpt-5.5"), "openai");
     }
 
@@ -3456,7 +3485,7 @@ mod tests {
 
     #[test]
     fn provider_labeled_errors_classify_as_provider() {
-        for provider in ["zai", "anthropic", "codex", "openai", "api"] {
+        for provider in ["zai", "anthropic", "codex", "grok", "openai", "api"] {
             for code in ["500", "502", "503", "504", "520", "522", "524", "529"] {
                 let msg = format!("{provider} returned {code} (error_type): message");
                 assert_eq!(
@@ -3470,7 +3499,7 @@ mod tests {
 
     #[test]
     fn provider_labeled_errors_classify_as_model() {
-        for provider in ["zai", "anthropic", "codex", "openai", "api"] {
+        for provider in ["zai", "anthropic", "codex", "grok", "openai", "api"] {
             for code in ["429", "408"] {
                 let msg = format!("{provider} returned {code} Too Many Requests");
                 assert_eq!(

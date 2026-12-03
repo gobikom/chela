@@ -4479,18 +4479,27 @@ impl ChatGptCodexRuntimeClient {
             // the subscription endpoint rejects `max_output_tokens` with
             // 400 "Unsupported parameter".
             tools: chela_providers::responses_api::tools_to_responses(&tools),
-            prompt_cache_key: chela_providers::responses_api::session_cache_key().to_string(),
+            prompt_cache_key: chela_providers::responses_api::session_cache_key_for(
+                self.client.flavor().label(),
+            )
+            .to_string(),
         }
     }
 }
 
 /// chela#544: a network failure while refreshing the Codex token (connect
 /// error, timeout) is not an auth failure — the credential may be fine. Every
-/// other error keeps the auth classification.
+/// other error keeps the auth classification. Production reloads call
+/// [`file_auth_reload_error`] so a Grok failure names Grok.
+#[cfg(test)]
 fn codex_reload_error(error: chela_providers::ApiError) -> RuntimeError {
+    file_auth_reload_error(error, "ChatGPT/Codex")
+}
+
+fn file_auth_reload_error(error: chela_providers::ApiError, which: &str) -> RuntimeError {
     match error {
         chela_providers::ApiError::Http(_) => RuntimeError::new(format!(
-            "credential reload: could not reach the ChatGPT/Codex token endpoint — check connectivity: {error}"
+            "credential reload: could not reach the {which} token endpoint — check connectivity: {error}"
         )),
         // chela#1110: a rate limit keeps its Retry-After and a retryable error stays
         // transient; only the rest is an auth failure.
@@ -4511,26 +4520,51 @@ impl ApiClient for ChatGptCodexRuntimeClient {
     }
 
     fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
-        let codex_auth = self
-            .runtime
-            .block_on(chela_providers::codex_auth_store::resolve_for_profile(
-                "default",
-            ))
-            .map_err(codex_reload_error)?
+        let flavor = self.client.flavor().clone();
+        let grok = matches!(
+            flavor,
+            chela_providers::responses_api::ResponsesFlavor::Grok { .. }
+        );
+        // The resolver is the seam: Grok reads the Grok store, Codex the Codex store.
+        let resolved = if grok {
+            self.runtime
+                .block_on(chela_providers::login_grok::resolve_grok_for_profile(
+                    "default",
+                ))
+        } else {
+            self.runtime
+                .block_on(chela_providers::codex_auth_store::resolve_for_profile(
+                    "default",
+                ))
+        };
+        let which = if grok { "Grok" } else { "ChatGPT/Codex" };
+        let login = if grok {
+            "chela login grok"
+        } else {
+            "chela login codex"
+        };
+        let auth = resolved
+            .map_err(|error| file_auth_reload_error(error, which))?
             .ok_or_else(|| {
-                RuntimeError::auth(
-                    "credential reload: no ChatGPT/Codex auth found — run `chela login codex`",
-                )
+                RuntimeError::auth(format!(
+                    "credential reload: no {which} auth found — run `{login}`"
+                ))
             })?;
+        let base_url = if grok {
+            chela_providers::ProviderKind::Grok.resolve_base_url()
+        } else {
+            chela_providers::ProviderKind::ChatGptCodex.resolve_base_url()
+        };
         // chela#825: /model switches refresh credentials (chela#511), so the
         // rebuild must carry the redactor forward or the first switch silently
-        // unredacts the session.
+        // unredacts the session. The flavor (and its client version) is kept too.
         let redactor = self.client.redactor().cloned();
         let client = chela_providers::responses_api::ResponsesApiClient::new(
-            chela_providers::Credential::new(codex_auth.access_token),
-            codex_auth.account_id,
+            chela_providers::Credential::new(auth.access_token),
+            auth.account_id,
         )
-        .with_base_url(chela_providers::ProviderKind::ChatGptCodex.resolve_base_url());
+        .with_base_url(base_url)
+        .with_flavor(flavor);
         self.client = match redactor {
             Some(redactor) => client.with_redactor(redactor),
             None => client,
@@ -4582,7 +4616,13 @@ impl ApiClient for ChatGptCodexRuntimeClient {
         // chela#1062: through the in-band provider warning, so the turn observer is the one
         // writer (redacted, once, and in the JSON event stream too), not a raw stderr write.
         warn_if_unfinished(&mut events, provider_finished);
-        prepend_codex_auth_warnings(&mut events);
+        // Grok credential warnings are not the Codex queue. Keep that prepend Codex-only.
+        if matches!(
+            self.client.flavor(),
+            chela_providers::responses_api::ResponsesFlavor::Codex
+        ) {
+            prepend_codex_auth_warnings(&mut events);
+        }
 
         Ok(StreamOutcome {
             events,
@@ -4979,6 +5019,76 @@ mod tests {
         reloaded.expect("reload from a rewritten store");
         assert_eq!(unchanged.as_deref(), Some(before.as_str()));
         assert_ne!(changed.as_deref(), Some(before.as_str()));
+    }
+
+    /// Reload on a Grok-flavored client reads the Grok store, not the Codex one.
+    #[test]
+    fn grok_reload_calls_the_grok_resolver() {
+        use super::ApiClient as _;
+        let _guard = super::test_env_lock();
+        let tmp = std::env::temp_dir().join(format!("chela-grok-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("create temp CHELA_HOME");
+        let home = super::TestEnvVar::set("CHELA_HOME", &tmp);
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+            + 3600;
+        let auth = |token: &str| chela_providers::CodexAuth {
+            access_token: token.to_string(),
+            refresh_token: String::new(),
+            expires_at,
+            account_id: "acct".to_string(),
+        };
+        chela_providers::codex_auth_store::save_login_in(
+            chela_providers::codex_auth_store::AuthStore::Grok,
+            "default",
+            &auth("fake-grok-access"),
+        )
+        .expect("stage grok auth");
+        chela_providers::save_for_profile("default", &auth("fake-codex-access"))
+            .expect("stage codex auth");
+        let flavor = chela_providers::responses_api::ResponsesFlavor::Grok {
+            version: "1.2.3".to_string(),
+        };
+        let mut client = super::ChatGptCodexRuntimeClient::new_from_client(
+            chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new("stale"),
+                "acct".to_string(),
+            )
+            .with_flavor(flavor),
+            "grok-sub/grok-4.7",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("local client construction cannot fail");
+        client
+            .reload_credentials()
+            .expect("reload from the grok store");
+        let got = client.credential_fingerprint();
+        let grok_fp = chela_providers::responses_api::ResponsesApiClient::new(
+            chela_providers::Credential::new("fake-grok-access"),
+            "acct".to_string(),
+        )
+        .credential_fingerprint();
+        let codex_fp = chela_providers::responses_api::ResponsesApiClient::new(
+            chela_providers::Credential::new("fake-codex-access"),
+            "acct".to_string(),
+        )
+        .credential_fingerprint();
+        assert_eq!(client.client.flavor().label(), "grok-sub");
+        // Missing Grok auth names `chela login grok` and does not touch the Codex file.
+        std::fs::remove_dir_all(tmp.join("grok-auth")).ok();
+        let missing = client.reload_credentials().expect_err("no grok auth");
+        drop(home);
+        std::fs::remove_dir_all(&tmp).ok();
+        assert_eq!(got.as_deref(), Some(grok_fp.as_str()));
+        assert_ne!(got.as_deref(), Some(codex_fp.as_str()));
+        let text = missing.to_string();
+        assert!(text.contains("chela login grok"), "{text}");
+        assert!(!text.contains("chela login codex"), "{text}");
+        assert!(!text.contains("fake-grok-access"), "{text}");
+        assert!(!text.contains("fake-codex-access"), "{text}");
     }
 
     /// A hermetic subscription store: a temp `CHELA_HOME` holding an unexpired fake OAuth

@@ -14,6 +14,8 @@ pub enum ProviderKind {
     OpenAI,
     GLM,
     ChatGptCodex,
+    /// `grok-sub/<model>` — xAI Grok subscription via cli-chat-proxy (chela#1240).
+    Grok,
 }
 
 impl ProviderKind {
@@ -25,7 +27,11 @@ impl ProviderKind {
         // Checked BEFORE the gpt- fallback: `chatgpt-codex/gpt-5.5` does not
         // start with `gpt-` today, but the explicit ordering documents the
         // intent and stays correct if the suffix convention ever changes.
-        if model.starts_with("chatgpt-codex/") {
+        // `grok-sub/` is the same kind of explicit route: a bare `grok-4.7`
+        // (no prefix) stays Anthropic.
+        if model.starts_with("grok-sub/") {
+            Self::Grok
+        } else if model.starts_with("chatgpt-codex/") {
             Self::ChatGptCodex
         } else if model.starts_with("gpt-")
             || model.starts_with("o1-")
@@ -49,6 +55,8 @@ impl ProviderKind {
             // Placeholder only — ChatGptCodex auth is FILE-based, resolved by
             // `codex_auth_store::resolve_for_profile`, not by this env var.
             Self::ChatGptCodex => "CHATGPT_CODEX_TOKEN",
+            // Placeholder only — Grok auth is FILE-based (`login_grok`), not this env var.
+            Self::Grok => "GROK_SUB_TOKEN",
         }
     }
 
@@ -74,6 +82,7 @@ impl ProviderKind {
             Self::OpenAI => Some("OPENAI_BASE_URL"),
             Self::GLM => Some("GLM_BASE_URL"),
             Self::ChatGptCodex => Some("CHATGPT_CODEX_BASE_URL"),
+            Self::Grok => Some("GROK_SUB_BASE_URL"),
         }
     }
 
@@ -87,6 +96,7 @@ impl ProviderKind {
             // official Codex CLI and thClaws use, NOT the public
             // `api.openai.com/v1/responses` Responses API.
             Self::ChatGptCodex => "https://chatgpt.com/backend-api/codex/responses",
+            Self::Grok => "https://cli-chat-proxy.grok.com/v1/responses",
         }
     }
 
@@ -127,11 +137,10 @@ pub enum ProviderAuth {
 /// # Errors
 /// [`ApiError::MissingApiKey`] when no credential is found.
 pub fn resolve_provider_auth(kind: ProviderKind) -> Result<ProviderAuth, ApiError> {
-    // ChatGptCodex auth is FILE-based (access_token + account_id resolved
-    // together by `codex_auth_store::resolve_for_profile` in the
-    // ChatGptCodex build arm) — the generic ProviderAuth enum cannot carry
-    // the account_id, so nothing is resolved here.
-    if kind == ProviderKind::ChatGptCodex {
+    // ChatGptCodex and Grok auth are FILE-based (resolved in their build arms).
+    // The generic ProviderAuth enum cannot carry the Codex account id, so
+    // nothing is resolved here.
+    if matches!(kind, ProviderKind::ChatGptCodex | ProviderKind::Grok) {
         return Ok(ProviderAuth::None);
     }
 
@@ -370,6 +379,39 @@ mod tests {
         // File-based auth: the env-var resolver must return None without
         // requiring any credential to be present.
         let result = resolve_provider_auth(ProviderKind::ChatGptCodex);
+        assert!(matches!(result, Ok(ProviderAuth::None)));
+    }
+
+    #[test]
+    fn detect_grok_sub_models() {
+        assert_eq!(
+            ProviderKind::detect("grok-sub/grok-4.7"),
+            ProviderKind::Grok
+        );
+        // A bare `grok-…` id has no routing prefix and stays on the default
+        // provider. The subscription route is only `grok-sub/`.
+        assert_eq!(ProviderKind::detect("grok-4.7"), ProviderKind::Anthropic);
+        // Bare prefix still routes to the subscription provider — the
+        // empty-model rejection happens later, at request build time.
+        assert_eq!(ProviderKind::detect("grok-sub/"), ProviderKind::Grok);
+    }
+
+    #[test]
+    fn detect_grok_sub_before_openai() {
+        let detected = ProviderKind::detect("grok-sub/gpt-5.5");
+        assert_eq!(detected, ProviderKind::Grok);
+        assert_ne!(detected, ProviderKind::OpenAI);
+        assert_eq!(ProviderKind::Grok.api_key_env(), "GROK_SUB_TOKEN");
+        assert_eq!(ProviderKind::Grok.base_url_env(), Some("GROK_SUB_BASE_URL"));
+        assert_eq!(
+            ProviderKind::Grok.default_base_url(),
+            "https://cli-chat-proxy.grok.com/v1/responses"
+        );
+    }
+
+    #[test]
+    fn resolve_provider_auth_none_for_grok() {
+        let result = resolve_provider_auth(ProviderKind::Grok);
         assert!(matches!(result, Ok(ProviderAuth::None)));
     }
 

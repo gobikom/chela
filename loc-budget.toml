@@ -672,7 +672,8 @@ chela-kernel = 11859
 # 15994 -> 16004 (chela#1178 T4 PR-3b Medium fix, loc_bump, 2026-12-02): exactly +10, the refusal_error helper that names a refused child that may still exist whenever the bounded reap timed out (it was silent when start_kill had succeeded), replacing the inline check in the refusal arm. Measured 15994 at the replaced head a5bda57, 16004 at this head via scripts/loc-gate.sh. No cap lowered.
 # 16004 -> 16032 (chela#1178 T4 PR-3b R1 fix, loc_bump, 2026-12-02): exactly +28, the refusal arm counting only a completed wait as a reap (wait error told), and the capture loop's two tree kills carried as tree_kill_failed into a note and reap_failed instead of being dropped. Measured 16004 at the PR head 90b59e0, 16032 at this head via scripts/loc-gate.sh. No cap lowered.
 # 16032 -> 16033 (agent-devops#1476 F3, loc_bump, 2026-12-02): exact +1, one line threading provider_call_budget_secs into the FallbackApiClient built in fallback_client.rs. Measured at origin/main b41ff08 and at this head via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 16033
+# 16033 -> 16104 (chela#1240 PR-2, loc_bump, 2026-12-03): exact +71, the flavor-aware reload_credentials in ChatGptCodexRuntimeClient and the Grok arm in fallback_client.rs. Measured at origin/main 7c3a675 and at code head e5d6030 via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 16104
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -841,7 +842,9 @@ chela-tools = 16033
 # 10246 -> 10787 (chela#1240 PR-1, loc_bump, 2026-12-02): exact +541, the xAI Grok subscription login: AuthStore selector threading codex-auth vs grok-auth through the shared 0600/0700 atomic store, lock and compare-and-save (Codex paths and texts unchanged), grok_auth.rs constants, validated client-version fetch and shared status_error_from_body scrub, login_grok.rs device-code poll (RFC 8628 pending/slow_down, bounded 5xx, 408/429), token parse and refresh with invalid_grant clear. Measured 10246 at origin/main ee1eef8, 10787 at code head da47c57 (the loc_bump commit ffa09d9 on top) via scripts/loc-gate.sh. No cap lowered.
 # 10787 -> 10817 (chela#1240 PR-1 R1 fix, loc_bump, 2026-12-03): exact +30, the expired-without-refresh-token error in resolve_grok_with, the refreshed-but-not-saved error wrap, the poll sleep capped at the deadline, and doc wording on account_id, rejected, MAX_CONSECUTIVE_5XX and resolve_grok_for_profile. Measured 10787 at the R1 head ffa09d9, 10817 at the fix commit adf296e via scripts/loc-gate.sh. No cap lowered.
 # 10817 -> 10822 (chela#1243, loc_bump, 2026-12-03): exact +5, lock_profile creates the store dir (ensure_private_dir) before taking the profile lock, so a first login is locked instead of warning NotFound. Measured 10817 at origin/main ee59d47, 10822 at fix commit 516b8d1 via scripts/loc-gate.sh. No cap lowered.
-chela-providers = 10822
+# 10822 -> 11008 (chela#1240 PR-2, loc_bump, 2026-12-03): exact +186, ResponsesFlavor (Grok headers, 401 -> token_expired, flavor labels), ProviderKind::Grok, CHELA_GROK_CLIENT_VERSION, fallback provider name/hint/warm-up, xai-grok allowlist. Measured at origin/main 7c3a675 and at code head e5d6030 via scripts/loc-gate.sh. No cap lowered.
+# 11008 -> 11016 (chela#1240 PR-2 R1 fix, loc_bump, 2026-12-03): exact +8, grok_credential_paths (the Grok store joins the credential-path list) and the 401 code kept when the body has one. Measured at the R1 head 436dfaf and fix commit 6fcb896 via scripts/loc-gate.sh. No cap lowered.
+chela-providers = 11016
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -906,7 +909,8 @@ chela-providers = 10822
 # 4683 -> 4704 (B11 chela#1012/#1014/#1017, loc_bump): exact +21, SecretRedactor::redact_for_display: known-value and credential-shape spans found on the original text and merged (the patterns themselves live in chela-transport's scrub). Measured 4683 at base 7ae9989, 4704 at head after B11 fix round 2, via scripts/loc-gate.sh (base and head both measured). No cap lowered.
 # 4704 -> 4737 (B30 chela#1075 + fix round 1, loc_bump): exact +33, a known value inside an existing redaction marker is skipped, so a value containing REDACTED does not nest (marker_ranges). Fix round 1 (C1): a marker counts only when its label is one this redactor emits, and a known value is skipped only when it lies entirely inside one (marker_ranges, is_pattern_label). Measured 4704 at base e31a58c, 4737 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 4737 -> 4834 (chela#1192 K1 PR-B, loc_bump, 2026-12-01): exact +97, StreamingRedactor (line-granular live display redaction). Measured 4737 at origin/main 85a0b02, 4834 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-context = 4842
+# 4842 -> 4845 (chela#1240 PR-2, loc_bump, 2026-12-03): exact +3, grok-sub/ unpriced and stripped like chatgpt-codex/. Measured at origin/main 7c3a675 and at code head e5d6030 via scripts/loc-gate.sh. No cap lowered.
+chela-context = 4845
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1545,7 +1549,9 @@ chela-tui = 4500
 # 11384 -> 11392 (chela#1178 T4 PR-1d2 R1 fix, loc_bump, 2026-12-01): exact +8, the off-unix self-test refusal arm (+3) and the warning that surfaces the WIP checkpoint refusal where git cannot be supervised (+5). Measured 11384 at the R1 head, 11392 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11392 -> 11446 (chela#1240 PR-1, loc_bump, 2026-12-02): exact +54, the `chela login grok` parse arm, dispatch, run_login_grok_command and the USAGE/AUTH help lines. Measured 11392 at origin/main ee1eef8, 11446 at code head da47c57 (the loc_bump commit ffa09d9 on top) via scripts/loc-gate.sh. No cap lowered.
 # 11446 -> 11462 (chela#1240 PR-1 R1 fix, loc_bump, 2026-12-03): exact +16, grok_device_prompt sanitising the server's user code and URL, and the save-failure message naming the next step. Measured 11446 at the R1 head ffa09d9, 11462 at the fix commit adf296e via scripts/loc-gate.sh. No cap lowered.
-chela = 11462
+# 11462 -> 11526 (chela#1240 PR-2, loc_bump, 2026-12-03): exact +64, the grok-sub build arm, model_auth_status grok branch and --model/AUTH help lines. Measured at origin/main 7c3a675 and at code head e5d6030 via scripts/loc-gate.sh. No cap lowered.
+# 11526 -> 11527 (chela#1240 PR-2 R1 fix, loc_bump, 2026-12-03): exact +1, known_credential_paths includes grok_credential_paths. Measured at the R1 head 436dfaf and fix commit 6fcb896 via scripts/loc-gate.sh. No cap lowered.
+chela = 11527
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1864,7 +1870,9 @@ chela = 11462
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 70376
+max = 70709
+# 70700 -> 70709 (chela#1240 PR-2 R1 fix, loc_bump, 2026-12-03): exactly +9, the chela-providers +8 and chela +1 raises above. Measured at the R1 head 436dfaf and fix commit 6fcb896 via scripts/loc-gate.sh. No cap lowered.
+# 70376 -> 70700 (chela#1240 PR-2, loc_bump, 2026-12-03): exactly +324, the chela-providers +186, chela-tools +71, chela +64 and chela-context +3 raises above. Measured at origin/main 7c3a675 and at code head e5d6030 via scripts/loc-gate.sh. No cap lowered.
 # 70371 -> 70376 (chela#1243, loc_bump, 2026-12-03): exactly +5, the chela-providers +5 raise above. Measured 70371 at origin/main ee59d47, 70376 at fix commit 516b8d1 via scripts/loc-gate.sh. No cap lowered.
 # 70325 -> 70371 (chela#1240 PR-1 R1 fix, loc_bump, 2026-12-03): exactly +46, the chela-providers +30 and chela +16 raises above. Measured 70325 at the R1 head ffa09d9, 70371 at the fix commit adf296e via scripts/loc-gate.sh. No cap lowered.
 # 69704 -> 69730 (agent-devops#1476 F3 R1 fix, loc_bump, 2026-12-02): exactly +26, all of it the chela-providers raise above. Measured 69704 at the PR head 4178870, 69730 at this head via scripts/loc-gate.sh. No cap lowered.
@@ -2030,7 +2038,7 @@ max = 70376
 # 2685 -> 2765 (agent-devops#1382): glm_flash_and_gpt_6_1_terra_exact_pricing, +80, measured via loc-gate.sh.
 # 2765 -> 2779 (agent-devops#1382 review round 1): unpriced-variant assertions, +14, via loc-gate.sh.
 # 2779 -> 3555 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
-chela-context = 3664
+chela-context = 3670
 # 215 -> 251 (chela#651 P1b): hook layer forwards an approval Ask; a hook deny wins.
 # 251 -> 495 (chela#844 W3-4, PR #851 review round 1, via ci/update-loc-baselines.sh --apply):
 # strip_unsafe_chars unit tests (control/bidi/zero-width incl. the multi-line \n
@@ -2241,7 +2249,7 @@ chela-policy = 2187
 # 9806 -> 9818 (chela#1132): stale baseline re-synced to the measured test LOC (B38 fix round 1: the new tests).
 # 9818 -> 9932 (chela#1120): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B40; the new tests).
 # 9932 -> 10071 (chela#1120): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B40 fix round 1; the new tests).
-chela-providers = 11465
+chela-providers = 11775
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 # 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.
@@ -2326,7 +2334,7 @@ chela-rpc = 1182
 # chela#945: measured 13152 at base and 13192 at head (+40 excluded lines for timeout-floor tests).
 # 13192 -> 16739 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
 # 16739 -> 16752 (chela#1120): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B40; the new tests).
-chela-tools = 17685
+chela-tools = 17758
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -2467,4 +2475,4 @@ chela-tui = 3441
 # fd closed before main runs) in tests/interactive_signals.rs.
 # 4397 -> 7702 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
 # 7702 -> 7733 (chela#1132): stale baseline re-synced to the measured test LOC (B38 fix round 1: the new tests).
-chela = 8289
+chela = 8300

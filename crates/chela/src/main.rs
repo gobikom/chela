@@ -90,7 +90,8 @@ OPTIONS:
         --model <model>       Override the configured model. Prefix agent/ to use
                           Claude Code subscription auth (e.g. agent/claude-sonnet-5),
                           or chatgpt-codex/ to use a ChatGPT subscription
-                          (e.g. chatgpt-codex/gpt-5.5) — see AUTH
+                          (e.g. chatgpt-codex/gpt-5.5), or grok-sub/ to use a Grok subscription
+                          (e.g. grok-sub/grok-4.7) — see AUTH
         --sandbox <preset>    Operator sandbox: read-only | workspace-write | danger-full-access
                           Operator verify commands run outside the sandbox.
         --gh-token-file <path>  Grant confined Bash a GitHub token from an absolute file path
@@ -149,7 +150,7 @@ AUTH:
     official Codex CLI's ~/.codex/auth.json; tokens are stored at
     $CHELA_HOME/codex-auth/default.json and refreshed automatically. `chela login grok` stores
     an xAI Grok subscription token (device-code flow) at $CHELA_HOME/grok-auth/default.json;
-    no model uses it yet. Otherwise:
+    a grok-sub/ model uses it and the token is refreshed automatically. Otherwise:
     ANTHROPIC_API_KEY, else ANTHROPIC_AUTH_TOKEN, else exit 3. No stored credential is read —
     chela's own or otherwise — unless --auth subscription: then a bare Anthropic model (and
     every Anthropic --fallback candidate) uses the stored OAuth token, and the request is sent
@@ -3097,6 +3098,7 @@ fn known_credential_paths() -> HashSet<std::path::PathBuf> {
     let mut paths: HashSet<_> = chela_providers::credentials_path().into_iter().collect();
     paths.extend(chela_providers::claude_code_credential_paths());
     paths.extend(chela_providers::codex_credential_paths());
+    paths.extend(chela_providers::grok_credential_paths());
     paths
 }
 
@@ -4342,6 +4344,61 @@ fn build_runtime_with_emitter(
                 codex_auth.account_id,
             )
             .with_base_url(chela_providers::ProviderKind::ChatGptCodex.resolve_base_url())
+            .with_redactor(secret_redactor.clone());
+            match chela_tools::ChatGptCodexRuntimeClient::new_from_client(
+                client,
+                model,
+                config.loop_config().clone(),
+                allowed.clone(),
+            ) {
+                Ok(c) => {
+                    let c = if extra_tools.is_empty() {
+                        c
+                    } else {
+                        c.with_extra_tools(extra_tools)
+                    };
+                    Box::new(c)
+                }
+                Err(error) => {
+                    return Err(fail(&emitter, ExitCode::Internal, "provider_init", &error))
+                }
+            }
+        }
+        chela_providers::ProviderKind::Grok => {
+            let runtime = match tokio::runtime::Runtime::new() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let (code, message) = chela_providers::classify_auth_failure(
+                        &chela_providers::ApiError::Io(error),
+                    );
+                    return Err(fail(&emitter, ExitCode::ProviderAuth, code, &message));
+                }
+            };
+            let resolution = runtime.block_on(
+                chela_providers::login_grok::resolve_grok_for_profile("default"),
+            );
+            let grok_auth = match resolution {
+                Ok(Some(auth)) => auth,
+                Ok(None) => {
+                    return Err(fail(
+                        &emitter,
+                        ExitCode::ProviderAuth,
+                        "provider_auth",
+                        "no Grok auth found — run `chela login grok`",
+                    ));
+                }
+                Err(error) => {
+                    let (code, message) = chela_providers::classify_auth_failure(&error);
+                    return Err(fail(&emitter, ExitCode::ProviderAuth, code, &message));
+                }
+            };
+            let version = runtime.block_on(chela_providers::grok_auth::client_version_for_build());
+            let client = chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new(grok_auth.access_token),
+                grok_auth.account_id,
+            )
+            .with_base_url(chela_providers::ProviderKind::Grok.resolve_base_url())
+            .with_flavor(chela_providers::responses_api::ResponsesFlavor::Grok { version })
             .with_redactor(secret_redactor.clone());
             match chela_tools::ChatGptCodexRuntimeClient::new_from_client(
                 client,
@@ -6740,6 +6797,14 @@ fn classify_line(raw: &str) -> LineAction {
 fn model_auth_status(provider: &str, _model: &str) -> Option<bool> {
     if provider.eq_ignore_ascii_case("codex") {
         let auth = chela_providers::codex_auth_store::load_for_profile("default").ok()??;
+        return Some(!auth.is_expired(30));
+    }
+    if provider.eq_ignore_ascii_case("grok") {
+        let auth = chela_providers::codex_auth_store::load_in(
+            chela_providers::codex_auth_store::AuthStore::Grok,
+            "default",
+        )
+        .ok()??;
         return Some(!auth.is_expired(30));
     }
     if provider.eq_ignore_ascii_case("anthropic") {
@@ -10894,6 +10959,18 @@ truncated-stream gap"
             resolve_policy_choice(Some(PolicyChoice::AllowAll), has_credentials),
             PolicyChoice::AllowAll
         );
+
+        // chela#1240: a Grok-only login is a credential too — never allow-all.
+        std::fs::remove_file(dir.join("credentials.json")).expect("remove credentials.json");
+        std::fs::create_dir_all(dir.join("grok-auth")).expect("create grok-auth");
+        std::fs::write(dir.join("grok-auth").join("default.json"), "{}").expect("write grok");
+        let (_, has_credentials) = measure_credentials();
+        assert_eq!(
+            resolve_policy_choice(None, has_credentials),
+            PolicyChoice::Headless,
+            "grok-auth/default.json alone — headless"
+        );
+        assert!(known_credential_paths().contains(&dir.join("grok-auth").join("default.json")));
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&claude_home);

@@ -33,11 +33,35 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest version text accepted.
 const MAX_VERSION_CHARS: usize = 32;
 
+/// Env override for [`client_version`]. Tests set it so a build never reaches the network.
+/// Accepted only when the whole value is `[0-9.]` and 1–32 characters; anything else is
+/// ignored (a bad value must not become a header).
+const CLIENT_VERSION_ENV: &str = "CHELA_GROK_CLIENT_VERSION";
+
 /// The value for the `x-grok-client-version` header. Never an error: a failed or unusable
 /// lookup falls back to [`GROK_VERSION_FLOOR`] with one warn-once line. Not cached across
-/// processes.
+/// processes. [`CLIENT_VERSION_ENV`], when it matches, wins and no request is made.
 pub async fn client_version(http: &reqwest::Client) -> String {
+    if let Some(version) = client_version_override() {
+        return version;
+    }
     client_version_from(http, &GROK_VERSION_URLS).await
+}
+
+/// One version lookup for a provider build arm: [`client_version`] against a short-lived
+/// client. The `chela` crate does not depend on reqwest, so the client is built here.
+pub async fn client_version_for_build() -> String {
+    client_version(&reqwest::Client::new()).await
+}
+
+/// [`CLIENT_VERSION_ENV`] when it is only digits and dots, 1–32 characters.
+fn client_version_override() -> Option<String> {
+    let value = std::env::var(CLIENT_VERSION_ENV).ok()?;
+    let ok = (1..=MAX_VERSION_CHARS).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.');
+    ok.then_some(value)
 }
 
 /// [`client_version`] with the sources injected (tests point it at a local listener).
@@ -195,6 +219,44 @@ mod tests {
         let text = format!("{error} {error:?}");
         assert!(text.contains("grok returned 400"), "{text}");
         assert!(!text.contains("fake-device-code-123456"), "{text}");
+    }
+
+    #[test]
+    fn client_version_override_accepts_only_digits_and_dots() {
+        let _guard = crate::test_env_lock();
+        let old = std::env::var_os(CLIENT_VERSION_ENV);
+        let check = |value: &str, accepted: bool| {
+            if value.is_empty() {
+                std::env::remove_var(CLIENT_VERSION_ENV);
+            } else {
+                std::env::set_var(CLIENT_VERSION_ENV, value);
+            }
+            assert_eq!(
+                client_version_override().as_deref(),
+                accepted.then_some(value),
+                "{value:?}"
+            );
+        };
+        check("1.2.3", true);
+        check("9", true);
+        check("...", true);
+        check("", false);
+        check("v1.2.3", false);
+        check("1.2.3 ", false);
+        check("1.2.3-dev", false);
+        check("1.2.3\n4", false);
+        check(&"1".repeat(MAX_VERSION_CHARS), true);
+        check(&"1".repeat(MAX_VERSION_CHARS + 1), false);
+        // A matching override is what `client_version` returns, with no request.
+        std::env::set_var(CLIENT_VERSION_ENV, "4.5.6");
+        let got = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(client_version(&reqwest::Client::new()));
+        assert_eq!(got, "4.5.6");
+        match old {
+            Some(old) => std::env::set_var(CLIENT_VERSION_ENV, old),
+            None => std::env::remove_var(CLIENT_VERSION_ENV),
+        }
     }
 
     #[test]

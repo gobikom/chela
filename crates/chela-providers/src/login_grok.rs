@@ -1023,6 +1023,58 @@ mod tests {
         );
     }
 
+    /// A refresh that the issuer accepts, but that cannot be written because `grok-auth/`
+    /// is read-only, says the refresh succeeded and was not saved. The message names no
+    /// token. Mode 0500 (not 0555): `ensure_private_dir` chmods a directory that has group
+    /// or other bits back to 0700, which would make the save succeed.
+    #[cfg(unix)]
+    #[test]
+    fn grok_refresh_that_cannot_be_saved_says_so_without_the_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::test_env_lock();
+        let home = ChelaHome::new("unsaved");
+        let dir = home.1.join("grok-auth");
+        // Drop restores 0700 before `ChelaHome` removes the tree (declared after `home`).
+        let _mode = ModeGuard(dir.clone());
+        stage("default", &stored(FAKE_REFRESH, now() - 10));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let access = fake_jwt(&serde_json::json!({ "sub": "user-1" }));
+        let new_refresh = "fake-rotated-refresh-unsaved";
+        let (issuer, _) = serve_script(vec![("200 OK", token_body(&access, Some(new_refresh)))]);
+        let error = resolve(&issuer, "default").expect_err("the save must fail");
+        let text = format!("{error} {error:?}");
+        for part in [
+            "refreshed but could not be saved",
+            "may now be invalid",
+            "`chela login grok`",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        for secret in [
+            FAKE_REFRESH,
+            new_refresh,
+            access.as_str(),
+            "fake-stored-access",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        let kept = load("default").expect("the old login is still on disk");
+        assert_eq!(kept.refresh_token, FAKE_REFRESH);
+        assert_eq!(kept.access_token, "fake-stored-access");
+    }
+
+    /// Puts `grok-auth/` back to 0700 so a read-only mode cannot outlive the test.
+    #[cfg(unix)]
+    struct ModeGuard(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
     /// A failed save after a refresh says the old refresh token may be gone, keeps the
     /// cause text and the I/O error kind.
     #[test]

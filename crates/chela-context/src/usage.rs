@@ -92,7 +92,7 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
     // misleading "$0.00" — the user IS paying via their subscription, just
     // not per-token.
     // contains, not starts_with: the exact match below strips every path prefix.
-    if normalized.contains("chatgpt-codex/") {
+    if normalized.contains("chatgpt-codex/") || normalized.contains("grok-sub/") {
         return None;
     }
     // agent-devops#1382: exact ids, so a variant ("-pro", "-legal") never gets these rates by substring.
@@ -455,6 +455,7 @@ pub fn context_window_for_model(model: &str) -> u32 {
         .strip_prefix("agent/")
         .or_else(|| model.strip_prefix("chela/"))
         .or_else(|| model.strip_prefix("chatgpt-codex/"))
+        .or_else(|| model.strip_prefix("grok-sub/"))
         .unwrap_or(model);
     if name.contains("[1m]") && !name.starts_with("glm") {
         return 1_000_000;
@@ -520,7 +521,7 @@ impl ModelTable {
     /// Exactly one provider prefix is stripped and nothing else: no substring or prefix match.
     fn lookup<T>(&self, model: &str, field: impl Fn(&ModelEntry) -> Option<T>) -> Option<T> {
         let lower = model.to_ascii_lowercase();
-        let id = ["agent/", "zai/", "chela/", "chatgpt-codex/"]
+        let id = ["agent/", "zai/", "chela/", "chatgpt-codex/", "grok-sub/"]
             .iter()
             .find_map(|p| lower.strip_prefix(p))
             .unwrap_or(&lower);
@@ -540,7 +541,9 @@ pub fn pricing_for(
     model: &str,
     table: Option<&ModelTable>,
 ) -> Option<(ModelPricing, PricingSource)> {
-    if model.to_ascii_lowercase().contains("chatgpt-codex/") {
+    if model.to_ascii_lowercase().contains("chatgpt-codex/")
+        || model.to_ascii_lowercase().contains("grok-sub/")
+    {
         return None;
     }
     table
@@ -1082,6 +1085,13 @@ mod tests {
         // not a misleading "$0.00".
         assert!(pricing_for_model("chatgpt-codex/gpt-5.5").is_none());
         assert!(pricing_for_model("chatgpt-codex/gpt-5.4").is_none());
+    }
+
+    #[test]
+    fn grok_sub_models_are_unpriced() {
+        // Subscription route, same as chatgpt-codex/: shown as n/a.
+        assert!(pricing_for_model("grok-sub/grok-4.7").is_none());
+        assert!(pricing_for("grok-sub/grok-4.7", None).is_none());
     }
 
     #[test]

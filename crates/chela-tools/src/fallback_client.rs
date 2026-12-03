@@ -190,6 +190,42 @@ pub fn build_bare_client(
                 }),
             )
         }
+        ProviderKind::Grok => {
+            let runtime = tokio::runtime::Runtime::new()
+                .map_err(|error| format!("tokio runtime for {model}: {error}"))?;
+            let resolution = runtime
+                .block_on(chela_providers::login_grok::resolve_grok_for_profile(
+                    "default",
+                ))
+                .map_err(|error| format!("grok auth for {model}: {error}"))?;
+            let grok_auth = resolution.ok_or_else(|| {
+                format!("no Grok auth found for candidate {model} — run `chela login grok`")
+            })?;
+            let version = runtime.block_on(chela_providers::grok_auth::client_version_for_build());
+            let client = chela_providers::responses_api::ResponsesApiClient::new(
+                Credential::new(grok_auth.access_token),
+                grok_auth.account_id,
+            )
+            .with_base_url(ProviderKind::Grok.resolve_base_url())
+            .with_flavor(chela_providers::responses_api::ResponsesFlavor::Grok { version })
+            .with_redactor(redactor.clone());
+            finish(
+                model,
+                ChatGptCodexRuntimeClient::new_from_client(
+                    client,
+                    model,
+                    loop_config,
+                    allowed.clone(),
+                )
+                .map(|c| {
+                    if extra_tools.is_empty() {
+                        c
+                    } else {
+                        c.with_extra_tools(extra_tools.to_vec())
+                    }
+                }),
+            )
+        }
         ProviderKind::OpenAI | ProviderKind::GLM => {
             let auth = resolve_fallback_auth(model, use_subscription_auth, config)?;
             let api_key = match &auth {

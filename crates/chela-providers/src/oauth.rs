@@ -681,6 +681,14 @@ pub fn codex_credential_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// The Grok subscription store (`chela login grok`, chela#1240). Listed so the policy
+/// auto-detect and the credential-path gates protect it like the Codex store.
+pub fn grok_credential_paths() -> Vec<PathBuf> {
+    credentials_home_dir()
+        .map(|home| vec![home.join("grok-auth").join("default.json")])
+        .unwrap_or_default()
+}
+
 pub fn claude_code_credential_paths() -> Vec<PathBuf> {
     let home = if let Some(path) = std::env::var_os("CLAUDE_CONFIG_HOME") {
         PathBuf::from(path)

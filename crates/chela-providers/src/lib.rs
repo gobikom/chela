@@ -53,11 +53,11 @@ pub use login::{
 pub use oauth::{
     claude_code_credential_paths, clear_oauth_credentials, code_challenge_s256,
     codex_credential_paths, credentials_path, generate_pkce_pair, generate_state,
-    load_oauth_credentials, load_oauth_credentials_with_source, loopback_redirect_uri,
-    parse_oauth_callback_query, parse_oauth_callback_request_target, save_oauth_credentials,
-    CredentialSource, CredentialStore, OAuthAuthorizationRequest, OAuthCallbackParams,
-    OAuthRefreshRequest, OAuthTokenExchangeRequest, OAuthTokenSet, PkceChallengeMethod,
-    PkceCodePair,
+    grok_credential_paths, load_oauth_credentials, load_oauth_credentials_with_source,
+    loopback_redirect_uri, parse_oauth_callback_query, parse_oauth_callback_request_target,
+    save_oauth_credentials, CredentialSource, CredentialStore, OAuthAuthorizationRequest,
+    OAuthCallbackParams, OAuthRefreshRequest, OAuthTokenExchangeRequest, OAuthTokenSet,
+    PkceChallengeMethod, PkceCodePair,
 };
 pub use provider::{
     resolve_provider_auth, ProviderAuth, ProviderError, ProviderErrorKind, ProviderKind,
