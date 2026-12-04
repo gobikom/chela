@@ -319,21 +319,22 @@ fn llm_decide_if(
     let decision = if let Err(e) = wrote {
         eprintln!("[orchestrate] ERROR: could not write the decision prompt: {e} — ABORT");
         Decision::Abort
-    } else if let Err(e) = {
+    } else {
         #[cfg(test)]
         LLM_SPAWNS.with(|n| n.set(n.get() + 1));
-        cmd.status()
-    } {
-        eprintln!("[orchestrate] ERROR: LLM decision subprocess failed to spawn: {e}");
-        Decision::Abort
-    } else {
-        parse_decision(&result_path, &nonce).unwrap_or_else(|e| {
-            eprintln!(
-                "[orchestrate] ERROR: defaulting to ABORT — could not read decision result for task {}: {e}",
-                task.dedupe_id,
-            );
-            Decision::Abort
-        })
+        match cmd.status() {
+            Err(e) => {
+                eprintln!("[orchestrate] ERROR: LLM decision subprocess failed to spawn: {e}");
+                Decision::Abort
+            }
+            Ok(_) => parse_decision(&result_path, &nonce).unwrap_or_else(|e| {
+                eprintln!(
+                    "[orchestrate] ERROR: defaulting to ABORT — could not read decision result for task {}: {e}",
+                    task.dedupe_id,
+                );
+                Decision::Abort
+            }),
+        }
     };
     // The dir holds the prompt (nonce + untrusted output): a failed removal must be seen.
     if let Err(e) = std::fs::remove_dir_all(&result_dir) {

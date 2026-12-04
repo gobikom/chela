@@ -15,6 +15,7 @@ pub mod codex_auth_store;
 pub mod error;
 pub mod fallback;
 pub mod grok_auth;
+pub mod grok_usage;
 pub mod login;
 pub mod login_codex;
 pub mod login_grok;
@@ -60,7 +61,8 @@ pub use oauth::{
     PkceChallengeMethod, PkceCodePair,
 };
 pub use provider::{
-    resolve_provider_auth, ProviderAuth, ProviderError, ProviderErrorKind, ProviderKind,
+    grok_proxy_root, resolve_provider_auth, ProviderAuth, ProviderError, ProviderErrorKind,
+    ProviderKind,
 };
 pub use secret::Credential;
 pub use sse::{parse_frame, SseParser};

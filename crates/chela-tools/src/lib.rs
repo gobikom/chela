@@ -73,6 +73,8 @@ pub use user_read_gate::{
     install_read_pin, pin_session, take_session_notes, ReadPin, SessionNote, READ_PIN_FILE,
 };
 pub mod web_search;
+pub mod x_search;
+pub use x_search::x_search_tool_spec;
 
 /// Name of the tool the model calls to end the turn.
 ///
@@ -734,6 +736,12 @@ pub(crate) fn execute_tool(
             .and_then(|i| run_http_fetch(i, max_chars, allow_private_fetch))
             .map(not_file_scoped),
         "web_search" => web_search::search(input).map(|text| {
+            (
+                truncate_output(text, max_chars),
+                ContentWitness::NotFileScoped,
+            )
+        }),
+        "x_search" => x_search::search(input).map(|text| {
             (
                 truncate_output(text, max_chars),
                 ContentWitness::NotFileScoped,

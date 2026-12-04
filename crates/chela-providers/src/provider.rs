@@ -113,6 +113,19 @@ impl ProviderKind {
     }
 }
 
+/// Grok proxy origin: [`ProviderKind::Grok`]'s base URL with a trailing `/responses` removed.
+#[must_use]
+pub fn grok_proxy_root() -> String {
+    let trimmed = ProviderKind::Grok
+        .resolve_base_url()
+        .trim_end_matches('/')
+        .to_string();
+    trimmed
+        .strip_suffix("/responses")
+        .unwrap_or(&trimmed)
+        .to_string()
+}
+
 /// Auth source resolved for a specific provider.
 #[derive(Debug, Clone)]
 pub enum ProviderAuth {
@@ -426,5 +439,27 @@ mod tests {
 
         let err = ProviderError::from_status(500, "server error");
         assert_eq!(err.kind, ProviderErrorKind::Transient);
+    }
+
+    #[test]
+    fn grok_proxy_root_strips_responses() {
+        let _lock = crate::test_env_lock();
+        let previous = std::env::var_os("GROK_SUB_BASE_URL");
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("GROK_SUB_BASE_URL", value),
+                    None => std::env::remove_var("GROK_SUB_BASE_URL"),
+                }
+            }
+        }
+        let _restore = Restore(previous);
+        std::env::remove_var("GROK_SUB_BASE_URL");
+        assert_eq!(grok_proxy_root(), "https://cli-chat-proxy.grok.com/v1");
+        std::env::set_var("GROK_SUB_BASE_URL", "http://127.0.0.1:9/v1/responses");
+        assert_eq!(grok_proxy_root(), "http://127.0.0.1:9/v1");
+        std::env::set_var("GROK_SUB_BASE_URL", "http://127.0.0.1:9/v1/responses/");
+        assert_eq!(grok_proxy_root(), "http://127.0.0.1:9/v1");
     }
 }

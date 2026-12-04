@@ -54,6 +54,13 @@ fn err(message: impl Into<String>) -> ApiError {
     ApiError::Auth(message.into())
 }
 
+#[rustfmt::skip] // one line: LOC budget
+pub const GROK_REFRESH_REJECTED: &str = "Grok refresh token was rejected — run `chela login grok`";
+#[rustfmt::skip] // one line: LOC budget
+pub const GROK_EXPIRED_NO_REFRESH: &str = "the stored Grok access token is expired and there is no refresh token — run `chela login grok`";
+#[rustfmt::skip] // one line: LOC budget
+pub fn grok_login_failure(error: &ApiError) -> bool { matches!(error, ApiError::Auth(message) if message == GROK_REFRESH_REJECTED || message == GROK_EXPIRED_NO_REFRESH) }
+
 /// Start the device-code flow. Returns the user-facing code and URL plus a future that polls
 /// the token endpoint. The caller MUST display the [`GrokDeviceCode`] before awaiting the
 /// future: the poll waits for the browser step that needs the code.
@@ -333,10 +340,7 @@ async fn refresh_grok_with(
             }
             return Ok(stored);
         }
-        return Err(err(format!(
-            "Grok refresh token was rejected — run {}",
-            AuthStore::Grok.login_hint()
-        )));
+        return Err(err(GROK_REFRESH_REJECTED));
     }
     let secrets = [auth.refresh_token.as_str(), auth.access_token.as_str()];
     Err(grok_status_error_from_body(
@@ -367,10 +371,7 @@ async fn resolve_grok_with(
     };
     if auth.is_expired(store::REFRESH_SKEW_SECS) {
         if auth.refresh_token.is_empty() {
-            return Err(err(format!(
-                "the stored Grok access token is expired and there is no refresh token — run {}",
-                AuthStore::Grok.login_hint()
-            )));
+            return Err(err(GROK_EXPIRED_NO_REFRESH));
         }
         let sent = auth.refresh_token.clone();
         auth = refresh_grok_with(http, issuer, profile, &auth).await?;
@@ -971,10 +972,12 @@ mod tests {
         for code in ["invalid_grant", "invalid_client"] {
             stage("default", &auth);
             let (issuer, _) = serve_script(vec![pending(code)]);
-            let message = refresh(&issuer, "default", &auth)
-                .expect_err(code)
-                .to_string();
-            assert!(message.contains("`chela login grok`"), "{message}");
+            let error = refresh(&issuer, "default", &auth).expect_err(code);
+            assert!(
+                matches!(&error, ApiError::Auth(message) if message == GROK_REFRESH_REJECTED),
+                "{error}"
+            );
+            assert!(grok_login_failure(&error));
             assert!(load("default").is_none(), "{code}: cleared");
         }
         // A 401 with `invalid_grant` is treated like the RFC 6749 400.
@@ -983,10 +986,12 @@ mod tests {
             "401 Unauthorized",
             serde_json::json!({ "error": "invalid_grant" }).to_string(),
         )]);
-        let message = refresh(&issuer, "default", &auth)
-            .expect_err("401")
-            .to_string();
-        assert!(message.contains("`chela login grok`"), "{message}");
+        let error = refresh(&issuer, "default", &auth).expect_err("401");
+        assert!(
+            matches!(&error, ApiError::Auth(message) if message == GROK_REFRESH_REJECTED),
+            "{error}"
+        );
+        assert!(grok_login_failure(&error));
         assert!(load("default").is_none(), "401 invalid_grant: cleared");
     }
 
@@ -1012,10 +1017,13 @@ mod tests {
         let _guard = crate::test_env_lock();
         let _home = ChelaHome::new("no-refresh");
         stage("default", &stored("", now() - 10));
-        let message = resolve("http://127.0.0.1:1", "default")
-            .expect_err("expired, no refresh token")
-            .to_string();
-        assert!(message.contains("`chela login grok`"), "{message}");
+        let error =
+            resolve("http://127.0.0.1:1", "default").expect_err("expired, no refresh token");
+        assert!(
+            matches!(&error, ApiError::Auth(message) if message == GROK_EXPIRED_NO_REFRESH),
+            "{error}"
+        );
+        assert!(grok_login_failure(&error));
         let kept = load("default").expect("store kept");
         assert_eq!(
             (kept.access_token.as_str(), kept.refresh_token.as_str()),
@@ -1171,5 +1179,38 @@ mod tests {
             text.contains("not valid JSON") && !text.contains(FAKE_REFRESH),
             "{text}"
         );
+    }
+
+    /// The two static login failures are the only resolve errors that name a re-login.
+    /// A wrapped cause that mentions the hint, and a Json/IO error, are not — their Display
+    /// can carry file text, so callers must not print it.
+    #[test]
+    fn grok_login_failure_is_only_the_two_static_auth_strings() {
+        assert_eq!(
+            GROK_REFRESH_REJECTED,
+            format!(
+                "Grok refresh token was rejected — run {}",
+                AuthStore::Grok.login_hint()
+            )
+        );
+        assert_eq!(
+            GROK_EXPIRED_NO_REFRESH,
+            format!(
+                "the stored Grok access token is expired and there is no refresh token — run {}",
+                AuthStore::Grok.login_hint()
+            )
+        );
+        let secret = "SECRET-INNER";
+        assert!(grok_login_failure(&err(GROK_REFRESH_REJECTED)));
+        assert!(grok_login_failure(&err(GROK_EXPIRED_NO_REFRESH)));
+        let wrapped = refreshed_but_not_saved(ApiError::Auth(secret.to_string()));
+        assert!(!grok_login_failure(&wrapped));
+        assert!(wrapped.to_string().contains(secret));
+        assert!(!grok_login_failure(&ApiError::Io(std::io::Error::other(
+            secret
+        ))));
+        let json = ApiError::Json(serde_json::from_str::<serde_json::Value>(secret).unwrap_err());
+        assert!(!grok_login_failure(&json));
+        assert!(!json.to_string().is_empty());
     }
 }

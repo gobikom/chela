@@ -70,6 +70,7 @@ USAGE:
     chela login               # writes a credential v1 does NOT consume — see AUTH
     chela login codex         # ChatGPT/Codex subscription device-code login
     chela login grok          # xAI Grok subscription device-code login
+    chela usage grok          # Grok subscription credit usage (no account identity)
     chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
     chela mcp list|add|remove|check\n    chela --help | --version
 
@@ -150,7 +151,9 @@ AUTH:
     official Codex CLI's ~/.codex/auth.json; tokens are stored at
     $CHELA_HOME/codex-auth/default.json and refreshed automatically. `chela login grok` stores
     an xAI Grok subscription token (device-code flow) at $CHELA_HOME/grok-auth/default.json;
-    a grok-sub/ model uses it and the token is refreshed automatically. Otherwise:
+    a grok-sub/ model uses it and the token is refreshed automatically. `chela usage grok`
+    prints subscription credit usage and no account identity. `x_search` searches X, spends
+    those credits, and is offered only when a Grok credential is stored. Otherwise:
     ANTHROPIC_API_KEY, else ANTHROPIC_AUTH_TOKEN, else exit 3. No stored credential is read —
     chela's own or otherwise — unless --auth subscription: then a bare Anthropic model (and
     every Anthropic --fallback candidate) uses the stored OAuth token, and the request is sent
@@ -333,6 +336,10 @@ fn run_main() -> ProcessExitCode {
             Err(code) => exit(code),
         },
         Ok(Cli::LoginGrok) => match run_login_grok_command() {
+            Ok(()) => ProcessExitCode::SUCCESS,
+            Err(code) => exit(code),
+        },
+        Ok(Cli::UsageGrok) => match run_usage_grok_command() {
             Ok(()) => ProcessExitCode::SUCCESS,
             Err(code) => exit(code),
         },
@@ -730,6 +737,8 @@ enum Cli {
     LoginCodex,
     /// chela#1240: xAI Grok subscription device-code login.
     LoginGrok,
+    /// chela#1240 PR-3: Grok subscription credit usage.
+    UsageGrok,
     /// chela#545: post-deploy smoke test.
     SelfTest,
     Logs(logs::LogsOptions),
@@ -823,6 +832,24 @@ impl Cli {
                 ));
             }
             return Ok(Self::Login);
+        }
+        if args[0] == "usage" {
+            if args.len() == 1 || args[1].is_empty() {
+                return Err("usage requires a target — supported: `grok`".to_string());
+            }
+            if args[1] != "grok" {
+                return Err(format!(
+                    "unknown usage target {:?} — supported: `grok`",
+                    args[1]
+                ));
+            }
+            if args.len() > 2 {
+                return Err(format!(
+                    "usage grok takes no further arguments, got {:?}",
+                    &args[2..]
+                ));
+            }
+            return Ok(Self::UsageGrok);
         }
         if args.iter().any(|a| a == "--self-test") {
             return if args.len() == 1 {
@@ -1827,6 +1854,28 @@ fn run_login_grok_command() -> Result<(), ExitCode> {
     })?;
     println!("Grok login successful.");
     Ok(())
+}
+
+/// `chela usage grok` — credit figures only. Exit 3 is auth, exit 1 is any other failure.
+fn run_usage_grok_command() -> Result<(), ExitCode> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            eprintln!("chela: {error}");
+            ExitCode::Internal
+        })?;
+    usage_grok_exit(runtime.block_on(chela_providers::grok_usage::fetch_report()))
+}
+
+#[rustfmt::skip] // one line: LOC budget
+fn usage_grok_exit(result: Result<String, chela_providers::grok_usage::GrokUsageError>) -> Result<(), ExitCode> {
+    match result {
+        Ok(text) => { println!("{text}"); Ok(()) }
+        // No usable fields stays that sentence, on stdout, with a failed status.
+        Err(error) if error.to_string() == chela_providers::grok_usage::EMPTY_REPORT => { println!("{error}"); Err(ExitCode::TaskFailed) }
+        Err(error) => { eprintln!("chela: {error}"); Err(match error { chela_providers::grok_usage::GrokUsageError::Auth(_) => ExitCode::ProviderAuth, chela_providers::grok_usage::GrokUsageError::Failed(_) => ExitCode::TaskFailed }) }
+    }
 }
 
 /// The line that tells the user where to approve the Grok login. Both values come from the
@@ -3928,6 +3977,20 @@ fn build_runtime_with_emitter(
             chela_kernel::builtin_skills::has_builtins(),
         )
     };
+    // Off for agent/ and hermetic runs (load_in is not called), and when no Grok credential is stored.
+    let grok_loaded = if is_agent_model || hermetic {
+        Ok(None)
+    } else {
+        chela_providers::codex_auth_store::load_in(
+            chela_providers::codex_auth_store::AuthStore::Grok,
+            "default",
+        )
+    };
+    let (x_search_spec, x_search_note) =
+        chela_tools::x_search::x_search_enabled(is_agent_model, hermetic, grok_loaded);
+    if let Some(line) = x_search_note {
+        eprintln!("{line}");
+    }
     if !is_agent_model && !skill_registry.is_empty() {
         let names = skill_registry.skill_names().join(", ");
         eprintln!(
@@ -3973,6 +4036,9 @@ fn build_runtime_with_emitter(
         .collect();
     if skill_spec.is_some() {
         allowed.insert("skill".to_string());
+    }
+    if x_search_spec.is_some() {
+        allowed.insert("x_search".to_string());
     }
     if agent_spec.is_some() {
         allowed.insert(chela_tools::agent_defs::AGENT_TOOL.to_string());
@@ -4281,6 +4347,13 @@ fn build_runtime_with_emitter(
         });
     }
     if let Some(spec) = skill_spec {
+        extra_tools.push(chela_rpc::McpToolDef {
+            name: spec.name,
+            description: spec.description,
+            input_schema: spec.input_schema,
+        });
+    }
+    if let Some(spec) = x_search_spec.filter(|spec| allowed.contains(spec.name.as_str())) {
         extra_tools.push(chela_rpc::McpToolDef {
             name: spec.name,
             description: spec.description,
@@ -11203,6 +11276,36 @@ truncated-stream gap"
             "{unknown}"
         );
         assert!(super::USAGE.contains("chela login grok"));
+    }
+
+    #[test]
+    fn usage_grok_parses_and_rejects_extras() {
+        assert_eq!(Cli::parse(&args(&["usage", "grok"])), Ok(Cli::UsageGrok));
+        let missing = Cli::parse(&args(&["usage"])).expect_err("missing");
+        assert!(missing.contains("`grok`"), "{missing}");
+        let unknown = Cli::parse(&args(&["usage", "codex"])).expect_err("unknown");
+        assert!(unknown.contains("`grok`"), "{unknown}");
+        let extra = Cli::parse(&args(&["usage", "grok", "x"])).expect_err("extra");
+        assert!(extra.contains("takes no further arguments"), "{extra}");
+        assert!(super::USAGE.contains("chela usage grok"));
+        assert!(super::USAGE.contains("x_search"));
+    }
+
+    #[test]
+    fn empty_grok_usage_prints_and_exits_1() {
+        let empty = Err(chela_providers::grok_usage::GrokUsageError::Failed(
+            chela_providers::grok_usage::EMPTY_REPORT.to_string(),
+        ));
+        assert_eq!(super::usage_grok_exit(empty), Err(ExitCode::TaskFailed));
+        assert!(super::usage_grok_exit(Ok("Credits used: 9%".to_string())).is_ok());
+        let other = Err(chela_providers::grok_usage::GrokUsageError::Failed(
+            "usage grok failed: Grok credential unreadable".to_string(),
+        ));
+        assert_eq!(super::usage_grok_exit(other), Err(ExitCode::TaskFailed));
+        let auth = Err(chela_providers::grok_usage::GrokUsageError::Auth(
+            "no Grok login — run `chela login grok`".to_string(),
+        ));
+        assert_eq!(super::usage_grok_exit(auth), Err(ExitCode::ProviderAuth));
     }
 
     #[test]

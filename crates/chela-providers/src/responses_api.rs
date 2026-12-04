@@ -448,38 +448,67 @@ impl ResponsesApiClient {
     }
 
     /// cli-chat-proxy headers. `chatgpt-account-id` is never sent.
+    /// The Bearer value comes from `bearer_authorization`, the one audited
+    /// exposure on this client (chela#222).
     fn grok_headers(
         &self,
         request: &ResponsesApiRequest,
         version: &str,
     ) -> Result<HeaderMap, ApiError> {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(AUTHORIZATION, self.bearer_authorization()?);
-        let user_agent = format!(
-            "chela/{version} ({}; {})",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        );
-        insert_header(&mut headers, "user-agent", &user_agent)?;
-        headers.insert(
-            "x-grok-client-identifier",
-            HeaderValue::from_static("chela"),
-        );
-        insert_header(&mut headers, "x-grok-client-version", version)?;
-        headers.insert(
-            "x-grok-client-mode",
-            HeaderValue::from_static("interactive"),
-        );
-        headers.insert("x-xai-token-auth", HeaderValue::from_static("xai-grok-cli"));
-        headers.insert(
-            "x-authenticateresponse",
-            HeaderValue::from_static("authenticate-response"),
-        );
         let wire = strip_model_prefix(&request.model, Some(self.flavor.model_prefix()));
-        insert_header(&mut headers, "x-grok-model-override", wire)?;
-        Ok(headers)
+        proxy_headers(self.bearer_authorization()?, version, Some(wire))
     }
+}
+
+/// cli-chat-proxy headers. `x-grok-model-override` is sent only when `wire_model` is `Some`.
+pub fn grok_proxy_headers(
+    bearer: &str,
+    version: &str,
+    wire_model: Option<&str>,
+) -> Result<HeaderMap, ApiError> {
+    let mut authorization = HeaderValue::from_str(&format!("Bearer {bearer}")).map_err(|_| {
+        ApiError::Auth(
+            "the credential for the Authorization header cannot be sent as \
+             an HTTP header value (its value is deliberately not reported)"
+                .to_string(),
+        )
+    })?;
+    authorization.set_sensitive(true);
+    proxy_headers(authorization, version, wire_model)
+}
+
+fn proxy_headers(
+    authorization: HeaderValue,
+    version: &str,
+    wire_model: Option<&str>,
+) -> Result<HeaderMap, ApiError> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(AUTHORIZATION, authorization);
+    let user_agent = format!(
+        "chela/{version} ({}; {})",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    insert_header(&mut headers, "user-agent", &user_agent)?;
+    headers.insert(
+        "x-grok-client-identifier",
+        HeaderValue::from_static("chela"),
+    );
+    insert_header(&mut headers, "x-grok-client-version", version)?;
+    headers.insert(
+        "x-grok-client-mode",
+        HeaderValue::from_static("interactive"),
+    );
+    headers.insert("x-xai-token-auth", HeaderValue::from_static("xai-grok-cli"));
+    headers.insert(
+        "x-authenticateresponse",
+        HeaderValue::from_static("authenticate-response"),
+    );
+    if let Some(wire) = wire_model {
+        insert_header(&mut headers, "x-grok-model-override", wire)?;
+    }
+    Ok(headers)
 }
 
 fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) -> Result<(), ApiError> {
@@ -1147,6 +1176,19 @@ mod tests {
         );
         assert!(headers.get(AUTHORIZATION).expect("auth").is_sensitive());
         assert_eq!(client.flavor().label(), "grok-sub");
+        let shared = grok_proxy_headers("fake-token", "1.2.3", Some("grok-4.7")).expect("headers");
+        assert_eq!(shared, headers);
+        assert!(shared.get(AUTHORIZATION).expect("auth").is_sensitive());
+        let bare = grok_proxy_headers("fake-token", "1.2.3", None).expect("headers");
+        assert!(bare.get("x-grok-model-override").is_none());
+        assert!(bare.get("chatgpt-account-id").is_none());
+        assert!(bare.get("originator").is_none());
+        assert!(bare.get("openai-beta").is_none());
+        assert_eq!(
+            bare.get("x-grok-client-identifier").map(|v| v.as_bytes()),
+            Some(b"chela".as_ref())
+        );
+        assert!(bare.get(AUTHORIZATION).expect("auth").is_sensitive());
     }
 
     #[test]
