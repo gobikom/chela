@@ -660,7 +660,16 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
         .pending_approval
         .as_ref()
         .is_some_and(|a| a.seed_changed);
+    let deny_only = app
+        .live
+        .pending_approval
+        .as_ref()
+        .and_then(approval::PendingApproval::deny_only_reason);
     match k.code {
+        // chela#1248: a masked action is deny-only, whatever the card size or arm state.
+        KeyCode::Char('y' | 'a' | 'e') if deny_only.is_some() => {
+            notice(app, deny_only.unwrap_or_default());
+        }
         KeyCode::Char('y' | 'a' | 'e') if !malformed.is_empty() => {
             notice(
                 app,
@@ -755,6 +764,18 @@ thread_local! {
 /// is read as the next user prompt, so raw JSON there would corrupt the session
 /// rather than answer it. T3 wires the authenticated channel that actually sends it.
 fn send_approval_answer(app: &mut App, decision: &str, edited_command: Option<&str>) {
+    // chela#1248: the one decision helper; nothing but a deny leaves a card whose action
+    // is not fully shown, so no caller can allow or edit it.
+    let refused = app
+        .live
+        .pending_approval
+        .as_ref()
+        .and_then(approval::PendingApproval::deny_only_reason)
+        .filter(|_| decision != "deny");
+    if let Some(why) = refused {
+        notice(app, why);
+        return;
+    }
     if let Some(appr) = app.live.pending_approval.take() {
         let _shape = appr.answer_json(decision, edited_command);
         #[cfg(test)]
@@ -1420,6 +1441,12 @@ fn draw_approval(
                 dim,
             ));
         }
+    } else if let Some(why) = appr.deny_only_reason() {
+        hints = vec![
+            Span::styled("n/d", events::fg(Color::Red).add_modifier(Modifier::BOLD)),
+            Span::styled(" deny · ", dim),
+            Span::styled(why, events::fg(Color::Red)),
+        ];
     } else if !appr.malformed.is_empty() {
         hints = vec![
             Span::styled("n/d", events::fg(Color::Red).add_modifier(Modifier::BOLD)),
@@ -2062,96 +2089,71 @@ mod approval_card_tests {
         on_approval_key(KeyEvent::new(code, KeyModifiers::NONE), app).unwrap()
     }
 
-    /// chela#1091 E2/E5/E6: the buffer never holds the secret; a kept marker is restored on
-    /// submit; a partial, altered or typed marker is refused and the buffer kept.
+    /// chela#1248: a card whose action is masked is deny-only: y/a/e are refused with a fixed
+    /// notice, nothing is sent, the card stays, and n still denies. The notice and card show
+    /// no raw text.
     #[test]
-    fn masked_edit_buffer_hides_the_secret_and_submit_restores_or_refuses() {
+    fn masked_action_card_is_deny_only() {
         with_ascii(false, || {
             LAST_ANSWER.with(|l| *l.borrow_mut() = None);
             let mut app = masked_app();
-            press(&mut app, KeyCode::Char('e'));
-            assert!(app.live.pending_approval.as_ref().unwrap().editing);
             let text = rendered_text_at(&mut app, 120, VIEWPORT_ROWS);
-            assert!(text.contains("[REDACTED:github-token]"), "{text}");
-            assert!(!text.contains(FAKE) && !text.contains("FFFFFFFF"), "{text}");
-            // Broken marker: refused, buffer and card kept.
-            app.input.insert(" [REDACTED:");
-            press(&mut app, KeyCode::Enter);
-            assert!(app.live.pending_approval.is_some());
-            assert!(app
-                .last_notice
-                .as_deref()
-                .unwrap_or("")
-                .contains("not sent"));
-            let kept = app.input.view().0.join("");
-            assert_eq!(kept, "curl -H X [REDACTED:github-token] url [REDACTED:");
-            assert!(app.live.pending_approval.as_ref().unwrap().editing);
-            let text = rendered_text_at(&mut app, 120, VIEWPORT_ROWS);
-            assert!(!text.contains(FAKE) && !text.contains("FFFFFFFF"), "{text}");
-            LAST_ANSWER.with(|l| assert!(l.borrow().is_none(), "nothing sent on refusal"));
-            // Remove the fragment: submit goes through with the marker restored.
-            for _ in 0.." [REDACTED:".chars().count() {
-                app.input.backspace();
-            }
-            let appr = app.live.pending_approval.as_ref().unwrap();
-            let sent = approval::reinsert(
-                &app.input.view().0.join(""),
-                appr.hidden_spans.as_ref().unwrap(),
+            assert!(text.contains("deny only"), "{text}");
+            assert!(
+                !text.contains("allow session") && !text.contains(FAKE),
+                "{text}"
             );
-            assert_eq!(sent.unwrap(), format!("curl -H X {FAKE} url"));
-            press(&mut app, KeyCode::Enter);
+            for key in ['y', 'a', 'e', 'y'] {
+                press(&mut app, KeyCode::Char(key));
+                let appr = app.live.pending_approval.as_ref().expect("still pending");
+                assert!(!appr.editing, "{key}");
+                let notice = app.last_notice.as_deref().unwrap_or("");
+                assert!(
+                    notice.contains("deny only") && !notice.contains(FAKE),
+                    "{notice}"
+                );
+            }
+            LAST_ANSWER.with(|l| assert!(l.borrow().is_none(), "nothing sent"));
+            press(&mut app, KeyCode::Char('n'));
             assert!(app.live.pending_approval.is_none());
-            // E2: the sent command carries the raw span; no widget does.
-            LAST_ANSWER.with(|l| {
-                assert_eq!(
-                    l.borrow().clone(),
-                    Some(("edit".to_string(), Some(format!("curl -H X {FAKE} url"))))
-                )
-            });
-            let text = rendered_text_at(&mut app, 120, VIEWPORT_ROWS);
-            assert!(!text.contains(FAKE) && !text.contains("FFFFFFFF"), "{text}");
-            assert!(!app
-                .pending
-                .iter()
-                .flatten()
-                .any(|sp| sp.content.contains(FAKE)));
-            // E4: removing every marker is sent as typed.
-            let mut app = masked_app();
-            press(&mut app, KeyCode::Char('e'));
-            app.input.take();
-            app.input.insert("echo hi");
-            press(&mut app, KeyCode::Enter);
-            LAST_ANSWER.with(|l| {
-                assert_eq!(
-                    l.borrow().clone(),
-                    Some(("edit".to_string(), Some("echo hi".to_string())))
-                )
-            });
-            // A typed marker is refused.
-            let mut app = masked_app();
-            press(&mut app, KeyCode::Char('e'));
-            app.input.take();
-            app.input.insert("echo [REDACTED:other]");
-            press(&mut app, KeyCode::Enter);
-            assert!(app.live.pending_approval.is_some(), "typed marker refused");
+            LAST_ANSWER.with(|l| assert_eq!(l.borrow().clone(), Some(("deny".to_string(), None))));
         });
     }
 
-    /// chela#1091 E7: a masked action with no unique map cannot be edited; deny still works.
+    /// chela#1248: even past the key handler (an edit already in progress, a repeated
+    /// event), the decision helper sends only a deny for a masked action.
     #[test]
-    fn masked_action_without_a_map_refuses_edit_and_deny_works() {
+    fn decision_helper_refuses_allow_and_edit_on_masked_action() {
         with_ascii(false, || {
+            LAST_ANSWER.with(|l| *l.borrow_mut() = None);
             let mut app = masked_app();
-            app.live.pending_approval.as_mut().unwrap().hidden_spans = None;
-            press(&mut app, KeyCode::Char('e'));
-            assert!(!app.live.pending_approval.as_ref().unwrap().editing);
-            assert!(app
-                .last_notice
-                .as_deref()
-                .unwrap_or("")
-                .contains("cannot be restored"));
-            press(&mut app, KeyCode::Char('n'));
+            app.live.pending_approval.as_mut().unwrap().editing = true;
+            press(&mut app, KeyCode::Enter);
+            for (d, edit) in [
+                ("allow", None),
+                ("allow_session", None),
+                ("edit", Some("echo hi")),
+            ] {
+                send_approval_answer(&mut app, d, edit);
+                assert!(app.live.pending_approval.is_some(), "{d}");
+            }
+            LAST_ANSWER.with(|l| assert!(l.borrow().is_none(), "nothing sent"));
+            send_approval_answer(&mut app, "deny", None);
             assert!(app.live.pending_approval.is_none());
+        });
+    }
+
+    /// chela#1248: an unmasked action keeps the normal flow, and so does a reason-only mask.
+    #[test]
+    fn plain_and_reason_only_masked_cards_still_allow() {
+        with_ascii(false, || {
+            LAST_ANSWER.with(|l| *l.borrow_mut() = None);
+            let mut app = app_with_pending("echo hi");
+            app.live.pending_approval.as_mut().unwrap().display_reason =
+                Some("saw [REDACTED:t]".into());
+            send_approval_answer(&mut app, "allow", None);
+            assert!(app.live.pending_approval.is_none());
+            LAST_ANSWER.with(|l| assert_eq!(l.borrow().clone(), Some(("allow".to_string(), None))));
         });
     }
 

@@ -354,7 +354,8 @@
 # 11792 -> 11793 (chela#1178 T4 PR-1c2 v2, loc_bump, 2026-12-01): exact +1, the read_file.unsupported_os block id in READ_FILE_BLOCK_IDS. Measured 11792 at origin/main ffa2570, 11793 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11793 -> 11825 (chela#1178 T4 PR-1d1, loc_bump, 2026-12-01): exact +32, the callback tmux pre-spawn gate inject_tmux_message_if with its test spawn counter (+17), and the R1 fix that makes a tmux-only callback an Err where it cannot be delivered, send_delegation_callback_if (+15). Measured 11793 at origin/main e050eb3, 11825 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11825 -> 11859 (agent-devops#1476 F3, loc_bump, 2026-12-02): exact +34, the provider_budget_exhausted error and its is_ predicate, plus the provider_call_budget_secs config key with its range check (the tests are excluded from the count). Measured at origin/main b41ff08 and at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 11859
+# 11859 -> 11865 (chela#1248, loc_bump, 2026-12-04): exact +6, DenyCause::Uninspectable and its reason arm. Measured via scripts/loc-gate.sh: 11859 at origin/main 85b70a1, 11865 at this head. No cap lowered.
+chela-kernel = 11865
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1870,7 +1871,8 @@ chela = 11527
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 70709
+max = 70751
+# 70709 -> 70751 (chela#1248, loc_bump, 2026-12-04): exact +42, the chela-kernel +6 and chela-tui +36 raises above (chela-tui stays under its own 4500 cap; chela stays at its 11527 cap, no raise). Measured via scripts/loc-gate.sh: 70709 at origin/main 85b70a1, 70751 at this head. No cap lowered.
 # 70700 -> 70709 (chela#1240 PR-2 R1 fix, loc_bump, 2026-12-03): exactly +9, the chela-providers +8 and chela +1 raises above. Measured at the R1 head 436dfaf and fix commit 6fcb896 via scripts/loc-gate.sh. No cap lowered.
 # 70376 -> 70700 (chela#1240 PR-2, loc_bump, 2026-12-03): exactly +324, the chela-providers +186, chela-tools +71, chela +64 and chela-context +3 raises above. Measured at origin/main 7c3a675 and at code head e5d6030 via scripts/loc-gate.sh. No cap lowered.
 # 70371 -> 70376 (chela#1243, loc_bump, 2026-12-03): exactly +5, the chela-providers +5 raise above. Measured 70371 at origin/main ee59d47, 70376 at fix commit 516b8d1 via scripts/loc-gate.sh. No cap lowered.

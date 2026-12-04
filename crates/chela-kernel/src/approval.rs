@@ -77,6 +77,9 @@ pub enum DenyCause {
     NoHuman,
     /// The turn was interrupted while the request was pending.
     Interrupted,
+    /// chela#1248: part of the action is masked in what the approver would see, so it
+    /// cannot be inspected in full; refused before any request is registered.
+    Uninspectable,
 }
 
 impl DenyCause {
@@ -88,6 +91,9 @@ impl DenyCause {
             Self::Timeout { secs } => {
                 format!("timeout: no approval for `{tool}` within {secs} s; denied.")
             }
+            Self::Uninspectable => format!(
+                "`{tool}` was denied: part of the action is hidden from the approver, so it cannot be inspected in full."
+            ),
             Self::NoHuman => {
                 format!("`{tool}` needs approval and no human is attached to answer; denied.")
             }
