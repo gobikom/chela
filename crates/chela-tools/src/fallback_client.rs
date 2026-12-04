@@ -168,7 +168,11 @@ pub fn build_bare_client(
                 Credential::new(codex_auth.access_token),
                 codex_auth.account_id,
             )
-            .with_base_url(ProviderKind::ChatGptCodex.resolve_base_url())
+            .with_base_url(
+                ProviderKind::ChatGptCodex
+                    .resolve_base_url()
+                    .map_err(|error| error.to_string())?,
+            )
             // chela#825: the primary always wires the secret redactor — a
             // candidate that skipped it would send conversation content to the
             // candidate provider unredacted.
@@ -206,7 +210,11 @@ pub fn build_bare_client(
                 Credential::new(grok_auth.access_token),
                 grok_auth.account_id,
             )
-            .with_base_url(ProviderKind::Grok.resolve_base_url())
+            .with_base_url(
+                ProviderKind::Grok
+                    .resolve_base_url()
+                    .map_err(|error| error.to_string())?,
+            )
             .with_flavor(chela_providers::responses_api::ResponsesFlavor::Grok { version })
             .with_redactor(redactor.clone());
             finish(
@@ -237,7 +245,7 @@ pub fn build_bare_client(
                 }
             };
             let client = chela_providers::openai::OpenAIClient::new(api_key)
-                .with_base_url(kind.resolve_base_url())
+                .with_base_url(kind.resolve_base_url().map_err(|error| error.to_string())?)
                 // chela#825: same redaction guarantee as the primary (see the
                 // Codex arm above).
                 .with_redactor(redactor.clone());

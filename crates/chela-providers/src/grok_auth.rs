@@ -30,6 +30,20 @@ const GROK_VERSION_URLS: [&str; 2] = [
 /// Bound on each version lookup.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long a version lookup may run before one slow-lookup line is queued.
+/// Two hosts at [`VERSION_TIMEOUT`] each is the 30s that line names. Tests use a
+/// tiny threshold so a delayed mock stays fast.
+#[cfg(not(test))]
+const SLOW_VERSION_LOOKUP: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const SLOW_VERSION_LOOKUP: Duration = Duration::from_millis(80);
+
+/// Queued once, through the warn-once path, when a lookup outlasts [`SLOW_VERSION_LOOKUP`].
+const SLOW_VERSION_WARNING: &str = "Grok client version lookup is slow (up to 30 s)\u{2026}";
+
+static SLOW_VERSION_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Longest version text accepted.
 const MAX_VERSION_CHARS: usize = 32;
 
@@ -41,11 +55,28 @@ const CLIENT_VERSION_ENV: &str = "CHELA_GROK_CLIENT_VERSION";
 /// The value for the `x-grok-client-version` header. Never an error: a failed or unusable
 /// lookup falls back to [`GROK_VERSION_FLOOR`] with one warn-once line. Not cached across
 /// processes. [`CLIENT_VERSION_ENV`], when it matches, wins and no request is made.
+/// A fast lookup queues nothing. One still running after [`SLOW_VERSION_LOOKUP`] queues
+/// [`SLOW_VERSION_WARNING`] once, on the warn-once path (chela#1062), and writes no stderr.
 pub async fn client_version(http: &reqwest::Client) -> String {
     if let Some(version) = client_version_override() {
         return version;
     }
-    client_version_from(http, &GROK_VERSION_URLS).await
+    version_warning_if_slow(http, &GROK_VERSION_URLS).await
+}
+
+/// [`client_version_from`] raced against [`SLOW_VERSION_LOOKUP`]. The slow line is queued
+/// only while the lookup is still running, and only once per process.
+async fn version_warning_if_slow(http: &reqwest::Client, urls: &[&str]) -> String {
+    let lookup = client_version_from(http, urls);
+    tokio::pin!(lookup);
+    tokio::select! {
+        biased;
+        version = &mut lookup => version,
+        () = tokio::time::sleep(SLOW_VERSION_LOOKUP) => {
+            crate::codex_auth::warn_once(&SLOW_VERSION_WARNED, SLOW_VERSION_WARNING);
+            lookup.await
+        }
+    }
 }
 
 /// One version lookup for a provider build arm: [`client_version`] against a short-lived
@@ -139,6 +170,21 @@ mod tests {
 
     /// Answers one connection with `status_line` and `body`; returns the URL.
     fn serve_once(status_line: &'static str, body: String) -> String {
+        serve_after(status_line, body, None)
+    }
+
+    /// Like [`serve_once`], but holds the response until `release` is signalled, so the
+    /// lookup is still running when the slow-lookup timer fires.
+    fn serve_until_released(body: String) -> (String, std::sync::mpsc::Sender<()>) {
+        let (release, gate) = std::sync::mpsc::channel();
+        (serve_after("200 OK", body, Some(gate)), release)
+    }
+
+    fn serve_after(
+        status_line: &'static str,
+        body: String,
+        gate: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().expect("addr").port();
@@ -146,6 +192,9 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buffer = [0_u8; 4096];
                 let _ = stream.read(&mut buffer);
+                if let Some(gate) = gate {
+                    let _ = gate.recv();
+                }
                 let response = format!(
                     "HTTP/1.1 {status_line}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -155,6 +204,34 @@ mod tests {
             }
         });
         format!("http://127.0.0.1:{port}/cli/stable")
+    }
+
+    /// Serialises the two slow-lookup tests: they share the warn-once flag and the queue.
+    fn slow_lookup_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Runs one injected lookup and returns the version plus the slow-lookup lines it queued.
+    fn lookup_noting_slow(urls: &[&str]) -> (String, Vec<String>) {
+        let _order = slow_lookup_lock();
+        SLOW_VERSION_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
+        let prior = crate::codex_auth::take_pending_warnings();
+        let version = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(version_warning_if_slow(&reqwest::Client::new(), urls));
+        let queued = crate::codex_auth::take_pending_warnings();
+        for line in prior {
+            crate::codex_auth::push_pending_warning_for_test(&line);
+        }
+        let (slow, other): (Vec<_>, Vec<_>) = queued
+            .into_iter()
+            .partition(|line| line == SLOW_VERSION_WARNING);
+        for line in &other {
+            crate::codex_auth::push_pending_warning_for_test(line);
+        }
+        (version, slow)
     }
 
     fn version_from(urls: &[&str]) -> String {
@@ -257,6 +334,67 @@ mod tests {
             Some(old) => std::env::set_var(CLIENT_VERSION_ENV, old),
             None => std::env::remove_var(CLIENT_VERSION_ENV),
         }
+    }
+
+    /// A lookup that answers at once queues no slow-lookup warning.
+    #[test]
+    fn fast_version_lookup_queues_no_slow_warning() {
+        let url = serve_once("200 OK", "1.2.3\n".to_string());
+        let (version, slow) = lookup_noting_slow(&[&url]);
+        assert_eq!(version, "1.2.3");
+        assert!(slow.is_empty(), "{slow:?}");
+    }
+
+    /// A lookup still running after the threshold queues exactly one warn-once line.
+    #[test]
+    fn slow_version_lookup_queues_one_warning() {
+        let (url, release) = serve_until_released("9.8.7".to_string());
+        let _order = slow_lookup_lock();
+        SLOW_VERSION_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
+        let prior = crate::codex_auth::take_pending_warnings();
+        let client = reqwest::Client::new();
+        let urls = [url.as_str()];
+        let observed = async {
+            let lookup = version_warning_if_slow(&client, &urls);
+            tokio::pin!(lookup);
+            tokio::select! {
+                biased;
+                version = &mut lookup => panic!("lookup finished before the threshold: {version}"),
+                () = tokio::time::sleep(SLOW_VERSION_LOOKUP + Duration::from_millis(40)) => {
+                    let queued = crate::codex_auth::take_pending_warnings();
+                    let slow: Vec<_> = queued
+                        .iter()
+                        .filter(|line| line.as_str() == SLOW_VERSION_WARNING)
+                        .cloned()
+                        .collect();
+                    for line in queued
+                        .iter()
+                        .filter(|line| line.as_str() != SLOW_VERSION_WARNING)
+                    {
+                        crate::codex_auth::push_pending_warning_for_test(line);
+                    }
+                    assert_eq!(slow, vec![SLOW_VERSION_WARNING.to_string()], "{queued:?}");
+                    let _ = release.send(());
+                    let version = lookup.await;
+                    let again = crate::codex_auth::take_pending_warnings();
+                    assert!(
+                        again.iter().all(|line| line != SLOW_VERSION_WARNING),
+                        "a second line was queued: {again:?}"
+                    );
+                    for line in again {
+                        crate::codex_auth::push_pending_warning_for_test(&line);
+                    }
+                    version
+                }
+            }
+        };
+        let version = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(observed);
+        for line in prior {
+            crate::codex_auth::push_pending_warning_for_test(&line);
+        }
+        assert_eq!(version, "9.8.7");
     }
 
     #[test]

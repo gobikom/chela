@@ -59,7 +59,9 @@ pub const GROK_REFRESH_REJECTED: &str = "Grok refresh token was rejected — run
 #[rustfmt::skip] // one line: LOC budget
 pub const GROK_EXPIRED_NO_REFRESH: &str = "the stored Grok access token is expired and there is no refresh token — run `chela login grok`";
 #[rustfmt::skip] // one line: LOC budget
-pub fn grok_login_failure(error: &ApiError) -> bool { matches!(error, ApiError::Auth(message) if message == GROK_REFRESH_REJECTED || message == GROK_EXPIRED_NO_REFRESH) }
+pub const GROK_ROTATED_EXPIRED: &str = "another process rotated the Grok credential but the stored access token is already expired — retry, or run `chela login grok`";
+#[rustfmt::skip] // one line: LOC budget
+pub fn grok_login_failure(error: &ApiError) -> bool { matches!(error, ApiError::Auth(message) if message == GROK_REFRESH_REJECTED || message == GROK_EXPIRED_NO_REFRESH || message == GROK_ROTATED_EXPIRED) }
 
 /// Start the device-code flow. Returns the user-facing code and URL plus a future that polls
 /// the token endpoint. The caller MUST display the [`GrokDeviceCode`] before awaiting the
@@ -332,11 +334,7 @@ async fn refresh_grok_with(
             store::clear_if_unchanged_in(AuthStore::Grok, profile, &auth.refresh_token)?
         {
             if stored.is_expired(store::REFRESH_SKEW_SECS) {
-                return Err(err(format!(
-                    "another process rotated the Grok credential but the stored access token is \
-                     already expired — retry, or run {}",
-                    AuthStore::Grok.login_hint()
-                )));
+                return Err(err(GROK_ROTATED_EXPIRED));
             }
             return Ok(stored);
         }
@@ -1181,11 +1179,11 @@ mod tests {
         );
     }
 
-    /// The two static login failures are the only resolve errors that name a re-login.
+    /// The three static login failures are the only resolve errors that name a re-login.
     /// A wrapped cause that mentions the hint, and a Json/IO error, are not — their Display
     /// can carry file text, so callers must not print it.
     #[test]
-    fn grok_login_failure_is_only_the_two_static_auth_strings() {
+    fn grok_login_failure_is_only_the_three_static_auth_strings() {
         assert_eq!(
             GROK_REFRESH_REJECTED,
             format!(
@@ -1200,9 +1198,18 @@ mod tests {
                 AuthStore::Grok.login_hint()
             )
         );
+        assert_eq!(
+            GROK_ROTATED_EXPIRED,
+            format!(
+                "another process rotated the Grok credential but the stored access token is \
+                 already expired — retry, or run {}",
+                AuthStore::Grok.login_hint()
+            )
+        );
         let secret = "SECRET-INNER";
         assert!(grok_login_failure(&err(GROK_REFRESH_REJECTED)));
         assert!(grok_login_failure(&err(GROK_EXPIRED_NO_REFRESH)));
+        assert!(grok_login_failure(&err(GROK_ROTATED_EXPIRED)));
         let wrapped = refreshed_but_not_saved(ApiError::Auth(secret.to_string()));
         assert!(!grok_login_failure(&wrapped));
         assert!(wrapped.to_string().contains(secret));

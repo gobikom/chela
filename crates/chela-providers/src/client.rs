@@ -853,7 +853,7 @@ pub fn read_base_url() -> Result<String, ApiError> {
     Ok(trimmed.to_string())
 }
 
-fn validate_base_url(value: &str) -> Result<(), BaseUrlProblem> {
+pub(crate) fn validate_base_url(value: &str) -> Result<(), BaseUrlProblem> {
     let parsed = Url::parse(value).map_err(|_| BaseUrlProblem::Unparseable)?;
 
     // Checked before anything else: a rejection for some other reason would still have to

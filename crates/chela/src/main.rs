@@ -3622,6 +3622,17 @@ fn apply_bridge_and_extra_tools(
     }
 }
 
+/// A refused Codex or Grok base URL fails startup. The message does not quote the value.
+fn base_url_or_fail(
+    emitter: &StreamEmitter,
+    kind: chela_providers::ProviderKind,
+) -> Result<String, ExitCode> {
+    kind.resolve_base_url().map_err(|error| {
+        let (code, message) = chela_providers::classify_auth_failure(&error);
+        fail(emitter, ExitCode::ProviderAuth, code, &message)
+    })
+}
+
 /// chela#651 P1a: `emitter = Some(..)` makes the runtime's observer write to
 /// THAT emitter (the session spool), so every kernel event shares its seq
 /// counter and fail-closed latch; `None` builds the usual stdout/log emitter.
@@ -4416,7 +4427,10 @@ fn build_runtime_with_emitter(
                 chela_providers::Credential::new(codex_auth.access_token),
                 codex_auth.account_id,
             )
-            .with_base_url(chela_providers::ProviderKind::ChatGptCodex.resolve_base_url())
+            .with_base_url(base_url_or_fail(
+                &emitter,
+                chela_providers::ProviderKind::ChatGptCodex,
+            )?)
             .with_redactor(secret_redactor.clone());
             match chela_tools::ChatGptCodexRuntimeClient::new_from_client(
                 client,
@@ -4470,7 +4484,10 @@ fn build_runtime_with_emitter(
                 chela_providers::Credential::new(grok_auth.access_token),
                 grok_auth.account_id,
             )
-            .with_base_url(chela_providers::ProviderKind::Grok.resolve_base_url())
+            .with_base_url(base_url_or_fail(
+                &emitter,
+                chela_providers::ProviderKind::Grok,
+            )?)
             .with_flavor(chela_providers::responses_api::ResponsesFlavor::Grok { version })
             .with_redactor(secret_redactor.clone());
             match chela_tools::ChatGptCodexRuntimeClient::new_from_client(
@@ -4505,7 +4522,7 @@ fn build_runtime_with_emitter(
                 }
             };
             let client = chela_providers::openai::OpenAIClient::new(api_key)
-                .with_base_url(provider_kind.resolve_base_url())
+                .with_base_url(base_url_or_fail(&emitter, provider_kind)?)
                 .with_redactor(secret_redactor.clone());
             match chela_tools::OpenAIRuntimeClient::new_from_client(
                 client,
@@ -6872,7 +6889,7 @@ fn model_auth_status(provider: &str, _model: &str) -> Option<bool> {
         let auth = chela_providers::codex_auth_store::load_for_profile("default").ok()??;
         return Some(!auth.is_expired(30));
     }
-    if provider.eq_ignore_ascii_case("grok") {
+    if provider.eq_ignore_ascii_case("grok") || provider.eq_ignore_ascii_case("xai-grok") {
         let auth = chela_providers::codex_auth_store::load_in(
             chela_providers::codex_auth_store::AuthStore::Grok,
             "default",
@@ -11493,6 +11510,52 @@ truncated-stream gap"
     #[test]
     fn model_auth_status_unknown_provider_is_none() {
         assert_eq!(super::model_auth_status("not-a-provider", "m"), None);
+    }
+
+    /// B12: the registry name `xai-grok` reads the Grok store. An unreadable file is
+    /// unknown (`None`), not a definite expiry.
+    #[test]
+    fn model_auth_status_xai_grok_unreadable_store_is_unknown() {
+        let _lock = test_env_lock();
+        let home = std::env::temp_dir().join(format!(
+            "chela-auth-status-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&home).expect("home");
+        let guard = EnvVarGuard::set("CHELA_HOME", &home);
+        let auth = chela_providers::CodexAuth {
+            access_token: "fake-access-not-a-token".into(),
+            refresh_token: "fake-refresh-not-a-token".into(),
+            expires_at: 4_102_444_800,
+            account_id: String::new(),
+        };
+        chela_providers::codex_auth_store::save_login_in(
+            chela_providers::codex_auth_store::AuthStore::Grok,
+            "default",
+            &auth,
+        )
+        .expect("save");
+        assert_eq!(
+            super::model_auth_status("xai-grok", "grok-sub/grok-4.7"),
+            Some(true)
+        );
+        assert_eq!(
+            super::model_auth_status("grok", "grok-sub/grok-4.7"),
+            Some(true)
+        );
+        let path = home.join("grok-auth").join("default.json");
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("unreadable");
+        assert_eq!(
+            super::model_auth_status("xai-grok", "grok-sub/grok-4.7"),
+            None
+        );
+        drop(guard);
+        std::fs::remove_dir_all(&home).ok();
     }
 
     // ---- chela#555: /retry backwards selection ----

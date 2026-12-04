@@ -214,7 +214,9 @@ async fn run(input: XSearchInput) -> Result<String, String> {
                 redact(&error.without_url().to_string(), &token)
             )
         })?;
-    let url = format!("{}/responses", chela_providers::grok_proxy_root());
+    let root =
+        chela_providers::grok_proxy_root().map_err(|error| format!("x_search failed: {error}"))?;
+    let url = format!("{root}/responses");
     let response = client
         .post(url)
         .headers(headers)

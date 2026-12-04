@@ -89,6 +89,18 @@ pub fn take_pending_warnings() -> Vec<String> {
     take_from(&PENDING_WARNINGS)
 }
 
+/// Test hook: queues one line on the process-wide queue, the same queue [`warn_once`] uses.
+/// Grok and Codex share that queue; chela-tools cannot call [`warn_once`] (`pub(crate)`).
+#[doc(hidden)]
+pub fn push_pending_warning_for_test(message: &str) {
+    let mut queue = lock_queue(&PENDING_WARNINGS);
+    if queue.0.len() < MAX_PENDING_WARNINGS {
+        queue.0.push(message.to_string());
+    } else {
+        queue.1 += 1;
+    }
+}
+
 /// Writes and drains `queue` to `out`, best effort.
 pub(crate) fn flush_queue_to(queue: &WarnQueue, out: &mut impl std::io::Write) {
     for message in take_from(queue) {

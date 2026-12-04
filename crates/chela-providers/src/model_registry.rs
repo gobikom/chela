@@ -209,14 +209,28 @@ pub fn parse(content: &str) -> Result<Registry, String> {
             alias,
             &mut registry.warnings,
         )?;
-        if !["anthropic", "openai-codex", "zai", "agent", "xai-grok"]
-            .contains(&text(entry, "provider")?)
-        {
+        let provider = text(entry, "provider")?;
+        if !["anthropic", "openai-codex", "zai", "agent", "xai-grok"].contains(&provider) {
             return Err(format!("alias {alias}: invalid provider"));
         }
         let target = text(entry, "model")?;
         if !model(target) {
             return Err(format!("alias {alias}: invalid model"));
+        }
+        // xai-grok must detect as Grok (`grok-sub/`). openai-codex accepts a model that
+        // detects as ChatGptCodex (`chatgpt-codex/`) or plain OpenAI (bare `gpt-*`, which
+        // Codex takes — the stream guard stays Grok-only for the same reason). Anthropic,
+        // GLM, Grok, and `agent/` (it detects as Anthropic) are a different provider.
+        // `zai` models in the fixtures do not all start with `glm-`, so they are not checked.
+        let detected = crate::provider::ProviderKind::detect(target);
+        let mismatch = (provider == "xai-grok" && detected != crate::provider::ProviderKind::Grok)
+            || (provider == "openai-codex"
+                && detected != crate::provider::ProviderKind::ChatGptCodex
+                && detected != crate::provider::ProviderKind::OpenAI);
+        if mismatch {
+            return Err(format!(
+                "alias {alias}: model {target} does not belong to provider {provider}"
+            ));
         }
         let auth = text(entry, "auth")?;
         if !["subscription-oauth", "api-key", "zai-key"].contains(&auth) {
@@ -604,6 +618,114 @@ mod lookup_tests {
         )
         .expect("xai-grok");
         assert_eq!(registry.aliases["grok-default"].model, "grok-sub/grok-4.7");
+    }
+
+    /// B8: an xai-grok alias whose model is not a `grok-sub/` id names the alias.
+    #[test]
+    fn xai_grok_alias_rejects_a_model_from_another_provider() {
+        let err = parse(
+            "version: 1\naliases:\n  mixed: {provider: xai-grok, model: claude-sonnet-5, auth: subscription-oauth}\nfallbacks: {}\nplatform_defaults: {}\n",
+        )
+        .expect_err("mismatch");
+        assert!(err.contains("alias mixed:"), "{err}");
+        assert!(err.contains("claude-sonnet-5"), "{err}");
+        assert!(
+            err.contains("does not belong to provider xai-grok"),
+            "{err}"
+        );
+        let codex = parse(
+            "version: 1\naliases:\n  mixed: {provider: openai-codex, model: claude-sonnet-5, auth: subscription-oauth}\nfallbacks: {}\nplatform_defaults: {}\n",
+        )
+        .expect_err("codex mismatch");
+        assert!(
+            codex.contains("does not belong to provider openai-codex"),
+            "{codex}"
+        );
+    }
+
+    /// Bare `gpt-*` detects as OpenAI, and Codex accepts that id. The prefixed form
+    /// still detects as ChatGptCodex. Both belong on `openai-codex`.
+    #[test]
+    fn openai_codex_accepts_bare_and_prefixed_gpt_ids() {
+        let registry = parse(
+            "version: 1\naliases:\n  sol: {provider: openai-codex, model: gpt-6.2-sol, auth: subscription-oauth}\n  mini: {provider: openai-codex, model: gpt-5.4-mini, auth: subscription-oauth}\n  prefixed: {provider: openai-codex, model: chatgpt-codex/gpt-6.2-sol, auth: subscription-oauth}\nfallbacks: {}\nplatform_defaults: {}\n",
+        )
+        .expect("bare and prefixed codex ids");
+        assert_eq!(registry.aliases["sol"].model, "gpt-6.2-sol");
+        assert_eq!(registry.aliases["mini"].model, "gpt-5.4-mini");
+        assert_eq!(
+            registry.aliases["prefixed"].model,
+            "chatgpt-codex/gpt-6.2-sol"
+        );
+    }
+
+    /// Every model id from the production registry, under the provider that file uses.
+    #[test]
+    fn real_registry_model_ids_pass_the_provider_cross_check() {
+        let rows = [
+            ("anthropic", "claude-sonnet-5-5"),
+            ("anthropic", "claude-opus-4-6[1m]"),
+            ("anthropic", "claude-haiku-4-5"),
+            ("agent", "agent/claude-sonnet-5"),
+            ("openai-codex", "gpt-6.2-sol"),
+            ("openai-codex", "gpt-6-astra"),
+            ("openai-codex", "gpt-5.6-sol"),
+            ("openai-codex", "gpt-5.6-terra"),
+            ("openai-codex", "gpt-5.4"),
+            ("openai-codex", "gpt-5.4-mini"),
+            ("openai-codex", "chatgpt-codex/gpt-6.2-sol"),
+            ("xai-grok", "grok-sub/grok-4.7"),
+        ];
+        let mut yaml = String::from("version: 1\naliases:\n");
+        for (i, (provider, model)) in rows.iter().enumerate() {
+            // Quotes keep `[1m]` a scalar. The id itself is what the cross-check sees.
+            yaml.push_str(&format!(
+                "  m{i}: {{provider: {provider}, model: \"{model}\", auth: subscription-oauth}}\n"
+            ));
+        }
+        yaml.push_str("fallbacks: {}\nplatform_defaults: {}\n");
+        let registry = parse(&yaml).expect("real registry ids");
+        assert!(registry.warnings.is_empty(), "{:?}", registry.warnings);
+        assert_eq!(registry.aliases.len(), rows.len());
+        for (i, (_, model)) in rows.iter().enumerate() {
+            assert_eq!(registry.aliases[&format!("m{i}")].model, *model);
+        }
+    }
+
+    #[test]
+    fn openai_codex_rejects_a_model_from_another_provider() {
+        for model in [
+            "claude-sonnet-5-5",
+            "grok-sub/grok-4.7",
+            "glm-5.2",
+            "agent/claude-sonnet-5",
+        ] {
+            let yaml = format!(
+                "version: 1\naliases:\n  mixed: {{provider: openai-codex, model: \"{model}\", auth: subscription-oauth}}\nfallbacks: {{}}\nplatform_defaults: {{}}\n"
+            );
+            let err = parse(&yaml).expect_err(model);
+            assert!(err.contains("alias mixed:"), "{model}: {err}");
+            assert!(err.contains(model), "{model}: {err}");
+            assert!(
+                err.contains("does not belong to provider openai-codex"),
+                "{model}: {err}"
+            );
+        }
+    }
+
+    /// B8: a bare OpenAI id is not a Grok model, so `xai-grok` still refuses it.
+    #[test]
+    fn xai_grok_rejects_a_bare_gpt_id() {
+        let err = parse(
+            "version: 1\naliases:\n  mixed: {provider: xai-grok, model: gpt-6.2-sol, auth: subscription-oauth}\nfallbacks: {}\nplatform_defaults: {}\n",
+        )
+        .expect_err("bare gpt on xai-grok");
+        assert!(err.contains("alias mixed:"), "{err}");
+        assert!(err.contains("gpt-6.2-sol"), "{err}");
+        assert!(
+            err.contains("does not belong to provider xai-grok"),
+            "{err}"
+        );
     }
 
     #[test]

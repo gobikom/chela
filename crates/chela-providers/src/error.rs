@@ -27,7 +27,7 @@ impl Display for EnvVarProblem {
     }
 }
 
-/// Why `ANTHROPIC_BASE_URL` was rejected (chela#31 item 4).
+/// Why a base-URL override was rejected (chela#31 item 4, chela#1251).
 ///
 /// Carries **no value**, for the same reason [`EnvVarProblem`] does not. The rejected URL
 /// is the one place a credential can hide in plain sight — `https://user:pass@host` — and
@@ -91,7 +91,7 @@ pub enum ApiError {
     ExpiredOAuthToken,
     Auth(String),
     InvalidApiKeyEnv(EnvVarProblem),
-    /// `ANTHROPIC_BASE_URL` was set to something the bearer credential must not be sent to.
+    /// A base-URL override was set to something a credential must not be sent to.
     ///
     /// Rejected rather than silently replaced with the default: a fallback hides a
     /// misconfigured or hostile value, and the operator cannot then tell which host the
@@ -494,9 +494,7 @@ impl Display for ApiError {
                     "failed to read ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY: {error}"
                 )
             }
-            Self::InvalidBaseUrl(problem) => {
-                write!(f, "ANTHROPIC_BASE_URL rejected: {problem}")
-            }
+            Self::InvalidBaseUrl(problem) => write!(f, "base URL rejected: {problem}"),
             Self::Http(error) => write!(f, "http error: {error}"),
             Self::Io(error) => write!(f, "io error: {error}"),
             Self::Json(error) => write!(f, "json error: {error}"),

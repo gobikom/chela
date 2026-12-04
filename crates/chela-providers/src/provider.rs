@@ -4,7 +4,7 @@
 //! detection and auth resolution. The agent loop uses provider-agnostic
 //! types; wire-format translation lives inside each provider.
 
-use crate::error::ApiError;
+use crate::error::{ApiError, BaseUrlProblem};
 use crate::Credential;
 
 /// Known LLM provider families.
@@ -102,28 +102,57 @@ impl ProviderKind {
 
     /// Resolve this provider's base URL: [`base_url_env`](Self::base_url_env)'s
     /// override if set, else [`default_base_url`](Self::default_base_url).
-    /// Centralizes the env-or-default pattern that was hand-rolled at every
-    /// GLM/OpenAI/ChatGptCodex construction call site (chela#325 review) —
-    /// Anthropic is excluded: its base URL goes through `read_base_url`,
-    /// which additionally validates the URL against the auth mode in use.
-    pub fn resolve_base_url(self) -> String {
-        self.base_url_env()
-            .and_then(|var| std::env::var(var).ok())
-            .unwrap_or_else(|| self.default_base_url().to_string())
+    ///
+    /// ChatGPT Codex and Grok run the override through [`crate::client::validate_base_url`]
+    /// (https, or http on loopback, no userinfo). Empty or whitespace is the default.
+    /// A non-unicode value is [`ApiError::InvalidBaseUrl`] and is never substituted.
+    /// Other providers keep the previous env-or-default string, including an empty one.
+    /// Anthropic's own client still uses `read_base_url`.
+    ///
+    /// # Errors
+    /// [`ApiError::InvalidBaseUrl`] for a refused Codex or Grok override. The error names
+    /// the check and does not quote the value.
+    pub fn resolve_base_url(self) -> Result<String, ApiError> {
+        let Some(var) = self.base_url_env() else {
+            return Ok(self.default_base_url().to_string());
+        };
+        if !matches!(self, Self::ChatGptCodex | Self::Grok) {
+            return Ok(std::env::var(var)
+                .ok()
+                .unwrap_or_else(|| self.default_base_url().to_string()));
+        }
+        match std::env::var(var) {
+            Err(std::env::VarError::NotPresent) => Ok(self.default_base_url().to_string()),
+            // The payload is the raw bytes. Drop them; the error must not carry the value.
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(ApiError::InvalidBaseUrl(BaseUrlProblem::Unparseable))
+            }
+            Ok(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Ok(self.default_base_url().to_string());
+                }
+                crate::client::validate_base_url(trimmed).map_err(ApiError::InvalidBaseUrl)?;
+                Ok(trimmed.to_string())
+            }
+        }
     }
 }
 
-/// Grok proxy origin: [`ProviderKind::Grok`]'s base URL with a trailing `/responses` removed.
-#[must_use]
-pub fn grok_proxy_root() -> String {
+/// Grok proxy origin: the validated Grok base URL with a trailing `/responses` removed.
+///
+/// # Errors
+/// [`ApiError::InvalidBaseUrl`] when `GROK_SUB_BASE_URL` is set and refused. A bad override
+/// is not replaced with the default.
+pub fn grok_proxy_root() -> Result<String, ApiError> {
     let trimmed = ProviderKind::Grok
-        .resolve_base_url()
+        .resolve_base_url()?
         .trim_end_matches('/')
         .to_string();
-    trimmed
+    Ok(trimmed
         .strip_suffix("/responses")
         .unwrap_or(&trimmed)
-        .to_string()
+        .to_string())
 }
 
 /// Auth source resolved for a specific provider.
@@ -441,25 +470,175 @@ mod tests {
         assert_eq!(err.kind, ProviderErrorKind::Transient);
     }
 
+    /// Restores one env var, including when an assertion panics. Hold [`crate::test_env_lock`].
+    struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+
+    impl EnvRestore {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self(key, previous)
+        }
+
+        fn clear(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self(key, previous)
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match self.1.take() {
+                Some(value) => std::env::set_var(self.0, value),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    fn not_quoted(error: &ApiError, needles: &[&str]) {
+        let text = format!("{error} {error:?}");
+        for needle in needles {
+            assert!(!text.contains(needle), "{needle} in {text}");
+        }
+    }
+
     #[test]
     fn grok_proxy_root_strips_responses() {
         let _lock = crate::test_env_lock();
-        let previous = std::env::var_os("GROK_SUB_BASE_URL");
-        struct Restore(Option<std::ffi::OsString>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(value) => std::env::set_var("GROK_SUB_BASE_URL", value),
-                    None => std::env::remove_var("GROK_SUB_BASE_URL"),
-                }
-            }
-        }
-        let _restore = Restore(previous);
-        std::env::remove_var("GROK_SUB_BASE_URL");
-        assert_eq!(grok_proxy_root(), "https://cli-chat-proxy.grok.com/v1");
+        let _env = EnvRestore::clear("GROK_SUB_BASE_URL");
+        assert_eq!(
+            grok_proxy_root().expect("default"),
+            "https://cli-chat-proxy.grok.com/v1"
+        );
         std::env::set_var("GROK_SUB_BASE_URL", "http://127.0.0.1:9/v1/responses");
-        assert_eq!(grok_proxy_root(), "http://127.0.0.1:9/v1");
+        assert_eq!(
+            grok_proxy_root().expect("loopback"),
+            "http://127.0.0.1:9/v1"
+        );
         std::env::set_var("GROK_SUB_BASE_URL", "http://127.0.0.1:9/v1/responses/");
-        assert_eq!(grok_proxy_root(), "http://127.0.0.1:9/v1");
+        assert_eq!(
+            grok_proxy_root().expect("trailing slash"),
+            "http://127.0.0.1:9/v1"
+        );
+    }
+
+    /// B1: an https override is used as given, including a `/responses` suffix.
+    #[test]
+    fn grok_https_base_url_override_is_used() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::set("GROK_SUB_BASE_URL", "https://proxy.example/responses");
+        assert_eq!(
+            ProviderKind::Grok.resolve_base_url().expect("https"),
+            "https://proxy.example/responses"
+        );
+    }
+
+    /// B2: http is allowed on loopback.
+    #[test]
+    fn grok_loopback_http_base_url_is_used() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::set("GROK_SUB_BASE_URL", "http://127.0.0.1:8080/responses");
+        assert_eq!(
+            ProviderKind::Grok.resolve_base_url().expect("loopback"),
+            "http://127.0.0.1:8080/responses"
+        );
+    }
+
+    /// B3: cleartext to a non-loopback host is refused, and the value is not quoted.
+    #[test]
+    fn grok_insecure_non_loopback_base_url_is_refused() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::set("GROK_SUB_BASE_URL", "http://proxy.example/");
+        let error = ProviderKind::Grok.resolve_base_url().expect_err("refused");
+        assert!(matches!(
+            error,
+            ApiError::InvalidBaseUrl(BaseUrlProblem::InsecureNonLoopback)
+        ));
+        not_quoted(&error, &["proxy.example", "http://proxy"]);
+    }
+
+    /// B4: userinfo is refused, and neither the user nor the password is quoted.
+    #[test]
+    fn grok_base_url_with_userinfo_is_refused() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::set("GROK_SUB_BASE_URL", "https://user:pw@proxy.example/");
+        let error = ProviderKind::Grok.resolve_base_url().expect_err("refused");
+        assert!(matches!(
+            error,
+            ApiError::InvalidBaseUrl(BaseUrlProblem::EmbeddedCredentials)
+        ));
+        not_quoted(&error, &["user:pw", "pw", "proxy.example"]);
+    }
+
+    /// B5: unset, empty, and whitespace are the default. Non-unicode is unparseable.
+    #[test]
+    fn grok_unset_empty_or_blank_base_url_is_the_default() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::clear("GROK_SUB_BASE_URL");
+        let default = ProviderKind::Grok.default_base_url();
+        assert_eq!(
+            ProviderKind::Grok.resolve_base_url().expect("unset"),
+            default
+        );
+        std::env::set_var("GROK_SUB_BASE_URL", "");
+        assert_eq!(
+            ProviderKind::Grok.resolve_base_url().expect("empty"),
+            default
+        );
+        std::env::set_var("GROK_SUB_BASE_URL", "   ");
+        assert_eq!(
+            ProviderKind::Grok.resolve_base_url().expect("blank"),
+            default
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            std::env::set_var(
+                "GROK_SUB_BASE_URL",
+                std::ffi::OsString::from_vec(vec![0xff, 0xfe]),
+            );
+            let error = ProviderKind::Grok.resolve_base_url().expect_err("bytes");
+            assert!(matches!(
+                error,
+                ApiError::InvalidBaseUrl(BaseUrlProblem::Unparseable)
+            ));
+            not_quoted(&error, &["proxy.example"]);
+        }
+    }
+
+    /// B6: Codex uses the same rules, and the same default when the override is blank.
+    #[test]
+    fn codex_base_url_override_follows_the_same_rules() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::clear("CHATGPT_CODEX_BASE_URL");
+        let default = ProviderKind::ChatGptCodex.default_base_url();
+        let resolve = || ProviderKind::ChatGptCodex.resolve_base_url();
+        assert_eq!(resolve().expect("unset"), default);
+        std::env::set_var("CHATGPT_CODEX_BASE_URL", "  ");
+        assert_eq!(resolve().expect("blank"), default);
+        std::env::set_var("CHATGPT_CODEX_BASE_URL", "");
+        assert_eq!(resolve().expect("empty"), default);
+        std::env::set_var("CHATGPT_CODEX_BASE_URL", "https://proxy.example/responses");
+        assert_eq!(resolve().expect("https"), "https://proxy.example/responses");
+        std::env::set_var("CHATGPT_CODEX_BASE_URL", "http://127.0.0.1:8080/responses");
+        assert_eq!(
+            resolve().expect("loopback"),
+            "http://127.0.0.1:8080/responses"
+        );
+        std::env::set_var("CHATGPT_CODEX_BASE_URL", "http://proxy.example/");
+        let insecure = resolve().expect_err("insecure");
+        assert!(matches!(
+            insecure,
+            ApiError::InvalidBaseUrl(BaseUrlProblem::InsecureNonLoopback)
+        ));
+        not_quoted(&insecure, &["proxy.example"]);
+        std::env::set_var("CHATGPT_CODEX_BASE_URL", "https://user:pw@proxy.example/");
+        let embedded = resolve().expect_err("userinfo");
+        assert!(matches!(
+            embedded,
+            ApiError::InvalidBaseUrl(BaseUrlProblem::EmbeddedCredentials)
+        ));
+        not_quoted(&embedded, &["user:pw", "pw", "proxy.example"]);
     }
 }

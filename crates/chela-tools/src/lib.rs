@@ -4310,8 +4310,11 @@ impl ApiClient for OpenAIRuntimeClient {
                 // so the rebuild must carry the redactor forward or the first
                 // switch silently unredacts the session.
                 let redactor = self.client.redactor().cloned();
-                let client = chela_providers::openai::OpenAIClient::new(api_key)
-                    .with_base_url(kind.resolve_base_url());
+                let client = chela_providers::openai::OpenAIClient::new(api_key).with_base_url(
+                    kind.resolve_base_url().map_err(|error| {
+                        RuntimeError::new(format!("credential reload: {error}"))
+                    })?,
+                );
                 self.client = match redactor {
                     Some(redactor) => client.with_redactor(redactor),
                     None => client,
@@ -4562,7 +4565,8 @@ impl ApiClient for ChatGptCodexRuntimeClient {
             chela_providers::ProviderKind::Grok.resolve_base_url()
         } else {
             chela_providers::ProviderKind::ChatGptCodex.resolve_base_url()
-        };
+        }
+        .map_err(|error| RuntimeError::new(format!("credential reload: {error}")))?;
         // chela#825: /model switches refresh credentials (chela#511), so the
         // rebuild must carry the redactor forward or the first switch silently
         // unredacts the session. The flavor (and its client version) is kept too.
@@ -4624,13 +4628,8 @@ impl ApiClient for ChatGptCodexRuntimeClient {
         // chela#1062: through the in-band provider warning, so the turn observer is the one
         // writer (redacted, once, and in the JSON event stream too), not a raw stderr write.
         warn_if_unfinished(&mut events, provider_finished);
-        // Grok credential warnings are not the Codex queue. Keep that prepend Codex-only.
-        if matches!(
-            self.client.flavor(),
-            chela_providers::responses_api::ResponsesFlavor::Codex
-        ) {
-            prepend_codex_auth_warnings(&mut events);
-        }
+        // One shared queue: Grok's version lookup calls the same `warn_once` as Codex.
+        prepend_codex_auth_warnings(&mut events);
 
         Ok(StreamOutcome {
             events,
@@ -4703,6 +4702,25 @@ mod unfinished_warning_tests {
         let mut none = vec![AssistantEvent::TextDelta("hi".to_string())];
         prepend_warnings(&mut none, Vec::new());
         assert_eq!(none.len(), 1);
+    }
+
+    /// B11: a Grok warn-once line on the shared queue leads the stream and is drained once.
+    #[test]
+    fn grok_warn_once_is_prepended_in_band_and_the_queue_empties() {
+        let _lock = test_env_lock();
+        let _stale = chela_providers::codex_auth::take_pending_warnings();
+        chela_providers::codex_auth::push_pending_warning_for_test("fake grok warning");
+        let mut events = vec![AssistantEvent::TextDelta("hi".to_string())];
+        prepend_codex_auth_warnings(&mut events);
+        assert!(matches!(
+            events.as_slice(),
+            [AssistantEvent::ProviderWarning(w), AssistantEvent::TextDelta(_)]
+                if w == "fake grok warning"
+        ));
+        assert!(chela_providers::codex_auth::take_pending_warnings().is_empty());
+        let mut again = vec![AssistantEvent::TextDelta("hi".to_string())];
+        prepend_codex_auth_warnings(&mut again);
+        assert_eq!(again.len(), 1);
     }
 
     #[test]

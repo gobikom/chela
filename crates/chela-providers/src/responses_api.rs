@@ -263,6 +263,17 @@ impl ResponsesApiClient {
         request: &ResponsesApiRequest,
         sink: &mut dyn chela_kernel::LiveSink,
     ) -> Result<(Vec<AssistantEvent>, bool), ApiError> {
+        // Grok only. Codex's prefix is `chatgpt-codex/`, not empty, and its callers
+        // send a bare id (`gpt-5.5`). The same check would reject every Codex request.
+        if matches!(self.flavor, ResponsesFlavor::Grok { .. })
+            && !request.model.starts_with(self.flavor.model_prefix())
+        {
+            return Err(ApiError::Auth(format!(
+                "model {} does not belong to the {} provider",
+                request.model,
+                self.flavor.label()
+            )));
+        }
         // A bare routing prefix (`chatgpt-codex/`) strips to an empty wire
         // model — reject it here rather than sending `"model": ""` and
         // relying on the server's 400 (plan edge case, chela#222). Kept
@@ -1626,6 +1637,38 @@ mod tests {
         assert!(!format!("{grok}").contains("fake-token"), "{grok}");
         let codex = serve(false);
         assert!(!codex.is_token_expired(), "{codex:?}");
+    }
+
+    /// B7: a Grok stream whose model has no `grok-sub/` prefix is refused before any HTTP.
+    #[test]
+    fn grok_stream_rejects_a_foreign_model_before_http() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let client = ResponsesApiClient::new(Credential::new("fake-token-not-real"), String::new())
+            .without_system_proxy()
+            .with_base_url(format!("http://127.0.0.1:{port}/v1/responses"))
+            .with_flavor(ResponsesFlavor::Grok {
+                version: "1.2.3".into(),
+            });
+        let request = ResponsesApiRequest {
+            model: "gpt-6.2".into(),
+            input: vec![],
+            tools: vec![],
+            prompt_cache_key: "k".into(),
+        };
+        let error = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(client.stream(&request))
+            .expect_err("refused");
+        let text = error.to_string();
+        assert!(matches!(error, ApiError::Auth(_)), "{text}");
+        assert!(
+            text.contains("gpt-6.2") && text.contains("grok-sub"),
+            "{text}"
+        );
+        assert!(!text.contains("fake-token-not-real"), "{text}");
+        assert!(listener.accept().is_err(), "a request was sent");
     }
 
     #[test]

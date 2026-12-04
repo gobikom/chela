@@ -81,7 +81,7 @@ pub async fn fetch_report() -> Result<String, GrokUsageError> {
         .no_proxy()
         .build()
         .map_err(|error| failed(&redact(&error.without_url().to_string(), &token)))?;
-    let root = crate::grok_proxy_root();
+    let root = crate::grok_proxy_root().map_err(|error| failed(&error.to_string()))?;
     let user = get_json(&client, headers.clone(), &format!("{root}/user"), &token).await?;
     let user_id = user_id_from(&user)?;
     let mut billing_headers = headers;
@@ -100,9 +100,14 @@ pub async fn fetch_report() -> Result<String, GrokUsageError> {
     )
 }
 
-#[rustfmt::skip] // one line: LOC budget
 fn resolve_failure(error: &crate::ApiError) -> GrokUsageError {
-    if crate::login_grok::grok_login_failure(error) { GrokUsageError::Auth(AUTH_FAILED.to_string()) } else { GrokUsageError::Failed("usage grok failed: Grok credential unreadable".into()) }
+    if crate::login_grok::grok_login_failure(error) {
+        GrokUsageError::Auth(AUTH_FAILED.to_string())
+    } else if let crate::ApiError::Api { status, .. } = error {
+        GrokUsageError::Failed(format!("Grok token refresh failed: {}", status.as_u16()))
+    } else {
+        GrokUsageError::Failed("usage grok failed: Grok credential unreadable".into())
+    }
 }
 #[rustfmt::skip] // one line: LOC budget
 fn userid_header(user_id: &str) -> Result<reqwest::header::HeaderValue, GrokUsageError> {
@@ -673,6 +678,37 @@ mod tests {
             assert_eq!(mapped.exit_status(), 1);
             assert!(!mapped.to_string().contains(secret), "{mapped}");
         }
+    }
+
+    /// B9: a rotated credential that is already expired is a login failure (exit 3).
+    #[test]
+    fn rotated_expired_refresh_maps_to_login_hint_exit_3() {
+        let error = crate::ApiError::Auth(crate::login_grok::GROK_ROTATED_EXPIRED.into());
+        let mapped = resolve_failure(&error);
+        assert_eq!(mapped.to_string(), AUTH_FAILED);
+        assert!(mapped.to_string().contains("chela login grok"), "{mapped}");
+        assert_eq!(mapped.exit_status(), 3);
+        assert!(matches!(mapped, GrokUsageError::Auth(_)));
+    }
+
+    /// B10: a token-endpoint 500 names the status and is not "credential unreadable".
+    #[test]
+    fn token_refresh_http_500_names_the_status_and_exits_1() {
+        let error = crate::grok_auth::grok_status_error_from_body(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            "boom-secret-body",
+            &[],
+        );
+        let shown = error.to_string();
+        assert!(shown.contains("grok returned 500"), "{shown}");
+        let mapped = resolve_failure(&error);
+        let text = mapped.to_string();
+        assert!(text.contains("Grok token refresh failed"), "{text}");
+        assert!(text.contains("500"), "{text}");
+        assert_eq!(mapped.exit_status(), 1);
+        assert!(!text.contains("credential unreadable"), "{text}");
+        assert!(!text.contains("boom-secret-body"), "{text}");
     }
 
     #[test]
