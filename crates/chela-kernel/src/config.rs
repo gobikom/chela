@@ -272,6 +272,7 @@ pub struct ChelaConfig {
     verify: VerifyConfig,
     /// chela#286: budget cap (output tokens). `None` = no cap.
     budget_max_output_tokens: Option<u64>,
+    paid_budget: PaidBudgetConfig,
     /// chela#286: 3-tier tool classification. Maps tool names to tiers.
     tool_tiers: std::collections::HashMap<String, chela_policy::ToolTier>,
     /// chela#286: default tier for tools not listed in tool_tiers.
@@ -323,6 +324,77 @@ pub struct MemoryConfig {
     pub learn_timeout_secs: u64,
 }
 
+/// Configuration only; E1b attaches the ledger to provider transports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaidBudgetConfig {
+    pub period_cap_micros: Option<i64>,
+    pub task_cap_micros: Option<i64>,
+    pub warn_percent: Vec<u8>,
+}
+
+impl Default for PaidBudgetConfig {
+    fn default() -> Self {
+        Self {
+            period_cap_micros: None,
+            task_cap_micros: None,
+            warn_percent: vec![50, 80, 95],
+        }
+    }
+}
+
+const PAID_BUDGET_KEYS: [(&str, &str); 4] = [
+    (
+        "paid_budget_usd_per_period",
+        "CHELA_PAID_BUDGET_USD_PER_PERIOD",
+    ),
+    ("task_budget_usd", "CHELA_TASK_BUDGET_USD"),
+    ("paid_budget_period", "CHELA_PAID_BUDGET_PERIOD"),
+    ("paid_budget_warn_percent", "CHELA_PAID_BUDGET_WARN_PERCENT"),
+];
+
+impl PaidBudgetConfig {
+    fn apply(&mut self, index: usize, key: &'static str, value: &Value) -> Result<(), ConfigError> {
+        let invalid = |message: &str| ConfigError::Field {
+            key,
+            message: message.into(),
+        };
+        match index {
+            0 | 1 => {
+                let cap = value
+                    .as_f64()
+                    .and_then(|usd| chela_context::paid_budget::cap_micros(usd).ok())
+                    .ok_or_else(|| invalid("expected a nonnegative USD amount in range"))?;
+                if index == 0 {
+                    self.period_cap_micros = Some(cap);
+                } else {
+                    self.task_cap_micros = Some(cap);
+                }
+            }
+            2 if value.as_str() == Some("month") => (),
+            2 => return Err(invalid("expected month (Asia/Bangkok)")),
+            _ => {
+                self.warn_percent = value
+                    .as_array()
+                    .and_then(|values| {
+                        values
+                            .iter()
+                            .map(|value| {
+                                value
+                                    .as_u64()
+                                    .filter(|n| (1..=100).contains(n))
+                                    .map(|n| n as u8)
+                            })
+                            .collect()
+                    })
+                    .ok_or_else(|| {
+                        invalid("expected an array of integer percentages from 1 to 100")
+                    })?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
@@ -352,6 +424,7 @@ impl ChelaConfig {
             hooks: serde_json::Value::Null,
             verify: VerifyConfig::default(),
             budget_max_output_tokens: None,
+            paid_budget: PaidBudgetConfig::default(),
             tool_tiers: std::collections::HashMap::new(),
             default_tier: chela_policy::ToolTier::AutoAllow,
             memory: MemoryConfig::default(),
@@ -514,6 +587,11 @@ impl ChelaConfig {
         if let Some(verify) = object.get("verify") {
             self.verify = parse_verify_config(verify)?;
         }
+        for (index, (key, _)) in PAID_BUDGET_KEYS.into_iter().enumerate() {
+            if let Some(value) = object.get(key) {
+                self.paid_budget.apply(index, key, value)?;
+            }
+        }
         if let Some(budget) = object.get("budget_max_output_tokens") {
             let raw = json_u64(budget, "budget_max_output_tokens")?;
             if raw == 0 {
@@ -675,6 +753,27 @@ impl ChelaConfig {
                     message: format!("{parsed} is out of range"),
                 })?;
         }
+        for (index, (_, key)) in PAID_BUDGET_KEYS.into_iter().enumerate() {
+            let raw = match std::env::var(key) {
+                Ok(raw) => raw,
+                Err(std::env::VarError::NotPresent) => continue,
+                Err(_) => {
+                    return Err(ConfigError::Field {
+                        key,
+                        message: "expected UTF-8".into(),
+                    })
+                }
+            };
+            let value = if index == 2 {
+                Value::String(raw.trim().into())
+            } else {
+                serde_json::from_str(&raw).map_err(|_| ConfigError::Field {
+                    key,
+                    message: "expected a JSON number or array".into(),
+                })?
+            };
+            self.paid_budget.apply(index, key, &value)?;
+        }
         if let Some(raw) = non_empty_env(BUDGET_MAX_OUTPUT_TOKENS_ENV) {
             let parsed = env_u64(&raw, BUDGET_MAX_OUTPUT_TOKENS_ENV)?;
             if parsed == 0 {
@@ -758,6 +857,20 @@ impl ChelaConfig {
     #[must_use]
     pub fn budget_max_output_tokens(&self) -> Option<u64> {
         self.budget_max_output_tokens
+    }
+
+    pub fn paid_budget(&self) -> &PaidBudgetConfig {
+        &self.paid_budget
+    }
+
+    /// Use the host home, not the profile-specific CHELA_HOME, for shared spend.
+    pub fn paid_budget_ledger(
+        &self,
+        host_home: &Path,
+    ) -> Option<chela_context::paid_budget::BudgetLedger> {
+        self.paid_budget.period_cap_micros.map(|cap| {
+            chela_context::paid_budget::BudgetLedger::new(host_home.join(".chela/budget.db"), cap)
+        })
     }
 
     #[must_use]
@@ -1296,7 +1409,7 @@ mod tests {
         VERIFY_BEFORE_DONE_ENV, VERIFY_COMMANDS_ENV,
     };
     use serde_json::json;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Home value for tests that do not care where it points.
@@ -2409,6 +2522,49 @@ mod tests {
     }
 
     // -------------------------------------------------- budget config (#286)
+
+    #[test]
+    fn paid_budget_unset_has_no_ledger() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let home = nowhere();
+        config
+            .apply_file(&json!({"task_budget_usd": 5}), Path::new("config.json"))
+            .unwrap();
+        assert!(config.paid_budget_ledger(&home).is_none());
+        assert_eq!(config.paid_budget().warn_percent, [50, 80, 95]);
+        assert!(!home.join(".chela/budget.db").exists());
+    }
+
+    #[test]
+    fn paid_budget_file_and_env_precedence() {
+        with_env(
+            &[
+                ("CHELA_PAID_BUDGET_USD_PER_PERIOD", Some("0.05")),
+                ("CHELA_TASK_BUDGET_USD", Some("0.000001")),
+                ("CHELA_PAID_BUDGET_PERIOD", Some("month")),
+                ("CHELA_PAID_BUDGET_WARN_PERCENT", Some("[60,90]")),
+            ],
+            || {
+                let mut config = ChelaConfig::defaults_in(nowhere());
+                config
+                    .apply_file(
+                        &json!({
+                            "paid_budget_usd_per_period": 100,
+                            "task_budget_usd": 5,
+                            "paid_budget_period": "month",
+                            "paid_budget_warn_percent": [50, 80, 95],
+                        }),
+                        Path::new("config.json"),
+                    )
+                    .unwrap();
+                assert_eq!(config.paid_budget().period_cap_micros, Some(100_000_000));
+                config.apply_env().unwrap();
+                assert_eq!(config.paid_budget().period_cap_micros, Some(50_000));
+                assert_eq!(config.paid_budget().task_cap_micros, Some(1));
+                assert_eq!(config.paid_budget().warn_percent, [60, 90]);
+            },
+        );
+    }
 
     #[test]
     fn budget_config_from_file() {

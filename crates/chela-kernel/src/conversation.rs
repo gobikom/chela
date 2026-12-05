@@ -298,6 +298,14 @@ pub trait ApiClient {
 
     /// chela#1239: deadline for the next attempt's response headers. `None` clears it. Forward this.
     fn set_attempt_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
+
+    /// Optional per-wire-send budget guard. Transport wrappers forward it only
+    /// to the active client and clear it when the attempt ends.
+    fn set_send_guard(
+        &mut self,
+        _guard: Option<std::sync::Arc<dyn chela_context::paid_budget::SendGuard>>,
+    ) {
+    }
 }
 
 impl ApiClient for Box<dyn ApiClient> {
@@ -407,6 +415,13 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
         (**self).set_attempt_deadline(deadline);
+    }
+
+    fn set_send_guard(
+        &mut self,
+        guard: Option<std::sync::Arc<dyn chela_context::paid_budget::SendGuard>>,
+    ) {
+        (**self).set_send_guard(guard);
     }
 }
 

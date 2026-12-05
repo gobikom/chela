@@ -240,7 +240,7 @@ pub fn call_cost_usd(
 }
 
 /// The rates [`call_cost_usd`] applies to this one call.
-fn call_pricing(
+pub(crate) fn call_pricing(
     usage: TokenUsage,
     model: &str,
     table: Option<&ModelTable>,

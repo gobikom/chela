@@ -172,6 +172,38 @@ pub enum ProviderAuth {
     },
 }
 
+/// `Grok` is the subscription route at present. An xAI API key on an xAI
+/// transport is paid; the subscription constructor never uses `ApiKey`.
+pub fn is_paid_api(kind: ProviderKind, auth: &ProviderAuth) -> bool {
+    matches!(
+        kind,
+        ProviderKind::Anthropic | ProviderKind::OpenAI | ProviderKind::Grok
+    ) && matches!(
+        auth,
+        ProviderAuth::ApiKey(_) | ProviderAuth::ApiKeyAndBearer { .. }
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn paid_routes_require_api_key_auth() {
+    let key = ProviderAuth::ApiKey(Credential::new("fixture"));
+    for provider in [
+        ProviderKind::Anthropic,
+        ProviderKind::OpenAI,
+        ProviderKind::Grok,
+    ] {
+        assert!(is_paid_api(provider, &key));
+        assert!(!is_paid_api(provider, &ProviderAuth::None));
+    }
+    assert!(!is_paid_api(
+        ProviderKind::Anthropic,
+        &ProviderAuth::BearerToken(Credential::new("fixture"))
+    ));
+    assert!(!is_paid_api(ProviderKind::ChatGptCodex, &key));
+    assert!(!is_paid_api(ProviderKind::GLM, &key));
+}
+
 /// Resolve auth for a specific provider from environment variables.
 ///
 /// Each provider reads its own env vars — `gpt-*` reads `OPENAI_API_KEY`,
