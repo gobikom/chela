@@ -39,6 +39,8 @@ pub const AGENT_MIN_TIMEOUT_SECS: u64 = 1800;
 /// The events log is scanned once per this many polls (the file is read incrementally).
 const SCAN_EVERY: u32 = 10;
 const STDERR_TAIL: u64 = 2048;
+/// The parent reads at most this much of the child's events log for the fatal message.
+const EVENTS_TAIL: u64 = 64 * 1024;
 /// chela#912: the parent reads at most this much of the child's full final text.
 const FULL_TEXT_CAP: usize = 256 * 1024;
 const POLL: Duration = Duration::from_millis(25);
@@ -565,16 +567,13 @@ impl SubagentContext {
                 |code| format!("exited {code}"),
             );
             let tail = tail_of(&stderr_path);
-            let fatal = child_log
-                .as_deref()
-                .and_then(|path| fatal_error_message(Path::new(path)));
-            // Empty stderr used to report `child exited N: ` with nothing after it. A fatal
-            // error event is the child's own diagnostic; other event fields stay unread.
-            let detail = match fatal {
-                Some(message) if tail.is_empty() => message,
-                Some(message) => format!("{tail} (fatal: {message})"),
-                None => tail,
+            let fatal = match child_log.as_deref() {
+                Some(path) => fatal_error_message(Path::new(path)),
+                None => Ok(None),
             };
+            // Empty stderr used to report `child exited N: ` with nothing after it. A fatal
+            // error event is the child's own diagnostic; an unreadable events log is named.
+            let detail = exit_detail(&tail, fatal);
             return fail("error", format!("child {how}: {detail}"));
         }
         // chela#912 (review #897 R2): distinguish a read or parse failure from a
@@ -907,7 +906,7 @@ fn tail_of(path: &Path) -> String {
             std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(len - STDERR_TAIL))?;
         }
         let mut buf = Vec::new();
-        file.read_to_end(&mut buf)?;
+        file.take(STDERR_TAIL).read_to_end(&mut buf)?;
         Ok(buf)
     };
     match read() {
@@ -916,12 +915,39 @@ fn tail_of(path: &Path) -> String {
     }
 }
 
-/// The `message` of the last `"type":"error"` event with `"fatal":true` in the child's
-/// events file. Capped at 512 bytes on a char boundary. A read error, no such event, or
-/// a non-string message is `None`. No other field is returned.
-fn fatal_error_message(path: &Path) -> Option<String> {
+/// The `message` of the last `"type":"error"` event with `"fatal":true` in the last
+/// [`EVENTS_TAIL`] bytes of the child's events file. Capped at 512 bytes on a char
+/// boundary. `Ok(None)` is no fatal string message in that window. `Err` names an
+/// unreadable log. A later fatal whose `message` is not a string does not clear an
+/// earlier string message. No other field is returned.
+fn fatal_error_message(path: &Path) -> Result<Option<String>, String> {
     const CAP: usize = 512;
-    let text = std::fs::read_to_string(path).ok()?;
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        let seeked = len > EVENTS_TAIL;
+        if seeked {
+            std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(len - EVENTS_TAIL - 1))?;
+        }
+        let mut buf = Vec::new();
+        file.take(EVENTS_TAIL + u64::from(seeked))
+            .read_to_end(&mut buf)?;
+        // chela#1259: keep the first line only when the byte before the window is `\n`.
+        if seeked && buf.first() != Some(&b'\n') {
+            buf.drain(..usize::from(!buf.is_empty()));
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(i) => {
+                    buf.drain(..=i);
+                }
+                None => buf.clear(),
+            }
+        } else if seeked {
+            buf.drain(..1.min(buf.len()));
+        }
+        Ok(buf)
+    };
+    let buf = read().map_err(|e| format!("[events log unreadable: {e}]"))?;
+    let text = String::from_utf8_lossy(&buf);
     let mut message = None;
     for line in text.lines() {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -930,13 +956,12 @@ fn fatal_error_message(path: &Path) -> Option<String> {
         if value.get("type").and_then(|v| v.as_str()) == Some("error")
             && value.get("fatal").and_then(|v| v.as_bool()) == Some(true)
         {
-            message = value
-                .get("message")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
+            if let Some(msg) = value.get("message").and_then(|v| v.as_str()) {
+                message = Some(msg.to_string());
+            }
         }
     }
-    message.map(|text| {
+    Ok(message.map(|text| {
         if text.len() <= CAP {
             text
         } else {
@@ -946,7 +971,19 @@ fn fatal_error_message(path: &Path) -> Option<String> {
             }
             text[..end].to_string()
         }
-    })
+    }))
+}
+
+/// Detail after a non-zero child exit. `Ok(Some)` keeps today's wording; `Err` is
+/// the unreadable-log note, alone when stderr is empty.
+fn exit_detail(tail: &str, fatal: Result<Option<String>, String>) -> String {
+    match fatal {
+        Ok(Some(message)) if tail.is_empty() => message,
+        Ok(Some(message)) => format!("{tail} (fatal: {message})"),
+        Ok(None) => tail.to_string(),
+        Err(note) if tail.is_empty() => note,
+        Err(note) => format!("{tail} {note}"),
+    }
 }
 
 /// The child's events file, named `events-<agent>-<session>-<ts>-<pid>.jsonl`.
@@ -1360,10 +1397,12 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
-        assert!(fatal_error_message(&dir.join("missing.jsonl")).is_none());
+        let missing = fatal_error_message(&dir.join("missing.jsonl")).expect_err("missing");
+        assert!(missing.contains("events log unreadable"), "{missing}");
+        let dir_err = fatal_error_message(&dir).expect_err("directory");
         assert!(
-            fatal_error_message(&dir).is_none(),
-            "a directory is a read error"
+            dir_err.contains("events log unreadable"),
+            "a directory is a read error: {dir_err}"
         );
         let path = dir.join("events.jsonl");
         let mut long = "m".repeat(511);
@@ -1375,10 +1414,140 @@ mod tests {
             ),
         )
         .expect("write");
-        let got = fatal_error_message(&path).expect("fatal");
+        let got = fatal_error_message(&path).expect("read").expect("fatal");
         assert_eq!(got, "m".repeat(511));
         assert!(!got.contains('é') && !got.contains("skip"), "{got}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "chela-fatal-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        dir
+    }
+
+    /// chela#1173 (C1): a bad byte on another line does not hide the fatal message.
+    /// `read_to_string` would error and lose it.
+    #[test]
+    fn c1_invalid_utf8_on_another_line_keeps_the_fatal_message() {
+        let dir = scratch("c1");
+        let path = dir.join("events.jsonl");
+        let mut bytes = b"bad-\xff-line\n".to_vec();
+        bytes.extend_from_slice(br#"{"type":"error","fatal":true,"message":"kept"}"#);
+        bytes.push(b'\n');
+        std::fs::write(&path, bytes).expect("write");
+        assert_eq!(
+            fatal_error_message(&path).expect("read").as_deref(),
+            Some("kept")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1173 (C2): only the last [`EVENTS_TAIL`] bytes are read.
+    #[test]
+    fn c2_fatal_message_is_read_only_from_the_events_tail() {
+        let pad = b"{\"type\":\"message\",\"text\":\"pad\"}\n";
+        let mut body = Vec::new();
+        while (body.len() as u64) < EVENTS_TAIL + 16 * 1024 {
+            body.extend_from_slice(pad);
+        }
+        let dir = scratch("c2-end");
+        let path = dir.join("events.jsonl");
+        let mut at_end = body.clone();
+        at_end.extend_from_slice(br#"{"type":"error","fatal":true,"message":"at-end"}"#);
+        at_end.push(b'\n');
+        std::fs::write(&path, &at_end).expect("write");
+        assert!(path.metadata().expect("meta").len() > EVENTS_TAIL);
+        assert_eq!(
+            fatal_error_message(&path).expect("read").as_deref(),
+            Some("at-end")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = scratch("c2-start");
+        let path = dir.join("events.jsonl");
+        let mut at_start = br#"{"type":"error","fatal":true,"message":"at-start"}"#.to_vec();
+        at_start.push(b'\n');
+        at_start.extend_from_slice(&body);
+        std::fs::write(&path, &at_start).expect("write");
+        assert_eq!(fatal_error_message(&path).expect("read"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fatal_error_message_dev_zero_symlink_returns_none() {
+        let dir = scratch("devzero");
+        let path = dir.join("zero.jsonl");
+        std::os::unix::fs::symlink("/dev/zero", &path).expect("link");
+        assert_eq!(fatal_error_message(&path).expect("bounded"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fatal_line_starting_at_events_tail_is_kept() {
+        let line = "{\"type\":\"error\",\"fatal\":true,\"message\":\"boundary-hit\"}\n";
+        let mut body = b"\n".to_vec();
+        body.extend_from_slice(line.as_bytes());
+        body.resize(1 + EVENTS_TAIL as usize, b'x');
+        assert_eq!((body.len() as u64) - EVENTS_TAIL, 1);
+        let dir = scratch("boundary");
+        let path = dir.join("events.jsonl");
+        std::fs::write(&path, &body).expect("write");
+        assert_eq!(
+            fatal_error_message(&path).expect("read").as_deref(),
+            Some("boundary-hit")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1173 (C3): a later fatal with a non-string message keeps the earlier string.
+    #[test]
+    fn c3_non_string_fatal_message_keeps_the_earlier_string() {
+        let dir = scratch("c3");
+        let path = dir.join("events.jsonl");
+        std::fs::write(
+            &path,
+            "{\"type\":\"error\",\"fatal\":true,\"message\":\"first\"}\n\
+             {\"type\":\"error\",\"fatal\":true,\"message\":42}\n",
+        )
+        .expect("write");
+        assert_eq!(
+            fatal_error_message(&path).expect("read").as_deref(),
+            Some("first")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1173 (C4): a missing file or a directory is named, not a silent miss.
+    #[test]
+    fn c4_unreadable_events_log_is_named() {
+        let dir = scratch("c4");
+        let missing = fatal_error_message(&dir.join("missing.jsonl")).expect_err("missing");
+        assert!(missing.contains("events log unreadable"), "{missing}");
+        let as_dir = fatal_error_message(&dir).expect_err("directory");
+        assert!(as_dir.contains("events log unreadable"), "{as_dir}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1173 (C5): the four exit-detail arms.
+    #[test]
+    fn c5_exit_detail_composes_tail_and_fatal() {
+        let note = "[events log unreadable: boom]".to_string();
+        assert_eq!(exit_detail("", Err(note.clone())), note);
+        assert_eq!(
+            exit_detail("tail", Err(note.clone())),
+            format!("tail {note}")
+        );
+        assert_eq!(exit_detail("", Ok(Some("msg".to_string()))), "msg");
+        assert_eq!(exit_detail("tail", Ok(None)), "tail");
     }
 
     /// A fake child that writes its events log (`events-fake-s-0-<pid>.jsonl`) the way the real

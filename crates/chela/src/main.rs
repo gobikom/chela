@@ -39,7 +39,7 @@ use chela_policy::{
 use chela_providers::model_registry::{self, Lookup, Registry};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
-use chela_transport::text::TextRenderer;
+use chela_transport::text::{strip_tool_input, TextRenderer};
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 
 #[cfg(unix)]
@@ -2958,7 +2958,7 @@ impl TurnObserver for TextObserver {
     fn on_tool_call(&mut self, id: &str, name: &str, input: &str) {
         self.tool_starts
             .insert(id.to_string(), std::time::Instant::now());
-        let shown = redact_tool_input(&self.redactor, input);
+        let shown = redact_tool_input(&self.redactor, &strip_tool_input(input));
         lock_renderer(&self.renderer).render_tool_call(&label_safe(&self.redactor, name), &shown);
     }
     fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
@@ -9658,6 +9658,81 @@ mod tests {
             "{lines:?}"
         );
         assert!(!lines.contains(&ghp), "{lines:?}");
+    }
+
+    /// chela#1140 (A2): a bash command carrying ESC and a `ghp_` token renders neither.
+    #[test]
+    fn a2_text_observer_tool_call_strips_esc_and_redacts_ghp() {
+        let renderer = std::sync::Arc::new(std::sync::Mutex::new(
+            chela_transport::text::TextRenderer::new(),
+        ));
+        renderer.lock().unwrap().record_lines();
+        let mut obs = super::TextObserver {
+            renderer: renderer.clone(),
+            tool_starts: std::collections::HashMap::new(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+        };
+        use chela_kernel::TurnObserver;
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        obs.on_tool_call(
+            "1",
+            "bash",
+            &format!(r#"{{"command":"curl -H \u001b[2J {ghp}"}}"#),
+        );
+        let lines = renderer.lock().unwrap().recorded_lines().join("\n");
+        assert!(!lines.contains('\u{1b}'), "{lines:?}");
+        assert!(!lines.contains("ghp"), "{lines:?}");
+    }
+
+    fn recorded_bash_call(
+        redactor: chela_context::redactor::SecretRedactor,
+        input: &str,
+    ) -> String {
+        let renderer = std::sync::Arc::new(std::sync::Mutex::new(
+            chela_transport::text::TextRenderer::new(),
+        ));
+        renderer.lock().unwrap().record_lines();
+        let mut obs = super::TextObserver {
+            renderer: renderer.clone(),
+            tool_starts: std::collections::HashMap::new(),
+            redactor,
+        };
+        chela_kernel::TurnObserver::on_tool_call(&mut obs, "1", "bash", input);
+        let guard = renderer.lock().unwrap();
+        guard.recorded_lines().join("\n")
+    }
+
+    fn empty_redactor() -> chela_context::redactor::SecretRedactor {
+        chela_context::redactor::SecretRedactor::new(&Default::default())
+    }
+
+    #[test]
+    fn a2_ghp_split_by_zwsp_is_not_on_the_tool_line() {
+        let token = format!("ghp_{}", "K".repeat(36));
+        let (a, b) = token.split_at(20);
+        let sep = '\u{200b}';
+        let input = format!(r#"{{"description":"{a}{sep}{b}"}}"#);
+        let lines = recorded_bash_call(empty_redactor(), &input);
+        assert!(!lines.is_empty() && !lines.contains(&token), "{lines:?}");
+    }
+
+    #[test]
+    fn a2_ghp_split_by_json_esc_is_not_on_the_tool_line() {
+        let token = format!("ghp_{}", "K".repeat(20));
+        let (a, b) = token.split_at(14);
+        let input = format!(r#"{{"command":"{a}\u001b{b}"}}"#);
+        let lines = recorded_bash_call(empty_redactor(), &input);
+        assert!(!lines.is_empty() && !lines.contains(&token), "{lines:?}");
+    }
+
+    #[test]
+    fn a2_known_value_split_by_bidi_is_not_on_the_tool_line() {
+        let known = "QAKnownSyntheticValue917234567";
+        let (a, b) = known.split_at(12);
+        let sep = '\u{202E}';
+        let input = format!(r#"{{"description":"{a}{sep}{b}"}}"#);
+        let lines = recorded_bash_call(redactor_of(&[("K", known)]), &input);
+        assert!(!lines.is_empty() && !lines.contains(known), "{lines:?}");
     }
 
     /// chela#651 P1b: `--approval-channel` needs a framed, authenticated session and

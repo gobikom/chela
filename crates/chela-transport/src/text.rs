@@ -318,6 +318,9 @@ impl TextRenderer {
         } else {
             summarize_tool_input(input)
         };
+        // chela#1140: the summary is model-controlled; strip controls/bidi before the cut,
+        // keeping today's first-line behaviour.
+        let summary = sanitize_one_line(summary.lines().next().unwrap_or(""));
         let prefix = format!("├─ {name}: ");
         let body = self.truncate(&summary, display_width(&prefix)).into_owned();
         // chela#517 B4: an identical repeat is counted, not rendered (see flush_repeated_tool).
@@ -1687,6 +1690,42 @@ pub fn sanitize_one_line(text: &str) -> String {
         }
     }
     out
+}
+
+/// chela#1259: controls (except newlines/tabs) and bidi/Cf. Newlines stay for the first-line cut.
+fn strip_hidden(text: &str) -> String {
+    sanitize_line(text)
+        .chars()
+        .filter(|c| !is_bidi_or_invisible(*c))
+        .collect()
+}
+
+/// chela#1259: JSON strings through [`strip_hidden`] before redaction; non-JSON stripped as text.
+#[must_use]
+pub fn strip_tool_input(input: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(input) else {
+        return strip_hidden(input);
+    };
+    let stripped = strip_json_strings(&value);
+    if stripped == value {
+        input.to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn strip_json_strings(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => Value::String(strip_hidden(s)),
+        Value::Array(items) => Value::Array(items.iter().map(strip_json_strings).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (strip_hidden(k), strip_json_strings(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// chela#1075 (N8): length of an emoji tag sequence body at the start of `rest` — the tag
@@ -3216,6 +3255,30 @@ second line",
             renderer.last_bash_filename.is_none(),
             "filename consumed by render_tool_result"
         );
+    }
+
+    /// chela#1140 (A1): the `├─ bash:` line drops ESC, BEL and bidi from a description
+    /// and from a command summary. The CSI payload `[2J` stays, so `abcd` reads `a[2Jbcd`.
+    #[test]
+    fn a1_tool_call_summary_strips_controls_and_bidi() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.record_lines();
+        renderer.render_tool_call(
+            "bash",
+            r#"{"command":"ls","description":"a\u001b[2Jb\u202Ec\u0007d"}"#,
+        );
+        renderer.render_tool_call("bash", r#"{"command":"echo \u001b]0;x\u0007 hi"}"#);
+        let lines = renderer.recorded_lines();
+        assert!(!lines.is_empty(), "both calls render");
+        for line in lines {
+            assert!(
+                !line.contains('\u{1b}') && !line.contains('\u{202E}') && !line.contains('\u{7}'),
+                "{line:?}"
+            );
+        }
+        let joined = lines.join("\n");
+        assert!(joined.contains("a[2Jbcd"), "{joined:?}");
+        assert!(joined.contains("echo ]0;x hi"), "{joined:?}");
     }
 
     // --- chela#533 B14: batch summary for consecutive same-tool calls -

@@ -1511,15 +1511,16 @@ fn s2_stop_while_idle_only_hints_and_keeps_the_repl_alive() {
     let (url, received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
     let mut session = PlainSession::start("s2", &url, false);
     session.send_line("/stop");
-    std::thread::sleep(Duration::from_millis(500));
+    // The hint proves the line was processed. A turn that would have started has
+    // already sent its request by then, so the count needs no fixed settle.
+    assert!(
+        session.stderr_contains("Ctrl-C again to exit", Duration::from_secs(10)),
+        "idle /stop must print the idle hint"
+    );
     assert_eq!(
         request_count(&received),
         0,
         "idle /stop must not start a turn"
-    );
-    assert!(
-        session.stderr_contains("Ctrl-C again to exit", Duration::from_secs(2)),
-        "idle /stop must print the idle hint"
     );
     std::thread::sleep(Duration::from_millis(300));
     assert!(
