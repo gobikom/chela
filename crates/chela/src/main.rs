@@ -3197,7 +3197,7 @@ fn policy_base_chain(
     profile: Option<&str>,
     config_tier: chela_policy::TierPolicy,
     selected: Box<dyn PolicyEngine>,
-    approval_default: bool,
+    approval_default: Option<std::collections::HashMap<String, chela_policy::ToolTier>>,
 ) -> PolicyChain {
     let mut chain = PolicyChain::new().push(GitSafetyPolicy).push(BudgetPolicy);
     if let Some(profile_name) = profile {
@@ -3211,16 +3211,13 @@ fn policy_base_chain(
     if !config_tier.is_empty() {
         chain = chain.push(config_tier);
     }
-    // chela#1192 K3: with a human on the approval channel and no operator tier for any
-    // command tool, command tools default to `require_approval`. Pushed BEFORE `selected`
-    // and never replacing it: a later terminal deny (headless L1/L2, chela#24) still wins
-    // over this Ask, so no non-tier deny is ever turned into an approval.
-    if approval_default {
+    // chela#1192 K3: with a human on the approval channel and no operator tier for bash,
+    // command tools default to `require_approval`. Pushed BEFORE `selected` and never
+    // replacing it: a later terminal deny (headless L1/L2, chela#24) still wins over this
+    // Ask, so no non-tier deny is ever turned into an approval.
+    if let Some(tiers) = approval_default {
         chain = chain.push(chela_policy::TierPolicy::new(
-            chela_policy::COMMAND_TOOLS
-                .iter()
-                .map(|tool| ((*tool).to_string(), chela_policy::ToolTier::RequireApproval))
-                .collect(),
+            tiers,
             chela_policy::ToolTier::AutoAllow,
         ));
     }
@@ -3228,38 +3225,66 @@ fn policy_base_chain(
 }
 
 /// chela#1192 K3: the one-time startup notice for the case a human CANNOT approve bash —
-/// headless policy with credentials on disk and no active confinement denies bash
-/// terminally (chela#24), so the default `require_approval` tier never gets to ask.
-/// Says how to make bash approvable instead of leaving a UI to wonder where its card went.
+/// headless policy with credentials (on disk or in the environment) and no active
+/// confinement denies bash terminally (chela#24), so the default `require_approval` tier
+/// never gets to ask. Says how to make bash approvable instead of leaving a UI to wonder
+/// where its card went. When `--sandbox` was already passed, names that instead of telling
+/// the operator to pass it again. `sandbox_note` is the confinement warning, when one exists.
 fn bash_unavailable_notice(
     approval_channel: bool,
     policy_choice: PolicyChoice,
     ctx: &PolicyContext,
+    sandbox_requested: bool,
+    sandbox_note: Option<&str>,
 ) -> Option<String> {
     (approval_channel
         && policy_choice == PolicyChoice::Headless
         && ctx.has_credentials
         && !ctx.confinement_active)
         .then(|| {
-            "credentials are on disk and confinement is off: bash is denied for this run \
-             (chela#24) and cannot be approved. Start with --sandbox <preset> to make bash \
-             approvable."
-                .to_string()
+            let remedy = if sandbox_requested {
+                match sandbox_note.filter(|note| !note.is_empty()) {
+                    Some(note) => {
+                        format!("--sandbox was requested but confinement is not active: {note}")
+                    }
+                    None => "--sandbox was requested but confinement is not active".to_string(),
+                }
+            } else {
+                "Start with --sandbox <preset> to make bash approvable".to_string()
+            };
+            format!(
+                "credentials are available (on disk or in the environment) and confinement is \
+                 off: bash is denied for this run (chela#24) and cannot be approved. {remedy}."
+            )
         })
 }
 
-/// chela#1192 K3: whether `--approval-channel` runs get the default `require_approval`
-/// tier for command tools — only when the operator's `tool_tiers` names none of them
-/// (an explicit `auto_allow`/`forbidden`/`require_approval` on `bash` or `monitor_start`
-/// always wins).
+/// chela#1197: default `require_approval` for command tools under `--approval-channel`,
+/// unless `tool_tiers` names `bash`. [`chela_policy::TierPolicy`] resolves an explicit key
+/// first, then aliases a command tool to `bash`, never `bash` to `monitor_start`. A
+/// `monitor_start`-only key must not turn off asking for bash. An explicit key on another
+/// command tool is `auto_allow` in this layer so the earlier config tier still decides it
+/// (an `Ask` here would outrank that `Allow`).
 fn approval_default_for_commands(
     approval_channel: bool,
     tool_tiers: &std::collections::HashMap<String, chela_policy::ToolTier>,
-) -> bool {
-    approval_channel
-        && !tool_tiers
-            .keys()
-            .any(|tool| chela_policy::is_command_tool(tool))
+) -> Option<std::collections::HashMap<String, chela_policy::ToolTier>> {
+    if !approval_channel || tool_tiers.contains_key("bash") {
+        return None;
+    }
+    Some(
+        chela_policy::COMMAND_TOOLS
+            .iter()
+            .map(|tool| {
+                let tier = if *tool != "bash" && tool_tiers.contains_key(*tool) {
+                    chela_policy::ToolTier::AutoAllow
+                } else {
+                    chela_policy::ToolTier::RequireApproval
+                };
+                ((*tool).to_string(), tier)
+            })
+            .collect(),
+    )
 }
 
 /// chela#858: decide which executor carries the MCP registry and whether an
@@ -4187,12 +4212,20 @@ fn build_runtime_with_emitter(
         &sandbox_status,
     );
     policy_context.confinement_active = confinement_active;
+    let sandbox_note = match &warning {
+        Some(Event::Error { message, .. }) => Some(message.clone()),
+        _ => None,
+    };
     if let Some(warning) = warning {
         emitter.emit_lossy(&warning);
     }
-    if let Some(message) =
-        bash_unavailable_notice(options.approval_channel, policy_choice, &policy_context)
-    {
+    if let Some(message) = bash_unavailable_notice(
+        options.approval_channel,
+        policy_choice,
+        &policy_context,
+        options.sandbox_preset.is_some(),
+        sandbox_note.as_deref(),
+    ) {
         emitter.emit_lossy(&Event::Error {
             code: "bash_unavailable".to_string(),
             fatal: false,
@@ -8067,7 +8100,7 @@ mod tests {
             Some("plan"),
             empty_config_tier,
             Box::new(AllowAllPolicy),
-            false,
+            None,
         );
         let decision = chain.check("bash", &serde_json::json!({"command": "true"}), None);
         assert!(
@@ -8079,7 +8112,7 @@ mod tests {
             chela_policy::ToolTier::AutoAllow,
         );
         let chain =
-            super::policy_base_chain(None, empty_config_tier, Box::new(AllowAllPolicy), false);
+            super::policy_base_chain(None, empty_config_tier, Box::new(AllowAllPolicy), None);
         assert!(matches!(
             chain.check("bash", &serde_json::json!({"command": "true"}), None),
             chela_policy::PolicyDecision::Allow
@@ -8203,7 +8236,7 @@ mod tests {
         fn unrelated_tier_config_keeps_default() {
             // B7: the default is keyed on command-tool keys, not on "config empty".
             let cfg = tiers(&[("write_file", ToolTier::RequireApproval)]);
-            assert!(approval_default_for_commands(true, &cfg));
+            assert!(approval_default_for_commands(true, &cfg).is_some());
             let c = chain(None, &cfg, Box::new(HeadlessPolicy), true);
             let got = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
             assert!(asks(&got), "{got:?}");
@@ -8219,11 +8252,40 @@ mod tests {
                 Some(&ctx(false, false)),
             );
             assert!(asks(&got), "{got:?}");
+            // chela#1197: a monitor_start key does not resolve bash, so bash still asks.
             let cfg = tiers(&[("monitor_start", ToolTier::AutoAllow)]);
             assert!(
-                !approval_default_for_commands(true, &cfg),
-                "an operator tier on any command tool suppresses the default"
+                approval_default_for_commands(true, &cfg).is_some(),
+                "a monitor_start tier does not resolve bash"
             );
+        }
+
+        #[test]
+        fn monitor_start_forbidden_still_asks_for_bash() {
+            let cfg = tiers(&[("monitor_start", ToolTier::Forbidden)]);
+            let c = chain(None, &cfg, Box::new(HeadlessPolicy), true);
+            let bash = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
+            assert!(asks(&bash), "{bash:?}");
+            let mon = c.check_with_approval(
+                "monitor_start",
+                &json!({"command": "tail -f x"}),
+                Some(&ctx(false, false)),
+            );
+            assert!(is_headless_deny(&mon, "tier.forbidden"), "{mon:?}");
+        }
+
+        #[test]
+        fn monitor_start_auto_allow_still_asks_for_bash() {
+            let cfg = tiers(&[("monitor_start", ToolTier::AutoAllow)]);
+            let c = chain(None, &cfg, Box::new(HeadlessPolicy), true);
+            let bash = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
+            assert!(asks(&bash), "{bash:?}");
+            let mon = c.check_with_approval(
+                "monitor_start",
+                &json!({"command": "tail -f x"}),
+                Some(&ctx(false, false)),
+            );
+            assert_eq!(mon, Approval::Decided(PolicyDecision::Allow), "{mon:?}");
         }
 
         #[test]
@@ -8344,29 +8406,74 @@ mod tests {
 
         #[test]
         fn default_is_off_without_the_channel() {
-            assert!(!approval_default_for_commands(false, &HashMap::new()));
-            assert!(approval_default_for_commands(true, &HashMap::new()));
+            assert!(approval_default_for_commands(false, &HashMap::new()).is_none());
+            assert!(approval_default_for_commands(true, &HashMap::new()).is_some());
         }
 
         #[test]
         fn startup_warns_bash_unavailable_under_approval_channel() {
-            let msg = bash_unavailable_notice(true, PolicyChoice::Headless, &ctx(true, false))
-                .expect("notice");
-            assert!(msg.contains("--sandbox"), "{msg}");
+            let msg = bash_unavailable_notice(
+                true,
+                PolicyChoice::Headless,
+                &ctx(true, false),
+                false,
+                None,
+            )
+            .expect("notice");
+            assert!(msg.contains("Start with --sandbox"), "{msg}");
+            assert!(msg.contains("on disk or in the environment"), "{msg}");
             assert!(msg.contains("chela#24"), "{msg}");
+        }
+
+        #[test]
+        fn notice_omits_start_with_sandbox_when_sandbox_was_requested() {
+            let msg = bash_unavailable_notice(
+                true,
+                PolicyChoice::Headless,
+                &ctx(true, false),
+                true,
+                Some("namespace probe failed"),
+            )
+            .expect("notice");
+            assert!(!msg.contains("Start with --sandbox"), "{msg}");
+            assert!(msg.contains("was requested"), "{msg}");
+            assert!(msg.contains("namespace probe failed"), "{msg}");
+            let plain = bash_unavailable_notice(
+                true,
+                PolicyChoice::Headless,
+                &ctx(true, false),
+                false,
+                None,
+            )
+            .expect("notice");
+            assert!(plain.contains("Start with --sandbox"), "{plain}");
         }
 
         #[test]
         fn no_notice_without_channel_or_when_bash_is_askable() {
             let c = ctx(true, false);
-            assert!(bash_unavailable_notice(false, PolicyChoice::Headless, &c).is_none());
             assert!(
-                bash_unavailable_notice(true, PolicyChoice::Headless, &ctx(true, true)).is_none()
+                bash_unavailable_notice(false, PolicyChoice::Headless, &c, false, None).is_none()
             );
+            assert!(bash_unavailable_notice(
+                true,
+                PolicyChoice::Headless,
+                &ctx(true, true),
+                false,
+                None
+            )
+            .is_none());
+            assert!(bash_unavailable_notice(
+                true,
+                PolicyChoice::Headless,
+                &ctx(false, false),
+                false,
+                None
+            )
+            .is_none());
             assert!(
-                bash_unavailable_notice(true, PolicyChoice::Headless, &ctx(false, false)).is_none()
+                bash_unavailable_notice(true, PolicyChoice::AllowAll, &c, false, None).is_none()
             );
-            assert!(bash_unavailable_notice(true, PolicyChoice::AllowAll, &c).is_none());
         }
     }
 
@@ -9733,6 +9840,22 @@ mod tests {
         let input = format!(r#"{{"description":"{a}{sep}{b}"}}"#);
         let lines = recorded_bash_call(redactor_of(&[("K", known)]), &input);
         assert!(!lines.is_empty() && !lines.contains(known), "{lines:?}");
+    }
+
+    /// chela#1259: tab, CR and U+2028 split a `ghp_` token the way a bidi mark does.
+    /// `strip_hidden` removes them before redaction, so the `├─` line does not show it.
+    #[test]
+    fn a2_ghp_split_by_tab_cr_or_line_separator_is_not_on_the_tool_line() {
+        let token = format!("ghp_{}", "K".repeat(36));
+        let (a, b) = token.split_at(20);
+        for sep in ['\t', '\r', '\u{2028}'] {
+            let input = format!(r#"{{"description":"{a}{sep}{b}"}}"#);
+            let lines = recorded_bash_call(empty_redactor(), &input);
+            assert!(
+                !lines.is_empty() && !lines.contains("ghp_"),
+                "{sep:?} {lines:?}"
+            );
+        }
     }
 
     /// chela#651 P1b: `--approval-channel` needs a framed, authenticated session and

@@ -1651,6 +1651,14 @@ fn compact_notice_line(code: &str, reason: Option<&str>) -> (&'static str, Strin
     }
 }
 
+/// Tab, CR, U+2028 and U+2029. [`strip_hidden`] removes these so a split token
+/// rejoins before redaction. [`sanitize_one_line`] folds them, and newlines, to a
+/// space. A complete RGI subdivision flag is the other difference: sanitize keeps
+/// one, strip drops its tag characters with the rest of Cf.
+fn is_token_separator(c: char) -> bool {
+    matches!(c, '\t' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
 /// Strips control characters (ANSI escapes, bell, null, ...) except
 /// \n / \r / \t — same semantics as the old char-by-char filter.
 fn sanitize_line(line: &str) -> String {
@@ -1675,7 +1683,7 @@ pub fn sanitize_one_line(text: &str) -> String {
         let c = chars[i];
         i += 1;
         match c {
-            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            c if c == '\n' || is_token_separator(c) => out.push(' '),
             // chela#1075 (N8): a subdivision-flag emoji tag sequence is kept whole; any other
             // tag character is dropped below, as it can smuggle hidden ASCII.
             '\u{1F3F4}' => {
@@ -1692,11 +1700,12 @@ pub fn sanitize_one_line(text: &str) -> String {
     out
 }
 
-/// chela#1259: controls (except newlines/tabs) and bidi/Cf. Newlines stay for the first-line cut.
+/// chela#1259: controls (except newlines), [`is_token_separator`] and bidi/Cf.
+/// Newlines stay for the first-line cut. Separators are removed, not folded.
 fn strip_hidden(text: &str) -> String {
     sanitize_line(text)
         .chars()
-        .filter(|c| !is_bidi_or_invisible(*c))
+        .filter(|c| !is_token_separator(*c) && !is_bidi_or_invisible(*c))
         .collect()
 }
 

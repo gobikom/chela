@@ -44,6 +44,8 @@ const EVENTS_TAIL: u64 = 64 * 1024;
 /// chela#912: the parent reads at most this much of the child's full final text.
 const FULL_TEXT_CAP: usize = 256 * 1024;
 const POLL: Duration = Duration::from_millis(25);
+/// Bound on reaping a killed leader. An unbounded `wait` hangs the turn when SIGKILL misses.
+const REAP_GRACE: Duration = Duration::from_millis(500);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Lifecycle notes the binary turns into `subagent_start` / `subagent_end` events
@@ -509,12 +511,11 @@ impl SubagentContext {
         // chela#1010: refused once shutdown has begun — the registration killed the
         // group; reap the leader and fail the call.
         let group = TrackedGroup::new(pid).map_err(|refused| {
-            let _ = child.kill();
-            let _ = child.wait();
+            let note = kill_and_reap(&mut child);
             end("error", None, None);
-            ToolError::new(format!(
-                "cannot start {}: {refused}",
-                self.chela_bin.display()
+            ToolError::new(with_note(
+                format!("cannot start {}: {refused}", self.chela_bin.display()),
+                note,
             ))
         })?;
         let cap = effective_caller_cap(
@@ -544,19 +545,27 @@ impl SubagentContext {
         };
         let exit = match outcome {
             Wait::Exited(exit) => exit,
-            Wait::Stalled => {
+            Wait::Stalled(note) => {
                 return fail(
                     "timeout",
-                    format!("stalled: no progress for {}s", self.stall.as_secs()),
+                    with_note(
+                        format!("stalled: no progress for {}s", self.stall.as_secs()),
+                        note,
+                    ),
                 )
             }
-            Wait::CapReached(cap) => {
+            Wait::CapReached(cap, note) => {
                 return fail(
                     "timeout",
-                    format!("timed out after {}s (caller cap)", cap.as_secs()),
+                    with_note(
+                        format!("timed out after {}s (caller cap)", cap.as_secs()),
+                        note,
+                    ),
                 )
             }
-            Wait::Cancelled => return fail("interrupted", "interrupted".to_string()),
+            Wait::Cancelled(note) => {
+                return fail("interrupted", with_note("interrupted".to_string(), note))
+            }
             Wait::Failed(e) => {
                 return fail("error", format!("waiting for the subagent failed: {e}"))
             }
@@ -696,12 +705,12 @@ impl SubagentContext {
             let capped = cap.filter(|c| began.elapsed() >= *c);
             let stalled = last_progress.elapsed() >= self.stall;
             if cancelled || capped.is_some() || stalled {
-                terminate(child, pgid);
+                let note = terminate(child, pgid);
                 drop(group);
                 return match capped {
-                    _ if cancelled => Wait::Cancelled,
-                    Some(c) => Wait::CapReached(c),
-                    None => Wait::Stalled,
+                    _ if cancelled => Wait::Cancelled(note),
+                    Some(c) => Wait::CapReached(c, note),
+                    None => Wait::Stalled(note),
                 };
             }
             std::thread::sleep(POLL);
@@ -711,9 +720,9 @@ impl SubagentContext {
 
 enum Wait {
     Exited(std::process::ExitStatus),
-    Stalled,
-    CapReached(Duration),
-    Cancelled,
+    Stalled(Option<String>),
+    CapReached(Duration, Option<String>),
+    Cancelled(Option<String>),
     Failed(String),
 }
 
@@ -721,13 +730,24 @@ enum Wait {
 /// group, so nothing else would signal it. On Linux the kernel does it: SIGKILL to the
 /// child when the parent thread that spawned it exits. That thread is the tool-executor
 /// thread, which lives as long as the blocking call.
+/// chela#1234: a negative `prctl` must fail the spawn. Ignoring it starts a child that
+/// can outlive its parent.
+#[cfg(target_os = "linux")]
+fn pdeathsig_result(rc: libc::c_int) -> std::io::Result<()> {
+    if rc < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn die_with_parent(cmd: &mut Command) -> Result<(), ToolError> {
     // SAFETY: only async-signal-safe calls (prctl, getppid, _exit) between fork and exec.
     unsafe {
         let parent = libc::getpid();
         cmd.pre_exec(move || {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            pdeathsig_result(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL))?;
             // The parent may have died before prctl took effect.
             if libc::getppid() != parent {
                 libc::_exit(1);
@@ -845,31 +865,121 @@ fn exit_signal(exit: &std::process::ExitStatus) -> i32 {
     }
 }
 
-/// chela#1178 T4: no group exists off unix (`run_parsed_if` refuses before the spawn), so
-/// the only thing to do is not leave the child running.
-#[cfg(not(unix))]
-fn terminate(child: &mut Child, _pgid: i32) {
-    let _ = child.kill();
-    let _ = child.wait();
+/// `try_wait` without a real [`Child`], so a test can prove the reap deadline.
+trait PollWait {
+    fn poll_exit(&mut self) -> std::io::Result<bool>;
 }
 
-/// SIGTERM the group, [`TERM_GRACE`] for it to exit, then SIGKILL, then reap.
-#[cfg(unix)]
-fn terminate(child: &mut Child, pgid: i32) {
-    // SAFETY: kill(2) on a group this process created with process_group(0).
-    unsafe { libc::kill(-pgid, libc::SIGTERM) };
-    let deadline = Instant::now() + TERM_GRACE;
-    while Instant::now() < deadline {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            // SAFETY: as above; sweeps any grandchild left in the group.
-            unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            return;
+impl PollWait for Child {
+    fn poll_exit(&mut self) -> std::io::Result<bool> {
+        Ok(self.try_wait()?.is_some())
+    }
+}
+
+fn reap_bounded(child: &mut impl PollWait, grace: Duration) -> std::io::Result<bool> {
+    let deadline = Instant::now() + grace;
+    loop {
+        if child.poll_exit()? {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
         }
         std::thread::sleep(POLL);
     }
-    // SAFETY: as above.
-    unsafe { libc::kill(-pgid, libc::SIGKILL) };
-    let _ = child.wait();
+}
+
+fn terminate_note(reaped: bool, mut errors: Vec<String>) -> Option<String> {
+    if !reaped {
+        errors.push("not reaped".to_string());
+    }
+    (!errors.is_empty()).then(|| errors.join("; "))
+}
+
+fn with_note(message: String, note: Option<String>) -> String {
+    match note {
+        Some(note) => format!("{message} ({note})"),
+        None => message,
+    }
+}
+
+/// SIGKILL the leader and reap it within [`REAP_GRACE`]. `None` when that worked.
+fn kill_and_reap(child: &mut Child) -> Option<String> {
+    let mut errors = Vec::new();
+    if let Some(error) = child.kill().err() {
+        errors.push(format!("kill failed: {error}"));
+    }
+    match reap_bounded(child, REAP_GRACE) {
+        Ok(reaped) => terminate_note(reaped, errors),
+        Err(error) => {
+            errors.push(format!("wait failed: {error}"));
+            terminate_note(false, errors)
+        }
+    }
+}
+
+/// `None` when the signal landed or the group is already gone (ESRCH).
+#[cfg(unix)]
+fn signal_group(pgid: i32, sig: libc::c_int) -> Option<String> {
+    // SAFETY: kill(2) on a group this process created. ESRCH means the group is gone.
+    let rc = unsafe { libc::kill(-pgid, sig) };
+    if rc == 0 {
+        return None;
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        None
+    } else {
+        Some(format!("kill({sig}) failed: {error}"))
+    }
+}
+
+/// Signal 0. A recycled pgid must not receive SIGKILL (chela#1234).
+#[cfg(unix)]
+fn group_alive(pgid: i32) -> bool {
+    // SAFETY: signal 0 probes the group this process created; ESRCH means it is gone.
+    unsafe { libc::kill(-pgid, 0) == 0 }
+}
+
+/// chela#1178 T4: no group exists off unix (`run_parsed_if` refuses before the spawn), so
+/// the only thing to do is not leave the child running. The reap is still bounded.
+#[cfg(not(unix))]
+fn terminate(child: &mut Child, _pgid: i32) -> Option<String> {
+    kill_and_reap(child)
+}
+
+/// SIGTERM the group, [`TERM_GRACE`] for it to exit, then SIGKILL only if the group is
+/// still alive, then a bounded reap. The note names a kill error or a leader still running.
+#[cfg(unix)]
+fn terminate(child: &mut Child, pgid: i32) -> Option<String> {
+    let mut errors = Vec::new();
+    if let Some(error) = signal_group(pgid, libc::SIGTERM) {
+        errors.push(error);
+    }
+    let deadline = Instant::now() + TERM_GRACE;
+    let mut reaped = false;
+    while Instant::now() < deadline && !reaped {
+        match child.try_wait() {
+            Ok(Some(_)) => reaped = true,
+            Ok(None) => std::thread::sleep(POLL),
+            Err(error) => {
+                errors.push(format!("wait failed: {error}"));
+                break;
+            }
+        }
+    }
+    if group_alive(pgid) {
+        if let Some(error) = signal_group(pgid, libc::SIGKILL) {
+            errors.push(error);
+        }
+    }
+    if !reaped {
+        match reap_bounded(child, REAP_GRACE) {
+            Ok(done) => reaped = done,
+            Err(error) => errors.push(format!("wait failed: {error}")),
+        }
+    }
+    terminate_note(reaped, errors)
 }
 
 #[cfg(test)]
@@ -917,36 +1027,24 @@ fn tail_of(path: &Path) -> String {
 
 /// The `message` of the last `"type":"error"` event with `"fatal":true` in the last
 /// [`EVENTS_TAIL`] bytes of the child's events file. Capped at 512 bytes on a char
-/// boundary. `Ok(None)` is no fatal string message in that window. `Err` names an
-/// unreadable log. A later fatal whose `message` is not a string does not clear an
-/// earlier string message. No other field is returned.
+/// boundary. `Ok(None)` is no fatal string message in that window. A single fatal line
+/// that does not fit is `Ok(Some("<fatal event truncated: line exceeds N bytes>"))`.
+/// `Err` names an unreadable log. A later fatal whose `message` is not a string does
+/// not clear an earlier string message. No other field is returned.
 fn fatal_error_message(path: &Path) -> Result<Option<String>, String> {
     const CAP: usize = 512;
-    let read = || -> std::io::Result<Vec<u8>> {
-        let mut file = std::fs::File::open(path)?;
-        let len = file.metadata()?.len();
-        let seeked = len > EVENTS_TAIL;
-        if seeked {
-            std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(len - EVENTS_TAIL - 1))?;
+    let (mut buf, seeked, len) =
+        read_events_tail(path).map_err(|e| format!("[events log unreadable: {e}]"))?;
+    if drop_unaligned_prefix(&mut buf, seeked) {
+        let fatal = fatal_mark_near(path, len, &buf)
+            .map_err(|e| format!("[events log unreadable: {e}]"))?;
+        if fatal {
+            return Ok(Some(format!(
+                "<fatal event truncated: line exceeds {EVENTS_TAIL} bytes>"
+            )));
         }
-        let mut buf = Vec::new();
-        file.take(EVENTS_TAIL + u64::from(seeked))
-            .read_to_end(&mut buf)?;
-        // chela#1259: keep the first line only when the byte before the window is `\n`.
-        if seeked && buf.first() != Some(&b'\n') {
-            buf.drain(..usize::from(!buf.is_empty()));
-            match buf.iter().position(|&b| b == b'\n') {
-                Some(i) => {
-                    buf.drain(..=i);
-                }
-                None => buf.clear(),
-            }
-        } else if seeked {
-            buf.drain(..1.min(buf.len()));
-        }
-        Ok(buf)
-    };
-    let buf = read().map_err(|e| format!("[events log unreadable: {e}]"))?;
+        buf.clear();
+    }
     let text = String::from_utf8_lossy(&buf);
     let mut message = None;
     for line in text.lines() {
@@ -972,6 +1070,61 @@ fn fatal_error_message(path: &Path) -> Result<Option<String>, String> {
             text[..end].to_string()
         }
     }))
+}
+
+fn read_events_tail(path: &Path) -> std::io::Result<(Vec<u8>, bool, u64)> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let seeked = len > EVENTS_TAIL;
+    if seeked {
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(len - EVENTS_TAIL - 1))?;
+    }
+    let mut buf = Vec::new();
+    file.take(EVENTS_TAIL + u64::from(seeked))
+        .read_to_end(&mut buf)?;
+    Ok((buf, seeked, len))
+}
+
+/// `true` when the window is one partial line with no newline: the line did not fit.
+/// A window that contains a newline drops only the partial line in front of it.
+fn drop_unaligned_prefix(buf: &mut Vec<u8>, seeked: bool) -> bool {
+    if !seeked {
+        return false;
+    }
+    if buf.first() == Some(&b'\n') {
+        buf.drain(..1.min(buf.len()));
+        return false;
+    }
+    buf.drain(..usize::from(!buf.is_empty()));
+    match buf.iter().position(|&b| b == b'\n') {
+        Some(i) => {
+            buf.drain(..=i);
+            false
+        }
+        None => true,
+    }
+}
+
+fn contains_fatal_mark(bytes: &[u8]) -> bool {
+    const MARKS: [&[u8]; 2] = [br#""fatal":true"#, br#""fatal": true"#];
+    MARKS
+        .iter()
+        .any(|mark| bytes.windows(mark.len()).any(|window| window == *mark))
+}
+
+/// The window plus at most 512 bytes immediately before it, not the start of the file.
+fn fatal_mark_near(path: &Path, len: u64, window: &[u8]) -> std::io::Result<bool> {
+    let start = len.saturating_sub(EVENTS_TAIL);
+    let back = start.min(512);
+    if back == 0 {
+        return Ok(contains_fatal_mark(window));
+    }
+    let mut file = std::fs::File::open(path)?;
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start - back))?;
+    let mut prefix = vec![0; back as usize];
+    file.read_exact(&mut prefix)?;
+    prefix.extend_from_slice(window);
+    Ok(contains_fatal_mark(&prefix))
 }
 
 /// Detail after a non-zero child exit. `Ok(Some)` keeps today's wording; `Err` is
@@ -1506,6 +1659,156 @@ mod tests {
             Some("boundary-hit")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1259: the window starts mid-line. The partial line is discarded, so a JSON
+    /// tail is not a fatal event. Deleting that arm parses `split-line`.
+    #[test]
+    fn fatal_line_split_across_the_events_tail_is_not_parsed() {
+        let json_line = b"{\"type\":\"error\",\"fatal\":true,\"message\":\"split-line\"}\n";
+        let later_len = EVENTS_TAIL as usize - json_line.len();
+        let mut body = b"{\"type\":\"message\",\"text\":\"earlier\"}\n".to_vec();
+        body.extend_from_slice(b"xx");
+        body.extend_from_slice(json_line);
+        body.extend(std::iter::repeat_n(b'y', later_len));
+        let json_at = body.len() - EVENTS_TAIL as usize;
+        assert_eq!(body[json_at], b'{');
+        assert_eq!(body[json_at - 1], b'x');
+        let dir = scratch("midline");
+        let path = dir.join("events.jsonl");
+        std::fs::write(&path, &body).expect("write");
+        let got = fatal_error_message(&path).expect("read");
+        assert!(
+            got.as_deref() != Some("split-line") && got.is_none(),
+            "{got:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1259: `take(STDERR_TAIL)` bounds a stderr symlink to `/dev/zero`.
+    #[test]
+    fn tail_of_dev_zero_symlink_returns_within_the_cap() {
+        let dir = scratch("stderr-zero");
+        let path = dir.join("stderr");
+        std::os::unix::fs::symlink("/dev/zero", &path).expect("link");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path2 = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(tail_of(&path2));
+        });
+        let tail = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("tail_of hung");
+        assert!(tail.len() as u64 <= STDERR_TAIL, "{}", tail.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1259: a fatal line longer than the window is named, not reported as absent.
+    #[test]
+    fn fatal_line_longer_than_events_tail_is_named_truncated() {
+        let head = b"{\"type\":\"error\",\"fatal\":true,\"message\":\"";
+        let tail = b"\"}";
+        let len = EVENTS_TAIL as usize + 100;
+        let mut body = Vec::with_capacity(len);
+        body.extend_from_slice(head);
+        body.extend(std::iter::repeat_n(b'm', len - head.len() - tail.len()));
+        body.extend_from_slice(tail);
+        assert_eq!(body.len(), len);
+        assert!(!body.contains(&b'\n'));
+        let dir = scratch("truncated");
+        let path = dir.join("events.jsonl");
+        std::fs::write(&path, &body).expect("write");
+        let got = fatal_error_message(&path)
+            .expect("read")
+            .expect("truncated");
+        assert!(
+            got.contains("truncated") && got.contains(&EVENTS_TAIL.to_string()),
+            "{got}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1234: reverting the reap deadline to an unbounded wait hangs this test.
+    #[test]
+    fn reap_bounded_returns_within_the_grace_when_the_child_never_exits() {
+        struct NeverExits;
+        impl PollWait for NeverExits {
+            fn poll_exit(&mut self) -> std::io::Result<bool> {
+                Ok(false)
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let reaped = reap_bounded(&mut NeverExits, REAP_GRACE).expect("poll");
+            let _ = tx.send((reaped, started.elapsed()));
+        });
+        let (reaped, took) = rx
+            .recv_timeout(REAP_GRACE + Duration::from_secs(2))
+            .expect("reap_bounded hung");
+        assert!(!reaped);
+        assert!(took < REAP_GRACE + Duration::from_secs(1), "{took:?}");
+    }
+
+    #[test]
+    fn terminate_note_names_a_leader_that_was_not_reaped() {
+        assert_eq!(
+            terminate_note(false, Vec::new()).as_deref(),
+            Some("not reaped")
+        );
+        assert_eq!(terminate_note(true, Vec::new()), None);
+        let note = terminate_note(false, vec!["kill(9) failed: boom".to_string()]).unwrap();
+        assert!(
+            note.contains("not reaped") && note.contains("kill(9)"),
+            "{note}"
+        );
+        assert_eq!(
+            with_note("interrupted".to_string(), Some("not reaped".to_string())),
+            "interrupted (not reaped)"
+        );
+    }
+
+    /// chela#1234: a child that ignores SIGTERM is reaped inside the grace, not left running.
+    #[test]
+    fn terminate_reaps_a_sigterm_ignoring_child_within_the_bound() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "trap '' TERM; sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd.spawn().expect("spawn");
+        let pid = child.id();
+        std::thread::sleep(Duration::from_millis(200));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let note = terminate(&mut child, pid as i32);
+            let _ = tx.send((note, started.elapsed()));
+        });
+        let bound = TERM_GRACE + REAP_GRACE + Duration::from_secs(3);
+        let (note, took) = match rx.recv_timeout(bound) {
+            Ok(got) => got,
+            Err(_) => {
+                // SAFETY: the hung leader must not outlive the test.
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                panic!("terminate hung");
+            }
+        };
+        assert!(
+            took < TERM_GRACE + REAP_GRACE + Duration::from_secs(2),
+            "{took:?}"
+        );
+        let note = note.unwrap_or_default();
+        assert!(!note.contains("not reaped"), "{note}");
+        assert!(!alive(&pid.to_string()), "child survived");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pdeathsig_result_fails_closed_on_a_negative_prctl() {
+        assert!(pdeathsig_result(0).is_ok());
+        assert!(pdeathsig_result(-1).is_err());
     }
 
     /// chela#1173 (C3): a later fatal with a non-string message keeps the earlier string.
