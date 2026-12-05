@@ -295,6 +295,9 @@ pub trait ApiClient {
     fn take_failed_calls(&mut self) -> Vec<FailedCall> {
         Vec::new()
     }
+
+    /// chela#1239: deadline for the next attempt's response headers. `None` clears it. Forward this.
+    fn set_attempt_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
 }
 
 impl ApiClient for Box<dyn ApiClient> {
@@ -401,6 +404,10 @@ impl ApiClient for Box<dyn ApiClient> {
     fn take_failed_calls(&mut self) -> Vec<FailedCall> {
         (**self).take_failed_calls()
     }
+
+    fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        (**self).set_attempt_deadline(deadline);
+    }
 }
 
 #[cfg(test)]
@@ -423,6 +430,7 @@ mod box_dyn_api_client_forwarding_tests {
         clear_ping_context: Rc<Cell<bool>>,
         rollback_failed_turn: Rc<Cell<bool>>,
         set_budget_spent: Rc<Cell<bool>>,
+        set_attempt_deadline: Rc<Cell<bool>>,
     }
 
     impl CallFlags {
@@ -434,6 +442,7 @@ mod box_dyn_api_client_forwarding_tests {
                 clear_ping_context: Rc::new(Cell::new(false)),
                 rollback_failed_turn: Rc::new(Cell::new(false)),
                 set_budget_spent: Rc::new(Cell::new(false)),
+                set_attempt_deadline: Rc::new(Cell::new(false)),
             }
         }
     }
@@ -498,6 +507,10 @@ mod box_dyn_api_client_forwarding_tests {
 
         fn set_budget_spent(&mut self, _spent: u64) {
             self.flags.set_budget_spent.set(true);
+        }
+
+        fn set_attempt_deadline(&mut self, _deadline: Option<std::time::Instant>) {
+            self.flags.set_attempt_deadline.set(true);
         }
 
         fn concurrency_key(&self) -> Option<String> {
@@ -617,6 +630,12 @@ mod box_dyn_api_client_forwarding_tests {
         assert!(
             flags.set_budget_spent.get(),
             "set_budget_spent must forward to the boxed client"
+        );
+
+        boxed.set_attempt_deadline(None);
+        assert!(
+            flags.set_attempt_deadline.get(),
+            "set_attempt_deadline must forward to the boxed client"
         );
 
         // Return-value methods: assert the sentinel value, not the trait default.

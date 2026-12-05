@@ -39,7 +39,7 @@ use chela_policy::{
 use chela_providers::model_registry::{self, Lookup, Registry};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
-use chela_transport::text::{strip_tool_input, TextRenderer};
+use chela_transport::text::{separator_forms, TextRenderer};
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 
 #[cfg(unix)]
@@ -1956,6 +1956,57 @@ fn redact_json_leaves(
     }
 }
 
+/// chela#1261: show the spaced form, with spans from it and from the separator-deleted form.
+fn redact_separated(redactor: &chela_context::redactor::SecretRedactor, text: &str) -> String {
+    let forms = separator_forms(text);
+    let mut spans = redactor.display_spans(&forms.spaced);
+    if forms.joined != forms.spaced {
+        for span in redactor.display_spans(&forms.joined) {
+            let range = forms.joined_at[span.range.start]..forms.joined_at[span.range.end];
+            if !range.is_empty() {
+                spans.push(chela_transport::scrub::Span {
+                    range,
+                    label: span.label,
+                    known: span.known,
+                });
+            }
+        }
+    }
+    chela_transport::scrub::replace_spans(&forms.spaced, spans)
+}
+
+/// JSON strings and keys through [`redact_separated`] so `\u001b` is a real control first.
+fn fold_tool_input(redactor: &chela_context::redactor::SecretRedactor, input: &str) -> String {
+    fn walk(
+        redactor: &chela_context::redactor::SecretRedactor,
+        value: &serde_json::Value,
+    ) -> serde_json::Value {
+        match value {
+            serde_json::Value::String(s) => {
+                serde_json::Value::String(redact_separated(redactor, s))
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(|v| walk(redactor, v)).collect())
+            }
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.iter()
+                    .map(|(k, v)| (redact_separated(redactor, k), walk(redactor, v)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(input) else {
+        return redact_separated(redactor, input);
+    };
+    let folded = walk(redactor, &value);
+    if folded == value {
+        input.to_string()
+    } else {
+        folded.to_string()
+    }
+}
+
 /// chela#1043: a tool call's `input` as an operator-visible sink may show it — known values
 /// and credential shapes redacted. An input with nothing to redact is returned byte-identical
 /// (no re-serialisation); valid JSON in gives valid JSON out (the TUI and other clients parse
@@ -2958,7 +3009,7 @@ impl TurnObserver for TextObserver {
     fn on_tool_call(&mut self, id: &str, name: &str, input: &str) {
         self.tool_starts
             .insert(id.to_string(), std::time::Instant::now());
-        let shown = redact_tool_input(&self.redactor, &strip_tool_input(input));
+        let shown = redact_tool_input(&self.redactor, &fold_tool_input(&self.redactor, input));
         lock_renderer(&self.renderer).render_tool_call(&label_safe(&self.redactor, name), &shown);
     }
     fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
@@ -3222,6 +3273,11 @@ fn policy_base_chain(
         ));
     }
     chain.push_boxed(selected)
+}
+
+/// True when a sandbox preset was set on the CLI or in config. The notice uses this.
+fn sandbox_requested(cli: Option<SandboxPreset>, config_preset: Option<SandboxPreset>) -> bool {
+    cli.or(config_preset).is_some()
 }
 
 /// chela#1192 K3: the one-time startup notice for the case a human CANNOT approve bash —
@@ -4223,7 +4279,7 @@ fn build_runtime_with_emitter(
         options.approval_channel,
         policy_choice,
         &policy_context,
-        options.sandbox_preset.is_some(),
+        sandbox_requested(options.sandbox_preset, config.sandbox_preset()),
         sandbox_note.as_deref(),
     ) {
         emitter.emit_lossy(&Event::Error {
@@ -8124,7 +8180,8 @@ mod tests {
     mod approval_default {
         use super::super::{
             approval_default_for_commands, bash_unavailable_notice, policy_base_chain,
-            AllowAllPolicy, HeadlessPolicy, PolicyChoice, PolicyContext, PolicyEngine,
+            sandbox_requested, AllowAllPolicy, HeadlessPolicy, PolicyChoice, PolicyContext,
+            PolicyEngine, SandboxPreset,
         };
         use chela_policy::{Approval, PolicyDecision, ToolTier};
         use serde_json::json;
@@ -8447,6 +8504,25 @@ mod tests {
             )
             .expect("notice");
             assert!(plain.contains("Start with --sandbox"), "{plain}");
+        }
+
+        /// chela#1261: a config preset with no CLI flag is still a requested sandbox.
+        #[test]
+        fn notice_omits_start_with_sandbox_when_only_the_config_preset_is_set() {
+            let requested = sandbox_requested(None, Some(SandboxPreset::ReadOnly));
+            assert!(requested);
+            assert!(!sandbox_requested(None, None));
+            let msg = bash_unavailable_notice(
+                true,
+                PolicyChoice::Headless,
+                &ctx(true, false),
+                requested,
+                Some("namespace probe failed"),
+            )
+            .expect("notice");
+            assert!(!msg.contains("Start with --sandbox"), "{msg}");
+            assert!(msg.contains("was requested"), "{msg}");
+            assert!(msg.contains("namespace probe failed"), "{msg}");
         }
 
         #[test]
@@ -9842,8 +9918,16 @@ mod tests {
         assert!(!lines.is_empty() && !lines.contains(known), "{lines:?}");
     }
 
+    /// chela#1261: a tab in `echo a<TAB>b` stays a space. Deleting it would render `ab`.
+    #[test]
+    fn a2_tab_in_a_bash_command_is_a_space_on_the_tool_line() {
+        let lines = recorded_bash_call(empty_redactor(), "{\"command\":\"echo a\\tb\"}");
+        assert!(lines.contains("a b"), "{lines:?}");
+        assert!(!lines.contains("ab"), "{lines:?}");
+    }
+
     /// chela#1259: tab, CR and U+2028 split a `ghp_` token the way a bidi mark does.
-    /// `strip_hidden` removes them before redaction, so the `├─` line does not show it.
+    /// The joined form is redacted; the line shows the spaced form without the token.
     #[test]
     fn a2_ghp_split_by_tab_cr_or_line_separator_is_not_on_the_tool_line() {
         let token = format!("ghp_{}", "K".repeat(36));

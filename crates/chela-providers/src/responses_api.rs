@@ -23,7 +23,7 @@
 
 use std::io::Write;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chela_kernel::{AssistantEvent, TokenUsage};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
@@ -151,6 +151,8 @@ pub struct ResponsesApiClient {
     account_id: String,
     redactor: Option<SecretRedactor>,
     flavor: ResponsesFlavor,
+    /// chela#1239: bounds `.send()` and a non-success error body. A success body stream is not cut.
+    pub attempt_deadline: Option<Instant>,
 }
 
 /// A fully-built Responses API request body.
@@ -192,6 +194,7 @@ impl ResponsesApiClient {
             account_id,
             redactor: None,
             flavor: ResponsesFlavor::Codex,
+            attempt_deadline: None,
         }
     }
 
@@ -306,17 +309,21 @@ impl ResponsesApiClient {
         let body = serde_json::to_string(&build_body_for(req_ref, Some(prefix)))
             .map_err(ApiError::Json)?;
 
-        let response = self
-            .http
-            .post(&self.base_url)
-            .headers(headers)
-            .body(body)
-            .send()
-            .await
-            .map_err(ApiError::Http)?;
-
-        let status = response.status();
-        if !status.is_success() {
+        let deadline = self.attempt_deadline;
+        // A non-success body is inside the deadline. A success body stream stays outside it.
+        let response = crate::error::bound_response_headers(deadline, async {
+            let response = self
+                .http
+                .post(&self.base_url)
+                .headers(headers)
+                .body(body)
+                .send()
+                .await
+                .map_err(ApiError::Http)?;
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            let status = response.status();
             let retry_after = crate::error::retry_after_from_headers(response.headers());
             // chela#901: a decode failure is surfaced, never an empty body.
             let body_text = crate::error::read_error_body(response).await;
@@ -330,7 +337,7 @@ impl ResponsesApiClient {
             {
                 code.get_or_insert_with(|| "token_expired".to_string());
             }
-            return Err(ApiError::Api {
+            Err(ApiError::Api {
                 status,
                 error_type: None,
                 message: Some(body_text.clone()),
@@ -338,8 +345,9 @@ impl ResponsesApiClient {
                 retryable: status.is_server_error(),
                 provider: Some(self.flavor.provider_name().to_string()),
                 rate_limit: Box::new(crate::error::RateLimitInfo { code, retry_after }),
-            });
-        }
+            })
+        })
+        .await?;
 
         // SSE: split on blank-line boundaries with a byte buffer so a UTF-8
         // sequence split across chunks cannot corrupt a frame.
@@ -2599,5 +2607,74 @@ mod tests {
             let usage = events.iter().any(|e| matches!(e, AssistantEvent::Usage(_)));
             assert_eq!(usage, has_usage, "{response}: {events:?}");
         }
+    }
+}
+
+/// chela#1262: a 500 whose body never arrives is the attempt deadline, not `READ_TIMEOUT`.
+#[cfg(test)]
+mod error_body_deadline {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn stall_after_500_headers() -> std::net::SocketAddr {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let head = "HTTP/1.1 500 Internal Server Error\r\n\
+                    content-type: text/plain\r\ncontent-length: 64\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn stalled_500_error_body_returns_attempt_deadline() {
+        let addr = stall_after_500_headers();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            let mut client = ResponsesApiClient::new(Credential::new("token"), "acct".to_string())
+                .with_base_url(format!("http://{addr}"));
+            client.http = reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .no_proxy()
+                .build()
+                .expect("http");
+            client.attempt_deadline = Some(Instant::now() + Duration::from_millis(300));
+            let request = ResponsesApiRequest {
+                model: "gpt-5.5".to_string(),
+                input: vec![],
+                tools: vec![],
+                prompt_cache_key: "k".to_string(),
+            };
+            let started = Instant::now();
+            let result = runtime.block_on(client.stream(&request));
+            let _ = tx.send((
+                result.map(|_| ()).map_err(|error| error.to_string()),
+                started.elapsed(),
+            ));
+        });
+        let (result, elapsed) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("attempt deadline did not fire");
+        let message = result.expect_err("a stalled error body must hit the deadline");
+        assert!(
+            message.contains("no response headers before the attempt deadline"),
+            "{message}"
+        );
+        assert!(
+            elapsed < READ_TIMEOUT && elapsed < Duration::from_secs(2),
+            "{elapsed:?}"
+        );
     }
 }

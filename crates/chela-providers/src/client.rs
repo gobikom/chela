@@ -378,6 +378,8 @@ pub struct AnthropicClient {
     /// Label used in error messages to identify which provider returned the error (chela#486).
     provider_label: Option<String>,
     redactor: Option<chela_context::redactor::SecretRedactor>,
+    /// chela#1239: response headers must arrive by this instant. `None` means no deadline.
+    pub attempt_deadline: Option<std::time::Instant>,
 }
 
 impl AnthropicClient {
@@ -392,6 +394,7 @@ impl AnthropicClient {
             max_backoff: DEFAULT_MAX_BACKOFF,
             provider_label: None,
             redactor: None,
+            attempt_deadline: None,
         }
     }
 
@@ -406,6 +409,7 @@ impl AnthropicClient {
             max_backoff: DEFAULT_MAX_BACKOFF,
             provider_label: None,
             redactor: None,
+            attempt_deadline: None,
         }
     }
 
@@ -577,6 +581,18 @@ impl AnthropicClient {
     }
 
     async fn send_with_retry(
+        &self,
+        request: &MessageRequest,
+    ) -> Result<reqwest::Response, ApiError> {
+        // The deadline covers internal retries and their backoff, not the response body.
+        crate::error::bound_response_headers(
+            self.attempt_deadline,
+            self.send_with_retry_inner(request),
+        )
+        .await
+    }
+
+    async fn send_with_retry_inner(
         &self,
         request: &MessageRequest,
     ) -> Result<reqwest::Response, ApiError> {
@@ -1181,6 +1197,48 @@ mod tests {
             elapsed < std::time::Duration::from_secs(5),
             "the request was not bounded: {elapsed:?}"
         );
+        drop(stall);
+    }
+
+    /// chela#1239: no headers ends at the attempt deadline. A thread plus timeout, so a miss fails.
+    #[test]
+    fn attempt_deadline_returns_before_read_timeout_when_headers_never_arrive() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let stall = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 1024];
+                let _ = stream.read(&mut buffer);
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            let mut client = super::AnthropicClient::new("test-key")
+                .with_base_url(format!("http://127.0.0.1:{port}"));
+            client.attempt_deadline = Some(Instant::now() + Duration::from_millis(300));
+            let started = Instant::now();
+            let result = runtime.block_on(client.stream_message(&minimal_request()));
+            let _ = tx.send((
+                result.map(|_| ()).map_err(|error| error.to_string()),
+                started.elapsed(),
+            ));
+        });
+        let (result, elapsed) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("attempt deadline did not fire");
+        let message = result.expect_err("silent accept must time out");
+        assert!(
+            message.contains("no response headers before the attempt deadline"),
+            "{message}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         drop(stall);
     }
 

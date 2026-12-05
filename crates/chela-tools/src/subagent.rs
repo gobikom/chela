@@ -41,6 +41,9 @@ const SCAN_EVERY: u32 = 10;
 const STDERR_TAIL: u64 = 2048;
 /// The parent reads at most this much of the child's events log for the fatal message.
 const EVENTS_TAIL: u64 = 64 * 1024;
+/// A fatal line longer than the window is read back to its start, up to this many bytes.
+const FATAL_LINE_CAP: u64 = 1024 * 1024;
+const FATAL_LOOKBACK_CHUNK: u64 = 8 * 1024;
 /// chela#912: the parent reads at most this much of the child's full final text.
 const FULL_TEXT_CAP: usize = 256 * 1024;
 const POLL: Duration = Duration::from_millis(25);
@@ -1028,23 +1031,22 @@ fn tail_of(path: &Path) -> String {
 /// The `message` of the last `"type":"error"` event with `"fatal":true` in the last
 /// [`EVENTS_TAIL`] bytes of the child's events file. Capped at 512 bytes on a char
 /// boundary. `Ok(None)` is no fatal string message in that window. A single fatal line
-/// that does not fit is `Ok(Some("<fatal event truncated: line exceeds N bytes>"))`.
+/// that does not fit is `Ok(Some("<fatal event truncated: line exceeds N bytes>"))`,
+/// including one the writer ended with `\n`.
 /// `Err` names an unreadable log. A later fatal whose `message` is not a string does
 /// not clear an earlier string message. No other field is returned.
 fn fatal_error_message(path: &Path) -> Result<Option<String>, String> {
     const CAP: usize = 512;
     let (mut buf, seeked, len) =
         read_events_tail(path).map_err(|e| format!("[events log unreadable: {e}]"))?;
-    if drop_unaligned_prefix(&mut buf, seeked) {
-        let fatal = fatal_mark_near(path, len, &buf)
-            .map_err(|e| format!("[events log unreadable: {e}]"))?;
-        if fatal {
-            return Ok(Some(format!(
-                "<fatal event truncated: line exceeds {EVENTS_TAIL} bytes>"
-            )));
-        }
-        buf.clear();
-    }
+    // The event writer always terminates a line. A cut fatal is checked whether or
+    // not that newline (and later short lines) landed inside the window.
+    let cut = drop_unaligned_prefix(&mut buf, seeked);
+    let cut_fatal = match cut {
+        Some(fragment) => fatal_mark_near(path, len, &fragment)
+            .map_err(|e| format!("[events log unreadable: {e}]"))?,
+        None => false,
+    };
     let text = String::from_utf8_lossy(&buf);
     let mut message = None;
     for line in text.lines() {
@@ -1059,7 +1061,7 @@ fn fatal_error_message(path: &Path) -> Result<Option<String>, String> {
             }
         }
     }
-    Ok(message.map(|text| {
+    let capped = message.map(|text| {
         if text.len() <= CAP {
             text
         } else {
@@ -1069,7 +1071,18 @@ fn fatal_error_message(path: &Path) -> Result<Option<String>, String> {
             }
             text[..end].to_string()
         }
-    }))
+    });
+    // Precedence: a later aligned fatal string wins, including when the cut line is
+    // also fatal. The cut line is reported only where this would otherwise be Ok(None).
+    if let Some(text) = capped {
+        return Ok(Some(text));
+    }
+    if cut_fatal {
+        return Ok(Some(format!(
+            "<fatal event truncated: line exceeds {EVENTS_TAIL} bytes>"
+        )));
+    }
+    Ok(None)
 }
 
 fn read_events_tail(path: &Path) -> std::io::Result<(Vec<u8>, bool, u64)> {
@@ -1085,46 +1098,77 @@ fn read_events_tail(path: &Path) -> std::io::Result<(Vec<u8>, bool, u64)> {
     Ok((buf, seeked, len))
 }
 
-/// `true` when the window is one partial line with no newline: the line did not fit.
-/// A window that contains a newline drops only the partial line in front of it.
-fn drop_unaligned_prefix(buf: &mut Vec<u8>, seeked: bool) -> bool {
+/// Drops a partial first line when the window starts mid-line.
+///
+/// `None` when the window is aligned: the file is at most [`EVENTS_TAIL`] bytes, or
+/// the byte before the window is `\n`. Otherwise the in-window bytes of that cut
+/// line (not including its `\n`), whether or not the window contains a newline.
+/// Those bytes are removed from `buf`, so the caller parses only aligned lines.
+fn drop_unaligned_prefix(buf: &mut Vec<u8>, seeked: bool) -> Option<Vec<u8>> {
     if !seeked {
-        return false;
+        return None;
     }
     if buf.first() == Some(&b'\n') {
         buf.drain(..1.min(buf.len()));
-        return false;
+        return None;
     }
     buf.drain(..usize::from(!buf.is_empty()));
-    match buf.iter().position(|&b| b == b'\n') {
+    let newline = buf.iter().position(|&b| b == b'\n');
+    let end = newline.unwrap_or(buf.len());
+    let cut = buf[..end].to_vec();
+    match newline {
         Some(i) => {
             buf.drain(..=i);
-            false
         }
-        None => true,
+        None => buf.clear(),
     }
+    Some(cut)
 }
 
-fn contains_fatal_mark(bytes: &[u8]) -> bool {
-    const MARKS: [&[u8]; 2] = [br#""fatal":true"#, br#""fatal": true"#];
-    MARKS
+fn has_byte_mark(bytes: &[u8], marks: &[&[u8]]) -> bool {
+    marks
         .iter()
         .any(|mark| bytes.windows(mark.len()).any(|window| window == *mark))
 }
 
-/// The window plus at most 512 bytes immediately before it, not the start of the file.
+/// Compact and spaced `"type":"error"` plus `"fatal":true`. The fatal word alone is not enough.
+fn contains_fatal_mark(bytes: &[u8]) -> bool {
+    has_byte_mark(bytes, &[br#""type":"error""#, br#""type": "error""#])
+        && has_byte_mark(bytes, &[br#""fatal":true"#, br#""fatal": true"#])
+}
+
+/// The cut line back to the previous newline, capped at [`FATAL_LINE_CAP`]. Marks still required.
 fn fatal_mark_near(path: &Path, len: u64, window: &[u8]) -> std::io::Result<bool> {
     let start = len.saturating_sub(EVENTS_TAIL);
-    let back = start.min(512);
-    if back == 0 {
+    if start == 0 {
         return Ok(contains_fatal_mark(window));
     }
     let mut file = std::fs::File::open(path)?;
-    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start - back))?;
-    let mut prefix = vec![0; back as usize];
-    file.read_exact(&mut prefix)?;
-    prefix.extend_from_slice(window);
-    Ok(contains_fatal_mark(&prefix))
+    let mut chunks = Vec::new();
+    let mut pos = start;
+    while pos > 0 && start - pos < FATAL_LINE_CAP {
+        let chunk = FATAL_LOOKBACK_CHUNK
+            .min(pos)
+            .min(FATAL_LINE_CAP - (start - pos));
+        if chunk == 0 {
+            break;
+        }
+        pos -= chunk;
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(pos))?;
+        let mut buf = vec![0u8; chunk as usize];
+        file.read_exact(&mut buf)?;
+        if let Some(i) = buf.iter().rposition(|&b| b == b'\n') {
+            chunks.push(buf[i + 1..].to_vec());
+            break;
+        }
+        chunks.push(buf);
+    }
+    let mut line = Vec::new();
+    for chunk in chunks.iter().rev() {
+        line.extend_from_slice(chunk);
+    }
+    line.extend_from_slice(window);
+    Ok(contains_fatal_mark(&line))
 }
 
 /// Detail after a non-zero child exit. `Ok(Some)` keeps today's wording; `Err` is
@@ -1661,8 +1705,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// chela#1259: the window starts mid-line. The partial line is discarded, so a JSON
-    /// tail is not a fatal event. Deleting that arm parses `split-line`.
+    /// chela#1259: the window starts mid-line. The partial line is not parsed, so the
+    /// message is not `split-line`. The cut line still carries both fatal marks, so it
+    /// is the truncated report (the aligned `y`s would otherwise be `Ok(None)`).
     #[test]
     fn fatal_line_split_across_the_events_tail_is_not_parsed() {
         let json_line = b"{\"type\":\"error\",\"fatal\":true,\"message\":\"split-line\"}\n";
@@ -1677,11 +1722,14 @@ mod tests {
         let dir = scratch("midline");
         let path = dir.join("events.jsonl");
         std::fs::write(&path, &body).expect("write");
-        let got = fatal_error_message(&path).expect("read");
+        let got = fatal_error_message(&path)
+            .expect("read")
+            .expect("cut fatal");
         assert!(
-            got.as_deref() != Some("split-line") && got.is_none(),
-            "{got:?}"
+            got.contains("truncated") && got.contains(&EVENTS_TAIL.to_string()),
+            "{got}"
         );
+        assert_ne!(got, "split-line");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1725,6 +1773,108 @@ mod tests {
             got.contains("truncated") && got.contains(&EVENTS_TAIL.to_string()),
             "{got}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One line of `EVENTS_TAIL + 600` bytes ending in `\n`, as `write_locked` emits.
+    fn write_overlong(name: &str, parts: &[&[u8]]) -> (std::path::PathBuf, std::path::PathBuf) {
+        let len = EVENTS_TAIL as usize + 600;
+        let fixed: usize = parts.iter().map(|p| p.len()).sum();
+        let mut body = Vec::with_capacity(len);
+        body.extend_from_slice(parts[0]);
+        body.extend(std::iter::repeat_n(b'x', len - fixed - 1));
+        for part in &parts[1..] {
+            body.extend_from_slice(part);
+        }
+        body.push(b'\n');
+        assert_eq!(body.len(), len);
+        assert_eq!(body.last().copied(), Some(b'\n'));
+        assert!(!body[..body.len() - 1].contains(&b'\n'));
+        let dir = scratch(name);
+        let path = dir.join("events.jsonl");
+        std::fs::write(&path, &body).expect("write");
+        (dir, path)
+    }
+
+    /// chela#1262: a fatal line of `EVENTS_TAIL + 600` bytes that ends with `\n`.
+    #[test]
+    fn newline_terminated_overlong_fatal_line_is_named_truncated() {
+        let (dir, path) = write_overlong(
+            "nl-fatal",
+            &[br#"{"type":"error","fatal":true,"message":""#, br#""}"#],
+        );
+        let got = fatal_error_message(&path)
+            .expect("read")
+            .expect("truncated");
+        assert!(
+            got.contains("truncated") && got.contains(&EVENTS_TAIL.to_string()),
+            "{got}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1262: the same overlong fatal line, then one short non-fatal line.
+    #[test]
+    fn newline_terminated_overlong_fatal_then_a_short_line_is_named_truncated() {
+        let (dir, path) = write_overlong(
+            "nl-fatal-then-short",
+            &[br#"{"type":"error","fatal":true,"message":""#, br#""}"#],
+        );
+        let mut body = std::fs::read(&path).expect("read body");
+        body.extend_from_slice(br#"{"type":"message","text":"later"}"#);
+        body.push(b'\n');
+        std::fs::write(&path, &body).expect("rewrite");
+        let got = fatal_error_message(&path)
+            .expect("read")
+            .expect("truncated");
+        assert!(
+            got.contains("truncated") && got.contains(&EVENTS_TAIL.to_string()),
+            "{got}"
+        );
+        assert!(!got.contains("later"), "{got}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1262: a newline-terminated overlong line that is not a fatal error.
+    #[test]
+    fn newline_terminated_overlong_non_fatal_line_is_absent() {
+        let (dir, path) = write_overlong(
+            "nl-nonfatal",
+            &[br#"{"type":"tool_result","output":"plain"}"#, br#""}"#],
+        );
+        assert_eq!(fatal_error_message(&path).expect("read"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1261: the fatal marks sit 600 bytes before the window, past the old 512 lookback.
+    #[test]
+    fn fatal_line_mark_past_the_old_lookback_is_named_truncated() {
+        let (dir, path) = write_overlong(
+            "truncated-600",
+            &[br#"{"type":"error","fatal":true,"message":""#, br#""}"#],
+        );
+        let got = fatal_error_message(&path)
+            .expect("read")
+            .expect("truncated");
+        assert!(
+            got.contains("truncated") && got.contains(&EVENTS_TAIL.to_string()),
+            "{got}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1261: `"fatal":true` inside a tool_result string is not a fatal error event.
+    #[test]
+    fn non_fatal_line_quoting_fatal_true_is_not_a_fatal_event() {
+        let (dir, path) = write_overlong(
+            "false-fatal",
+            &[
+                br#"{"type":"tool_result","output":""#,
+                br#""fatal":true"#,
+                br#""}"#,
+            ],
+        );
+        assert_eq!(fatal_error_message(&path).expect("read"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

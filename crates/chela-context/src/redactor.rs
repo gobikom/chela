@@ -72,15 +72,9 @@ impl SecretRedactor {
         result
     }
 
-    /// chela#1012: the redaction for text shown on a terminal — known values and
-    /// well-known credential shapes ([`pattern_scrub`]), both found on the ORIGINAL text,
-    /// overlapping spans merged and replaced once. A known value's name wins when it covers
-    /// the whole merged span; a short known value inside a token can no longer hide the
-    /// token's remainder from the pattern pass. The pattern pass runs even when no secret
-    /// is loaded. Callers redact the whole text BEFORE any truncation, so no prefix of a
-    /// secret survives a cut.
+    /// Spans [`redact_for_display`] replaces: pattern shapes plus known values, on `text`.
     #[must_use]
-    pub fn redact_for_display(&self, text: &str) -> String {
+    pub fn display_spans(&self, text: &str) -> Vec<Span> {
         let mut spans = pattern_spans(text);
         let markers = marker_ranges(text, |label| {
             is_pattern_label(label) || self.entries.iter().any(|(k, _)| k == label)
@@ -100,7 +94,19 @@ impl SecretRedactor {
                     }),
             );
         }
-        replace_spans(text, spans)
+        spans
+    }
+
+    /// chela#1012: the redaction for text shown on a terminal — known values and
+    /// well-known credential shapes ([`pattern_scrub`]), both found on the ORIGINAL text,
+    /// overlapping spans merged and replaced once. A known value's name wins when it covers
+    /// the whole merged span; a short known value inside a token can no longer hide the
+    /// token's remainder from the pattern pass. The pattern pass runs even when no secret
+    /// is loaded. Callers redact the whole text BEFORE any truncation, so no prefix of a
+    /// secret survives a cut.
+    #[must_use]
+    pub fn redact_for_display(&self, text: &str) -> String {
+        replace_spans(text, self.display_spans(text))
     }
 
     /// Redact, then — if the capture is incomplete — conservatively truncate

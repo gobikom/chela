@@ -140,6 +140,8 @@ pub enum ApiError {
         attempt: u32,
         base_delay: Duration,
     },
+    /// chela#1239: headers missed the attempt deadline. Retryable; the body was never read.
+    AttemptDeadline,
 }
 
 impl ApiError {
@@ -194,7 +196,7 @@ impl ApiError {
             }
             Self::Api { retryable, .. } => *retryable,
             Self::RetriesExhausted { last_error, .. } => last_error.is_retryable(),
-            Self::InvalidSseFrame(_) | Self::StreamError { .. } => true,
+            Self::InvalidSseFrame(_) | Self::StreamError { .. } | Self::AttemptDeadline => true,
             Self::MissingApiKey
             | Self::MissingProviderKey { .. }
             | Self::MissingCodexAuth
@@ -548,8 +550,25 @@ impl Display for ApiError {
                 f,
                 "retry backoff overflowed on attempt {attempt} with base delay {base_delay:?}"
             ),
+            Self::AttemptDeadline => f.write_str("no response headers before the attempt deadline"),
         }
     }
+}
+
+/// Bound the headers future. `None` is unbounded. A timeout is [`ApiError::AttemptDeadline`].
+pub(crate) async fn bound_response_headers<T>(
+    deadline: Option<std::time::Instant>,
+    fut: impl std::future::Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    let ran = if let Some(deadline) = deadline {
+        match tokio::time::timeout_at(deadline.into(), fut).await {
+            Ok(result) => result,
+            Err(_) => return Err(ApiError::AttemptDeadline),
+        }
+    } else {
+        fut.await
+    };
+    ran
 }
 
 impl std::error::Error for ApiError {}

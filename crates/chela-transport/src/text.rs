@@ -1651,10 +1651,11 @@ fn compact_notice_line(code: &str, reason: Option<&str>) -> (&'static str, Strin
     }
 }
 
-/// Tab, CR, U+2028 and U+2029. [`strip_hidden`] removes these so a split token
-/// rejoins before redaction. [`sanitize_one_line`] folds them, and newlines, to a
-/// space. A complete RGI subdivision flag is the other difference: sanitize keeps
-/// one, strip drops its tag characters with the rest of Cf.
+/// Tab, CR, U+2028 and U+2029. [`separator_forms`] folds each of these to one space
+/// on the display form and deletes them on the joined form, so a split token can
+/// still be found. [`sanitize_one_line`] folds them, and newlines, to a space. A
+/// complete RGI subdivision flag is the other difference: sanitize keeps one, strip
+/// drops its tag characters with the rest of Cf.
 fn is_token_separator(c: char) -> bool {
     matches!(c, '\t' | '\r' | '\u{2028}' | '\u{2029}')
 }
@@ -1700,13 +1701,44 @@ pub fn sanitize_one_line(text: &str) -> String {
     out
 }
 
-/// chela#1259: controls (except newlines), [`is_token_separator`] and bidi/Cf.
-/// Newlines stay for the first-line cut. Separators are removed, not folded.
+/// Spaced form and separator-deleted form. `joined_at[i]` maps joined byte `i` onto `spaced`.
+pub struct SeparatorForms {
+    pub spaced: String,
+    pub joined: String,
+    pub joined_at: Vec<usize>,
+}
+
+#[must_use]
+pub fn separator_forms(text: &str) -> SeparatorForms {
+    let mut spaced = String::with_capacity(text.len());
+    let mut joined = String::with_capacity(text.len());
+    let mut joined_at = Vec::with_capacity(text.len() + 1);
+    let mut end_at = 0usize;
+    for c in sanitize_line(text).chars() {
+        if is_token_separator(c) {
+            spaced.push(' ');
+            continue;
+        }
+        if is_bidi_or_invisible(c) {
+            continue;
+        }
+        let start = spaced.len();
+        spaced.push(c);
+        joined.push(c);
+        end_at = spaced.len();
+        joined_at.extend((0..c.len_utf8()).map(|i| start + i));
+    }
+    joined_at.push(end_at);
+    SeparatorForms {
+        spaced,
+        joined,
+        joined_at,
+    }
+}
+
+/// chela#1259 / #1261: each [`is_token_separator`] becomes one space (`a<TAB>b` displays as `a b`).
 fn strip_hidden(text: &str) -> String {
-    sanitize_line(text)
-        .chars()
-        .filter(|c| !is_token_separator(*c) && !is_bidi_or_invisible(*c))
-        .collect()
+    separator_forms(text).spaced
 }
 
 /// chela#1259: JSON strings through [`strip_hidden`] before redaction; non-JSON stripped as text.

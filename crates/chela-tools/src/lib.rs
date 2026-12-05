@@ -3265,6 +3265,9 @@ fn map_provider_error(error: chela_providers::ApiError) -> RuntimeError {
         // the model-level transient-retry path.
         let retry_after = error.retry_after();
         RuntimeError::rate_limited(error.to_string(), retry_after)
+    } else if matches!(error, chela_providers::ApiError::AttemptDeadline) {
+        // chela#1239: retryable, but not transient — a transient mapping would open a new budget.
+        RuntimeError::new(format!("api returned 408 Request Timeout: {error}"))
     } else if error.is_retryable() {
         RuntimeError::transient(error.to_string())
     } else {
@@ -3333,6 +3336,10 @@ fn block_on_interruptible<T>(
 }
 
 impl ApiClient for AnthropicRuntimeClient {
+    fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.client.attempt_deadline = deadline;
+    }
+
     fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
         // chela#825: /model switches refresh credentials (chela#511), so the
         // rebuild below must carry the redactor forward or the first switch
@@ -4296,6 +4303,10 @@ impl OpenAIRuntimeClient {
 }
 
 impl ApiClient for OpenAIRuntimeClient {
+    fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.client.attempt_deadline = deadline;
+    }
+
     fn take_failed_calls(&mut self) -> Vec<FailedCall> {
         std::mem::take(&mut self.failed_calls)
     }
@@ -4526,6 +4537,10 @@ fn file_auth_reload_error(error: chela_providers::ApiError, which: &str) -> Runt
 }
 
 impl ApiClient for ChatGptCodexRuntimeClient {
+    fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.client.attempt_deadline = deadline;
+    }
+
     fn take_failed_calls(&mut self) -> Vec<FailedCall> {
         std::mem::take(&mut self.failed_calls)
     }
@@ -8713,6 +8728,63 @@ mod tests {
             provider: None,
         };
         assert!(map_provider_error(exhausted).is_transient());
+    }
+
+    /// chela#1239: the attempt-deadline error is retryable inside one call, and not transient.
+    #[test]
+    fn attempt_deadline_maps_as_model_timeout_not_transient() {
+        use chela_providers::ApiError;
+        let error = ApiError::AttemptDeadline;
+        assert!(error.is_retryable());
+        let mapped = map_provider_error(error);
+        assert!(!mapped.is_transient(), "{mapped}");
+        assert!(
+            mapped
+                .to_string()
+                .contains("api returned 408 Request Timeout: no response headers"),
+            "{mapped}"
+        );
+    }
+
+    /// chela#1239: the three runtime clients copy the deadline onto the HTTP client.
+    #[test]
+    fn runtime_clients_forward_the_attempt_deadline() {
+        use chela_kernel::ApiClient;
+        use std::collections::BTreeSet;
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut anthropic = crate::AnthropicRuntimeClient::with_auth(
+            chela_providers::AuthSource::None,
+            "agent/x",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("runtime");
+        anthropic.set_attempt_deadline(Some(deadline));
+        assert_eq!(anthropic.client.attempt_deadline, Some(deadline));
+
+        let mut openai = crate::OpenAIRuntimeClient::new_from_client(
+            chela_providers::openai::OpenAIClient::new(chela_providers::Credential::new("k")),
+            "gpt-4o",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("runtime");
+        openai.set_attempt_deadline(Some(deadline));
+        assert_eq!(openai.client.attempt_deadline, Some(deadline));
+
+        let mut codex = crate::ChatGptCodexRuntimeClient::new_from_client(
+            chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new("k"),
+                "acct".to_string(),
+            ),
+            "gpt-5.5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("runtime");
+        codex.set_attempt_deadline(Some(deadline));
+        assert_eq!(codex.client.attempt_deadline, Some(deadline));
     }
 
     /// Auth outranks retryable: a 401 must never come back transient —
