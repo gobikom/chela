@@ -393,9 +393,12 @@ pub fn allowed_for(def: &AgentDef, parent: &BTreeSet<String>) -> (BTreeSet<Strin
     (allowed, dropped)
 }
 
-/// Per-call `model` > definition `model:` > the parent's. `inherit` means the parent's;
-/// `sonnet`/`opus`/`haiku` stay an `agent/` alias on the bridge and otherwise map to the
-/// current ids; anything else (including `agent/…`, `chatgpt-codex/…`) passes through.
+/// Per-call `model` > definition `model:` > the parent's. `inherit` and an empty value
+/// mean the parent's. `sonnet`/`opus`/`haiku` stay an `agent/` alias on the bridge; on an
+/// Anthropic parent they map to the current ids; on every other parent provider (codex,
+/// grok, zai, openai) they inherit the parent, so a Claude alias never moves the child
+/// onto a different provider. Anything else, including a full id (`claude-sonnet-5`,
+/// `chatgpt-codex/…`, `agent/…`), passes through.
 #[must_use]
 pub fn resolve_model(call: Option<&str>, def: Option<&str>, parent: &str) -> String {
     let chosen = [call, def]
@@ -408,8 +411,10 @@ pub fn resolve_model(call: Option<&str>, def: Option<&str>, parent: &str) -> Str
         Some(alias @ ("sonnet" | "opus" | "haiku")) => {
             if parent.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
                 format!("{}{alias}", chela_providers::AGENT_MODEL_PREFIX)
-            } else {
+            } else if chela_providers::provider_name_for_model(parent) == "anthropic" {
                 chela_providers::normalize_model_name(alias)
+            } else {
+                parent.to_string()
             }
         }
         Some(full) => full.to_string(),
@@ -803,6 +808,26 @@ mod tests {
                 "agent/claude-opus-4-6",
             ),
             (Some("  "), Some("glm-5.3"), api, "glm-5.3"),
+            (
+                Some("claude-sonnet-5"),
+                None,
+                "chatgpt-codex/gpt-6.2-sol",
+                "claude-sonnet-5",
+            ),
+            (
+                Some("chatgpt-codex/gpt-6.2-sol"),
+                None,
+                api,
+                "chatgpt-codex/gpt-6.2-sol",
+            ),
+            (
+                Some("inherit"),
+                None,
+                "grok-sub/grok-4.7",
+                "grok-sub/grok-4.7",
+            ),
+            (Some(""), None, "glm-5.2", "glm-5.2"),
+            (None, None, "gpt-5.5", "gpt-5.5"),
         ];
         for (call, def, parent, want) in cases {
             assert_eq!(
@@ -810,6 +835,28 @@ mod tests {
                 *want,
                 "{call:?} {def:?} {parent}"
             );
+        }
+        // A Claude alias inherits on every non-Anthropic parent, and still maps on Anthropic.
+        let anthropic = "claude-opus-4-6";
+        let inherited = [
+            "chatgpt-codex/gpt-6.2-sol",
+            "grok-sub/grok-4.7",
+            "glm-5.2",
+            "gpt-5.5",
+        ];
+        for alias in ["sonnet", "opus", "haiku"] {
+            assert_eq!(
+                resolve_model(Some(alias), None, anthropic),
+                chela_providers::normalize_model_name(alias),
+                "{alias} on {anthropic}"
+            );
+            for parent in inherited {
+                assert_eq!(
+                    resolve_model(None, Some(alias), parent),
+                    parent,
+                    "{alias} on {parent}"
+                );
+            }
         }
     }
 }

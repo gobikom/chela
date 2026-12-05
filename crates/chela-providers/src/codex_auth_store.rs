@@ -190,31 +190,37 @@ fn create_private(path: &Path) -> Result<std::fs::File, ApiError> {
 /// reasoning as `oauth::create_private_dir`, which this mirrors in the small).
 #[cfg(unix)]
 fn ensure_private_dir(dir: &Path) -> Result<(), ApiError> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::DirBuilderExt;
 
-    if !dir.exists() {
+    let created = if dir.exists() {
+        Ok(())
+    } else {
         if let Some(parent) = dir.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
                 std::fs::create_dir_all(parent).map_err(ApiError::Io)?;
             }
         }
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(dir)
-            .map_err(ApiError::Io)?;
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    };
+    // chela#1247: a concurrent first login can create `dir` between the exists
+    // check and `create`. AlreadyExists is that win, not a failure.
+    finish_private_dir(dir, created)
+}
+
+/// `created` is the result of creating `dir`. [`std::io::ErrorKind::AlreadyExists`]
+/// falls through to the directory and mode checks. Any other create error is
+/// returned unchanged. A path that exists but is not a directory is still refused,
+/// and a directory is tightened to 0700.
+#[cfg(unix)]
+fn finish_private_dir(dir: &Path, created: std::io::Result<()>) -> Result<(), ApiError> {
+    match created {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(ApiError::Io(error)),
     }
-    let meta = std::fs::metadata(dir).map_err(ApiError::Io)?;
-    if !meta.is_dir() {
-        return Err(ApiError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotADirectory,
-            format!("{} is not a directory", dir.display()),
-        )));
-    }
-    if meta.permissions().mode() & 0o077 != 0 {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(ApiError::Io)?;
-    }
-    Ok(())
+    // `metadata`/`set_permissions` follow symlinks. Reuse the credential-dir checks:
+    // refuse a symlink, require a directory we own, then chmod it to 0700.
+    crate::oauth::create_private_dir(dir).map_err(ApiError::Io)
 }
 
 #[cfg(not(unix))]
@@ -365,10 +371,12 @@ fn lock_profile(store: AuthStore, profile: &str) -> ProfileLock {
         // on a first login; create it (0700, same helper as the save) before locking.
         Ok(path) => match path.parent().map(ensure_private_dir) {
             Some(Err(error)) => format!("the credential directory could not be created: {error}"),
-            _ => match acquire_lock(&path.with_extension("lock"), LOCK_STALE, LOCK_WAIT) {
-                Ok(lock) => return lock,
-                Err(reason) => reason,
-            },
+            Some(Ok(())) | None => {
+                match acquire_lock(&path.with_extension("lock"), LOCK_STALE, LOCK_WAIT) {
+                    Ok(lock) => return lock,
+                    Err(reason) => reason,
+                }
+            }
         },
         Err(_) => "the profile path could not be resolved".to_string(),
     };
@@ -1123,6 +1131,108 @@ mod tests {
                 "{store:?}: credential saved"
             );
         }
+    }
+
+    /// chela#1247: `AlreadyExists` from the create is the directory a concurrent first
+    /// login just made. A non-directory at the path is still refused, and a create
+    /// error other than `AlreadyExists` is returned (the parent-is-a-file case, and
+    /// an error whose kind the later checks would not produce).
+    #[cfg(unix)]
+    #[test]
+    fn already_exists_from_create_keeps_the_lock_dir_and_other_errors_do_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "chela-1247-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+
+        let dir = root.join("dir");
+        std::fs::create_dir(&dir).expect("dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        finish_private_dir(
+            &dir,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "race",
+            )),
+        )
+        .expect("already exists on a directory");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "directory tightened to 0700");
+
+        let file = root.join("file");
+        std::fs::write(&file, b"x").expect("file");
+        let err = finish_private_dir(
+            &file,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "race",
+            )),
+        )
+        .expect_err("a file is not a directory");
+        assert!(
+            matches!(err, ApiError::Io(ref io) if io.kind() == std::io::ErrorKind::NotADirectory),
+            "{err:?}"
+        );
+
+        let denied = finish_private_dir(
+            &dir,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "nope",
+            )),
+        )
+        .expect_err("a create error other than AlreadyExists");
+        assert!(
+            matches!(denied, ApiError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+            "{denied:?}"
+        );
+        let nested = ensure_private_dir(&file.join("child")).expect_err("parent is a file");
+        assert!(matches!(nested, ApiError::Io(_)), "{nested:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A symlink at the profile dir is refused. A link to a directory is not chmod'd or written.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_at_the_profile_dir_is_refused() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let _guard = crate::test_env_lock();
+        let home = ChelaHome::new("chela-symlink-store");
+        let link = home.1.join("grok-auth");
+        let target = home.1.join("target-dir");
+        let file = home.1.join("a-file");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&file, b"keep").unwrap();
+        for (dest, label) in [
+            (&target, "dir"),
+            (&home.1.join("missing"), "dangling"),
+            (&file, "file"),
+        ] {
+            let _ = std::fs::remove_file(&link);
+            symlink(dest, &link).unwrap();
+            let err = save_in(AuthStore::Grok, "default", &fake_auth()).expect_err(label);
+            assert!(
+                matches!(&err, ApiError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied && io.to_string().contains("symlink")),
+                "{label}: {err}"
+            );
+        }
+        let dir_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o755, "target mode unchanged");
+        assert!(
+            std::fs::read_dir(&target).unwrap().next().is_none(),
+            "nothing written"
+        );
+        assert!(!home.1.join("missing").exists());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
     }
 
     /// chela#1088: a revoked token (the store still holds the token we sent) is cleared; a

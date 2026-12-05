@@ -774,7 +774,7 @@ fn write_credentials_root(path: &PathBuf, root: &Map<String, Value>) -> io::Resu
 /// confirm the descriptor is the same object `symlink_metadata` inspected. The FILE path
 /// already had this treatment via `create_new` + `O_EXCL`; the directory path did not.
 #[cfg(unix)]
-fn create_private_dir(dir: &std::path::Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &std::path::Path) -> io::Result<()> {
     use std::fs::{DirBuilder, File};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 

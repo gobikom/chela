@@ -565,7 +565,17 @@ impl SubagentContext {
                 |code| format!("exited {code}"),
             );
             let tail = tail_of(&stderr_path);
-            return fail("error", format!("child {how}: {tail}"));
+            let fatal = child_log
+                .as_deref()
+                .and_then(|path| fatal_error_message(Path::new(path)));
+            // Empty stderr used to report `child exited N: ` with nothing after it. A fatal
+            // error event is the child's own diagnostic; other event fields stay unread.
+            let detail = match fatal {
+                Some(message) if tail.is_empty() => message,
+                Some(message) => format!("{tail} (fatal: {message})"),
+                None => tail,
+            };
+            return fail("error", format!("child {how}: {detail}"));
         }
         // chela#912 (review #897 R2): distinguish a read or parse failure from a
         // genuinely empty summary — a swallowed error here makes the fell_back
@@ -906,6 +916,39 @@ fn tail_of(path: &Path) -> String {
     }
 }
 
+/// The `message` of the last `"type":"error"` event with `"fatal":true` in the child's
+/// events file. Capped at 512 bytes on a char boundary. A read error, no such event, or
+/// a non-string message is `None`. No other field is returned.
+fn fatal_error_message(path: &Path) -> Option<String> {
+    const CAP: usize = 512;
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut message = None;
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(|v| v.as_str()) == Some("error")
+            && value.get("fatal").and_then(|v| v.as_bool()) == Some(true)
+        {
+            message = value
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+        }
+    }
+    message.map(|text| {
+        if text.len() <= CAP {
+            text
+        } else {
+            let mut end = CAP;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text[..end].to_string()
+        }
+    })
+}
+
 /// The child's events file, named `events-<agent>-<session>-<ts>-<pid>.jsonl`.
 fn find_log_in(logs: &Path, pid: u32) -> Option<String> {
     let suffix = format!("-{pid}.jsonl");
@@ -1236,6 +1279,106 @@ mod tests {
             error.contains("exited 3") && error.contains("boom"),
             "{error}"
         );
+    }
+
+    /// chela#1173: a child that dies on a fatal provider error writes it only to its events
+    /// log. An empty stderr tail must still carry that message, and no other event field.
+    #[test]
+    fn fatal_provider_auth_event_fills_an_empty_stderr_tail() {
+        let leak = "fake-token-DO-NOT-PRINT";
+        let message = "provider_auth: credential missing";
+        let earlier =
+            r#"{"type":"error","code":"provider_auth","fatal":true,"message":"earlier-fatal"}"#;
+        let fatal = format!(
+            r#"{{"type":"error","code":"provider_auth","fatal":true,"message":"{message}","leak":"{leak}"}}"#
+        );
+        let empty = Fixture::new(
+            "fatal-empty",
+            &logging(&format!(
+                "echo '{earlier}' > \"$L\"\necho '{fatal}' >> \"$L\"\nexit 3"
+            )),
+        );
+        let error = empty
+            .ctx()
+            .run_blocking("c", CALL)
+            .expect_err("exit 3")
+            .to_string();
+        assert_eq!(error, format!("child exited 3: {message}"));
+        assert!(
+            !error.contains(leak) && !error.contains("earlier-fatal"),
+            "{error}"
+        );
+
+        let both = Fixture::new(
+            "fatal-both",
+            &logging(&format!("echo '{fatal}' > \"$L\"\necho boom >&2\nexit 3")),
+        );
+        let error = both
+            .ctx()
+            .run_blocking("c", CALL)
+            .expect_err("exit 3")
+            .to_string();
+        assert_eq!(error, format!("child exited 3: boom (fatal: {message})"));
+        assert_eq!(error.matches("(fatal:").count(), 1, "{error}");
+        assert!(!error.contains(leak), "{error}");
+    }
+
+    /// No events file, or a file with no fatal error, keeps the stderr text alone.
+    #[test]
+    fn child_exit_without_a_fatal_event_keeps_the_stderr_text() {
+        let none = Fixture::new("nofile", "exit 3");
+        let error = none
+            .ctx()
+            .run_blocking("c", CALL)
+            .expect_err("exit 3")
+            .to_string();
+        assert_eq!(error, "child exited 3: ");
+
+        let body = "echo '{\"type\":\"error\",\"code\":\"provider_auth\",\"fatal\":false,\"message\":\"should-not-use\"}' > \"$L\"\necho boom >&2\nexit 3";
+        let nonfatal = Fixture::new("nonfatal", &logging(body));
+        let error = nonfatal
+            .ctx()
+            .run_blocking("c", CALL)
+            .expect_err("exit 3")
+            .to_string();
+        assert_eq!(error, "child exited 3: boom");
+        assert!(
+            !error.contains("should-not-use") && !error.contains("fatal:"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn fatal_error_message_is_the_last_fatal_capped_and_never_panics() {
+        let dir = std::env::temp_dir().join(format!(
+            "chela-1173-fatal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        assert!(fatal_error_message(&dir.join("missing.jsonl")).is_none());
+        assert!(
+            fatal_error_message(&dir).is_none(),
+            "a directory is a read error"
+        );
+        let path = dir.join("events.jsonl");
+        let mut long = "m".repeat(511);
+        long.push('é');
+        std::fs::write(
+            &path,
+            format!(
+                "not json\n{{\"type\":\"error\",\"fatal\":false,\"message\":\"skip\"}}\n{{\"type\":\"error\",\"fatal\":true,\"message\":\"{long}\"}}\n"
+            ),
+        )
+        .expect("write");
+        let got = fatal_error_message(&path).expect("fatal");
+        assert_eq!(got, "m".repeat(511));
+        assert!(!got.contains('é') && !got.contains("skip"), "{got}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A fake child that writes its events log (`events-fake-s-0-<pid>.jsonl`) the way the real

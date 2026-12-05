@@ -489,6 +489,13 @@ impl Display for ApiError {
                     "saved OAuth token is expired and no refresh token is available"
                 )
             }
+            // Fixed text, no prefix: the reload line must not carry a token or a URL.
+            Self::Auth(message)
+                if message == crate::login_grok::GROK_REFRESH_FAILED
+                    || message == crate::login_grok::GROK_REFRESH_NOT_SAVED =>
+            {
+                f.write_str(message)
+            }
             Self::Auth(message) => write!(f, "auth error: {message}"),
             Self::InvalidApiKeyEnv(error) => {
                 write!(
@@ -653,6 +660,11 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
             "saved claude-sub token is expired and has no refresh token — run `chela login`"
                 .to_string(),
         ),
+        // Not a store that failed to open. Before `Io`, which is every unreadable credential.
+        _ if crate::login_grok::grok_refresh_not_saved(error) => (
+            CODE_PROVIDER_AUTH,
+            crate::login_grok::GROK_REFRESH_NOT_SAVED.to_string(),
+        ),
         // A stored credential that will not parse, or a store that will not open. `Io` covers
         // permission-denied and the parse failures the credential reader converts to
         // `InvalidData`; `Json` covers a malformed token payload.
@@ -694,6 +706,11 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
         ApiError::Http(_) => (
             CODE_PROVIDER_UNREACHABLE,
             format!("could not reach the provider: {error} — check connectivity and retry"),
+        ),
+        // Grok 2xx body unreadable or not JSON: a refresh failure, not a store read.
+        _ if crate::login_grok::grok_refresh_failure(error) => (
+            CODE_PROVIDER_UNREACHABLE,
+            crate::login_grok::GROK_REFRESH_FAILED.to_string(),
         ),
         other => (CODE_PROVIDER_AUTH, format!("provider auth failed: {other}")),
     }

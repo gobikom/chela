@@ -12,8 +12,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_CAP: usize = 64 * 1024;
 const NO_LOGIN: &str = "no Grok login — run `chela login grok`";
 const AUTH_FAILED: &str = "xAI authentication failed — run `chela login grok`";
-const REFRESH_TRANSPORT: &str = "Grok token refresh failed: network/IO error";
+const REFRESH_TRANSPORT: &str = crate::login_grok::GROK_REFRESH_FAILED;
 const UNREADABLE: &str = "usage grok failed: Grok credential unreadable";
+/// A save that failed after the refresh succeeded. Fixed text: the inner error is not printed.
+const REFRESH_NOT_SAVED: &str = crate::login_grok::GROK_REFRESH_NOT_SAVED;
 const BAD_USER: &str = "xAI account id could not be verified; billing not requested";
 pub const EMPTY_REPORT: &str = "No Grok usage figures in the response.";
 
@@ -66,7 +68,12 @@ struct Additional {
 
 /// Printable credit usage. Errors carry no token and no account identity.
 pub async fn fetch_report() -> Result<String, GrokUsageError> {
-    let token = match crate::login_grok::resolve_grok_for_profile("default").await {
+    fetch_report_at(crate::grok_auth::GROK_ISSUER).await
+}
+
+/// [`fetch_report`] against `issuer` (tests point a refresh at a local listener).
+async fn fetch_report_at(issuer: &str) -> Result<String, GrokUsageError> {
+    let token = match crate::login_grok::resolve_grok_at(issuer, "default").await {
         Ok(Some(auth)) => auth.access_token,
         Ok(None) => return Err(GrokUsageError::Auth(NO_LOGIN.to_string())),
         Err(error) => return Err(usage_error(error)),
@@ -105,6 +112,8 @@ pub async fn fetch_report() -> Result<String, GrokUsageError> {
 fn resolve_failure(error: &crate::ApiError) -> GrokUsageError {
     if crate::login_grok::grok_login_failure(error) {
         GrokUsageError::Auth(AUTH_FAILED.to_string())
+    } else if crate::login_grok::grok_refresh_failure(error) {
+        GrokUsageError::Failed(REFRESH_TRANSPORT.into())
     } else if let crate::ApiError::Api { status, .. } = error {
         GrokUsageError::Failed(format!("Grok token refresh failed: {}", status.as_u16()))
     } else if matches!(
@@ -118,21 +127,17 @@ fn resolve_failure(error: &crate::ApiError) -> GrokUsageError {
     }
 }
 
-/// A store that cannot be read is Json, or Io that is not the post-refresh save note.
-/// That note is itself an Io error, and it is a refresh failure, not an unread file.
+/// An `Io` error from the load is an unreadable store, except the post-refresh save,
+/// which is [`REFRESH_NOT_SAVED`] and nothing else. A refresh-response `Json` is not a
+/// store read — [`resolve_failure`] reports it as [`REFRESH_TRANSPORT`].
 fn usage_error(error: crate::ApiError) -> GrokUsageError {
-    let unread_store = match &error {
-        crate::ApiError::Json(_) => true,
-        crate::ApiError::Io(io) => !io
-            .to_string()
-            .contains("was refreshed but could not be saved"),
-        _ => false,
-    };
-    if unread_store {
-        GrokUsageError::Failed(UNREADABLE.into())
-    } else {
-        resolve_failure(&error)
+    if crate::login_grok::grok_refresh_not_saved(&error) {
+        return GrokUsageError::Failed(REFRESH_NOT_SAVED.into());
     }
+    if matches!(error, crate::ApiError::Io(_)) {
+        return GrokUsageError::Failed(UNREADABLE.into());
+    }
+    resolve_failure(&error)
 }
 #[rustfmt::skip] // one line: LOC budget
 fn userid_header(user_id: &str) -> Result<reqwest::header::HeaderValue, GrokUsageError> {
@@ -751,12 +756,45 @@ mod tests {
         let unread = usage_error(store);
         assert_eq!(unread.to_string(), UNREADABLE);
         assert!(!unread.to_string().contains(secret), "{unread}");
-        let saved = crate::ApiError::Io(std::io::Error::other(format!(
-            "the Grok credential was refreshed but could not be saved ({secret})"
-        )));
-        let transport = usage_error(saved);
-        assert_eq!(transport.to_string(), REFRESH_TRANSPORT);
-        assert!(!transport.to_string().contains(secret), "{transport}");
+    }
+
+    /// chela#1256: Io, Json and Auth save failures after a refresh all say the refresh
+    /// token may be invalid, and none of them print the cause.
+    #[test]
+    fn save_failure_after_refresh_uses_the_fixed_note_and_hides_the_cause() {
+        let sentinel = "SENTINEL-SAVE-CAUSE";
+        let json_error = serde_json::from_str::<Value>(sentinel).expect_err("json");
+        let json_text = json_error.to_string();
+        assert!(json_text.contains("expected"), "{json_text}");
+        let errors = [
+            crate::login_grok::refreshed_but_not_saved(crate::ApiError::Io(std::io::Error::other(
+                sentinel,
+            ))),
+            crate::login_grok::refreshed_but_not_saved(crate::ApiError::Json(json_error)),
+            crate::login_grok::refreshed_but_not_saved(crate::ApiError::Auth(sentinel.into())),
+        ];
+        for error in errors {
+            let mapped = usage_error(error);
+            assert_eq!(mapped.to_string(), REFRESH_NOT_SAVED);
+            assert_eq!(mapped.exit_status(), 1);
+            assert!(!mapped.to_string().contains(sentinel), "{mapped}");
+            assert!(!mapped.to_string().contains(&json_text), "{mapped}");
+        }
+        // Through `resolve_grok_with`: dropping `.map_err(refreshed_but_not_saved)` is UNREADABLE.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _lock = crate::test_env_lock();
+            let home = Isolated::new("unsaved");
+            let dir = home.dir.join("grok-auth");
+            stage_dead(sentinel);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let body = r#"{"access_token":"n","refresh_token":"r","expires_in":3600}"#;
+            let error = at(&serve_refresh_body(body, 0)).expect_err("save");
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            assert_eq!(error.to_string(), REFRESH_NOT_SAVED);
+            assert!(!error.to_string().contains(sentinel), "{error}");
+        }
     }
 
     /// B4: a non-static auth error, and variants that are not transport, stay unreadable.
@@ -829,6 +867,91 @@ mod tests {
         assert!(!error.to_string().contains("expired-access-not-a-token"));
     }
 
+    /// chela#1256: a 2xx non-JSON refresh is a refresh failure, not an unreadable store.
+    #[test]
+    fn refresh_response_that_is_not_json_is_a_refresh_failure() {
+        let _lock = crate::test_env_lock();
+        let _home = Isolated::new("refresh-json");
+        let auth = crate::CodexAuth {
+            access_token: "fake-expired-access-not-real".to_string(),
+            refresh_token: "fake-usage-refresh-not-real".to_string(),
+            expires_at: 1,
+            account_id: String::new(),
+        };
+        crate::codex_auth_store::save_login_in(
+            crate::codex_auth_store::AuthStore::Grok,
+            "default",
+            &auth,
+        )
+        .expect("stage");
+        let sentinel = "SENTINEL-NOT-JSON";
+        let issuer = serve_refresh_body(sentinel, 0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let error = runtime
+            .block_on(fetch_report_at(&issuer))
+            .expect_err("invalid refresh json");
+        assert_eq!(error.to_string(), REFRESH_TRANSPORT);
+        assert_eq!(error.exit_status(), 1);
+        assert!(!error.to_string().contains(sentinel), "{error}");
+        assert!(
+            !error.to_string().contains("credential unreadable"),
+            "{error}"
+        );
+    }
+
+    #[rustfmt::skip] // one line: LOC budget
+    fn stage_dead(refresh: &str) {
+        crate::codex_auth_store::save_login_in(crate::codex_auth_store::AuthStore::Grok, "default", &crate::CodexAuth { access_token: "fake-expired-access-not-real".into(), refresh_token: refresh.into(), expires_at: 1, account_id: String::new() }).expect("stage");
+    }
+
+    #[rustfmt::skip] // one line: LOC budget
+    fn at(issuer: &str) -> Result<String, GrokUsageError> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime").block_on(fetch_report_at(issuer))
+    }
+
+    #[rustfmt::skip] // one line: LOC budget
+    fn at_err(issuer: &str) -> crate::ApiError {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime").block_on(crate::login_grok::resolve_grok_at(issuer, "default")).expect_err("resolve")
+    }
+
+    /// `extra` bytes are claimed and never sent, so `response.text()` fails.
+    fn serve_refresh_body(body: &str, extra: usize) -> String {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_request(&mut stream);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len().saturating_add(extra)
+            );
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+            let _ = std::io::Write::flush(&mut stream);
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// A short 2xx body is a refresh failure. `Auth("could not be read")` would be UNREADABLE.
+    #[test]
+    fn refresh_body_that_cannot_be_read_is_a_refresh_failure() {
+        let _lock = crate::test_env_lock();
+        let _home = Isolated::new("refresh-short");
+        stage_dead("SENTINEL-BODY-READ");
+        let body = r#"{"access_token":"a","refresh_token":"b","expires_in":3600}"#;
+        let error = at(&serve_refresh_body(body, 64)).expect_err("short");
+        assert_eq!(error.to_string(), REFRESH_TRANSPORT);
+        assert!(!error.to_string().contains("SENTINEL-BODY-READ"), "{error}");
+    }
+
+    /// A corrupt store file stays unreadable. Deleting the load-step `Json` mapping
+    /// makes this expect [`REFRESH_TRANSPORT`].
     #[test]
     fn unreadable_store_exits_1_without_inner_text() {
         let _lock = crate::test_env_lock();
@@ -843,6 +966,14 @@ mod tests {
         );
         assert_eq!(error.exit_status(), 1);
         assert!(!error.to_string().contains("SECRET-INNER"), "{error}");
+        let raw = at_err("http://127.0.0.1:1");
+        let (code, message) = crate::error::classify_auth_failure(&raw);
+        assert_eq!(code, crate::error::CODE_CREDENTIAL_UNREADABLE);
+        assert!(
+            message.contains("credential store could not be read"),
+            "{message}"
+        );
+        assert!(!message.contains("SECRET-INNER"), "{message}");
         std::fs::remove_file(dir.join("default.json")).expect("remove");
         std::fs::create_dir(dir.join("default.json")).expect("dir file");
         let error = run().expect_err("io");
