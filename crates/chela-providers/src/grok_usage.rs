@@ -12,6 +12,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_CAP: usize = 64 * 1024;
 const NO_LOGIN: &str = "no Grok login — run `chela login grok`";
 const AUTH_FAILED: &str = "xAI authentication failed — run `chela login grok`";
+const REFRESH_TRANSPORT: &str = "Grok token refresh failed: network/IO error";
+const UNREADABLE: &str = "usage grok failed: Grok credential unreadable";
 const BAD_USER: &str = "xAI account id could not be verified; billing not requested";
 pub const EMPTY_REPORT: &str = "No Grok usage figures in the response.";
 
@@ -67,7 +69,7 @@ pub async fn fetch_report() -> Result<String, GrokUsageError> {
     let token = match crate::login_grok::resolve_grok_for_profile("default").await {
         Ok(Some(auth)) => auth.access_token,
         Ok(None) => return Err(GrokUsageError::Auth(NO_LOGIN.to_string())),
-        Err(error) => return Err(resolve_failure(&error)),
+        Err(error) => return Err(usage_error(error)),
     };
     let version = crate::grok_auth::client_version_for_build().await;
     let headers =
@@ -105,8 +107,31 @@ fn resolve_failure(error: &crate::ApiError) -> GrokUsageError {
         GrokUsageError::Auth(AUTH_FAILED.to_string())
     } else if let crate::ApiError::Api { status, .. } = error {
         GrokUsageError::Failed(format!("Grok token refresh failed: {}", status.as_u16()))
+    } else if matches!(
+        error,
+        crate::ApiError::Http(_) | crate::ApiError::Io(_) | crate::ApiError::Json(_)
+    ) {
+        // Fixed text: the inner error can carry a token or a URL.
+        GrokUsageError::Failed(REFRESH_TRANSPORT.into())
     } else {
-        GrokUsageError::Failed("usage grok failed: Grok credential unreadable".into())
+        GrokUsageError::Failed(UNREADABLE.into())
+    }
+}
+
+/// A store that cannot be read is Json, or Io that is not the post-refresh save note.
+/// That note is itself an Io error, and it is a refresh failure, not an unread file.
+fn usage_error(error: crate::ApiError) -> GrokUsageError {
+    let unread_store = match &error {
+        crate::ApiError::Json(_) => true,
+        crate::ApiError::Io(io) => !io
+            .to_string()
+            .contains("was refreshed but could not be saved"),
+        _ => false,
+    };
+    if unread_store {
+        GrokUsageError::Failed(UNREADABLE.into())
+    } else {
+        resolve_failure(&error)
     }
 }
 #[rustfmt::skip] // one line: LOC budget
@@ -663,21 +688,91 @@ mod tests {
             assert_eq!(mapped.exit_status(), 3);
             assert!(matches!(mapped, GrokUsageError::Auth(_)));
         }
-        let secret = "SECRET-INNER";
-        let cases = [
-            crate::ApiError::Auth(secret.into()),
-            crate::ApiError::Io(std::io::Error::other(secret)),
-            crate::ApiError::Json(serde_json::from_str::<Value>(secret).expect_err("json")),
-        ];
-        for error in cases {
-            let mapped = resolve_failure(&error);
-            assert_eq!(
-                mapped.to_string(),
-                "usage grok failed: Grok credential unreadable"
+    }
+
+    /// B2: a transport `Http` names the refresh, hides the inner text, and stays exit 1.
+    #[test]
+    fn resolve_failure_http_names_transport_and_hides_the_inner_text() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let error = runtime
+            .block_on(async {
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .connect_timeout(std::time::Duration::from_secs(2))
+                    .timeout(std::time::Duration::from_secs(2))
+                    .build()
+                    .expect("client")
+                    .get(format!("http://127.0.0.1:{port}/SECRET-INNER"))
+                    .send()
+                    .await
+            })
+            .expect_err("connection refused");
+        let error = crate::ApiError::Http(error.without_url());
+        let via_resolve = resolve_failure(&error);
+        let via_usage = usage_error(error);
+        for mapped in [via_resolve, via_usage] {
+            assert_eq!(mapped.to_string(), REFRESH_TRANSPORT);
+            assert_eq!(mapped.exit_status(), 1);
+            assert!(matches!(mapped, GrokUsageError::Failed(_)));
+            assert!(!mapped.to_string().contains("SECRET-INNER"), "{mapped}");
+            assert!(
+                !mapped.to_string().contains("credential unreadable"),
+                "{mapped}"
             );
+        }
+    }
+
+    /// B3: `Io` and `Json` name the refresh and hide the inner text.
+    #[test]
+    fn resolve_failure_io_and_json_name_transport_and_hide_the_inner_text() {
+        let secret = "SECRET-INNER";
+        let io = crate::ApiError::Io(std::io::Error::other(secret));
+        let json_error = serde_json::from_str::<Value>(secret).expect_err("json");
+        let json_inner = json_error.to_string();
+        let json = crate::ApiError::Json(json_error);
+        for error in [io, json] {
+            let mapped = resolve_failure(&error);
+            assert_eq!(mapped.to_string(), REFRESH_TRANSPORT);
             assert_eq!(mapped.exit_status(), 1);
             assert!(!mapped.to_string().contains(secret), "{mapped}");
+            assert!(
+                !json_inner.is_empty() && !mapped.to_string().contains(&json_inner),
+                "inner json text in {mapped}"
+            );
         }
+        // The usage path keeps a pre-refresh store failure on the unreadable message.
+        let store = crate::ApiError::Io(std::io::Error::other(secret));
+        let unread = usage_error(store);
+        assert_eq!(unread.to_string(), UNREADABLE);
+        assert!(!unread.to_string().contains(secret), "{unread}");
+        let saved = crate::ApiError::Io(std::io::Error::other(format!(
+            "the Grok credential was refreshed but could not be saved ({secret})"
+        )));
+        let transport = usage_error(saved);
+        assert_eq!(transport.to_string(), REFRESH_TRANSPORT);
+        assert!(!transport.to_string().contains(secret), "{transport}");
+    }
+
+    /// B4: a non-static auth error, and variants that are not transport, stay unreadable.
+    #[test]
+    fn resolve_failure_keeps_auth_and_other_variants() {
+        let secret = "SECRET-INNER";
+        let auth = crate::ApiError::Auth(secret.into());
+        let mapped = resolve_failure(&auth);
+        assert_eq!(mapped.to_string(), UNREADABLE);
+        assert_eq!(mapped.exit_status(), 1);
+        assert!(matches!(mapped, GrokUsageError::Failed(_)));
+        assert!(!mapped.to_string().contains(secret), "{mapped}");
+        let other = resolve_failure(&crate::ApiError::MissingCodexAuth);
+        assert_eq!(other.to_string(), UNREADABLE);
+        assert_eq!(other.exit_status(), 1);
+        assert!(matches!(other, GrokUsageError::Failed(_)));
     }
 
     /// B9: a rotated credential that is already expired is a login failure (exit 3).

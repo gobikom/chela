@@ -4704,23 +4704,101 @@ mod unfinished_warning_tests {
         assert_eq!(none.len(), 1);
     }
 
-    /// B11: a Grok warn-once line on the shared queue leads the stream and is drained once.
+    /// B1: a Grok warn-once line queued before `stream_live` leads that stream and is drained.
+    /// A Codex-only guard around `prepend_codex_auth_warnings` drops this Grok line.
     #[test]
-    fn grok_warn_once_is_prepended_in_band_and_the_queue_empties() {
+    fn grok_warn_once_reaches_stream_live_and_the_queue_empties() {
+        use std::io::{Read, Write};
         let _lock = test_env_lock();
+        let _no_proxy = super::TestEnvVar::set("NO_PROXY", "*");
+        let _no_proxy_lower = super::TestEnvVar::set("no_proxy", "*");
         let _stale = chela_providers::codex_auth::take_pending_warnings();
+        const SSE: &str = concat!(
+            "event: response.output_text.delta\ndata: {\"delta\":\"hi\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{SSE}",
+            SSE.len()
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    return;
+                };
+                conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .expect("timeout");
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 8192];
+                while let Ok(n @ 1..) = conn.read(&mut buf) {
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw);
+                    let Some(end) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+                let _ = conn.write_all(response.as_bytes());
+                let _ = conn.flush();
+            }
+        });
+        let mut client = super::ChatGptCodexRuntimeClient::new_from_client(
+            chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new("fake-grok-access"),
+                "fake-account".to_string(),
+            )
+            .with_base_url(format!("http://127.0.0.1:{port}/v1/responses"))
+            .with_flavor(chela_providers::responses_api::ResponsesFlavor::Grok {
+                version: "1.2.3".to_string(),
+            }),
+            "grok-sub/grok-4.7",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("local client");
+        let request = || ApiRequest {
+            system_prompt: vec!["provider test".to_string()],
+            task_state: None,
+            messages: vec![ConversationMessage::user_text("hello")],
+        };
         chela_providers::codex_auth::push_pending_warning_for_test("fake grok warning");
-        let mut events = vec![AssistantEvent::TextDelta("hi".to_string())];
-        prepend_codex_auth_warnings(&mut events);
-        assert!(matches!(
-            events.as_slice(),
-            [AssistantEvent::ProviderWarning(w), AssistantEvent::TextDelta(_)]
-                if w == "fake grok warning"
-        ));
+        let first = client
+            .stream_live(request(), &mut chela_kernel::NoLiveSink)
+            .expect("first stream");
+        assert!(
+            matches!(
+                first.events.first(),
+                Some(AssistantEvent::ProviderWarning(w)) if w == "fake grok warning"
+            ),
+            "{:?}",
+            first.events
+        );
         assert!(chela_providers::codex_auth::take_pending_warnings().is_empty());
-        let mut again = vec![AssistantEvent::TextDelta("hi".to_string())];
-        prepend_codex_auth_warnings(&mut again);
-        assert_eq!(again.len(), 1);
+        let second = client
+            .stream_live(request(), &mut chela_kernel::NoLiveSink)
+            .expect("second stream");
+        assert!(
+            second.events.iter().all(|event| {
+                !matches!(event, AssistantEvent::ProviderWarning(w) if w == "fake grok warning")
+            }),
+            "{:?}",
+            second.events
+        );
+        assert!(chela_providers::codex_auth::take_pending_warnings().is_empty());
+        server.join().expect("server");
     }
 
     #[test]

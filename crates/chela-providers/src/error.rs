@@ -93,10 +93,12 @@ pub enum ApiError {
     InvalidApiKeyEnv(EnvVarProblem),
     /// A base-URL override was set to something a credential must not be sent to.
     ///
+    /// The `&'static str` is the environment variable that was refused
+    /// (`ANTHROPIC_BASE_URL`, `GROK_SUB_BASE_URL`, or `CHATGPT_CODEX_BASE_URL`).
     /// Rejected rather than silently replaced with the default: a fallback hides a
     /// misconfigured or hostile value, and the operator cannot then tell which host the
-    /// credential went to.
-    InvalidBaseUrl(BaseUrlProblem),
+    /// credential went to. The refused value is not stored.
+    InvalidBaseUrl(&'static str, BaseUrlProblem),
     Http(reqwest::Error),
     Io(std::io::Error),
     Json(serde_json::Error),
@@ -199,7 +201,7 @@ impl ApiError {
             | Self::ExpiredOAuthToken
             | Self::Auth(_)
             | Self::InvalidApiKeyEnv(_)
-            | Self::InvalidBaseUrl(_)
+            | Self::InvalidBaseUrl(_, _)
             | Self::Io(_)
             | Self::Json(_)
             | Self::InvalidRequestHeader { .. }
@@ -494,7 +496,7 @@ impl Display for ApiError {
                     "failed to read ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY: {error}"
                 )
             }
-            Self::InvalidBaseUrl(problem) => write!(f, "base URL rejected: {problem}"),
+            Self::InvalidBaseUrl(var, problem) => write!(f, "{var} rejected: {problem}"),
             Self::Http(error) => write!(f, "http error: {error}"),
             Self::Io(error) => write!(f, "io error: {error}"),
             Self::Json(error) => write!(f, "json error: {error}"),
@@ -672,7 +674,7 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
         ),
         // Not an auth fault and not a credential fault: the credential may be perfectly
         // good, and the operator action is to fix the endpoint, not to log in again.
-        ApiError::InvalidBaseUrl(_) => (
+        ApiError::InvalidBaseUrl(_, _) => (
             CODE_PROVIDER_UNREACHABLE,
             format!("{error} — unset it to use the default endpoint"),
         ),

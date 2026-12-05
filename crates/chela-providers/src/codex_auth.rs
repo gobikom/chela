@@ -298,6 +298,7 @@ mod tests {
     /// chela#1120: the process-wide queue is reset by the test hook and drained by the flush.
     #[test]
     fn the_process_queue_is_drained_by_the_flush() {
+        let _queue = crate::test_warn_queue_lock();
         super::reset_pending_warnings();
         let flag = std::sync::atomic::AtomicBool::new(false);
         assert!(super::warn_once(&flag, "fake process warning"));

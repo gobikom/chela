@@ -111,7 +111,7 @@ impl ProviderKind {
     ///
     /// # Errors
     /// [`ApiError::InvalidBaseUrl`] for a refused Codex or Grok override. The error names
-    /// the check and does not quote the value.
+    /// the variable and the check, and does not quote the value.
     pub fn resolve_base_url(self) -> Result<String, ApiError> {
         let Some(var) = self.base_url_env() else {
             return Ok(self.default_base_url().to_string());
@@ -125,14 +125,15 @@ impl ProviderKind {
             Err(std::env::VarError::NotPresent) => Ok(self.default_base_url().to_string()),
             // The payload is the raw bytes. Drop them; the error must not carry the value.
             Err(std::env::VarError::NotUnicode(_)) => {
-                Err(ApiError::InvalidBaseUrl(BaseUrlProblem::Unparseable))
+                Err(ApiError::InvalidBaseUrl(var, BaseUrlProblem::Unparseable))
             }
             Ok(value) => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
                     return Ok(self.default_base_url().to_string());
                 }
-                crate::client::validate_base_url(trimmed).map_err(ApiError::InvalidBaseUrl)?;
+                crate::client::validate_base_url(trimmed)
+                    .map_err(|problem| ApiError::InvalidBaseUrl(var, problem))?;
                 Ok(trimmed.to_string())
             }
         }
@@ -553,7 +554,7 @@ mod tests {
         let error = ProviderKind::Grok.resolve_base_url().expect_err("refused");
         assert!(matches!(
             error,
-            ApiError::InvalidBaseUrl(BaseUrlProblem::InsecureNonLoopback)
+            ApiError::InvalidBaseUrl("GROK_SUB_BASE_URL", BaseUrlProblem::InsecureNonLoopback)
         ));
         not_quoted(&error, &["proxy.example", "http://proxy"]);
     }
@@ -566,7 +567,7 @@ mod tests {
         let error = ProviderKind::Grok.resolve_base_url().expect_err("refused");
         assert!(matches!(
             error,
-            ApiError::InvalidBaseUrl(BaseUrlProblem::EmbeddedCredentials)
+            ApiError::InvalidBaseUrl("GROK_SUB_BASE_URL", BaseUrlProblem::EmbeddedCredentials)
         ));
         not_quoted(&error, &["user:pw", "pw", "proxy.example"]);
     }
@@ -601,7 +602,7 @@ mod tests {
             let error = ProviderKind::Grok.resolve_base_url().expect_err("bytes");
             assert!(matches!(
                 error,
-                ApiError::InvalidBaseUrl(BaseUrlProblem::Unparseable)
+                ApiError::InvalidBaseUrl("GROK_SUB_BASE_URL", BaseUrlProblem::Unparseable)
             ));
             not_quoted(&error, &["proxy.example"]);
         }
@@ -630,15 +631,64 @@ mod tests {
         let insecure = resolve().expect_err("insecure");
         assert!(matches!(
             insecure,
-            ApiError::InvalidBaseUrl(BaseUrlProblem::InsecureNonLoopback)
+            ApiError::InvalidBaseUrl(
+                "CHATGPT_CODEX_BASE_URL",
+                BaseUrlProblem::InsecureNonLoopback
+            )
         ));
         not_quoted(&insecure, &["proxy.example"]);
         std::env::set_var("CHATGPT_CODEX_BASE_URL", "https://user:pw@proxy.example/");
         let embedded = resolve().expect_err("userinfo");
         assert!(matches!(
             embedded,
-            ApiError::InvalidBaseUrl(BaseUrlProblem::EmbeddedCredentials)
+            ApiError::InvalidBaseUrl(
+                "CHATGPT_CODEX_BASE_URL",
+                BaseUrlProblem::EmbeddedCredentials
+            )
         ));
         not_quoted(&embedded, &["user:pw", "pw", "proxy.example"]);
+    }
+
+    /// B5: a refused override names the variable, for Grok, Codex, and Anthropic.
+    #[test]
+    fn refused_base_url_names_its_variable() {
+        let _lock = crate::test_env_lock();
+        for (kind, var) in [
+            (ProviderKind::Grok, "GROK_SUB_BASE_URL"),
+            (ProviderKind::ChatGptCodex, "CHATGPT_CODEX_BASE_URL"),
+        ] {
+            let _env = EnvRestore::set(var, "http://proxy.example/");
+            let text = kind.resolve_base_url().expect_err("refused").to_string();
+            assert!(text.starts_with(&format!("{var} rejected:")), "{text}");
+            assert!(!text.contains("proxy.example"), "{text}");
+            assert!(!text.contains("http://"), "{text}");
+        }
+        let _env = EnvRestore::set("ANTHROPIC_BASE_URL", "http://proxy.example/");
+        let text = crate::read_base_url().expect_err("refused").to_string();
+        assert!(text.starts_with("ANTHROPIC_BASE_URL rejected:"), "{text}");
+        assert!(!text.contains("proxy.example"), "{text}");
+        assert!(!text.contains("http://"), "{text}");
+    }
+
+    /// B6: the refused value is absent from Display and Debug.
+    #[test]
+    fn refused_base_url_never_quotes_the_value() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::set(
+            "GROK_SUB_BASE_URL",
+            "https://user:SECRET-INNER@proxy.example/hidden",
+        );
+        let error = ProviderKind::Grok.resolve_base_url().expect_err("refused");
+        assert!(error.to_string().starts_with("GROK_SUB_BASE_URL rejected:"));
+        not_quoted(
+            &error,
+            &[
+                "SECRET-INNER",
+                "proxy.example",
+                "https://",
+                "hidden",
+                "user:",
+            ],
+        );
     }
 }

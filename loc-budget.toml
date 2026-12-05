@@ -852,7 +852,8 @@ chela-tools = 16493
 # 11361 -> 11425 (chela#1251, loc_bump, 2026-12-04): exact +64, Codex and Grok base-URL validation, the rotated-expired login string, token-refresh status mapping, the registry prefix check and the Grok stream model guard. Measured 11361 at origin/main f64871e, 11425 at this head via python3 scripts/loc-count.py. No cap lowered.
 # 11425 -> 11448 (chela#1251, loc_bump, 2026-12-04): exact +23, a slow Grok version lookup queues one warn-once line instead of an eprintln on every process. Measured 11425 at 94ccb4b, 11448 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11448 -> 11452 (chela#1251, loc_bump, 2026-12-04): exact +4, the openai-codex registry cross-check accepts a model that detects as plain OpenAI. Measured 11448 at 881d681, 11452 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-providers = 11452
+# 11452 -> 11486 (chela#1256, loc_bump, 2026-12-05): exact +34, InvalidBaseUrl names the refused variable, and a Grok refresh transport failure has its own message while an unread store stays unreadable. Measured 11452 at origin/main f5a3373, 11486 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-providers = 11486
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1883,7 +1884,8 @@ chela = 11614
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 56497 (main, chela#904) + 569 -> 57066 (chela#903 merge with main): main raised the total to 56497 and this PR to 56727 on the same base; the merged tree measures 57066 via scripts/loc-gate.sh. No cap lowered.
-max = 71687
+max = 71721
+# 71687 -> 71721 (chela#1256, loc_bump, 2026-12-05): exact +34, the chela-providers raise above. Measured 71687 at origin/main f5a3373, 71721 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71683 -> 71687 (chela#1251, loc_bump, 2026-12-04): exact +4, the chela-providers raise above. Measured 71683 at 881d681, 71687 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71658 -> 71683 (chela#1251, loc_bump, 2026-12-04): exact +25, the chela-providers +23 and chela-context +2 raises above. Measured 71658 at 94ccb4b, 71683 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71548 -> 71658 (chela#1251, loc_bump, 2026-12-04): exact +110, the chela-context +21, chela-providers +64, chela-tools +9 and chela +16 production deltas (tools was 3 under its cap and chela was 4 under its cap, so those cap raises are +6 and +12). Measured 71548 at origin/main f64871e, 71658 at this head via scripts/loc-gate.sh. No cap lowered.
@@ -2276,7 +2278,8 @@ chela-policy = 2187
 # 12270 -> 12500 (chela#1251): base-URL boundary tests, the registry mismatch test, the foreign-model stream test, and the usage login and status mappings. Measured via python3 scripts/loc-count.py.
 # 12500 -> 12603 (chela#1251): the fast and slow Grok version-lookup warning tests. Measured via scripts/loc-gate.sh.
 # 12603 -> 12684 (chela#1251): bare and prefixed Codex ids, the real-registry id set, and the foreign-provider rejections. Measured via scripts/loc-gate.sh.
-chela-providers = 12684
+# 12684 -> 12809 (chela#1256): base-URL variable tests and the refresh transport mapping tests. Measured via scripts/loc-gate.sh.
+chela-providers = 12809
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 # 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.
@@ -2364,7 +2367,8 @@ chela-rpc = 1182
 # 17758 -> 18066 (chela#1240 PR-3): x_search parser and mock HTTP tests. Measured via python3 scripts/loc-count.py.
 # 18066 -> 18268 (chela#1240 PR-3 R1): auth mapping, 200-path redaction, URL and title hygiene, date, output_text and registration-gate tests. Measured via python3 scripts/loc-count.py.
 # 18268 -> 18286 (chela#1251): the shared-queue in-band warning test. Measured via python3 scripts/loc-count.py.
-chela-tools = 18286
+# 18286 -> 18364 (chela#1256): the Grok warn-once line is asserted through stream_live. Measured via scripts/loc-gate.sh.
+chela-tools = 18364
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.

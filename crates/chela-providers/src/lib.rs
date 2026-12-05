@@ -214,6 +214,22 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Serialises tests that touch the process-wide auth warn queue.
+/// Separate from [`test_env_mutex`]: that lock is not reentrant, and a slow version
+/// lookup must not hold the environment lock.
+#[cfg(test)]
+pub(crate) fn test_warn_queue_lock() -> std::sync::MutexGuard<'static, ()> {
+    test_warn_queue_mutex()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+pub(crate) fn test_warn_queue_mutex() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 #[cfg(test)]
 mod serving_model_tests {
     use super::{serving_model, tag_serving_model};

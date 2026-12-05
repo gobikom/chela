@@ -280,7 +280,7 @@ fn runtime_init_failure_names_its_cause() {
     assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
     assert!(
         err.contains("FAIL startup: runtime init failed (exit code 10): [provider_init]")
-            && err.contains("base URL rejected"),
+            && err.contains("ANTHROPIC_BASE_URL rejected"),
         "stderr:\n{err}"
     );
     assert!(!err.contains("only in the event log"), "stderr:\n{err}");

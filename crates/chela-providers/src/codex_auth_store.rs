@@ -1014,6 +1014,7 @@ mod tests {
     /// chela#1110 review: a warning is emitted once per process, not per refresh.
     #[test]
     fn warn_once_emits_only_the_first_time() {
+        let _queue = crate::test_warn_queue_lock();
         let flag = std::sync::atomic::AtomicBool::new(false);
         assert!(crate::codex_auth::warn_once(&flag, "fake warning"));
         assert!(!crate::codex_auth::warn_once(&flag, "fake warning"));

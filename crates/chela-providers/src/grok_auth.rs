@@ -206,16 +206,10 @@ mod tests {
         format!("http://127.0.0.1:{port}/cli/stable")
     }
 
-    /// Serialises the two slow-lookup tests: they share the warn-once flag and the queue.
-    fn slow_lookup_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     /// Runs one injected lookup and returns the version plus the slow-lookup lines it queued.
+    /// Caller must not already hold [`crate::test_warn_queue_lock`] (the mutex is not reentrant).
     fn lookup_noting_slow(urls: &[&str]) -> (String, Vec<String>) {
-        let _order = slow_lookup_lock();
+        let _order = crate::test_warn_queue_lock();
         SLOW_VERSION_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
         let prior = crate::codex_auth::take_pending_warnings();
         let version = tokio::runtime::Runtime::new()
@@ -349,7 +343,7 @@ mod tests {
     #[test]
     fn slow_version_lookup_queues_one_warning() {
         let (url, release) = serve_until_released("9.8.7".to_string());
-        let _order = slow_lookup_lock();
+        let _order = crate::test_warn_queue_lock();
         SLOW_VERSION_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
         let prior = crate::codex_auth::take_pending_warnings();
         let client = reqwest::Client::new();

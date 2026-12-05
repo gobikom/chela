@@ -835,21 +835,25 @@ fn read_auth_token() -> Option<String> {
 ///
 /// # Errors
 /// [`ApiError::InvalidBaseUrl`] when the variable is set and fails any of those checks.
-/// The error names the failed check and never echoes the value.
+/// The error names `ANTHROPIC_BASE_URL` and the failed check, and never echoes the value.
 pub fn read_base_url() -> Result<String, ApiError> {
     let raw = match std::env::var("ANTHROPIC_BASE_URL") {
         Ok(value) => value,
         Err(std::env::VarError::NotPresent) => return Ok(DEFAULT_BASE_URL.to_string()),
         // The payload holds the raw value; discard it rather than carry it into an error.
         Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(ApiError::InvalidBaseUrl(BaseUrlProblem::Unparseable))
+            return Err(ApiError::InvalidBaseUrl(
+                "ANTHROPIC_BASE_URL",
+                BaseUrlProblem::Unparseable,
+            ));
         }
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(DEFAULT_BASE_URL.to_string());
     }
-    validate_base_url(trimmed).map_err(ApiError::InvalidBaseUrl)?;
+    validate_base_url(trimmed)
+        .map_err(|problem| ApiError::InvalidBaseUrl("ANTHROPIC_BASE_URL", problem))?;
     Ok(trimmed.to_string())
 }
 
@@ -2368,7 +2372,7 @@ mod tests {
     fn rejecting_a_url_with_userinfo_never_echoes_it() {
         let error = super::validate_base_url("https://alice:hunter2@api.anthropic.com")
             .expect_err("must be rejected");
-        let error = super::ApiError::InvalidBaseUrl(error);
+        let error = super::ApiError::InvalidBaseUrl("ANTHROPIC_BASE_URL", error);
 
         for rendered in [format!("{error}"), format!("{error:?}")] {
             assert!(!rendered.contains("hunter2"), "password leaked: {rendered}");
@@ -2413,8 +2417,11 @@ mod tests {
             std::env::set_var("ANTHROPIC_BASE_URL", hostile);
             let result = super::read_base_url();
             assert!(
-                matches!(result, Err(super::ApiError::InvalidBaseUrl(_))),
-                "{hostile} must be refused, not silently replaced with the default — got {result:?}"
+                matches!(
+                    result,
+                    Err(super::ApiError::InvalidBaseUrl("ANTHROPIC_BASE_URL", _))
+                ),
+                "a set hostile base URL must be refused, not replaced with the default — got {result:?}"
             );
         }
 
