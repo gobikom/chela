@@ -357,7 +357,8 @@
 # 11859 -> 11865 (chela#1248, loc_bump, 2026-12-04): exact +6, DenyCause::Uninspectable and its reason arm. Measured via scripts/loc-gate.sh: 11859 at origin/main 85b70a1, 11865 at this head. No cap lowered.
 # 11865 -> 11870 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): set_attempt_deadline and the Box<dyn ApiClient> forward. Measured 11865 at origin/main, 11870 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11870 -> 11990 (chela#1242 E1a, loc_bump, 2026-12-06): exact +120, PaidBudgetConfig (cap, period, warn percents) with profile and env parsing that rejects negative, non-finite and garbage values, plus the ApiClient::set_send_guard default hook and its Box forward. Measured 11870 at origin/main a70c0c1, 11990 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 11990
+# 11990 -> 12053 -> 12069 (chela#1242 E1c, loc_bump): +63 for host policy and cap precedence, then +16 for strict schema and actionable errors in #1267 R1. Measured at origin/main 6218498, R1 review head d316208 and this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 12069
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1901,9 +1902,10 @@ chela = 11700
 # 58985 -> 59025 (chela#945, loc_bump): +37 chela-tools and +3 chela, measured with scripts/loc-gate.sh.
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 72370 -> 72693 (chela#1242 E1a, loc_bump and envelope_raise, 2026-12-06): exactly the chela-context +192, chela-kernel +120 and chela-providers +11 raises above. Measured 72370 at origin/main a70c0c1, 72693 at this head via scripts/loc-gate.sh. No cap lowered.
+# 72693 -> 72756 -> 72772 (chela#1242 E1c, envelope_raise): +63 in chela-kernel, then +16 in #1267 R1. Measured at origin/main 6218498, R1 review head d316208 and this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 72286 -> 72370 (chela batch D R1 fixes (#1262)): the chela-tools +17 and chela-providers +67 raises above. Measured 72286 at cf0a377, 72370 at this head via scripts/loc-gate.sh. No cap lowered.
-max = 72693
+max = 72772
 # 72071 -> 72286 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): the six raises above (210) plus 5 in an under-cap crate. Measured 72071 at origin/main, 72286 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71890 -> 72071 (chela batch C (#1197, #1234, #1259 Lows), loc_bump, 2026-12-05): the chela, chela-tools and chela-transport raises above. Measured 71890 at origin/main, 72071 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71818 -> 71890 (chela#1259 batch B: #1140, #1173 Low, loc_bump, 2026-12-05): the chela-tools and chela-transport raises above. Measured 71818 at origin/main, 71890 at this head via scripts/loc-gate.sh. No cap lowered.
