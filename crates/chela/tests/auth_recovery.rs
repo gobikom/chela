@@ -180,6 +180,84 @@ fn stderr(out: &Output) -> String {
 }
 
 #[test]
+fn paid_budget_loaded_at_cli_startup_guards_paid_but_not_bearer_requests() {
+    for (model, credential, corrupt, expected) in [
+        (
+            "claude-opus-5",
+            "ANTHROPIC_API_KEY",
+            false,
+            Some("paid_budget_exhausted"),
+        ),
+        (
+            "gpt-5.5",
+            "OPENAI_API_KEY",
+            false,
+            Some("paid_budget_exhausted"),
+        ),
+        (
+            "claude-opus-5",
+            "ANTHROPIC_API_KEY",
+            true,
+            Some("paid_budget_unavailable"),
+        ),
+        ("claude-opus-5", "ANTHROPIC_AUTH_TOKEN", false, None),
+    ] {
+        let sandbox = Sandbox::new("paid-budget-wiring");
+        let dir = sandbox.0.join("home/.chela");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[paid_budget]\npaid_budget_usd_per_period = 0.000001\n",
+        )
+        .unwrap();
+        if corrupt {
+            std::fs::write(dir.join("budget.db"), "not a database").unwrap();
+        }
+        let (url, requests) = mock_provider(0);
+        let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args([
+                "-p",
+                "hi",
+                "--output-format",
+                "stream-json",
+                "--model",
+                model,
+            ])
+            .current_dir(sandbox.0.join("cwd"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", sandbox.0.join("home"))
+            .env("CHELA_HOME", sandbox.0.join("chela-home"))
+            .env("TMPDIR", sandbox.0.join("tmp"))
+            .env(credential, "fixture-token")
+            .env("ANTHROPIC_BASE_URL", &url)
+            .env("OPENAI_BASE_URL", &url)
+            .output()
+            .unwrap();
+        let evs = events(&out);
+        if let Some(code) = expected {
+            assert!(!out.status.success(), "{model}/{credential}: {evs:?}");
+            assert!(
+                of_type(&evs, "error").iter().any(|e| e["code"] == code),
+                "{model}/{credential}: {evs:?}; {}",
+                stderr(&out)
+            );
+            if corrupt {
+                assert!(
+                    String::from_utf8_lossy(&out.stdout).contains("ledger corrupt"),
+                    "{evs:?}"
+                );
+            }
+            assert_eq!(requests.load(Ordering::SeqCst), 0, "{model}/{credential}");
+        } else {
+            assert!(out.status.success(), "{evs:?}; {}", stderr(&out));
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert!(!dir.join("budget.db").exists());
+        }
+    }
+}
+
+#[test]
 fn one_shot_retries_the_same_model_then_exits_3() {
     let sandbox = Sandbox::new("oneshot");
     let (url, requests) = mock_provider(usize::MAX);

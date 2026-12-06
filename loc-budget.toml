@@ -358,7 +358,8 @@
 # 11865 -> 11870 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): set_attempt_deadline and the Box<dyn ApiClient> forward. Measured 11865 at origin/main, 11870 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11870 -> 11990 (chela#1242 E1a, loc_bump, 2026-12-06): exact +120, PaidBudgetConfig (cap, period, warn percents) with profile and env parsing that rejects negative, non-finite and garbage values, plus the ApiClient::set_send_guard default hook and its Box forward. Measured 11870 at origin/main a70c0c1, 11990 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11990 -> 12053 -> 12069 (chela#1242 E1c, loc_bump): +63 for host policy and cap precedence, then +16 for strict schema and actionable errors in #1267 R1. Measured at origin/main 6218498, R1 review head d316208 and this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 12069
+# 12069 -> 12085 (chela#1242 E1b, loc_bump): task-budget reset and trait forwarding. Measured 12069 at origin/main f3123b2, 12085 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 12085
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -684,7 +685,8 @@ chela-kernel = 12069
 # 16576 -> 16716 (chela batch C (#1197, #1234, #1259 Lows), loc_bump, 2026-12-05): bounded subagent reap, a probed group SIGKILL, and a named truncated fatal line. Measured 16576 at origin/main, 16716 at this head via scripts/loc-gate.sh. No cap lowered.
 # 16716 -> 16754 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): fatal lookback to 1 MiB, both fatal marks, runtime deadline forward, and the AttemptDeadline mapping. Measured 16716 at origin/main, 16754 at this head via scripts/loc-gate.sh. No cap lowered.
 # 16754 -> 16771 (chela batch D R1 fixes (#1262)): a newline-terminated overlong fatal line is named truncated. Measured 16754 at cf0a377, 16771 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 16771
+# 16771 -> 16849 (chela#1242 E1b, loc_bump): runtime auth/guard wiring, typed refusals and protected file paths, including symlinked homes and mixed-case filenames. Measured 16771 at origin/main f3123b2, 16849 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 16849
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -865,7 +867,8 @@ chela-tools = 16771
 # 11541 -> 11620 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): header attempt deadline, and budget accounting for the permit wait, credential reload, and a skipped retry note. Measured 11541 at origin/main, 11620 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11620 -> 11687 (chela batch D R1 fixes (#1262)): the permit wait is bounded by the attempt deadline, and a non-success error body is read inside that deadline. Measured 11620 at cf0a377, 11687 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11687 -> 11698 (chela#1242 E1a, loc_bump, 2026-12-06): exact +11, is_paid_api, which classifies a provider credential as metered API or subscription. Measured 11687 at origin/main a70c0c1, 11698 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-providers = 11698
+# 11698 -> 11943 (chela#1242 E1b, loc_bump): pre-send holds, settlement, guarded HTTP, fallback wiring and serving-model pricing in the Anthropic and OpenAI transports. Measured 11698 at origin/main f3123b2, 11943 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-providers = 11943
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -935,7 +938,8 @@ chela-providers = 11698
 # 4866 -> 4868 (chela#1251, loc_bump, 2026-12-04): exact +2, the grok-* family arm so a known Grok id uses the default window without the unknown-model warning. Measured 4866 at 94ccb4b, 4868 at this head via scripts/loc-gate.sh. No cap lowered.
 # 4868 -> 4873 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): display_spans for dual-form redaction. Measured 4868 at origin/main, 4873 at this head via scripts/loc-gate.sh. No cap lowered.
 # 4873 -> 5065 (chela#1242 E1a, loc_bump, 2026-12-06): exact +192, the paid_budget module: SQLite ledger with BEGIN IMMEDIATE reserve, settle and expiry sweep, Asia/Bangkok period key, integer micro-USD arithmetic, the highest-input-rate estimate and the SendGuard trait. Measured 4873 at origin/main a70c0c1, 5065 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-context = 5065
+# 5065 -> 5175 (chela#1242 E1b, loc_bump): task cap, live-reservation settlement and ledger error reporting. Measured 5065 at origin/main f3123b2, 5175 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-context = 5175
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1584,7 +1588,8 @@ chela-tui = 4500
 # 11602 -> 11614 (chela#1251, loc_bump, 2026-12-04): cap +12. Production was 11598 at origin/main f64871e (4 under this cap) and 11614 at this head (exact +16): base_url_or_fail and the xai-grok auth-status arm. Measured via python3 scripts/loc-count.py. No cap lowered.
 # 11614 -> 11647 (chela batch C (#1197, #1234, #1259 Lows), loc_bump, 2026-12-05): the approval default asks for bash unless bash itself has a tier, and the bash-unavailable notice names a requested sandbox. Measured 11614 at origin/main, 11647 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11647 -> 11700 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): sandbox_requested, and redact_separated with the JSON walk so a unicode escape is a real control. Measured 11647 at origin/main, 11700 at this head via scripts/loc-gate.sh. No cap lowered.
-chela = 11700
+# 11700 -> 11751 (chela#1242 E1b, loc_bump): startup ledger and task guard wiring, exposed-budget warning and refusal exit reporting. Measured 11700 at origin/main f3123b2, 11751 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 11751
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1903,9 +1908,10 @@ chela = 11700
 # 59085 -> 59434 (chela#950, a loc_bump): exactly the chela +349 raise above. Measured 59085 at base 9deb81f3 (origin/main), 59434 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 72370 -> 72693 (chela#1242 E1a, loc_bump and envelope_raise, 2026-12-06): exactly the chela-context +192, chela-kernel +120 and chela-providers +11 raises above. Measured 72370 at origin/main a70c0c1, 72693 at this head via scripts/loc-gate.sh. No cap lowered.
 # 72693 -> 72756 -> 72772 (chela#1242 E1c, envelope_raise): +63 in chela-kernel, then +16 in #1267 R1. Measured at origin/main 6218498, R1 review head d316208 and this head via scripts/loc-gate.sh. No cap lowered.
-[total]
 # 72286 -> 72370 (chela batch D R1 fixes (#1262)): the chela-tools +17 and chela-providers +67 raises above. Measured 72286 at cf0a377, 72370 at this head via scripts/loc-gate.sh. No cap lowered.
-max = 72772
+[total]
+# 72772 -> 73272 (chela#1242 E1b, loc_bump): sum of the five measured production increases above. Measured 72772 at origin/main f3123b2, 73272 at this head via scripts/loc-gate.sh. No cap lowered.
+max = 73272
 # 72071 -> 72286 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): the six raises above (210) plus 5 in an under-cap crate. Measured 72071 at origin/main, 72286 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71890 -> 72071 (chela batch C (#1197, #1234, #1259 Lows), loc_bump, 2026-12-05): the chela, chela-tools and chela-transport raises above. Measured 71890 at origin/main, 72071 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71818 -> 71890 (chela#1259 batch B: #1140, #1173 Low, loc_bump, 2026-12-05): the chela-tools and chela-transport raises above. Measured 71818 at origin/main, 71890 at this head via scripts/loc-gate.sh. No cap lowered.

@@ -3253,6 +3253,15 @@ impl AnthropicRuntimeClient {
 /// resetting the conversation. Extracted from the three inline closures so
 /// the mapping invariant is unit-testable rather than copy-pasted.
 fn map_provider_error(error: chela_providers::ApiError) -> RuntimeError {
+    if let chela_providers::ApiError::PaidBudget(ref cause, _) = error {
+        use chela_context::paid_budget::BudgetError::{Exhausted, TaskExhausted};
+        let kind = match cause {
+            TaskExhausted => "task_budget_exhausted",
+            Exhausted => "paid_budget_exhausted",
+            _ => "paid_budget_unavailable",
+        };
+        return RuntimeError::of_known_kind(error.to_string(), kind);
+    }
     if error.is_token_expired() {
         // chela#927: still auth (exit 3), marked so `try_active` can fail
         // fast when a reload cannot change the rejected credential.
@@ -3336,6 +3345,26 @@ fn block_on_interruptible<T>(
 }
 
 impl ApiClient for AnthropicRuntimeClient {
+    fn set_send_guard(
+        &mut self,
+        guard: Option<std::sync::Arc<dyn chela_context::paid_budget::SendGuard>>,
+    ) {
+        let auth = match self.client.auth_source() {
+            AuthSource::ApiKey(key) | AuthSource::ApiKeyAndBearer { api_key: key, .. } => {
+                chela_providers::provider::ProviderAuth::ApiKey(key.clone())
+            }
+            _ => chela_providers::provider::ProviderAuth::None,
+        };
+        self.client.paid_guard = guard
+            .filter(|_| {
+                chela_providers::provider::is_paid_api(
+                    chela_providers::ProviderKind::Anthropic,
+                    &auth,
+                )
+            })
+            .map(chela_providers::paid_send::PaidGuard::new);
+    }
+
     fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.client.attempt_deadline = deadline;
     }
@@ -4303,6 +4332,14 @@ impl OpenAIRuntimeClient {
 }
 
 impl ApiClient for OpenAIRuntimeClient {
+    fn set_send_guard(
+        &mut self,
+        guard: Option<std::sync::Arc<dyn chela_context::paid_budget::SendGuard>>,
+    ) {
+        self.client
+            .set_send_guard(chela_providers::ProviderKind::detect(&self.model), guard);
+    }
+
     fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.client.attempt_deadline = deadline;
     }

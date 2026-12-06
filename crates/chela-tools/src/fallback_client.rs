@@ -321,7 +321,7 @@ pub fn wrap_with_fallback(
     allowed: &BTreeSet<String>,
     use_subscription_auth: bool,
     redactor: &chela_context::redactor::SecretRedactor,
-) -> Box<dyn ApiClient> {
+) -> FallbackApiClient {
     let mut fb = build_fallback_client(
         primary,
         primary_model,
@@ -337,7 +337,7 @@ pub fn wrap_with_fallback(
     // chela#639 review: CHELA_AUTH_BACKOFF_SECS overrides the 30/60/120 s auth
     // backoff; a non-UTF-8 value is passed on (lossy) so it is warned, not dropped.
     let raw = std::env::var_os("CHELA_AUTH_BACKOFF_SECS").map(|v| v.to_string_lossy().into_owned());
-    Box::new(fb.with_auth_backoff_override(raw))
+    fb.with_auth_backoff_override(raw)
 }
 
 /// Builds the (unboxed) `FallbackApiClient` behind [`wrap_with_fallback`],
@@ -1054,8 +1054,7 @@ mod tests {
         .unwrap_or_else(|error| panic!("build_bare_client for glm-5.3 failed: {error}"));
         std::env::remove_var("GLM_API_KEY");
 
-        wrapped
-            .add_model_runtime(second, "glm-5.3".to_string())
+        ApiClient::add_model_runtime(&mut wrapped, second, "glm-5.3".to_string())
             .unwrap_or_else(|error| panic!("add_model_runtime for glm-5.3 failed: {error}"));
         let (gi2, mi2) = wrapped
             .find_model("glm-5.3")

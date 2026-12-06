@@ -22,6 +22,7 @@ pub mod login_grok;
 pub mod model_registry;
 pub mod oauth;
 pub mod openai;
+pub mod paid_send;
 pub mod process_group;
 pub mod provider;
 pub mod responses_api;

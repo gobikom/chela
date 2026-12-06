@@ -1025,6 +1025,7 @@ pub struct ConfinementContext {
     /// Canonicalized operator-sanctioned write roots outside the workspace.
     /// Empty means workspace-only — byte-identical behaviour to pre-#301.
     pub trusted_paths: Vec<PathBuf>,
+    pub paid_budget_dir: Option<PathBuf>,
 }
 
 impl ConfinementContext {
@@ -1037,6 +1038,7 @@ impl ConfinementContext {
         Ok(Self {
             root: workspace_root()?,
             trusted_paths: Vec::new(),
+            paid_budget_dir: None,
         })
     }
 
@@ -1061,6 +1063,7 @@ impl ConfinementContext {
         Ok(Self {
             root: workspace_root()?,
             trusted_paths: canonical_trusted,
+            paid_budget_dir: None,
         })
     }
 }
@@ -1262,9 +1265,46 @@ fn open_confined(path: &str, ctx: &ConfinementContext) -> io::Result<(File, Path
     Ok((file, checked))
 }
 
+fn refuse_paid_budget_write(path: &Path, ctx: &ConfinementContext) -> io::Result<()> {
+    if let Some(dir) = &ctx.paid_budget_dir {
+        let dir = match dir.canonicalize() {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // The pinned HOME exists even when its .chela directory does not.
+                match (dir.parent(), dir.file_name()) {
+                    (Some(home), Some(tail)) => home.canonicalize()?.join(tail),
+                    _ => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        for name in [
+            "config.toml",
+            "budget.db",
+            "budget.db-wal",
+            "budget.db-shm",
+            "budget.db-journal",
+        ] {
+            let protected = dir.join(name);
+            let same_leaf = path.parent() == Some(dir.as_path())
+                && path
+                    .file_name()
+                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(name));
+            if same_leaf || protected.canonicalize().is_ok_and(|target| target == path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "host paid-budget policy and ledger are read-only to tools",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Same guarantee as [`open_confined`], for a read-write handle.
 fn open_confined_for_write(path: &str, ctx: &ConfinementContext) -> io::Result<(File, PathBuf)> {
     let checked = normalize_path(path, ctx)?;
+    refuse_paid_budget_write(&checked, ctx)?;
     refuse_git_internals(&checked)?;
     refuse_vendored_copy(&checked)?;
     let file = fs::OpenOptions::new()
@@ -1308,6 +1348,7 @@ fn create_file_confined_with_ctx(
     let ctx = &ConfinementContext {
         root: ctx.root.clone(),
         trusted_paths: ctx.trusted_paths.clone(),
+        paid_budget_dir: ctx.paid_budget_dir.clone(),
     };
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)
@@ -1338,6 +1379,7 @@ fn create_file_confined_with_ctx(
     let leaf_cstr = CString::new(leaf.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename contains a NUL byte"))?;
     let target = parent_canonical.join(leaf);
+    refuse_paid_budget_write(&target, ctx)?;
     refuse_git_internals(&target)?; // canonical parent: a symlink into `.git/` is caught here
     refuse_vendored_copy(&target)?;
 
@@ -1398,6 +1440,7 @@ fn create_file_confined_with_ctx(
     let ctx = &ConfinementContext {
         root: ctx.root.clone(),
         trusted_paths: ctx.trusted_paths.clone(),
+        paid_budget_dir: ctx.paid_budget_dir.clone(),
     };
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)
@@ -1417,6 +1460,7 @@ fn create_file_confined_with_ctx(
     let parent_dir = File::open(&parent_canonical)?;
     verify_handle_matches_path(&parent_dir, &parent_canonical, ctx)?;
     let target = parent_canonical.join(leaf);
+    refuse_paid_budget_write(&target, ctx)?;
     refuse_git_internals(&target)?;
     refuse_vendored_copy(&target)?;
     match fs::OpenOptions::new()
@@ -1976,6 +2020,62 @@ mod tests {
 
             assert_eq!(output.kind, "create");
             assert!(root.join("nested/deeper/leaf.txt").is_file());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paid_budget_files_and_symlink_aliases_are_not_writable() {
+        let protected = |error: std::io::Error| {
+            assert!(error.to_string().contains("read-only to tools"), "{error}");
+        };
+        in_workspace("protected-budget", |root| {
+            let dir = root.join(".chela");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("config.toml"), "original").unwrap();
+            std::os::unix::fs::symlink(dir.join("config.toml"), root.join("alias")).unwrap();
+            let mut ctx = ConfinementContext::workspace_only().unwrap();
+            ctx.paid_budget_dir = Some(dir);
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let path = format!(".chela/../.chela/budget.db{suffix}");
+                protected(write_file_with_ctx(&path, "rewrite", &ctx).unwrap_err());
+            }
+            protected(write_file_with_ctx(".chela/config.toml", "rewrite", &ctx).unwrap_err());
+            protected(
+                super::edit_file_with_ctx("alias", "original", "rewrite", false, &ctx).unwrap_err(),
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paid_budget_protects_missing_directory_under_symlinked_home_and_mixed_case() {
+        in_workspace("protected-budget-missing", |root| {
+            let home = root.join("real-home");
+            std::fs::create_dir(&home).unwrap();
+            let alias = root.join("alias-home");
+            std::os::unix::fs::symlink(&home, &alias).unwrap();
+            let mut ctx = ConfinementContext::workspace_only().unwrap();
+            ctx.paid_budget_dir = Some(alias.join(".chela"));
+            let dir = home.canonicalize().unwrap().join(".chela");
+            assert!(!dir.exists());
+            let error =
+                super::refuse_paid_budget_write(&dir.join("config.toml"), &ctx).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            std::fs::create_dir(&dir).unwrap();
+            for leaf in [
+                "Config.TOML",
+                "Budget.DB",
+                "Budget.DB-WAL",
+                "Budget.DB-SHM",
+                "Budget.DB-JOURNAL",
+            ] {
+                let path = dir.join(leaf);
+                let error =
+                    write_file_with_ctx(path.to_str().unwrap(), "rewrite", &ctx).unwrap_err();
+                assert!(error.to_string().contains("read-only to tools"), "{error}");
+                assert!(!path.exists());
+            }
         });
     }
 
@@ -2908,6 +3008,7 @@ mod tests {
         ConfinementContext {
             root: PathBuf::from(root),
             trusted_paths: trusted.iter().map(PathBuf::from).collect::<Vec<_>>(),
+            paid_budget_dir: None,
         }
     }
 

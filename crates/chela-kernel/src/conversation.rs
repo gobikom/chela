@@ -299,6 +299,8 @@ pub trait ApiClient {
     /// chela#1239: deadline for the next attempt's response headers. `None` clears it. Forward this.
     fn set_attempt_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
 
+    fn reset_task_budget(&mut self) {}
+
     /// Optional per-wire-send budget guard. Transport wrappers forward it only
     /// to the active client and clear it when the attempt ends.
     fn set_send_guard(
@@ -411,6 +413,10 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn take_failed_calls(&mut self) -> Vec<FailedCall> {
         (**self).take_failed_calls()
+    }
+
+    fn reset_task_budget(&mut self) {
+        (**self).reset_task_budget();
     }
 
     fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
@@ -4497,6 +4503,7 @@ where
             delegation_info: self.delegation_info.take(),
         };
         self.completed_tasks.push(completed.clone());
+        self.api_client.reset_task_budget();
 
         // chela#554 review I1: the archived task's step tracking must not
         // survive into the NEXT task — a delegation-born or restored task

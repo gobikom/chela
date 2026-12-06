@@ -946,12 +946,24 @@ impl ChelaConfig {
         &self.paid_budget
     }
 
-    /// Loaded configurations use the same pinned home for policy and ledger.
-    pub fn paid_budget_ledger(&self) -> Option<chela_context::paid_budget::BudgetLedger> {
-        let home = self.paid_budget_host_home.as_ref()?;
-        self.paid_budget.period_cap_micros.map(|cap| {
-            chela_context::paid_budget::BudgetLedger::new(home.join(".chela/budget.db"), cap)
-        })
+    pub fn paid_budget_host_home(&self) -> Option<&Path> {
+        self.paid_budget_host_home.as_deref()
+    }
+
+    pub fn paid_budget_ledger(
+        &self,
+    ) -> Result<Option<chela_context::paid_budget::BudgetLedger>, ConfigError> {
+        let Some(cap) = self.paid_budget.period_cap_micros else {
+            return Ok(None);
+        };
+        let home = self.paid_budget_host_home().ok_or_else(|| ConfigError::Field {
+            key: "HOME",
+            message: "paid call refused: paid budget requires an absolute host home from ChelaConfig::load()".into(),
+        })?;
+        Ok(Some(chela_context::paid_budget::BudgetLedger::new(
+            home.join(".chela/budget.db"),
+            cap,
+        )))
     }
 
     #[must_use]
@@ -1536,6 +1548,7 @@ mod tests {
         let managed: Vec<_> = managed
             .into_iter()
             .chain(super::PAID_BUDGET_KEYS.map(|(_, env)| env))
+            .chain(["CHELA_PAID_BUDGET_TASK_USD"])
             .collect();
         let saved: Vec<(&str, Option<String>)> = managed
             .iter()
@@ -2615,9 +2628,11 @@ mod tests {
         config
             .apply_file(&json!({"task_budget_usd": 5}), Path::new("config.json"))
             .unwrap();
-        assert!(config.paid_budget_ledger().is_none());
+        assert!(config.paid_budget_ledger().unwrap().is_none());
         assert_eq!(config.paid_budget().warn_percent, [50, 80, 95]);
         assert!(!home.join(".chela/budget.db").exists());
+        config.paid_budget.period_cap_micros = Some(1);
+        assert!(config.paid_budget_ledger().is_err());
     }
 
     #[test]
@@ -2778,7 +2793,7 @@ mod tests {
             let root = temp_home("missing-host-policy");
             let config = load_budget_fixture(&root, "profile", None);
             assert!(config.paid_budget().period_cap_micros.is_none());
-            assert!(config.paid_budget_ledger().is_none());
+            assert!(config.paid_budget_ledger().unwrap().is_none());
             std::fs::remove_dir_all(root).unwrap();
         });
     }
@@ -2809,8 +2824,12 @@ mod tests {
             let a = load_budget_fixture(&root, "a", None);
             let b = load_budget_fixture(&root, "b", Some(2.0));
             assert_eq!(a.paid_budget().warn_percent, [60, 90]);
-            a.paid_budget_ledger().unwrap().reserve(600_000).unwrap();
-            let ledger = b.paid_budget_ledger().unwrap();
+            a.paid_budget_ledger()
+                .unwrap()
+                .unwrap()
+                .reserve(600_000)
+                .unwrap();
+            let ledger = b.paid_budget_ledger().unwrap().unwrap();
             ledger.reserve(400_000).unwrap();
             assert!(matches!(ledger.reserve(1), Err(BudgetError::Exhausted)));
             std::fs::remove_dir_all(root).unwrap();
@@ -2826,7 +2845,7 @@ mod tests {
                 let root = temp_home("b14");
                 host_cap_fixture(&root);
                 let config = load_budget_fixture(&root, "profile", Some(0.75));
-                let ledger = config.paid_budget_ledger().unwrap();
+                let ledger = config.paid_budget_ledger().unwrap().unwrap();
                 ledger.reserve(500_000).unwrap();
                 assert!(matches!(ledger.reserve(1), Err(BudgetError::Exhausted)));
                 std::fs::remove_dir_all(root).unwrap();
@@ -2843,12 +2862,13 @@ mod tests {
                 let root = temp_home("b15");
                 std::fs::create_dir_all(root.join(".chela")).unwrap();
                 let config = load_budget_fixture(&root, "limited", Some(0.50));
-                let ledger = config.paid_budget_ledger().unwrap();
+                let ledger = config.paid_budget_ledger().unwrap().unwrap();
                 ledger.reserve(500_000).unwrap();
                 assert!(matches!(ledger.reserve(1), Err(BudgetError::Exhausted)));
                 std::env::remove_var("CHELA_PAID_BUDGET_USD_PER_PERIOD");
                 assert!(load_budget_fixture(&root, "unlimited", None)
                     .paid_budget_ledger()
+                    .unwrap()
                     .is_none());
                 std::fs::remove_dir_all(root).unwrap();
             },

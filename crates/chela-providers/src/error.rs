@@ -81,6 +81,10 @@ pub struct RateLimitInfo {
 
 #[derive(Debug)]
 pub enum ApiError {
+    PaidBudget(
+        chela_context::paid_budget::BudgetError,
+        Option<std::path::PathBuf>,
+    ),
     MissingApiKey,
     MissingProviderKey {
         env_hint: String,
@@ -197,7 +201,8 @@ impl ApiError {
             Self::Api { retryable, .. } => *retryable,
             Self::RetriesExhausted { last_error, .. } => last_error.is_retryable(),
             Self::InvalidSseFrame(_) | Self::StreamError { .. } | Self::AttemptDeadline => true,
-            Self::MissingApiKey
+            Self::PaidBudget(..)
+            | Self::MissingApiKey
             | Self::MissingProviderKey { .. }
             | Self::MissingCodexAuth
             | Self::ExpiredOAuthToken
@@ -433,9 +438,23 @@ pub fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<
 /// resulting `ApiError` carries the decode error instead of `""`. The status
 /// classification (429, 401, ...) is unaffected — it never read the body.
 pub async fn read_error_body(response: reqwest::Response) -> String {
+    read_error_body_with_hold(response, None).await
+}
+
+pub(crate) async fn read_error_body_with_hold(
+    response: reqwest::Response,
+    hold: Option<crate::paid_send::Hold>,
+) -> String {
     let status = response.status();
     match response.text().await {
-        Ok(body) => body,
+        Ok(body) => {
+            if let Some(hold) =
+                hold.filter(|_| matches!(status.as_u16(), 400 | 401 | 403 | 404 | 413 | 422 | 429))
+            {
+                hold.settle(chela_context::paid_budget::Settlement::KnownUnbilled);
+            }
+            body
+        }
         Err(decode_error) => {
             let text = format!("<undecodable {status} response body: {decode_error}>");
             let _ = writeln!(std::io::stderr(), "[chela] WARNING: {text}");
@@ -469,6 +488,13 @@ pub fn parse_error_code(body: &str) -> Option<String> {
 impl Display for ApiError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::PaidBudget(error, path) => {
+                write!(f, "paid call refused: {error}")?;
+                if let Some(path) = path {
+                    write!(f, " ({})", path.display())?;
+                }
+                Ok(())
+            }
             Self::MissingApiKey => {
                 write!(
                     f,

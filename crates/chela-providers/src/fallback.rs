@@ -356,6 +356,7 @@ pub struct FallbackApiClient {
     /// chela#627 review F1: same pattern for delegation, so a bridge-mode
     /// `ping_reply` still credits the callback AC (chela#346).
     current_delegation: Option<chela_context::DelegationInfo>,
+    paid_budget: Option<Arc<chela_context::paid_budget::TaskGuard>>,
     /// chela#397: mirrors the kernel's budget snapshot so BudgetPolicy fires
     /// in bridge mode even when wrapped by FallbackApiClient.
     current_budget_spent: u64,
@@ -377,6 +378,14 @@ pub struct FallbackApiClient {
 }
 
 impl FallbackApiClient {
+    pub fn with_paid_budget(
+        mut self,
+        guard: Option<Arc<chela_context::paid_budget::TaskGuard>>,
+    ) -> Self {
+        self.paid_budget = guard;
+        self
+    }
+
     /// Start with the primary model as a single-model group.
     pub fn new(provider_name: String, client: Box<dyn ApiClient>, model_name: String) -> Self {
         Self {
@@ -393,6 +402,7 @@ impl FallbackApiClient {
             current_task_state: None,
             current_delegation: None,
             current_budget_spent: 0,
+            paid_budget: None,
             rate_limit_max_retries: DEFAULT_RATE_LIMIT_MAX_RETRIES,
             rate_limit_backoff_min_secs: DEFAULT_RATE_LIMIT_BACKOFF_MIN_SECS,
             rate_limit_backoff_max_secs: DEFAULT_RATE_LIMIT_BACKOFF_MAX_SECS,
@@ -669,9 +679,9 @@ impl FallbackApiClient {
         sink: &mut dyn LiveSink,
     ) -> Result<StreamOutcome, RuntimeError> {
         let outcome = self.try_active_inner(request, sink);
-        self.groups[self.active_group].models[self.active_model]
-            .client
-            .set_attempt_deadline(None);
+        let client = &mut self.groups[self.active_group].models[self.active_model].client;
+        client.set_attempt_deadline(None);
+        client.set_send_guard(None);
         outcome
     }
 
@@ -771,6 +781,11 @@ impl FallbackApiClient {
                 None => None,
             };
             calls += 1;
+            client.set_send_guard(
+                self.paid_budget
+                    .clone()
+                    .map(|guard| guard as Arc<dyn chela_context::paid_budget::SendGuard>),
+            );
             let result = client.stream_live(
                 request.clone(),
                 &mut Tracking {
@@ -784,6 +799,12 @@ impl FallbackApiClient {
                 Err(error) => error,
             };
             spent += self.clock.now().saturating_duration_since(attempt_started);
+            if matches!(
+                error.kind(),
+                "paid_budget_exhausted" | "task_budget_exhausted" | "paid_budget_unavailable"
+            ) {
+                return Err(error);
+            }
             if error.is_auth_failure() {
                 let Some(&secs) = self.auth_backoff_secs.get(auth_retry) else {
                     return Err(error);
@@ -947,7 +968,14 @@ impl ApiClient for FallbackApiClient {
         calls
     }
 
+    fn reset_task_budget(&mut self) {
+        if let Some(guard) = &self.paid_budget {
+            guard.reset();
+        }
+    }
+
     fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
+        self.reset_task_budget();
         for group in &mut self.groups {
             for model in &mut group.models {
                 model.client.reset_conversation()?;
@@ -3750,6 +3778,40 @@ mod tests {
         assert_eq!(provider_name_for_model("chatgpt-codex/gpt-5.5"), "codex");
         assert_eq!(provider_name_for_model("grok-sub/grok-4.7"), "grok");
         assert_eq!(provider_name_for_model("gpt-5.5"), "openai");
+    }
+
+    #[test]
+    fn paid_budget_refusal_does_not_retry_or_visit_another_candidate() {
+        for kind in [
+            "paid_budget_exhausted",
+            "task_budget_exhausted",
+            "paid_budget_unavailable",
+        ] {
+            // Diagnostics may contain provider-like text, e.g. from a ledger path.
+            // If the typed early return is removed, the legacy 408 classifier retries.
+            let first = ScriptedClient::new(
+                "first",
+                vec![
+                    Err(RuntimeError::of_known_kind(
+                        "ledger path: status: 408",
+                        kind,
+                    )),
+                    Ok(ok_outcome()),
+                ],
+            );
+            let second = ScriptedClient::new("second", vec![Ok(ok_outcome())]);
+            let mut fb = wrapper(
+                vec![first.clone(), second.clone()],
+                vec![1, 1],
+                RecordingSleeper::default(),
+            );
+            let Err(error) = fb.stream(request()) else {
+                panic!("{kind} was retried")
+            };
+            assert_eq!(error.kind(), kind);
+            assert_eq!(*first.attempts.lock().unwrap(), 1);
+            assert_eq!(*second.attempts.lock().unwrap(), 0);
+        }
     }
 
     // ---- chela#378: transient flag outranks string sniffing ----

@@ -3275,6 +3275,21 @@ fn policy_base_chain(
     chain.push_boxed(selected)
 }
 
+fn paid_budget_warning(
+    cap: Option<i64>,
+    ctx: &chela_tools::file_ops::ConfinementContext,
+    confined: bool,
+) -> Option<String> {
+    let cap = cap?;
+    let exposed = ctx.paid_budget_dir.as_ref().is_some_and(|dir| {
+        let resolved = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        std::iter::once(&ctx.root)
+            .chain(&ctx.trusted_paths)
+            .any(|root| dir.starts_with(root) || resolved.starts_with(root))
+    });
+    (!confined || exposed).then(|| format!("[chela] WARNING: paid budget cap ${:.6}; model-launched processes can modify the policy and ledger", cap as f64 / 1_000_000.0))
+}
+
 /// True when a sandbox preset was set on the CLI or in config. The notice uses this.
 fn sandbox_requested(cli: Option<SandboxPreset>, config_preset: Option<SandboxPreset>) -> bool {
     cli.or(config_preset).is_some()
@@ -4020,7 +4035,8 @@ fn build_runtime_with_emitter(
     }
     let mut trusted_roots: Vec<std::path::PathBuf> = vec![task_state_root];
     trusted_roots.extend(options.trusted_paths.iter().map(std::path::PathBuf::from));
-    let confinement = match chela_tools::file_ops::ConfinementContext::with_trusted(trusted_roots) {
+    use chela_tools::file_ops::ConfinementContext;
+    let confinement = match ConfinementContext::with_trusted(trusted_roots) {
         Ok(ctx) => ctx,
         Err(error) => {
             return Err(fail(
@@ -4030,6 +4046,12 @@ fn build_runtime_with_emitter(
                 &error.to_string(),
             ));
         }
+    };
+    let confinement = ConfinementContext {
+        paid_budget_dir: config
+            .paid_budget_host_home()
+            .map(|home| home.join(".chela")),
+        ..confinement
     };
     let hermetic = options.hermetic.is_some(); // chela#629: --self-test never looks above its scratch dir
     let mut system_prompt =
@@ -4258,6 +4280,13 @@ fn build_runtime_with_emitter(
     };
     let user_home = std::env::var_os("HOME");
     let sandbox_status = chela_tools::bash::preset_sandbox_status(&cwd, sandbox_preset);
+    if let Some(message) = paid_budget_warning(
+        config.paid_budget().period_cap_micros,
+        &confinement,
+        sandbox_status.filesystem_active,
+    ) {
+        eprintln!("{message}");
+    }
     let (confinement_active, warning) = preset_confinement_active(
         &policy_context,
         &cwd.join(config.home()),
@@ -4668,7 +4697,23 @@ fn build_runtime_with_emitter(
     // so an Anthropic candidate resolves the same stored OAuth token
     // the primary client used, instead of always requiring an env-var key.
     let use_subscription_auth = options.auth == Some(AuthChoice::Subscription);
-    let api_client: Box<dyn chela_kernel::ApiClient> =
+    let paid_budget = config.paid_budget_ledger().map_err(|e| {
+        fail(
+            &emitter,
+            ExitCode::Internal,
+            "paid_budget_unavailable",
+            &e.to_string(),
+        )
+    })?;
+    let paid_budget = paid_budget.map(|ledger| {
+        let cap = config.paid_budget().task_cap_micros;
+        Arc::new(chela_context::paid_budget::TaskGuard::new(
+            ledger,
+            model_table.clone(),
+            cap,
+        ))
+    });
+    let api_client: Box<dyn chela_kernel::ApiClient> = Box::new(
         chela_tools::fallback_client::wrap_with_fallback(
             api_client,
             &model_for_pricing,
@@ -4677,7 +4722,9 @@ fn build_runtime_with_emitter(
             &allowed,
             use_subscription_auth,
             &secret_redactor,
-        );
+        )
+        .with_paid_budget(paid_budget),
+    );
 
     let cwd_str = cwd.to_string_lossy();
     let open_fresh_session_store = || {
@@ -7418,6 +7465,11 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
         // `TurnEnd::ContextExhausted` produces) so drivers and the exit hook
         // read "context gone", not "turn failed". Re-sending cannot succeed.
         (ExitCode::ContextExhausted, "context_exhausted")
+    } else if matches!(
+        error.kind(),
+        "paid_budget_exhausted" | "task_budget_exhausted" | "paid_budget_unavailable"
+    ) {
+        (ExitCode::TaskFailed, error.kind())
     } else {
         (ExitCode::TaskFailed, "turn_failed")
     }
@@ -7898,6 +7950,22 @@ fn build_emitter(format: OutputFormat) -> EmitterConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paid_budget_startup_warning_requires_a_cap_and_exposure() {
+        use std::path::PathBuf;
+        let mut ctx = chela_tools::file_ops::ConfinementContext {
+            root: PathBuf::from("/workspace"),
+            trusted_paths: vec![],
+            paid_budget_dir: Some(PathBuf::from("/home/operator/.chela")),
+        };
+        assert!(super::paid_budget_warning(None, &ctx, false).is_none());
+        assert!(super::paid_budget_warning(Some(50_000), &ctx, true).is_none());
+        let warning = super::paid_budget_warning(Some(50_000), &ctx, false).unwrap();
+        assert!(warning.contains("$0.050000") && warning.contains("modify the policy and ledger"));
+        ctx.root = PathBuf::from("/home/operator");
+        assert!(super::paid_budget_warning(Some(50_000), &ctx, true).is_some());
+    }
+
     /// chela#1240: the Grok device prompt shows the code and URL, and a control character
     /// the server put in either cannot act on the terminal.
     #[test]

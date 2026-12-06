@@ -14,8 +14,39 @@ pub enum BudgetError {
     Exhausted,
     UnknownPricing,
     InvalidAmount,
+    Clock,
+    ForeignReservation,
+    TaskExhausted,
     Storage(rusqlite::Error),
 }
+
+impl std::fmt::Display for BudgetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exhausted => f.write_str("period cap exhausted"),
+            Self::TaskExhausted => f.write_str("task cap exhausted"),
+            Self::UnknownPricing => f.write_str("unknown model pricing"),
+            Self::InvalidAmount => f.write_str("invalid amount or missing output bound"),
+            Self::Clock => f.write_str("invalid system clock"),
+            Self::ForeignReservation => f.write_str("reservation belongs to another ledger"),
+            Self::Storage(error) => {
+                let cause = match error.sqlite_error_code() {
+                    Some(
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
+                    ) => "ledger locked",
+                    Some(rusqlite::ErrorCode::CannotOpen) => "cannot open ledger",
+                    Some(
+                        rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase,
+                    ) => "ledger corrupt",
+                    _ => "ledger storage failed",
+                };
+                write!(f, "{cause}: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BudgetError {}
 
 impl From<rusqlite::Error> for BudgetError {
     fn from(error: rusqlite::Error) -> Self {
@@ -34,6 +65,13 @@ fn micros(amount: f64) -> Result<i64, BudgetError> {
 /// Round caps down, never increasing the configured allowance.
 pub fn cap_micros(usd: f64) -> Result<i64, BudgetError> {
     micros((usd * 1_000_000.0).floor())
+}
+
+pub fn actual_micros(usd: f64) -> Result<i64, BudgetError> {
+    if usd < 0.0 {
+        return Err(BudgetError::InvalidAmount);
+    }
+    micros((usd * 1_000_000.0).ceil())
 }
 
 /// The caller supplies upper bounds for the full wire input and output.
@@ -77,6 +115,7 @@ pub fn estimate_micros(
 pub struct Reservation {
     id: i64,
     path: PathBuf,
+    estimate: i64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,7 +127,76 @@ pub enum Settlement {
 
 pub trait SendGuard: Send + Sync {
     fn reserve(&self, estimate_micros: i64) -> Result<Reservation, BudgetError>;
-    fn settle(&self, reservation: Reservation, settlement: Settlement) -> Result<(), BudgetError>;
+    fn settle(&self, reservation: Reservation, settlement: Settlement)
+        -> Result<bool, BudgetError>;
+    fn pricing(&self) -> Option<&ModelTable> {
+        None
+    }
+    fn path(&self) -> Option<&std::path::Path> {
+        None
+    }
+}
+
+pub struct TaskGuard {
+    ledger: BudgetLedger,
+    pricing: Option<std::sync::Arc<ModelTable>>,
+    cap: Option<i64>,
+    spent: std::sync::Mutex<i64>,
+}
+
+impl TaskGuard {
+    pub fn new(
+        ledger: BudgetLedger,
+        pricing: Option<std::sync::Arc<ModelTable>>,
+        cap: Option<i64>,
+    ) -> Self {
+        Self {
+            ledger,
+            pricing,
+            cap,
+            spent: std::sync::Mutex::new(0),
+        }
+    }
+    pub fn reset(&self) {
+        *self.spent.lock().unwrap() = 0;
+    }
+}
+
+impl SendGuard for TaskGuard {
+    fn reserve(&self, estimate: i64) -> Result<Reservation, BudgetError> {
+        let mut spent = self.spent.lock().unwrap();
+        let next = spent.saturating_add(estimate);
+        if self.cap.is_some_and(|cap| next > cap) {
+            return Err(BudgetError::TaskExhausted);
+        }
+        let hold = self.ledger.reserve(estimate)?;
+        *spent = next;
+        Ok(hold)
+    }
+    fn settle(
+        &self,
+        reservation: Reservation,
+        settlement: Settlement,
+    ) -> Result<bool, BudgetError> {
+        let estimate = reservation.estimate;
+        let actual = match settlement {
+            Settlement::ActualMicros(n) => n,
+            Settlement::KnownUnbilled => 0,
+            Settlement::Ambiguous => estimate,
+        };
+        let mut spent = self.spent.lock().unwrap();
+        let changed = self.ledger.settle(reservation, settlement)?;
+        if changed {
+            *spent = spent.saturating_sub(estimate).saturating_add(actual);
+        }
+        Ok(changed)
+    }
+    fn pricing(&self) -> Option<&ModelTable> {
+        self.pricing.as_deref()
+    }
+    fn path(&self) -> Option<&std::path::Path> {
+        Some(&self.ledger.path)
+    }
 }
 
 /// All processes in the same budget must point to the same database.
@@ -170,6 +278,7 @@ impl BudgetLedger {
         Ok(Reservation {
             id,
             path: self.path.clone(),
+            estimate,
         })
     }
 
@@ -178,9 +287,9 @@ impl BudgetLedger {
         reservation: Reservation,
         settlement: Settlement,
         now: i64,
-    ) -> Result<(), BudgetError> {
+    ) -> Result<bool, BudgetError> {
         if reservation.path != self.path {
-            return Err(BudgetError::InvalidAmount);
+            return Err(BudgetError::ForeignReservation);
         }
         let amount = match settlement {
             Settlement::KnownUnbilled => Some(0),
@@ -188,12 +297,12 @@ impl BudgetLedger {
             Settlement::ActualMicros(value) if value >= 0 => Some(value),
             Settlement::ActualMicros(_) => return Err(BudgetError::InvalidAmount),
         };
-        self.connect()?.execute(
+        let changed = self.connect()?.execute(
             "UPDATE paid_calls SET amount = COALESCE(?1, amount), expires = NULL
              WHERE id = ?2 AND expires > ?3",
             params![amount, reservation.id, now],
         )?;
-        Ok(())
+        Ok(changed != 0)
     }
 }
 
@@ -202,7 +311,7 @@ fn now_seconds() -> Result<i64, BudgetError> {
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .ok_or(BudgetError::InvalidAmount)
+        .ok_or(BudgetError::Clock)
 }
 
 impl SendGuard for BudgetLedger {
@@ -210,8 +319,15 @@ impl SendGuard for BudgetLedger {
         self.reserve_with_clock(estimate_micros, now_seconds)
     }
 
-    fn settle(&self, reservation: Reservation, settlement: Settlement) -> Result<(), BudgetError> {
+    fn settle(
+        &self,
+        reservation: Reservation,
+        settlement: Settlement,
+    ) -> Result<bool, BudgetError> {
         self.settle_at(reservation, settlement, now_seconds()?)
+    }
+    fn path(&self) -> Option<&std::path::Path> {
+        Some(&self.path)
     }
 }
 
@@ -251,6 +367,44 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn live_reservations_keep_ambiguous_spend_and_refund_known_rejections() {
+        let db = Db::new();
+        let ledger = db.ledger();
+        for (estimate, settlement, balance) in [
+            (30, Settlement::Ambiguous, 30),
+            (20, Settlement::KnownUnbilled, 30),
+        ] {
+            let hold = ledger.reserve_at(estimate, DECEMBER).unwrap();
+            let duplicate = Reservation {
+                path: hold.path.clone(),
+                ..hold
+            };
+            let settle = |hold, outcome| ledger.settle_at(hold, outcome, DECEMBER).unwrap();
+            assert!(settle(hold, settlement));
+            assert!(!settle(duplicate, Settlement::ActualMicros(1)));
+            let amount: i64 = ledger
+                .connect()
+                .unwrap()
+                .query_row("SELECT sum(amount) FROM paid_calls", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(amount, balance);
+        }
+    }
+
+    #[test]
+    fn task_cap_resets_without_refunding_host_spend() {
+        let db = Db::new();
+        let guard = TaskGuard::new(db.ledger(), None, Some(30));
+        let first = guard.reserve(25).unwrap();
+        guard.settle(first, Settlement::ActualMicros(20)).unwrap();
+        assert!(matches!(guard.reserve(11), Err(BudgetError::TaskExhausted)));
+        guard.reset();
+        guard.reserve(30).unwrap();
+        guard.reset();
+        assert!(matches!(guard.reserve(1), Err(BudgetError::Exhausted)));
     }
 
     #[test]
@@ -373,6 +527,7 @@ mod tests {
 
     #[test]
     fn b7c_cache_writes_fit_reserve() {
+        assert_eq!(actual_micros(0.000_000_1).unwrap(), 1);
         let mut table = ModelTable::default();
         table.insert(
             "unpriced-example",
