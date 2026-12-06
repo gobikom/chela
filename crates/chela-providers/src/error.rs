@@ -148,7 +148,30 @@ pub enum ApiError {
     AttemptDeadline,
 }
 
+fn is_credit_refusal(status: reqwest::StatusCode, message: Option<&str>, body: &str) -> bool {
+    let matches = |text: &str| {
+        text.to_ascii_lowercase()
+            .contains("credit balance is too low")
+    };
+    matches!(status.as_u16(), 400 | 402) && (message.is_some_and(matches) || matches(body))
+}
+
 impl ApiError {
+    /// A provider explicitly refused the request because its account is out of credit.
+    #[must_use]
+    pub fn is_credits_exhausted(&self) -> bool {
+        match self {
+            Self::Api {
+                status,
+                message,
+                body,
+                ..
+            } => is_credit_refusal(*status, message.as_deref(), body),
+            Self::RetriesExhausted { last_error, .. } => last_error.is_credits_exhausted(),
+            _ => false,
+        }
+    }
+
     /// Whether this error represents an authentication/authorization failure.
     ///
     /// Used by chela-tools to propagate the auth distinction through RuntimeError
@@ -198,7 +221,7 @@ impl ApiError {
                     || error.is_body()
                     || error.is_decode()
             }
-            Self::Api { retryable, .. } => *retryable,
+            Self::Api { retryable, .. } => *retryable && !self.is_credits_exhausted(),
             Self::RetriesExhausted { last_error, .. } => last_error.is_retryable(),
             Self::InvalidSseFrame(_) | Self::StreamError { .. } | Self::AttemptDeadline => true,
             Self::PaidBudget(..)
@@ -448,9 +471,10 @@ pub(crate) async fn read_error_body_with_hold(
     let status = response.status();
     match response.text().await {
         Ok(body) => {
-            if let Some(hold) =
-                hold.filter(|_| matches!(status.as_u16(), 400 | 401 | 403 | 404 | 413 | 422 | 429))
-            {
+            if let Some(hold) = hold.filter(|_| {
+                matches!(status.as_u16(), 400 | 401 | 403 | 404 | 413 | 422 | 429)
+                    || is_credit_refusal(status, None, &body)
+            }) {
                 hold.settle(chela_context::paid_budget::Settlement::KnownUnbilled);
             }
             body
@@ -767,6 +791,40 @@ mod tests {
     use std::env::VarError;
     use std::ffi::OsString;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn credits_exhausted_is_status_and_phrase_specific() {
+        const SAMPLE: &str = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+        let api = |status, message: Option<&str>, body: &str| ApiError::Api {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            error_type: Some("invalid_request_error".into()),
+            message: message.map(str::to_owned),
+            body: body.into(),
+            retryable: true,
+            provider: Some("anthropic".into()),
+            rate_limit: Box::default(),
+        };
+        let body = serde_json::json!({ "type": "error", "error": {
+            "type": "invalid_request_error", "message": SAMPLE
+        }})
+        .to_string();
+        let exhausted = api(400, Some(SAMPLE), &body);
+        assert!(exhausted.is_credits_exhausted());
+        assert!(!exhausted.is_retryable());
+        assert!(api(402, None, &body.to_ascii_uppercase()).is_credits_exhausted());
+        assert!(api(400, Some(SAMPLE), "").is_credits_exhausted());
+        assert!(!api(400, Some("prompt is too long"), "").is_credits_exhausted());
+        for status in [401, 429] {
+            assert!(!api(status, Some(SAMPLE), &body).is_credits_exhausted());
+        }
+        let wrapped = ApiError::RetriesExhausted {
+            attempts: 2,
+            provider: Some("anthropic".into()),
+            last_error: Box::new(exhausted),
+        };
+        assert!(wrapped.is_credits_exhausted());
+        assert!(!wrapped.is_retryable());
+    }
 
     #[test]
     fn non_unicode_env_value_is_never_echoed() {

@@ -3245,13 +3245,21 @@ impl AnthropicRuntimeClient {
     }
 }
 
-/// chela#378: the canonical ApiError → RuntimeError mapping, shared by all
-/// three direct-provider stream sites (Anthropic Messages, OpenAI Chat,
-/// ChatGPT/Codex Responses). Auth outranks retryable — a 401 never becomes
-/// transient; retryable (transport-class) failures map to
-/// [`RuntimeError::transient`] so the runtime rolls the turn back instead of
-/// resetting the conversation. Extracted from the three inline closures so
-/// the mapping invariant is unit-testable rather than copy-pasted.
+/// Attach provider/model context to a classified credit-balance refusal.
+fn map_provider_error_for_model(error: chela_providers::ApiError, model: &str) -> RuntimeError {
+    if error.is_credits_exhausted() {
+        return RuntimeError::credits_exhausted(
+            chela_providers::provider_name_for_model(model),
+            model,
+            "credit balance is too low",
+        );
+    }
+    map_provider_error(error)
+}
+
+/// chela#378: canonical mapping shared by all direct-provider stream sites.
+/// Auth outranks retryable; transport failures map to [`RuntimeError::transient`]
+/// so the runtime rolls back the turn rather than resetting the conversation.
 fn map_provider_error(error: chela_providers::ApiError) -> RuntimeError {
     if let chela_providers::ApiError::PaidBudget(ref cause, _) = error {
         use chela_context::paid_budget::BudgetError::{Exhausted, TaskExhausted};
@@ -3548,7 +3556,7 @@ impl ApiClient for AnthropicRuntimeClient {
         let mut named: Option<String> = None;
         let issued = request_issued();
         let result = block_on_interruptible(&self.runtime, async {
-            let to_runtime_error = map_provider_error;
+            let to_runtime_error = |error| map_provider_error_for_model(error, &self.model);
 
             let mut stream = self
                 .client
@@ -4437,7 +4445,8 @@ impl ApiClient for OpenAIRuntimeClient {
             self.client.stream_chat_with(&chat_request, sink),
         )?;
         let (mut events, provider_finished) =
-            count_failed_call(&mut self.failed_calls, streamed).map_err(map_provider_error)?;
+            count_failed_call(&mut self.failed_calls, streamed)
+                .map_err(|error| map_provider_error_for_model(error, &self.model))?;
 
         // chela#1126: in-band like the codex adapter, so the turn observer is the one
         // writer (redacted, once, and in the JSON event stream), not a raw `eprintln!`.
@@ -4674,7 +4683,7 @@ impl ApiClient for ChatGptCodexRuntimeClient {
         )
         .inspect_err(flush)?;
         let (mut events, provider_finished) = count_failed_call(&mut self.failed_calls, streamed)
-            .map_err(map_provider_error)
+            .map_err(|error| map_provider_error_for_model(error, &self.model))
             .inspect_err(flush)?;
 
         // chela#1062: through the in-band provider warning, so the turn observer is the one

@@ -801,7 +801,10 @@ impl FallbackApiClient {
             spent += self.clock.now().saturating_duration_since(attempt_started);
             if matches!(
                 error.kind(),
-                "paid_budget_exhausted" | "task_budget_exhausted" | "paid_budget_unavailable"
+                "paid_budget_exhausted"
+                    | "task_budget_exhausted"
+                    | "paid_budget_unavailable"
+                    | "credits_exhausted"
             ) {
                 return Err(error);
             }
@@ -1217,7 +1220,7 @@ enum Class {
 /// transport row.
 fn classify(error: &RuntimeError) -> Class {
     // Auth gets its own backoff in `try_active`, before classify is consulted.
-    if error.is_auth_failure() {
+    if error.is_auth_failure() || error.is_credits_exhausted() {
         return Class::NonRetryable;
     }
     // chela#472: context_length_exceeded is a REQUEST error (conversation too
@@ -2566,6 +2569,28 @@ mod tests {
             3,
             "a failing reload is warned, retries continue"
         );
+    }
+
+    #[test]
+    fn credits_exhausted_does_not_retry_or_switch_paid_models() {
+        let error = RuntimeError::credits_exhausted(
+            "anthropic",
+            "claude-sonnet-5",
+            "credit balance is too low; service unavailable",
+        );
+        assert!(matches!(classify(&error), Class::NonRetryable));
+        let active = ScriptedClient::new("claude-sonnet-5", vec![Err(error)]);
+        let other = ScriptedClient::new("gpt-5.5", vec![Ok(ok_outcome())]);
+        let sleeper = RecordingSleeper::default();
+        let mut fb = wrapper(
+            vec![active.clone(), other.clone()],
+            vec![1, 1],
+            sleeper.clone(),
+        );
+        assert!(fb.stream(request()).unwrap_err().is_credits_exhausted());
+        assert_eq!((active.attempts(), other.attempts()), (1, 0));
+        assert_eq!(fb.active_model(), Some("claude-sonnet-5"));
+        assert!(sleeper.slept.lock().unwrap().is_empty());
     }
 
     #[test]

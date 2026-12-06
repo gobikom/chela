@@ -5946,6 +5946,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let mut line = String::new();
     // chela#839 (B3): a pending steer runs ahead of queued plain lines.
     let mut pending_prompt: Option<String> = None;
+    let mut credits_retry_prompt: Option<String> = None;
     let mut final_code = ExitCode::Clean;
     // chela#827 PR-A review (round 3): structured counterpart to the
     // eprintln below, so a stream-json consumer can tell a dead signal
@@ -6109,6 +6110,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 break;
             }
             LineAction::Retry => {
+                let billing_prompt = credits_retry_prompt.take();
                 // chela#489: /retry — re-inject last failed task.
                 // chela#555: scan BACKWARDS past the 0-turn exhausted husks
                 // that pile up when all models 429 before responding — those
@@ -6180,6 +6182,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         }
                         continue;
                     }
+                    None if billing_prompt.is_some() => billing_prompt.expect("checked above"),
                     None => {
                         emitter.emit_lossy(&Event::Error {
                             code: "retry_failed".to_string(),
@@ -6248,7 +6251,20 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 let report = runtime.compact_manual(arg);
                 drop(busy_echo);
                 drop(turn_guard);
-                report_manual_compact(&report);
+                match report {
+                    Ok(report) => report_manual_compact(&report),
+                    Err(error) => {
+                        report_interactive_billing_error(
+                            &emitter,
+                            text_renderer.as_ref(),
+                            &error.to_string(),
+                        );
+                        if delivery_failed_any(&emitter, text_renderer.as_ref()) {
+                            final_code = ExitCode::Internal;
+                            break;
+                        }
+                    }
+                }
                 // Same as /model: redraw the prompt block after a non-task
                 // command.
                 if let Some(ref renderer) = text_renderer {
@@ -6303,6 +6319,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#876 PR-A: no kernel echo while the turn runs — typed or
         // pasted lines surface as `chela: queued` acks instead of raw bytes
         // interleaved with the turn's output.
+        // A new turn supersedes the last billing-blocked prompt.
+        credits_retry_prompt = None;
         let busy_echo = plain_input::BusyEcho::begin();
         // chela#836: known race, shared with Ctrl-C and deliberately not
         // "fixed" — any STOP read by the reader thread before
@@ -6785,21 +6803,35 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     }
                     continue;
                 }
+                if error.is_credits_exhausted() {
+                    // Billing can reject the first turn before it saves any task state.
+                    credits_retry_prompt = Some(prompt);
+                }
                 let error_message = interactive_error_advice(code, &error);
                 // The task ended — with an error. Its billed responses still count:
                 // the error turn_end carries them, then the pair closes before any
                 // break/continue decision (chela#280).
                 let turn_spend = usage_ledger.end_turn();
                 add_error_turn_cost(&text_renderer, turn_spend.1, turn_spend.0.as_ref());
-                let outcome = fail_aware(
-                    &emitter,
-                    text_renderer.as_ref(),
-                    output_format,
-                    code,
-                    error_code,
-                    &error_message,
-                    turn_spend,
-                );
+                let outcome = if error.is_credits_exhausted() {
+                    report_interactive_billing_error(
+                        &emitter,
+                        text_renderer.as_ref(),
+                        &error_message,
+                    );
+                    emit_failed_turn_end(&emitter, turn_spend);
+                    code
+                } else {
+                    fail_aware(
+                        &emitter,
+                        text_renderer.as_ref(),
+                        output_format,
+                        code,
+                        error_code,
+                        &error_message,
+                        turn_spend,
+                    )
+                };
                 let (task_usage, task_cost) = usage_ledger.end_task();
                 emitter.emit_lossy(&Event::TaskEnd {
                     task_number,
@@ -7467,7 +7499,10 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
         (ExitCode::ContextExhausted, "context_exhausted")
     } else if matches!(
         error.kind(),
-        "paid_budget_exhausted" | "task_budget_exhausted" | "paid_budget_unavailable"
+        "paid_budget_exhausted"
+            | "task_budget_exhausted"
+            | "paid_budget_unavailable"
+            | "credits_exhausted"
     ) {
         (ExitCode::TaskFailed, error.kind())
     } else {
@@ -7512,6 +7547,7 @@ fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) 
             "{error} — your conversation is preserved; re-send, or `/model <name>` to switch \
              models, then `/retry`"
         ),
+        _ if error.is_credits_exhausted() => error.to_string(),
         _ => format!("{error} — your conversation is preserved; re-send your message to retry"),
     }
 }
@@ -7839,10 +7875,23 @@ where
     }
 }
 
+/// Report a credit refusal without ending the interactive session.
+fn report_interactive_billing_error(
+    emitter: &StreamEmitter,
+    renderer: Option<&Arc<Mutex<TextRenderer>>>,
+    message: &str,
+) {
+    if let Some(renderer) = renderer {
+        lock_renderer(renderer).render_error("credits_exhausted", message, true);
+    }
+    emitter.emit_lossy(&Event::Error {
+        code: "credits_exhausted".to_string(),
+        fatal: false,
+        message: message.to_string(),
+    });
+}
+
 /// Emit a terminal `error` event, then a `turn_end`, and return the code.
-///
-/// Both are emitted so a consumer keying on `turn_end` still sees the turn close — an error
-/// that ends the stream without one is indistinguishable from a crash.
 fn fail(emitter: &StreamEmitter, code: ExitCode, error_code: &str, message: &str) -> ExitCode {
     fail_turn(emitter, code, error_code, message, (None, None))
 }
@@ -7853,13 +7902,22 @@ fn fail_turn(
     code: ExitCode,
     error_code: &str,
     message: &str,
-    (usage, cost_usd): TurnSpend,
+    turn: TurnSpend,
 ) -> ExitCode {
     emitter.emit_lossy(&Event::Error {
         code: error_code.to_string(),
         fatal: true,
         message: message.to_string(),
     });
+    emit_failed_turn_end(emitter, turn);
+    // Delivery failure outranks an outcome the caller could not receive.
+    if emitter.delivery_failed() {
+        return ExitCode::Internal;
+    }
+    code
+}
+
+fn emit_failed_turn_end(emitter: &StreamEmitter, (usage, cost_usd): TurnSpend) {
     emitter.emit_lossy(&Event::TurnEnd {
         stop_reason: "error".to_string(),
         cost_usd,
@@ -7869,14 +7927,6 @@ fn fail_turn(
         context_exhausted: false,
         usage,
     });
-    // If the error itself could not be delivered, the caller learns nothing from the exit
-    // code we intended — so an undeliverable stream outranks the logical failure.
-    // In a framed session these emits are only queued (chela#678 hold), so this check
-    // cannot see their delivery; session_mode's startup arm re-checks after the flush.
-    if emitter.delivery_failed() {
-        return ExitCode::Internal;
-    }
-    code
 }
 
 /// UTC date as `YYYY-MM-DD`, for the prompt's environment section.
@@ -13896,7 +13946,7 @@ truncated-stream gap"
             )
             .with_hook_engine(chela_hooks::HookEngine::new(hooks))
             .with_observer(Box::new(observer));
-            let report = runtime.compact_manual(None);
+            let report = runtime.compact_manual(None).unwrap();
             assert!(matches!(
                 report.pre_compact_outcome,
                 chela_hooks::PreCompactOutcome::Blocked { .. }

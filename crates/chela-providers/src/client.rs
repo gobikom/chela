@@ -2053,17 +2053,24 @@ mod tests {
         )
         .unwrap();
         let start = r#"data: {"type":"message_start","message":{"id":"fixture","type":"message","role":"assistant","model":"claude-sonnet-5","content":[],"usage":{"input_tokens":4096,"output_tokens":1}}}"#;
-        for (status, payload) in [
-            ("502 Bad Gateway", "{}"),
-            ("401 Unauthorized", "{}"),
-            ("200 OK", start),
+        const BILLING: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+        for (status, payload, refunded) in [
+            ("502 Bad Gateway", "{}", false),
+            ("401 Unauthorized", "{}", true),
+            ("400 Bad Request", BILLING, true),
+            ("402 Payment Required", BILLING, true),
+            ("402 Payment Required", "{}", false),
+            ("200 OK", start, false),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let probe = listener.try_clone().unwrap();
             let mut client = AnthropicClient::new("fixture")
                 .with_base_url(format!("http://{}", listener.local_addr().unwrap()))
                 .with_retry_policy(2, Duration::ZERO, Duration::ZERO);
-            let ledger = std::sync::Arc::new(BudgetLedger::new(dir.join(&status[..3]), cap));
+            let ledger = std::sync::Arc::new(BudgetLedger::new(
+                dir.join(format!("{}-{refunded}", &status[..3])),
+                cap,
+            ));
             client.paid_guard = Some(crate::paid_send::PaidGuard::new(ledger.clone()));
             client.attempt_deadline = Some(std::time::Instant::now() + Duration::from_secs(3));
             let body = body.clone();
@@ -2090,7 +2097,11 @@ mod tests {
             });
             match status.as_bytes()[0] {
                 b'2' => result.unwrap(),
-                b'4' => assert!(result.unwrap_err().is_auth_failure()),
+                b'4' if status.starts_with("401") => assert!(result.unwrap_err().is_auth_failure()),
+                b'4' => assert_eq!(
+                    result.unwrap_err().is_credits_exhausted(),
+                    payload == BILLING
+                ),
                 _ => assert!(matches!(
                     result,
                     Err(crate::ApiError::PaidBudget(BudgetError::Exhausted, _))
@@ -2099,7 +2110,8 @@ mod tests {
             server.join().unwrap();
             probe.set_nonblocking(true).unwrap();
             assert!(matches!(probe.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
-            if status.starts_with("401") {
+            if refunded {
+                // The full cap is available again: spent and outstanding holds are both zero.
                 ledger.reserve(cap).unwrap();
             } else {
                 assert!(matches!(ledger.reserve(1), Err(BudgetError::Exhausted)));

@@ -1452,6 +1452,20 @@ impl RuntimeError {
         self.known_kind == Some("provider_budget_exhausted")
     }
 
+    /// Billing refused the request; resuming requires operator action.
+    #[must_use]
+    pub fn credits_exhausted(provider: &str, model: &str, detail: &str) -> Self {
+        Self::of_known_kind(
+            format!("credits_exhausted: {provider}/{model} reports the account has no credit left ({detail}). Nothing was retried. Top up or re-enable billing for this account, then rerun (interactive: /retry)."),
+            "credits_exhausted",
+        )
+    }
+
+    #[must_use]
+    pub fn is_credits_exhausted(&self) -> bool {
+        self.known_kind == Some("credits_exhausted")
+    }
+
     /// chela#512: a context-overflow error survived compaction — the session
     /// is too large for `compact_now` to bring back under the window, so
     /// re-sending the same message is guaranteed to hit the same 413. The
@@ -1541,6 +1555,9 @@ impl RuntimeError {
     /// to compact and retry once instead of failing the task.
     #[must_use]
     pub fn is_context_overflow(&self) -> bool {
+        if self.is_credits_exhausted() {
+            return false;
+        }
         let lower = self.message.to_lowercase();
         CONTEXT_OVERFLOW_PHRASES.iter().any(|p| lower.contains(p))
     }
@@ -4613,7 +4630,7 @@ where
     /// observer callback, so without this line a run whose summariser fails on every
     /// call — losing all summarised context, every time — is indistinguishable from a
     /// healthy one on stdout, on the stream, and in the exit code.
-    fn compact_now(&mut self, trigger: &CompactTrigger) -> CompactSummary {
+    fn compact_now(&mut self, trigger: &CompactTrigger) -> Result<CompactSummary, RuntimeError> {
         self.compact_with(trigger)
     }
 
@@ -4668,7 +4685,7 @@ where
     /// fixes closing. This is also the seam W3-3's PreCompact hook hangs
     /// from — `trigger.label()` and the instructions are in scope here and
     /// nowhere else.
-    fn compact_with(&mut self, trigger: &CompactTrigger) -> CompactSummary {
+    fn compact_with(&mut self, trigger: &CompactTrigger) -> Result<CompactSummary, RuntimeError> {
         // chela#844 W3-3 round 3 (review, Suggestion): sanitize manual
         // instructions ONCE per compaction attempt, here, for the PreCompact
         // hook payload below — the only consumer with no sanitization of its
@@ -4784,7 +4801,7 @@ where
                     );
                 }
                 let tokens = crate::compact::estimate_session_tokens(&self.session);
-                return CompactSummary {
+                return Ok(CompactSummary {
                     stop,
                     // Never read when `pre_compact_outcome` is `Blocked` (see
                     // its doc) — Declined is the nearest existing meaning
@@ -4796,7 +4813,7 @@ where
                     interrupted: false,
                     rewrote_session: false,
                     pre_compact_outcome: outcome,
-                };
+                });
             }
             // `HookFailedOpen` (already emitted above) and `Allow`/`NoHook`
             // all fall through: compaction proceeds normally. The final
@@ -4815,6 +4832,7 @@ where
         );
         // chela#869 R1: a summariser request that failed mid-stream is still a call.
         self.report_failed_calls(None, true);
+        let result = result?;
         if result.summariser_called {
             let usage = result.summariser_usage;
             if let Some(usage) = usage {
@@ -4856,7 +4874,7 @@ where
                 self.observer
                     .on_compact_notice("compact_interrupted", None, trigger.label());
             }
-            return CompactSummary {
+            return Ok(CompactSummary {
                 stop: false,
                 outcome: result.outcome,
                 tokens_before: result.tokens_before,
@@ -4865,7 +4883,7 @@ where
                 interrupted: true,
                 rewrote_session: false,
                 pre_compact_outcome,
-            };
+            });
         }
         // Reports the OUTCOME, not a guess derived from an empty summary string. The
         // string could not tell "declined, nothing was attempted" from "the provider is
@@ -5008,7 +5026,7 @@ where
                 .on_compact_notice("compact_noop", None, trigger.label());
         }
         self.tool_executor.invalidate_tool_cache();
-        CompactSummary {
+        Ok(CompactSummary {
             stop,
             outcome: result.outcome,
             tokens_before: result.tokens_before,
@@ -5017,7 +5035,7 @@ where
             interrupted: false,
             rewrote_session: result.rewrote_session,
             pre_compact_outcome,
-        }
+        })
     }
 
     /// chela#844 W3-2: the REPL's `/compact [instructions]` — the same single
@@ -5027,12 +5045,16 @@ where
     /// business — `exhausted` is reported (B10), never acted on. Interrupt
     /// and outcome reporting is the caller's (main.rs prints one stderr line
     /// per outcome).
-    pub fn compact_manual(&mut self, instructions: Option<String>) -> ManualCompactReport {
+    pub fn compact_manual(
+        &mut self,
+        instructions: Option<String>,
+    ) -> Result<ManualCompactReport, RuntimeError> {
         let summary = self.compact_with(&CompactTrigger::Manual { instructions });
         // chela#870 R1: `/compact` runs between turns, so no turn-end save records its
         // summariser call's spend; a resume would otherwise seed without it.
         self.persist_session();
-        ManualCompactReport {
+        let summary = summary?;
+        Ok(ManualCompactReport {
             outcome: summary.outcome,
             tokens_before: summary.tokens_before,
             tokens_after: summary.tokens_after,
@@ -5040,7 +5062,7 @@ where
             interrupted: summary.interrupted,
             rewrote_session: summary.rewrote_session,
             pre_compact_outcome: summary.pre_compact_outcome,
-        }
+        })
     }
 
     pub fn run_turn_with_skill(
@@ -5247,7 +5269,16 @@ where
                             max_retries,
                             compact_decline_streak,
                         );
-                        let summary = self.compact_now(&CompactTrigger::Auto);
+                        let summary = match self.compact_now(&CompactTrigger::Auto) {
+                            Ok(summary) => summary,
+                            Err(error) => {
+                                self.keep_plan_notes();
+                                cleanup_prompts(self, turn_base_len);
+                                self.persist_session();
+                                self.seen_user_inputs.retain(|(h, _)| *h != input_hash);
+                                return Err(error);
+                            }
+                        };
                         // chela#844 W3-3 re-plan (Invariant O, round-3 Critical):
                         // a hook block is a DISTINCT cause from genuine context
                         // exhaustion — compaction never ran at all, so the
@@ -6569,12 +6600,8 @@ where
                 // `CompactSummary` (Invariant O — no bool collapse), so the
                 // `&&` short-circuit that kept `compact_now`'s side effects
                 // gated on `should_compact_by_budget()` is restructured as a
-                // nested `if` instead. No RuntimeError is constructed on this
-                // path either way (it is an `Ok`-ending budget check, not the
-                // overflow retry), so a hook block needs no distinct branch
-                // here — the emission inside `compact_with` already signalled
-                // it to stderr/observer/wire for both outcomes.
-                let summary = self.compact_now(&CompactTrigger::Auto);
+                // nested `if` instead. Hook blocks are already reported by `compact_with`.
+                let summary = self.compact_now(&CompactTrigger::Auto)?;
                 if summary.stop {
                     exhausted_ending = true;
                     break;
@@ -10112,6 +10139,74 @@ mod tests {
         );
     }
 
+    #[test]
+    fn credit_refusal_during_compaction_preserves_history_and_stops_sends() {
+        #[derive(Default)]
+        struct BillingSummariser {
+            main: usize,
+            summaries: usize,
+        }
+        impl ApiClient for BillingSummariser {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if request.messages[0]
+                    .plain_text()
+                    .starts_with("Summarise this conversation:")
+                {
+                    self.summaries += 1;
+                    return Err(RuntimeError::credits_exhausted(
+                        "anthropic",
+                        "claude-sonnet-5",
+                        "credit balance is too low",
+                    ));
+                }
+                self.main += 1;
+                Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "t".into(),
+                        name: "noop".into(),
+                        input: "{}".into(),
+                    },
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 900,
+                        output_tokens: 10,
+                        ..TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        for manual in [false, true] {
+            let mut session = Session::new();
+            for n in 0..20 {
+                session.push(ConversationMessage::user_text(format!(
+                    "{n}: {}",
+                    "x".repeat(4_000)
+                )));
+            }
+            let before = session.messages.clone();
+            let mut runtime = ConversationRuntime::new(
+                session,
+                BillingSummariser::default(),
+                StaticToolExecutor::new().register("noop", |_| Ok("ok".into())),
+                PermissionPolicy::allow_all(),
+                vec!["system".into()],
+            )
+            .with_context_window(1_000)
+            .with_max_iterations(2);
+            let error = if manual {
+                runtime.compact_manual(None).unwrap_err()
+            } else {
+                runtime.run_turn("go").unwrap_err()
+            };
+            assert_eq!(error.kind(), "credits_exhausted");
+            assert_eq!(runtime.session().messages, before);
+            assert_eq!(runtime.api_client.summaries, 1);
+            // The proactive trigger uses occupancy from the first main call.
+            // There must be zero further main sends after the refusal.
+            assert_eq!(runtime.api_client.main, usize::from(!manual));
+        }
+    }
+
     fn runtime_over_budget(
         message_count: usize,
         message_len: usize,
@@ -10823,7 +10918,7 @@ mod tests {
     fn manual_compact_runs_when_auto_would_decline() {
         // 10 x ~25 estimated tokens against a 600-token target: under target.
         let mut runtime = runtime_at_occupancy(10, 100, 10);
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
 
         assert_eq!(report.outcome, CompactionOutcome::Summarised);
         assert!(report.tokens_after < report.tokens_before);
@@ -10855,7 +10950,7 @@ mod tests {
         // window — the B3 no-op shape.
         let mut noop = runtime_at_occupancy(2, 100, 10)
             .with_observer(Box::new(CompactRecorder(compacts.clone())));
-        let report = noop.compact_manual(None);
+        let report = noop.compact_manual(None).unwrap();
         assert_eq!(report.outcome, CompactionOutcome::NothingToSummarise);
         assert_eq!(
             report.tokens_before, report.tokens_after,
@@ -10869,7 +10964,7 @@ mod tests {
         // The emitting half: a real manual compaction fires exactly one.
         let mut real = runtime_at_occupancy(10, 100, 10)
             .with_observer(Box::new(CompactRecorder(compacts.clone())));
-        let report = real.compact_manual(None);
+        let report = real.compact_manual(None).unwrap();
         assert_eq!(report.outcome, CompactionOutcome::Summarised);
         assert_eq!(
             compacts.borrow().len(),
@@ -10907,7 +11002,7 @@ mod tests {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Observed::default()));
         let mut summary_arm =
             runtime_at_occupancy(10, 100, 10).with_observer(Box::new(Recorder(seen.clone())));
-        let report = summary_arm.compact_manual(None);
+        let report = summary_arm.compact_manual(None).unwrap();
         assert_eq!(report.outcome, CompactionOutcome::Summarised);
         assert!(report.rewrote_session);
         assert_eq!(seen.borrow().compacts.len(), 1);
@@ -10921,7 +11016,7 @@ mod tests {
         let mut grew_arm = runtime_at_occupancy(4, 70_000, 10)
             .with_context_window(100_000)
             .with_observer(Box::new(Recorder(seen.clone())));
-        let report = grew_arm.compact_manual(None);
+        let report = grew_arm.compact_manual(None).unwrap();
         assert_eq!(report.outcome, CompactionOutcome::NothingToSummarise);
         assert!(report.rewrote_session);
         assert!(
@@ -10941,7 +11036,7 @@ mod tests {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Observed::default()));
         let mut noop_arm =
             runtime_at_occupancy(2, 100, 10).with_observer(Box::new(Recorder(seen.clone())));
-        let report = noop_arm.compact_manual(None);
+        let report = noop_arm.compact_manual(None).unwrap();
         assert_eq!(report.outcome, CompactionOutcome::NothingToSummarise);
         assert!(!report.rewrote_session);
         assert!(seen.borrow().compacts.is_empty());
@@ -10994,7 +11089,7 @@ mod tests {
         .with_context_window(1_000);
         runtime.with_interrupt_token(token);
 
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
 
         assert!(report.interrupted);
         assert_eq!(report.outcome, CompactionOutcome::SummariserFailed);
@@ -11013,7 +11108,7 @@ mod tests {
         // 20 x ~1000 estimated tokens against a 600-token target: the
         // preserved window alone stays over.
         let mut runtime = runtime_over_budget(20, 4_000);
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
 
         // Either summarised variant: the preserved window alone keeps the
         // session over target, which is the exhaustion this test is about.
@@ -11121,7 +11216,7 @@ mod tests {
         }))
         .unwrap();
         runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
         assert!(matches!(
             report.pre_compact_outcome,
             PreCompactOutcome::Blocked { .. }
@@ -11155,7 +11250,7 @@ mod tests {
         }))
         .unwrap();
         runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
         assert!(matches!(
             report.pre_compact_outcome,
             PreCompactOutcome::Blocked { .. }
@@ -11196,7 +11291,7 @@ mod tests {
         }))
         .unwrap();
         runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
         assert!(matches!(
             report.pre_compact_outcome,
             PreCompactOutcome::Blocked { .. }
@@ -11235,7 +11330,7 @@ mod tests {
             "{osc52}{}",
             "x".repeat(crate::compact::MANUAL_COMPACT_INSTRUCTION_MAX_CHARS + 500)
         );
-        let report = runtime.compact_manual(Some(oversized));
+        let report = runtime.compact_manual(Some(oversized)).unwrap();
         assert!(
             matches!(
                 report.pre_compact_outcome,
@@ -11300,7 +11395,7 @@ mod tests {
         .unwrap();
         runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
 
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
 
         assert_eq!(report.pre_compact_outcome, PreCompactOutcome::Allow);
         assert!(
@@ -11321,7 +11416,7 @@ mod tests {
         .unwrap();
         runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
 
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
 
         assert_eq!(
             report.pre_compact_outcome,
@@ -11355,7 +11450,7 @@ mod tests {
         .unwrap();
         runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
 
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
 
         let fallback = "blocked by PreCompact hook (no reason given)".to_string();
         assert_eq!(
@@ -11385,7 +11480,7 @@ mod tests {
         .unwrap();
         runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
 
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
 
         match &report.pre_compact_outcome {
             PreCompactOutcome::HookFailedOpen { reason } => {
@@ -11417,7 +11512,7 @@ mod tests {
         .unwrap();
         runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
 
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
 
         match &report.pre_compact_outcome {
             PreCompactOutcome::HookFailedOpen { reason } => assert_eq!(reason, "hook timed out"),
@@ -11440,7 +11535,7 @@ mod tests {
             runtime_over_budget(20, 4_000).with_observer(Box::new(NoticeRecorder(notices.clone())));
         // No hook engine configured at all — `self.hook_engine` stays `None`.
 
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
 
         assert_eq!(report.pre_compact_outcome, PreCompactOutcome::NoHook);
         assert!(notices.borrow().is_empty());
@@ -11457,7 +11552,7 @@ mod tests {
         .unwrap();
         runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
 
-        let summary = runtime.compact_now(&CompactTrigger::Auto);
+        let summary = runtime.compact_now(&CompactTrigger::Auto).unwrap();
 
         assert_eq!(summary.pre_compact_outcome, PreCompactOutcome::Allow);
         assert!(notices.borrow().is_empty());
@@ -11542,7 +11637,7 @@ mod tests {
         .unwrap();
         runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
 
-        let summary = runtime.compact_now(&CompactTrigger::Auto);
+        let summary = runtime.compact_now(&CompactTrigger::Auto).unwrap();
 
         match &summary.pre_compact_outcome {
             PreCompactOutcome::HookFailedOpen { reason } => {
@@ -11574,7 +11669,7 @@ mod tests {
         .unwrap();
         runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
 
-        let summary = runtime.compact_now(&CompactTrigger::Auto);
+        let summary = runtime.compact_now(&CompactTrigger::Auto).unwrap();
 
         match &summary.pre_compact_outcome {
             PreCompactOutcome::HookFailedOpen { reason } => assert_eq!(reason, "hook timed out"),
@@ -11596,7 +11691,7 @@ mod tests {
         let mut runtime =
             runtime_over_budget(20, 4_000).with_observer(Box::new(NoticeRecorder(notices.clone())));
 
-        let summary = runtime.compact_now(&CompactTrigger::Auto);
+        let summary = runtime.compact_now(&CompactTrigger::Auto).unwrap();
 
         assert_eq!(summary.pre_compact_outcome, PreCompactOutcome::NoHook);
         assert!(notices.borrow().is_empty());
@@ -11772,7 +11867,7 @@ mod tests {
             "true",
             "closed",
         );
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
         assert!(report.tokens_after < report.tokens_before);
         let paths = recorded_paths(rec.path());
         assert_eq!(paths.len(), 2, "Pre and Post both ran: {paths:?}");
@@ -11802,7 +11897,7 @@ mod tests {
             "echo stale >&2; exit 2",
             "closed",
         );
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
         assert!(matches!(
             report.pre_compact_outcome,
             PreCompactOutcome::Blocked { .. }
@@ -11822,7 +11917,7 @@ mod tests {
             "echo stale >&2; exit 2",
             "open",
         );
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
         assert!(matches!(
             report.pre_compact_outcome,
             PreCompactOutcome::VetoOverridden { .. }
@@ -11904,7 +11999,7 @@ mod tests {
             "true",
             "closed",
         );
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
         assert!(report.interrupted);
         assert_transcript_gone(rec.path(), &transcripts, 1);
     }
@@ -11921,7 +12016,7 @@ mod tests {
             "true",
             "closed",
         );
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
         assert!(!report.interrupted);
         assert_eq!(report.outcome, CompactionOutcome::SummariserFailed);
         let n = recorded_paths(rec.path()).len();
@@ -11938,7 +12033,7 @@ mod tests {
         .unwrap();
         let mut runtime =
             runtime_over_budget(20, 4_000).with_hook_engine(chela_hooks::HookEngine::new(hooks));
-        let _ = runtime.compact_manual(None);
+        let _ = runtime.compact_manual(None).unwrap();
         assert_eq!(recorded_paths(rec.path()), vec![String::new()]);
     }
 
@@ -11962,7 +12057,7 @@ mod tests {
             .with_observer(Box::new(NoticeRecorder(notices.clone())))
             .with_hook_engine(chela_hooks::HookEngine::new(hooks))
             .with_compact_transcript_dir(link);
-        let _ = runtime.compact_manual(None);
+        let _ = runtime.compact_manual(None).unwrap();
         assert_eq!(recorded_paths(rec.path()), vec![String::new()]);
         let got: Vec<_> = notices
             .borrow()
@@ -11994,7 +12089,7 @@ mod tests {
         }))
         .unwrap();
         runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
-        let report = runtime.compact_manual(None);
+        let report = runtime.compact_manual(None).unwrap();
         assert_eq!(
             report.pre_compact_outcome,
             PreCompactOutcome::VetoOverridden {
@@ -12035,7 +12130,7 @@ mod tests {
             .unwrap();
             runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
             if manual {
-                let _ = runtime.compact_manual(None);
+                let _ = runtime.compact_manual(None).unwrap();
             } else {
                 runtime.run_turn("go").unwrap();
             }
@@ -12071,7 +12166,7 @@ mod tests {
             }))
             .unwrap();
             runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
-            let _ = runtime.compact_manual(None);
+            let _ = runtime.compact_manual(None).unwrap();
             assert!(context_notices(&notices).is_empty(), "{script}");
         }
     }
@@ -12972,7 +13067,7 @@ mod tests {
         runtime.run_turn("go").expect("first task");
         runtime.archive_completed_task(super::TaskOutcome::Done);
         let summaries = runtime.api_client.summaries;
-        let _ = runtime.compact_manual(None);
+        let _ = runtime.compact_manual(None).unwrap();
         assert_eq!(runtime.api_client.summaries, summaries + 1, "/compact ran");
         runtime.run_turn("again").expect("second task");
         runtime.archive_completed_task(super::TaskOutcome::Done);
@@ -12997,7 +13092,7 @@ mod tests {
     #[test]
     fn r4_pin_compact_before_the_first_task_is_archived_with_it() {
         let mut runtime = spend_runtime(false, None);
-        let _ = runtime.compact_manual(None);
+        let _ = runtime.compact_manual(None).unwrap();
         assert_eq!(runtime.api_client.summaries, 1, "/compact ran");
         runtime.run_turn("go").expect("first task");
         runtime.archive_completed_task(super::TaskOutcome::Done);
@@ -13011,7 +13106,7 @@ mod tests {
     fn compaction_summariser_cost_tail_is_counted() {
         let mut runtime = spend_runtime(false, None);
         runtime.api_client.summary_tail = true;
-        let _ = runtime.compact_manual(None);
+        let _ = runtime.compact_manual(None).unwrap();
         assert_eq!(runtime.api_client.summaries, 1, "/compact ran");
         let spend = runtime.spend();
         assert_eq!(
@@ -13063,7 +13158,7 @@ mod tests {
     fn compaction_summariser_counts_each_agent_call() {
         let mut runtime = spend_runtime(false, None);
         runtime.api_client.summary_calls = true;
-        let _ = runtime.compact_manual(None);
+        let _ = runtime.compact_manual(None).unwrap();
         assert_eq!(runtime.api_client.summaries, 1, "/compact ran");
         assert_eq!(spend_counts(runtime.spend()), agent_calls_spend());
     }
@@ -16489,6 +16584,42 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             runtime
                 .run_turn("turn 3 (after exhaustion)")
                 .expect("conversation must remain usable after a non-retryable error");
+        }
+
+        #[test]
+        fn credits_exhausted_surfaces_once_without_turn_retry() {
+            struct CountRetries(Arc<Mutex<u32>>);
+            impl TurnObserver for CountRetries {
+                fn on_turn_retry(&mut self, _: u32, _: u32, _: &str, _: f64) {
+                    *self.0.lock().unwrap() += 1;
+                }
+            }
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let retries = Arc::new(Mutex::new(0));
+            let client = FlakyClient {
+                fail_on: 2,
+                call: 0,
+                error: RuntimeError::credits_exhausted(
+                    "anthropic",
+                    "claude-sonnet-5",
+                    "credit balance is too low; context_length_exceeded",
+                ),
+                seen_message_counts: seen.clone(),
+                rollbacks: Arc::new(Mutex::new(0)),
+            };
+            let mut runtime =
+                runtime_with(client).with_observer(Box::new(CountRetries(retries.clone())));
+            runtime.run_turn("first").unwrap();
+            let error = runtime
+                .run_turn("fails")
+                .expect_err("billing error surfaces");
+            assert_eq!(error.kind(), "credits_exhausted");
+            assert!(
+                !error.is_transient() && !error.is_auth_failure() && !error.is_context_overflow()
+            );
+            assert_eq!(*retries.lock().unwrap(), 0);
+            assert_eq!(seen.lock().unwrap().len(), 2);
+            runtime.run_turn("manual resume").unwrap();
         }
 
         /// agent-devops#1476 T8: `provider_budget_exhausted` is terminal for the turn loop: one

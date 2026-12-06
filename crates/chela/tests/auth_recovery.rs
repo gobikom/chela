@@ -77,6 +77,8 @@ impl Sandbox {
             .env("CHELA_MODEL", "claude-opus-5")
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")
             .env("ANTHROPIC_BASE_URL", base_url)
+            .env("OPENAI_API_KEY", "fixture-token")
+            .env("OPENAI_BASE_URL", base_url)
             .env("CHELA_AUTH_BACKOFF_SECS", backoff)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -100,7 +102,7 @@ impl Drop for Sandbox {
 }
 
 /// Drain one HTTP request (headers + Content-Length body).
-fn read_request(stream: &mut TcpStream) -> Option<()> {
+fn read_request(stream: &mut TcpStream) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -126,12 +128,23 @@ fn read_request(stream: &mut TcpStream) -> Option<()> {
         }
         buf.extend_from_slice(&chunk[..n]);
     }
-    Some(())
+    Some(buf.get(header_end..header_end + len)?.to_vec())
 }
 
 /// Loopback Anthropic mock: the first `fail_first` requests get HTTP 401, the rest a text
 /// reply. Returns the base URL and the shared request counter.
 fn mock_provider(fail_first: usize) -> (String, Arc<AtomicUsize>) {
+    let (url, requests, _) = mock_provider_error(0, fail_first, "401 Unauthorized", UNAUTHORIZED);
+    (url, requests)
+}
+
+fn mock_provider_error(
+    seed_count: usize,
+    fail_first: usize,
+    status: &'static str,
+    body: &'static str,
+) -> (String, Arc<AtomicUsize>, std::sync::mpsc::Receiver<Vec<u8>>) {
+    let (bodies, received) = std::sync::mpsc::channel();
     let count = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&count);
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
@@ -140,27 +153,34 @@ fn mock_provider(fail_first: usize) -> (String, Arc<AtomicUsize>) {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let seen = Arc::clone(&seen);
+            let bodies = bodies.clone();
             std::thread::spawn(move || {
-                if read_request(&mut stream).is_none() {
+                let Some(request) = read_request(&mut stream) else {
                     return;
-                }
+                };
+                let _ = bodies.send(request);
                 let n = seen.fetch_add(1, Ordering::SeqCst);
-                let _ = if n < fail_first {
+                let _ = if n >= seed_count && n - seed_count < fail_first {
                     write!(
                         stream,
-                        "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{UNAUTHORIZED}",
-                        UNAUTHORIZED.len()
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
                     )
                 } else {
+                    let reply = if n < seed_count {
+                        TASK_GOAL_SSE
+                    } else {
+                        TEXT_SSE
+                    };
                     write!(
                         stream,
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{TEXT_SSE}"
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
                     )
                 };
             });
         }
     });
-    (url, count)
+    (url, count, received)
 }
 
 /// NDJSON events from stdout, parsed; non-JSON lines are ignored.
@@ -255,6 +275,137 @@ fn paid_budget_loaded_at_cli_startup_guards_paid_but_not_bearer_requests() {
             assert!(!dir.join("budget.db").exists());
         }
     }
+}
+
+const CREDITS_EXHAUSTED: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+
+fn assert_one_shot_credits_exhausted(model: &str, provider: &str) {
+    let sandbox = Sandbox::new(model);
+    let (url, requests, _) =
+        mock_provider_error(0, usize::MAX, "400 Bad Request", CREDITS_EXHAUSTED);
+    let out = sandbox.run(
+        &url,
+        &[
+            "-p",
+            "hi",
+            "--output-format",
+            "stream-json",
+            "--model",
+            model,
+        ],
+        "",
+    );
+    let evs = events(&out);
+    assert_eq!(requests.load(Ordering::SeqCst), 1, "{evs:?}");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let fatal: Vec<_> = of_type(&evs, "error")
+        .into_iter()
+        .filter(|e| e["fatal"] == true)
+        .collect();
+    assert_eq!(fatal.len(), 1, "{evs:?}");
+    assert_eq!(fatal[0]["code"], "credits_exhausted");
+    assert_eq!(
+        of_type(&evs, "error")
+            .iter()
+            .filter(|e| e["code"] == "credits_exhausted")
+            .count(),
+        1
+    );
+    let message = fatal[0]["message"].as_str().unwrap();
+    for part in [
+        &format!("{provider}/{model}"),
+        "Nothing was retried.",
+        "Top up or re-enable billing",
+        "/retry",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(of_type(&evs, "turn_retry").is_empty());
+}
+
+#[test]
+fn anthropic_credits_exhausted_stops_with_one_fatal_error() {
+    assert_one_shot_credits_exhausted("claude-opus-5", "anthropic");
+}
+
+#[test]
+fn openai_credits_exhausted_stops_with_one_fatal_error() {
+    assert_one_shot_credits_exhausted("gpt-5.5", "openai");
+}
+
+#[test]
+fn interactive_credits_exhausted_returns_to_prompt_and_allows_manual_retry() {
+    let sandbox = Sandbox::new("credits-repl");
+    let (url, requests, bodies) = mock_provider_error(0, 1, "400 Bad Request", CREDITS_EXHAUSTED);
+    let out = sandbox.run(
+        &url,
+        &["--interactive", "--output-format", "stream-json"],
+        "hi\n/retry\n",
+    );
+    let evs = events(&out);
+    assert!(out.status.success(), "{evs:?}; {}", stderr(&out));
+    let errors: Vec<_> = of_type(&evs, "error")
+        .into_iter()
+        .filter(|e| e["code"] == "credits_exhausted")
+        .collect();
+    assert_eq!(errors.len(), 1, "{evs:?}");
+    assert_eq!(errors[0]["fatal"], false);
+    assert!(errors[0]["message"].as_str().unwrap().contains("/retry"));
+    let _ = bodies.try_recv().expect("first request body");
+    let second: serde_json::Value =
+        serde_json::from_slice(&bodies.try_recv().expect("retry request body")).unwrap();
+    assert!(
+        second["messages"].to_string().contains("\"hi\""),
+        "{second}"
+    );
+    assert!(of_type(&evs, "turn_retry").is_empty(), "{evs:?}");
+    assert_eq!(of_type(&evs, "turn_end").len(), 2, "{evs:?}");
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+}
+
+const TASK_GOAL_SSE: &str = concat!(
+    "event: message_start\n",
+    r#"data: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[],"model":"mock","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":9,"output_tokens":1}}}"#,
+    "\n\nevent: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_goal","name":"set_task_goal","input":{}}}"#,
+    "\n\nevent: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"goal\":\"hi\",\"acceptance_criteria\":[{\"id\":\"ac1\",\"description\":\"original pending criterion\"}]}"}}"#,
+    "\n\nevent: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":0}"#,
+    "\n\nevent: message_delta\n",
+    r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":9,"output_tokens":1}}"#,
+    "\n\nevent: message_stop\n",
+    r#"data: {"type":"message_stop"}"#,
+    "\n\n",
+);
+
+#[test]
+fn interactive_credit_retry_restores_saved_goal_and_pending_criteria() {
+    let sandbox = Sandbox::new("credits-saved-repl");
+    let (url, requests, bodies) = mock_provider_error(1, 1, "400 Bad Request", CREDITS_EXHAUSTED);
+    let out = sandbox.run(
+        &url,
+        &["--interactive", "--output-format", "stream-json"],
+        "hi\n/retry\n",
+    );
+    let evs = events(&out);
+    assert!(out.status.success(), "{evs:?}; {}", stderr(&out));
+    assert_eq!(requests.load(Ordering::SeqCst), 3, "{evs:?}");
+    assert_eq!(
+        of_type(&evs, "error")
+            .iter()
+            .filter(|event| event["code"] == "credits_exhausted")
+            .count(),
+        1
+    );
+    let body = bodies.try_iter().nth(2).expect("explicit retry body");
+    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let messages = request["messages"].to_string();
+    assert!(messages.contains("Goal: hi"), "{messages}");
+    assert!(
+        messages.contains("original pending criterion"),
+        "{messages}"
+    );
 }
 
 #[test]
