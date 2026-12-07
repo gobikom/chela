@@ -379,7 +379,7 @@
 # 12118 -> 12217 (chela#1242 E3, loc_bump): strict mode config, typed child credit stops and closing skipped tool calls. Measured 12118 at origin/main 0ebcbef, 12217 at this head via scripts/loc-gate.sh. No cap lowered.
 # 12217 -> 12243 (chela#1265, loc_bump): warning validation, host policy diagnostics and shared HOME resolution. Measured with scripts/loc-gate.sh.
 # 12243 -> 12247 (chela#1265/#1269/#1275, loc_bump): measured at origin/main f6c5f31 and at this head with scripts/loc-gate.sh. No cap lowered.
-# 12980 -> 12984 (release 1.50.0 v5 merge of origin/main 74afc67, chela#1280, loc_bump): 12980 was the cap at release/1.50.0-v5 cb7cee4; 12984 measured at the merge with scripts/loc-gate.sh; the raise is #1280's own plus the merged background log lines. No cap lowered.
+# 12247 -> 12984 (release 1.50.0 v5, chela#1281, loc_bump): measured 12247 at base, 12984 at head (+737). Release rationale: the spawn stack's kernel side (proactive wake and STOP routing, fan-out rounds, K3 child approval enforcement, fail-closed goal load before compaction; #1190, #1217 and the chela#999 rows above) merged onto main. Measured with scripts/loc-gate.sh at main 74afc67 (base) and at this head. No cap lowered.
 chela-kernel = 12984
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
@@ -724,7 +724,7 @@ chela-kernel = 12984
 # 16857 -> 16929 (chela#1242 E3, loc_bump): propagate child credit stops from results or events, requiring confirmed credit refusal on timeouts. Measured 16857 at origin/main 0ebcbef, 16929 at this head via scripts/loc-gate.sh. No cap lowered.
 # 16929 -> 16950 (chela#1275, loc_bump): log child failures and fail closed on panics and cut fatal events. Measured with scripts/loc-gate.sh.
 # 16950 -> 17002 (chela#1265/#1269/#1275, loc_bump): measured at origin/main f6c5f31 and at this head with scripts/loc-gate.sh. No cap lowered. R1 fixes raised it from 16993 to 17002.
-# 18376 -> 18432 (release 1.50.0 v5 merge of origin/main 74afc67, chela#1280, loc_bump): 18376 was the cap at release/1.50.0-v5 cb7cee4; 18432 measured at the merge with scripts/loc-gate.sh; the raise is #1280's own plus the merged background log lines. No cap lowered.
+# 17002 -> 18432 (release 1.50.0 v5, chela#1281, loc_bump): measured 17002 at base, 18432 at head (+1430). Release rationale: the subagent spawn machinery (SpawnGate admission, queue, fan-out rounds, background agents with structured credit stops, bounded child teardown; #1184, #1188, #1190, #1208, #1224 rows above) merged onto main. Measured with scripts/loc-gate.sh at main 74afc67 (base) and at this head. No cap lowered.
 chela-tools = 18432
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
@@ -991,7 +991,7 @@ chela-providers = 12041
 # 5175 -> 5326 (chela#1242 E3, loc_bump): transactional warnings, shadow accounting and read-only snapshots with sanitized errors. Measured 5175 at origin/main 0ebcbef, 5326 at this head via scripts/loc-gate.sh. No cap lowered.
 # 5326 -> 5328 (chela#1265, loc_bump): require callers to use reservation results. Measured with scripts/loc-gate.sh.
 # 5328 -> 5461 (chela#1265/#1269/#1275, loc_bump): measured 5328 at origin/main f6c5f31 and 5461 at this head with scripts/loc-gate.sh. No cap lowered. Interim figures, not measurements of this head: 5426 at the first implementation, 5431 after review round 1 fixes, and +30 for the merger fix (per-reservation settle nonce and the nonce-column migration).
-# 5955 -> 6088 (release 1.50.0 v5 merge of origin/main 74afc67, chela#1280, loc_bump): 5955 was the cap at release/1.50.0-v5 cb7cee4; 6088 measured at the merge with scripts/loc-gate.sh; the raise is #1280's own plus the merged background log lines. No cap lowered.
+# 5461 -> 6088 (release 1.50.0 v5, chela#1281, loc_bump): measured 5461 at base, 6088 at head (+627). Release rationale: the chela#999 spawn stack's durable goal, budget persistence, session-select proof, goal self-check and unattended proposals (#1073, #1079, #1080, #1093, #1113 rows above) merged onto main. Measured with scripts/loc-gate.sh at main 74afc67 (base) and at this head. No cap lowered.
 chela-context = 6088
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
@@ -1175,6 +1175,7 @@ chela-policy = 2780
 # 5769 -> 5805 (chela#1259 batch B: #1140, #1173 Low, loc_bump, 2026-12-05): the tool-call summary is sanitized, and JSON strings are stripped of controls and bidi before redaction so a split secret is not rejoined on the line. Measured 5769 at origin/main, 5805 at this head via scripts/loc-gate.sh. No cap lowered.
 # 5805 -> 5813 (chela batch C (#1197, #1234, #1259 Lows), loc_bump, 2026-12-05): strip_hidden and sanitize_one_line share the token-separator predicate so a split ghp_ token is redacted. Measured 5805 at origin/main, 5813 at this head via scripts/loc-gate.sh. No cap lowered.
 # 5813 -> 5843 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): separator_forms keeps the spaced form and the separator-deleted form. Measured 5813 at origin/main, 5843 at this head via scripts/loc-gate.sh. No cap lowered.
+# 5843 -> 6136 (release 1.50.0 v5, chela#1281, loc_bump): measured 5843 at base, 6136 at head (+293). Release rationale: the spawn stack's strict lifetime sinks, outcome query, one-shot publication and SpawnGate transport (#1170, #1175, #1183, #1184 rows above) merged onto main. Measured with scripts/loc-gate.sh at main 74afc67 (base) and at this head. No cap lowered.
 chela-transport = 6136
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
@@ -1676,6 +1677,7 @@ chela-tui = 4500
 # 11751 -> 11765 (chela#1242 E2, loc_bump): emit the billing stop code and keep the blocked interactive prompt for explicit /retry; measured by scripts/loc-gate.sh.
 # 11765 -> 11799 (chela#1242 E2 R1): nonfatal interactive billing events, including manual compaction, and saved-state retry; measured with scripts/loc-gate.sh.
 # 11799 -> 11854 (chela#1242 E3, loc_bump): usage budget diagnostics, warning events and billing retry priority. Measured 11799 at origin/main 0ebcbef, 11854 at this head via scripts/loc-gate.sh. No cap lowered.
+# 11854 -> 16100 (release 1.50.0 v5, chela#1281, loc_bump): measured 11854 at base, 16100 at head (+4246). Release rationale: the CLI side of the spawn stack (proactive sessions, proposals, session modes, self-test, one-shot lifetime and finalization, spawn wiring, K3 --approval-parent-tools; the chela#999, #1183, #1208, #1217, #1224 rows above) merged onto main. Measured with scripts/loc-gate.sh at main 74afc67 (base) and at this head. No cap lowered.
 chela = 16100
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
@@ -2024,8 +2026,9 @@ chela = 16100
 # 73272 -> 73335 -> 73386 (chela#1242 E2 and R1): structured credit stop, propagation through compaction, shared settlement predicate, and interactive events/retry. Reuses existing fallback, ledger, and task archival. Measured with scripts/loc-gate.sh.
 # 73803 -> 73858 (chela#1265, #1269, #1275 leftovers, loc_bump): exactly the chela-context +2, chela-kernel +26, chela-providers +6 and chela-tools +21 raises above. Measured 73803 at origin/main b6d5f19, 73858 at this head via scripts/loc-gate.sh. No cap lowered.
 # 73858 -> 74074 (chela#1265/#1269/#1275, loc_bump): measured 73858 at origin/main f6c5f31 and 74074 at this head with scripts/loc-gate.sh. No cap lowered. Interim figures, not measurements of this head: 74027 at the first implementation, 74044 after review round 1 fixes, and +30 for the merger fix (settle nonce).
+# 74074 -> 81555 (release 1.50.0 v5, chela#1281, loc_bump): measured 74074 at base and 81555 at head (+7481) with scripts/loc-gate.sh. It is exactly the five raises above (context +627, kernel +737, tools +1430, transport +293, chela +4246, summing to +7333) plus +148 in two crates that stay under their own caps (chela-policy 2227 -> 2365, chela-rpc 1025 -> 1035). The cap is set to the measured total, as on main; cb7cee4's 83643 was the sum of that commit's crate caps and is not used. No cap lowered against main.
 [total]
-max = 83643
+max = 81555
 # 72071 -> 72286 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): the six raises above (210) plus 5 in an under-cap crate. Measured 72071 at origin/main, 72286 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71890 -> 72071 (chela batch C (#1197, #1234, #1259 Lows), loc_bump, 2026-12-05): the chela, chela-tools and chela-transport raises above. Measured 71890 at origin/main, 72071 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71818 -> 71890 (chela#1259 batch B: #1140, #1173 Low, loc_bump, 2026-12-05): the chela-tools and chela-transport raises above. Measured 71818 at origin/main, 71890 at this head via scripts/loc-gate.sh. No cap lowered.
