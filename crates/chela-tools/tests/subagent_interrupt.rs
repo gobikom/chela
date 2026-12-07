@@ -65,13 +65,10 @@ fn a_session_token_installed_after_the_context_was_built_still_kills_the_subagen
             "toolu_1",
             r#"{"subagent_type":"rev","description":"d","prompt":"p"}"#,
         )
-        .expect_err("cancelled")
-        .to_string();
+        .expect_err("cancelled");
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(
-        error, "interrupted",
-        "an interrupt, not the 4 s stall limit"
-    );
+    assert_eq!(error.to_string(), "interrupted");
+    assert!(error.credit_stop().is_none());
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "{:?}",

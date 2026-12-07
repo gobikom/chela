@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use chela_kernel::interrupt::CancellationToken;
 #[cfg(unix)]
 use chela_kernel::interrupt::TERM_GRACE;
-use chela_kernel::ToolError;
+use chela_kernel::{RuntimeError, ToolError};
 use chela_providers::process_group::TrackedGroup;
 use serde::Deserialize;
 use serde_json::json;
@@ -106,6 +106,13 @@ pub struct Background {
 struct BackgroundState {
     running: usize,
     done: Vec<String>,
+    credit_stop: Option<RuntimeError>,
+}
+
+impl BackgroundState {
+    fn ready(&self) -> bool {
+        !self.done.is_empty() || self.credit_stop.is_some()
+    }
 }
 
 impl Background {
@@ -117,7 +124,11 @@ impl Background {
     #[must_use]
     pub fn outstanding(&self) -> bool {
         let state = self.lock();
-        state.running > 0 || !state.done.is_empty()
+        state.running > 0 || state.ready()
+    }
+
+    pub(crate) fn take_credit_stop(&self) -> Option<RuntimeError> {
+        self.lock().credit_stop.take()
     }
 
     /// Drain every finished notice. Completions that arrive together leave together, so
@@ -126,23 +137,28 @@ impl Background {
         std::mem::take(&mut self.lock().done)
     }
 
-    /// Block up to `timeout` for a finished notice. True when one is waiting.
+    /// Block up to `timeout` for a finished notice or terminal stop.
     pub fn wait(&self, timeout: Duration) -> bool {
         let state = self.lock();
-        if !state.done.is_empty() || state.running == 0 {
-            return !state.done.is_empty();
+        if state.ready() || state.running == 0 {
+            return state.ready();
         }
         let (state, _) = self
             .changed
             .wait_timeout(state, timeout)
             .unwrap_or_else(PoisonError::into_inner);
-        !state.done.is_empty()
+        state.ready()
     }
 
-    fn finish(&self, notice: String) {
+    fn finish(&self, result: Result<String, RuntimeError>) {
         let mut state = self.lock();
         state.running = state.running.saturating_sub(1);
-        state.done.push(notice);
+        match result {
+            Ok(notice) => state.done.push(notice),
+            Err(stop) => {
+                state.credit_stop.get_or_insert(stop);
+            }
+        }
         self.changed.notify_all();
     }
 }
@@ -163,6 +179,9 @@ struct AgentInput {
 
 #[derive(Deserialize)]
 struct ChildResult {
+    // The one-shot --result writer already puts the structured turn error here.
+    #[serde(default)]
+    exit_reason: Option<String>,
     #[serde(default)]
     summary: String,
     #[serde(default)]
@@ -369,16 +388,17 @@ impl SubagentContext {
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     ctx.run_parsed(&id, parsed)
                 }));
-                let notice = match ran {
-                    Ok(Ok(text)) => format!("Background agent {id} ({kind}) finished: ok\n{text}"),
-                    Ok(Err(error)) => {
-                        format!("Background agent {id} ({kind}) finished: error\n{error}")
-                    }
-                    Err(_) => {
-                        format!("Background agent {id} ({kind}) finished: error\nthe subagent thread panicked")
-                    }
+                let result = match ran {
+                    Ok(Ok(text)) => Ok(format!("Background agent {id} ({kind}) finished: ok\n{text}")),
+                    Ok(Err(error)) => match error.credit_stop() {
+                        Some(stop) => Err(stop),
+                        None => Ok(format!("Background agent {id} ({kind}) finished: error\n{error}")),
+                    },
+                    Err(_) => Ok(format!(
+                        "Background agent {id} ({kind}) finished: error\nthe subagent thread panicked"
+                    )),
                 };
-                ctx.background.finish(notice);
+                ctx.background.finish(result);
             });
         if let Err(error) = spawned {
             self.background.lock().running -= 1;
@@ -546,47 +566,64 @@ impl SubagentContext {
             finish(status);
             Err(ToolError::new(message))
         };
-        let exit = match outcome {
-            Wait::Exited(exit) => exit,
-            Wait::Stalled(note) => {
-                return fail(
+        if !matches!(&outcome, Wait::Exited(exit) if exit.success()) {
+            let exited = matches!(&outcome, Wait::Exited(_));
+            let (status, detail) = match outcome {
+                Wait::Exited(exit) => (
+                    "error",
+                    exit.code().map_or_else(
+                        || format!("killed by signal {}", exit_signal(&exit)),
+                        |code| format!("exited {code}"),
+                    ),
+                ),
+                Wait::Stalled(note) => (
                     "timeout",
                     with_note(
                         format!("stalled: no progress for {}s", self.stall.as_secs()),
                         note,
                     ),
-                )
-            }
-            Wait::CapReached(cap, note) => {
-                return fail(
+                ),
+                Wait::CapReached(cap, note) => (
                     "timeout",
                     with_note(
                         format!("timed out after {}s (caller cap)", cap.as_secs()),
                         note,
                     ),
-                )
-            }
-            Wait::Cancelled(note) => {
-                return fail("interrupted", with_note("interrupted".to_string(), note))
-            }
-            Wait::Failed(e) => {
-                return fail("error", format!("waiting for the subagent failed: {e}"))
-            }
-        };
-        if !exit.success() {
-            let how = exit.code().map_or_else(
-                || format!("killed by signal {}", exit_signal(&exit)),
-                |code| format!("exited {code}"),
-            );
-            let tail = tail_of(&stderr_path);
-            let fatal = match child_log.as_deref() {
-                Some(path) => fatal_error_message(Path::new(path)),
-                None => Ok(None),
+                ),
+                Wait::Cancelled(note) => {
+                    return fail("interrupted", with_note("interrupted".to_string(), note));
+                }
+                Wait::Failed(e) => {
+                    return fail("error", format!("waiting for the subagent failed: {e}"));
+                }
             };
-            // Empty stderr used to report `child exited N: ` with nothing after it. A fatal
-            // error event is the child's own diagnostic; an unreadable events log is named.
-            let detail = exit_detail(&tail, fatal);
-            return fail("error", format!("child {how}: {detail}"));
+            let result_reason = result.as_ref().and_then(|r| r.exit_reason.as_deref());
+            let events = child_log
+                .as_deref()
+                .map(|path| fatal_error(Path::new(path)));
+            let event_reason = events.as_ref().and_then(|event| event.as_ref().ok()?.0);
+            if let Some(stop) = child_credit_stop(result_reason, event_reason, exited) {
+                finish("error");
+                return Err(stop);
+            }
+            if exited && result_reason.is_none_or(str::is_empty) && !matches!(events, Some(Ok(_))) {
+                let reason = if events.is_none() {
+                    "missing"
+                } else {
+                    "unreadable"
+                };
+                eprintln!("[chela] child {pid} ({status}): no readable exit reason in result.json and events log {reason}; stopping parent turn");
+                finish(status);
+                return Err(ToolError::child_credit_status_unknown());
+            }
+            if exited {
+                let diagnostic = exit_detail(
+                    &tail_of(&stderr_path),
+                    events.map_or(Ok(None), |event| event.map(|(_, message)| message)),
+                );
+                return fail(status, format!("child {detail}: {diagnostic}"));
+            }
+            return fail(status, detail);
         }
         // chela#912 (review #897 R2): distinguish a read or parse failure from a
         // genuinely empty summary — a swallowed error here makes the fell_back
@@ -718,6 +755,21 @@ impl SubagentContext {
             }
             std::thread::sleep(POLL);
         }
+    }
+}
+
+fn child_credit_stop(
+    result_reason: Option<&str>,
+    event_reason: Option<&str>,
+    exited: bool,
+) -> Option<ToolError> {
+    let reasons = [result_reason, event_reason];
+    if reasons.contains(&Some("credits_exhausted")) {
+        Some(ToolError::child_credits_exhausted())
+    } else if exited && reasons.contains(&Some("child_credit_status_unknown")) {
+        Some(ToolError::child_credit_status_unknown())
+    } else {
+        None
     }
 }
 
@@ -1035,27 +1087,57 @@ fn tail_of(path: &Path) -> String {
 /// including one the writer ended with `\n`.
 /// `Err` names an unreadable log. A later fatal whose `message` is not a string does
 /// not clear an earlier string message. No other field is returned.
+#[cfg(test)]
 fn fatal_error_message(path: &Path) -> Result<Option<String>, String> {
+    fatal_error(path).map(|(_, message)| message)
+}
+
+fn is_fatal_error(value: &serde_json::Value) -> bool {
+    value.get("type").and_then(|v| v.as_str()) == Some("error")
+        && value.get("fatal").and_then(|v| v.as_bool()) == Some(true)
+}
+
+fn credit_stop_code(value: &serde_json::Value) -> Option<&'static str> {
+    if !is_fatal_error(value) {
+        return None;
+    }
+    match value.get("code")?.as_str()? {
+        "credits_exhausted" => Some("credits_exhausted"),
+        "child_credit_status_unknown" => Some("child_credit_status_unknown"),
+        _ => None,
+    }
+}
+
+/// Also detect terminal credit-stop codes independently of the diagnostic message.
+fn fatal_error(path: &Path) -> Result<(Option<&'static str>, Option<String>), String> {
     const CAP: usize = 512;
-    let (mut buf, seeked, len) =
-        read_events_tail(path).map_err(|e| format!("[events log unreadable: {e}]"))?;
+    let unreadable = |e| format!("[events log unreadable: {e}]");
+    let (mut buf, seeked, len) = read_events_tail(path).map_err(unreadable)?;
     // The event writer always terminates a line. A cut fatal is checked whether or
     // not that newline (and later short lines) landed inside the window.
-    let cut = drop_unaligned_prefix(&mut buf, seeked);
-    let cut_fatal = match cut {
-        Some(fragment) => fatal_mark_near(path, len, &fragment)
-            .map_err(|e| format!("[events log unreadable: {e}]"))?,
-        None => false,
-    };
+    let cut = drop_unaligned_prefix(&mut buf, seeked)
+        .map(|fragment| read_cut_line(path, len, &fragment))
+        .transpose()
+        .map_err(unreadable)?;
+    let mut credit_stop = cut.as_ref().and_then(|(line, complete)| {
+        if !complete {
+            return None;
+        }
+        credit_stop_code(&serde_json::from_slice(line).ok()?)
+    });
+    let cut_fatal = cut
+        .as_ref()
+        .is_some_and(|(line, _)| contains_fatal_mark(line));
     let text = String::from_utf8_lossy(&buf);
     let mut message = None;
     for line in text.lines() {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        if value.get("type").and_then(|v| v.as_str()) == Some("error")
-            && value.get("fatal").and_then(|v| v.as_bool()) == Some(true)
-        {
+        if credit_stop != Some("credits_exhausted") {
+            credit_stop = credit_stop_code(&value).or(credit_stop);
+        }
+        if is_fatal_error(&value) {
             if let Some(msg) = value.get("message").and_then(|v| v.as_str()) {
                 message = Some(msg.to_string());
             }
@@ -1074,15 +1156,10 @@ fn fatal_error_message(path: &Path) -> Result<Option<String>, String> {
     });
     // Precedence: a later aligned fatal string wins, including when the cut line is
     // also fatal. The cut line is reported only where this would otherwise be Ok(None).
-    if let Some(text) = capped {
-        return Ok(Some(text));
-    }
-    if cut_fatal {
-        return Ok(Some(format!(
-            "<fatal event truncated: line exceeds {EVENTS_TAIL} bytes>"
-        )));
-    }
-    Ok(None)
+    let message = capped.or_else(|| {
+        cut_fatal.then(|| format!("<fatal event truncated: line exceeds {EVENTS_TAIL} bytes>"))
+    });
+    Ok((credit_stop, message))
 }
 
 fn read_events_tail(path: &Path) -> std::io::Result<(Vec<u8>, bool, u64)> {
@@ -1137,15 +1214,16 @@ fn contains_fatal_mark(bytes: &[u8]) -> bool {
         && has_byte_mark(bytes, &[br#""fatal":true"#, br#""fatal": true"#])
 }
 
-/// The cut line back to the previous newline, capped at [`FATAL_LINE_CAP`]. Marks still required.
-fn fatal_mark_near(path: &Path, len: u64, window: &[u8]) -> std::io::Result<bool> {
+/// Read the cut line back to the previous newline, capped at [`FATAL_LINE_CAP`].
+fn read_cut_line(path: &Path, len: u64, window: &[u8]) -> std::io::Result<(Vec<u8>, bool)> {
     let start = len.saturating_sub(EVENTS_TAIL);
     if start == 0 {
-        return Ok(contains_fatal_mark(window));
+        return Ok((window.to_vec(), true));
     }
     let mut file = std::fs::File::open(path)?;
     let mut chunks = Vec::new();
     let mut pos = start;
+    let mut complete = false;
     while pos > 0 && start - pos < FATAL_LINE_CAP {
         let chunk = FATAL_LOOKBACK_CHUNK
             .min(pos)
@@ -1159,6 +1237,7 @@ fn fatal_mark_near(path: &Path, len: u64, window: &[u8]) -> std::io::Result<bool
         file.read_exact(&mut buf)?;
         if let Some(i) = buf.iter().rposition(|&b| b == b'\n') {
             chunks.push(buf[i + 1..].to_vec());
+            complete = true;
             break;
         }
         chunks.push(buf);
@@ -1168,7 +1247,7 @@ fn fatal_mark_near(path: &Path, len: u64, window: &[u8]) -> std::io::Result<bool
         line.extend_from_slice(chunk);
     }
     line.extend_from_slice(window);
-    Ok(contains_fatal_mark(&line))
+    Ok((line, complete || pos == 0))
 }
 
 /// Detail after a non-zero child exit. `Ok(Some)` keeps today's wording; `Err` is
@@ -1501,9 +1580,19 @@ mod tests {
         assert!(!f.argv().contains("--policy"), "{}", f.argv());
     }
 
+    /// Writes a structured non-credit failure without an events log.
+    fn failed_result(stderr: &str) -> String {
+        format!(
+            r#"while [ $# -gt 0 ]; do [ "$1" = --result ] && R="$2"; shift; done
+               echo '{{"status":"error","exit_reason":"provider_auth","exit_code":3}}' > "$R"
+               printf '%s' '{stderr}' >&2
+               exit 3"#,
+        )
+    }
+
     #[test]
     fn child_crash_is_tool_error() {
-        let f = Fixture::new("crash", "echo boom >&2\nexit 3");
+        let f = Fixture::new("crash", &failed_result("boom"));
         let error = f
             .ctx()
             .run_blocking("c", CALL)
@@ -1513,6 +1602,219 @@ mod tests {
             error.contains("exited 3") && error.contains("boom"),
             "{error}"
         );
+    }
+
+    struct ParentProvider {
+        input: String,
+        sends: usize,
+    }
+
+    impl chela_kernel::ApiClient for ParentProvider {
+        fn stream(
+            &mut self,
+            request: chela_kernel::ApiRequest,
+        ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
+            use chela_context::ContentBlock;
+            use chela_kernel::AssistantEvent;
+            let mut pending = std::collections::BTreeSet::new();
+            for block in request.messages.iter().flat_map(|m| &m.blocks) {
+                match block {
+                    ContentBlock::ToolUse { id, .. } => assert!(pending.insert(id)),
+                    ContentBlock::ToolResult { tool_use_id, .. } => {
+                        assert!(pending.remove(tool_use_id));
+                    }
+                    ContentBlock::Text { .. } => {}
+                }
+            }
+            assert!(
+                pending.is_empty(),
+                "provider request has unmatched tool calls: {pending:?}"
+            );
+            self.sends += 1;
+            let mut events = if self.sends == 1 {
+                vec![
+                    AssistantEvent::ToolUse {
+                        id: "c".to_string(),
+                        name: "agent".to_string(),
+                        input: self.input.clone(),
+                    },
+                    AssistantEvent::ToolUse {
+                        id: "pending".to_string(),
+                        name: "read_file".to_string(),
+                        input: r#"{"path":"missing","offset":0,"limit":1}"#.to_string(),
+                    },
+                ]
+            } else {
+                vec![AssistantEvent::TextDelta(
+                    "unexpected follow-up".to_string(),
+                )]
+            };
+            events.push(AssistantEvent::MessageStop);
+            Ok(chela_kernel::StreamOutcome {
+                events,
+                provider_finished: true,
+            })
+        }
+    }
+
+    #[test]
+    fn child_credit_stop_makes_zero_further_parent_sends() {
+        for (tag, event, background, expected_sends) in [
+            (
+                "credit-stop",
+                r#"{"type":"error","fatal":true,"code":"credits_exhausted","message":"child-only diagnostic"}"#,
+                false,
+                1,
+            ),
+            (
+                "credit-stop-background",
+                r#"{"type":"error","fatal":true,"code":"credits_exhausted","message":"child-only diagnostic"}"#,
+                true,
+                0,
+            ),
+            (
+                "credit-text-only",
+                r#"{"type":"error","fatal":true,"code":"other","message":"credits_exhausted"}"#,
+                false,
+                2,
+            ),
+            (
+                "credit-nonfatal",
+                r#"{"type":"error","fatal":false,"code":"credits_exhausted","message":"warning"}"#,
+                false,
+                2,
+            ),
+        ] {
+            let f = Fixture::new(tag, &logging(&format!("echo '{event}' > \"$L\"\nexit 1")));
+            let mut ctx = f.ctx();
+            if background {
+                let mut input: serde_json::Value = serde_json::from_str(CALL).expect("call");
+                input["run_in_background"] = json!(true);
+                let background_ctx = Arc::new(f.ctx());
+                background_ctx
+                    .dispatch("bg", &input.to_string())
+                    .expect("spawn");
+                assert!(background_ctx.background.wait(Duration::from_secs(5)));
+                // Simulate a child that finished between parent turns.
+                ctx.background = Arc::clone(&background_ctx.background);
+            }
+            assert_parent_sends(ctx, tag, expected_sends);
+        }
+    }
+
+    #[test]
+    fn child_credit_stop_survives_stall_and_caller_cap() {
+        for (stall, cap) in [(1, None), (30, Some(1))] {
+            let f = Fixture::new("credit-hang", &logging(
+                "echo '{\"type\":\"error\",\"fatal\":true,\"code\":\"credits_exhausted\"}' > \"$L\"\nsleep 30",
+            ));
+            let mut ctx = f.ctx();
+            ctx.stall = Duration::from_secs(stall);
+            ctx.caller_timeout_floor = Duration::from_secs(1);
+            let mut input: serde_json::Value = serde_json::from_str(CALL).unwrap();
+            input["timeout_secs"] = json!(cap);
+            let error = ctx
+                .run_blocking("c", &input.to_string())
+                .expect_err("child hung");
+            assert_eq!(
+                error.credit_stop().expect("terminal stop").kind(),
+                "credits_exhausted"
+            );
+        }
+    }
+
+    #[test]
+    fn child_timeout_without_confirmed_credits_keeps_ordinary_error() {
+        for (stall, cap, expected) in [
+            (1, None, "stalled: no progress for 1s"),
+            (30, Some(1), "timed out after 1s (caller cap)"),
+        ] {
+            for script in [
+                "sleep 30".to_string(),
+                logging("mkdir \"$L\"\nsleep 30"),
+                logging("echo '{\"type\":\"error\",\"fatal\":true,\"code\":\"child_credit_status_unknown\"}' > \"$L\"\nsleep 30"),
+            ] {
+                let f = Fixture::new("timeout-no-credit", &script);
+                let mut ctx = f.ctx();
+                ctx.stall = Duration::from_secs(stall);
+                ctx.caller_timeout_floor = Duration::from_secs(1);
+                let mut input: serde_json::Value = serde_json::from_str(CALL).unwrap();
+                input["timeout_secs"] = json!(cap);
+                let error = ctx.run_blocking("c", &input.to_string()).expect_err("child hung");
+                assert_eq!(error.to_string(), expected);
+                assert!(error.credit_stop().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn child_credit_result_stops_parent_without_events_log() {
+        let f = Fixture::new(
+            "credit-result",
+            r#"while [ $# -gt 0 ]; do [ "$1" = --result ] && R="$2"; shift; done
+               echo '{"status":"error","exit_reason":"credits_exhausted","exit_code":1}' > "$R"
+               exit 1"#,
+        );
+        assert_parent_sends(f.ctx(), "credit-result", 1);
+    }
+
+    #[test]
+    fn child_without_result_or_events_log_stops_parent() {
+        let f = Fixture::new("missing-events", "exit 1");
+        assert_parent_stop(f.ctx(), "child_credit_status_unknown");
+    }
+
+    #[test]
+    fn child_without_result_and_with_unreadable_events_log_stops_parent() {
+        let f = Fixture::new("unreadable-events", &logging("mkdir \"$L\"\nexit 1"));
+        assert_parent_stop(f.ctx(), "child_credit_status_unknown");
+    }
+
+    fn assert_parent_stop(ctx: SubagentContext, kind: &str) {
+        assert_parent_outcome(ctx, kind, 1, Some(kind));
+    }
+
+    fn assert_parent_sends(ctx: SubagentContext, tag: &str, expected_sends: usize) {
+        assert_parent_outcome(
+            ctx,
+            tag,
+            expected_sends,
+            (expected_sends <= 1).then_some("credits_exhausted"),
+        );
+    }
+
+    fn assert_parent_outcome(
+        ctx: SubagentContext,
+        tag: &str,
+        expected_sends: usize,
+        stop: Option<&str>,
+    ) {
+        let mut runtime = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            ParentProvider {
+                input: CALL.to_string(),
+                sends: 0,
+            },
+            crate::ChelaToolExecutor::new().with_subagents(ctx),
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec![],
+        )
+        .with_max_retries(2);
+        let result = runtime.run_turn("go");
+        assert_eq!(runtime.api_client_ref().sends, expected_sends, "{tag}");
+        if let Some(kind) = stop {
+            let error = result.expect_err("child failure must stop the parent");
+            assert_eq!(error.kind(), kind);
+            assert!(!error.to_string().contains("child-only diagnostic"));
+            if expected_sends == 1 {
+                runtime
+                    .run_turn("try again")
+                    .expect("follow-up has no orphan tool calls");
+                assert_eq!(runtime.api_client_ref().sends, 2);
+            }
+        } else {
+            assert!(result.is_ok(), "{tag}: {result:?}");
+        }
     }
 
     /// chela#1173: a child that dies on a fatal provider error writes it only to its events
@@ -1560,7 +1862,7 @@ mod tests {
     /// No events file, or a file with no fatal error, keeps the stderr text alone.
     #[test]
     fn child_exit_without_a_fatal_event_keeps_the_stderr_text() {
-        let none = Fixture::new("nofile", "exit 3");
+        let none = Fixture::new("nofile", &failed_result(""));
         let error = none
             .ctx()
             .run_blocking("c", CALL)
@@ -2120,7 +2422,7 @@ mod tests {
         // (4) background shares run_parsed; the notice carries the stall text.
         let f = Fixture::new(
             "bgstall",
-            &logging("echo $$ > \"$(dirname \"$0\")/pid\"\nsleep 30"),
+            &logging("echo $$ > \"$(dirname \"$0\")/pid\"\n: > \"$L\"\nsleep 30"),
         );
         let mut ctx = f.ctx();
         ctx.stall = Duration::from_secs(1);
@@ -2219,8 +2521,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(500));
             token.cancel();
         });
-        let error = ctx.run_blocking("c", CALL).expect_err("cancel").to_string();
-        assert_eq!(error, "interrupted");
+        let error = ctx.run_blocking("c", CALL).expect_err("cancel");
+        assert_eq!(error.to_string(), "interrupted");
+        assert!(error.credit_stop().is_none());
     }
 
     fn ctx_arc(f: &Fixture) -> Arc<SubagentContext> {
@@ -2335,7 +2638,7 @@ mod tests {
 
     #[test]
     fn background_failure_is_reported_as_an_error_not_dropped() {
-        let f = Fixture::new("bgfail", "exit 3");
+        let f = Fixture::new("bgfail", &failed_result(""));
         let ctx = ctx_arc(&f);
         ctx.dispatch("bg2", &call_for("bg2", r#","run_in_background":true"#).2)
             .expect("started");

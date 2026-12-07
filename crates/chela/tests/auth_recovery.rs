@@ -200,6 +200,82 @@ fn stderr(out: &Output) -> String {
 }
 
 #[test]
+fn paid_budget_shadow_warns_and_reports_usage_without_read_side_effects() {
+    let sandbox = Sandbox::new("paid-budget-shadow");
+    let status = || sandbox.run("", &["usage", "budget"], "");
+    let off = status();
+    assert!(off.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&off.stdout).trim(),
+        "paid budget: off (paid_budget_usd_per_period unset)"
+    );
+    let dir = sandbox.0.join("home/.chela");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ledger = dir.join("budget.db");
+    std::fs::write(dir.join("config.toml"), "[paid_budget]\npaid_budget_usd_per_period = 0.000001\npaid_budget_warn_percent = [50]\npaid_budget_mode = 'warn'\n").unwrap();
+    let missing = status();
+    assert!(missing.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&missing.stdout).trim(),
+        "no paid budget ledger yet"
+    );
+    assert!(!ledger.exists());
+
+    let (url, requests) = mock_provider(0);
+    for threshold_count in [1, 0] {
+        let out = sandbox.run(&url, &["-p", "hi", "--output-format", "stream-json"], "");
+        assert!(out.status.success(), "{}", stderr(&out));
+        let evs = events(&out);
+        for (code, text, count) in [
+            (
+                "paid_budget_threshold",
+                "paid budget 50% used",
+                threshold_count,
+            ),
+            (
+                "paid_budget_shadow",
+                "paid budget would refuse this call",
+                1,
+            ),
+        ] {
+            assert_eq!(stderr(&out).matches(text).count(), count);
+            assert_eq!(
+                evs.iter()
+                    .filter(|e| e["code"] == code && e["fatal"] == false)
+                    .count(),
+                count
+            );
+        }
+        let shadow = evs
+            .iter()
+            .find(|e| e["code"] == "paid_budget_shadow")
+            .unwrap();
+        let message = shadow["message"].as_str().unwrap();
+        for detail in [
+            "shadow mode: $",
+            "of $0.000001",
+            "period ",
+            "call estimate $",
+        ] {
+            assert!(message.contains(detail), "{message}");
+        }
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    let snapshot = status();
+    assert!(snapshot.status.success());
+    let view = String::from_utf8_lossy(&snapshot.stdout);
+    assert!(view.contains("cap: $0.000001\n"), "{view}");
+    assert!(view.contains("remaining: $0.000000\n"), "{view}");
+    assert!(view.contains("warnings_emitted: [50]"), "{view}");
+    std::fs::write(&ledger, "private fixture contents").unwrap();
+    let corrupt = status();
+    assert_eq!(corrupt.status.code(), Some(1));
+    assert!(stderr(&corrupt).contains(&ledger.display().to_string()));
+    assert!(stderr(&corrupt).contains("ledger corrupt (NotADatabase)"));
+    assert!(!stderr(&corrupt).contains("private fixture contents"));
+}
+
+#[test]
 fn paid_budget_loaded_at_cli_startup_guards_paid_but_not_bearer_requests() {
     for (model, credential, corrupt, expected) in [
         (
@@ -281,6 +357,12 @@ const CREDITS_EXHAUSTED: &str = r#"{"type":"error","error":{"type":"invalid_requ
 
 fn assert_one_shot_credits_exhausted(model: &str, provider: &str) {
     let sandbox = Sandbox::new(model);
+    // --result refuses a parent others can write to; a umask may leave the sandbox group-writable.
+    let result_dir = sandbox.0.join("result");
+    std::fs::create_dir_all(&result_dir).unwrap();
+    let private = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700);
+    std::fs::set_permissions(&result_dir, private).unwrap();
+    let result_path = result_dir.join("result.json");
     let (url, requests, _) =
         mock_provider_error(0, usize::MAX, "400 Bad Request", CREDITS_EXHAUSTED);
     let out = sandbox.run(
@@ -292,9 +374,14 @@ fn assert_one_shot_credits_exhausted(model: &str, provider: &str) {
             "stream-json",
             "--model",
             model,
+            "--result",
+            result_path.to_str().unwrap(),
         ],
         "",
     );
+    let result: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(result_path).unwrap()).unwrap();
+    assert_eq!(result["exit_reason"], "credits_exhausted");
     let evs = events(&out);
     assert_eq!(requests.load(Ordering::SeqCst), 1, "{evs:?}");
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
@@ -404,6 +491,28 @@ fn interactive_credit_retry_restores_saved_goal_and_pending_criteria() {
     assert!(messages.contains("Goal: hi"), "{messages}");
     assert!(
         messages.contains("original pending criterion"),
+        "{messages}"
+    );
+}
+
+#[test]
+fn interactive_credit_retry_prefers_first_turn_prompt_over_older_failed_task() {
+    let sandbox = Sandbox::new("credits-retry-priority");
+    let (url, requests, bodies) = mock_provider_error(1, 2, "400 Bad Request", CREDITS_EXHAUSTED);
+    let out = sandbox.run(
+        &url,
+        &["--interactive", "--output-format", "stream-json"],
+        "older task\nnew blocked prompt\n/retry\n",
+    );
+    let evs = events(&out);
+    assert!(out.status.success(), "{evs:?}; {}", stderr(&out));
+    assert_eq!(requests.load(Ordering::SeqCst), 4, "{evs:?}");
+    let body = bodies.try_iter().nth(3).expect("explicit retry body");
+    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let messages = request["messages"].to_string();
+    assert!(messages.contains("new blocked prompt"), "{messages}");
+    assert!(
+        !messages.contains("[RETRY] Resume previous task"),
         "{messages}"
     );
 }

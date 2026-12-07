@@ -2080,6 +2080,10 @@ impl ToolExecutor for ChelaToolExecutor {
             .collect()
     }
 
+    fn take_credit_stop(&mut self) -> Option<RuntimeError> {
+        self.subagents.as_ref()?.background.take_credit_stop()
+    }
+
     fn take_notices(&mut self) -> Vec<String> {
         let Some(ctx) = &self.subagents else {
             return Vec::new();

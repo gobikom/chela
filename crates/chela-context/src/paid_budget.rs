@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
 use crate::usage::{call_pricing, ModelTable, TokenUsage};
 
@@ -35,12 +35,17 @@ impl std::fmt::Display for BudgetError {
                         rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
                     ) => "ledger locked",
                     Some(rusqlite::ErrorCode::CannotOpen) => "cannot open ledger",
+                    Some(rusqlite::ErrorCode::PermissionDenied) => "ledger permission denied",
                     Some(
                         rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase,
                     ) => "ledger corrupt",
                     _ => "ledger storage failed",
                 };
-                write!(f, "{cause}: {error}")
+                // SQLite diagnostics can contain raw schema names or values from the ledger.
+                match error.sqlite_error_code() {
+                    Some(code) => write!(f, "{cause} ({code:?})"),
+                    None => f.write_str(cause),
+                }
             }
         }
     }
@@ -110,12 +115,53 @@ pub fn estimate_micros(
     )
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetMode {
+    #[default]
+    Enforce,
+    Warn,
+}
+
+pub fn format_usd(micros: i128) -> String {
+    let amount = micros.unsigned_abs();
+    let sign = if micros < 0 { "-" } else { "" };
+    format!("{sign}${}.{:06}", amount / 1_000_000, amount % 1_000_000)
+}
+
+/// Post-reservation metadata, returned only after the transaction commits.
+#[derive(Debug, Clone)]
+pub struct BudgetNotice {
+    pub period: String,
+    pub cap: i64,
+    pub used: i128,
+    pub crossed_percent: Vec<u8>,
+    pub would_refuse: bool,
+}
+
 /// An unsettled reservation remains charged at the estimate, even after expiry.
 #[derive(Debug)]
 pub struct Reservation {
     id: i64,
     path: PathBuf,
     estimate: i64,
+    notice: BudgetNotice,
+}
+
+impl Reservation {
+    pub fn notice(&self) -> &BudgetNotice {
+        &self.notice
+    }
+}
+
+/// Current-period amounts in micro-USD. Remaining is zero at or above the cap.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BudgetSnapshot {
+    pub period: String,
+    pub cap: i64,
+    pub settled: i128,
+    pub reserved_live: i128,
+    pub remaining: i64,
+    pub warnings_emitted: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -135,13 +181,17 @@ pub trait SendGuard: Send + Sync {
     fn path(&self) -> Option<&std::path::Path> {
         None
     }
+    fn warning(&self, _code: &'static str, _line: &str) {}
 }
+
+type BudgetWarning = Box<dyn Fn(&'static str, &str) + Send + Sync>;
 
 pub struct TaskGuard {
     ledger: BudgetLedger,
     pricing: Option<std::sync::Arc<ModelTable>>,
     cap: Option<i64>,
     spent: std::sync::Mutex<i64>,
+    warning: Option<BudgetWarning>,
 }
 
 impl TaskGuard {
@@ -155,7 +205,15 @@ impl TaskGuard {
             pricing,
             cap,
             spent: std::sync::Mutex::new(0),
+            warning: None,
         }
+    }
+    pub fn with_warning(
+        mut self,
+        emit: impl Fn(&'static str, &str) + Send + Sync + 'static,
+    ) -> Self {
+        self.warning = Some(Box::new(emit));
+        self
     }
     pub fn reset(&self) {
         *self.spent.lock().unwrap() = 0;
@@ -197,6 +255,11 @@ impl SendGuard for TaskGuard {
     fn path(&self) -> Option<&std::path::Path> {
         Some(&self.ledger.path)
     }
+    fn warning(&self, code: &'static str, line: &str) {
+        if let Some(emit) = &self.warning {
+            emit(code, line);
+        }
+    }
 }
 
 /// All processes in the same budget must point to the same database.
@@ -204,6 +267,8 @@ impl SendGuard for TaskGuard {
 pub struct BudgetLedger {
     path: PathBuf,
     cap: i64,
+    warn_percent: Vec<u8>,
+    mode: BudgetMode,
 }
 
 impl BudgetLedger {
@@ -211,7 +276,64 @@ impl BudgetLedger {
         Self {
             path,
             cap: cap_micros,
+            warn_percent: Vec::new(),
+            mode: BudgetMode::default(),
         }
+    }
+
+    pub fn with_policy(mut self, warn_percent: Vec<u8>, mode: BudgetMode) -> Self {
+        self.warn_percent = warn_percent;
+        self.mode = mode;
+        self
+    }
+
+    /// Read a consistent Bangkok-month view without creating or migrating the ledger.
+    /// `now` is Unix time in seconds; `None` means the ledger file is absent.
+    pub fn snapshot(&self, now: i64) -> Result<Option<BudgetSnapshot>, BudgetError> {
+        let opened = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY);
+        let mut conn = match opened {
+            Ok(conn) => conn,
+            Err(err)
+                if err.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)
+                    && std::fs::metadata(&self.path)
+                        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let tx = conn.transaction()?;
+        let period = period_at(&tx, now)?;
+        let has_table = |name: &str| {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                [name],
+                |row| row.get::<_, bool>(0),
+            )
+        };
+        let (settled, reserved_live) = if has_table("paid_calls")? {
+            balances(&tx, &period, now)?
+        } else {
+            (0, 0)
+        };
+        // A pre-E3 ledger has no warnings table until the first write.
+        let warnings_emitted = if has_table("paid_warnings")? {
+            let mut query =
+                tx.prepare("SELECT percent FROM paid_warnings WHERE period = ?1 ORDER BY percent")?;
+            let rows = query.query_map([&period], |row| row.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        };
+        Ok(Some(BudgetSnapshot {
+            period,
+            cap: self.cap,
+            settled,
+            reserved_live,
+            remaining: (i128::from(self.cap) - settled - reserved_live).max(0) as i64,
+            warnings_emitted,
+        }))
     }
 
     fn connect(&self) -> Result<Connection, BudgetError> {
@@ -226,7 +348,12 @@ impl BudgetLedger {
                  amount INTEGER NOT NULL CHECK(amount >= 0),
                  expires INTEGER
              );
-             CREATE INDEX IF NOT EXISTS paid_calls_period ON paid_calls(period);",
+             CREATE INDEX IF NOT EXISTS paid_calls_period ON paid_calls(period);
+             CREATE TABLE IF NOT EXISTS paid_warnings (
+                 period TEXT NOT NULL,
+                 percent INTEGER NOT NULL,
+                 PRIMARY KEY (period, percent)
+             );",
         )?;
         Ok(conn)
     }
@@ -247,25 +374,15 @@ impl BudgetLedger {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now()?;
-        let period: String = tx.query_row(
-            "SELECT strftime('%Y-%m', ?1, 'unixepoch', '+7 hours')",
-            [now],
-            |row| row.get(0),
-        )?;
-        // Bangkok uses UTC+07:00 year-round; retain expired estimates in their original month.
-        let total: i64 = tx.query_row(
-            "SELECT COALESCE(SUM(amount), 0) FROM paid_calls WHERE period = ?1",
-            [&period],
-            |row| row.get(0),
-        )?;
+        let period = period_at(&tx, now)?;
+        let (settled, reserved_live) = balances(&tx, &period, now)?;
+        let used = settled + reserved_live + i128::from(estimate);
+        let would_refuse = used > i128::from(self.cap);
         tx.execute(
             "UPDATE paid_calls SET expires = NULL WHERE expires <= ?1",
             [now],
         )?;
-        if total
-            .checked_add(estimate)
-            .is_none_or(|next| next > self.cap)
-        {
+        if would_refuse && self.mode == BudgetMode::Enforce {
             tx.commit()?;
             return Err(BudgetError::Exhausted);
         }
@@ -274,11 +391,29 @@ impl BudgetLedger {
             params![period, std::process::id(), estimate, now + TTL],
         )?;
         let id = tx.last_insert_rowid();
+        let mut crossed_percent = Vec::new();
+        for &percent in &self.warn_percent {
+            if used >= i128::from(self.cap) * i128::from(percent) / 100
+                && tx.execute(
+                    "INSERT OR IGNORE INTO paid_warnings (period, percent) VALUES (?1, ?2)",
+                    params![period, percent],
+                )? != 0
+            {
+                crossed_percent.push(percent);
+            }
+        }
         tx.commit()?;
         Ok(Reservation {
             id,
             path: self.path.clone(),
             estimate,
+            notice: BudgetNotice {
+                period,
+                cap: self.cap,
+                used,
+                crossed_percent,
+                would_refuse,
+            },
         })
     }
 
@@ -304,6 +439,32 @@ impl BudgetLedger {
         )?;
         Ok(changed != 0)
     }
+}
+
+// Bangkok uses UTC+07:00 year-round; retain expired estimates in their original month.
+fn period_at(conn: &Connection, now: i64) -> Result<String, rusqlite::Error> {
+    conn.query_row(
+        "SELECT strftime('%Y-%m', ?1, 'unixepoch', '+7 hours')",
+        [now],
+        |row| row.get(0),
+    )
+}
+
+fn balances(conn: &Connection, period: &str, now: i64) -> Result<(i128, i128), rusqlite::Error> {
+    // Shadow mode may accumulate more than SQLite's integer SUM can hold.
+    let mut query = conn.prepare("SELECT amount, expires FROM paid_calls WHERE period = ?1")?;
+    let mut rows = query.query([period])?;
+    let (mut settled, mut live) = (0, 0);
+    while let Some(row) = rows.next()? {
+        let amount = i128::from(row.get::<_, i64>(0)?);
+        let expires: Option<i64> = row.get(1)?;
+        if expires.is_some_and(|expires| expires > now) {
+            live += amount;
+        } else {
+            settled += amount;
+        }
+    }
+    Ok((settled, live))
 }
 
 fn now_seconds() -> Result<i64, BudgetError> {
@@ -379,6 +540,7 @@ mod tests {
         ] {
             let hold = ledger.reserve_at(estimate, DECEMBER).unwrap();
             let duplicate = Reservation {
+                notice: hold.notice.clone(),
                 path: hold.path.clone(),
                 ..hold
             };
@@ -552,6 +714,152 @@ mod tests {
             estimate_micros(model, Some(&table), 200, 30).unwrap(),
             (actual * 1_000_000.0).ceil() as i64
         );
+    }
+
+    #[test]
+    fn b9_threshold_is_once_per_period() {
+        let db = Db::new();
+        let ledger = db.ledger().with_policy(vec![50], BudgetMode::Enforce);
+        for (now, amount, crossed) in [
+            (DECEMBER - 1, 24, &[][..]),
+            (DECEMBER - 1, 1, &[50][..]),
+            (DECEMBER - 1, 1, &[][..]),
+            (DECEMBER, 25, &[50][..]),
+        ] {
+            let hold = ledger.reserve_at(amount, now).unwrap();
+            assert_eq!(hold.notice().crossed_percent, crossed);
+        }
+    }
+
+    #[test]
+    fn b9_concurrent_connections_claim_threshold_once() {
+        let db = Db::new();
+        let ledger = || db.ledger().with_policy(vec![80], BudgetMode::Enforce);
+        ledger().reserve_at(39, DECEMBER).unwrap();
+        let barrier = Barrier::new(2);
+        let notices = std::thread::scope(|scope| {
+            let reserve = || {
+                let ledger = ledger();
+                barrier.wait();
+                ledger.reserve_at(1, DECEMBER).unwrap().notice
+            };
+            [scope.spawn(reserve), scope.spawn(reserve)].map(|t| t.join().unwrap())
+        });
+        assert_eq!(
+            notices
+                .into_iter()
+                .flat_map(|n| n.crossed_percent)
+                .collect::<Vec<_>>(),
+            [80]
+        );
+        let snapshot = ledger().snapshot(DECEMBER).unwrap().unwrap();
+        assert_eq!(snapshot.warnings_emitted, [80]);
+    }
+
+    #[test]
+    fn b9_refusal_does_not_claim_threshold() {
+        let db = Db::new();
+        let ledger = db.ledger().with_policy(vec![95], BudgetMode::Enforce);
+        assert!(matches!(
+            ledger.reserve_at(51, DECEMBER),
+            Err(BudgetError::Exhausted)
+        ));
+        let snapshot = ledger.snapshot(DECEMBER).unwrap().unwrap();
+        assert!(snapshot.warnings_emitted.is_empty());
+        let hold = ledger.reserve_at(47, DECEMBER).unwrap();
+        assert_eq!(hold.notice().crossed_percent, [95]);
+    }
+
+    #[test]
+    fn b9_large_threshold_uses_integer_micros() {
+        let db = Db::new();
+        let ledger = BudgetLedger::new(db.0.join("budget.db"), i64::MAX)
+            .with_policy(vec![95], BudgetMode::Enforce);
+        let threshold = 8_762_203_435_012_037_016;
+        let below = ledger.reserve_at(threshold - 1, DECEMBER).unwrap();
+        assert!(below.notice().crossed_percent.is_empty());
+        let at = ledger.reserve_at(1, DECEMBER).unwrap();
+        assert_eq!(at.notice().crossed_percent, [95]);
+    }
+
+    #[test]
+    fn snapshot_missing_and_empty() {
+        let db = Db::new();
+        let ledger = db.ledger();
+        assert_eq!(ledger.snapshot(DECEMBER).unwrap(), None);
+        assert!(!ledger.path.exists());
+        ledger.connect().unwrap();
+        assert_eq!(
+            ledger.snapshot(DECEMBER).unwrap().unwrap(),
+            BudgetSnapshot {
+                period: "2026-12".into(),
+                cap: 50,
+                settled: 0,
+                reserved_live: 0,
+                remaining: 50,
+                warnings_emitted: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn snapshot_counts_expired_as_settled_without_mutation_or_migration() {
+        let db = Db::new();
+        let ledger = db.ledger();
+        ledger.reserve_at(50, DECEMBER - 1).unwrap();
+        let hold = ledger.reserve_at(20, DECEMBER).unwrap();
+        ledger
+            .settle_at(hold, Settlement::ActualMicros(8), DECEMBER)
+            .unwrap();
+        ledger.reserve_at(15, DECEMBER).unwrap();
+        ledger.reserve_at(10, DECEMBER + 1).unwrap();
+        let conn = ledger.connect().unwrap();
+        conn.execute("DROP TABLE paid_warnings", []).unwrap();
+        assert_eq!(
+            ledger.snapshot(DECEMBER + TTL).unwrap().unwrap(),
+            BudgetSnapshot {
+                period: "2026-12".into(),
+                cap: 50,
+                settled: 23,
+                reserved_live: 10,
+                remaining: 17,
+                warnings_emitted: vec![],
+            }
+        );
+        let expires: i64 = conn
+            .query_row("SELECT expires FROM paid_calls WHERE id = 3", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(expires, DECEMBER + TTL);
+        assert!(conn.prepare("SELECT * FROM paid_warnings").is_err());
+    }
+
+    #[test]
+    fn shadow_records_each_over_cap_reserve_without_overflow() {
+        let db = Db::new();
+        let ledger = db.ledger().with_policy(vec![95], BudgetMode::Warn);
+        for (estimate, would_refuse, crossed) in [
+            (25, false, &[][..]),
+            (i64::MAX, true, &[95][..]),
+            (1, true, &[][..]),
+        ] {
+            let hold = ledger.reserve_at(estimate, DECEMBER).unwrap();
+            assert_eq!(hold.notice().would_refuse, would_refuse);
+            assert_eq!(hold.notice().crossed_percent, crossed);
+        }
+        let snapshot = ledger.snapshot(DECEMBER).unwrap().unwrap();
+        assert_eq!(snapshot.reserved_live, i128::from(i64::MAX) + 26);
+        assert_eq!(snapshot.remaining, 0);
+    }
+
+    #[test]
+    fn task_cap_still_enforces_in_shadow_mode() {
+        let db = Db::new();
+        let ledger = db.ledger().with_policy(vec![], BudgetMode::Warn);
+        let guard = TaskGuard::new(ledger, None, Some(60));
+        assert!(guard.reserve(55).unwrap().notice().would_refuse);
+        assert!(matches!(guard.reserve(6), Err(BudgetError::TaskExhausted)));
     }
 
     #[test]

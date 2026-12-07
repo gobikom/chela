@@ -807,6 +807,11 @@ pub trait ToolExecutor {
             .collect()
     }
 
+    /// Drain a terminal credit refusal reported by a background child.
+    fn take_credit_stop(&mut self) -> Option<RuntimeError> {
+        None
+    }
+
     /// chela#750: finished background work, rendered for the model (drained once).
     fn take_notices(&mut self) -> Vec<String> {
         Vec::new()
@@ -1223,6 +1228,7 @@ pub trait SkillPreparer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolError {
     message: String,
+    credit_stop_kind: Option<&'static str>,
 }
 
 impl ToolError {
@@ -1230,7 +1236,39 @@ impl ToolError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            credit_stop_kind: None,
         }
+    }
+
+    /// The child reported a structured credit refusal, not an ordinary tool failure.
+    #[must_use]
+    pub fn child_credits_exhausted() -> Self {
+        Self::child_credit_stop(
+            "credits_exhausted",
+            "credits_exhausted: a subagent ran out of provider credit. Top up or re-enable billing, then rerun (interactive: /retry).",
+        )
+    }
+
+    /// A failed child left no readable credit status, so the parent must stop.
+    #[must_use]
+    pub fn child_credit_status_unknown() -> Self {
+        Self::child_credit_stop(
+            "child_credit_status_unknown",
+            "a subagent failed without readable credit status; stopping to avoid further paid calls.",
+        )
+    }
+
+    fn child_credit_stop(kind: &'static str, message: &str) -> Self {
+        Self {
+            message: message.to_string(),
+            credit_stop_kind: Some(kind),
+        }
+    }
+
+    #[must_use]
+    pub fn credit_stop(&self) -> Option<RuntimeError> {
+        self.credit_stop_kind
+            .map(|kind| RuntimeError::of_known_kind(self.message.clone(), kind))
     }
 }
 
@@ -2214,6 +2252,7 @@ pub const DONE_TOOL: &str = "done";
 /// without running it — both the between-tools skip and the execute_tracked
 /// race refusal (one wording, so a reader cannot think they differ).
 const INTERRUPT_NOT_STARTED: &str = "interrupted before this tool ran";
+const CREDIT_STOP_NOT_STARTED: &str = "not started: a provider credit stop ended the turn";
 
 /// Whether a [`DONE_TOOL`] call claims the task SUCCEEDED, given the `success` field that
 /// call carried (`None` when the field was absent).
@@ -4821,6 +4860,9 @@ where
             // `outcome` forward as its `pre_compact_outcome`.
             pre_compact_outcome = outcome;
         }
+        if let Some(stop) = self.tool_executor.take_credit_stop() {
+            return Err(stop);
+        }
         let target = self.compaction_target_tokens();
         let spend_before = self.spend;
         let result = compact_session(
@@ -5549,6 +5591,22 @@ where
         }
     }
 
+    fn close_credit_stopped_calls(
+        &mut self,
+        skipped: impl Iterator<Item = (String, String, String)>,
+    ) {
+        for (id, name, _) in skipped {
+            self.observer
+                .on_tool_result(&id, CREDIT_STOP_NOT_STARTED, true);
+            self.session.push(ConversationMessage::tool_result(
+                id,
+                name,
+                CREDIT_STOP_NOT_STARTED,
+                true,
+            ));
+        }
+    }
+
     fn run_turn_inner(
         &mut self,
         user_input: impl Into<String>,
@@ -5715,6 +5773,10 @@ where
             // response lands — by then the assistant message may already be pushed.
             let request_estimate = crate::compact::estimate_session_tokens(&self.session);
             let iter_model_t0 = Instant::now();
+            // A background child may finish while we build the request; check at send time.
+            if let Some(stop) = self.tool_executor.take_credit_stop() {
+                return Err(stop);
+            }
             // chela#1192 K1: `observer` and `api_client` are disjoint fields, so the live sink
             // borrows only the observer while the client streams.
             let streamed = self
@@ -6080,6 +6142,11 @@ where
                         ended: TurnEnd::Interrupted,
                     });
                 }
+                if let Some(stop) = self.tool_executor.take_credit_stop() {
+                    let skipped = std::iter::once((tool_use_id, tool_name, input)).chain(pending);
+                    self.close_credit_stopped_calls(skipped);
+                    return Err(stop);
+                }
                 if let Some(run) = batch_runs.remove(&tool_use_id) {
                     self.start_batch(run, &mut predecided, &mut prefetched);
                 }
@@ -6228,6 +6295,24 @@ where
                                         // descriptive reason of their own, and
                                         // "investigate the error" would misdirect.
                                         Err(error) => {
+                                            if let Some(stop) = error.credit_stop() {
+                                                let message = stop.to_string();
+                                                self.observer.on_tool_result(
+                                                    &tool_use_id,
+                                                    &message,
+                                                    true,
+                                                );
+                                                self.session.push(
+                                                    ConversationMessage::tool_result(
+                                                        tool_use_id,
+                                                        tool_name,
+                                                        message,
+                                                        true,
+                                                    ),
+                                                );
+                                                self.close_credit_stopped_calls(pending);
+                                                return Err(stop);
+                                            }
                                             let mut text = error.to_string();
                                             // Review S2: one chela hint per result.
                                             // chela#675: under an interrupt the turn
@@ -6580,6 +6665,10 @@ where
                     "[timing] turn={} iter={} model={}ms tools={}ms n_tools={}",
                     self.turn_number, iterations, iter_model_ms, iter_tool_ms, iter_n_tools,
                 );
+            }
+
+            if let Some(stop) = self.tool_executor.take_credit_stop() {
+                return Err(stop);
             }
 
             // Terminal `done`, checked after the whole batch so every tool the assistant
@@ -9025,6 +9114,149 @@ mod tests {
             None,
             "the refused tool never stays recorded as pending"
         );
+    }
+
+    #[test]
+    fn foreground_credit_stop_closes_the_batch_and_allows_a_follow_up() {
+        assert_credit_stop_closes_the_batch(false);
+    }
+
+    #[test]
+    fn background_credit_stop_closes_the_batch_and_allows_a_follow_up() {
+        assert_credit_stop_closes_the_batch(true);
+    }
+
+    fn assert_credit_stop_closes_the_batch(between_calls: bool) {
+        fn assert_paired(messages: &[ConversationMessage]) {
+            let mut uses = Vec::new();
+            let mut results = Vec::new();
+            for block in messages.iter().flat_map(|message| &message.blocks) {
+                match block {
+                    ContentBlock::ToolUse { id, .. } => uses.push(id),
+                    ContentBlock::ToolResult { tool_use_id, .. } => results.push(tool_use_id),
+                    _ => {}
+                }
+            }
+            assert_eq!(uses, results, "every tool_use must be answered");
+        }
+
+        struct TwoToolsThenCheck(usize);
+        impl ApiClient for TwoToolsThenCheck {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.0 += 1;
+                if self.0 == 2 {
+                    assert_paired(&request.messages);
+                    return Ok(finished(vec![
+                        AssistantEvent::TextDelta("next turn ran".into()),
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                assert_eq!(self.0, 1, "no extra sends");
+                let mut events: Vec<_> = ["first", "second"]
+                    .into_iter()
+                    .map(|id| AssistantEvent::ToolUse {
+                        id: id.into(),
+                        name: "read_file".into(),
+                        input: "{}".into(),
+                    })
+                    .collect();
+                events.push(AssistantEvent::MessageStop);
+                Ok(finished(events))
+            }
+        }
+        struct StopAfterFirst {
+            between_calls: bool,
+            ran: bool,
+        }
+        impl ToolExecutor for StopAfterFirst {
+            fn execute(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
+                assert!(!self.ran, "only the first tool may run");
+                self.ran = true;
+                if self.between_calls {
+                    Ok("completed".into())
+                } else {
+                    Err(ToolError::child_credits_exhausted())
+                }
+            }
+            fn take_credit_stop(&mut self) -> Option<RuntimeError> {
+                if self.between_calls && self.ran {
+                    self.between_calls = false;
+                    ToolError::child_credits_exhausted().credit_stop()
+                } else {
+                    None
+                }
+            }
+        }
+        impl SkillPreparer for StopAfterFirst {
+            fn prepare_skill(&self, _: &str) -> Result<SkillExecution, ToolError> {
+                unreachable!("no skill call")
+            }
+        }
+        type ObservedResult = (String, String, bool);
+        #[derive(Default)]
+        struct Results(Rc<RefCell<Vec<ObservedResult>>>);
+        impl TurnObserver for Results {
+            fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
+                self.0
+                    .borrow_mut()
+                    .push((id.into(), output.into(), is_error));
+            }
+        }
+        let recorded = Results::default();
+        let seen = Rc::clone(&recorded.0);
+        // Keep a previously paired call so the session and follow-up checks are not vacuous.
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("prior turn"));
+        session.push(ConversationMessage::assistant(vec![
+            ContentBlock::ToolUse {
+                id: "prior".into(),
+                name: "read_file".into(),
+                input: "{}".into(),
+            },
+        ]));
+        session.push(ConversationMessage::tool_result(
+            "prior",
+            "read_file",
+            "completed",
+            false,
+        ));
+        let mut runtime = ConversationRuntime::new(
+            session,
+            TwoToolsThenCheck(0),
+            StopAfterFirst {
+                between_calls,
+                ran: false,
+            },
+            PermissionPolicy::allow_all(),
+            vec![],
+        )
+        .with_observer(Box::new(recorded));
+        let stop = runtime.run_turn("go").expect_err("credit stop");
+        assert_eq!(stop.kind(), "credits_exhausted");
+        assert_eq!(runtime.api_client_ref().0, 1);
+        assert_paired(&runtime.session.messages);
+        runtime.run_turn("again").expect("next turn runs");
+        assert_eq!(runtime.api_client_ref().0, 2);
+
+        // Rollback removes the failed batch; observer results catch missing or duplicate
+        // answers before rollback can hide them.
+        let expected = vec![
+            (
+                "first".into(),
+                if between_calls {
+                    "completed".into()
+                } else {
+                    stop.to_string()
+                },
+                !between_calls,
+            ),
+            (
+                "second".into(),
+                "not started: a provider credit stop ended the turn".into(),
+                true,
+            ),
+        ];
+        assert_eq!(*seen.borrow(), expected);
     }
 
     /// chela#675 review: a tool error under an active interrupt carries no

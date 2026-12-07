@@ -71,6 +71,7 @@ USAGE:
     chela login codex         # ChatGPT/Codex subscription device-code login
     chela login grok          # xAI Grok subscription device-code login
     chela usage grok          # Grok subscription credit usage (no account identity)
+    chela usage budget        # current host paid-API budget (read-only)
     chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
     chela mcp list|add|remove|check\n    chela --help | --version
 
@@ -340,6 +341,10 @@ fn run_main() -> ProcessExitCode {
             Err(code) => exit(code),
         },
         Ok(Cli::UsageGrok) => match run_usage_grok_command() {
+            Ok(()) => ProcessExitCode::SUCCESS,
+            Err(code) => exit(code),
+        },
+        Ok(Cli::UsageBudget) => match run_usage_budget_command() {
             Ok(()) => ProcessExitCode::SUCCESS,
             Err(code) => exit(code),
         },
@@ -739,6 +744,7 @@ enum Cli {
     LoginGrok,
     /// chela#1240 PR-3: Grok subscription credit usage.
     UsageGrok,
+    UsageBudget,
     /// chela#545: post-deploy smoke test.
     SelfTest,
     Logs(logs::LogsOptions),
@@ -834,22 +840,23 @@ impl Cli {
             return Ok(Self::Login);
         }
         if args[0] == "usage" {
-            if args.len() == 1 || args[1].is_empty() {
-                return Err("usage requires a target — supported: `grok`".to_string());
-            }
-            if args[1] != "grok" {
-                return Err(format!(
-                    "unknown usage target {:?} — supported: `grok`",
-                    args[1]
-                ));
-            }
+            const TARGETS: &str = "supported: `grok`, `budget`";
+            let target = args
+                .get(1)
+                .filter(|target| !target.is_empty())
+                .ok_or_else(|| format!("usage requires a target — {TARGETS}"))?;
+            let command = match target.as_str() {
+                "grok" => Self::UsageGrok,
+                "budget" => Self::UsageBudget,
+                _ => return Err(format!("unknown usage target {target:?} — {TARGETS}")),
+            };
             if args.len() > 2 {
                 return Err(format!(
-                    "usage grok takes no further arguments, got {:?}",
+                    "usage {target} takes no further arguments, got {:?}",
                     &args[2..]
                 ));
             }
-            return Ok(Self::UsageGrok);
+            return Ok(command);
         }
         if args.iter().any(|a| a == "--self-test") {
             return if args.len() == 1 {
@@ -1876,6 +1883,47 @@ fn usage_grok_exit(result: Result<String, chela_providers::grok_usage::GrokUsage
         Err(error) if error.to_string() == chela_providers::grok_usage::EMPTY_REPORT => { println!("{error}"); Err(ExitCode::TaskFailed) }
         Err(error) => { eprintln!("chela: {error}"); Err(match error { chela_providers::grok_usage::GrokUsageError::Auth(_) => ExitCode::ProviderAuth, chela_providers::grok_usage::GrokUsageError::Failed(_) => ExitCode::TaskFailed }) }
     }
+}
+
+fn run_usage_budget_command() -> Result<(), ExitCode> {
+    use chela_context::paid_budget::{format_usd, SendGuard};
+    let Some(ledger) = ChelaConfig::load()
+        .and_then(|config| config.paid_budget_ledger())
+        .map_err(|error| {
+            eprintln!("chela: {error}");
+            ExitCode::TaskFailed
+        })?
+    else {
+        println!("paid budget: off (paid_budget_usd_per_period unset)");
+        return Ok(());
+    };
+    let path = ledger.path().expect("budget ledger always has a path");
+    let now = std::time::UNIX_EPOCH
+        .elapsed()
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .ok_or_else(|| {
+            eprintln!("chela: invalid system clock for paid budget usage");
+            ExitCode::TaskFailed
+        })?;
+    let snapshot = ledger.snapshot(now).map_err(|error| {
+        eprintln!(
+            "chela: could not read paid budget ledger {}: {error}",
+            chela_providers::sanitize_for_terminal(&path.display().to_string())
+        );
+        ExitCode::TaskFailed
+    })?;
+    let Some(snapshot) = snapshot else {
+        println!("no paid budget ledger yet");
+        return Ok(());
+    };
+    println!("period: {}", snapshot.period);
+    println!("cap: {}", format_usd(snapshot.cap.into()));
+    println!("settled: {}", format_usd(snapshot.settled));
+    println!("reserved_live: {}", format_usd(snapshot.reserved_live));
+    println!("remaining: {}", format_usd(snapshot.remaining.into()));
+    println!("warnings_emitted: {:?}", snapshot.warnings_emitted);
+    Ok(())
 }
 
 /// The line that tells the user where to approve the Grok login. Both values come from the
@@ -4707,11 +4755,17 @@ fn build_runtime_with_emitter(
     })?;
     let paid_budget = paid_budget.map(|ledger| {
         let cap = config.paid_budget().task_cap_micros;
-        Arc::new(chela_context::paid_budget::TaskGuard::new(
-            ledger,
-            model_table.clone(),
-            cap,
-        ))
+        let budget_emitter = emitter.clone();
+        Arc::new(
+            chela_context::paid_budget::TaskGuard::new(ledger, model_table.clone(), cap)
+                .with_warning(move |code, line| {
+                    budget_emitter.emit_lossy(&Event::Error {
+                        code: code.into(),
+                        message: line.into(),
+                        fatal: false,
+                    });
+                }),
+        )
     });
     let api_client: Box<dyn chela_kernel::ApiClient> = Box::new(
         chela_tools::fallback_client::wrap_with_fallback(
@@ -6109,8 +6163,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 break;
             }
+            LineAction::Retry if credits_retry_prompt.is_some() => {
+                credits_retry_prompt.take().expect("checked above")
+            }
             LineAction::Retry => {
-                let billing_prompt = credits_retry_prompt.take();
                 // chela#489: /retry — re-inject last failed task.
                 // chela#555: scan BACKWARDS past the 0-turn exhausted husks
                 // that pile up when all models 429 before responding — those
@@ -6182,7 +6238,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         }
                         continue;
                     }
-                    None if billing_prompt.is_some() => billing_prompt.expect("checked above"),
                     None => {
                         emitter.emit_lossy(&Event::Error {
                             code: "retry_failed".to_string(),
@@ -6803,8 +6858,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     }
                     continue;
                 }
-                if error.is_credits_exhausted() {
-                    // Billing can reject the first turn before it saves any task state.
+                if error.is_credits_exhausted() && runtime.task_state().is_none() {
+                    // Billing rejected the turn before it saved any task state.
                     credits_retry_prompt = Some(prompt);
                 }
                 let error_message = interactive_error_advice(code, &error);
@@ -7503,6 +7558,7 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
             | "task_budget_exhausted"
             | "paid_budget_unavailable"
             | "credits_exhausted"
+            | "child_credit_status_unknown"
     ) {
         (ExitCode::TaskFailed, error.kind())
     } else {
@@ -11706,6 +11762,23 @@ truncated-stream gap"
         assert!(extra.contains("takes no further arguments"), "{extra}");
         assert!(super::USAGE.contains("chela usage grok"));
         assert!(super::USAGE.contains("x_search"));
+    }
+
+    #[test]
+    fn usage_budget_parses_and_rejects_extras() {
+        assert_eq!(
+            Cli::parse(&args(&["usage", "budget"])),
+            Ok(Cli::UsageBudget)
+        );
+        let extra = Cli::parse(&args(&["usage", "budget", "--json"])).unwrap_err();
+        assert!(
+            extra.contains("usage budget takes no further arguments"),
+            "{extra}"
+        );
+        assert!(Cli::parse(&args(&["usage"]))
+            .unwrap_err()
+            .contains("`budget`"));
+        assert!(super::USAGE.contains("chela usage budget"));
     }
 
     #[test]

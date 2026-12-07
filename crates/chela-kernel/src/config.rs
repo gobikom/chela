@@ -331,6 +331,7 @@ pub struct PaidBudgetConfig {
     pub period_cap_micros: Option<i64>,
     pub task_cap_micros: Option<i64>,
     pub warn_percent: Vec<u8>,
+    pub mode: chela_context::paid_budget::BudgetMode,
 }
 
 impl Default for PaidBudgetConfig {
@@ -339,11 +340,12 @@ impl Default for PaidBudgetConfig {
             period_cap_micros: None,
             task_cap_micros: None,
             warn_percent: vec![50, 80, 95],
+            mode: Default::default(),
         }
     }
 }
 
-const PAID_BUDGET_KEYS: [(&str, &str); 4] = [
+const PAID_BUDGET_KEYS: [(&str, &str); 5] = [
     (
         "paid_budget_usd_per_period",
         "CHELA_PAID_BUDGET_USD_PER_PERIOD",
@@ -351,6 +353,7 @@ const PAID_BUDGET_KEYS: [(&str, &str); 4] = [
     ("task_budget_usd", "CHELA_TASK_BUDGET_USD"),
     ("paid_budget_period", "CHELA_PAID_BUDGET_PERIOD"),
     ("paid_budget_warn_percent", "CHELA_PAID_BUDGET_WARN_PERCENT"),
+    ("paid_budget_mode", "CHELA_PAID_BUDGET_MODE"),
 ];
 
 impl PaidBudgetConfig {
@@ -373,6 +376,14 @@ impl PaidBudgetConfig {
             }
             2 if value.as_str() == Some("month") => (),
             2 => return Err(invalid("expected month (Asia/Bangkok)")),
+            4 => {
+                use chela_context::paid_budget::BudgetMode;
+                self.mode = match value.as_str() {
+                    Some("enforce") => BudgetMode::Enforce,
+                    Some("warn") => BudgetMode::Warn,
+                    _ => return Err(invalid("expected enforce or warn")),
+                };
+            }
             _ => {
                 self.warn_percent = value
                     .as_array()
@@ -429,7 +440,7 @@ fn apply_host_paid_budget(
         .as_table()
         .ok_or_else(|| error("paid_budget must be a table".into()))?;
     let mut host = PaidBudgetConfig::default();
-    let allowed = [0, 3];
+    let allowed = [0, 3, 4];
     for (key, value) in policy {
         let Some(index) = allowed
             .into_iter()
@@ -444,6 +455,12 @@ fn apply_host_paid_budget(
             .map_err(|err| error(format!("{key}: {err}")))?;
         host.apply(index, key, &value)
             .map_err(|err| error(err.to_string()))?;
+    }
+    if host.period_cap_micros.is_some() || policy.contains_key(PAID_BUDGET_KEYS[4].0) {
+        if config.mode != host.mode {
+            eprintln!("[chela] paid_budget_mode overridden by host policy");
+        }
+        config.mode = host.mode;
     }
     if let Some(cap) = host.period_cap_micros {
         if config.period_cap_micros.is_some_and(|local| local > cap) {
@@ -839,7 +856,7 @@ impl ChelaConfig {
                     })
                 }
             };
-            let value = if index == 2 {
+            let value = if matches!(index, 2 | 4) {
                 Value::String(raw.trim().into())
             } else {
                 serde_json::from_str(&raw).map_err(|_| ConfigError::Field {
@@ -960,10 +977,10 @@ impl ChelaConfig {
             key: "HOME",
             message: "paid call refused: paid budget requires an absolute host home from ChelaConfig::load()".into(),
         })?;
-        Ok(Some(chela_context::paid_budget::BudgetLedger::new(
-            home.join(".chela/budget.db"),
-            cap,
-        )))
+        Ok(Some(
+            chela_context::paid_budget::BudgetLedger::new(home.join(".chela/budget.db"), cap)
+                .with_policy(self.paid_budget.warn_percent.clone(), self.paid_budget.mode),
+        ))
     }
 
     #[must_use]
@@ -2633,6 +2650,26 @@ mod tests {
         assert!(!home.join(".chela/budget.db").exists());
         config.paid_budget.period_cap_micros = Some(1);
         assert!(config.paid_budget_ledger().is_err());
+    }
+
+    #[test]
+    fn paid_budget_mode_is_strict() {
+        use chela_context::paid_budget::BudgetMode;
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        assert_eq!(config.paid_budget().mode, BudgetMode::Enforce);
+        let path = Path::new("config.json");
+        let unknown = config
+            .apply_file(&json!({"paid_budget_mode": "observe"}), path)
+            .unwrap_err();
+        assert!(unknown.to_string().contains("paid_budget_mode"));
+        with_env(&[("CHELA_PAID_BUDGET_MODE", Some(""))], || {
+            let empty = config.apply_env().unwrap_err();
+            assert!(empty.to_string().contains("CHELA_PAID_BUDGET_MODE"));
+        });
+        with_env(&[("CHELA_PAID_BUDGET_MODE", Some("warn"))], || {
+            config.apply_env().unwrap();
+            assert_eq!(config.paid_budget().mode, BudgetMode::Warn);
+        });
     }
 
     #[test]

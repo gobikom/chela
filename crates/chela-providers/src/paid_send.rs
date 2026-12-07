@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use chela_context::paid_budget::{
-    actual_micros, estimate_micros, BudgetError, Reservation, SendGuard, Settlement,
+    actual_micros, estimate_micros, format_usd, BudgetError, Reservation, SendGuard, Settlement,
 };
 use chela_context::{call_cost_usd, TokenUsage};
 
@@ -29,13 +29,41 @@ impl PaidGuard {
     }
 
     pub(crate) fn reserve(&self, model: &str, bytes: usize, output: u32) -> Result<Hold, ApiError> {
-        let result = u32::try_from(bytes.saturating_add(256))
+        let estimate = u32::try_from(bytes.saturating_add(256))
             .map_err(|_| BudgetError::InvalidAmount)
             .and_then(|input| estimate_micros(model, self.0.pricing(), input, output))
-            .and_then(|estimate| self.0.reserve(estimate));
-        result
-            .map(|reservation| Hold(self.clone(), reservation))
-            .map_err(|err| self.refusal(err))
+            .map_err(|err| self.refusal(err))?;
+        let reservation = self.0.reserve(estimate).map_err(|err| self.refusal(err))?;
+        let notice = reservation.notice();
+        for percent in &notice.crossed_percent {
+            self.warn(
+                "paid_budget_threshold",
+                &format!(
+                    "[chela] WARNING: paid budget {percent}% used ({} of {}, period {})",
+                    format_usd(notice.used),
+                    format_usd(notice.cap.into()),
+                    notice.period,
+                ),
+            );
+        }
+        if notice.would_refuse {
+            self.warn(
+                "paid_budget_shadow",
+                &format!(
+                    "[chela] WARNING: paid budget would refuse this call (shadow mode: {} of {}, period {}, call estimate {})",
+                    format_usd(notice.used),
+                    format_usd(notice.cap.into()),
+                    notice.period,
+                    format_usd(estimate.into()),
+                ),
+            );
+        }
+        Ok(Hold(self.clone(), reservation))
+    }
+
+    fn warn(&self, code: &'static str, line: &str) {
+        eprintln!("{line}");
+        self.0.warning(code, line);
     }
 }
 

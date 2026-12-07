@@ -361,7 +361,8 @@
 # 12069 -> 12085 (chela#1242 E1b, loc_bump): task-budget reset and trait forwarding. Measured 12069 at origin/main f3123b2, 12085 at this head via scripts/loc-gate.sh. No cap lowered.
 # 12085 -> 12100 (chela#1242 E2, loc_bump): structured billing failure and context-retry exclusion; measured by scripts/loc-gate.sh.
 # 12100 -> 12118 (chela#1242 E2 R1): propagate compaction credit refusals without rewriting history; measured with scripts/loc-gate.sh.
-chela-kernel = 12118
+# 12118 -> 12217 (chela#1242 E3, loc_bump): strict mode config, typed child credit stops and closing skipped tool calls. Measured 12118 at origin/main 0ebcbef, 12217 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 12217
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -688,8 +689,9 @@ chela-kernel = 12118
 # 16716 -> 16754 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): fatal lookback to 1 MiB, both fatal marks, runtime deadline forward, and the AttemptDeadline mapping. Measured 16716 at origin/main, 16754 at this head via scripts/loc-gate.sh. No cap lowered.
 # 16754 -> 16771 (chela batch D R1 fixes (#1262)): a newline-terminated overlong fatal line is named truncated. Measured 16754 at cf0a377, 16771 at this head via scripts/loc-gate.sh. No cap lowered.
 # 16771 -> 16849 (chela#1242 E1b, loc_bump): runtime auth/guard wiring, typed refusals and protected file paths, including symlinked homes and mixed-case filenames. Measured 16771 at origin/main f3123b2, 16849 at this head via scripts/loc-gate.sh. No cap lowered.
-# 16849 -> 16860 (chela#1242 E2, loc_bump): retain provider/model in direct-stream billing errors; measured by scripts/loc-gate.sh.
-chela-tools = 16860
+# 16849 -> 16857 (chela#1242 E2, loc_bump): retain provider/model in direct-stream billing errors; actual E2 LOC was 16857 under the 16860 cap.
+# 16857 -> 16929 (chela#1242 E3, loc_bump): propagate child credit stops from results or events, requiring confirmed credit refusal on timeouts. Measured 16857 at origin/main 0ebcbef, 16929 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 16929
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -873,7 +875,8 @@ chela-tools = 16860
 # 11698 -> 11943 (chela#1242 E1b, loc_bump): pre-send holds, settlement, guarded HTTP, fallback wiring and serving-model pricing in the Anthropic and OpenAI transports. Measured 11698 at origin/main f3123b2, 11943 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11943 -> 11966 (chela#1242 E2, loc_bump): detect provider credit refusals and stop before fallback retries; measured by scripts/loc-gate.sh.
 # 11966 -> 11968 (chela#1242 E2 R1): share the credit-refusal predicate with 402 settlement; measured with scripts/loc-gate.sh.
-chela-providers = 11968
+# 11968 -> 12008 (chela#1242 E3, loc_bump): report reserve warnings with shadow call estimates and check billing error types. Measured 11968 at origin/main 0ebcbef, 12008 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-providers = 12008
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -944,7 +947,8 @@ chela-providers = 11968
 # 4868 -> 4873 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): display_spans for dual-form redaction. Measured 4868 at origin/main, 4873 at this head via scripts/loc-gate.sh. No cap lowered.
 # 4873 -> 5065 (chela#1242 E1a, loc_bump, 2026-12-06): exact +192, the paid_budget module: SQLite ledger with BEGIN IMMEDIATE reserve, settle and expiry sweep, Asia/Bangkok period key, integer micro-USD arithmetic, the highest-input-rate estimate and the SendGuard trait. Measured 4873 at origin/main a70c0c1, 5065 at this head via scripts/loc-gate.sh. No cap lowered.
 # 5065 -> 5175 (chela#1242 E1b, loc_bump): task cap, live-reservation settlement and ledger error reporting. Measured 5065 at origin/main f3123b2, 5175 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-context = 5175
+# 5175 -> 5326 (chela#1242 E3, loc_bump): transactional warnings, shadow accounting and read-only snapshots with sanitized errors. Measured 5175 at origin/main 0ebcbef, 5326 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-context = 5326
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1596,7 +1600,8 @@ chela-tui = 4500
 # 11700 -> 11751 (chela#1242 E1b, loc_bump): startup ledger and task guard wiring, exposed-budget warning and refusal exit reporting. Measured 11700 at origin/main f3123b2, 11751 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11751 -> 11765 (chela#1242 E2, loc_bump): emit the billing stop code and keep the blocked interactive prompt for explicit /retry; measured by scripts/loc-gate.sh.
 # 11765 -> 11799 (chela#1242 E2 R1): nonfatal interactive billing events, including manual compaction, and saved-state retry; measured with scripts/loc-gate.sh.
-chela = 11799
+# 11799 -> 11854 (chela#1242 E3, loc_bump): usage budget diagnostics, warning events and billing retry priority. Measured 11799 at origin/main 0ebcbef, 11854 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 11854
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -1917,9 +1922,10 @@ chela = 11799
 # 72693 -> 72756 -> 72772 (chela#1242 E1c, envelope_raise): +63 in chela-kernel, then +16 in #1267 R1. Measured at origin/main 6218498, R1 review head d316208 and this head via scripts/loc-gate.sh. No cap lowered.
 # 72286 -> 72370 (chela batch D R1 fixes (#1262)): the chela-tools +17 and chela-providers +67 raises above. Measured 72286 at cf0a377, 72370 at this head via scripts/loc-gate.sh. No cap lowered.
 # 72772 -> 73272 (chela#1242 E1b, loc_bump): sum of the five measured production increases above. Measured 72772 at origin/main f3123b2, 73272 at this head via scripts/loc-gate.sh. No cap lowered.
+# 73386 -> 73803 (chela#1242 E3, loc_bump): ledger, shadow/status reporting and fail-closed child credit stops. Measured 73386 at origin/main 0ebcbef, 73803 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # 73272 -> 73335 -> 73386 (chela#1242 E2 and R1): structured credit stop, propagation through compaction, shared settlement predicate, and interactive events/retry. Reuses existing fallback, ledger, and task archival. Measured with scripts/loc-gate.sh.
-max = 73386
+max = 73803
 # 72071 -> 72286 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): the six raises above (210) plus 5 in an under-cap crate. Measured 72071 at origin/main, 72286 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71890 -> 72071 (chela batch C (#1197, #1234, #1259 Lows), loc_bump, 2026-12-05): the chela, chela-tools and chela-transport raises above. Measured 71890 at origin/main, 72071 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71818 -> 71890 (chela#1259 batch B: #1140, #1173 Low, loc_bump, 2026-12-05): the chela-tools and chela-transport raises above. Measured 71818 at origin/main, 71890 at this head via scripts/loc-gate.sh. No cap lowered.
@@ -2102,7 +2108,8 @@ max = 73386
 # 2779 -> 3555 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
 # 3670 -> 3705 (chela#1251): the unknown grok-sub window warning test. Measured via python3 scripts/loc-count.py.
 # 3705 -> 3709 (chela#1251): grok-sub/grok-4.7 in the B13 window test. Measured via scripts/loc-gate.sh.
-chela-context = 3709
+# 3709 -> 4068 (chela#1242): refresh E1/E2 drift; add E3 warning, snapshot and shadow tests.
+chela-context = 4068
 # 215 -> 251 (chela#651 P1b): hook layer forwards an approval Ask; a hook deny wins.
 # 251 -> 495 (chela#844 W3-4, PR #851 review round 1, via ci/update-loc-baselines.sh --apply):
 # strip_unsafe_chars unit tests (control/bidi/zero-width incl. the multi-line \n
@@ -2254,7 +2261,9 @@ chela-store = 414
 # 13715 -> 15775 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
 # 15775 -> 15790 (chela#1132): stale baseline re-synced to the measured test LOC (B38 fix round 1: the new tests).
 # 15790 -> 15816 (chela#1129): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B40; the new tests).
-chela-kernel = 16058
+# 16058 -> 16441 (chela#1242): refresh E1/E2 drift; add E3 strict-mode parsing tests.
+# 16441 -> 16579 (chela#1242 E3): verify tool result pairing and follow-up requests on both mid-batch credit stops.
+chela-kernel = 16579
 # 9726 -> 9794 (chela#651 P1c 2/N): read_file runs the chain and the secret path rules (mutant: drop secret_path_reason).
 # 9794 -> 9818 (chela#651 P1c 2/N review r1): only policy refusals are policy blocks (an absent file is not).
 # 1110 -> 1187 (chela#418): committed+clean check never executes planted git config.
@@ -2320,7 +2329,8 @@ chela-policy = 2187
 # 12603 -> 12684 (chela#1251): bare and prefixed Codex ids, the real-registry id set, and the foreign-provider rejections. Measured via scripts/loc-gate.sh.
 # 12684 -> 12809 (chela#1256): base-URL variable tests and the refresh transport mapping tests. Measured via scripts/loc-gate.sh.
 # 12809 -> 12990 (chela#1247 and chela#1256): the credential-dir race test and the grok refresh save, non-JSON refresh, and 2xx body-read tests. Measured via scripts/loc-gate.sh.
-chela-providers = 12990
+# 12990 -> 13777 (chela#1242): refresh E1/E2 drift; add the E3 mismatched-type assertion.
+chela-providers = 13777
 # 614 -> 927 (chela#516): Streamable HTTP mock-server suite — connect/session-id,
 # SSE framing + interleaved notification, 5xx/404 readable errors, refused conn.
 # 1007 -> 1012 (chela#517): verbose field threaded through the mock configs.
@@ -2410,7 +2420,10 @@ chela-rpc = 1182
 # 18268 -> 18286 (chela#1251): the shared-queue in-band warning test. Measured via python3 scripts/loc-count.py.
 # 18286 -> 18364 (chela#1256): the Grok warn-once line is asserted through stream_live. Measured via scripts/loc-gate.sh.
 # 18364 -> 18501 (chela#1173): alias inherit rows and the fatal-event diagnostic tests. Measured via python3 scripts/loc-count.py.
-chela-tools = 18501
+# 18501 -> 19074 (chela#1242): refresh prior test drift; add fake-child credit stop tests.
+# 19074 -> 19119 (chela#1242 E3 review): cover result-only credit stops and fail-closed telemetry loss.
+# 19119 -> 19191 (chela#1242 E3 round 4): cover timeout classification and retry history.
+chela-tools = 19191
 # 674 -> 810 (chela#226): TextRenderer unit tests (formatting, truncation, color).
 # 810 -> 811 (chela#236): format_elapsed unit test.
 # 811 -> 814 (chela#252): render_session_end + render_prompt_echo tests.
@@ -2465,10 +2478,12 @@ chela-tools = 18501
 # the last sync (Invariant O matrix, W3-3) plus this PR's doc-comment update carries
 # no new transport tests itself. +248, measured via loc-gate.sh.
 # 5328 -> 6120 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
-chela-transport = 6163
+# 6163 -> 6186 (chela#1242): re-sync existing test drift; no E3 transport code change.
+chela-transport = 6186
 # 0 -> 96 (epic chela#651 T1): chela-tui plain-args and input tests.
 # 96 -> 3149 (chela#1132): stale baseline re-synced to the measured test LOC via scripts/loc-gate.sh (B38; no new test-only growth is hidden behind it).
-chela-tui = 3441
+# 3441 -> 3427 (chela#1242): re-sync existing test drift; no E3 TUI code change.
+chela-tui = 3427
 # 668 -> 831 (chela#182): verbose flag tests (flag parsing, env var, multi-byte truncation).
 # 831 -> 893 (chela#226): resolve_format tests + output_format field in assertions.
 # 893 -> 1008 (chela#280): logs.rs tests (parse/filters/summary/degradation) + agent-id
@@ -2554,4 +2569,5 @@ chela-tui = 3441
 # 8300 -> 8312 (chela#1240 PR-3): usage grok parse tests. Measured via python3 scripts/loc-count.py.
 # 8312 -> 8328 (chela#1240 PR-3 R1): empty grok usage exit test. Measured via python3 scripts/loc-count.py.
 # 8328 -> 8346 (chela#1251): the xai-grok unreadable-store auth status test. Measured 8301 at origin/main f64871e (the recorded baseline was already 27 ahead) and 8346 at this head via python3 scripts/loc-count.py.
-chela = 8346
+# 8346 -> 8558 (chela#1242): refresh E1/E2 drift; add E3 usage CLI parsing tests.
+chela = 8558

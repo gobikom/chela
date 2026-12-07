@@ -1,0 +1,71 @@
+# Paid API budget
+
+Chela reserves an estimate before each metered API send. Subscription-authenticated
+calls do not use the paid ledger. Keep a separate workspace spend limit in the
+provider console as a last line of defence (L3).
+
+## Configuration
+
+| Key in `config.json` | Environment | Meaning |
+| --- | --- | --- |
+| `paid_budget_usd_per_period` | `CHELA_PAID_BUDGET_USD_PER_PERIOD` | Host period cap in USD; unset disables the guard. |
+| `paid_budget_period` | `CHELA_PAID_BUDGET_PERIOD` | Only `month` is accepted. The period rolls over at midnight on the first in Asia/Bangkok (UTC+07:00). |
+| `task_budget_usd` | `CHELA_TASK_BUDGET_USD` | Optional per-task cap when the host guard is enabled; always enforced. |
+| `paid_budget_warn_percent` | `CHELA_PAID_BUDGET_WARN_PERCENT` | Integer percentages from 1 to 100; default `[50,80,95]`. Each threshold warns once per host period. |
+| `paid_budget_mode` | `CHELA_PAID_BUDGET_MODE` | `enforce` (default) or `warn` (shadow mode). Empty or unknown mode values are errors. |
+
+The shared ledger is `$HOME/.chela/budget.db`, independent of `CHELA_HOME`.
+Put fleet policy in `$HOME/.chela/config.toml`, for example:
+
+```toml
+[paid_budget]
+paid_budget_usd_per_period = 100
+paid_budget_warn_percent = [50, 80, 95]
+paid_budget_mode = "enforce"
+```
+
+Profile and environment caps can lower, but not raise, the host cap. If the host
+file sets a cap, its warning thresholds and mode (including their defaults) are
+authoritative. Keep the host policy and ledger outside model-writable roots.
+
+## Reading the ledger
+
+Run `chela usage budget` to see the current period without creating or updating
+the ledger. Amounts are USD, with six decimals.
+
+- **Settled** is the charged amount, including expired reservations conservatively
+  charged at their estimate.
+- **Reserved live** is the total estimate of in-flight reservations that have not
+  expired. Reservations with unknown billing retain their estimated charge.
+- **Remaining** is the cap less settled and live reserved amounts, floored at zero.
+- **Warnings emitted** lists the thresholds already claimed for this period.
+
+Cache-read share is `cache_read / (input + cache_read + cache_write)`. This is a
+token ratio, not a dollar ratio.
+
+## Refusals and shadow mode
+
+- `paid_budget_exhausted`: the next estimate would exceed the host period cap.
+- `task_budget_exhausted`: the next estimate would exceed the task cap.
+- `credits_exhausted`: the provider rejected the call for lack of credit. Chela
+  does not retry it automatically or switch providers. A child reporting this
+  structured stop also stops the parent turn. In interactive mode, restore
+  billing and use `/retry`; a billing-blocked prompt without task state takes
+  priority over older saved failures.
+
+In `warn` mode, a would-be period-cap refusal is logged to stderr and events, and
+the request is reserved and sent. The task cap still refuses over-cap calls.
+Start with one week in `warn`, reconcile the ledger against the provider console,
+then switch to `enforce`. To roll back the guard, unset
+`paid_budget_usd_per_period` in host, profile, and environment configuration.
+
+## Baseline and known gaps
+
+The 2026-12-03 measurement recorded in [the #1242 discussion](https://github.com/gobikom/chela/issues/1242) put cache-read share at **93–99%**:
+volume, not cache misses, was the main driver. No paid benchmark was run for E3.
+
+OpenAI HTTP 429 `insufficient_quota` remains tracked in #1272. The ledger stores
+a process ID, not an agent or task ID; it cannot break down spend by agent or task.
+Threshold warnings are claimed in the ledger transaction before they are emitted
+on stderr and as an event. A crash or lost delivery after commit can leave the
+warning unseen; it will not be emitted again that period.

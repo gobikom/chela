@@ -153,7 +153,20 @@ fn is_credit_refusal(status: reqwest::StatusCode, message: Option<&str>, body: &
         text.to_ascii_lowercase()
             .contains("credit balance is too low")
     };
-    matches!(status.as_u16(), 400 | 402) && (message.is_some_and(matches) || matches(body))
+    if !matches!(status.as_u16(), 400 | 402) {
+        return false;
+    }
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(kind) = json.get("error").and_then(|error| error.get("type")) {
+            if !matches!(
+                kind.as_str(),
+                Some("invalid_request_error" | "billing_error")
+            ) {
+                return false;
+            }
+        }
+    }
+    message.is_some_and(matches) || matches(body)
 }
 
 impl ApiError {
@@ -813,6 +826,8 @@ mod tests {
         assert!(!exhausted.is_retryable());
         assert!(api(402, None, &body.to_ascii_uppercase()).is_credits_exhausted());
         assert!(api(400, Some(SAMPLE), "").is_credits_exhausted());
+        let mismatched = body.replace("invalid_request_error", "server_error");
+        assert!(!api(400, Some(SAMPLE), &mismatched).is_credits_exhausted());
         assert!(!api(400, Some("prompt is too long"), "").is_credits_exhausted());
         for status in [401, 429] {
             assert!(!api(status, Some(SAMPLE), &body).is_credits_exhausted());
