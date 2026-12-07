@@ -140,6 +140,7 @@ pub struct BudgetNotice {
 
 /// An unsettled reservation remains charged at the estimate, even after expiry.
 #[derive(Debug)]
+#[must_use]
 pub struct Reservation {
     id: i64,
     path: PathBuf,
@@ -172,6 +173,7 @@ pub enum Settlement {
 }
 
 pub trait SendGuard: Send + Sync {
+    #[must_use = "handle the reservation or budget refusal before sending"]
     fn reserve(&self, estimate_micros: i64) -> Result<Reservation, BudgetError>;
     fn settle(&self, reservation: Reservation, settlement: Settlement)
         -> Result<bool, BudgetError>;
@@ -564,7 +566,7 @@ mod tests {
         guard.settle(first, Settlement::ActualMicros(20)).unwrap();
         assert!(matches!(guard.reserve(11), Err(BudgetError::TaskExhausted)));
         guard.reset();
-        guard.reserve(30).unwrap();
+        let _reservation = guard.reserve(30).unwrap();
         guard.reset();
         assert!(matches!(guard.reserve(1), Err(BudgetError::Exhausted)));
     }
@@ -584,7 +586,7 @@ mod tests {
     fn b2_one_micro_over() {
         let db = Db::new();
         let ledger = db.ledger();
-        ledger.reserve_at(30, DECEMBER).unwrap();
+        let _reservation = ledger.reserve_at(30, DECEMBER).unwrap();
         assert!(matches!(
             ledger.reserve_at(21, DECEMBER),
             Err(BudgetError::Exhausted)
@@ -633,7 +635,7 @@ mod tests {
         let ledger = db.ledger();
         let first = ledger.reserve_at(30, DECEMBER).unwrap();
         let later = DECEMBER + TTL;
-        ledger.reserve_at(20, later).unwrap();
+        let _reservation = ledger.reserve_at(20, later).unwrap();
         ledger
             .settle_at(first, Settlement::KnownUnbilled, later)
             .unwrap();
@@ -651,6 +653,22 @@ mod tests {
             ledger.reserve_at(1, later),
             Err(BudgetError::Exhausted)
         ));
+    }
+
+    #[test]
+    fn settle_after_expiry_without_sweep_keeps_estimate() {
+        let db = Db::new();
+        let ledger = db.ledger();
+        let hold = ledger.reserve_at(30, DECEMBER).unwrap();
+        assert!(!ledger
+            .settle_at(hold, Settlement::KnownUnbilled, DECEMBER + TTL)
+            .unwrap());
+        let amount: i64 = ledger
+            .connect()
+            .unwrap()
+            .query_row("SELECT amount FROM paid_calls", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(amount, 30);
     }
 
     #[test]
@@ -673,8 +691,8 @@ mod tests {
     fn b6_bangkok_rollover_preserves_audit() {
         let db = Db::new();
         let ledger = db.ledger();
-        ledger.reserve_at(50, DECEMBER - 1).unwrap();
-        ledger.reserve_at(50, DECEMBER).unwrap();
+        let _reservation = ledger.reserve_at(50, DECEMBER - 1).unwrap();
+        let _reservation = ledger.reserve_at(50, DECEMBER).unwrap();
         let periods: String = ledger
             .connect()
             .unwrap()
@@ -735,7 +753,7 @@ mod tests {
     fn b9_concurrent_connections_claim_threshold_once() {
         let db = Db::new();
         let ledger = || db.ledger().with_policy(vec![80], BudgetMode::Enforce);
-        ledger().reserve_at(39, DECEMBER).unwrap();
+        let _reservation = ledger().reserve_at(39, DECEMBER).unwrap();
         let barrier = Barrier::new(2);
         let notices = std::thread::scope(|scope| {
             let reserve = || {
@@ -806,13 +824,13 @@ mod tests {
     fn snapshot_counts_expired_as_settled_without_mutation_or_migration() {
         let db = Db::new();
         let ledger = db.ledger();
-        ledger.reserve_at(50, DECEMBER - 1).unwrap();
+        let _reservation = ledger.reserve_at(50, DECEMBER - 1).unwrap();
         let hold = ledger.reserve_at(20, DECEMBER).unwrap();
         ledger
             .settle_at(hold, Settlement::ActualMicros(8), DECEMBER)
             .unwrap();
-        ledger.reserve_at(15, DECEMBER).unwrap();
-        ledger.reserve_at(10, DECEMBER + 1).unwrap();
+        let _reservation = ledger.reserve_at(15, DECEMBER).unwrap();
+        let _reservation = ledger.reserve_at(10, DECEMBER + 1).unwrap();
         let conn = ledger.connect().unwrap();
         conn.execute("DROP TABLE paid_warnings", []).unwrap();
         assert_eq!(

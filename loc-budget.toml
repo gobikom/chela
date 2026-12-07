@@ -362,7 +362,8 @@
 # 12085 -> 12100 (chela#1242 E2, loc_bump): structured billing failure and context-retry exclusion; measured by scripts/loc-gate.sh.
 # 12100 -> 12118 (chela#1242 E2 R1): propagate compaction credit refusals without rewriting history; measured with scripts/loc-gate.sh.
 # 12118 -> 12217 (chela#1242 E3, loc_bump): strict mode config, typed child credit stops and closing skipped tool calls. Measured 12118 at origin/main 0ebcbef, 12217 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 12217
+# 12217 -> 12243 (chela#1265, loc_bump): warning validation, host policy diagnostics and shared HOME resolution. Measured with scripts/loc-gate.sh.
+chela-kernel = 12243
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -691,7 +692,8 @@ chela-kernel = 12217
 # 16771 -> 16849 (chela#1242 E1b, loc_bump): runtime auth/guard wiring, typed refusals and protected file paths, including symlinked homes and mixed-case filenames. Measured 16771 at origin/main f3123b2, 16849 at this head via scripts/loc-gate.sh. No cap lowered.
 # 16849 -> 16857 (chela#1242 E2, loc_bump): retain provider/model in direct-stream billing errors; actual E2 LOC was 16857 under the 16860 cap.
 # 16857 -> 16929 (chela#1242 E3, loc_bump): propagate child credit stops from results or events, requiring confirmed credit refusal on timeouts. Measured 16857 at origin/main 0ebcbef, 16929 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 16929
+# 16929 -> 16950 (chela#1275, loc_bump): log child failures and fail closed on panics and cut fatal events. Measured with scripts/loc-gate.sh.
+chela-tools = 16950
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -876,7 +878,8 @@ chela-tools = 16929
 # 11943 -> 11966 (chela#1242 E2, loc_bump): detect provider credit refusals and stop before fallback retries; measured by scripts/loc-gate.sh.
 # 11966 -> 11968 (chela#1242 E2 R1): share the credit-refusal predicate with 402 settlement; measured with scripts/loc-gate.sh.
 # 11968 -> 12008 (chela#1242 E3, loc_bump): report reserve warnings with shadow call estimates and check billing error types. Measured 11968 at origin/main 0ebcbef, 12008 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-providers = 12008
+# 12008 -> 12014 (chela#1269, loc_bump): route settlement diagnostics through the structured warning sink. Measured with scripts/loc-gate.sh.
+chela-providers = 12014
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -948,7 +951,8 @@ chela-providers = 12008
 # 4873 -> 5065 (chela#1242 E1a, loc_bump, 2026-12-06): exact +192, the paid_budget module: SQLite ledger with BEGIN IMMEDIATE reserve, settle and expiry sweep, Asia/Bangkok period key, integer micro-USD arithmetic, the highest-input-rate estimate and the SendGuard trait. Measured 4873 at origin/main a70c0c1, 5065 at this head via scripts/loc-gate.sh. No cap lowered.
 # 5065 -> 5175 (chela#1242 E1b, loc_bump): task cap, live-reservation settlement and ledger error reporting. Measured 5065 at origin/main f3123b2, 5175 at this head via scripts/loc-gate.sh. No cap lowered.
 # 5175 -> 5326 (chela#1242 E3, loc_bump): transactional warnings, shadow accounting and read-only snapshots with sanitized errors. Measured 5175 at origin/main 0ebcbef, 5326 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-context = 5326
+# 5326 -> 5328 (chela#1265, loc_bump): require callers to use reservation results. Measured with scripts/loc-gate.sh.
+chela-context = 5328
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1923,9 +1927,10 @@ chela = 11854
 # 72286 -> 72370 (chela batch D R1 fixes (#1262)): the chela-tools +17 and chela-providers +67 raises above. Measured 72286 at cf0a377, 72370 at this head via scripts/loc-gate.sh. No cap lowered.
 # 72772 -> 73272 (chela#1242 E1b, loc_bump): sum of the five measured production increases above. Measured 72772 at origin/main f3123b2, 73272 at this head via scripts/loc-gate.sh. No cap lowered.
 # 73386 -> 73803 (chela#1242 E3, loc_bump): ledger, shadow/status reporting and fail-closed child credit stops. Measured 73386 at origin/main 0ebcbef, 73803 at this head via scripts/loc-gate.sh. No cap lowered.
-[total]
 # 73272 -> 73335 -> 73386 (chela#1242 E2 and R1): structured credit stop, propagation through compaction, shared settlement predicate, and interactive events/retry. Reuses existing fallback, ledger, and task archival. Measured with scripts/loc-gate.sh.
-max = 73803
+# 73803 -> 73858 (chela#1265, #1269, #1275 leftovers, loc_bump): exactly the chela-context +2, chela-kernel +26, chela-providers +6 and chela-tools +21 raises above. Measured 73803 at origin/main b6d5f19, 73858 at this head via scripts/loc-gate.sh. No cap lowered.
+[total]
+max = 73858
 # 72071 -> 72286 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): the six raises above (210) plus 5 in an under-cap crate. Measured 72071 at origin/main, 72286 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71890 -> 72071 (chela batch C (#1197, #1234, #1259 Lows), loc_bump, 2026-12-05): the chela, chela-tools and chela-transport raises above. Measured 71890 at origin/main, 72071 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71818 -> 71890 (chela#1259 batch B: #1140, #1173 Low, loc_bump, 2026-12-05): the chela-tools and chela-transport raises above. Measured 71818 at origin/main, 71890 at this head via scripts/loc-gate.sh. No cap lowered.

@@ -1388,6 +1388,7 @@ mod tests {
         name: String,
         outcomes: Arc<Mutex<VecDeque<Result<StreamOutcome, RuntimeError>>>>,
         attempts: Arc<Mutex<usize>>,
+        send_guards: Arc<Mutex<Vec<bool>>>,
         pings: Arc<Mutex<Vec<String>>>,
         resets: Arc<Mutex<usize>>,
         reloads: Arc<Mutex<usize>>,
@@ -1432,6 +1433,7 @@ mod tests {
                 name: name.to_string(),
                 outcomes: Arc::new(Mutex::new(outcomes.into_iter().collect())),
                 attempts: Arc::new(Mutex::new(0)),
+                send_guards: Arc::default(),
                 pings: Arc::new(Mutex::new(Vec::new())),
                 resets: Arc::new(Mutex::new(0)),
                 reloads: Arc::new(Mutex::new(0)),
@@ -1527,6 +1529,13 @@ mod tests {
     }
 
     impl ApiClient for ScriptedClient {
+        fn set_send_guard(
+            &mut self,
+            guard: Option<Arc<dyn chela_context::paid_budget::SendGuard>>,
+        ) {
+            self.send_guards.lock().unwrap().push(guard.is_some());
+        }
+
         fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             *self.attempts.lock().unwrap() += 1;
             self.log.lock().unwrap().push("stream".to_string());
@@ -1700,6 +1709,19 @@ mod tests {
             task_state: None,
             messages: Vec::new(),
         }
+    }
+
+    #[test]
+    fn try_active_sets_then_clears_send_guard() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+
+        let client = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let ledger = BudgetLedger::new(std::env::temp_dir().join("unused-send-guard.db"), 1);
+        let guard = Arc::new(TaskGuard::new(ledger, None, None));
+        let mut fb = wrapper(vec![client.clone()], vec![1], RecordingSleeper::default())
+            .with_paid_budget(Some(guard));
+        fb.stream(request()).unwrap();
+        assert_eq!(*client.send_guards.lock().unwrap(), [true, false]);
     }
 
     #[test]

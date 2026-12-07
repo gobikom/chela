@@ -80,8 +80,14 @@ impl Hold {
     pub(crate) fn settle(self, settlement: Settlement) {
         match self.0 .0.settle(self.1, settlement) {
             Ok(true) => {}
-            Ok(false) => eprintln!("[chela] paid ledger settlement was a no-op"),
-            Err(err) => eprintln!("[chela] paid ledger settlement failed: {err}"),
+            Ok(false) => self.0.warn(
+                "paid_budget_settle",
+                "[chela] paid ledger settlement was a no-op",
+            ),
+            Err(err) => self.0.warn(
+                "paid_budget_settle",
+                &format!("[chela] paid ledger settlement failed: {err}"),
+            ),
         }
     }
 
@@ -133,4 +139,37 @@ pub(crate) fn http() -> &'static reqwest::Client {
             .build()
             .expect("guarded HTTP client")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+    use std::sync::Mutex;
+
+    #[test]
+    fn settlement_noop_and_error_emit_structured_warnings() {
+        let dir = std::env::temp_dir().join(format!("chela-settle-warning-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("budget.db");
+        let codes = Arc::new(Mutex::new(Vec::new()));
+        let recorded = codes.clone();
+        let task = Arc::new(
+            TaskGuard::new(BudgetLedger::new(path.clone(), 100), None, None)
+                .with_warning(move |code, _| recorded.lock().unwrap().push(code)),
+        );
+        let hold = Hold(PaidGuard::new(task.clone()), task.reserve(1).unwrap());
+        // Recreate the ledger and settle the replacement row with the same id.
+        std::fs::remove_file(path).unwrap();
+        let replacement = task.reserve(1).unwrap();
+        assert!(task.settle(replacement, Settlement::KnownUnbilled).unwrap());
+        hold.settle(Settlement::KnownUnbilled);
+        let invalid = Hold(PaidGuard::new(task.clone()), task.reserve(1).unwrap());
+        invalid.settle(Settlement::ActualMicros(-1));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            *codes.lock().unwrap(),
+            ["paid_budget_settle", "paid_budget_settle"]
+        );
+    }
 }

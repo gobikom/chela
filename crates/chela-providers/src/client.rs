@@ -2112,12 +2112,92 @@ mod tests {
             assert!(matches!(probe.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
             if refunded {
                 // The full cap is available again: spent and outstanding holds are both zero.
-                ledger.reserve(cap).unwrap();
+                let _reservation = ledger.reserve(cap).unwrap();
             } else {
                 assert!(matches!(ledger.reserve(1), Err(BudgetError::Exhausted)));
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn anthropic_stream_settles_to_actual_cost() {
+        use crate::StreamEvent;
+        use chela_context::paid_budget::{actual_micros, estimate_micros, BudgetLedger, SendGuard};
+        use chela_context::{call_cost_usd, TokenUsage};
+        use std::io::{BufRead, BufReader};
+
+        let request = minimal_request().with_streaming();
+        let body = serde_json::to_vec(&request).unwrap();
+        let cap = estimate_micros(
+            &request.model,
+            None,
+            body.len() as u32 + 256,
+            request.max_tokens,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = AnthropicClient::new("fixture")
+            .with_base_url(format!("http://{}", listener.local_addr().unwrap()));
+        client.attempt_deadline = Some(std::time::Instant::now() + Duration::from_secs(3));
+        let dir = temp_config_home();
+        std::fs::create_dir(&dir).unwrap();
+        let ledger = std::sync::Arc::new(BudgetLedger::new(dir.join("budget.db"), cap));
+        client.paid_guard = Some(crate::paid_send::PaidGuard::new(ledger.clone()));
+        let payload = concat!(
+            "data: ",
+            r#"{"type":"message_start","message":{"id":"fixture","type":"message","role":"assistant","model":"claude-sonnet-5","content":[],"usage":{"input_tokens":2,"output_tokens":1}}}"#,
+            "\n\n",
+            "data: ",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"output_tokens":3}}"#,
+            "\n\n",
+            "data: ",
+            r#"{"type":"message_stop"}"#,
+            "\n\n",
+        );
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() != 0 && line != "\r\n" {
+                line.clear();
+            }
+            let mut wire = vec![0; body.len()];
+            reader.read_exact(&mut wire).unwrap();
+            assert_eq!(wire, body);
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+            .unwrap();
+        });
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut stream = client.stream_message(&request).await.unwrap();
+            assert!(matches!(
+                stream.next_event().await.unwrap(),
+                Some(StreamEvent::MessageStart(_))
+            ));
+            assert!(matches!(
+                stream.next_event().await.unwrap(),
+                Some(StreamEvent::MessageDelta(_))
+            ));
+            assert!(matches!(
+                stream.next_event().await.unwrap(),
+                Some(StreamEvent::MessageStop(_))
+            ));
+        });
+        server.join().unwrap();
+        let usage = TokenUsage {
+            input_tokens: 2,
+            output_tokens: 3,
+            ..TokenUsage::default()
+        };
+        let actual = actual_micros(call_cost_usd(usage, &request.model, None).unwrap().0).unwrap();
+        assert!(actual < cap);
+        let headroom = ledger.reserve(cap - actual);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(headroom.unwrap().notice().used, i128::from(cap));
     }
 
     #[test]

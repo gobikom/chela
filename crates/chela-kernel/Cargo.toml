@@ -15,7 +15,7 @@ chela-rpc = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+toml = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]

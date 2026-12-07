@@ -356,6 +356,12 @@ const PAID_BUDGET_KEYS: [(&str, &str); 5] = [
     ("paid_budget_mode", "CHELA_PAID_BUDGET_MODE"),
 ];
 
+fn home_env() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+}
+
 impl PaidBudgetConfig {
     fn apply(&mut self, index: usize, key: &'static str, value: &Value) -> Result<(), ConfigError> {
         let invalid = |message: &str| ConfigError::Field {
@@ -385,7 +391,7 @@ impl PaidBudgetConfig {
                 };
             }
             _ => {
-                self.warn_percent = value
+                let mut percentages: Vec<_> = value
                     .as_array()
                     .and_then(|values| {
                         values
@@ -398,9 +404,13 @@ impl PaidBudgetConfig {
                             })
                             .collect()
                     })
+                    .filter(|percentages: &Vec<_>| !percentages.is_empty())
                     .ok_or_else(|| {
-                        invalid("expected an array of integer percentages from 1 to 100")
+                        invalid("expected a non-empty array of integer percentages from 1 to 100")
                     })?;
+                percentages.sort_unstable();
+                percentages.dedup();
+                self.warn_percent = percentages;
             }
         }
         Ok(())
@@ -420,14 +430,34 @@ fn apply_host_paid_budget(
     };
     let contents = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(&path).is_ok() {
+                return Err(error(
+                    "host paid-budget policy is a dangling symlink".into(),
+                ));
+            }
+            return Ok(());
+        }
         Err(err) => {
             return Err(error(format!(
                 "could not read host paid-budget policy: {err}"
             )))
         }
     };
-    let document: toml::Table = toml::from_str(&contents).map_err(|err| error(err.to_string()))?;
+    let document: toml::Table = toml::from_str(&contents).map_err(|err| {
+        let message = err.message();
+        if let Some(span) = err.span() {
+            let prefix = &contents.as_bytes()[..span.start.min(contents.len())];
+            let line = prefix.split(|&byte| byte == b'\n').count();
+            let column = prefix
+                .rsplit(|&byte| byte == b'\n')
+                .next()
+                .map_or(1, |tail| String::from_utf8_lossy(tail).chars().count() + 1);
+            error(format!("line {line}, column {column}: {message}"))
+        } else {
+            error(message.to_owned())
+        }
+    })?;
     if let Some(key) = document.keys().find(|key| key.as_str() != "paid_budget") {
         return Err(error(format!(
             "unknown top-level key {key:?}; expected paid_budget"
@@ -531,12 +561,10 @@ impl ChelaConfig {
     /// config file exists but cannot be read or parsed, or if a recognised field
     /// or env var holds an unusable value.
     pub fn load() -> Result<Self, ConfigError> {
-        let home = std::env::home_dir()
-            .filter(|home| home.is_absolute())
-            .ok_or_else(|| ConfigError::Field {
-                key: "HOME",
-                message: "cannot resolve the absolute home for host paid-budget policy".into(),
-            })?;
+        let home = home_env().ok_or_else(|| ConfigError::Field {
+            key: "HOME",
+            message: "cannot resolve the absolute home for host paid-budget policy".into(),
+        })?;
         Self::load_from(Self::defaults()?, home)
     }
 
@@ -1026,9 +1054,8 @@ pub fn default_home() -> Result<PathBuf, ConfigError> {
             return Ok(PathBuf::from(explicit));
         }
     }
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".chela"))
+    home_env()
+        .map(|home| home.join(".chela"))
         .ok_or_else(|| ConfigError::Field {
             key: CHELA_HOME_ENV,
             message: "neither CHELA_HOME nor HOME is set; refusing to guess a \
@@ -1540,6 +1567,7 @@ mod tests {
     fn with_env<T>(vars: &[(&str, Option<&str>)], body: impl FnOnce() -> T) -> T {
         let _guard = crate::test_env_lock();
         let managed = [
+            "HOME",
             CHELA_HOME_ENV,
             MODEL_ENV,
             MAX_ITERATIONS_ENV,
@@ -1648,8 +1676,9 @@ mod tests {
         std::fs::write(home.join("config.json"), r#"{"allow_private_fetch": true}"#)
             .expect("config");
         // Point CHELA_HOME at the temp home so only the file is under test.
+        let host = temp_home("host");
         with_env(
-            &[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))],
+            &[("HOME", host.to_str()), (CHELA_HOME_ENV, home.to_str())],
             || {
                 let config = ChelaConfig::load().expect("config loads");
                 assert!(config.allow_private_fetch());
@@ -1661,8 +1690,9 @@ mod tests {
             r#"{"allow_private_fetch": "yes"}"#,
         )
         .expect("config");
+        let host = temp_home("host");
         with_env(
-            &[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))],
+            &[("HOME", host.to_str()), (CHELA_HOME_ENV, home.to_str())],
             || {
                 let error = ChelaConfig::load().expect_err("must reject a non-boolean");
                 assert!(error.to_string().contains("allow_private_fetch"));
@@ -1923,8 +1953,9 @@ mod tests {
     #[test]
     fn load_falls_back_to_defaults_when_config_file_is_missing() {
         let home = temp_home("missing");
+        let host = temp_home("host");
         let config = with_env(
-            &[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))],
+            &[("HOME", host.to_str()), (CHELA_HOME_ENV, home.to_str())],
             || ChelaConfig::load().expect("a missing config file is not an error"),
         );
 
@@ -1939,8 +1970,9 @@ mod tests {
         std::fs::create_dir_all(&home).expect("home dir");
         std::fs::write(home.join("config.json"), "{ not json").expect("seed config");
 
+        let host = temp_home("host");
         let error = with_env(
-            &[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))],
+            &[("HOME", host.to_str()), (CHELA_HOME_ENV, home.to_str())],
             || ChelaConfig::load().expect_err("malformed config must not be ignored"),
         );
 
@@ -1957,8 +1989,9 @@ mod tests {
         std::fs::create_dir_all(&home).expect("home dir");
         std::fs::write(home.join("config.json"), "   \n").expect("seed config");
 
+        let host = temp_home("host");
         let config = with_env(
-            &[(CHELA_HOME_ENV, Some(home.to_str().expect("utf8")))],
+            &[("HOME", host.to_str()), (CHELA_HOME_ENV, home.to_str())],
             || ChelaConfig::load().expect("empty config file is not an error"),
         );
 
@@ -1976,9 +2009,11 @@ mod tests {
         )
         .expect("seed config");
 
+        let host = temp_home("host");
         let config = with_env(
             &[
-                (CHELA_HOME_ENV, Some(home.to_str().expect("utf8"))),
+                ("HOME", host.to_str()),
+                (CHELA_HOME_ENV, home.to_str()),
                 (MODEL_ENV, Some("from-env")),
                 (MAX_ITERATIONS_ENV, Some("9")),
             ],
@@ -1999,9 +2034,11 @@ mod tests {
         std::fs::write(home.join("config.json"), r#"{"max_output_tokens":128}"#)
             .expect("seed config");
 
+        let host = temp_home("host");
         let error = with_env(
             &[
-                (CHELA_HOME_ENV, Some(home.to_str().expect("utf8"))),
+                ("HOME", host.to_str()),
+                (CHELA_HOME_ENV, home.to_str()),
                 (MAX_OUTPUT_TOKENS_ENV, Some("0")),
             ],
             || ChelaConfig::load().expect_err("zero from env must be rejected"),
@@ -2009,6 +2046,19 @@ mod tests {
 
         assert!(error.to_string().contains("greater than zero"), "{error}");
         std::fs::remove_dir_all(home).expect("cleanup");
+    }
+
+    #[test]
+    fn load_rejects_relative_home() {
+        for home in ["rel/path", ""] {
+            with_env(&[("HOME", Some(home))], || {
+                assert!(matches!(
+                    ChelaConfig::load(),
+                    Err(ConfigError::Field { key: "HOME", .. })
+                ));
+                assert!(default_home().is_err());
+            });
+        }
     }
 
     // -------------------------------------------------------------- default_home
@@ -2721,7 +2771,11 @@ mod tests {
         std::fs::write(root.join(".chela/config.toml"), "[paid_budget]\npaid_budget_usd_per_period = 1.00\npaid_budget_warn_percent = [60, 90]\n").unwrap();
     }
 
-    fn assert_host_policy_error(fixture: &str, contents: Option<&str>, expected: &[&str]) {
+    fn assert_host_policy_error(
+        fixture: &str,
+        contents: Option<&str>,
+        expected: &[&str],
+    ) -> String {
         let root = temp_home(fixture);
         let path = root.join(".chela/config.toml");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2756,11 +2810,91 @@ mod tests {
                 "expected {needle:?} in {message:?}"
             );
         }
+        message
+    }
+
+    #[test]
+    fn warn_percent_validation() {
+        let root = temp_home("warnings");
+        let profile = root.join("profile");
+        let host_policy = root.join(".chela/config.toml");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(host_policy.parent().unwrap()).unwrap();
+        let load =
+            || ChelaConfig::load_from(ChelaConfig::defaults_in(profile.clone()), root.clone());
+        let local_policy = profile.join("config.json");
+        for (value, expected) in [
+            ("[]", None),
+            ("[0]", None),
+            ("[101]", None),
+            ("[90,50,90]", Some(vec![50, 90])),
+        ] {
+            let check = |result: Result<ChelaConfig, ConfigError>| match &expected {
+                Some(percentages) => {
+                    assert_eq!(&result.unwrap().paid_budget().warn_percent, percentages)
+                }
+                None => assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("paid_budget_warn_percent")),
+            };
+            std::fs::write(
+                &local_policy,
+                format!(r#"{{"paid_budget_warn_percent":{value}}}"#),
+            )
+            .unwrap();
+            check(with_env(&[], load));
+            std::fs::remove_file(&local_policy).unwrap();
+            check(with_env(
+                &[("CHELA_PAID_BUDGET_WARN_PERCENT", Some(value))],
+                load,
+            ));
+            std::fs::write(
+                &host_policy,
+                format!("[paid_budget]\npaid_budget_warn_percent = {value}"),
+            )
+            .unwrap();
+            check(with_env(&[], load));
+            std::fs::remove_file(&host_policy).unwrap();
+        }
+        for (field, value) in [
+            ("paid_budget_usd_per_period", json!(-1)),
+            ("paid_budget_period", json!("mont")),
+        ] {
+            std::fs::write(&local_policy, json!({ (field): value }).to_string()).unwrap();
+            assert!(
+                matches!(with_env(&[], load), Err(ConfigError::Field { key, .. }) if key == field)
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn host_policy_dangling_symlink_is_rejected() {
+        let root = temp_home("dangling-host-policy");
+        let path = root.join(".chela/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(root.join("missing"), &path).unwrap();
+        let result = with_env(&[], || {
+            ChelaConfig::load_from(ChelaConfig::defaults_in(root.join("profile")), root.clone())
+        });
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            matches!(result, Err(ConfigError::Parse { path: actual, message }) if actual == path && message.contains("dangling symlink"))
+        );
     }
 
     #[test]
     fn host_policy_rejects_malformed_toml() {
         assert_host_policy_error("malformed", Some("[paid_budget\n"), &["line 1", "column"]);
+        let message = assert_host_policy_error(
+            "malformed-secret",
+            Some("paid_budget_usd = \"sk-SECRET"),
+            &["line 1", "column"],
+        );
+        assert!(!message.contains("sk-SECRET"), "{message}");
     }
 
     #[test]
@@ -2836,6 +2970,23 @@ mod tests {
     }
 
     #[test]
+    fn host_policy_warn_percent_without_cap_applies() {
+        with_env(&[], || {
+            let root = temp_home("host-warnings-without-cap");
+            std::fs::create_dir_all(root.join(".chela")).unwrap();
+            std::fs::write(
+                root.join(".chela/config.toml"),
+                "[paid_budget]\npaid_budget_warn_percent = [50]",
+            )
+            .unwrap();
+            let config = load_budget_fixture(&root, "profile", None);
+            std::fs::remove_dir_all(root).unwrap();
+            assert_eq!(config.paid_budget().warn_percent, [50]);
+            assert!(config.paid_budget().period_cap_micros.is_none());
+        });
+    }
+
+    #[test]
     fn host_policy_cap_uses_default_warning_percentages() {
         with_env(&[("CHELA_PAID_BUDGET_WARN_PERCENT", Some("[10]"))], || {
             let root = temp_home("default-host-warnings");
@@ -2861,13 +3012,14 @@ mod tests {
             let a = load_budget_fixture(&root, "a", None);
             let b = load_budget_fixture(&root, "b", Some(2.0));
             assert_eq!(a.paid_budget().warn_percent, [60, 90]);
-            a.paid_budget_ledger()
+            let _reservation = a
+                .paid_budget_ledger()
                 .unwrap()
                 .unwrap()
                 .reserve(600_000)
                 .unwrap();
             let ledger = b.paid_budget_ledger().unwrap().unwrap();
-            ledger.reserve(400_000).unwrap();
+            let _reservation = ledger.reserve(400_000).unwrap();
             assert!(matches!(ledger.reserve(1), Err(BudgetError::Exhausted)));
             std::fs::remove_dir_all(root).unwrap();
         });
@@ -2883,7 +3035,7 @@ mod tests {
                 host_cap_fixture(&root);
                 let config = load_budget_fixture(&root, "profile", Some(0.75));
                 let ledger = config.paid_budget_ledger().unwrap().unwrap();
-                ledger.reserve(500_000).unwrap();
+                let _reservation = ledger.reserve(500_000).unwrap();
                 assert!(matches!(ledger.reserve(1), Err(BudgetError::Exhausted)));
                 std::fs::remove_dir_all(root).unwrap();
             },
@@ -2900,7 +3052,7 @@ mod tests {
                 std::fs::create_dir_all(root.join(".chela")).unwrap();
                 let config = load_budget_fixture(&root, "limited", Some(0.50));
                 let ledger = config.paid_budget_ledger().unwrap().unwrap();
-                ledger.reserve(500_000).unwrap();
+                let _reservation = ledger.reserve(500_000).unwrap();
                 assert!(matches!(ledger.reserve(1), Err(BudgetError::Exhausted)));
                 std::env::remove_var("CHELA_PAID_BUDGET_USD_PER_PERIOD");
                 assert!(load_budget_fixture(&root, "unlimited", None)

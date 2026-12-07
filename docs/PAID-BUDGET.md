@@ -11,7 +11,7 @@ provider console as a last line of defence (L3).
 | `paid_budget_usd_per_period` | `CHELA_PAID_BUDGET_USD_PER_PERIOD` | Host period cap in USD; unset disables the guard. |
 | `paid_budget_period` | `CHELA_PAID_BUDGET_PERIOD` | Only `month` is accepted. The period rolls over at midnight on the first in Asia/Bangkok (UTC+07:00). |
 | `task_budget_usd` | `CHELA_TASK_BUDGET_USD` | Optional per-task cap when the host guard is enabled; always enforced. |
-| `paid_budget_warn_percent` | `CHELA_PAID_BUDGET_WARN_PERCENT` | Integer percentages from 1 to 100; default `[50,80,95]`. Each threshold warns once per host period. |
+| `paid_budget_warn_percent` | `CHELA_PAID_BUDGET_WARN_PERCENT` | Non-empty array of integer percentages from 1 to 100, sorted and deduplicated; default `[50,80,95]`. Each threshold warns once per host period. |
 | `paid_budget_mode` | `CHELA_PAID_BUDGET_MODE` | `enforce` (default) or `warn` (shadow mode). Empty or unknown mode values are errors. |
 
 The shared ledger is `$HOME/.chela/budget.db`, independent of `CHELA_HOME`.
@@ -27,6 +27,7 @@ paid_budget_mode = "enforce"
 Profile and environment caps can lower, but not raise, the host cap. If the host
 file sets a cap, its warning thresholds and mode (including their defaults) are
 authoritative. Keep the host policy and ledger outside model-writable roots.
+A dangling host config symlink is an error.
 
 ## Reading the ledger
 
@@ -52,6 +53,7 @@ token ratio, not a dollar ratio.
   structured stop also stops the parent turn. In interactive mode, restore
   billing and use `/retry`; a billing-blocked prompt without task state takes
   priority over older saved failures.
+- A background-agent panic stops the parent turn with `child_credit_status_unknown`.
 
 In `warn` mode, a would-be period-cap refusal is logged to stderr and events, and
 the request is reserved and sent. The task cap still refuses over-cap calls.

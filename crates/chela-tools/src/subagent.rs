@@ -106,7 +106,7 @@ pub struct Background {
 struct BackgroundState {
     running: usize,
     done: Vec<String>,
-    credit_stop: Option<RuntimeError>,
+    credit_stop: Option<(String, RuntimeError)>,
 }
 
 impl BackgroundState {
@@ -128,7 +128,9 @@ impl Background {
     }
 
     pub(crate) fn take_credit_stop(&self) -> Option<RuntimeError> {
-        self.lock().credit_stop.take()
+        let (id, stop) = self.lock().credit_stop.take()?;
+        eprintln!("[agents] credit stop from background agent {id} applied");
+        Some(stop)
     }
 
     /// Drain every finished notice. Completions that arrive together leave together, so
@@ -150,13 +152,19 @@ impl Background {
         state.ready()
     }
 
-    fn finish(&self, result: Result<String, RuntimeError>) {
+    fn finish(&self, id: String, result: Result<String, RuntimeError>) {
         let mut state = self.lock();
         state.running = state.running.saturating_sub(1);
         match result {
             Ok(notice) => state.done.push(notice),
-            Err(stop) => {
-                state.credit_stop.get_or_insert(stop);
+            Err(stop) if state.credit_stop.is_none() => {
+                eprintln!("[agents] background agent {id} hit a credit stop");
+                state.credit_stop = Some((id, stop));
+            }
+            Err(_) => {
+                eprintln!(
+                    "[agents] background agent {id} credit stop dropped: one already pending"
+                );
             }
         }
         self.changed.notify_all();
@@ -389,16 +397,20 @@ impl SubagentContext {
                     ctx.run_parsed(&id, parsed)
                 }));
                 let result = match ran {
-                    Ok(Ok(text)) => Ok(format!("Background agent {id} ({kind}) finished: ok\n{text}")),
+                    Ok(Ok(text)) => Ok(format!(
+                        "Background agent {id} ({kind}) finished: ok\n{text}"
+                    )),
                     Ok(Err(error)) => match error.credit_stop() {
                         Some(stop) => Err(stop),
-                        None => Ok(format!("Background agent {id} ({kind}) finished: error\n{error}")),
+                        None => Ok(format!(
+                            "Background agent {id} ({kind}) finished: error\n{error}"
+                        )),
                     },
-                    Err(_) => Ok(format!(
-                        "Background agent {id} ({kind}) finished: error\nthe subagent thread panicked"
-                    )),
+                    Err(_) => Err(ToolError::child_credit_status_unknown()
+                        .credit_stop()
+                        .expect("credit-status-unknown is a stop")),
                 };
-                ctx.background.finish(result);
+                ctx.background.finish(id, result);
             });
         if let Err(error) = spawned {
             self.background.lock().running -= 1;
@@ -554,7 +566,16 @@ impl SubagentContext {
         let child_log = find_log_in(&self.logs(), pid);
         let result_read = std::fs::read_to_string(&result_path);
         let result: Option<ChildResult> = match &result_read {
-            Ok(text) => serde_json::from_str(text).ok(),
+            Ok(text) => match serde_json::from_str(text) {
+                Ok(result) => Some(result),
+                Err(err) => {
+                    eprintln!(
+                        "[agents] child result {} unreadable: {err}",
+                        result_path.display()
+                    );
+                    None
+                }
+            },
             Err(_) => None,
         };
         let cost = result
@@ -1121,7 +1142,7 @@ fn fatal_error(path: &Path) -> Result<(Option<&'static str>, Option<String>), St
         .map_err(unreadable)?;
     let mut credit_stop = cut.as_ref().and_then(|(line, complete)| {
         if !complete {
-            return None;
+            return contains_fatal_mark(line).then_some("child_credit_status_unknown");
         }
         credit_stop_code(&serde_json::from_slice(line).ok()?)
     });
@@ -1700,6 +1721,46 @@ mod tests {
             }
             assert_parent_sends(ctx, tag, expected_sends);
         }
+    }
+
+    #[test]
+    fn first_background_credit_stop_keeps_its_agent_id() {
+        let bg = Background::default();
+        bg.finish(
+            "first".into(),
+            Err(ToolError::child_credit_status_unknown()
+                .credit_stop()
+                .unwrap()),
+        );
+        bg.finish(
+            "second".into(),
+            Err(RuntimeError::credits_exhausted(
+                "fixture",
+                "model",
+                "no credits",
+            )),
+        );
+        assert_eq!(bg.lock().credit_stop.as_ref().unwrap().0, "first");
+        assert_eq!(
+            bg.take_credit_stop().unwrap().kind(),
+            "child_credit_status_unknown"
+        );
+        assert!(bg.take_credit_stop().is_none());
+    }
+
+    #[test]
+    fn child_cut_fatal_event_stops_parent() {
+        let script = format!(
+            r#"{{
+            printf '%s' '{{"message":"'
+            head -c {} /dev/zero | tr '\000' x
+            printf '%s\n' '","code":"credits_exhausted","type":"error","fatal":true}}'
+        }} > "$L"
+        exit 1"#,
+            FATAL_LINE_CAP + EVENTS_TAIL
+        );
+        let f = Fixture::new("cut-fatal", &logging(&script));
+        assert_parent_stop(f.ctx(), "child_credit_status_unknown");
     }
 
     #[test]
@@ -2652,6 +2713,29 @@ mod tests {
     }
 
     #[test]
+    fn malformed_background_result_is_reported_as_an_error() {
+        let f = Fixture::new(
+            "bg-malformed",
+            &logging(
+                r#"while [ $# -gt 0 ]; do [ "$1" = --result ] && R="$2"; shift; done
+            echo '{not json' > "$R"
+            echo '{"type":"error","fatal":true,"code":"provider_auth","message":"fixture error"}' > "$L"
+            exit 3"#,
+            ),
+        );
+        let ctx = ctx_arc(&f);
+        ctx.dispatch("bad", &call_for("bad", r#","run_in_background":true"#).2)
+            .expect("started");
+        assert!(ctx.background.wait(Duration::from_secs(20)));
+        let notices = ctx.background.take();
+        assert!(
+            notices[0].starts_with("Background agent bad (rev) finished: error"),
+            "{notices:?}"
+        );
+        assert!(notices[0].contains("exited 3"), "{notices:?}");
+    }
+
+    #[test]
     fn background_unknown_type_is_refused_before_anything_starts() {
         let f = Fixture::new("bgunknown", &writes("x"));
         let ctx = ctx_arc(&f);
@@ -2680,10 +2764,9 @@ mod tests {
             ctx.background.wait(Duration::from_secs(10)),
             "a panicked background agent was never reported; the turn would wait forever"
         );
-        let notices = ctx.background.take();
-        assert!(notices[0].contains("finished: error"), "{notices:?}");
-        assert!(notices[0].contains("panicked"), "{notices:?}");
-        assert!(!ctx.background.outstanding());
+        let mut parent = f.ctx();
+        parent.background = ctx.background.clone();
+        assert_parent_outcome(parent, "bgpanic", 0, Some("child_credit_status_unknown"));
     }
 
     #[test]

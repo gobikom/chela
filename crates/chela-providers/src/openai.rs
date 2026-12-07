@@ -735,7 +735,7 @@ mod paid_wire_tests {
                 matches!(ledger.reserve(cap - spent + 1), Err(BudgetError::Exhausted)),
                 "case {i}"
             );
-            ledger
+            let _reservation = ledger
                 .reserve(cap - spent)
                 .unwrap_or_else(|e| panic!("case {i}: {e}"));
         }
