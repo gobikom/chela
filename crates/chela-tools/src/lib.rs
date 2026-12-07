@@ -3265,7 +3265,7 @@ fn map_provider_error_for_model(error: chela_providers::ApiError, model: &str) -
 /// Auth outranks retryable; transport failures map to [`RuntimeError::transient`]
 /// so the runtime rolls back the turn rather than resetting the conversation.
 fn map_provider_error(error: chela_providers::ApiError) -> RuntimeError {
-    if let chela_providers::ApiError::PaidBudget(ref cause, _) = error {
+    if let chela_providers::ApiError::PaidBudget(ref cause, ..) = error {
         use chela_context::paid_budget::BudgetError::{Exhausted, TaskExhausted};
         let kind = match cause {
             TaskExhausted => "task_budget_exhausted",
@@ -3365,13 +3365,17 @@ impl ApiClient for AnthropicRuntimeClient {
             AuthSource::ApiKey(key) | AuthSource::ApiKeyAndBearer { api_key: key, .. } => {
                 chela_providers::provider::ProviderAuth::ApiKey(key.clone())
             }
-            _ => chela_providers::provider::ProviderAuth::None,
+            AuthSource::BearerToken(token) => {
+                chela_providers::provider::ProviderAuth::BearerToken(token.clone())
+            }
+            AuthSource::None => chela_providers::provider::ProviderAuth::None,
         };
         self.client.paid_guard = guard
             .filter(|_| {
                 chela_providers::provider::is_paid_api(
                     chela_providers::ProviderKind::Anthropic,
                     &auth,
+                    self.client.base_url(),
                 )
             })
             .map(chela_providers::paid_send::PaidGuard::new);
@@ -5818,6 +5822,32 @@ mod tests {
         let last = request.messages[0].content.last().unwrap();
         let json = serde_json::to_value(last).unwrap();
         assert_eq!(json["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn anthropic_bearer_gateway_installs_paid_guard() {
+        use chela_kernel::ApiClient as _;
+        use chela_providers::{AuthSource, Credential};
+        let ledger = std::sync::Arc::new(chela_context::paid_budget::BudgetLedger::new(
+            std::path::PathBuf::from("unused-budget.db"),
+            50,
+        ));
+        for (token, url, paid) in [
+            ("gateway-fixture", "https://api.anthropic.com", true),
+            ("sk-ant-oat01-fixture", "https://api.anthropic.com/", false),
+            ("sk-ant-oat01-fixture", "https://proxy.example", true),
+        ] {
+            let mut rt = super::AnthropicRuntimeClient::with_auth(
+                AuthSource::BearerToken(Credential::new(token)),
+                "claude-sonnet-5",
+                chela_kernel::LoopConfig::default(),
+                std::collections::BTreeSet::new(),
+            )
+            .unwrap();
+            rt.client = rt.client.with_base_url(url);
+            rt.set_send_guard(Some(ledger.clone()));
+            assert_eq!(rt.client.paid_guard.is_some(), paid);
+        }
     }
 
     #[test]

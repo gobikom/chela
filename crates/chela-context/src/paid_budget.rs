@@ -14,6 +14,9 @@ pub enum BudgetError {
     Exhausted,
     UnknownPricing,
     InvalidAmount,
+    UnsafePath(&'static str),
+    LedgerIo(&'static str, std::io::ErrorKind),
+    MissingInput(&'static str),
     Clock,
     ForeignReservation,
     TaskExhausted,
@@ -26,7 +29,10 @@ impl std::fmt::Display for BudgetError {
             Self::Exhausted => f.write_str("period cap exhausted"),
             Self::TaskExhausted => f.write_str("task cap exhausted"),
             Self::UnknownPricing => f.write_str("unknown model pricing"),
-            Self::InvalidAmount => f.write_str("invalid amount or missing output bound"),
+            Self::InvalidAmount => f.write_str("invalid amount"),
+            Self::MissingInput(input) => write!(f, "missing estimate input: {input}"),
+            Self::UnsafePath(reason) => write!(f, "ledger path refused: {reason}"),
+            Self::LedgerIo(op, kind) => write!(f, "ledger path refused: {op} failed ({kind})"),
             Self::Clock => f.write_str("invalid system clock"),
             Self::ForeignReservation => f.write_str("reservation belongs to another ledger"),
             Self::Storage(error) => {
@@ -67,7 +73,9 @@ fn micros(amount: f64) -> Result<i64, BudgetError> {
     }
 }
 
-/// Round caps down, never increasing the configured allowance.
+/// Floor the configured allowance: f64 can give 2_009_999 micro-USD for $2.01.
+/// Rounding up could exceed the cap; flooring costs at most one micro-USD at
+/// this boundary. In the opposite direction, [`actual_micros`] ceils spend.
 pub fn cap_micros(usd: f64) -> Result<i64, BudgetError> {
     micros((usd * 1_000_000.0).floor())
 }
@@ -143,6 +151,7 @@ pub struct BudgetNotice {
 #[must_use]
 pub struct Reservation {
     id: i64,
+    nonce: i64,
     path: PathBuf,
     estimate: i64,
     notice: BudgetNotice,
@@ -338,7 +347,90 @@ impl BudgetLedger {
         }))
     }
 
+    #[cfg(unix)]
+    fn open_private(&self) -> Result<Connection, BudgetError> {
+        use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+        use std::io::ErrorKind::{AlreadyExists, NotFound};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+        let io = |op: &'static str| move |e: std::io::Error| BudgetError::LedgerIo(op, e.kind());
+        let dir = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == NotFound) {
+            match DirBuilder::new().recursive(true).mode(0o700).create(dir) {
+                Ok(()) => (),
+                Err(e) if e.kind() == AlreadyExists => (),
+                Err(e) => return Err(io("create ledger directory")(e)),
+            }
+        }
+        // Resolve ancestors (e.g. macOS /tmp) without resolving the protected leaf.
+        // Residual: the dir can still be swapped for a symlink between the checks
+        // below and the open (same-user only); O_NOFOLLOW and SQLITE_OPEN_NOFOLLOW
+        // are only relied on for the final path component.
+        let dir = if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) {
+            let parent = if parent.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent
+            };
+            parent
+                .canonicalize()
+                .map_err(io("resolve ledger parent"))?
+                .join(name)
+        } else {
+            dir.canonicalize().map_err(io("resolve ledger directory"))?
+        };
+        if fs::symlink_metadata(&dir)
+            .map_err(io("stat ledger directory"))?
+            .is_symlink()
+        {
+            return Err(BudgetError::UnsafePath("ledger directory is a symlink"));
+        }
+        let name = self
+            .path
+            .file_name()
+            .ok_or(BudgetError::UnsafePath("ledger path has no file name"))?;
+        let path = dir.join(name);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    BudgetError::UnsafePath("ledger file is a symlink")
+                } else {
+                    BudgetError::LedgerIo("open ledger file", e.kind())
+                }
+            })?;
+        if file
+            .metadata()
+            .map_err(io("stat ledger file"))?
+            .permissions()
+            .mode()
+            & 0o077
+            != 0
+        {
+            file.set_permissions(Permissions::from_mode(0o600))
+                .map_err(io("tighten ledger file mode"))?;
+        }
+        drop(file);
+        Ok(Connection::open_with_flags(
+            path,
+            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?)
+    }
+
     fn connect(&self) -> Result<Connection, BudgetError> {
+        #[cfg(unix)]
+        let conn = self.open_private()?;
+        #[cfg(not(unix))]
         let conn = Connection::open(&self.path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
@@ -348,7 +440,8 @@ impl BudgetLedger {
                  period TEXT NOT NULL,
                  pid INTEGER NOT NULL,
                  amount INTEGER NOT NULL CHECK(amount >= 0),
-                 expires INTEGER
+                 expires INTEGER,
+                 nonce INTEGER
              );
              CREATE INDEX IF NOT EXISTS paid_calls_period ON paid_calls(period);
              CREATE TABLE IF NOT EXISTS paid_warnings (
@@ -357,6 +450,7 @@ impl BudgetLedger {
                  PRIMARY KEY (period, percent)
              );",
         )?;
+        add_nonce_column(&conn)?;
         Ok(conn)
     }
 
@@ -388,9 +482,10 @@ impl BudgetLedger {
             tx.commit()?;
             return Err(BudgetError::Exhausted);
         }
+        let (nonce, expires) = (reservation_nonce(), now + TTL);
         tx.execute(
-            "INSERT INTO paid_calls (period, pid, amount, expires) VALUES (?1, ?2, ?3, ?4)",
-            params![period, std::process::id(), estimate, now + TTL],
+            "INSERT INTO paid_calls (period, pid, amount, expires, nonce) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![period, std::process::id(), estimate, expires, nonce],
         )?;
         let id = tx.last_insert_rowid();
         let mut crossed_percent = Vec::new();
@@ -407,6 +502,7 @@ impl BudgetLedger {
         tx.commit()?;
         Ok(Reservation {
             id,
+            nonce,
             path: self.path.clone(),
             estimate,
             notice: BudgetNotice {
@@ -434,13 +530,54 @@ impl BudgetLedger {
             Settlement::ActualMicros(value) if value >= 0 => Some(value),
             Settlement::ActualMicros(_) => return Err(BudgetError::InvalidAmount),
         };
+        // A recreated database can reuse the id, pid, expiry and estimate; the
+        // per-reservation nonce is what identifies the row this reservation inserted.
         let changed = self.connect()?.execute(
             "UPDATE paid_calls SET amount = COALESCE(?1, amount), expires = NULL
-             WHERE id = ?2 AND expires > ?3",
-            params![amount, reservation.id, now],
+             WHERE id = ?2 AND nonce = ?4 AND expires > ?3",
+            params![amount, reservation.id, now, reservation.nonce],
         )?;
         Ok(changed != 0)
     }
+}
+
+/// Adds the settle-identity column to a ledger created before it existed. Rows
+/// without a nonce are never settled; their estimates expire as before.
+fn add_nonce_column(conn: &Connection) -> Result<(), BudgetError> {
+    let has_nonce = |conn: &Connection| {
+        conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('paid_calls') WHERE name = 'nonce'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count > 0)
+    };
+    if has_nonce(conn)? {
+        return Ok(());
+    }
+    match conn.execute("ALTER TABLE paid_calls ADD COLUMN nonce INTEGER", []) {
+        Ok(_) => Ok(()),
+        // Another process may have added it between the check and the ALTER.
+        Err(_) if has_nonce(conn)? => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A per-reservation identity that does not repeat across ledger recreation:
+/// `RandomState` keys come from OS randomness, mixed with a process counter and time.
+fn reservation_nonce() -> i64 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    hasher.write_u32(std::process::id());
+    hasher.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    i64::from_ne_bytes(hasher.finish().to_ne_bytes())
 }
 
 // Bangkok uses UTC+07:00 year-round; retain expired estimates in their original month.
@@ -530,6 +667,177 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn cap_floors_and_actual_ceils_at_the_boundary() {
+        assert_eq!(cap_micros(2.01).unwrap(), 2_009_999);
+        assert!(actual_micros(2.01).unwrap() >= 2_010_000);
+        assert_eq!(cap_micros(1.0).unwrap(), 1_000_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_creates_private_dir_and_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let db = Db::new();
+        let dir = db.0.join(".chela");
+        let path = dir.join("budget.db");
+        BudgetLedger::new(path.clone(), 50).connect().unwrap();
+        for (path, mode) in [(dir, 0o700), (path, 0o600)] {
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, mode);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_refuses_symlinked_dir_and_db() {
+        use std::{fs, os::unix::fs::symlink};
+        let db = Db::new();
+        let dir = db.0.join(".chela");
+        let path = dir.join("budget.db");
+        let target = db.0.join("target");
+        fs::create_dir(&target).unwrap();
+        let ledger = BudgetLedger::new(path.clone(), 50);
+        symlink(&target, &dir).unwrap();
+        assert!(matches!(
+            ledger.connect(),
+            Err(BudgetError::UnsafePath("ledger directory is a symlink"))
+        ));
+        assert!(!target.join("budget.db").exists());
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let target = target.join("budget.db");
+        fs::write(&target, b"fixture").unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(matches!(
+            ledger.connect(),
+            Err(BudgetError::UnsafePath("ledger file is a symlink"))
+        ));
+        assert_eq!(fs::read(target).unwrap(), b"fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_tightens_existing_world_readable_db() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let db = Db::new();
+        let ledger = db.ledger();
+        fs::set_permissions(&db.0, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::File::create(&ledger.path).unwrap();
+        fs::set_permissions(&ledger.path, fs::Permissions::from_mode(0o644)).unwrap();
+        ledger.connect().unwrap();
+        assert_eq!(
+            ledger.path.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(db.0.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn stale_reservation_never_settles_a_recreated_row() {
+        let db = Db::new();
+        let ledger = db.ledger();
+        let stale = ledger.reserve_at(50, DECEMBER).unwrap();
+        std::fs::remove_file(&ledger.path).unwrap();
+        for name in ["budget.db-wal", "budget.db-shm"] {
+            match std::fs::remove_file(db.0.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{e}"),
+                _ => (),
+            }
+        }
+        let fresh = ledger.reserve_at(50, DECEMBER + 10).unwrap();
+        assert_eq!(stale.id, fresh.id);
+        assert!(!ledger
+            .settle_at(stale, Settlement::ActualMicros(0), DECEMBER + 10)
+            .unwrap());
+        assert!(matches!(
+            ledger.reserve_at(1, DECEMBER + 10),
+            Err(BudgetError::Exhausted)
+        ));
+    }
+
+    #[test]
+    fn stale_reservation_never_settles_a_recreated_row_with_other_amount() {
+        // A recreated row with another amount, same id and expiry.
+        let db = Db::new();
+        let ledger = db.ledger();
+        let stale = ledger.reserve_at(50, DECEMBER).unwrap();
+        std::fs::remove_file(&ledger.path).unwrap();
+        for name in ["budget.db-wal", "budget.db-shm"] {
+            match std::fs::remove_file(db.0.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{e}"),
+                _ => (),
+            }
+        }
+        // Same id, pid and expiry window start; only the amount differs.
+        let fresh = ledger.reserve_at(40, DECEMBER).unwrap();
+        assert_eq!(stale.id, fresh.id);
+        assert!(!ledger
+            .settle_at(stale, Settlement::ActualMicros(0), DECEMBER + 10)
+            .unwrap());
+        assert!(matches!(
+            ledger.reserve_at(11, DECEMBER + 10),
+            Err(BudgetError::Exhausted)
+        ));
+    }
+
+    #[test]
+    fn stale_reservation_never_settles_a_recreated_row_with_same_tuple() {
+        // Same process, same second, same estimate: only the nonce differs.
+        let db = Db::new();
+        let ledger = db.ledger();
+        let stale = ledger.reserve_at(50, DECEMBER).unwrap();
+        std::fs::remove_file(&ledger.path).unwrap();
+        for name in ["budget.db-wal", "budget.db-shm"] {
+            match std::fs::remove_file(db.0.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{e}"),
+                _ => (),
+            }
+        }
+        let fresh = ledger.reserve_at(50, DECEMBER).unwrap();
+        assert_eq!((stale.id, stale.estimate), (fresh.id, fresh.estimate));
+        assert!(!ledger
+            .settle_at(stale, Settlement::ActualMicros(0), DECEMBER + 10)
+            .unwrap());
+        let row: (i64, Option<i64>) = ledger
+            .connect()
+            .unwrap()
+            .query_row("SELECT amount, expires FROM paid_calls", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, (50, Some(DECEMBER + TTL)));
+        assert!(ledger
+            .settle_at(fresh, Settlement::ActualMicros(7), DECEMBER + 10)
+            .unwrap());
+    }
+
+    #[test]
+    fn ledger_without_nonce_column_is_migrated() {
+        let db = Db::new();
+        let ledger = db.ledger();
+        drop(ledger.connect().unwrap());
+        std::fs::remove_file(&ledger.path).unwrap();
+        Connection::open(&ledger.path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE paid_calls (
+                     id INTEGER PRIMARY KEY, period TEXT NOT NULL, pid INTEGER NOT NULL,
+                     amount INTEGER NOT NULL CHECK(amount >= 0), expires INTEGER);
+                 INSERT INTO paid_calls (period, pid, amount, expires) VALUES ('2026-12', 1, 9, 1);",
+            )
+            .unwrap();
+        let hold = ledger.reserve_at(5, DECEMBER).unwrap();
+        assert!(ledger
+            .settle_at(hold, Settlement::ActualMicros(3), DECEMBER)
+            .unwrap());
+        let total: i64 = ledger
+            .connect()
+            .unwrap()
+            .query_row("SELECT sum(amount) FROM paid_calls", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 12);
     }
 
     #[test]

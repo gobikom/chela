@@ -276,27 +276,46 @@ fn paid_budget_shadow_warns_and_reports_usage_without_read_side_effects() {
 }
 
 #[test]
-fn paid_budget_loaded_at_cli_startup_guards_paid_but_not_bearer_requests() {
-    for (model, credential, corrupt, expected) in [
+fn paid_budget_loaded_at_cli_startup_guards_paid_and_gateway_bearer_requests() {
+    // Every row points at a mock (non-default) base URL, so a bearer token is paid
+    // too (#1265 item 8, option B), including an OAuth-shaped one. The unmetered
+    // OAuth-on-default-endpoint case is covered by the provider classification tests.
+    for (model, credential, token, corrupt, code) in [
         (
             "claude-opus-5",
             "ANTHROPIC_API_KEY",
+            "fixture-token",
             false,
-            Some("paid_budget_exhausted"),
+            "paid_budget_exhausted",
         ),
         (
             "gpt-5.5",
             "OPENAI_API_KEY",
+            "fixture-token",
             false,
-            Some("paid_budget_exhausted"),
+            "paid_budget_exhausted",
         ),
         (
             "claude-opus-5",
             "ANTHROPIC_API_KEY",
+            "fixture-token",
             true,
-            Some("paid_budget_unavailable"),
+            "paid_budget_unavailable",
         ),
-        ("claude-opus-5", "ANTHROPIC_AUTH_TOKEN", false, None),
+        (
+            "claude-opus-5",
+            "ANTHROPIC_AUTH_TOKEN",
+            "fixture-token",
+            false,
+            "paid_budget_exhausted",
+        ),
+        (
+            "claude-opus-5",
+            "ANTHROPIC_AUTH_TOKEN",
+            "sk-ant-oat01-fixture",
+            false,
+            "paid_budget_exhausted",
+        ),
     ] {
         let sandbox = Sandbox::new("paid-budget-wiring");
         let dir = sandbox.0.join("home/.chela");
@@ -325,31 +344,25 @@ fn paid_budget_loaded_at_cli_startup_guards_paid_but_not_bearer_requests() {
             .env("HOME", sandbox.0.join("home"))
             .env("CHELA_HOME", sandbox.0.join("chela-home"))
             .env("TMPDIR", sandbox.0.join("tmp"))
-            .env(credential, "fixture-token")
+            .env(credential, token)
             .env("ANTHROPIC_BASE_URL", &url)
             .env("OPENAI_BASE_URL", &url)
             .output()
             .unwrap();
         let evs = events(&out);
-        if let Some(code) = expected {
-            assert!(!out.status.success(), "{model}/{credential}: {evs:?}");
+        assert!(!out.status.success(), "{model}/{credential}: {evs:?}");
+        assert!(
+            of_type(&evs, "error").iter().any(|e| e["code"] == code),
+            "{model}/{credential}: {evs:?}; {}",
+            stderr(&out)
+        );
+        if corrupt {
             assert!(
-                of_type(&evs, "error").iter().any(|e| e["code"] == code),
-                "{model}/{credential}: {evs:?}; {}",
-                stderr(&out)
+                String::from_utf8_lossy(&out.stdout).contains("ledger corrupt"),
+                "{evs:?}"
             );
-            if corrupt {
-                assert!(
-                    String::from_utf8_lossy(&out.stdout).contains("ledger corrupt"),
-                    "{evs:?}"
-                );
-            }
-            assert_eq!(requests.load(Ordering::SeqCst), 0, "{model}/{credential}");
-        } else {
-            assert!(out.status.success(), "{evs:?}; {}", stderr(&out));
-            assert_eq!(requests.load(Ordering::SeqCst), 1);
-            assert!(!dir.join("budget.db").exists());
         }
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "{model}/{credential}");
     }
 }
 

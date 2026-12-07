@@ -25,7 +25,7 @@ impl PaidGuard {
     }
 
     pub(crate) fn refusal(&self, error: BudgetError) -> ApiError {
-        ApiError::PaidBudget(error, self.0.path().map(std::path::Path::to_path_buf))
+        ApiError::PaidBudget(error, self.0.path().map(std::path::Path::to_path_buf), None)
     }
 
     pub(crate) fn reserve(&self, model: &str, bytes: usize, output: u32) -> Result<Hold, ApiError> {

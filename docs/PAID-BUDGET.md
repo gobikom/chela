@@ -1,7 +1,11 @@
 # Paid API budget
 
-Chela reserves an estimate before each metered API send. Subscription-authenticated
-calls do not use the paid ledger. Keep a separate workspace spend limit in the
+Chela reserves an estimate before each metered API send. A call is unmetered only
+when the provider is Anthropic, the token starts with `sk-ant-oat` (OAuth), and the
+base URL is the default `https://api.anthropic.com` (a trailing `/` is ignored).
+Every other bearer reserves against the ledger, including gateway tokens via
+`ANTHROPIC_AUTH_TOKEN` and OAuth tokens pointed at a proxy. Models with unknown
+pricing are refused. Keep a separate workspace spend limit in the
 provider console as a last line of defence (L3).
 
 ## Configuration
@@ -27,7 +31,14 @@ paid_budget_mode = "enforce"
 Profile and environment caps can lower, but not raise, the host cap. If the host
 file sets a cap, its warning thresholds and mode (including their defaults) are
 authoritative. Keep the host policy and ledger outside model-writable roots.
-A dangling host config symlink is an error.
+A dangling host config symlink is an error. `HOME` must be set, non-empty and
+absolute even when `CHELA_HOME` is set; there is no passwd fallback.
+
+On Unix the ledger open is hardened. A symlinked `$HOME/.chela` leaf or
+`budget.db` is refused, failing closed while a host cap is active (workaround:
+make `.chela` a real directory). A new directory is created 0700 and a new db
+0600; an existing directory is never chmodded, and a db with group or other
+permissions is tightened to 0600.
 
 ## Reading the ledger
 
@@ -53,7 +64,13 @@ token ratio, not a dollar ratio.
   structured stop also stops the parent turn. In interactive mode, restore
   billing and use `/retry`; a billing-blocked prompt without task state takes
   priority over older saved failures.
-- A background-agent panic stops the parent turn with `child_credit_status_unknown`.
+- `paid_budget_unavailable`: the ledger or its inputs could not be used. Messages
+  include `missing estimate input: …` and `ledger path refused: …` (naming the
+  failing step and I/O error kind). When a retry follows an earlier refused or
+  failed attempt, the message ends with `; previous attempt: …`.
+- A background-agent panic, or a `dispatch_all` worker panic, stops the parent turn
+  with `child_credit_status_unknown`. An unreadable child `result.json` is logged
+  with its path and error kind.
 
 In `warn` mode, a would-be period-cap refusal is logged to stderr and events, and
 the request is reserved and sent. The task cap still refuses over-cap calls.
@@ -65,6 +82,9 @@ then switch to `enforce`. To roll back the guard, unset
 
 The 2026-12-03 measurement recorded in [the #1242 discussion](https://github.com/gobikom/chela/issues/1242) put cache-read share at **93–99%**:
 volume, not cache misses, was the main driver. No paid benchmark was run for E3.
+
+A credential reload rebuilds the Anthropic client and does not reinstall the
+paid-send guard, so a reload that changes the auth kind is not re-evaluated.
 
 OpenAI HTTP 429 `insufficient_quota` remains tracked in #1272. The ledger stores
 a process ID, not an agent or task ID; it cannot break down spend by agent or task.

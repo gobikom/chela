@@ -163,7 +163,8 @@ pub enum ProviderAuth {
     None,
     /// API key from environment.
     ApiKey(Credential),
-    /// Bearer token (Anthropic subscription via ANTHROPIC_AUTH_TOKEN).
+    /// Bearer token (e.g. ANTHROPIC_AUTH_TOKEN). Metered against the paid ledger
+    /// unless it is an Anthropic OAuth token on the default endpoint.
     BearerToken(Credential),
     /// Both API key and bearer token (Anthropic).
     ApiKeyAndBearer {
@@ -172,36 +173,70 @@ pub enum ProviderAuth {
     },
 }
 
-/// `Grok` is the subscription route at present. An xAI API key on an xAI
-/// transport is paid; the subscription constructor never uses `ApiKey`.
-pub fn is_paid_api(kind: ProviderKind, auth: &ProviderAuth) -> bool {
+/// Gateway bearers may bill, including subscription credentials sent to a proxy.
+/// Only Anthropic OAuth on the default endpoint is known to be unmetered.
+pub fn is_paid_api(kind: ProviderKind, auth: &ProviderAuth, base_url: &str) -> bool {
+    use crate::client::{is_oauth_access_token, DEFAULT_BASE_URL};
     matches!(
         kind,
         ProviderKind::Anthropic | ProviderKind::OpenAI | ProviderKind::Grok
-    ) && matches!(
-        auth,
-        ProviderAuth::ApiKey(_) | ProviderAuth::ApiKeyAndBearer { .. }
-    )
+    ) && match auth {
+        ProviderAuth::ApiKey(_) | ProviderAuth::ApiKeyAndBearer { .. } => true,
+        ProviderAuth::BearerToken(token) => {
+            !(kind == ProviderKind::Anthropic
+                && is_oauth_access_token(token)
+                && base_url.trim_end_matches('/') == DEFAULT_BASE_URL)
+        }
+        ProviderAuth::None => false,
+    }
 }
 
 #[cfg(test)]
 #[test]
-fn paid_routes_require_api_key_auth() {
-    let key = ProviderAuth::ApiKey(Credential::new("fixture"));
-    for provider in [
-        ProviderKind::Anthropic,
-        ProviderKind::OpenAI,
-        ProviderKind::Grok,
+fn bearer_paid_unless_oat_on_default_url() {
+    use crate::client::DEFAULT_BASE_URL;
+    use ProviderKind::{Anthropic, OpenAI};
+    for (kind, token, url, paid) in [
+        (Anthropic, "sk-ant-oat01-fixture", DEFAULT_BASE_URL, false),
+        (
+            Anthropic,
+            "sk-ant-oat01-fixture",
+            "https://api.anthropic.com/",
+            false,
+        ),
+        (Anthropic, "sk-ant-api-fixture", DEFAULT_BASE_URL, true),
+        (Anthropic, "gateway-fixture", DEFAULT_BASE_URL, true),
+        (
+            Anthropic,
+            "sk-ant-oat01-fixture",
+            "https://proxy.example",
+            true,
+        ),
+        (OpenAI, "sk-ant-oat01-fixture", DEFAULT_BASE_URL, true),
     ] {
-        assert!(is_paid_api(provider, &key));
-        assert!(!is_paid_api(provider, &ProviderAuth::None));
+        let auth = ProviderAuth::BearerToken(Credential::new(token));
+        assert_eq!(is_paid_api(kind, &auth, url), paid, "{kind:?} at {url}");
     }
+    let key = ProviderAuth::ApiKey(Credential::new("fixture"));
+    for provider in [Anthropic, OpenAI, ProviderKind::Grok] {
+        assert!(is_paid_api(provider, &key, DEFAULT_BASE_URL));
+        assert!(!is_paid_api(
+            provider,
+            &ProviderAuth::None,
+            DEFAULT_BASE_URL
+        ));
+    }
+    let combined = ProviderAuth::ApiKeyAndBearer {
+        api_key: Credential::new("fixture"),
+        bearer_token: Credential::new("sk-ant-oat01-fixture"),
+    };
+    assert!(is_paid_api(Anthropic, &combined, DEFAULT_BASE_URL));
     assert!(!is_paid_api(
-        ProviderKind::Anthropic,
-        &ProviderAuth::BearerToken(Credential::new("fixture"))
+        ProviderKind::ChatGptCodex,
+        &key,
+        DEFAULT_BASE_URL
     ));
-    assert!(!is_paid_api(ProviderKind::ChatGptCodex, &key));
-    assert!(!is_paid_api(ProviderKind::GLM, &key));
+    assert!(!is_paid_api(ProviderKind::GLM, &key, DEFAULT_BASE_URL));
 }
 
 /// Resolve auth for a specific provider from environment variables.

@@ -1306,7 +1306,7 @@ mod tests {
         // without which every caller could be broken and no redaction test would notice.
         const KNOWN_CALL_SITES: &[(&str, usize)] = &[
             // client.rs: 2 header constructions in `AuthSource::apply` + 2 oauth-crossing
-            // sites in `load_saved_oauth_token` (chela#79) + `AuthSource::is_subscription_oauth`
+            // sites in `load_saved_oauth_token` (chela#79) + `is_oauth_access_token`
             // (chela#247), which reads the credential only to test its `sk-ant-oat` prefix —
             // nothing leaves the function; the byte string is never formatted or stored.
             ("crates/chela-providers/src/client.rs", 5),
