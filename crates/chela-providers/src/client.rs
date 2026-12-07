@@ -378,6 +378,9 @@ pub struct AnthropicClient {
     /// Label used in error messages to identify which provider returned the error (chela#486).
     provider_label: Option<String>,
     redactor: Option<chela_context::redactor::SecretRedactor>,
+    /// chela#1239: response headers must arrive by this instant. `None` means no deadline.
+    pub attempt_deadline: Option<std::time::Instant>,
+    pub paid_guard: Option<crate::paid_send::PaidGuard>,
 }
 
 impl AnthropicClient {
@@ -392,6 +395,8 @@ impl AnthropicClient {
             max_backoff: DEFAULT_MAX_BACKOFF,
             provider_label: None,
             redactor: None,
+            attempt_deadline: None,
+            paid_guard: None,
         }
     }
 
@@ -406,6 +411,8 @@ impl AnthropicClient {
             max_backoff: DEFAULT_MAX_BACKOFF,
             provider_label: None,
             redactor: None,
+            attempt_deadline: None,
+            paid_guard: None,
         }
     }
 
@@ -506,12 +513,15 @@ impl AnthropicClient {
             stream: false,
             ..request.clone()
         };
-        let response = self.send_with_retry(&request).await?;
+        let (response, hold) = self.send_with_retry(&request).await?;
         let request_id = request_id_from_headers(response.headers());
         let mut response = response
             .json::<MessageResponse>()
             .await
             .map_err(ApiError::from)?;
+        if let Some(hold) = hold {
+            hold.anthropic(&request.model, &response.model, &response.usage);
+        }
         if response.request_id.is_none() {
             response.request_id = request_id;
         }
@@ -522,7 +532,7 @@ impl AnthropicClient {
         &self,
         request: &MessageRequest,
     ) -> Result<MessageStream, ApiError> {
-        let response = self
+        let (response, hold) = self
             .send_with_retry(&request.clone().with_streaming())
             .await?;
         Ok(MessageStream {
@@ -531,6 +541,9 @@ impl AnthropicClient {
             parser: SseParser::new(),
             pending: VecDeque::new(),
             done: false,
+            hold,
+            requested_model: request.model.clone(),
+            start: None,
         })
     }
 
@@ -548,7 +561,7 @@ impl AnthropicClient {
             .send()
             .await
             .map_err(ApiError::from)?;
-        let response = expect_success(response, None).await?;
+        let response = expect_success(response, None, None).await?.0;
         response
             .json::<OAuthTokenSet>()
             .await
@@ -569,7 +582,7 @@ impl AnthropicClient {
             .send()
             .await
             .map_err(ApiError::from)?;
-        let response = expect_success(response, None).await?;
+        let response = expect_success(response, None, None).await?.0;
         response
             .json::<OAuthTokenSet>()
             .await
@@ -579,16 +592,28 @@ impl AnthropicClient {
     async fn send_with_retry(
         &self,
         request: &MessageRequest,
-    ) -> Result<reqwest::Response, ApiError> {
+    ) -> Result<(reqwest::Response, Option<crate::paid_send::Hold>), ApiError> {
+        // The deadline covers internal retries and their backoff, not the response body.
+        crate::error::bound_response_headers(
+            self.attempt_deadline,
+            self.send_with_retry_inner(request),
+        )
+        .await
+    }
+
+    async fn send_with_retry_inner(
+        &self,
+        request: &MessageRequest,
+    ) -> Result<(reqwest::Response, Option<crate::paid_send::Hold>), ApiError> {
         let mut attempts = 0;
         let mut last_error: Option<ApiError>;
 
         loop {
             attempts += 1;
             match self.send_raw_request(request).await {
-                Ok(response) => {
-                    match expect_success(response, self.provider_label.as_deref()).await {
-                        Ok(response) => return Ok(response),
+                Ok((response, hold)) => {
+                    match expect_success(response, self.provider_label.as_deref(), hold).await {
+                        Ok(result) => return Ok(result),
                         // chela#882: rate-limited responses are returned at once,
                         // carrying `retry_after` for the layer above —
                         // `fallback.rs::try_active`, the ONE layer that will own
@@ -626,11 +651,21 @@ impl AnthropicClient {
     async fn send_raw_request(
         &self,
         request: &MessageRequest,
-    ) -> Result<reqwest::Response, ApiError> {
-        self.build_raw_request(request)?
-            .send()
-            .await
-            .map_err(ApiError::from)
+    ) -> Result<(reqwest::Response, Option<crate::paid_send::Hold>), ApiError> {
+        let builder = self.build_raw_request(request)?;
+        let Some(guard) = &self.paid_guard else {
+            return Ok((builder.send().await?, None));
+        };
+        let wire = builder.build()?;
+        let bytes = wire
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .ok_or_else(|| guard.refusal(chela_context::paid_budget::BudgetError::InvalidAmount))?;
+        let hold = guard.reserve(&request.model, bytes.len(), request.max_tokens)?;
+        match crate::paid_send::http().execute(wire).await {
+            Ok(response) => Ok((response, Some(hold))),
+            Err(error) => Err(hold.transport_error(error)),
+        }
     }
 
     /// Headers + body for one `/v1/messages` call. Both `send_message` and `stream_message`
@@ -835,25 +870,29 @@ fn read_auth_token() -> Option<String> {
 ///
 /// # Errors
 /// [`ApiError::InvalidBaseUrl`] when the variable is set and fails any of those checks.
-/// The error names the failed check and never echoes the value.
+/// The error names `ANTHROPIC_BASE_URL` and the failed check, and never echoes the value.
 pub fn read_base_url() -> Result<String, ApiError> {
     let raw = match std::env::var("ANTHROPIC_BASE_URL") {
         Ok(value) => value,
         Err(std::env::VarError::NotPresent) => return Ok(DEFAULT_BASE_URL.to_string()),
         // The payload holds the raw value; discard it rather than carry it into an error.
         Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(ApiError::InvalidBaseUrl(BaseUrlProblem::Unparseable))
+            return Err(ApiError::InvalidBaseUrl(
+                "ANTHROPIC_BASE_URL",
+                BaseUrlProblem::Unparseable,
+            ));
         }
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(DEFAULT_BASE_URL.to_string());
     }
-    validate_base_url(trimmed).map_err(ApiError::InvalidBaseUrl)?;
+    validate_base_url(trimmed)
+        .map_err(|problem| ApiError::InvalidBaseUrl("ANTHROPIC_BASE_URL", problem))?;
     Ok(trimmed.to_string())
 }
 
-fn validate_base_url(value: &str) -> Result<(), BaseUrlProblem> {
+pub(crate) fn validate_base_url(value: &str) -> Result<(), BaseUrlProblem> {
     let parsed = Url::parse(value).map_err(|_| BaseUrlProblem::Unparseable)?;
 
     // Checked before anything else: a rejection for some other reason would still have to
@@ -895,9 +934,34 @@ pub struct MessageStream {
     parser: SseParser,
     pending: VecDeque<StreamEvent>,
     done: bool,
+    hold: Option<crate::paid_send::Hold>,
+    requested_model: String,
+    start: Option<crate::types::MessageStartEvent>,
 }
 
 impl MessageStream {
+    fn account(&mut self, event: &StreamEvent) {
+        match event {
+            StreamEvent::MessageStart(start) if self.hold.is_some() => {
+                self.start = Some(start.clone())
+            }
+            StreamEvent::MessageDelta(delta) => {
+                if let (Some(hold), Some(start)) = (self.hold.take(), self.start.take()) {
+                    let mut usage = delta.usage.clone();
+                    let initial = start.message.usage;
+                    usage.input_tokens = usage.input_tokens.max(initial.input_tokens);
+                    usage.cache_creation_input_tokens = usage
+                        .cache_creation_input_tokens
+                        .max(initial.cache_creation_input_tokens);
+                    usage.cache_read_input_tokens = usage
+                        .cache_read_input_tokens
+                        .max(initial.cache_read_input_tokens);
+                    hold.anthropic(&self.requested_model, &start.message.model, &usage);
+                }
+            }
+            _ => {}
+        }
+    }
     #[must_use]
     pub fn request_id(&self) -> Option<&str> {
         self.request_id.as_deref()
@@ -912,6 +976,7 @@ impl MessageStream {
                         message: err.error.message.clone(),
                     });
                 }
+                self.account(&event);
                 return Ok(Some(event));
             }
 
@@ -919,6 +984,7 @@ impl MessageStream {
                 let remaining = self.parser.finish()?;
                 self.pending.extend(remaining);
                 if let Some(event) = self.pending.pop_front() {
+                    self.account(&event);
                     return Ok(Some(event));
                 }
                 return Ok(None);
@@ -939,16 +1005,17 @@ impl MessageStream {
 async fn expect_success(
     response: reqwest::Response,
     provider_label: Option<&str>,
-) -> Result<reqwest::Response, ApiError> {
+    hold: Option<crate::paid_send::Hold>,
+) -> Result<(reqwest::Response, Option<crate::paid_send::Hold>), ApiError> {
     let status = response.status();
     if status.is_success() {
-        return Ok(response);
+        return Ok((response, hold));
     }
 
     // chela#882: headers must be read before `.text()` consumes `response`.
     let retry_after = crate::error::retry_after_from_headers(response.headers());
     // chela#901: a decode failure is surfaced, never an empty body.
-    let body = crate::error::read_error_body(response).await;
+    let body = crate::error::read_error_body_with_hold(response, hold).await;
     let parsed_error = serde_json::from_str::<AnthropicErrorEnvelope>(&body).ok();
     let retryable = is_retryable_status(status);
     let code = crate::error::parse_error_code(&body);
@@ -1177,6 +1244,48 @@ mod tests {
             elapsed < std::time::Duration::from_secs(5),
             "the request was not bounded: {elapsed:?}"
         );
+        drop(stall);
+    }
+
+    /// chela#1239: no headers ends at the attempt deadline. A thread plus timeout, so a miss fails.
+    #[test]
+    fn attempt_deadline_returns_before_read_timeout_when_headers_never_arrive() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let stall = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 1024];
+                let _ = stream.read(&mut buffer);
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            let mut client = super::AnthropicClient::new("test-key")
+                .with_base_url(format!("http://127.0.0.1:{port}"));
+            client.attempt_deadline = Some(Instant::now() + Duration::from_millis(300));
+            let started = Instant::now();
+            let result = runtime.block_on(client.stream_message(&minimal_request()));
+            let _ = tx.send((
+                result.map(|_| ()).map_err(|error| error.to_string()),
+                started.elapsed(),
+            ));
+        });
+        let (result, elapsed) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("attempt deadline did not fire");
+        let message = result.expect_err("silent accept must time out");
+        assert!(
+            message.contains("no response headers before the attempt deadline"),
+            "{message}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         drop(stall);
     }
 
@@ -1920,6 +2029,178 @@ mod tests {
     }
 
     #[test]
+    fn paid_wire_retry_refund_and_incomplete_stream() {
+        use crate::{ApiError, StreamEvent};
+        use chela_context::paid_budget::{estimate_micros, BudgetError, BudgetLedger, SendGuard};
+        use std::io::{BufRead, BufReader};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = temp_config_home();
+        std::fs::create_dir(&dir).unwrap();
+        let request = MessageRequest {
+            tools: Some(vec![crate::types::ToolDefinition {
+                name: "fixture".into(),
+                description: None,
+                input_schema: serde_json::json!({"description": "x".repeat(8192)}),
+            }]),
+            ..minimal_request().with_streaming()
+        };
+        let body = serde_json::to_vec(&request).unwrap();
+        let cap = estimate_micros(
+            &request.model,
+            None,
+            body.len() as u32 + 256,
+            request.max_tokens,
+        )
+        .unwrap();
+        let start = r#"data: {"type":"message_start","message":{"id":"fixture","type":"message","role":"assistant","model":"claude-sonnet-5","content":[],"usage":{"input_tokens":4096,"output_tokens":1}}}"#;
+        const BILLING: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+        for (status, payload, refunded) in [
+            ("502 Bad Gateway", "{}", false),
+            ("401 Unauthorized", "{}", true),
+            ("400 Bad Request", BILLING, true),
+            ("402 Payment Required", BILLING, true),
+            ("402 Payment Required", "{}", false),
+            ("200 OK", start, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let probe = listener.try_clone().unwrap();
+            let mut client = AnthropicClient::new("fixture")
+                .with_base_url(format!("http://{}", listener.local_addr().unwrap()))
+                .with_retry_policy(2, Duration::ZERO, Duration::ZERO);
+            let ledger = std::sync::Arc::new(BudgetLedger::new(
+                dir.join(format!("{}-{refunded}", &status[..3])),
+                cap,
+            ));
+            client.paid_guard = Some(crate::paid_send::PaidGuard::new(ledger.clone()));
+            client.attempt_deadline = Some(std::time::Instant::now() + Duration::from_secs(3));
+            let body = body.clone();
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let mut wire = vec![0; body.len()];
+                reader.read_exact(&mut wire).unwrap();
+                assert_eq!(wire, body);
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}\n\n", payload.len() + 2).unwrap();
+            });
+            let result: Result<(), ApiError> = runtime.block_on(async {
+                let mut stream = client.stream_message(&request).await?;
+                assert!(matches!(
+                    stream.next_event().await?,
+                    Some(StreamEvent::MessageStart(_))
+                ));
+                assert!(stream.next_event().await?.is_none());
+                Ok(())
+            });
+            match status.as_bytes()[0] {
+                b'2' => result.unwrap(),
+                b'4' if status.starts_with("401") => assert!(result.unwrap_err().is_auth_failure()),
+                b'4' => assert_eq!(
+                    result.unwrap_err().is_credits_exhausted(),
+                    payload == BILLING
+                ),
+                _ => assert!(matches!(
+                    result,
+                    Err(crate::ApiError::PaidBudget(BudgetError::Exhausted, _))
+                )),
+            }
+            server.join().unwrap();
+            probe.set_nonblocking(true).unwrap();
+            assert!(matches!(probe.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+            if refunded {
+                // The full cap is available again: spent and outstanding holds are both zero.
+                let _reservation = ledger.reserve(cap).unwrap();
+            } else {
+                assert!(matches!(ledger.reserve(1), Err(BudgetError::Exhausted)));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn anthropic_stream_settles_to_actual_cost() {
+        use crate::StreamEvent;
+        use chela_context::paid_budget::{actual_micros, estimate_micros, BudgetLedger, SendGuard};
+        use chela_context::{call_cost_usd, TokenUsage};
+        use std::io::{BufRead, BufReader};
+
+        let request = minimal_request().with_streaming();
+        let body = serde_json::to_vec(&request).unwrap();
+        let cap = estimate_micros(
+            &request.model,
+            None,
+            body.len() as u32 + 256,
+            request.max_tokens,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = AnthropicClient::new("fixture")
+            .with_base_url(format!("http://{}", listener.local_addr().unwrap()));
+        client.attempt_deadline = Some(std::time::Instant::now() + Duration::from_secs(3));
+        let dir = temp_config_home();
+        std::fs::create_dir(&dir).unwrap();
+        let ledger = std::sync::Arc::new(BudgetLedger::new(dir.join("budget.db"), cap));
+        client.paid_guard = Some(crate::paid_send::PaidGuard::new(ledger.clone()));
+        let payload = concat!(
+            "data: ",
+            r#"{"type":"message_start","message":{"id":"fixture","type":"message","role":"assistant","model":"claude-sonnet-5","content":[],"usage":{"input_tokens":2,"output_tokens":1}}}"#,
+            "\n\n",
+            "data: ",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"output_tokens":3}}"#,
+            "\n\n",
+            "data: ",
+            r#"{"type":"message_stop"}"#,
+            "\n\n",
+        );
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() != 0 && line != "\r\n" {
+                line.clear();
+            }
+            let mut wire = vec![0; body.len()];
+            reader.read_exact(&mut wire).unwrap();
+            assert_eq!(wire, body);
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+            .unwrap();
+        });
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut stream = client.stream_message(&request).await.unwrap();
+            assert!(matches!(
+                stream.next_event().await.unwrap(),
+                Some(StreamEvent::MessageStart(_))
+            ));
+            assert!(matches!(
+                stream.next_event().await.unwrap(),
+                Some(StreamEvent::MessageDelta(_))
+            ));
+            assert!(matches!(
+                stream.next_event().await.unwrap(),
+                Some(StreamEvent::MessageStop(_))
+            ));
+        });
+        server.join().unwrap();
+        let usage = TokenUsage {
+            input_tokens: 2,
+            output_tokens: 3,
+            ..TokenUsage::default()
+        };
+        let actual = actual_micros(call_cost_usd(usage, &request.model, None).unwrap().0).unwrap();
+        assert!(actual < cap);
+        let headroom = ledger.reserve(cap - actual);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(headroom.unwrap().notice().used, i128::from(cap));
+    }
+
+    #[test]
     fn message_request_stream_helper_sets_stream_true() {
         let request = MessageRequest {
             model: "claude-opus-4-6".to_string(),
@@ -2368,7 +2649,7 @@ mod tests {
     fn rejecting_a_url_with_userinfo_never_echoes_it() {
         let error = super::validate_base_url("https://alice:hunter2@api.anthropic.com")
             .expect_err("must be rejected");
-        let error = super::ApiError::InvalidBaseUrl(error);
+        let error = super::ApiError::InvalidBaseUrl("ANTHROPIC_BASE_URL", error);
 
         for rendered in [format!("{error}"), format!("{error:?}")] {
             assert!(!rendered.contains("hunter2"), "password leaked: {rendered}");
@@ -2413,8 +2694,11 @@ mod tests {
             std::env::set_var("ANTHROPIC_BASE_URL", hostile);
             let result = super::read_base_url();
             assert!(
-                matches!(result, Err(super::ApiError::InvalidBaseUrl(_))),
-                "{hostile} must be refused, not silently replaced with the default — got {result:?}"
+                matches!(
+                    result,
+                    Err(super::ApiError::InvalidBaseUrl("ANTHROPIC_BASE_URL", _))
+                ),
+                "a set hostile base URL must be refused, not replaced with the default — got {result:?}"
             );
         }
 

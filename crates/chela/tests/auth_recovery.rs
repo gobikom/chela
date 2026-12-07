@@ -77,6 +77,8 @@ impl Sandbox {
             .env("CHELA_MODEL", "claude-opus-5")
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")
             .env("ANTHROPIC_BASE_URL", base_url)
+            .env("OPENAI_API_KEY", "fixture-token")
+            .env("OPENAI_BASE_URL", base_url)
             .env("CHELA_AUTH_BACKOFF_SECS", backoff)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -100,7 +102,7 @@ impl Drop for Sandbox {
 }
 
 /// Drain one HTTP request (headers + Content-Length body).
-fn read_request(stream: &mut TcpStream) -> Option<()> {
+fn read_request(stream: &mut TcpStream) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -126,12 +128,23 @@ fn read_request(stream: &mut TcpStream) -> Option<()> {
         }
         buf.extend_from_slice(&chunk[..n]);
     }
-    Some(())
+    Some(buf.get(header_end..header_end + len)?.to_vec())
 }
 
 /// Loopback Anthropic mock: the first `fail_first` requests get HTTP 401, the rest a text
 /// reply. Returns the base URL and the shared request counter.
 fn mock_provider(fail_first: usize) -> (String, Arc<AtomicUsize>) {
+    let (url, requests, _) = mock_provider_error(0, fail_first, "401 Unauthorized", UNAUTHORIZED);
+    (url, requests)
+}
+
+fn mock_provider_error(
+    seed_count: usize,
+    fail_first: usize,
+    status: &'static str,
+    body: &'static str,
+) -> (String, Arc<AtomicUsize>, std::sync::mpsc::Receiver<Vec<u8>>) {
+    let (bodies, received) = std::sync::mpsc::channel();
     let count = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&count);
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
@@ -140,27 +153,34 @@ fn mock_provider(fail_first: usize) -> (String, Arc<AtomicUsize>) {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let seen = Arc::clone(&seen);
+            let bodies = bodies.clone();
             std::thread::spawn(move || {
-                if read_request(&mut stream).is_none() {
+                let Some(request) = read_request(&mut stream) else {
                     return;
-                }
+                };
+                let _ = bodies.send(request);
                 let n = seen.fetch_add(1, Ordering::SeqCst);
-                let _ = if n < fail_first {
+                let _ = if n >= seed_count && n - seed_count < fail_first {
                     write!(
                         stream,
-                        "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{UNAUTHORIZED}",
-                        UNAUTHORIZED.len()
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
                     )
                 } else {
+                    let reply = if n < seed_count {
+                        TASK_GOAL_SSE
+                    } else {
+                        TEXT_SSE
+                    };
                     write!(
                         stream,
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{TEXT_SSE}"
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
                     )
                 };
             });
         }
     });
-    (url, count)
+    (url, count, received)
 }
 
 /// NDJSON events from stdout, parsed; non-JSON lines are ignored.
@@ -177,6 +197,328 @@ fn of_type<'a>(events: &'a [serde_json::Value], kind: &str) -> Vec<&'a serde_jso
 
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn paid_budget_shadow_warns_and_reports_usage_without_read_side_effects() {
+    let sandbox = Sandbox::new("paid-budget-shadow");
+    let status = || sandbox.run("", &["usage", "budget"], "");
+    let off = status();
+    assert!(off.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&off.stdout).trim(),
+        "paid budget: off (paid_budget_usd_per_period unset)"
+    );
+    let dir = sandbox.0.join("home/.chela");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ledger = dir.join("budget.db");
+    std::fs::write(dir.join("config.toml"), "[paid_budget]\npaid_budget_usd_per_period = 0.000001\npaid_budget_warn_percent = [50]\npaid_budget_mode = 'warn'\n").unwrap();
+    let missing = status();
+    assert!(missing.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&missing.stdout).trim(),
+        "no paid budget ledger yet"
+    );
+    assert!(!ledger.exists());
+
+    let (url, requests) = mock_provider(0);
+    for threshold_count in [1, 0] {
+        let out = sandbox.run(&url, &["-p", "hi", "--output-format", "stream-json"], "");
+        assert!(out.status.success(), "{}", stderr(&out));
+        let evs = events(&out);
+        for (code, text, count) in [
+            (
+                "paid_budget_threshold",
+                "paid budget 50% used",
+                threshold_count,
+            ),
+            (
+                "paid_budget_shadow",
+                "paid budget would refuse this call",
+                1,
+            ),
+        ] {
+            assert_eq!(stderr(&out).matches(text).count(), count);
+            assert_eq!(
+                evs.iter()
+                    .filter(|e| e["code"] == code && e["fatal"] == false)
+                    .count(),
+                count
+            );
+        }
+        let shadow = evs
+            .iter()
+            .find(|e| e["code"] == "paid_budget_shadow")
+            .unwrap();
+        let message = shadow["message"].as_str().unwrap();
+        for detail in [
+            "shadow mode: $",
+            "of $0.000001",
+            "period ",
+            "call estimate $",
+        ] {
+            assert!(message.contains(detail), "{message}");
+        }
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    let snapshot = status();
+    assert!(snapshot.status.success());
+    let view = String::from_utf8_lossy(&snapshot.stdout);
+    assert!(view.contains("cap: $0.000001\n"), "{view}");
+    assert!(view.contains("remaining: $0.000000\n"), "{view}");
+    assert!(view.contains("warnings_emitted: [50]"), "{view}");
+    std::fs::write(&ledger, "private fixture contents").unwrap();
+    let corrupt = status();
+    assert_eq!(corrupt.status.code(), Some(1));
+    assert!(stderr(&corrupt).contains(&ledger.display().to_string()));
+    assert!(stderr(&corrupt).contains("ledger corrupt (NotADatabase)"));
+    assert!(!stderr(&corrupt).contains("private fixture contents"));
+}
+
+#[test]
+fn paid_budget_loaded_at_cli_startup_guards_paid_but_not_bearer_requests() {
+    for (model, credential, corrupt, expected) in [
+        (
+            "claude-opus-5",
+            "ANTHROPIC_API_KEY",
+            false,
+            Some("paid_budget_exhausted"),
+        ),
+        (
+            "gpt-5.5",
+            "OPENAI_API_KEY",
+            false,
+            Some("paid_budget_exhausted"),
+        ),
+        (
+            "claude-opus-5",
+            "ANTHROPIC_API_KEY",
+            true,
+            Some("paid_budget_unavailable"),
+        ),
+        ("claude-opus-5", "ANTHROPIC_AUTH_TOKEN", false, None),
+    ] {
+        let sandbox = Sandbox::new("paid-budget-wiring");
+        let dir = sandbox.0.join("home/.chela");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[paid_budget]\npaid_budget_usd_per_period = 0.000001\n",
+        )
+        .unwrap();
+        if corrupt {
+            std::fs::write(dir.join("budget.db"), "not a database").unwrap();
+        }
+        let (url, requests) = mock_provider(0);
+        let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args([
+                "-p",
+                "hi",
+                "--output-format",
+                "stream-json",
+                "--model",
+                model,
+            ])
+            .current_dir(sandbox.0.join("cwd"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", sandbox.0.join("home"))
+            .env("CHELA_HOME", sandbox.0.join("chela-home"))
+            .env("TMPDIR", sandbox.0.join("tmp"))
+            .env(credential, "fixture-token")
+            .env("ANTHROPIC_BASE_URL", &url)
+            .env("OPENAI_BASE_URL", &url)
+            .output()
+            .unwrap();
+        let evs = events(&out);
+        if let Some(code) = expected {
+            assert!(!out.status.success(), "{model}/{credential}: {evs:?}");
+            assert!(
+                of_type(&evs, "error").iter().any(|e| e["code"] == code),
+                "{model}/{credential}: {evs:?}; {}",
+                stderr(&out)
+            );
+            if corrupt {
+                assert!(
+                    String::from_utf8_lossy(&out.stdout).contains("ledger corrupt"),
+                    "{evs:?}"
+                );
+            }
+            assert_eq!(requests.load(Ordering::SeqCst), 0, "{model}/{credential}");
+        } else {
+            assert!(out.status.success(), "{evs:?}; {}", stderr(&out));
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert!(!dir.join("budget.db").exists());
+        }
+    }
+}
+
+const CREDITS_EXHAUSTED: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+
+fn assert_one_shot_credits_exhausted(model: &str, provider: &str) {
+    let sandbox = Sandbox::new(model);
+    // --result refuses a parent others can write to; a umask may leave the sandbox group-writable.
+    let result_dir = sandbox.0.join("result");
+    std::fs::create_dir_all(&result_dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &result_dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let result_path = result_dir.join("result.json");
+    let (url, requests, _) =
+        mock_provider_error(0, usize::MAX, "400 Bad Request", CREDITS_EXHAUSTED);
+    let out = sandbox.run(
+        &url,
+        &[
+            "-p",
+            "hi",
+            "--output-format",
+            "stream-json",
+            "--model",
+            model,
+            "--result",
+            result_path.to_str().unwrap(),
+        ],
+        "",
+    );
+    let result: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(result_path).unwrap()).unwrap();
+    assert_eq!(result["exit_reason"], "credits_exhausted");
+    let evs = events(&out);
+    assert_eq!(requests.load(Ordering::SeqCst), 1, "{evs:?}");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let fatal: Vec<_> = of_type(&evs, "error")
+        .into_iter()
+        .filter(|e| e["fatal"] == true)
+        .collect();
+    assert_eq!(fatal.len(), 1, "{evs:?}");
+    assert_eq!(fatal[0]["code"], "credits_exhausted");
+    assert_eq!(
+        of_type(&evs, "error")
+            .iter()
+            .filter(|e| e["code"] == "credits_exhausted")
+            .count(),
+        1
+    );
+    let message = fatal[0]["message"].as_str().unwrap();
+    for part in [
+        &format!("{provider}/{model}"),
+        "Nothing was retried.",
+        "Top up or re-enable billing",
+        "/retry",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(of_type(&evs, "turn_retry").is_empty());
+}
+
+#[test]
+fn anthropic_credits_exhausted_stops_with_one_fatal_error() {
+    assert_one_shot_credits_exhausted("claude-opus-5", "anthropic");
+}
+
+#[test]
+fn openai_credits_exhausted_stops_with_one_fatal_error() {
+    assert_one_shot_credits_exhausted("gpt-5.5", "openai");
+}
+
+#[test]
+fn interactive_credits_exhausted_returns_to_prompt_and_allows_manual_retry() {
+    let sandbox = Sandbox::new("credits-repl");
+    let (url, requests, bodies) = mock_provider_error(0, 1, "400 Bad Request", CREDITS_EXHAUSTED);
+    let out = sandbox.run(
+        &url,
+        &["--interactive", "--output-format", "stream-json"],
+        "hi\n/retry\n",
+    );
+    let evs = events(&out);
+    assert!(out.status.success(), "{evs:?}; {}", stderr(&out));
+    let errors: Vec<_> = of_type(&evs, "error")
+        .into_iter()
+        .filter(|e| e["code"] == "credits_exhausted")
+        .collect();
+    assert_eq!(errors.len(), 1, "{evs:?}");
+    assert_eq!(errors[0]["fatal"], false);
+    assert!(errors[0]["message"].as_str().unwrap().contains("/retry"));
+    let _ = bodies.try_recv().expect("first request body");
+    let second: serde_json::Value =
+        serde_json::from_slice(&bodies.try_recv().expect("retry request body")).unwrap();
+    assert!(
+        second["messages"].to_string().contains("\"hi\""),
+        "{second}"
+    );
+    assert!(of_type(&evs, "turn_retry").is_empty(), "{evs:?}");
+    assert_eq!(of_type(&evs, "turn_end").len(), 2, "{evs:?}");
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+}
+
+const TASK_GOAL_SSE: &str = concat!(
+    "event: message_start\n",
+    r#"data: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[],"model":"mock","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":9,"output_tokens":1}}}"#,
+    "\n\nevent: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_goal","name":"set_task_goal","input":{}}}"#,
+    "\n\nevent: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"goal\":\"hi\",\"acceptance_criteria\":[{\"id\":\"ac1\",\"description\":\"original pending criterion\"}]}"}}"#,
+    "\n\nevent: content_block_stop\n",
+    r#"data: {"type":"content_block_stop","index":0}"#,
+    "\n\nevent: message_delta\n",
+    r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":9,"output_tokens":1}}"#,
+    "\n\nevent: message_stop\n",
+    r#"data: {"type":"message_stop"}"#,
+    "\n\n",
+);
+
+#[test]
+fn interactive_credit_retry_restores_saved_goal_and_pending_criteria() {
+    let sandbox = Sandbox::new("credits-saved-repl");
+    let (url, requests, bodies) = mock_provider_error(1, 1, "400 Bad Request", CREDITS_EXHAUSTED);
+    let out = sandbox.run(
+        &url,
+        &["--interactive", "--output-format", "stream-json"],
+        "hi\n/retry\n",
+    );
+    let evs = events(&out);
+    assert!(out.status.success(), "{evs:?}; {}", stderr(&out));
+    assert_eq!(requests.load(Ordering::SeqCst), 3, "{evs:?}");
+    assert_eq!(
+        of_type(&evs, "error")
+            .iter()
+            .filter(|event| event["code"] == "credits_exhausted")
+            .count(),
+        1
+    );
+    let body = bodies.try_iter().nth(2).expect("explicit retry body");
+    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let messages = request["messages"].to_string();
+    assert!(messages.contains("Goal: hi"), "{messages}");
+    assert!(
+        messages.contains("original pending criterion"),
+        "{messages}"
+    );
+}
+
+#[test]
+fn interactive_credit_retry_prefers_first_turn_prompt_over_older_failed_task() {
+    let sandbox = Sandbox::new("credits-retry-priority");
+    let (url, requests, bodies) = mock_provider_error(1, 2, "400 Bad Request", CREDITS_EXHAUSTED);
+    let out = sandbox.run(
+        &url,
+        &["--interactive", "--output-format", "stream-json"],
+        "older task\nnew blocked prompt\n/retry\n",
+    );
+    let evs = events(&out);
+    assert!(out.status.success(), "{evs:?}; {}", stderr(&out));
+    assert_eq!(requests.load(Ordering::SeqCst), 4, "{evs:?}");
+    let body = bodies.try_iter().nth(3).expect("explicit retry body");
+    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let messages = request["messages"].to_string();
+    assert!(messages.contains("new blocked prompt"), "{messages}");
+    assert!(
+        !messages.contains("[RETRY] Resume previous task"),
+        "{messages}"
+    );
 }
 
 #[test]

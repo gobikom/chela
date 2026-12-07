@@ -28,7 +28,7 @@
 //!
 //! Classification matches the strings chela's own providers render —
 //! `{provider} returned 502 …` (`ApiError::Api`, where `{provider}` is
-//! `"anthropic"`, `"zai"`, `"codex"`, `"openai"`, or `"api"` for unlabeled
+//! `"anthropic"`, `"zai"`, `"codex"`, `"grok"`, `"openai"`, or `"api"` for unlabeled
 //! errors — chela#486), `http error: error sending request …` (reqwest
 //! transport, the 2026-08-16 ZAI incident) — plus explicit `status:`/`http`
 //! contexts. Bare numbers never match (R4: a body containing "502" is not a
@@ -72,6 +72,13 @@ use crate::provider::ProviderKind;
 
 /// chela#1014: provider/credential error text is off-process — fold it onto one
 /// control- and bidi-free line before it reaches stderr.
+fn push_note(notes: &Option<Arc<Mutex<Vec<String>>>>, line: String) {
+    if let Some(notes) = notes {
+        notes.lock().expect("notes").push(line.clone());
+    }
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 fn one_line(text: &impl std::fmt::Display) -> String {
     let line = chela_transport::scrub::scrub_one_line(&text.to_string());
     // Review item 2: an all-control text must not print as an empty `()` diagnostic.
@@ -95,10 +102,10 @@ pub const DEFAULT_RATE_LIMIT_MAX_RETRIES: u32 = 6;
 pub const DEFAULT_RATE_LIMIT_BACKOFF_MIN_SECS: u64 = 15;
 pub const DEFAULT_RATE_LIMIT_BACKOFF_MAX_SECS: u64 = 60;
 pub const DEFAULT_RETRY_AFTER_MAX_SECS: u64 = 120;
-/// agent-devops#1476 F3: wait budget of ONE `stream()` call: backoff and `Retry-After` sleeps
-/// plus the time of attempts that failed. Time spent on a stream that succeeds is not counted.
-/// 3 kernel attempts x (100 + the largest provider `READ_TIMEOUT`, 60 s) + kernel backoff stays
-/// under the 600 s pool deadline.
+/// agent-devops#1476 F3 / chela#1239: budget of ONE `stream()` from the first attempt. It
+/// covers backoff, `Retry-After`, permit waits, reloads, and failed attempts. Headers must
+/// arrive by the deadline, so a hung connect cannot extend the call. A stream that returns
+/// headers is never cut, and its time is not counted.
 pub const DEFAULT_PROVIDER_CALL_BUDGET_SECS: u64 = 100;
 /// chela#882 Design item 4 — default in-process cap on requests in flight at
 /// once per [`ApiClient::concurrency_key`]. PR-C promotes this to the
@@ -143,7 +150,17 @@ impl ConcurrencyRegistry {
     /// one until the returned guard drops. `max == 0` is treated as 1 — a
     /// cap of zero would deadlock every caller forever, which a concurrency
     /// LIMIT should never do.
-    fn acquire(&self, key: &str, max: u32) -> ConcurrencyPermit {
+    ///
+    /// `deadline` bounds the wait. `None` waits without a bound, as before.
+    /// [`std::sync::Condvar::wait_timeout`] takes a real [`std::time::Duration`],
+    /// so the caller converts the injected clock's remaining budget into that
+    /// instant. A timeout holds no permit.
+    fn acquire(
+        &self,
+        key: &str,
+        max: u32,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<ConcurrencyPermit, PermitWaitExpired> {
         let max = max.max(1);
         let pair = {
             let mut slots = self.slots.lock().expect("concurrency registry lock");
@@ -157,11 +174,28 @@ impl ConcurrencyRegistry {
             let (lock, cvar) = &*pair;
             let mut count = lock.lock().expect("concurrency slot lock");
             while *count >= max {
-                count = cvar.wait(count).expect("concurrency slot wait");
+                match deadline {
+                    None => count = cvar.wait(count).expect("concurrency slot wait"),
+                    Some(deadline) => {
+                        let left = deadline.saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            return Err(PermitWaitExpired);
+                        }
+                        let (guard, status) = cvar
+                            .wait_timeout(count, left)
+                            .expect("concurrency slot wait");
+                        count = guard;
+                        // A spurious wakeup, or a timeout that raced a release, loops.
+                        // The next pass recomputes what is left of `deadline`.
+                        if status.timed_out() && *count >= max {
+                            return Err(PermitWaitExpired);
+                        }
+                    }
+                }
             }
             *count += 1;
         }
-        ConcurrencyPermit { pair }
+        Ok(ConcurrencyPermit { pair })
     }
 
     /// Permits currently held for `key` (0 if never acquired). Lets a test
@@ -174,6 +208,10 @@ impl ConcurrencyRegistry {
             .map_or(0, |pair| *pair.0.lock().expect("concurrency slot lock"))
     }
 }
+
+/// The permit wait reached its deadline with the permit still held.
+#[derive(Debug)]
+struct PermitWaitExpired;
 
 /// RAII permit: dropping it frees the slot and wakes one waiter. Acquired
 /// immediately before a client's `stream()` call and dropped immediately
@@ -318,6 +356,7 @@ pub struct FallbackApiClient {
     /// chela#627 review F1: same pattern for delegation, so a bridge-mode
     /// `ping_reply` still credits the callback AC (chela#346).
     current_delegation: Option<chela_context::DelegationInfo>,
+    paid_budget: Option<Arc<chela_context::paid_budget::TaskGuard>>,
     /// chela#397: mirrors the kernel's budget snapshot so BudgetPolicy fires
     /// in bridge mode even when wrapped by FallbackApiClient.
     current_budget_spent: u64,
@@ -334,9 +373,19 @@ pub struct FallbackApiClient {
     provider_concurrency: u32,
     provider_call_budget_secs: u64,
     clock: Box<dyn Clock>,
+    /// Test capture of the stderr notes this call prints. `None` in production.
+    notes: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl FallbackApiClient {
+    pub fn with_paid_budget(
+        mut self,
+        guard: Option<Arc<chela_context::paid_budget::TaskGuard>>,
+    ) -> Self {
+        self.paid_budget = guard;
+        self
+    }
+
     /// Start with the primary model as a single-model group.
     pub fn new(provider_name: String, client: Box<dyn ApiClient>, model_name: String) -> Self {
         Self {
@@ -353,6 +402,7 @@ impl FallbackApiClient {
             current_task_state: None,
             current_delegation: None,
             current_budget_spent: 0,
+            paid_budget: None,
             rate_limit_max_retries: DEFAULT_RATE_LIMIT_MAX_RETRIES,
             rate_limit_backoff_min_secs: DEFAULT_RATE_LIMIT_BACKOFF_MIN_SECS,
             rate_limit_backoff_max_secs: DEFAULT_RATE_LIMIT_BACKOFF_MAX_SECS,
@@ -362,6 +412,7 @@ impl FallbackApiClient {
             provider_concurrency: DEFAULT_PROVIDER_CONCURRENCY,
             provider_call_budget_secs: DEFAULT_PROVIDER_CALL_BUDGET_SECS,
             clock: Box::new(RealClock),
+            notes: None,
         }
     }
 
@@ -433,23 +484,28 @@ impl FallbackApiClient {
         }
     }
 
-    /// chela#544: reload every ChatGPT/Codex candidate once at startup, so an
-    /// expired file-based token is refreshed (or warned about) at launch, not
-    /// on the first mid-session hop. Never fatal — warnings only.
+    /// chela#544: reload every file-based subscription candidate once at startup, so an
+    /// expired token is refreshed (or warned about) at launch, not on the first
+    /// mid-session hop. Never fatal — warnings only.
     ///
-    /// Only Codex is warmed. Env-resolved and OAuth clients were resolved at
-    /// build time, and an Anthropic reload is env-only: under `--auth
-    /// subscription` it would swap the stored OAuth token for an env key (or
-    /// warn on every launch). Does not call the aggregate `reload_credentials`.
+    /// Codex and Grok are warmed, each on its own profile. Env-resolved and OAuth
+    /// clients were resolved at build time, and an Anthropic reload is env-only:
+    /// under `--auth subscription` it would swap the stored OAuth token for an env
+    /// key (or warn on every launch). Does not call the aggregate `reload_credentials`.
     pub fn warm_up_credentials(&mut self) {
-        // Every Codex candidate resolves the same profile, so after the first
-        // failure the rest would repeat the same (possibly slow) refresh: skip
-        // them and say so once.
+        self.warm_file_auth(ProviderKind::ChatGptCodex, "ChatGPT/Codex");
+        self.warm_file_auth(ProviderKind::Grok, "Grok");
+    }
+
+    /// Every candidate of `kind` resolves the same profile, so after the first
+    /// failure the rest would repeat the same (possibly slow) refresh: skip them
+    /// and say so once. A failure of one kind does not skip the other.
+    fn warm_file_auth(&mut self, kind: ProviderKind, label: &str) {
         let mut skipped = 0_usize;
         let mut failed = false;
         for group in &mut self.groups {
             for model in &mut group.models {
-                if ProviderKind::detect(&model.model_name) != ProviderKind::ChatGptCodex {
+                if ProviderKind::detect(&model.model_name) != kind {
                     continue;
                 }
                 if failed {
@@ -470,7 +526,7 @@ impl FallbackApiClient {
         if skipped > 0 {
             let _ = writeln!(
                 std::io::stderr(),
-                "[chela] WARNING: skipping credential warmup for {skipped} more ChatGPT/Codex candidate(s) after the first failure"
+                "[chela] WARNING: skipping credential warmup for {skipped} more {label} candidate(s) after the first failure"
             );
         }
     }
@@ -622,7 +678,20 @@ impl FallbackApiClient {
         request: &ApiRequest,
         sink: &mut dyn LiveSink,
     ) -> Result<StreamOutcome, RuntimeError> {
+        let outcome = self.try_active_inner(request, sink);
+        let client = &mut self.groups[self.active_group].models[self.active_model].client;
+        client.set_attempt_deadline(None);
+        client.set_send_guard(None);
+        outcome
+    }
+
+    fn try_active_inner(
+        &mut self,
+        request: &ApiRequest,
+        sink: &mut dyn LiveSink,
+    ) -> Result<StreamOutcome, RuntimeError> {
         let name = self.active_model_name();
+        let notes = self.notes.clone();
         let (ping, state) = (self.current_ping.clone(), self.current_task_state.clone());
         let (delegation, spent) = (self.current_delegation.clone(), self.current_budget_spent);
         let client = &mut self.groups[self.active_group].models[self.active_model].client;
@@ -674,12 +743,49 @@ impl FallbackApiClient {
             // chela#882 Design item 4: hold a permit only for the HTTP call
             // itself — acquired here, dropped right after `stream()`
             // returns, BEFORE any of this loop's backoff sleeps below (B10).
+            // chela#1239: the permit wait counts in `spent` and ends when the budget
+            // left now is gone. The condvar needs a real instant, so `remaining`
+            // (measured on the injected clock) is converted here.
             let key = client.concurrency_key();
-            let permit = key
-                .as_deref()
-                .map(|k| self.concurrency.acquire(k, self.provider_concurrency));
             let attempt_started = self.clock.now();
+            let remaining = budget.saturating_sub(spent);
+            client.set_attempt_deadline(Some(attempt_started + remaining));
+            let permit_deadline = Some(std::time::Instant::now() + remaining);
+            let permit = match key.as_deref() {
+                Some(k) => {
+                    match self
+                        .concurrency
+                        .acquire(k, self.provider_concurrency, permit_deadline)
+                    {
+                        Ok(permit) => Some(permit),
+                        Err(PermitWaitExpired) => {
+                            // Not an attempt: `stream_live` is not called. `calls` is how
+                            // many attempts ran. The condvar waited `remaining` of wall
+                            // time; a clock that did not move that far still consumed it.
+                            let waited =
+                                self.clock.now().saturating_duration_since(attempt_started);
+                            spent += waited.max(remaining);
+                            return Err(RuntimeError::provider_budget_exhausted(
+                                provider_name_for_model(&name),
+                                &name,
+                                calls,
+                                spent.as_secs(),
+                                budget.as_secs(),
+                                &one_line(
+                                    &"concurrency permit was still held at the attempt deadline",
+                                ),
+                            ));
+                        }
+                    }
+                }
+                None => None,
+            };
             calls += 1;
+            client.set_send_guard(
+                self.paid_budget
+                    .clone()
+                    .map(|guard| guard as Arc<dyn chela_context::paid_budget::SendGuard>),
+            );
             let result = client.stream_live(
                 request.clone(),
                 &mut Tracking {
@@ -693,6 +799,15 @@ impl FallbackApiClient {
                 Err(error) => error,
             };
             spent += self.clock.now().saturating_duration_since(attempt_started);
+            if matches!(
+                error.kind(),
+                "paid_budget_exhausted"
+                    | "task_budget_exhausted"
+                    | "paid_budget_unavailable"
+                    | "credits_exhausted"
+            ) {
+                return Err(error);
+            }
             if error.is_auth_failure() {
                 let Some(&secs) = self.auth_backoff_secs.get(auth_retry) else {
                     return Err(error);
@@ -700,15 +815,23 @@ impl FallbackApiClient {
                 // Invariant: an auth failure keeps its error class. The budget only shortens the
                 // auth ladder: a wait that does not fit ends the call with the ORIGINAL error.
                 if spent + Duration::from_secs(secs) > budget {
+                    push_note(
+                        &notes,
+                        format!(
+                            "[chela] auth retry skipped on {name}: wait {secs}s exceeds remaining budget"
+                        ),
+                    );
                     return Err(error);
                 }
                 auth_retry += 1;
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[chela] auth failed on {name} ({}) — retrying same model in {secs}s \
-                     ({auth_retry}/{})",
-                    one_line(&error),
-                    self.auth_backoff_secs.len()
+                push_note(
+                    &notes,
+                    format!(
+                        "[chela] auth failed on {name} ({}) — retrying same model in {secs}s \
+                         ({auth_retry}/{})",
+                        one_line(&error),
+                        self.auth_backoff_secs.len()
+                    ),
                 );
                 // chela#927: taken BEFORE the wait, so a refresh by another
                 // process during the wait shows up as a changed credential.
@@ -719,7 +842,10 @@ impl FallbackApiClient {
                 retract_live!();
                 client.rollback_failed_turn();
                 wait_within_budget!(Duration::from_secs(secs), &error);
-                match client.reload_credentials() {
+                let reload_started = self.clock.now();
+                let reloaded = client.reload_credentials();
+                spent += self.clock.now().saturating_duration_since(reload_started);
+                match reloaded {
                     // A failed reload keeps the full backoff, even on token_expired (B3).
                     Err(reload) => {
                         let _ = writeln!(
@@ -731,6 +857,7 @@ impl FallbackApiClient {
                     Ok(()) if rejected.is_some() && client.credential_fingerprint() == rejected => {
                         let login = match provider_name_for_model(&name) {
                             "codex" => "run `chela login codex`",
+                            "grok" => "run `chela login grok`",
                             "anthropic" => "run `chela login` (or set a fresh ANTHROPIC_API_KEY)",
                             _ => "refresh the provider credential",
                         };
@@ -774,17 +901,21 @@ impl FallbackApiClient {
                         "backoff",
                     ),
                 };
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[chela] rate limited on {provider}/{name} ({error}) — retry \
-                     {rate_limit_retries}/{max} in {secs}s ({source})",
-                    provider = provider_name_for_model(&name),
-                    error = one_line(&error),
-                    max = self.rate_limit_max_retries,
-                    secs = wait.as_secs(),
-                );
                 retract_live!();
                 client.rollback_failed_turn();
+                if spent + wait <= budget {
+                    push_note(
+                        &notes,
+                        format!(
+                            "[chela] rate limited on {provider}/{name} ({error}) — retry \
+                             {rate_limit_retries}/{max} in {secs}s ({source})",
+                            provider = provider_name_for_model(&name),
+                            error = one_line(&error),
+                            max = self.rate_limit_max_retries,
+                            secs = wait.as_secs(),
+                        ),
+                    );
+                }
                 wait_within_budget!(wait, &error);
                 continue;
             }
@@ -840,7 +971,14 @@ impl ApiClient for FallbackApiClient {
         calls
     }
 
+    fn reset_task_budget(&mut self) {
+        if let Some(guard) = &self.paid_budget {
+            guard.reset();
+        }
+    }
+
     fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
+        self.reset_task_budget();
         for group in &mut self.groups {
             for model in &mut group.models {
                 model.client.reset_conversation()?;
@@ -1030,6 +1168,7 @@ const STATUS_CONTEXTS: &[&str] = &[
     "anthropic returned ",
     "zai returned ",
     "codex returned ",
+    "grok returned ",
     "openai returned ",
 ];
 const PROVIDER_PHRASES: &[&str] = &[
@@ -1081,7 +1220,7 @@ enum Class {
 /// transport row.
 fn classify(error: &RuntimeError) -> Class {
     // Auth gets its own backoff in `try_active`, before classify is consulted.
-    if error.is_auth_failure() {
+    if error.is_auth_failure() || error.is_credits_exhausted() {
         return Class::NonRetryable;
     }
     // chela#472: context_length_exceeded is a REQUEST error (conversation too
@@ -1147,6 +1286,7 @@ pub fn provider_name_for_model(model: &str) -> &'static str {
         ProviderKind::Anthropic => "anthropic",
         ProviderKind::GLM => "zai",
         ProviderKind::ChatGptCodex => "codex",
+        ProviderKind::Grok => "grok",
         ProviderKind::OpenAI => "openai",
     }
 }
@@ -1248,6 +1388,7 @@ mod tests {
         name: String,
         outcomes: Arc<Mutex<VecDeque<Result<StreamOutcome, RuntimeError>>>>,
         attempts: Arc<Mutex<usize>>,
+        send_guards: Arc<Mutex<Vec<bool>>>,
         pings: Arc<Mutex<Vec<String>>>,
         resets: Arc<Mutex<usize>>,
         reloads: Arc<Mutex<usize>>,
@@ -1282,6 +1423,8 @@ mod tests {
         reload_to: Option<String>,
         /// agent-devops#1476: advances a fake clock by this much on every `stream()`.
         tick: Option<(Arc<Mutex<Duration>>, Duration)>,
+        /// chela#1239: advances the clock inside `reload_credentials`, not `stream()`.
+        reload_tick: Option<(Arc<Mutex<Duration>>, Duration)>,
     }
 
     impl ScriptedClient {
@@ -1290,6 +1433,7 @@ mod tests {
                 name: name.to_string(),
                 outcomes: Arc::new(Mutex::new(outcomes.into_iter().collect())),
                 attempts: Arc::new(Mutex::new(0)),
+                send_guards: Arc::default(),
                 pings: Arc::new(Mutex::new(Vec::new())),
                 resets: Arc::new(Mutex::new(0)),
                 reloads: Arc::new(Mutex::new(0)),
@@ -1305,7 +1449,14 @@ mod tests {
                 credential: None,
                 reload_to: None,
                 tick: None,
+                reload_tick: None,
             }
+        }
+
+        #[must_use]
+        fn with_reload_tick(mut self, clock: &FakeClock, each: Duration) -> Self {
+            self.reload_tick = Some((clock.offset.clone(), each));
+            self
         }
 
         /// agent-devops#1476 T10: every attempt of this client "takes" `each` on `clock`.
@@ -1378,6 +1529,13 @@ mod tests {
     }
 
     impl ApiClient for ScriptedClient {
+        fn set_send_guard(
+            &mut self,
+            guard: Option<Arc<dyn chela_context::paid_budget::SendGuard>>,
+        ) {
+            self.send_guards.lock().unwrap().push(guard.is_some());
+        }
+
         fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             *self.attempts.lock().unwrap() += 1;
             self.log.lock().unwrap().push("stream".to_string());
@@ -1411,6 +1569,9 @@ mod tests {
         fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
             *self.reloads.lock().unwrap() += 1;
             self.log.lock().unwrap().push("reload".to_string());
+            if let Some((offset, each)) = &self.reload_tick {
+                *offset.lock().unwrap() += *each;
+            }
             match self.reload_error.lock().unwrap().clone() {
                 Some(error) => Err(RuntimeError::auth(error)),
                 None => {
@@ -1548,6 +1709,19 @@ mod tests {
             task_state: None,
             messages: Vec::new(),
         }
+    }
+
+    #[test]
+    fn try_active_sets_then_clears_send_guard() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+
+        let client = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let ledger = BudgetLedger::new(std::env::temp_dir().join("unused-send-guard.db"), 1);
+        let guard = Arc::new(TaskGuard::new(ledger, None, None));
+        let mut fb = wrapper(vec![client.clone()], vec![1], RecordingSleeper::default())
+            .with_paid_budget(Some(guard));
+        fb.stream(request()).unwrap();
+        assert_eq!(*client.send_guards.lock().unwrap(), [true, false]);
     }
 
     #[test]
@@ -1898,6 +2072,226 @@ mod tests {
         assert_eq!(client.attempts(), 3);
     }
 
+    fn timed(
+        budget: u64,
+        clock: FakeClock,
+        client: impl ApiClient + 'static,
+    ) -> (FallbackApiClient, RecordingSleeper) {
+        let sleeper = RecordingSleeper::default();
+        let fb = FallbackApiClient::new("zai".into(), Box::new(client), "glm-5.3".into())
+            .with_sleeper(Box::new(sleeper.clone()))
+            .with_clock(Box::new(clock))
+            .with_provider_call_budget(budget);
+        (fb, sleeper)
+    }
+
+    fn assert_exhausted(error: &RuntimeError, attempts: &str, spent: &str) {
+        assert!(error.is_provider_budget_exhausted(), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains(attempts) && message.contains(spent),
+            "{message}"
+        );
+    }
+
+    /// chela#1239 T2. No deadline sleeps 2s here: `FallbackApiClient` is not `Send`.
+    #[test]
+    fn hung_attempt_ends_inside_the_budget_as_budget_exhausted() {
+        struct Hung {
+            clock: FakeClock,
+            deadline: Arc<Mutex<Option<std::time::Instant>>>,
+        }
+        impl ApiClient for Hung {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                let Some(deadline) = *self.deadline.lock().unwrap() else {
+                    std::thread::sleep(Duration::from_secs(2));
+                    return Err(RuntimeError::new("no attempt deadline was set"));
+                };
+                let now = self.clock.now();
+                if deadline > now {
+                    *self.clock.offset.lock().unwrap() += deadline.saturating_duration_since(now);
+                }
+                Err(RuntimeError::new(
+                    "api returned 408 Request Timeout: no response headers before the attempt deadline",
+                ))
+            }
+            fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
+                *self.deadline.lock().unwrap() = deadline;
+            }
+        }
+        let clock = FakeClock::new();
+        let hung_clock = clock.clone();
+        let (mut fb, sleeper) = timed(
+            1,
+            clock,
+            Hung {
+                clock: hung_clock,
+                deadline: Arc::new(Mutex::new(None)),
+            },
+        );
+        let started = std::time::Instant::now();
+        let error = fb.stream(request()).expect_err("must fail");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_exhausted(&error, "attempts=1", "spent=1s");
+        assert!(sleeper.slept.lock().unwrap().is_empty());
+    }
+
+    /// chela#1239 M-d: a permit wait is part of `spent`.
+    #[test]
+    fn permit_wait_counts_toward_the_budget() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let clock = FakeClock::new();
+        let registry = Arc::new(ConcurrencyRegistry::new());
+        let holder = registry.acquire("k", 1, None).expect("permit");
+        let release = Arc::new(AtomicBool::new(false));
+        let flag = release.clone();
+        let offset = clock.offset.clone();
+        std::thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            *offset.lock().unwrap() += Duration::from_millis(1500);
+            drop(holder);
+        });
+        let client = ScriptedClient::new(
+            "glm-5.3",
+            vec![Err(rate_limited_err("429", Some(Duration::from_secs(1))))],
+        )
+        .with_concurrency_key("k");
+        let (fb, sleeper) = timed(2, clock, client);
+        let mut fb = fb
+            .with_provider_concurrency(1)
+            .with_concurrency_registry(registry)
+            .with_jitter(Box::new(FixedJitter(1.0)));
+        release.store(true, Ordering::SeqCst);
+        let error = fb.stream(request()).expect_err("must fail");
+        assert_exhausted(&error, "attempts=1", "spent=1s");
+        assert!(
+            sleeper.slept.lock().unwrap().is_empty(),
+            "{:?}",
+            sleeper.slept
+        );
+    }
+
+    /// chela#1262: a permit held past the budget ends the call. The client is not
+    /// `Send`, so the call stays on this thread and a timeout thread exits the
+    /// process if the wait is unbounded (a revert hangs instead of failing).
+    #[test]
+    fn permit_wait_past_the_budget_is_budget_exhausted() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        let registry = Arc::new(ConcurrencyRegistry::new());
+        let held = Arc::clone(&registry);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let permit = held.acquire("k", 1, None).expect("holder");
+            ready_tx.send(()).expect("ready");
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
+            drop(permit);
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("holder did not acquire");
+        let client =
+            ScriptedClient::new("glm-5.3", vec![Ok(ok_outcome())]).with_concurrency_key("k");
+        let (fb, _sleeper) = timed(1, FakeClock::new(), client.clone());
+        let mut fb = fb
+            .with_provider_concurrency(1)
+            .with_concurrency_registry(registry);
+        let (done_tx, done_rx) = mpsc::channel();
+        let watcher =
+            std::thread::spawn(move || match done_rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    eprintln!("permit wait was not bounded by the budget");
+                    std::process::exit(101);
+                }
+            });
+        let started = std::time::Instant::now();
+        let error = fb.stream(request());
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        watcher.join().expect("watcher");
+        let _ = release_tx.send(());
+        holder.join().expect("holder");
+        let error = error.expect_err("must fail");
+        assert!(error.is_provider_budget_exhausted(), "{error}");
+        assert!(
+            elapsed < Duration::from_secs(1) + Duration::from_millis(750),
+            "{elapsed:?}"
+        );
+        assert_eq!(client.attempts(), 0, "the call must not be attempted");
+        let message = error.to_string();
+        assert!(
+            message.contains("attempts=0") && message.contains("spent=1s"),
+            "{message}"
+        );
+    }
+
+    /// chela#1239 M-d: time inside `reload_credentials` counts toward the next auth wait.
+    #[test]
+    fn reload_time_counts_toward_the_budget() {
+        let clock = FakeClock::new();
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let client = ScriptedClient::new("glm-5.3", vec![auth_err(), auth_err(), Ok(ok_outcome())])
+            .with_reload_tick(&clock, Duration::from_secs(2));
+        let (fb, sleeper) = timed(3, clock, client);
+        let mut fb = fb.with_auth_backoff(vec![1, 1]);
+        fb.notes = Some(notes.clone());
+        let error = fb.stream(request()).expect_err("must fail");
+        assert!(
+            error.is_auth_failure() && !error.is_provider_budget_exhausted(),
+            "{error}"
+        );
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![1_000]);
+        assert!(notes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("auth retry skipped")));
+    }
+
+    /// chela#1239: a rate-limit wait that does not fit prints no "retry in" line.
+    #[test]
+    fn rate_limit_over_budget_prints_no_retry_line() {
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let (mut fb, _client, sleeper) = budget_client(
+            1,
+            vec![Err(rate_limited_err("429", Some(Duration::from_secs(5))))],
+        );
+        fb.notes = Some(notes.clone());
+        let error = fb.stream(request()).expect_err("must fail");
+        assert!(error.is_provider_budget_exhausted(), "{error}");
+        assert!(sleeper.slept.lock().unwrap().is_empty());
+        assert!(!notes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("rate limited")));
+    }
+
+    /// chela#1239 M-b: the 200 ms model backoff is refused when it does not fit.
+    #[test]
+    fn model_backoff_over_budget_is_refused() {
+        let clock = FakeClock::new();
+        let client = ScriptedClient::new("glm-5.3", ScriptedClient::exhausted_429())
+            .with_tick(&clock, Duration::from_millis(900));
+        let (mut fb, sleeper) = timed(1, clock, client.clone());
+        let error = fb.stream(request()).expect_err("must fail");
+        assert_exhausted(&error, "attempts=1", "spent=");
+        assert!(
+            sleeper.slept.lock().unwrap().is_empty(),
+            "{:?}",
+            sleeper.slept
+        );
+        assert_eq!(client.attempts(), 1);
+    }
+
     /// agent-devops#1476 T11: the boundary is `spent + wait <= budget`. A wait that lands exactly
     /// on the budget is slept; one millisecond more is refused.
     #[test]
@@ -2011,7 +2405,7 @@ mod tests {
                 let current = Arc::clone(&current);
                 let peak = Arc::clone(&peak);
                 thread::spawn(move || {
-                    let _permit = registry.acquire("shared-key", max);
+                    let _permit = registry.acquire("shared-key", max, None).expect("permit");
                     let now = current.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(20));
@@ -2197,6 +2591,28 @@ mod tests {
             3,
             "a failing reload is warned, retries continue"
         );
+    }
+
+    #[test]
+    fn credits_exhausted_does_not_retry_or_switch_paid_models() {
+        let error = RuntimeError::credits_exhausted(
+            "anthropic",
+            "claude-sonnet-5",
+            "credit balance is too low; service unavailable",
+        );
+        assert!(matches!(classify(&error), Class::NonRetryable));
+        let active = ScriptedClient::new("claude-sonnet-5", vec![Err(error)]);
+        let other = ScriptedClient::new("gpt-5.5", vec![Ok(ok_outcome())]);
+        let sleeper = RecordingSleeper::default();
+        let mut fb = wrapper(
+            vec![active.clone(), other.clone()],
+            vec![1, 1],
+            sleeper.clone(),
+        );
+        assert!(fb.stream(request()).unwrap_err().is_credits_exhausted());
+        assert_eq!((active.attempts(), other.attempts()), (1, 0));
+        assert_eq!(fb.active_model(), Some("claude-sonnet-5"));
+        assert!(sleeper.slept.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -2650,6 +3066,34 @@ mod tests {
         assert_eq!(seen[3], "d:b");
     }
 
+    fn flaky_budget(secs: u64, sleeper: RecordingSleeper) -> FallbackApiClient {
+        FallbackApiClient::new(
+            "anthropic".into(),
+            Box::new(Flaky(vec![("a", false), ("b", true)])),
+            "claude-opus-5".into(),
+        )
+        .with_sleeper(Box::new(sleeper))
+        .with_provider_call_budget(secs)
+    }
+
+    /// chela#1239 T4: a delta then a model error discards before the budget decision.
+    #[test]
+    fn live_discard_precedes_a_budget_refusal() {
+        let sleeper = RecordingSleeper::default();
+        let mut fits = flaky_budget(1, sleeper.clone());
+        let mut sink = RecSink::default();
+        assert!(fits.stream_live(request(), &mut sink).is_ok());
+        assert_eq!(sink.0, ["d:a", "discard", "d:b"]);
+        assert_eq!(*sleeper.slept.lock().unwrap(), vec![200]);
+        let mut refused = flaky_budget(0, RecordingSleeper::default());
+        let mut sink = RecSink::default();
+        let error = refused
+            .stream_live(request(), &mut sink)
+            .expect_err("budget");
+        assert!(error.is_provider_budget_exhausted(), "{error}");
+        assert_eq!(sink.0, ["d:a", "discard"]);
+    }
+
     /// chela#1192 K1 B26/B27: a retry after an attempt handed text out calls `discard` once,
     /// between the attempts' deltas; a retry before any text calls none.
     #[test]
@@ -2850,6 +3294,11 @@ mod tests {
                 "chatgpt-codex/gpt-5.5",
                 "run `chela login codex`",
                 "run `chela login`",
+            ),
+            (
+                "grok-sub/grok-4.7",
+                "run `chela login grok`",
+                "run `chela login codex`",
             ),
         ] {
             let client =
@@ -3288,6 +3737,21 @@ mod tests {
     }
 
     #[test]
+    fn warm_up_credentials_reloads_grok_independently_of_codex() {
+        let codex = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![Ok(ok_outcome())]);
+        let grok = ScriptedClient::new("grok-sub/grok-4.7", vec![Ok(ok_outcome())]);
+        codex.fail_reload("codex expired");
+        let mut fb = wrapper(
+            vec![codex.clone(), grok.clone()],
+            vec![1, 1],
+            RecordingSleeper::default(),
+        );
+        fb.warm_up_credentials();
+        assert_eq!(codex.reloads(), 1);
+        assert_eq!(grok.reloads(), 1, "a Codex failure does not skip Grok");
+    }
+
+    #[test]
     fn warm_up_credentials_is_not_fatal_when_codex_reload_fails() {
         let codex = ScriptedClient::new("chatgpt-codex/gpt-5.5", vec![Ok(ok_outcome())]);
         let anthropic = ScriptedClient::new("claude-sonnet-5", vec![Ok(ok_outcome())]);
@@ -3359,7 +3823,42 @@ mod tests {
         assert_eq!(provider_name_for_model("claude-opus-4-6"), "anthropic");
         assert_eq!(provider_name_for_model("glm-5.2"), "zai");
         assert_eq!(provider_name_for_model("chatgpt-codex/gpt-5.5"), "codex");
+        assert_eq!(provider_name_for_model("grok-sub/grok-4.7"), "grok");
         assert_eq!(provider_name_for_model("gpt-5.5"), "openai");
+    }
+
+    #[test]
+    fn paid_budget_refusal_does_not_retry_or_visit_another_candidate() {
+        for kind in [
+            "paid_budget_exhausted",
+            "task_budget_exhausted",
+            "paid_budget_unavailable",
+        ] {
+            // Diagnostics may contain provider-like text, e.g. from a ledger path.
+            // If the typed early return is removed, the legacy 408 classifier retries.
+            let first = ScriptedClient::new(
+                "first",
+                vec![
+                    Err(RuntimeError::of_known_kind(
+                        "ledger path: status: 408",
+                        kind,
+                    )),
+                    Ok(ok_outcome()),
+                ],
+            );
+            let second = ScriptedClient::new("second", vec![Ok(ok_outcome())]);
+            let mut fb = wrapper(
+                vec![first.clone(), second.clone()],
+                vec![1, 1],
+                RecordingSleeper::default(),
+            );
+            let Err(error) = fb.stream(request()) else {
+                panic!("{kind} was retried")
+            };
+            assert_eq!(error.kind(), kind);
+            assert_eq!(*first.attempts.lock().unwrap(), 1);
+            assert_eq!(*second.attempts.lock().unwrap(), 0);
+        }
     }
 
     // ---- chela#378: transient flag outranks string sniffing ----
@@ -3456,7 +3955,7 @@ mod tests {
 
     #[test]
     fn provider_labeled_errors_classify_as_provider() {
-        for provider in ["zai", "anthropic", "codex", "openai", "api"] {
+        for provider in ["zai", "anthropic", "codex", "grok", "openai", "api"] {
             for code in ["500", "502", "503", "504", "520", "522", "524", "529"] {
                 let msg = format!("{provider} returned {code} (error_type): message");
                 assert_eq!(
@@ -3470,7 +3969,7 @@ mod tests {
 
     #[test]
     fn provider_labeled_errors_classify_as_model() {
-        for provider in ["zai", "anthropic", "codex", "openai", "api"] {
+        for provider in ["zai", "anthropic", "codex", "grok", "openai", "api"] {
             for code in ["429", "408"] {
                 let msg = format!("{provider} returned {code} Too Many Requests");
                 assert_eq!(

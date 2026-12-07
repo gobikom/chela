@@ -23,7 +23,7 @@
 
 use std::io::Write;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chela_kernel::{AssistantEvent, TokenUsage};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
@@ -42,6 +42,54 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MODEL_PREFIX: &str = "chatgpt-codex/";
 
+/// Which Responses endpoint a [`ResponsesApiClient`] speaks. Codex is the default, so every
+/// existing construction site stays on the ChatGPT subscription path (chela#1240).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ResponsesFlavor {
+    #[default]
+    Codex,
+    /// `version` is `grok_auth::client_version` — sent as `x-grok-client-version` and in the
+    /// User-Agent. It is not a secret.
+    Grok { version: String },
+}
+
+impl ResponsesFlavor {
+    /// Stderr prefix: `[chatgpt-codex]` or `[grok-sub]`.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Codex => "chatgpt-codex",
+            Self::Grok { .. } => "grok-sub",
+        }
+    }
+
+    /// Routing prefix stripped before the wire model id is sent.
+    #[must_use]
+    pub fn model_prefix(&self) -> &'static str {
+        match self {
+            Self::Codex => MODEL_PREFIX,
+            Self::Grok { .. } => "grok-sub/",
+        }
+    }
+
+    /// `ApiError` provider label. Codex stays `"codex"` so existing error text is unchanged.
+    #[must_use]
+    pub fn provider_name(&self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Grok { .. } => "grok",
+        }
+    }
+
+    #[must_use]
+    pub fn default_base_url(&self) -> &'static str {
+        match self {
+            Self::Codex => DEFAULT_BASE_URL,
+            Self::Grok { .. } => "https://cli-chat-proxy.grok.com/v1/responses",
+        }
+    }
+}
+
 /// Process-wide cache-routing key for every Responses API request
 /// (chela#905). One interactive chela process is one session, and every
 /// Codex client in the process (primary, `--fallback` / `/model`
@@ -58,12 +106,19 @@ static SESSION_CACHE_KEY: OnceLock<String> = OnceLock::new();
 /// routes nothing but OpenAI's prompt-cache shard selection (chela#905).
 #[must_use]
 pub fn session_cache_key() -> &'static str {
+    session_cache_key_for(ResponsesFlavor::Codex.label())
+}
+
+/// [`session_cache_key`] whose urandom-failure warning uses `label` (`chatgpt-codex` or
+/// `grok-sub`). The key itself is process-wide: the first caller initialises it.
+#[must_use]
+pub fn session_cache_key_for(label: &str) -> &'static str {
     SESSION_CACHE_KEY.get_or_init(|| match crate::oauth::generate_state() {
         Ok(key) => key,
         Err(e) => {
             let _ = writeln!(
                 std::io::stderr(),
-                "[chatgpt-codex] warning: /dev/urandom unavailable ({e}); \
+                "[{label}] warning: /dev/urandom unavailable ({e}); \
                  prompt cache key uses a weaker fallback"
             );
             fallback_cache_key()
@@ -95,6 +150,9 @@ pub struct ResponsesApiClient {
     base_url: String,
     account_id: String,
     redactor: Option<SecretRedactor>,
+    flavor: ResponsesFlavor,
+    /// chela#1239: bounds `.send()` and a non-success error body. A success body stream is not cut.
+    pub attempt_deadline: Option<Instant>,
 }
 
 /// A fully-built Responses API request body.
@@ -135,7 +193,21 @@ impl ResponsesApiClient {
             base_url: DEFAULT_BASE_URL.to_string(),
             account_id,
             redactor: None,
+            flavor: ResponsesFlavor::Codex,
+            attempt_deadline: None,
         }
+    }
+
+    /// Select the Codex or Grok wire flavor. Default is Codex, so existing callers are unchanged.
+    #[must_use]
+    pub fn with_flavor(mut self, flavor: ResponsesFlavor) -> Self {
+        self.flavor = flavor;
+        self
+    }
+
+    #[must_use]
+    pub fn flavor(&self) -> &ResponsesFlavor {
+        &self.flavor
     }
 
     /// chela#1000: a test client that ignores any proxy in the environment, so a request
@@ -194,11 +266,23 @@ impl ResponsesApiClient {
         request: &ResponsesApiRequest,
         sink: &mut dyn chela_kernel::LiveSink,
     ) -> Result<(Vec<AssistantEvent>, bool), ApiError> {
+        // Grok only. Codex's prefix is `chatgpt-codex/`, not empty, and its callers
+        // send a bare id (`gpt-5.5`). The same check would reject every Codex request.
+        if matches!(self.flavor, ResponsesFlavor::Grok { .. })
+            && !request.model.starts_with(self.flavor.model_prefix())
+        {
+            return Err(ApiError::Auth(format!(
+                "model {} does not belong to the {} provider",
+                request.model,
+                self.flavor.label()
+            )));
+        }
         // A bare routing prefix (`chatgpt-codex/`) strips to an empty wire
         // model — reject it here rather than sending `"model": ""` and
         // relying on the server's 400 (plan edge case, chela#222). Kept
         // before any header work so this error always surfaces first.
-        if wire_model(&request.model).is_empty() {
+        let prefix = self.flavor.model_prefix();
+        if strip_model_prefix(&request.model, Some(prefix)).is_empty() {
             return Err(ApiError::Auth(format!(
                 "model {:?} has no model id after the routing prefix",
                 request.model
@@ -222,33 +306,48 @@ impl ResponsesApiClient {
         } else {
             request
         };
-        let body = serde_json::to_string(&build_body(req_ref)).map_err(ApiError::Json)?;
+        let body = serde_json::to_string(&build_body_for(req_ref, Some(prefix)))
+            .map_err(ApiError::Json)?;
 
-        let response = self
-            .http
-            .post(&self.base_url)
-            .headers(headers)
-            .body(body)
-            .send()
-            .await
-            .map_err(ApiError::Http)?;
-
-        let status = response.status();
-        if !status.is_success() {
+        let deadline = self.attempt_deadline;
+        // A non-success body is inside the deadline. A success body stream stays outside it.
+        let response = crate::error::bound_response_headers(deadline, async {
+            let response = self
+                .http
+                .post(&self.base_url)
+                .headers(headers)
+                .body(body)
+                .send()
+                .await
+                .map_err(ApiError::Http)?;
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            let status = response.status();
             let retry_after = crate::error::retry_after_from_headers(response.headers());
             // chela#901: a decode failure is surfaced, never an empty body.
             let body_text = crate::error::read_error_body(response).await;
-            let code = crate::error::parse_error_code(&body_text);
-            return Err(ApiError::Api {
+            let mut code = crate::error::parse_error_code(&body_text);
+            // The Grok proxy's 401 is a plain string (`{"error":"..."}`) with no `code`,
+            // so the Codex `token_expired` classifier would never fire. Every 401 is that
+            // case: the access token is dead and a reload is the only useful next step.
+            // A real `code` in the body, if the proxy ever sends one, is kept.
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                && matches!(self.flavor, ResponsesFlavor::Grok { .. })
+            {
+                code.get_or_insert_with(|| "token_expired".to_string());
+            }
+            Err(ApiError::Api {
                 status,
                 error_type: None,
                 message: Some(body_text.clone()),
                 body: body_text,
                 retryable: status.is_server_error(),
-                provider: Some("codex".to_string()),
+                provider: Some(self.flavor.provider_name().to_string()),
                 rate_limit: Box::new(crate::error::RateLimitInfo { code, retry_after }),
-            });
-        }
+            })
+        })
+        .await?;
 
         // SSE: split on blank-line boundaries with a byte buffer so a UTF-8
         // sequence split across chunks cannot corrupt a frame.
@@ -265,7 +364,7 @@ impl ResponsesApiClient {
         use futures_util::StreamExt;
         while let Some(result) = stream.next().await {
             let bytes = result.map_err(|error| {
-                report_dropped_warnings(&events, &mut std::io::stderr());
+                report_dropped_warnings_for(&events, &mut std::io::stderr(), self.flavor.label());
                 ApiError::Http(error)
             })?;
             buffer.extend_from_slice(&bytes);
@@ -274,12 +373,13 @@ impl ResponsesApiClient {
                 let frame: Vec<u8> = buffer.drain(..pos + sep_len).collect();
                 let frame_text = String::from_utf8_lossy(&frame);
                 let seen = events.len();
-                parse_sse_frame(
+                parse_sse_frame_for(
                     &frame_text,
                     &mut events,
                     &mut tool_calls,
                     &mut completed,
                     &mut stream_error,
+                    self.flavor.label(),
                 );
                 for event in &events[seen..] {
                     // No boundary here: this stream's `ToolUse` events exist only after the
@@ -295,14 +395,14 @@ impl ResponsesApiClient {
         events.push(AssistantEvent::MessageStop);
 
         if let Some(reason) = stream_error {
-            report_dropped_warnings(&events, &mut std::io::stderr());
+            report_dropped_warnings_for(&events, &mut std::io::stderr(), self.flavor.label());
             return Err(ApiError::Api {
                 status: reqwest::StatusCode::BAD_GATEWAY,
                 error_type: Some("responses_stream_error".to_string()),
                 message: Some(reason.clone()),
                 body: reason,
                 retryable: false,
-                provider: Some("codex".to_string()),
+                provider: Some(self.flavor.provider_name().to_string()),
                 rate_limit: Box::new(crate::error::RateLimitInfo::default()),
             });
         }
@@ -315,8 +415,14 @@ impl ResponsesApiClient {
     /// redacted clone): both carry the same `prompt_cache_key`, but the
     /// header must not depend on redaction being configured (chela#905).
     fn request_headers(&self, request: &ResponsesApiRequest) -> Result<HeaderMap, ApiError> {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        match &self.flavor {
+            ResponsesFlavor::Codex => self.codex_headers(request),
+            ResponsesFlavor::Grok { version } => self.grok_headers(request, version),
+        }
+    }
+
+    /// `Authorization: Bearer`, marked sensitive. One call site for both flavors.
+    fn bearer_authorization(&self) -> Result<HeaderValue, ApiError> {
         let mut auth_value =
             HeaderValue::from_str(&format!("Bearer {}", self.access_token.expose_secret()))
                 .map_err(|_| {
@@ -327,7 +433,14 @@ impl ResponsesApiClient {
                     )
                 })?;
         auth_value.set_sensitive(true);
-        headers.insert(AUTHORIZATION, auth_value);
+        Ok(auth_value)
+    }
+
+    /// ChatGPT/Codex headers. Unchanged from the pre-flavor client.
+    fn codex_headers(&self, request: &ResponsesApiRequest) -> Result<HeaderMap, ApiError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(AUTHORIZATION, self.bearer_authorization()?);
         headers.insert(
             "chatgpt-account-id",
             HeaderValue::from_str(&self.account_id).map_err(|_| {
@@ -352,20 +465,111 @@ impl ResponsesApiClient {
         );
         Ok(headers)
     }
+
+    /// cli-chat-proxy headers. `chatgpt-account-id` is never sent.
+    /// The Bearer value comes from `bearer_authorization`, the one audited
+    /// exposure on this client (chela#222).
+    fn grok_headers(
+        &self,
+        request: &ResponsesApiRequest,
+        version: &str,
+    ) -> Result<HeaderMap, ApiError> {
+        let wire = strip_model_prefix(&request.model, Some(self.flavor.model_prefix()));
+        proxy_headers(self.bearer_authorization()?, version, Some(wire))
+    }
+}
+
+/// cli-chat-proxy headers. `x-grok-model-override` is sent only when `wire_model` is `Some`.
+pub fn grok_proxy_headers(
+    bearer: &str,
+    version: &str,
+    wire_model: Option<&str>,
+) -> Result<HeaderMap, ApiError> {
+    let mut authorization = HeaderValue::from_str(&format!("Bearer {bearer}")).map_err(|_| {
+        ApiError::Auth(
+            "the credential for the Authorization header cannot be sent as \
+             an HTTP header value (its value is deliberately not reported)"
+                .to_string(),
+        )
+    })?;
+    authorization.set_sensitive(true);
+    proxy_headers(authorization, version, wire_model)
+}
+
+fn proxy_headers(
+    authorization: HeaderValue,
+    version: &str,
+    wire_model: Option<&str>,
+) -> Result<HeaderMap, ApiError> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(AUTHORIZATION, authorization);
+    let user_agent = format!(
+        "chela/{version} ({}; {})",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    insert_header(&mut headers, "user-agent", &user_agent)?;
+    headers.insert(
+        "x-grok-client-identifier",
+        HeaderValue::from_static("chela"),
+    );
+    insert_header(&mut headers, "x-grok-client-version", version)?;
+    headers.insert(
+        "x-grok-client-mode",
+        HeaderValue::from_static("interactive"),
+    );
+    headers.insert("x-xai-token-auth", HeaderValue::from_static("xai-grok-cli"));
+    headers.insert(
+        "x-authenticateresponse",
+        HeaderValue::from_static("authenticate-response"),
+    );
+    if let Some(wire) = wire_model {
+        insert_header(&mut headers, "x-grok-model-override", wire)?;
+    }
+    Ok(headers)
+}
+
+fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) -> Result<(), ApiError> {
+    headers.insert(
+        name,
+        HeaderValue::from_str(value).map_err(|_| {
+            ApiError::Auth(format!(
+                "{name} is not a valid header value (its value is deliberately not reported)"
+            ))
+        })?,
+    );
+    Ok(())
 }
 
 /// Strip the routing prefix — the server wants the bare model id.
+/// Either known prefix (`chatgpt-codex/` or `grok-sub/`) is removed.
 #[must_use]
 pub fn wire_model(model: &str) -> &str {
-    model.strip_prefix(MODEL_PREFIX).unwrap_or(model)
+    strip_model_prefix(model, None)
+}
+
+/// Strip `prefix` when given, otherwise whichever known routing prefix is present.
+fn strip_model_prefix<'a>(model: &'a str, prefix: Option<&str>) -> &'a str {
+    match prefix {
+        Some(prefix) => model.strip_prefix(prefix).unwrap_or(model),
+        None => [MODEL_PREFIX, "grok-sub/"]
+            .into_iter()
+            .find_map(|prefix| model.strip_prefix(prefix))
+            .unwrap_or(model),
+    }
 }
 
 /// Build the request body. `store: false` is pinned for the subscription
 /// endpoint; `max_output_tokens`/`previous_response_id` are never included.
 #[must_use]
 pub fn build_body(request: &ResponsesApiRequest) -> Value {
+    build_body_for(request, None)
+}
+
+fn build_body_for(request: &ResponsesApiRequest, prefix: Option<&str>) -> Value {
     let mut body = json!({
-        "model": wire_model(&request.model),
+        "model": strip_model_prefix(&request.model, prefix),
         "input": request.input,
         "stream": true,
         "store": false,
@@ -517,10 +721,16 @@ fn one_line(text: &str) -> String {
 
 /// The warnings in `events`, written to `sink` (best-effort) — for a stream that ends
 /// in an error: its events are dropped, so no observer would report them (chela#1000).
+/// Codex label. Production streams call [`report_dropped_warnings_for`].
+#[cfg(test)]
 fn report_dropped_warnings(events: &[AssistantEvent], sink: &mut impl Write) {
+    report_dropped_warnings_for(events, sink, ResponsesFlavor::Codex.label());
+}
+
+fn report_dropped_warnings_for(events: &[AssistantEvent], sink: &mut impl Write, label: &str) {
     for event in events {
         if let AssistantEvent::ProviderWarning(message) = event {
-            let _ = writeln!(sink, "[chatgpt-codex] warning: {message}");
+            let _ = writeln!(sink, "[{label}] warning: {message}");
         }
     }
 }
@@ -534,6 +744,8 @@ fn contradictory_done(call_id: &str, item_id: &str, tool_calls: &[PendingCall]) 
     matches!((by_call, by_item), (Some(a), Some(b)) if a != b)
 }
 
+/// Codex label. Production streams call [`parse_sse_frame_for`].
+#[cfg(test)]
 fn parse_sse_frame(
     frame: &str,
     events: &mut Vec<AssistantEvent>,
@@ -541,16 +753,37 @@ fn parse_sse_frame(
     completed: &mut bool,
     stream_error: &mut Option<String>,
 ) {
-    parse_sse_frame_with_warnings(
+    parse_sse_frame_for(
+        frame,
+        events,
+        tool_calls,
+        completed,
+        stream_error,
+        ResponsesFlavor::Codex.label(),
+    );
+}
+
+fn parse_sse_frame_for(
+    frame: &str,
+    events: &mut Vec<AssistantEvent>,
+    tool_calls: &mut Vec<PendingCall>,
+    completed: &mut bool,
+    stream_error: &mut Option<String>,
+    label: &str,
+) {
+    parse_sse_frame_with_warnings_for(
         frame,
         events,
         tool_calls,
         completed,
         stream_error,
         &mut std::io::stderr(),
+        label,
     );
 }
 
+/// Codex label. Production streams call [`parse_sse_frame_with_warnings_for`].
+#[cfg(test)]
 fn parse_sse_frame_with_warnings(
     frame: &str,
     events: &mut Vec<AssistantEvent>,
@@ -558,6 +791,26 @@ fn parse_sse_frame_with_warnings(
     completed: &mut bool,
     stream_error: &mut Option<String>,
     warnings: &mut impl Write,
+) {
+    parse_sse_frame_with_warnings_for(
+        frame,
+        events,
+        tool_calls,
+        completed,
+        stream_error,
+        warnings,
+        ResponsesFlavor::Codex.label(),
+    );
+}
+
+fn parse_sse_frame_with_warnings_for(
+    frame: &str,
+    events: &mut Vec<AssistantEvent>,
+    tool_calls: &mut Vec<PendingCall>,
+    completed: &mut bool,
+    stream_error: &mut Option<String>,
+    warnings: &mut impl Write,
+    flavor_label: &str,
 ) {
     // `strip_prefix("event:")` + `.trim()` (not the exact "event: " literal)
     // so `event:foo`, `event:\tfoo` and a trailing `\r` left by a
@@ -789,7 +1042,7 @@ fn parse_sse_frame_with_warnings(
             };
             let _ = writeln!(
                 warnings,
-                "[chatgpt-codex] stream error event ({}): {}",
+                "[{flavor_label}] stream error event ({}): {}",
                 one_line(label),
                 one_line(reason)
             );
@@ -896,6 +1149,94 @@ mod tests {
     fn wire_model_strips_prefix() {
         assert_eq!(wire_model("chatgpt-codex/gpt-5.5"), "gpt-5.5");
         assert_eq!(wire_model("gpt-5.5"), "gpt-5.5");
+        assert_eq!(wire_model("grok-sub/grok-4.7"), "grok-4.7");
+    }
+
+    #[test]
+    fn grok_request_headers_identify_chela_and_omit_codex_headers() {
+        let client = ResponsesApiClient::new(Credential::new("fake-token"), "acct".to_string())
+            .with_flavor(ResponsesFlavor::Grok {
+                version: "1.2.3".to_string(),
+            });
+        let request = ResponsesApiRequest {
+            model: "grok-sub/grok-4.7".into(),
+            input: vec![],
+            tools: vec![],
+            prompt_cache_key: "k".to_string(),
+        };
+        let headers = client.request_headers(&request).expect("headers");
+        assert_eq!(
+            headers
+                .get("x-grok-client-identifier")
+                .map(|v| v.as_bytes()),
+            Some(b"chela".as_ref())
+        );
+        assert_eq!(
+            headers.get("x-grok-client-version").map(|v| v.as_bytes()),
+            Some(b"1.2.3".as_ref())
+        );
+        let user_agent = headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .expect("user-agent");
+        assert!(user_agent.starts_with("chela/1.2.3 ("), "{user_agent}");
+        assert!(user_agent.contains(std::env::consts::OS), "{user_agent}");
+        assert!(user_agent.contains(std::env::consts::ARCH), "{user_agent}");
+        assert!(headers.get("chatgpt-account-id").is_none());
+        assert!(headers.get("originator").is_none());
+        assert!(headers.get("openai-beta").is_none());
+        assert_eq!(
+            headers.get("x-grok-model-override").map(|v| v.as_bytes()),
+            Some(b"grok-4.7".as_ref())
+        );
+        assert_eq!(
+            headers.get("x-xai-token-auth").map(|v| v.as_bytes()),
+            Some(b"xai-grok-cli".as_ref())
+        );
+        assert!(headers.get(AUTHORIZATION).expect("auth").is_sensitive());
+        assert_eq!(client.flavor().label(), "grok-sub");
+        let shared = grok_proxy_headers("fake-token", "1.2.3", Some("grok-4.7")).expect("headers");
+        assert_eq!(shared, headers);
+        assert!(shared.get(AUTHORIZATION).expect("auth").is_sensitive());
+        let bare = grok_proxy_headers("fake-token", "1.2.3", None).expect("headers");
+        assert!(bare.get("x-grok-model-override").is_none());
+        assert!(bare.get("chatgpt-account-id").is_none());
+        assert!(bare.get("originator").is_none());
+        assert!(bare.get("openai-beta").is_none());
+        assert_eq!(
+            bare.get("x-grok-client-identifier").map(|v| v.as_bytes()),
+            Some(b"chela".as_ref())
+        );
+        assert!(bare.get(AUTHORIZATION).expect("auth").is_sensitive());
+    }
+
+    #[test]
+    fn grok_warning_prefix_is_grok_sub() {
+        let mut sink = Vec::new();
+        report_dropped_warnings_for(
+            &[AssistantEvent::ProviderWarning("slow".into())],
+            &mut sink,
+            ResponsesFlavor::Grok {
+                version: "1.2.3".into(),
+            }
+            .label(),
+        );
+        assert_eq!(
+            String::from_utf8(sink).unwrap(),
+            "[grok-sub] warning: slow\n"
+        );
+        let mut warnings = Vec::new();
+        parse_sse_frame_with_warnings_for(
+            "event: error\ndata: {\"error\":\"boom\"}\n\n",
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut false,
+            &mut None,
+            &mut warnings,
+            "grok-sub",
+        );
+        let line = String::from_utf8(warnings).unwrap();
+        assert!(line.starts_with("[grok-sub] stream error event"), "{line}");
     }
 
     #[test]
@@ -1250,6 +1591,92 @@ mod tests {
         assert!(expired.is_token_expired(), "{expired:?}");
         let plain = serve(r#"{"error":{"message":"Unauthorized"}}"#);
         assert!(!plain.is_token_expired(), "{plain:?}");
+    }
+
+    /// A Grok 401 whose body is a string (no `error.code`) is token-expired. A Codex 401
+    /// without that code is not — covered above, and repeated here on the same body.
+    #[test]
+    fn grok_401_string_error_is_token_expired_and_codex_401_is_not() {
+        use std::io::{Read, Write};
+        let body = r#"{"error":"Invalid or expired credentials (reason=no auth context)"}"#;
+        let serve = |grok: bool| -> ApiError {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().expect("accept");
+                let mut buffer = [0u8; 8192];
+                let _ = conn.read(&mut buffer);
+                let head = format!(
+                    "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = conn.write_all(head.as_bytes());
+                let _ = conn.write_all(body.as_bytes());
+                let _ = conn.flush();
+            });
+            let mut client =
+                ResponsesApiClient::new(Credential::new("fake-token"), "acct".to_string())
+                    .without_system_proxy()
+                    .with_base_url(format!("http://{addr}/responses"));
+            if grok {
+                client = client.with_flavor(ResponsesFlavor::Grok {
+                    version: "1.2.3".into(),
+                });
+            }
+            let request = ResponsesApiRequest {
+                model: if grok {
+                    "grok-sub/grok-4.7".into()
+                } else {
+                    "gpt-5.5".into()
+                },
+                input: vec![],
+                tools: vec![],
+                prompt_cache_key: "k".to_string(),
+            };
+            let outcome = tokio::runtime::Runtime::new()
+                .expect("rt")
+                .block_on(client.stream(&request));
+            server.join().expect("server");
+            outcome.expect_err("a 401 must be an error")
+        };
+        let grok = serve(true);
+        assert!(grok.is_token_expired(), "{grok:?}");
+        assert!(!format!("{grok}").contains("fake-token"), "{grok}");
+        let codex = serve(false);
+        assert!(!codex.is_token_expired(), "{codex:?}");
+    }
+
+    /// B7: a Grok stream whose model has no `grok-sub/` prefix is refused before any HTTP.
+    #[test]
+    fn grok_stream_rejects_a_foreign_model_before_http() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let client = ResponsesApiClient::new(Credential::new("fake-token-not-real"), String::new())
+            .without_system_proxy()
+            .with_base_url(format!("http://127.0.0.1:{port}/v1/responses"))
+            .with_flavor(ResponsesFlavor::Grok {
+                version: "1.2.3".into(),
+            });
+        let request = ResponsesApiRequest {
+            model: "gpt-6.2".into(),
+            input: vec![],
+            tools: vec![],
+            prompt_cache_key: "k".into(),
+        };
+        let error = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(client.stream(&request))
+            .expect_err("refused");
+        let text = error.to_string();
+        assert!(matches!(error, ApiError::Auth(_)), "{text}");
+        assert!(
+            text.contains("gpt-6.2") && text.contains("grok-sub"),
+            "{text}"
+        );
+        assert!(!text.contains("fake-token-not-real"), "{text}");
+        assert!(listener.accept().is_err(), "a request was sent");
     }
 
     #[test]
@@ -2180,5 +2607,74 @@ mod tests {
             let usage = events.iter().any(|e| matches!(e, AssistantEvent::Usage(_)));
             assert_eq!(usage, has_usage, "{response}: {events:?}");
         }
+    }
+}
+
+/// chela#1262: a 500 whose body never arrives is the attempt deadline, not `READ_TIMEOUT`.
+#[cfg(test)]
+mod error_body_deadline {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn stall_after_500_headers() -> std::net::SocketAddr {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let head = "HTTP/1.1 500 Internal Server Error\r\n\
+                    content-type: text/plain\r\ncontent-length: 64\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn stalled_500_error_body_returns_attempt_deadline() {
+        let addr = stall_after_500_headers();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            let mut client = ResponsesApiClient::new(Credential::new("token"), "acct".to_string())
+                .with_base_url(format!("http://{addr}"));
+            client.http = reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .no_proxy()
+                .build()
+                .expect("http");
+            client.attempt_deadline = Some(Instant::now() + Duration::from_millis(300));
+            let request = ResponsesApiRequest {
+                model: "gpt-5.5".to_string(),
+                input: vec![],
+                tools: vec![],
+                prompt_cache_key: "k".to_string(),
+            };
+            let started = Instant::now();
+            let result = runtime.block_on(client.stream(&request));
+            let _ = tx.send((
+                result.map(|_| ()).map_err(|error| error.to_string()),
+                started.elapsed(),
+            ));
+        });
+        let (result, elapsed) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("attempt deadline did not fire");
+        let message = result.expect_err("a stalled error body must hit the deadline");
+        assert!(
+            message.contains("no response headers before the attempt deadline"),
+            "{message}"
+        );
+        assert!(
+            elapsed < READ_TIMEOUT && elapsed < Duration::from_secs(2),
+            "{elapsed:?}"
+        );
     }
 }

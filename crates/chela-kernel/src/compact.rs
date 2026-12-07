@@ -13,7 +13,7 @@
 
 use chela_context::{compaction, ConversationMessage, Session, TokenUsage};
 
-use crate::conversation::{ApiClient, ApiRequest, AssistantEvent};
+use crate::conversation::{ApiClient, ApiRequest, AssistantEvent, RuntimeError};
 
 /// Policy knobs for compaction. Note what is NOT here: a token threshold.
 /// Whether to compact is [`chela_context::TokenBudget::should_compact`]'s answer.
@@ -357,9 +357,7 @@ rather than as done";
 
 /// Compact `session` down to `target_tokens`, summarising through `client` when it can.
 ///
-/// Never returns an error. Compaction failing the turn because the summariser had a
-/// bad day would be worse than compacting bluntly, so every provider failure — a
-/// transport error, an empty response, a response with no text in it — falls back to
+/// Credit refusals stop compaction without rewriting history. Other provider failures fall back to
 /// the mechanical drop-oldest path. Which of those happened is on
 /// [`CompactionResult::outcome`], not inferred from an empty string: a compaction
 /// silently degraded to drop-oldest on every call is otherwise indistinguishable from
@@ -370,7 +368,7 @@ pub fn compact_session<C: ApiClient>(
     target_tokens: usize,
     client: &mut C,
     trigger: &CompactTrigger,
-) -> CompactionResult {
+) -> Result<CompactionResult, RuntimeError> {
     let before = estimate_session_tokens(session);
     let over_target = is_context_exhausted(session, target_tokens);
 
@@ -389,7 +387,11 @@ pub fn compact_session<C: ApiClient>(
     // second does not. Settling which instrument is right is chela#106; noticing that
     // they disagree is this function's job.
     if !over_target && !trigger.is_manual() {
-        return CompactionResult::unchanged(session, CompactionOutcome::Declined, before);
+        return Ok(CompactionResult::unchanged(
+            session,
+            CompactionOutcome::Declined,
+            before,
+        ));
     }
 
     let keep = config.preserve_recent_messages.max(1);
@@ -409,7 +411,11 @@ pub fn compact_session<C: ApiClient>(
     // FALLBACK_NOTICE head to a session that lost nothing, and a `compact`
     // event for a no-op. Report and leave the session untouched (B3).
     if split_at == 0 && trigger.is_manual() && !over_target {
-        return CompactionResult::unchanged(session, CompactionOutcome::NothingToSummarise, before);
+        return Ok(CompactionResult::unchanged(
+            session,
+            CompactionOutcome::NothingToSummarise,
+            before,
+        ));
     }
 
     // chela#844 W3-2: manual instructions reach the summariser as user text
@@ -436,7 +442,7 @@ pub fn compact_session<C: ApiClient>(
             target_tokens,
             client,
             instructions.as_deref(),
-        )
+        )?
     };
 
     // BOTH paths lead with a synthetic user message — the summary, or the notice that
@@ -510,7 +516,7 @@ pub fn compact_session<C: ApiClient>(
 
     let compacted_session = compaction::rebuild_session(session, messages);
     let after = estimate_session_tokens(&compacted_session);
-    CompactionResult {
+    Ok(CompactionResult {
         // Tokens, not message count: the count is a net figure that reads 0 both when
         // nothing happened and when a message was dropped while the synthetic head was
         // added, and it says nothing about the rescue truncating in place.
@@ -528,7 +534,7 @@ pub fn compact_session<C: ApiClient>(
         summariser_usage: summariser_call.as_ref().and_then(|call| call.0),
         summariser_tail: summariser_call.as_ref().and_then(|call| call.1),
         summariser_calls: summariser_call.map(|call| call.2).unwrap_or_default(),
-    }
+    })
 }
 
 /// Remove any [`compaction::SUMMARY_PREFIX`] the summariser emitted inside its own text.
@@ -563,7 +569,9 @@ type SummariserCall = (
     Vec<(Option<String>, Option<TokenUsage>)>,
 );
 
-/// Ask the provider to summarise `messages`. Returns an empty summary on every failure
+type Summary = (CompactionOutcome, String, Option<SummariserCall>);
+
+/// Ask the provider to summarise `messages`. Except for a credit refusal, return an empty summary on each failure
 /// mode, alongside the [`CompactionOutcome`] that says which one it was, and
 /// `Some((usage, cost tail))` whenever the provider answered (the call is counted even when
 /// `usage` is `None`).
@@ -572,7 +580,7 @@ fn summarise<C: ApiClient>(
     target_tokens: usize,
     client: &mut C,
     instructions: Option<&str>,
-) -> (CompactionOutcome, String, Option<SummariserCall>) {
+) -> Result<Summary, RuntimeError> {
     // BOUND THE REQUEST. `messages` is everything but the preserved window, and this runs
     // only once occupancy is already past 80% — so sending it whole is a request the
     // provider is likely to reject for length, at exactly the moment summarising is worth
@@ -603,7 +611,7 @@ fn summarise<C: ApiClient>(
     let rendered = compaction::render_for_summary(&bounded);
     if rendered.is_empty() {
         eprintln!("[compact] nothing renderable to summarise, dropping oldest instead");
-        return (CompactionOutcome::NothingRenderable, String::new(), None);
+        return Ok((CompactionOutcome::NothingRenderable, String::new(), None));
     }
     // chela#844 W3-2: /compact [instructions] — user text appended AFTER the
     // transcript so the summariser reads it as guidance about the summary, not
@@ -638,6 +646,7 @@ fn summarise<C: ApiClient>(
     };
     let (events, provider_finished) = match client.stream(request) {
         Ok(outcome) => (outcome.events, outcome.provider_finished),
+        Err(error) if error.is_credits_exhausted() => return Err(error),
         Err(error) => {
             // Sanitised: the message can carry a provider response body verbatim
             // (`chela-providers`' `ApiError::Api` formats one when the JSON shape is
@@ -646,7 +655,7 @@ fn summarise<C: ApiClient>(
                 "[compact] summarisation failed, falling back to drop-oldest: {}",
                 sanitise_for_terminal(&error.to_string())
             );
-            return (CompactionOutcome::SummariserFailed, String::new(), None);
+            return Ok((CompactionOutcome::SummariserFailed, String::new(), None));
         }
     };
 
@@ -714,11 +723,11 @@ fn summarise<C: ApiClient>(
             "[compact] the summarisation stream ended without a stop event — treating the \
              partial summary as unusable and dropping oldest instead"
         );
-        return (
+        return Ok((
             CompactionOutcome::SummariserFailed,
             String::new(),
             Some((usage, tail, calls)),
-        );
+        ));
     }
     if text.trim().is_empty() {
         eprintln!(
@@ -730,18 +739,18 @@ fn summarise<C: ApiClient>(
             }
         );
         // Usage still travels: the call happened and it cost money.
-        return (
+        return Ok((
             CompactionOutcome::SummariserFailed,
             String::new(),
             Some((usage, tail, calls)),
-        );
+        ));
     }
     let outcome = if covered_everything {
         CompactionOutcome::Summarised
     } else {
         CompactionOutcome::SummarisedPartially
     };
-    (outcome, text, Some((usage, tail, calls)))
+    Ok((outcome, text, Some((usage, tail, calls))))
 }
 
 /// The control/bidi filter shared by every terminal-bound writer —
@@ -905,13 +914,24 @@ mod tests {
     }
 
     use super::{
-        compact_session, estimate_session_tokens, is_context_exhausted, provider_warning_line,
-        CompactTrigger, CompactionConfig, CompactionOutcome, SUMMARY_SYSTEM,
+        estimate_session_tokens, is_context_exhausted, provider_warning_line, CompactTrigger,
+        CompactionConfig, CompactionOutcome, CompactionResult, SUMMARY_SYSTEM,
     };
     use crate::conversation::{ApiClient, ApiRequest, AssistantEvent, RuntimeError, StreamOutcome};
     use chela_context::{
         compaction, ContentBlock, ConversationMessage, MessageRole, Session, TokenUsage,
     };
+
+    fn compact_session<C: ApiClient>(
+        session: &Session,
+        config: CompactionConfig,
+        target: usize,
+        client: &mut C,
+        trigger: &CompactTrigger,
+    ) -> CompactionResult {
+        super::compact_session(session, config, target, client, trigger)
+            .expect("compaction succeeds or falls back")
+    }
 
     /// Replays one scripted response, and records what it was asked.
     struct ScriptedClient {

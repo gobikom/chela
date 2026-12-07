@@ -853,7 +853,12 @@ rm -rf "$LOOP_TREE"
 #     AND NEVER WRITTEN.
 NUMERIC_TREE=$(fixture_tree)
 printf 'const A: u8 = 0;\n' > "$NUMERIC_TREE/crates/chela/src/lib.rs"
-sed -i "s/^chela = $CHELA_BUDGET$/chela = $CHELA_BUDGET # inline comment/" "$NUMERIC_TREE/loc-budget.toml"
+# The live budget can already have a comment. Replace only the production
+# budget, not the identically named test-LOC baseline, and prove the mutation landed.
+sed -i '/^\[budgets\]$/,/^\[/ s/^chela[[:space:]]*=.*/chela = '"$CHELA_BUDGET"' # inline comment/' "$NUMERIC_TREE/loc-budget.toml"
+if ! grep -Fxq "chela = $CHELA_BUDGET # inline comment" "$NUMERIC_TREE/loc-budget.toml"; then
+  echo "SELF-TEST FAIL: could not plant the inline-comment budget"; exit 1
+fi
 inline_output=$(cd "$NUMERIC_TREE" && scripts/loc-gate.sh 2>&1 || true)
 if ! grep -q "chela = 1 / $CHELA_BUDGET" <<<"$inline_output"; then
   rm -rf "$NUMERIC_TREE"

@@ -4,7 +4,7 @@
 //! detection and auth resolution. The agent loop uses provider-agnostic
 //! types; wire-format translation lives inside each provider.
 
-use crate::error::ApiError;
+use crate::error::{ApiError, BaseUrlProblem};
 use crate::Credential;
 
 /// Known LLM provider families.
@@ -14,6 +14,8 @@ pub enum ProviderKind {
     OpenAI,
     GLM,
     ChatGptCodex,
+    /// `grok-sub/<model>` — xAI Grok subscription via cli-chat-proxy (chela#1240).
+    Grok,
 }
 
 impl ProviderKind {
@@ -25,7 +27,11 @@ impl ProviderKind {
         // Checked BEFORE the gpt- fallback: `chatgpt-codex/gpt-5.5` does not
         // start with `gpt-` today, but the explicit ordering documents the
         // intent and stays correct if the suffix convention ever changes.
-        if model.starts_with("chatgpt-codex/") {
+        // `grok-sub/` is the same kind of explicit route: a bare `grok-4.7`
+        // (no prefix) stays Anthropic.
+        if model.starts_with("grok-sub/") {
+            Self::Grok
+        } else if model.starts_with("chatgpt-codex/") {
             Self::ChatGptCodex
         } else if model.starts_with("gpt-")
             || model.starts_with("o1-")
@@ -49,6 +55,8 @@ impl ProviderKind {
             // Placeholder only — ChatGptCodex auth is FILE-based, resolved by
             // `codex_auth_store::resolve_for_profile`, not by this env var.
             Self::ChatGptCodex => "CHATGPT_CODEX_TOKEN",
+            // Placeholder only — Grok auth is FILE-based (`login_grok`), not this env var.
+            Self::Grok => "GROK_SUB_TOKEN",
         }
     }
 
@@ -74,6 +82,7 @@ impl ProviderKind {
             Self::OpenAI => Some("OPENAI_BASE_URL"),
             Self::GLM => Some("GLM_BASE_URL"),
             Self::ChatGptCodex => Some("CHATGPT_CODEX_BASE_URL"),
+            Self::Grok => Some("GROK_SUB_BASE_URL"),
         }
     }
 
@@ -87,20 +96,64 @@ impl ProviderKind {
             // official Codex CLI and thClaws use, NOT the public
             // `api.openai.com/v1/responses` Responses API.
             Self::ChatGptCodex => "https://chatgpt.com/backend-api/codex/responses",
+            Self::Grok => "https://cli-chat-proxy.grok.com/v1/responses",
         }
     }
 
     /// Resolve this provider's base URL: [`base_url_env`](Self::base_url_env)'s
     /// override if set, else [`default_base_url`](Self::default_base_url).
-    /// Centralizes the env-or-default pattern that was hand-rolled at every
-    /// GLM/OpenAI/ChatGptCodex construction call site (chela#325 review) —
-    /// Anthropic is excluded: its base URL goes through `read_base_url`,
-    /// which additionally validates the URL against the auth mode in use.
-    pub fn resolve_base_url(self) -> String {
-        self.base_url_env()
-            .and_then(|var| std::env::var(var).ok())
-            .unwrap_or_else(|| self.default_base_url().to_string())
+    ///
+    /// ChatGPT Codex and Grok run the override through [`crate::client::validate_base_url`]
+    /// (https, or http on loopback, no userinfo). Empty or whitespace is the default.
+    /// A non-unicode value is [`ApiError::InvalidBaseUrl`] and is never substituted.
+    /// Other providers keep the previous env-or-default string, including an empty one.
+    /// Anthropic's own client still uses `read_base_url`.
+    ///
+    /// # Errors
+    /// [`ApiError::InvalidBaseUrl`] for a refused Codex or Grok override. The error names
+    /// the variable and the check, and does not quote the value.
+    pub fn resolve_base_url(self) -> Result<String, ApiError> {
+        let Some(var) = self.base_url_env() else {
+            return Ok(self.default_base_url().to_string());
+        };
+        if !matches!(self, Self::ChatGptCodex | Self::Grok) {
+            return Ok(std::env::var(var)
+                .ok()
+                .unwrap_or_else(|| self.default_base_url().to_string()));
+        }
+        match std::env::var(var) {
+            Err(std::env::VarError::NotPresent) => Ok(self.default_base_url().to_string()),
+            // The payload is the raw bytes. Drop them; the error must not carry the value.
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(ApiError::InvalidBaseUrl(var, BaseUrlProblem::Unparseable))
+            }
+            Ok(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Ok(self.default_base_url().to_string());
+                }
+                crate::client::validate_base_url(trimmed)
+                    .map_err(|problem| ApiError::InvalidBaseUrl(var, problem))?;
+                Ok(trimmed.to_string())
+            }
+        }
     }
+}
+
+/// Grok proxy origin: the validated Grok base URL with a trailing `/responses` removed.
+///
+/// # Errors
+/// [`ApiError::InvalidBaseUrl`] when `GROK_SUB_BASE_URL` is set and refused. A bad override
+/// is not replaced with the default.
+pub fn grok_proxy_root() -> Result<String, ApiError> {
+    let trimmed = ProviderKind::Grok
+        .resolve_base_url()?
+        .trim_end_matches('/')
+        .to_string();
+    Ok(trimmed
+        .strip_suffix("/responses")
+        .unwrap_or(&trimmed)
+        .to_string())
 }
 
 /// Auth source resolved for a specific provider.
@@ -119,6 +172,38 @@ pub enum ProviderAuth {
     },
 }
 
+/// `Grok` is the subscription route at present. An xAI API key on an xAI
+/// transport is paid; the subscription constructor never uses `ApiKey`.
+pub fn is_paid_api(kind: ProviderKind, auth: &ProviderAuth) -> bool {
+    matches!(
+        kind,
+        ProviderKind::Anthropic | ProviderKind::OpenAI | ProviderKind::Grok
+    ) && matches!(
+        auth,
+        ProviderAuth::ApiKey(_) | ProviderAuth::ApiKeyAndBearer { .. }
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn paid_routes_require_api_key_auth() {
+    let key = ProviderAuth::ApiKey(Credential::new("fixture"));
+    for provider in [
+        ProviderKind::Anthropic,
+        ProviderKind::OpenAI,
+        ProviderKind::Grok,
+    ] {
+        assert!(is_paid_api(provider, &key));
+        assert!(!is_paid_api(provider, &ProviderAuth::None));
+    }
+    assert!(!is_paid_api(
+        ProviderKind::Anthropic,
+        &ProviderAuth::BearerToken(Credential::new("fixture"))
+    ));
+    assert!(!is_paid_api(ProviderKind::ChatGptCodex, &key));
+    assert!(!is_paid_api(ProviderKind::GLM, &key));
+}
+
 /// Resolve auth for a specific provider from environment variables.
 ///
 /// Each provider reads its own env vars — `gpt-*` reads `OPENAI_API_KEY`,
@@ -127,11 +212,10 @@ pub enum ProviderAuth {
 /// # Errors
 /// [`ApiError::MissingApiKey`] when no credential is found.
 pub fn resolve_provider_auth(kind: ProviderKind) -> Result<ProviderAuth, ApiError> {
-    // ChatGptCodex auth is FILE-based (access_token + account_id resolved
-    // together by `codex_auth_store::resolve_for_profile` in the
-    // ChatGptCodex build arm) — the generic ProviderAuth enum cannot carry
-    // the account_id, so nothing is resolved here.
-    if kind == ProviderKind::ChatGptCodex {
+    // ChatGptCodex and Grok auth are FILE-based (resolved in their build arms).
+    // The generic ProviderAuth enum cannot carry the Codex account id, so
+    // nothing is resolved here.
+    if matches!(kind, ProviderKind::ChatGptCodex | ProviderKind::Grok) {
         return Ok(ProviderAuth::None);
     }
 
@@ -374,6 +458,39 @@ mod tests {
     }
 
     #[test]
+    fn detect_grok_sub_models() {
+        assert_eq!(
+            ProviderKind::detect("grok-sub/grok-4.7"),
+            ProviderKind::Grok
+        );
+        // A bare `grok-…` id has no routing prefix and stays on the default
+        // provider. The subscription route is only `grok-sub/`.
+        assert_eq!(ProviderKind::detect("grok-4.7"), ProviderKind::Anthropic);
+        // Bare prefix still routes to the subscription provider — the
+        // empty-model rejection happens later, at request build time.
+        assert_eq!(ProviderKind::detect("grok-sub/"), ProviderKind::Grok);
+    }
+
+    #[test]
+    fn detect_grok_sub_before_openai() {
+        let detected = ProviderKind::detect("grok-sub/gpt-5.5");
+        assert_eq!(detected, ProviderKind::Grok);
+        assert_ne!(detected, ProviderKind::OpenAI);
+        assert_eq!(ProviderKind::Grok.api_key_env(), "GROK_SUB_TOKEN");
+        assert_eq!(ProviderKind::Grok.base_url_env(), Some("GROK_SUB_BASE_URL"));
+        assert_eq!(
+            ProviderKind::Grok.default_base_url(),
+            "https://cli-chat-proxy.grok.com/v1/responses"
+        );
+    }
+
+    #[test]
+    fn resolve_provider_auth_none_for_grok() {
+        let result = resolve_provider_auth(ProviderKind::Grok);
+        assert!(matches!(result, Ok(ProviderAuth::None)));
+    }
+
+    #[test]
     fn provider_error_from_status() {
         let err = ProviderError::from_status(429, "rate limited");
         assert_eq!(err.kind, ProviderErrorKind::RateLimited);
@@ -384,5 +501,226 @@ mod tests {
 
         let err = ProviderError::from_status(500, "server error");
         assert_eq!(err.kind, ProviderErrorKind::Transient);
+    }
+
+    /// Restores one env var, including when an assertion panics. Hold [`crate::test_env_lock`].
+    struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+
+    impl EnvRestore {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self(key, previous)
+        }
+
+        fn clear(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self(key, previous)
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match self.1.take() {
+                Some(value) => std::env::set_var(self.0, value),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    fn not_quoted(error: &ApiError, needles: &[&str]) {
+        let text = format!("{error} {error:?}");
+        for needle in needles {
+            assert!(!text.contains(needle), "{needle} in {text}");
+        }
+    }
+
+    #[test]
+    fn grok_proxy_root_strips_responses() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::clear("GROK_SUB_BASE_URL");
+        assert_eq!(
+            grok_proxy_root().expect("default"),
+            "https://cli-chat-proxy.grok.com/v1"
+        );
+        std::env::set_var("GROK_SUB_BASE_URL", "http://127.0.0.1:9/v1/responses");
+        assert_eq!(
+            grok_proxy_root().expect("loopback"),
+            "http://127.0.0.1:9/v1"
+        );
+        std::env::set_var("GROK_SUB_BASE_URL", "http://127.0.0.1:9/v1/responses/");
+        assert_eq!(
+            grok_proxy_root().expect("trailing slash"),
+            "http://127.0.0.1:9/v1"
+        );
+    }
+
+    /// B1: an https override is used as given, including a `/responses` suffix.
+    #[test]
+    fn grok_https_base_url_override_is_used() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::set("GROK_SUB_BASE_URL", "https://proxy.example/responses");
+        assert_eq!(
+            ProviderKind::Grok.resolve_base_url().expect("https"),
+            "https://proxy.example/responses"
+        );
+    }
+
+    /// B2: http is allowed on loopback.
+    #[test]
+    fn grok_loopback_http_base_url_is_used() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::set("GROK_SUB_BASE_URL", "http://127.0.0.1:8080/responses");
+        assert_eq!(
+            ProviderKind::Grok.resolve_base_url().expect("loopback"),
+            "http://127.0.0.1:8080/responses"
+        );
+    }
+
+    /// B3: cleartext to a non-loopback host is refused, and the value is not quoted.
+    #[test]
+    fn grok_insecure_non_loopback_base_url_is_refused() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::set("GROK_SUB_BASE_URL", "http://proxy.example/");
+        let error = ProviderKind::Grok.resolve_base_url().expect_err("refused");
+        assert!(matches!(
+            error,
+            ApiError::InvalidBaseUrl("GROK_SUB_BASE_URL", BaseUrlProblem::InsecureNonLoopback)
+        ));
+        not_quoted(&error, &["proxy.example", "http://proxy"]);
+    }
+
+    /// B4: userinfo is refused, and neither the user nor the password is quoted.
+    #[test]
+    fn grok_base_url_with_userinfo_is_refused() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::set("GROK_SUB_BASE_URL", "https://user:pw@proxy.example/");
+        let error = ProviderKind::Grok.resolve_base_url().expect_err("refused");
+        assert!(matches!(
+            error,
+            ApiError::InvalidBaseUrl("GROK_SUB_BASE_URL", BaseUrlProblem::EmbeddedCredentials)
+        ));
+        not_quoted(&error, &["user:pw", "pw", "proxy.example"]);
+    }
+
+    /// B5: unset, empty, and whitespace are the default. Non-unicode is unparseable.
+    #[test]
+    fn grok_unset_empty_or_blank_base_url_is_the_default() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::clear("GROK_SUB_BASE_URL");
+        let default = ProviderKind::Grok.default_base_url();
+        assert_eq!(
+            ProviderKind::Grok.resolve_base_url().expect("unset"),
+            default
+        );
+        std::env::set_var("GROK_SUB_BASE_URL", "");
+        assert_eq!(
+            ProviderKind::Grok.resolve_base_url().expect("empty"),
+            default
+        );
+        std::env::set_var("GROK_SUB_BASE_URL", "   ");
+        assert_eq!(
+            ProviderKind::Grok.resolve_base_url().expect("blank"),
+            default
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            std::env::set_var(
+                "GROK_SUB_BASE_URL",
+                std::ffi::OsString::from_vec(vec![0xff, 0xfe]),
+            );
+            let error = ProviderKind::Grok.resolve_base_url().expect_err("bytes");
+            assert!(matches!(
+                error,
+                ApiError::InvalidBaseUrl("GROK_SUB_BASE_URL", BaseUrlProblem::Unparseable)
+            ));
+            not_quoted(&error, &["proxy.example"]);
+        }
+    }
+
+    /// B6: Codex uses the same rules, and the same default when the override is blank.
+    #[test]
+    fn codex_base_url_override_follows_the_same_rules() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::clear("CHATGPT_CODEX_BASE_URL");
+        let default = ProviderKind::ChatGptCodex.default_base_url();
+        let resolve = || ProviderKind::ChatGptCodex.resolve_base_url();
+        assert_eq!(resolve().expect("unset"), default);
+        std::env::set_var("CHATGPT_CODEX_BASE_URL", "  ");
+        assert_eq!(resolve().expect("blank"), default);
+        std::env::set_var("CHATGPT_CODEX_BASE_URL", "");
+        assert_eq!(resolve().expect("empty"), default);
+        std::env::set_var("CHATGPT_CODEX_BASE_URL", "https://proxy.example/responses");
+        assert_eq!(resolve().expect("https"), "https://proxy.example/responses");
+        std::env::set_var("CHATGPT_CODEX_BASE_URL", "http://127.0.0.1:8080/responses");
+        assert_eq!(
+            resolve().expect("loopback"),
+            "http://127.0.0.1:8080/responses"
+        );
+        std::env::set_var("CHATGPT_CODEX_BASE_URL", "http://proxy.example/");
+        let insecure = resolve().expect_err("insecure");
+        assert!(matches!(
+            insecure,
+            ApiError::InvalidBaseUrl(
+                "CHATGPT_CODEX_BASE_URL",
+                BaseUrlProblem::InsecureNonLoopback
+            )
+        ));
+        not_quoted(&insecure, &["proxy.example"]);
+        std::env::set_var("CHATGPT_CODEX_BASE_URL", "https://user:pw@proxy.example/");
+        let embedded = resolve().expect_err("userinfo");
+        assert!(matches!(
+            embedded,
+            ApiError::InvalidBaseUrl(
+                "CHATGPT_CODEX_BASE_URL",
+                BaseUrlProblem::EmbeddedCredentials
+            )
+        ));
+        not_quoted(&embedded, &["user:pw", "pw", "proxy.example"]);
+    }
+
+    /// B5: a refused override names the variable, for Grok, Codex, and Anthropic.
+    #[test]
+    fn refused_base_url_names_its_variable() {
+        let _lock = crate::test_env_lock();
+        for (kind, var) in [
+            (ProviderKind::Grok, "GROK_SUB_BASE_URL"),
+            (ProviderKind::ChatGptCodex, "CHATGPT_CODEX_BASE_URL"),
+        ] {
+            let _env = EnvRestore::set(var, "http://proxy.example/");
+            let text = kind.resolve_base_url().expect_err("refused").to_string();
+            assert!(text.starts_with(&format!("{var} rejected:")), "{text}");
+            assert!(!text.contains("proxy.example"), "{text}");
+            assert!(!text.contains("http://"), "{text}");
+        }
+        let _env = EnvRestore::set("ANTHROPIC_BASE_URL", "http://proxy.example/");
+        let text = crate::read_base_url().expect_err("refused").to_string();
+        assert!(text.starts_with("ANTHROPIC_BASE_URL rejected:"), "{text}");
+        assert!(!text.contains("proxy.example"), "{text}");
+        assert!(!text.contains("http://"), "{text}");
+    }
+
+    /// B6: the refused value is absent from Display and Debug.
+    #[test]
+    fn refused_base_url_never_quotes_the_value() {
+        let _lock = crate::test_env_lock();
+        let _env = EnvRestore::set(
+            "GROK_SUB_BASE_URL",
+            "https://user:SECRET-INNER@proxy.example/hidden",
+        );
+        let error = ProviderKind::Grok.resolve_base_url().expect_err("refused");
+        assert!(error.to_string().starts_with("GROK_SUB_BASE_URL rejected:"));
+        not_quoted(
+            &error,
+            &[
+                "SECRET-INNER",
+                "proxy.example",
+                "https://",
+                "hidden",
+                "user:",
+            ],
+        );
     }
 }

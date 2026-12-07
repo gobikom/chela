@@ -183,24 +183,53 @@ def test_timeout_still_kills_and_records_stderr(tmp_path, monkeypatch, ctx):
     assert r["stderr_lines"] == 2 and r["stderr_warning_lines"] == 1
 
 
-def test_an_escaped_child_holding_stderr_does_not_hang_the_run(tmp_path, monkeypatch, ctx):
+JOIN_BOUND_SECS = 10  # main's end-to-end bound, now applied from the escapee's readiness onward
+
+
+def _escaped_child_run(tmp_path, monkeypatch, ctx):
+    """Run a harness whose child escapes into its own session and holds stderr open.
+
+    Returns (record, total_secs, join_secs). join_secs runs from the escapee's ready marker
+    (written AFTER setsid) to the end of the run: the stub exit, the wait and the stderr join.
+    The fixture's own readiness wait is excluded, so host load cannot widen the join bound (#1195).
+    """
     pidfile = tmp_path / "escaped.pid"
+    ready = tmp_path / "escaped.ready"
     t0 = time.time()
     try:
         # B36: killpg ends a child left in the harness's group, so only one that escaped it (its own
-        # session) can still hold the pipe when the join ends
+        # session) can still hold the pipe when the join ends. The stub waits (30 s, polling) for the
+        # child's own marker written AFTER setsid, so host load cannot let killpg reap it first (#1195).
         r = _go(tmp_path, monkeypatch, ctx,
                 f"printf '%s\\n' '{END}'; echo 'warning: early' >&2; "
-                f"python3 -c 'import os,time; os.setsid(); time.sleep(12)' & echo $! > {pidfile}; exit 0")
-        assert time.time() - t0 < 10
-        assert r["stderr_lines"] == 1 and r["stderr_incomplete"] is True
+                f"python3 -c 'import os,time; os.setsid(); open(\"{ready}\", \"w\").close(); time.sleep(40)' & "
+                f"echo $! > {pidfile}; i=0; while [ ! -e {ready} ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; exit 0")
+        end = time.time()
+        assert ready.exists(), "the escapee never reported it had left the group"
+        return r, end - t0, end - ready.stat().st_mtime
     finally:
         try:
             os.kill(int(pidfile.read_text()), signal.SIGKILL)
         except (OSError, ValueError):
             pass
+
+
+def test_an_escaped_child_holding_stderr_does_not_hang_the_run(tmp_path, monkeypatch, ctx):
+    r, total, join = _escaped_child_run(tmp_path, monkeypatch, ctx)
+    assert join < JOIN_BOUND_SECS, f"the run took {join:.1f}s after the escapee was ready"
+    assert total < 30  # the readiness wait plus the join; an unbounded join never gets here
+    assert r["stderr_lines"] == 1 and r["stderr_incomplete"] is True
     r = _go(tmp_path, monkeypatch, ctx, f"printf '%s\\n' '{END}'; echo 'x' >&2")
     assert "stderr_incomplete" not in r
+
+
+def test_the_join_bound_rejects_a_slow_stderr_join(tmp_path, monkeypatch, ctx):
+    # Regression control for the bound above: a 12 s join (the escapee still holds the pipe)
+    # must land outside JOIN_BOUND_SECS, so the test above cannot pass a join that slow.
+    monkeypatch.setattr(run, "STDERR_JOIN_SECS", 12)
+    r, _, join = _escaped_child_run(tmp_path, monkeypatch, ctx)
+    assert join >= JOIN_BOUND_SECS, f"a 12s join measured {join:.1f}s"
+    assert r["stderr_incomplete"] is True
 
 
 def test_stderr_only_output_is_activity_for_stall_detection(tmp_path, monkeypatch, ctx):

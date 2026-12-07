@@ -4,7 +4,7 @@
 //! Tool calls use the function-calling envelope.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chela_kernel::{AssistantEvent, TokenUsage};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
@@ -27,9 +27,27 @@ pub struct OpenAIClient {
     api_key: Credential,
     base_url: String,
     redactor: Option<SecretRedactor>,
+    /// chela#1239: bounds `.send()` and a non-success error body. A success body stream is not cut.
+    pub attempt_deadline: Option<Instant>,
+    paid_guard: Option<crate::paid_send::PaidGuard>,
 }
 
 impl OpenAIClient {
+    pub fn set_send_guard(
+        &mut self,
+        kind: crate::ProviderKind,
+        guard: Option<std::sync::Arc<dyn chela_context::paid_budget::SendGuard>>,
+    ) {
+        use crate::{
+            paid_send::PaidGuard,
+            provider::{is_paid_api, ProviderAuth},
+        };
+        let auth = ProviderAuth::ApiKey(self.api_key.clone());
+        self.paid_guard = guard
+            .filter(|_| is_paid_api(kind, &auth))
+            .map(PaidGuard::new);
+    }
+
     pub fn new(api_key: Credential) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
@@ -41,6 +59,8 @@ impl OpenAIClient {
             api_key,
             base_url: DEFAULT_BASE_URL.to_string(),
             redactor: None,
+            attempt_deadline: None,
+            paid_guard: None,
         }
     }
 
@@ -114,22 +134,48 @@ impl OpenAIClient {
         };
         let body = serde_json::to_string(req_ref).map_err(ApiError::Json)?;
 
-        let response = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .body(body)
-            .send()
-            .await
-            .map_err(ApiError::Http)?;
-
-        let status = response.status();
-        if !status.is_success() {
+        let mut hold = self
+            .paid_guard
+            .as_ref()
+            .map(|guard| {
+                guard.reserve(
+                    &request.model,
+                    body.len(),
+                    request
+                        .max_completion_tokens
+                        .or(request.max_tokens)
+                        .ok_or_else(|| {
+                            guard.refusal(chela_context::paid_budget::BudgetError::InvalidAmount)
+                        })?,
+                )
+            })
+            .transpose()?;
+        let http = if hold.is_some() {
+            crate::paid_send::http()
+        } else {
+            &self.http
+        };
+        let deadline = self.attempt_deadline;
+        // A non-success body is inside the deadline. A success body stream stays outside it.
+        let response = crate::error::bound_response_headers(deadline, async {
+            let response = match http.post(&url).headers(headers).body(body).send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    return Err(match hold.take() {
+                        Some(hold) => hold.transport_error(error),
+                        None => ApiError::Http(error),
+                    })
+                }
+            };
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            let status = response.status();
             let retry_after = crate::error::retry_after_from_headers(response.headers());
             // chela#901: a decode failure is surfaced, never an empty body.
-            let body_text = crate::error::read_error_body(response).await;
+            let body_text = crate::error::read_error_body_with_hold(response, hold.take()).await;
             let code = crate::error::parse_error_code(&body_text);
-            return Err(ApiError::Api {
+            Err(ApiError::Api {
                 status,
                 error_type: None,
                 message: Some(body_text.clone()),
@@ -137,8 +183,9 @@ impl OpenAIClient {
                 retryable: status.is_server_error(),
                 provider: Some("openai".to_string()),
                 rate_limit: Box::new(crate::error::RateLimitInfo { code, retry_after }),
-            });
-        }
+            })
+        })
+        .await?;
 
         // Read SSE stream — byte-buffer at event boundaries (thClaws pattern)
         let mut buffer = Vec::new();
@@ -188,7 +235,20 @@ impl OpenAIClient {
             }
         }
 
-        Ok(tagged_events(chunks, &request.model))
+        let terminal_usage = chunks
+            .last()
+            .is_some_and(|chunk| chunk.choices.is_empty() && chunk.usage.is_some());
+        let serving = chunks.iter().find_map(|chunk| chunk.model.clone());
+        let result = tagged_events(chunks, &request.model);
+        let guard = hold.filter(|_| terminal_usage);
+        let usage = result.0.iter().find_map(|event| match event {
+            AssistantEvent::Usage(usage) => Some(*usage),
+            _ => None,
+        });
+        if let (Some(hold), Some(usage)) = (guard, usage) {
+            hold.model_usage(&request.model, serving.as_deref(), usage);
+        }
+        Ok(result)
     }
 }
 
@@ -550,6 +610,139 @@ fn openai_chunks_to_events(chunks: Vec<OpenAIStreamChunk>) -> (Vec<AssistantEven
 }
 
 #[cfg(test)]
+mod paid_wire_tests {
+    use super::*;
+    use chela_context::paid_budget::{estimate_micros, BudgetError, BudgetLedger, SendGuard};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn paid_openai_wire_reserves_and_settles_conservatively() {
+        let req = OpenAIChatRequest {
+            model: "gpt-5.5".into(),
+            messages: vec![],
+            tools: None,
+            max_tokens: Some(64),
+            max_completion_tokens: None,
+            stream: true,
+            stream_options: None,
+        };
+        let body = serde_json::to_vec(&req).unwrap();
+        let cap = estimate_micros(&req.model, None, body.len() as u32 + 256, 64).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("chela-openai-paid-wire-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Cleanup(dir);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let done = "data: [DONE]\n\n";
+        let partial_usage = "data: {\"model\":\"gpt-5.5\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n";
+        let final_usage = |model: &str| {
+            format!(
+            "data: {{\"model\":\"{model}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":2,\"completion_tokens\":3}}}}\n\n{done}"
+        )
+        };
+        // 2 input × 2.5 + 3 output × 10 = 35 micros at the built-in rate.
+        for (i, (status, payload, spent)) in [
+            (Some("502 Bad Gateway"), "{}", cap),
+            (Some("401 Unauthorized"), "{}", 0),
+            (Some("200 OK"), done, cap),
+            (Some("200 OK"), partial_usage, cap),
+            (Some("200 OK"), &final_usage("gpt-5.5-2026-01-02"), 35),
+            (Some("200 OK"), &final_usage("gpt-4o"), 35),
+            (Some("200 OK"), &final_usage("fixture-unknown"), cap),
+            (Some("200 OK"), &final_usage("claude-opus-5"), cap),
+            (None, "", cap), // request read, then drop before status
+            (None, "", 0),   // connection refused before sending
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = OpenAIClient::new(Credential::new("fixture"))
+                .with_base_url(format!("http://{}", listener.local_addr().unwrap()));
+            let ledger = Arc::new(BudgetLedger::new(dir.0.join(format!("{i}.db")), cap));
+            client.set_send_guard(crate::ProviderKind::OpenAI, Some(ledger.clone()));
+            let mut probe = Some(listener.try_clone().unwrap());
+            let server = if i == 9 {
+                drop(probe.take());
+                drop(listener);
+                None
+            } else {
+                let body = body.clone();
+                let payload = payload.to_owned();
+                let ledger = ledger.clone();
+                Some(std::thread::spawn(move || {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap() != 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                    let mut wire = vec![0; body.len()];
+                    reader.read_exact(&mut wire).unwrap();
+                    assert_eq!(wire, body);
+                    assert!(
+                        matches!(ledger.reserve(1), Err(BudgetError::Exhausted)),
+                        "hold must already exist at the wire"
+                    );
+                    if let Some(status) = status {
+                        write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+                    }
+                }))
+            };
+            client.attempt_deadline = Some(Instant::now() + Duration::from_secs(3));
+            let result = runtime.block_on(client.stream_chat(&req));
+            if let Some(server) = server {
+                server.join().unwrap();
+            }
+            match status {
+                Some("200 OK") => {
+                    result.unwrap();
+                }
+                Some("401 Unauthorized") => assert!(result.unwrap_err().is_auth_failure()),
+                Some("502 Bad Gateway") => assert!(
+                    matches!(result, Err(ApiError::Api { status, .. }) if status.as_u16() == 502)
+                ),
+                _ => assert!(
+                    matches!(result, Err(ApiError::Http(error)) if error.is_connect() == (i == 9))
+                ),
+            }
+            if i == 0 {
+                client.attempt_deadline = Some(Instant::now() + Duration::from_secs(1));
+                let retry = runtime.block_on(client.stream_chat(&req));
+                assert!(matches!(
+                    retry,
+                    Err(ApiError::PaidBudget(BudgetError::Exhausted, _))
+                ));
+                let probe = probe.unwrap();
+                probe.set_nonblocking(true).unwrap();
+                assert!(
+                    matches!(probe.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+                );
+            }
+            assert!(
+                matches!(ledger.reserve(cap - spent + 1), Err(BudgetError::Exhausted)),
+                "case {i}"
+            );
+            let _reservation = ledger
+                .reserve(cap - spent)
+                .unwrap_or_else(|e| panic!("case {i}: {e}"));
+        }
+    }
+}
+
+#[cfg(test)]
 mod serving_model_tests {
     use super::*;
 
@@ -840,5 +1033,77 @@ mod live_tests {
         server.join().expect("server");
         assert!(outcome.is_err(), "the error frame is an error");
         assert_eq!(deltas, ["Hel"]);
+    }
+}
+
+/// chela#1262: a 500 whose body never arrives is the attempt deadline, not `READ_TIMEOUT`.
+#[cfg(test)]
+mod error_body_deadline {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn stall_after_500_headers() -> std::net::SocketAddr {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let head = "HTTP/1.1 500 Internal Server Error\r\n\
+                    content-type: text/plain\r\ncontent-length: 64\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn stalled_500_error_body_returns_attempt_deadline() {
+        let addr = stall_after_500_headers();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            let mut client =
+                OpenAIClient::new(Credential::new("key")).with_base_url(format!("http://{addr}"));
+            client.http = reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .no_proxy()
+                .build()
+                .expect("http");
+            client.attempt_deadline = Some(Instant::now() + Duration::from_millis(300));
+            let request = OpenAIChatRequest {
+                model: "m".to_string(),
+                messages: vec![],
+                tools: None,
+                max_tokens: None,
+                max_completion_tokens: None,
+                stream: true,
+                stream_options: None,
+            };
+            let started = Instant::now();
+            let result = runtime.block_on(client.stream_chat(&request));
+            let _ = tx.send((
+                result.map(|_| ()).map_err(|error| error.to_string()),
+                started.elapsed(),
+            ));
+        });
+        let (result, elapsed) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("attempt deadline did not fire");
+        let message = result.expect_err("a stalled error body must hit the deadline");
+        assert!(
+            message.contains("no response headers before the attempt deadline"),
+            "{message}"
+        );
+        assert!(
+            elapsed < READ_TIMEOUT && elapsed < Duration::from_secs(2),
+            "{elapsed:?}"
+        );
     }
 }

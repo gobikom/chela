@@ -11,6 +11,7 @@ pub mod compaction;
 pub mod delegation;
 pub mod git_cmd;
 pub mod json;
+pub mod paid_budget;
 pub mod redactor;
 pub mod render;
 pub mod session;

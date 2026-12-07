@@ -263,6 +263,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     (chela#788: Haiku 5.5's long-prompt rate, version-parsed Opus tiers, dotted ids). A
     turn's `cost_usd` sums its calls' costs; task and process costs sum their turns' costs.
     So every cost in the log is recomputable from the `provider_usage` lines in the same log.
+  - **Paid API budgets.** See [Paid API budget](PAID-BUDGET.md) for host and task caps,
+    shadow rollout, and `chela usage budget`.
   - **(chela#869) Unknown cost is never $0.** `cost_usd` on `turn_end`/`task_end` and
     `total_cost_usd` on `process_end` are absent when the close made calls and none could
     be priced (every counted call unpriced, or no call carried usage); a close with no call

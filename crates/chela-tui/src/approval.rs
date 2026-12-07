@@ -59,6 +59,10 @@ pub struct PendingApproval {
     pub hidden_spans: Option<Vec<(String, String)>>,
 }
 
+/// Fixed, non-sensitive text for a card refused because its action is not fully shown.
+pub const DENY_ONLY_MASKED: &str =
+    "part of this action is hidden, so it cannot be inspected in full: deny only (n/d)";
+
 const MARK: &str = "[REDACTED:";
 
 /// The `[REDACTED:<label>]` marker at the start of `s`, if one is complete.
@@ -206,6 +210,13 @@ impl PendingApproval {
         self.display_action.as_deref().unwrap_or(&self.action)
     }
 
+    /// chela#1248: why this card can only be denied, when the approver cannot inspect the
+    /// whole action: its shown copy differs from the raw action (masked or scrubbed). A
+    /// fixed text, never the action. A reason-only mask does not count.
+    pub fn deny_only_reason(&self) -> Option<&'static str> {
+        self.display_action.is_some().then_some(DENY_ONLY_MASKED)
+    }
+
     /// The reason as the card shows it.
     pub fn shown_reason(&self) -> &str {
         self.display_reason.as_deref().unwrap_or(&self.reason)
@@ -257,6 +268,19 @@ mod tests {
         assert_eq!(a.action, "rm -rf /tmp/x");
         let v: serde_json::Value = serde_json::from_str(&a.answer_json("allow", None)).unwrap();
         assert_eq!(v["action_hash"], "deadbeef");
+    }
+
+    /// chela#1248: only a masked action makes a card deny-only; a plain one and a
+    /// reason-only mask keep the normal flow.
+    #[test]
+    fn masked_action_is_deny_only_reason_mask_is_not() {
+        let mut a = pending("bash");
+        assert!(a.deny_only_reason().is_none());
+        a.display_reason = Some("masked [REDACTED:x]".into());
+        assert!(a.deny_only_reason().is_none());
+        a.display_action = Some("rm [REDACTED:x]".into());
+        let why = a.deny_only_reason().expect("deny only");
+        assert!(!why.contains("rm"));
     }
 
     #[test]

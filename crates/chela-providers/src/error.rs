@@ -27,7 +27,7 @@ impl Display for EnvVarProblem {
     }
 }
 
-/// Why `ANTHROPIC_BASE_URL` was rejected (chela#31 item 4).
+/// Why a base-URL override was rejected (chela#31 item 4, chela#1251).
 ///
 /// Carries **no value**, for the same reason [`EnvVarProblem`] does not. The rejected URL
 /// is the one place a credential can hide in plain sight — `https://user:pass@host` — and
@@ -81,6 +81,10 @@ pub struct RateLimitInfo {
 
 #[derive(Debug)]
 pub enum ApiError {
+    PaidBudget(
+        chela_context::paid_budget::BudgetError,
+        Option<std::path::PathBuf>,
+    ),
     MissingApiKey,
     MissingProviderKey {
         env_hint: String,
@@ -91,12 +95,14 @@ pub enum ApiError {
     ExpiredOAuthToken,
     Auth(String),
     InvalidApiKeyEnv(EnvVarProblem),
-    /// `ANTHROPIC_BASE_URL` was set to something the bearer credential must not be sent to.
+    /// A base-URL override was set to something a credential must not be sent to.
     ///
+    /// The `&'static str` is the environment variable that was refused
+    /// (`ANTHROPIC_BASE_URL`, `GROK_SUB_BASE_URL`, or `CHATGPT_CODEX_BASE_URL`).
     /// Rejected rather than silently replaced with the default: a fallback hides a
     /// misconfigured or hostile value, and the operator cannot then tell which host the
-    /// credential went to.
-    InvalidBaseUrl(BaseUrlProblem),
+    /// credential went to. The refused value is not stored.
+    InvalidBaseUrl(&'static str, BaseUrlProblem),
     Http(reqwest::Error),
     Io(std::io::Error),
     Json(serde_json::Error),
@@ -138,9 +144,47 @@ pub enum ApiError {
         attempt: u32,
         base_delay: Duration,
     },
+    /// chela#1239: headers missed the attempt deadline. Retryable; the body was never read.
+    AttemptDeadline,
+}
+
+fn is_credit_refusal(status: reqwest::StatusCode, message: Option<&str>, body: &str) -> bool {
+    let matches = |text: &str| {
+        text.to_ascii_lowercase()
+            .contains("credit balance is too low")
+    };
+    if !matches!(status.as_u16(), 400 | 402) {
+        return false;
+    }
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(kind) = json.get("error").and_then(|error| error.get("type")) {
+            if !matches!(
+                kind.as_str(),
+                Some("invalid_request_error" | "billing_error")
+            ) {
+                return false;
+            }
+        }
+    }
+    message.is_some_and(matches) || matches(body)
 }
 
 impl ApiError {
+    /// A provider explicitly refused the request because its account is out of credit.
+    #[must_use]
+    pub fn is_credits_exhausted(&self) -> bool {
+        match self {
+            Self::Api {
+                status,
+                message,
+                body,
+                ..
+            } => is_credit_refusal(*status, message.as_deref(), body),
+            Self::RetriesExhausted { last_error, .. } => last_error.is_credits_exhausted(),
+            _ => false,
+        }
+    }
+
     /// Whether this error represents an authentication/authorization failure.
     ///
     /// Used by chela-tools to propagate the auth distinction through RuntimeError
@@ -190,16 +234,17 @@ impl ApiError {
                     || error.is_body()
                     || error.is_decode()
             }
-            Self::Api { retryable, .. } => *retryable,
+            Self::Api { retryable, .. } => *retryable && !self.is_credits_exhausted(),
             Self::RetriesExhausted { last_error, .. } => last_error.is_retryable(),
-            Self::InvalidSseFrame(_) | Self::StreamError { .. } => true,
-            Self::MissingApiKey
+            Self::InvalidSseFrame(_) | Self::StreamError { .. } | Self::AttemptDeadline => true,
+            Self::PaidBudget(..)
+            | Self::MissingApiKey
             | Self::MissingProviderKey { .. }
             | Self::MissingCodexAuth
             | Self::ExpiredOAuthToken
             | Self::Auth(_)
             | Self::InvalidApiKeyEnv(_)
-            | Self::InvalidBaseUrl(_)
+            | Self::InvalidBaseUrl(_, _)
             | Self::Io(_)
             | Self::Json(_)
             | Self::InvalidRequestHeader { .. }
@@ -429,9 +474,24 @@ pub fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<
 /// resulting `ApiError` carries the decode error instead of `""`. The status
 /// classification (429, 401, ...) is unaffected — it never read the body.
 pub async fn read_error_body(response: reqwest::Response) -> String {
+    read_error_body_with_hold(response, None).await
+}
+
+pub(crate) async fn read_error_body_with_hold(
+    response: reqwest::Response,
+    hold: Option<crate::paid_send::Hold>,
+) -> String {
     let status = response.status();
     match response.text().await {
-        Ok(body) => body,
+        Ok(body) => {
+            if let Some(hold) = hold.filter(|_| {
+                matches!(status.as_u16(), 400 | 401 | 403 | 404 | 413 | 422 | 429)
+                    || is_credit_refusal(status, None, &body)
+            }) {
+                hold.settle(chela_context::paid_budget::Settlement::KnownUnbilled);
+            }
+            body
+        }
         Err(decode_error) => {
             let text = format!("<undecodable {status} response body: {decode_error}>");
             let _ = writeln!(std::io::stderr(), "[chela] WARNING: {text}");
@@ -465,6 +525,13 @@ pub fn parse_error_code(body: &str) -> Option<String> {
 impl Display for ApiError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::PaidBudget(error, path) => {
+                write!(f, "paid call refused: {error}")?;
+                if let Some(path) = path {
+                    write!(f, " ({})", path.display())?;
+                }
+                Ok(())
+            }
             Self::MissingApiKey => {
                 write!(
                     f,
@@ -487,6 +554,13 @@ impl Display for ApiError {
                     "saved OAuth token is expired and no refresh token is available"
                 )
             }
+            // Fixed text, no prefix: the reload line must not carry a token or a URL.
+            Self::Auth(message)
+                if message == crate::login_grok::GROK_REFRESH_FAILED
+                    || message == crate::login_grok::GROK_REFRESH_NOT_SAVED =>
+            {
+                f.write_str(message)
+            }
             Self::Auth(message) => write!(f, "auth error: {message}"),
             Self::InvalidApiKeyEnv(error) => {
                 write!(
@@ -494,9 +568,7 @@ impl Display for ApiError {
                     "failed to read ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY: {error}"
                 )
             }
-            Self::InvalidBaseUrl(problem) => {
-                write!(f, "ANTHROPIC_BASE_URL rejected: {problem}")
-            }
+            Self::InvalidBaseUrl(var, problem) => write!(f, "{var} rejected: {problem}"),
             Self::Http(error) => write!(f, "http error: {error}"),
             Self::Io(error) => write!(f, "io error: {error}"),
             Self::Json(error) => write!(f, "json error: {error}"),
@@ -541,8 +613,25 @@ impl Display for ApiError {
                 f,
                 "retry backoff overflowed on attempt {attempt} with base delay {base_delay:?}"
             ),
+            Self::AttemptDeadline => f.write_str("no response headers before the attempt deadline"),
         }
     }
+}
+
+/// Bound the headers future. `None` is unbounded. A timeout is [`ApiError::AttemptDeadline`].
+pub(crate) async fn bound_response_headers<T>(
+    deadline: Option<std::time::Instant>,
+    fut: impl std::future::Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    let ran = if let Some(deadline) = deadline {
+        match tokio::time::timeout_at(deadline.into(), fut).await {
+            Ok(result) => result,
+            Err(_) => return Err(ApiError::AttemptDeadline),
+        }
+    } else {
+        fut.await
+    };
+    ran
 }
 
 impl std::error::Error for ApiError {}
@@ -653,6 +742,11 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
             "saved claude-sub token is expired and has no refresh token — run `chela login`"
                 .to_string(),
         ),
+        // Not a store that failed to open. Before `Io`, which is every unreadable credential.
+        _ if crate::login_grok::grok_refresh_not_saved(error) => (
+            CODE_PROVIDER_AUTH,
+            crate::login_grok::GROK_REFRESH_NOT_SAVED.to_string(),
+        ),
         // A stored credential that will not parse, or a store that will not open. `Io` covers
         // permission-denied and the parse failures the credential reader converts to
         // `InvalidData`; `Json` covers a malformed token payload.
@@ -674,7 +768,7 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
         ),
         // Not an auth fault and not a credential fault: the credential may be perfectly
         // good, and the operator action is to fix the endpoint, not to log in again.
-        ApiError::InvalidBaseUrl(_) => (
+        ApiError::InvalidBaseUrl(_, _) => (
             CODE_PROVIDER_UNREACHABLE,
             format!("{error} — unset it to use the default endpoint"),
         ),
@@ -695,6 +789,11 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
             CODE_PROVIDER_UNREACHABLE,
             format!("could not reach the provider: {error} — check connectivity and retry"),
         ),
+        // Grok 2xx body unreadable or not JSON: a refresh failure, not a store read.
+        _ if crate::login_grok::grok_refresh_failure(error) => (
+            CODE_PROVIDER_UNREACHABLE,
+            crate::login_grok::GROK_REFRESH_FAILED.to_string(),
+        ),
         other => (CODE_PROVIDER_AUTH, format!("provider auth failed: {other}")),
     }
 }
@@ -705,6 +804,42 @@ mod tests {
     use std::env::VarError;
     use std::ffi::OsString;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn credits_exhausted_is_status_and_phrase_specific() {
+        const SAMPLE: &str = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+        let api = |status, message: Option<&str>, body: &str| ApiError::Api {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            error_type: Some("invalid_request_error".into()),
+            message: message.map(str::to_owned),
+            body: body.into(),
+            retryable: true,
+            provider: Some("anthropic".into()),
+            rate_limit: Box::default(),
+        };
+        let body = serde_json::json!({ "type": "error", "error": {
+            "type": "invalid_request_error", "message": SAMPLE
+        }})
+        .to_string();
+        let exhausted = api(400, Some(SAMPLE), &body);
+        assert!(exhausted.is_credits_exhausted());
+        assert!(!exhausted.is_retryable());
+        assert!(api(402, None, &body.to_ascii_uppercase()).is_credits_exhausted());
+        assert!(api(400, Some(SAMPLE), "").is_credits_exhausted());
+        let mismatched = body.replace("invalid_request_error", "server_error");
+        assert!(!api(400, Some(SAMPLE), &mismatched).is_credits_exhausted());
+        assert!(!api(400, Some("prompt is too long"), "").is_credits_exhausted());
+        for status in [401, 429] {
+            assert!(!api(status, Some(SAMPLE), &body).is_credits_exhausted());
+        }
+        let wrapped = ApiError::RetriesExhausted {
+            attempts: 2,
+            provider: Some("anthropic".into()),
+            last_error: Box::new(exhausted),
+        };
+        assert!(wrapped.is_credits_exhausted());
+        assert!(!wrapped.is_retryable());
+    }
 
     #[test]
     fn non_unicode_env_value_is_never_echoed() {

@@ -78,6 +78,8 @@ pub use user_read_gate::{
     install_read_pin, pin_session, take_session_notes, ReadPin, SessionNote, READ_PIN_FILE,
 };
 pub mod web_search;
+pub mod x_search;
+pub use x_search::x_search_tool_spec;
 
 /// Name of the tool the model calls to end the turn.
 ///
@@ -767,6 +769,12 @@ pub(crate) fn execute_tool(
             .and_then(|i| run_http_fetch(i, max_chars, allow_private_fetch))
             .map(not_file_scoped),
         "web_search" => web_search::search(input).map(|text| {
+            (
+                truncate_output(text, max_chars),
+                ContentWitness::NotFileScoped,
+            )
+        }),
+        "x_search" => x_search::search(input).map(|text| {
             (
                 truncate_output(text, max_chars),
                 ContentWitness::NotFileScoped,
@@ -2115,6 +2123,10 @@ impl ToolExecutor for ChelaToolExecutor {
             .collect()
     }
 
+    fn take_credit_stop(&mut self) -> Option<RuntimeError> {
+        self.subagents.as_ref()?.background.take_credit_stop()
+    }
+
     fn take_notices(&mut self) -> Vec<String> {
         let Some(ctx) = &self.subagents else {
             return Vec::new();
@@ -3366,14 +3378,31 @@ impl AnthropicRuntimeClient {
     }
 }
 
-/// chela#378: the canonical ApiError → RuntimeError mapping, shared by all
-/// three direct-provider stream sites (Anthropic Messages, OpenAI Chat,
-/// ChatGPT/Codex Responses). Auth outranks retryable — a 401 never becomes
-/// transient; retryable (transport-class) failures map to
-/// [`RuntimeError::transient`] so the runtime rolls the turn back instead of
-/// resetting the conversation. Extracted from the three inline closures so
-/// the mapping invariant is unit-testable rather than copy-pasted.
+/// Attach provider/model context to a classified credit-balance refusal.
+fn map_provider_error_for_model(error: chela_providers::ApiError, model: &str) -> RuntimeError {
+    if error.is_credits_exhausted() {
+        return RuntimeError::credits_exhausted(
+            chela_providers::provider_name_for_model(model),
+            model,
+            "credit balance is too low",
+        );
+    }
+    map_provider_error(error)
+}
+
+/// chela#378: canonical mapping shared by all direct-provider stream sites.
+/// Auth outranks retryable; transport failures map to [`RuntimeError::transient`]
+/// so the runtime rolls back the turn rather than resetting the conversation.
 fn map_provider_error(error: chela_providers::ApiError) -> RuntimeError {
+    if let chela_providers::ApiError::PaidBudget(ref cause, _) = error {
+        use chela_context::paid_budget::BudgetError::{Exhausted, TaskExhausted};
+        let kind = match cause {
+            TaskExhausted => "task_budget_exhausted",
+            Exhausted => "paid_budget_exhausted",
+            _ => "paid_budget_unavailable",
+        };
+        return RuntimeError::of_known_kind(error.to_string(), kind);
+    }
     if error.is_token_expired() {
         // chela#927: still auth (exit 3), marked so `try_active` can fail
         // fast when a reload cannot change the rejected credential.
@@ -3386,6 +3415,9 @@ fn map_provider_error(error: chela_providers::ApiError) -> RuntimeError {
         // the model-level transient-retry path.
         let retry_after = error.retry_after();
         RuntimeError::rate_limited(error.to_string(), retry_after)
+    } else if matches!(error, chela_providers::ApiError::AttemptDeadline) {
+        // chela#1239: retryable, but not transient — a transient mapping would open a new budget.
+        RuntimeError::new(format!("api returned 408 Request Timeout: {error}"))
     } else if error.is_retryable() {
         RuntimeError::transient(error.to_string())
     } else {
@@ -3454,6 +3486,30 @@ fn block_on_interruptible<T>(
 }
 
 impl ApiClient for AnthropicRuntimeClient {
+    fn set_send_guard(
+        &mut self,
+        guard: Option<std::sync::Arc<dyn chela_context::paid_budget::SendGuard>>,
+    ) {
+        let auth = match self.client.auth_source() {
+            AuthSource::ApiKey(key) | AuthSource::ApiKeyAndBearer { api_key: key, .. } => {
+                chela_providers::provider::ProviderAuth::ApiKey(key.clone())
+            }
+            _ => chela_providers::provider::ProviderAuth::None,
+        };
+        self.client.paid_guard = guard
+            .filter(|_| {
+                chela_providers::provider::is_paid_api(
+                    chela_providers::ProviderKind::Anthropic,
+                    &auth,
+                )
+            })
+            .map(chela_providers::paid_send::PaidGuard::new);
+    }
+
+    fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.client.attempt_deadline = deadline;
+    }
+
     fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
         // chela#825: /model switches refresh credentials (chela#511), so the
         // rebuild below must carry the redactor forward or the first switch
@@ -3633,7 +3689,7 @@ impl ApiClient for AnthropicRuntimeClient {
         let mut named: Option<String> = None;
         let issued = request_issued();
         let result = block_on_interruptible(&self.runtime, async {
-            let to_runtime_error = map_provider_error;
+            let to_runtime_error = |error| map_provider_error_for_model(error, &self.model);
 
             let mut stream = self
                 .client
@@ -4417,6 +4473,18 @@ impl OpenAIRuntimeClient {
 }
 
 impl ApiClient for OpenAIRuntimeClient {
+    fn set_send_guard(
+        &mut self,
+        guard: Option<std::sync::Arc<dyn chela_context::paid_budget::SendGuard>>,
+    ) {
+        self.client
+            .set_send_guard(chela_providers::ProviderKind::detect(&self.model), guard);
+    }
+
+    fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.client.attempt_deadline = deadline;
+    }
+
     fn take_failed_calls(&mut self) -> Vec<FailedCall> {
         std::mem::take(&mut self.failed_calls)
     }
@@ -4431,8 +4499,11 @@ impl ApiClient for OpenAIRuntimeClient {
                 // so the rebuild must carry the redactor forward or the first
                 // switch silently unredacts the session.
                 let redactor = self.client.redactor().cloned();
-                let client = chela_providers::openai::OpenAIClient::new(api_key)
-                    .with_base_url(kind.resolve_base_url());
+                let client = chela_providers::openai::OpenAIClient::new(api_key).with_base_url(
+                    kind.resolve_base_url().map_err(|error| {
+                        RuntimeError::new(format!("credential reload: {error}"))
+                    })?,
+                );
                 self.client = match redactor {
                     Some(redactor) => client.with_redactor(redactor),
                     None => client,
@@ -4507,7 +4578,8 @@ impl ApiClient for OpenAIRuntimeClient {
             self.client.stream_chat_with(&chat_request, sink),
         )?;
         let (mut events, provider_finished) =
-            count_failed_call(&mut self.failed_calls, streamed).map_err(map_provider_error)?;
+            count_failed_call(&mut self.failed_calls, streamed)
+                .map_err(|error| map_provider_error_for_model(error, &self.model))?;
 
         // chela#1126: in-band like the codex adapter, so the turn observer is the one
         // writer (redacted, once, and in the JSON event stream), not a raw `eprintln!`.
@@ -4608,18 +4680,27 @@ impl ChatGptCodexRuntimeClient {
             // the subscription endpoint rejects `max_output_tokens` with
             // 400 "Unsupported parameter".
             tools: chela_providers::responses_api::tools_to_responses(&tools),
-            prompt_cache_key: chela_providers::responses_api::session_cache_key().to_string(),
+            prompt_cache_key: chela_providers::responses_api::session_cache_key_for(
+                self.client.flavor().label(),
+            )
+            .to_string(),
         }
     }
 }
 
 /// chela#544: a network failure while refreshing the Codex token (connect
 /// error, timeout) is not an auth failure — the credential may be fine. Every
-/// other error keeps the auth classification.
+/// other error keeps the auth classification. Production reloads call
+/// [`file_auth_reload_error`] so a Grok failure names Grok.
+#[cfg(test)]
 fn codex_reload_error(error: chela_providers::ApiError) -> RuntimeError {
+    file_auth_reload_error(error, "ChatGPT/Codex")
+}
+
+fn file_auth_reload_error(error: chela_providers::ApiError, which: &str) -> RuntimeError {
     match error {
         chela_providers::ApiError::Http(_) => RuntimeError::new(format!(
-            "credential reload: could not reach the ChatGPT/Codex token endpoint — check connectivity: {error}"
+            "credential reload: could not reach the {which} token endpoint — check connectivity: {error}"
         )),
         // chela#1110: a rate limit keeps its Retry-After and a retryable error stays
         // transient; only the rest is an auth failure.
@@ -4635,31 +4716,61 @@ fn codex_reload_error(error: chela_providers::ApiError) -> RuntimeError {
 }
 
 impl ApiClient for ChatGptCodexRuntimeClient {
+    fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.client.attempt_deadline = deadline;
+    }
+
     fn take_failed_calls(&mut self) -> Vec<FailedCall> {
         std::mem::take(&mut self.failed_calls)
     }
 
     fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
-        let codex_auth = self
-            .runtime
-            .block_on(chela_providers::codex_auth_store::resolve_for_profile(
-                "default",
-            ))
-            .map_err(codex_reload_error)?
+        let flavor = self.client.flavor().clone();
+        let grok = matches!(
+            flavor,
+            chela_providers::responses_api::ResponsesFlavor::Grok { .. }
+        );
+        // The resolver is the seam: Grok reads the Grok store, Codex the Codex store.
+        let resolved = if grok {
+            self.runtime
+                .block_on(chela_providers::login_grok::resolve_grok_for_profile(
+                    "default",
+                ))
+        } else {
+            self.runtime
+                .block_on(chela_providers::codex_auth_store::resolve_for_profile(
+                    "default",
+                ))
+        };
+        let which = if grok { "Grok" } else { "ChatGPT/Codex" };
+        let login = if grok {
+            "chela login grok"
+        } else {
+            "chela login codex"
+        };
+        let auth = resolved
+            .map_err(|error| file_auth_reload_error(error, which))?
             .ok_or_else(|| {
-                RuntimeError::auth(
-                    "credential reload: no ChatGPT/Codex auth found — run `chela login codex`",
-                )
+                RuntimeError::auth(format!(
+                    "credential reload: no {which} auth found — run `{login}`"
+                ))
             })?;
+        let base_url = if grok {
+            chela_providers::ProviderKind::Grok.resolve_base_url()
+        } else {
+            chela_providers::ProviderKind::ChatGptCodex.resolve_base_url()
+        }
+        .map_err(|error| RuntimeError::new(format!("credential reload: {error}")))?;
         // chela#825: /model switches refresh credentials (chela#511), so the
         // rebuild must carry the redactor forward or the first switch silently
-        // unredacts the session.
+        // unredacts the session. The flavor (and its client version) is kept too.
         let redactor = self.client.redactor().cloned();
         let client = chela_providers::responses_api::ResponsesApiClient::new(
-            chela_providers::Credential::new(codex_auth.access_token),
-            codex_auth.account_id,
+            chela_providers::Credential::new(auth.access_token),
+            auth.account_id,
         )
-        .with_base_url(chela_providers::ProviderKind::ChatGptCodex.resolve_base_url());
+        .with_base_url(base_url)
+        .with_flavor(flavor);
         self.client = match redactor {
             Some(redactor) => client.with_redactor(redactor),
             None => client,
@@ -4705,12 +4816,13 @@ impl ApiClient for ChatGptCodexRuntimeClient {
         )
         .inspect_err(flush)?;
         let (mut events, provider_finished) = count_failed_call(&mut self.failed_calls, streamed)
-            .map_err(map_provider_error)
+            .map_err(|error| map_provider_error_for_model(error, &self.model))
             .inspect_err(flush)?;
 
         // chela#1062: through the in-band provider warning, so the turn observer is the one
         // writer (redacted, once, and in the JSON event stream too), not a raw stderr write.
         warn_if_unfinished(&mut events, provider_finished);
+        // One shared queue: Grok's version lookup calls the same `warn_once` as Codex.
         prepend_codex_auth_warnings(&mut events);
 
         Ok(StreamOutcome {
@@ -4784,6 +4896,103 @@ mod unfinished_warning_tests {
         let mut none = vec![AssistantEvent::TextDelta("hi".to_string())];
         prepend_warnings(&mut none, Vec::new());
         assert_eq!(none.len(), 1);
+    }
+
+    /// B1: a Grok warn-once line queued before `stream_live` leads that stream and is drained.
+    /// A Codex-only guard around `prepend_codex_auth_warnings` drops this Grok line.
+    #[test]
+    fn grok_warn_once_reaches_stream_live_and_the_queue_empties() {
+        use std::io::{Read, Write};
+        let _lock = test_env_lock();
+        let _no_proxy = super::TestEnvVar::set("NO_PROXY", "*");
+        let _no_proxy_lower = super::TestEnvVar::set("no_proxy", "*");
+        let _stale = chela_providers::codex_auth::take_pending_warnings();
+        const SSE: &str = concat!(
+            "event: response.output_text.delta\ndata: {\"delta\":\"hi\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{SSE}",
+            SSE.len()
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    return;
+                };
+                conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .expect("timeout");
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 8192];
+                while let Ok(n @ 1..) = conn.read(&mut buf) {
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw);
+                    let Some(end) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+                let _ = conn.write_all(response.as_bytes());
+                let _ = conn.flush();
+            }
+        });
+        let mut client = super::ChatGptCodexRuntimeClient::new_from_client(
+            chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new("fake-grok-access"),
+                "fake-account".to_string(),
+            )
+            .with_base_url(format!("http://127.0.0.1:{port}/v1/responses"))
+            .with_flavor(chela_providers::responses_api::ResponsesFlavor::Grok {
+                version: "1.2.3".to_string(),
+            }),
+            "grok-sub/grok-4.7",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("local client");
+        let request = || ApiRequest {
+            system_prompt: vec!["provider test".to_string()],
+            task_state: None,
+            messages: vec![ConversationMessage::user_text("hello")],
+        };
+        chela_providers::codex_auth::push_pending_warning_for_test("fake grok warning");
+        let first = client
+            .stream_live(request(), &mut chela_kernel::NoLiveSink)
+            .expect("first stream");
+        assert!(
+            matches!(
+                first.events.first(),
+                Some(AssistantEvent::ProviderWarning(w)) if w == "fake grok warning"
+            ),
+            "{:?}",
+            first.events
+        );
+        assert!(chela_providers::codex_auth::take_pending_warnings().is_empty());
+        let second = client
+            .stream_live(request(), &mut chela_kernel::NoLiveSink)
+            .expect("second stream");
+        assert!(
+            second.events.iter().all(|event| {
+                !matches!(event, AssistantEvent::ProviderWarning(w) if w == "fake grok warning")
+            }),
+            "{:?}",
+            second.events
+        );
+        assert!(chela_providers::codex_auth::take_pending_warnings().is_empty());
+        server.join().expect("server");
     }
 
     #[test]
@@ -5108,6 +5317,76 @@ mod tests {
         reloaded.expect("reload from a rewritten store");
         assert_eq!(unchanged.as_deref(), Some(before.as_str()));
         assert_ne!(changed.as_deref(), Some(before.as_str()));
+    }
+
+    /// Reload on a Grok-flavored client reads the Grok store, not the Codex one.
+    #[test]
+    fn grok_reload_calls_the_grok_resolver() {
+        use super::ApiClient as _;
+        let _guard = super::test_env_lock();
+        let tmp = std::env::temp_dir().join(format!("chela-grok-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("create temp CHELA_HOME");
+        let home = super::TestEnvVar::set("CHELA_HOME", &tmp);
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+            + 3600;
+        let auth = |token: &str| chela_providers::CodexAuth {
+            access_token: token.to_string(),
+            refresh_token: String::new(),
+            expires_at,
+            account_id: "acct".to_string(),
+        };
+        chela_providers::codex_auth_store::save_login_in(
+            chela_providers::codex_auth_store::AuthStore::Grok,
+            "default",
+            &auth("fake-grok-access"),
+        )
+        .expect("stage grok auth");
+        chela_providers::save_for_profile("default", &auth("fake-codex-access"))
+            .expect("stage codex auth");
+        let flavor = chela_providers::responses_api::ResponsesFlavor::Grok {
+            version: "1.2.3".to_string(),
+        };
+        let mut client = super::ChatGptCodexRuntimeClient::new_from_client(
+            chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new("stale"),
+                "acct".to_string(),
+            )
+            .with_flavor(flavor),
+            "grok-sub/grok-4.7",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("local client construction cannot fail");
+        client
+            .reload_credentials()
+            .expect("reload from the grok store");
+        let got = client.credential_fingerprint();
+        let grok_fp = chela_providers::responses_api::ResponsesApiClient::new(
+            chela_providers::Credential::new("fake-grok-access"),
+            "acct".to_string(),
+        )
+        .credential_fingerprint();
+        let codex_fp = chela_providers::responses_api::ResponsesApiClient::new(
+            chela_providers::Credential::new("fake-codex-access"),
+            "acct".to_string(),
+        )
+        .credential_fingerprint();
+        assert_eq!(client.client.flavor().label(), "grok-sub");
+        // Missing Grok auth names `chela login grok` and does not touch the Codex file.
+        std::fs::remove_dir_all(tmp.join("grok-auth")).ok();
+        let missing = client.reload_credentials().expect_err("no grok auth");
+        drop(home);
+        std::fs::remove_dir_all(&tmp).ok();
+        assert_eq!(got.as_deref(), Some(grok_fp.as_str()));
+        assert_ne!(got.as_deref(), Some(codex_fp.as_str()));
+        let text = missing.to_string();
+        assert!(text.contains("chela login grok"), "{text}");
+        assert!(!text.contains("chela login codex"), "{text}");
+        assert!(!text.contains("fake-grok-access"), "{text}");
+        assert!(!text.contains("fake-codex-access"), "{text}");
     }
 
     /// A hermetic subscription store: a temp `CHELA_HOME` holding an unexpired fake OAuth
@@ -8648,6 +8927,63 @@ mod tests {
             provider: None,
         };
         assert!(map_provider_error(exhausted).is_transient());
+    }
+
+    /// chela#1239: the attempt-deadline error is retryable inside one call, and not transient.
+    #[test]
+    fn attempt_deadline_maps_as_model_timeout_not_transient() {
+        use chela_providers::ApiError;
+        let error = ApiError::AttemptDeadline;
+        assert!(error.is_retryable());
+        let mapped = map_provider_error(error);
+        assert!(!mapped.is_transient(), "{mapped}");
+        assert!(
+            mapped
+                .to_string()
+                .contains("api returned 408 Request Timeout: no response headers"),
+            "{mapped}"
+        );
+    }
+
+    /// chela#1239: the three runtime clients copy the deadline onto the HTTP client.
+    #[test]
+    fn runtime_clients_forward_the_attempt_deadline() {
+        use chela_kernel::ApiClient;
+        use std::collections::BTreeSet;
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut anthropic = crate::AnthropicRuntimeClient::with_auth(
+            chela_providers::AuthSource::None,
+            "agent/x",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("runtime");
+        anthropic.set_attempt_deadline(Some(deadline));
+        assert_eq!(anthropic.client.attempt_deadline, Some(deadline));
+
+        let mut openai = crate::OpenAIRuntimeClient::new_from_client(
+            chela_providers::openai::OpenAIClient::new(chela_providers::Credential::new("k")),
+            "gpt-4o",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("runtime");
+        openai.set_attempt_deadline(Some(deadline));
+        assert_eq!(openai.client.attempt_deadline, Some(deadline));
+
+        let mut codex = crate::ChatGptCodexRuntimeClient::new_from_client(
+            chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new("k"),
+                "acct".to_string(),
+            ),
+            "gpt-5.5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("runtime");
+        codex.set_attempt_deadline(Some(deadline));
+        assert_eq!(codex.client.attempt_deadline, Some(deadline));
     }
 
     /// Auth outranks retryable: a 401 must never come back transient —

@@ -15,12 +15,14 @@ pub mod codex_auth_store;
 pub mod error;
 pub mod fallback;
 pub mod grok_auth;
+pub mod grok_usage;
 pub mod login;
 pub mod login_codex;
 pub mod login_grok;
 pub mod model_registry;
 pub mod oauth;
 pub mod openai;
+pub mod paid_send;
 pub mod process_group;
 pub mod provider;
 pub mod responses_api;
@@ -53,14 +55,15 @@ pub use login::{
 pub use oauth::{
     claude_code_credential_paths, clear_oauth_credentials, code_challenge_s256,
     codex_credential_paths, credentials_path, generate_pkce_pair, generate_state,
-    load_oauth_credentials, load_oauth_credentials_with_source, loopback_redirect_uri,
-    parse_oauth_callback_query, parse_oauth_callback_request_target, save_oauth_credentials,
-    CredentialSource, CredentialStore, OAuthAuthorizationRequest, OAuthCallbackParams,
-    OAuthRefreshRequest, OAuthTokenExchangeRequest, OAuthTokenSet, PkceChallengeMethod,
-    PkceCodePair,
+    grok_credential_paths, load_oauth_credentials, load_oauth_credentials_with_source,
+    loopback_redirect_uri, parse_oauth_callback_query, parse_oauth_callback_request_target,
+    save_oauth_credentials, CredentialSource, CredentialStore, OAuthAuthorizationRequest,
+    OAuthCallbackParams, OAuthRefreshRequest, OAuthTokenExchangeRequest, OAuthTokenSet,
+    PkceChallengeMethod, PkceCodePair,
 };
 pub use provider::{
-    resolve_provider_auth, ProviderAuth, ProviderError, ProviderErrorKind, ProviderKind,
+    grok_proxy_root, resolve_provider_auth, ProviderAuth, ProviderError, ProviderErrorKind,
+    ProviderKind,
 };
 pub use secret::Credential;
 pub use sse::{parse_frame, SseParser};
@@ -210,6 +213,22 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
     test_env_mutex()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Serialises tests that touch the process-wide auth warn queue.
+/// Separate from [`test_env_mutex`]: that lock is not reentrant, and a slow version
+/// lookup must not hold the environment lock.
+#[cfg(test)]
+pub(crate) fn test_warn_queue_lock() -> std::sync::MutexGuard<'static, ()> {
+    test_warn_queue_mutex()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+pub(crate) fn test_warn_queue_mutex() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
 #[cfg(test)]

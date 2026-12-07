@@ -92,7 +92,7 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
     // misleading "$0.00" — the user IS paying via their subscription, just
     // not per-token.
     // contains, not starts_with: the exact match below strips every path prefix.
-    if normalized.contains("chatgpt-codex/") {
+    if normalized.contains("chatgpt-codex/") || normalized.contains("grok-sub/") {
         return None;
     }
     // agent-devops#1382: exact ids, so a variant ("-pro", "-legal") never gets these rates by substring.
@@ -240,7 +240,7 @@ pub fn call_cost_usd(
 }
 
 /// The rates [`call_cost_usd`] applies to this one call.
-fn call_pricing(
+pub(crate) fn call_pricing(
     usage: TokenUsage,
     model: &str,
     table: Option<&ModelTable>,
@@ -436,6 +436,30 @@ pub const CONTEXT_OVERFLOW_PHRASES: &[&str] = &[
     "body: length limit exceeded",
 ];
 
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static UNKNOWN_GROK_WINDOW_WARNED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static UNKNOWN_GROK_WINDOW_WARNS: AtomicUsize = AtomicUsize::new(0);
+
+fn unknown_grok_window_message(model: &str) -> String {
+    format!(
+        "unknown grok-sub model `{model}` has no context window; using the default {DEFAULT_CONTEXT_WINDOW}"
+    )
+}
+
+/// One stderr line per process for a `grok-sub/` id with no known window.
+fn warn_unknown_grok_window(model: &str) {
+    if UNKNOWN_GROK_WINDOW_WARNED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(test)]
+    UNKNOWN_GROK_WINDOW_WARNS.fetch_add(1, Ordering::Relaxed);
+    eprintln!("{}", unknown_grok_window_message(model));
+}
+
 /// Context window size for a known model, falling back to [`DEFAULT_CONTEXT_WINDOW`].
 ///
 /// Under `test-hooks`, `CHELA_TEST_CONTEXT_WINDOW` overrides the model-based lookup
@@ -451,10 +475,12 @@ pub fn context_window_for_model(model: &str) -> u32 {
             ),
         }
     }
+    let grok_route = model.starts_with("grok-sub/");
     let name = model
         .strip_prefix("agent/")
         .or_else(|| model.strip_prefix("chela/"))
         .or_else(|| model.strip_prefix("chatgpt-codex/"))
+        .or_else(|| model.strip_prefix("grok-sub/"))
         .unwrap_or(model);
     if name.contains("[1m]") && !name.starts_with("glm") {
         return 1_000_000;
@@ -474,7 +500,14 @@ pub fn context_window_for_model(model: &str) -> u32 {
         // chela#571: bare glm-5.3 tested to 419K tokens (2026-09-25).
         // [1m] suffix is NOT valid on Zhipu API — stripped before sending.
         n if n.starts_with("glm") => 420_000,
-        _ => DEFAULT_CONTEXT_WINDOW,
+        // Grok family, window not yet measured, chela#1251
+        n if n.starts_with("grok") => DEFAULT_CONTEXT_WINDOW,
+        _ => {
+            if grok_route {
+                warn_unknown_grok_window(model);
+            }
+            DEFAULT_CONTEXT_WINDOW
+        }
     }
 }
 
@@ -520,7 +553,7 @@ impl ModelTable {
     /// Exactly one provider prefix is stripped and nothing else: no substring or prefix match.
     fn lookup<T>(&self, model: &str, field: impl Fn(&ModelEntry) -> Option<T>) -> Option<T> {
         let lower = model.to_ascii_lowercase();
-        let id = ["agent/", "zai/", "chela/", "chatgpt-codex/"]
+        let id = ["agent/", "zai/", "chela/", "chatgpt-codex/", "grok-sub/"]
             .iter()
             .find_map(|p| lower.strip_prefix(p))
             .unwrap_or(&lower);
@@ -540,7 +573,9 @@ pub fn pricing_for(
     model: &str,
     table: Option<&ModelTable>,
 ) -> Option<(ModelPricing, PricingSource)> {
-    if model.to_ascii_lowercase().contains("chatgpt-codex/") {
+    if model.to_ascii_lowercase().contains("chatgpt-codex/")
+        || model.to_ascii_lowercase().contains("grok-sub/")
+    {
         return None;
     }
     table
@@ -1082,6 +1117,48 @@ mod tests {
         // not a misleading "$0.00".
         assert!(pricing_for_model("chatgpt-codex/gpt-5.5").is_none());
         assert!(pricing_for_model("chatgpt-codex/gpt-5.4").is_none());
+    }
+
+    #[test]
+    fn grok_sub_models_are_unpriced() {
+        // Subscription route, same as chatgpt-codex/: shown as n/a.
+        assert!(pricing_for_model("grok-sub/grok-4.7").is_none());
+        assert!(pricing_for("grok-sub/grok-4.7", None).is_none());
+    }
+
+    /// B13: an unknown `grok-sub/` id uses the default window and warns once.
+    /// A known family under that prefix (`gpt-5`, `grok-*`), and a non-grok unknown id, do not warn.
+    #[test]
+    fn unknown_grok_sub_model_uses_the_default_window_and_warns_once() {
+        use std::sync::atomic::Ordering;
+        super::UNKNOWN_GROK_WINDOW_WARNED.store(false, Ordering::Relaxed);
+        super::UNKNOWN_GROK_WINDOW_WARNS.store(0, Ordering::Relaxed);
+        assert_eq!(context_window_for_model("grok-sub/gpt-5.5"), 1_000_000);
+        assert_eq!(
+            context_window_for_model("grok-sub/grok-4.7"),
+            DEFAULT_CONTEXT_WINDOW
+        );
+        assert_eq!(
+            context_window_for_model("unknown-model"),
+            DEFAULT_CONTEXT_WINDOW
+        );
+        assert_eq!(super::UNKNOWN_GROK_WINDOW_WARNS.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            context_window_for_model("grok-sub/brand-new-id"),
+            DEFAULT_CONTEXT_WINDOW
+        );
+        assert_eq!(super::UNKNOWN_GROK_WINDOW_WARNS.load(Ordering::Relaxed), 1);
+        let message = super::unknown_grok_window_message("grok-sub/brand-new-id");
+        assert!(message.contains("grok-sub/brand-new-id"), "{message}");
+        assert!(
+            message.contains(&DEFAULT_CONTEXT_WINDOW.to_string()),
+            "{message}"
+        );
+        assert_eq!(
+            context_window_for_model("grok-sub/another-new-id"),
+            DEFAULT_CONTEXT_WINDOW
+        );
+        assert_eq!(super::UNKNOWN_GROK_WINDOW_WARNS.load(Ordering::Relaxed), 1);
     }
 
     #[test]

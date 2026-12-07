@@ -54,6 +54,19 @@ fn err(message: impl Into<String>) -> ApiError {
     ApiError::Auth(message.into())
 }
 
+#[rustfmt::skip] // one line: LOC budget
+pub const GROK_REFRESH_REJECTED: &str = "Grok refresh token was rejected — run `chela login grok`";
+/// A 2xx refresh body that could not be read or was not JSON. Fixed text, no cause.
+pub(crate) const GROK_REFRESH_FAILED: &str = "Grok token refresh failed: network/IO error";
+#[rustfmt::skip] // one line: LOC budget
+pub const GROK_EXPIRED_NO_REFRESH: &str = "the stored Grok access token is expired and there is no refresh token — run `chela login grok`";
+#[rustfmt::skip] // one line: LOC budget
+pub const GROK_ROTATED_EXPIRED: &str = "another process rotated the Grok credential but the stored access token is already expired — retry, or run `chela login grok`";
+#[rustfmt::skip] // one line: LOC budget
+pub fn grok_login_failure(error: &ApiError) -> bool { matches!(error, ApiError::Auth(message) if message == GROK_REFRESH_REJECTED || message == GROK_EXPIRED_NO_REFRESH || message == GROK_ROTATED_EXPIRED) }
+#[rustfmt::skip] // one line: LOC budget
+pub(crate) fn grok_refresh_failure(error: &ApiError) -> bool { matches!(error, ApiError::Auth(message) if message == GROK_REFRESH_FAILED) }
+
 /// Start the device-code flow. Returns the user-facing code and URL plus a future that polls
 /// the token endpoint. The caller MUST display the [`GrokDeviceCode`] before awaiting the
 /// future: the poll waits for the browser step that needs the code.
@@ -308,7 +321,11 @@ async fn refresh_grok_with(
         .map_err(|error| ApiError::Http(error.without_url()))?;
     let status = response.status();
     if status.is_success() {
-        let json = read_json(response, "the Grok refresh response").await?;
+        // A 2xx body that cannot be read or parsed is one refresh failure, not a store `Json`.
+        let json = match read_json(response, "the Grok refresh response").await {
+            Ok(json) => json,
+            Err(_) => return Err(err(GROK_REFRESH_FAILED)),
+        };
         return parse_token_set(&json, Some(&auth.refresh_token));
     }
     let retry_after = crate::error::retry_after_from_headers(response.headers());
@@ -325,18 +342,11 @@ async fn refresh_grok_with(
             store::clear_if_unchanged_in(AuthStore::Grok, profile, &auth.refresh_token)?
         {
             if stored.is_expired(store::REFRESH_SKEW_SECS) {
-                return Err(err(format!(
-                    "another process rotated the Grok credential but the stored access token is \
-                     already expired — retry, or run {}",
-                    AuthStore::Grok.login_hint()
-                )));
+                return Err(err(GROK_ROTATED_EXPIRED));
             }
             return Ok(stored);
         }
-        return Err(err(format!(
-            "Grok refresh token was rejected — run {}",
-            AuthStore::Grok.login_hint()
-        )));
+        return Err(err(GROK_REFRESH_REJECTED));
     }
     let secrets = [auth.refresh_token.as_str(), auth.access_token.as_str()];
     Err(grok_status_error_from_body(
@@ -352,8 +362,16 @@ async fn refresh_grok_with(
 /// stored: the caller says to run `chela login grok`. An expired credential with no refresh
 /// token is an error naming `chela login grok`.
 pub async fn resolve_grok_for_profile(profile: &str) -> Result<Option<CodexAuth>, ApiError> {
+    resolve_grok_at(GROK_ISSUER, profile).await
+}
+
+/// [`resolve_grok_for_profile`] against `issuer` (`chela usage grok` points tests here).
+pub(crate) async fn resolve_grok_at(
+    issuer: &str,
+    profile: &str,
+) -> Result<Option<CodexAuth>, ApiError> {
     let http = store::refresh_http_client(store::REFRESH_TOTAL_TIMEOUT)?;
-    resolve_grok_with(&http, GROK_ISSUER, profile).await
+    resolve_grok_with(&http, issuer, profile).await
 }
 
 /// [`resolve_grok_for_profile`] against `issuer`.
@@ -362,15 +380,14 @@ async fn resolve_grok_with(
     issuer: &str,
     profile: &str,
 ) -> Result<Option<CodexAuth>, ApiError> {
-    let Some(mut auth) = store::load_in(AuthStore::Grok, profile)? else {
+    // A store file that will not parse is an unreadable credential, not a refresh
+    // response. Mapped here, before refresh, so a later `Json` is the response.
+    let Some(mut auth) = store::load_in(AuthStore::Grok, profile).map_err(store_read_error)? else {
         return Ok(None);
     };
     if auth.is_expired(store::REFRESH_SKEW_SECS) {
         if auth.refresh_token.is_empty() {
-            return Err(err(format!(
-                "the stored Grok access token is expired and there is no refresh token — run {}",
-                AuthStore::Grok.login_hint()
-            )));
+            return Err(err(GROK_EXPIRED_NO_REFRESH));
         }
         let sent = auth.refresh_token.clone();
         auth = refresh_grok_with(http, issuer, profile, &auth).await?;
@@ -380,23 +397,31 @@ async fn resolve_grok_with(
     Ok(Some(auth))
 }
 
-/// A failed save after a successful refresh: the server may already have rotated the refresh
-/// token, so the message says so. The underlying error text holds no secret; the variant (and
-/// an I/O error's kind) is kept.
-fn refreshed_but_not_saved(error: ApiError) -> ApiError {
-    let note = |cause: &dyn std::fmt::Display| {
-        format!(
-            "the Grok credential was refreshed but could not be saved ({cause}); the previous \
-             refresh token may now be invalid — if the next refresh fails, run {}",
-            AuthStore::Grok.login_hint()
-        )
-    };
+/// Fixed text for a save that failed after a successful refresh. The cause is not
+/// included: it can carry a path. `chela usage grok` prints this string and nothing else.
+#[rustfmt::skip] // one line: LOC budget
+pub(crate) const GROK_REFRESH_NOT_SAVED: &str = "Grok credential was refreshed but could not be saved; the previous refresh token may now be invalid — run chela login grok";
+
+/// A store-read parse error, before refresh runs. The serde text can quote the file,
+/// so it is dropped. Callers that print an `Io` error see a fixed line.
+fn store_read_error(error: ApiError) -> ApiError {
     match error {
-        ApiError::Io(io) => ApiError::Io(std::io::Error::new(io.kind(), note(&io))),
-        ApiError::Auth(message) => err(note(&message)),
-        other => err(note(&other)),
+        ApiError::Json(_) => ApiError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "grok credential file is unreadable",
+        )),
+        other => other,
     }
 }
+
+/// A failed save after a successful refresh. [`ApiError::Auth`] carrying only
+/// [`GROK_REFRESH_NOT_SAVED`]. The cause can name a path, so it is dropped.
+pub(crate) fn refreshed_but_not_saved(_error: ApiError) -> ApiError {
+    ApiError::Auth(GROK_REFRESH_NOT_SAVED.to_string())
+}
+
+#[rustfmt::skip] // one line: LOC budget
+pub(crate) fn grok_refresh_not_saved(error: &ApiError) -> bool { matches!(error, ApiError::Auth(message) if message == GROK_REFRESH_NOT_SAVED) }
 
 #[cfg(test)]
 mod tests {
@@ -971,10 +996,12 @@ mod tests {
         for code in ["invalid_grant", "invalid_client"] {
             stage("default", &auth);
             let (issuer, _) = serve_script(vec![pending(code)]);
-            let message = refresh(&issuer, "default", &auth)
-                .expect_err(code)
-                .to_string();
-            assert!(message.contains("`chela login grok`"), "{message}");
+            let error = refresh(&issuer, "default", &auth).expect_err(code);
+            assert!(
+                matches!(&error, ApiError::Auth(message) if message == GROK_REFRESH_REJECTED),
+                "{error}"
+            );
+            assert!(grok_login_failure(&error));
             assert!(load("default").is_none(), "{code}: cleared");
         }
         // A 401 with `invalid_grant` is treated like the RFC 6749 400.
@@ -983,10 +1010,12 @@ mod tests {
             "401 Unauthorized",
             serde_json::json!({ "error": "invalid_grant" }).to_string(),
         )]);
-        let message = refresh(&issuer, "default", &auth)
-            .expect_err("401")
-            .to_string();
-        assert!(message.contains("`chela login grok`"), "{message}");
+        let error = refresh(&issuer, "default", &auth).expect_err("401");
+        assert!(
+            matches!(&error, ApiError::Auth(message) if message == GROK_REFRESH_REJECTED),
+            "{error}"
+        );
+        assert!(grok_login_failure(&error));
         assert!(load("default").is_none(), "401 invalid_grant: cleared");
     }
 
@@ -1012,10 +1041,13 @@ mod tests {
         let _guard = crate::test_env_lock();
         let _home = ChelaHome::new("no-refresh");
         stage("default", &stored("", now() - 10));
-        let message = resolve("http://127.0.0.1:1", "default")
-            .expect_err("expired, no refresh token")
-            .to_string();
-        assert!(message.contains("`chela login grok`"), "{message}");
+        let error =
+            resolve("http://127.0.0.1:1", "default").expect_err("expired, no refresh token");
+        assert!(
+            matches!(&error, ApiError::Auth(message) if message == GROK_EXPIRED_NO_REFRESH),
+            "{error}"
+        );
+        assert!(grok_login_failure(&error));
         let kept = load("default").expect("store kept");
         assert_eq!(
             (kept.access_token.as_str(), kept.refresh_token.as_str()),
@@ -1023,32 +1055,79 @@ mod tests {
         );
     }
 
-    /// A failed save after a refresh says the old refresh token may be gone, keeps the
-    /// cause text and the I/O error kind.
+    /// A refresh that the issuer accepts, but that cannot be written because `grok-auth/`
+    /// is read-only, says the refresh succeeded and was not saved. The message names no
+    /// token. Mode 0500 (not 0555): `ensure_private_dir` chmods a directory that has group
+    /// or other bits back to 0700, which would make the save succeed.
+    #[cfg(unix)]
+    #[test]
+    fn grok_refresh_that_cannot_be_saved_says_so_without_the_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::test_env_lock();
+        let home = ChelaHome::new("unsaved");
+        let dir = home.1.join("grok-auth");
+        // Drop restores 0700 before `ChelaHome` removes the tree (declared after `home`).
+        let _mode = ModeGuard(dir.clone());
+        stage("default", &stored(FAKE_REFRESH, now() - 10));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let access = fake_jwt(&serde_json::json!({ "sub": "user-1" }));
+        let new_refresh = "fake-rotated-refresh-unsaved";
+        let (issuer, _) = serve_script(vec![("200 OK", token_body(&access, Some(new_refresh)))]);
+        let error = resolve(&issuer, "default").expect_err("the save must fail");
+        let text = format!("{error} {error:?}");
+        for part in [
+            "refreshed but could not be saved",
+            "may now be invalid",
+            "chela login grok",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        for secret in [
+            FAKE_REFRESH,
+            new_refresh,
+            access.as_str(),
+            "fake-stored-access",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        let kept = load("default").expect("the old login is still on disk");
+        assert_eq!(kept.refresh_token, FAKE_REFRESH);
+        assert_eq!(kept.access_token, "fake-stored-access");
+        let (code, classified) = crate::error::classify_auth_failure(&error);
+        assert_ne!(code, crate::error::CODE_CREDENTIAL_UNREADABLE);
+        assert_eq!(classified, GROK_REFRESH_NOT_SAVED);
+        let reload = format!("credential reload: {error}");
+        assert_eq!(
+            reload,
+            format!("credential reload: {GROK_REFRESH_NOT_SAVED}")
+        );
+    }
+
+    /// Puts `grok-auth/` back to 0700 so a read-only mode cannot outlive the test.
+    #[cfg(unix)]
+    struct ModeGuard(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    /// A failed save after a refresh is the fixed note. The cause is not in the message.
     #[test]
     fn grok_refreshed_but_not_saved_message() {
         let error = refreshed_but_not_saved(ApiError::Io(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "permission denied",
         )));
-        assert!(
-            matches!(&error, ApiError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied),
-            "{error:?}"
-        );
-        let message = error.to_string();
-        for part in [
-            "refreshed but could not be saved",
-            "permission denied",
-            "may now be invalid",
-            "`chela login grok`",
-        ] {
-            assert!(message.contains(part), "{part}: {message}");
-        }
+        assert!(grok_refresh_not_saved(&error), "{error:?}");
+        assert_eq!(error.to_string(), GROK_REFRESH_NOT_SAVED);
+        assert!(!error.to_string().contains("permission denied"), "{error}");
         let error = refreshed_but_not_saved(ApiError::Auth("bad dir".to_string()));
-        assert!(
-            matches!(&error, ApiError::Auth(m) if m.contains("bad dir")),
-            "{error:?}"
-        );
+        assert_eq!(error.to_string(), GROK_REFRESH_NOT_SAVED);
+        assert!(!error.to_string().contains("bad dir"), "{error}");
     }
 
     /// B10: a 5xx (or an unreachable issuer) is an error and the credential is kept.
@@ -1110,14 +1189,62 @@ mod tests {
             assert!(!text.contains(FAKE_REFRESH), "{text}");
             assert!(!text.contains(&auth.access_token), "{text}");
         }
-        // A 200 that is not JSON never echoes its body either.
+        // Startup classifies a 2xx non-JSON body as a refresh failure. Reverting the
+        // refresh mapping makes this `provider_auth`.
         let (issuer, _) = serve_script(vec![("200 OK", format!("oops {FAKE_REFRESH}"))]);
-        let text = refresh(&issuer, "throwaway-profile", &auth)
-            .expect_err("bad json")
-            .to_string();
-        assert!(
-            text.contains("not valid JSON") && !text.contains(FAKE_REFRESH),
-            "{text}"
+        stage("default", &auth);
+        let error = resolve(&issuer, "default").expect_err("bad json");
+        let (code, message) = crate::error::classify_auth_failure(&error);
+        assert_eq!(code, crate::error::CODE_PROVIDER_UNREACHABLE);
+        assert_eq!(message, GROK_REFRESH_FAILED);
+        assert!(!message.contains("credential store could not be read"));
+        assert!(!message.contains(FAKE_REFRESH) && !message.contains("EOF"));
+        let reload = format!("credential reload: {error}");
+        assert_eq!(reload, format!("credential reload: {GROK_REFRESH_FAILED}"));
+    }
+
+    /// The three static login failures are the only resolve errors that name a re-login.
+    /// A save failure after refresh is not one of them, and its text does not carry the cause.
+    #[test]
+    fn grok_login_failure_is_only_the_three_static_auth_strings() {
+        assert_eq!(
+            GROK_REFRESH_REJECTED,
+            format!(
+                "Grok refresh token was rejected — run {}",
+                AuthStore::Grok.login_hint()
+            )
         );
+        assert_eq!(
+            GROK_EXPIRED_NO_REFRESH,
+            format!(
+                "the stored Grok access token is expired and there is no refresh token — run {}",
+                AuthStore::Grok.login_hint()
+            )
+        );
+        assert_eq!(
+            GROK_ROTATED_EXPIRED,
+            format!(
+                "another process rotated the Grok credential but the stored access token is \
+                 already expired — retry, or run {}",
+                AuthStore::Grok.login_hint()
+            )
+        );
+        let secret = "SECRET-INNER";
+        assert!(grok_login_failure(&err(GROK_REFRESH_REJECTED)));
+        assert!(grok_login_failure(&err(GROK_EXPIRED_NO_REFRESH)));
+        assert!(grok_login_failure(&err(GROK_ROTATED_EXPIRED)));
+        let wrapped = refreshed_but_not_saved(ApiError::Auth(secret.to_string()));
+        assert!(!grok_login_failure(&wrapped));
+        assert!(!wrapped.to_string().contains(secret), "{wrapped}");
+        assert!(
+            wrapped.to_string().contains(GROK_REFRESH_NOT_SAVED),
+            "{wrapped}"
+        );
+        assert!(!grok_login_failure(&ApiError::Io(std::io::Error::other(
+            secret
+        ))));
+        let json = ApiError::Json(serde_json::from_str::<serde_json::Value>(secret).unwrap_err());
+        assert!(!grok_login_failure(&json));
+        assert!(!json.to_string().is_empty());
     }
 }

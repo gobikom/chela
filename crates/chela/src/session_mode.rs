@@ -196,14 +196,15 @@ impl ApprovalGate for SessionGate {
         let editable = input
             .get("command")
             .is_some_and(serde_json::Value::is_string);
+        // chela#1248: a masked action cannot be inspected in full: refuse before registering.
+        if self.display_copy(&request.action).0.is_some() {
+            return ApprovalAnswer::Deny(DenyCause::Uninspectable);
+        }
+
         let answers = self.approvals.register(&request.id, &hash, editable);
-        let (action_display, action_hidden) = self.display_copy(&request.action);
         let (reason_display, reason_hidden) = self.display_copy(&request.reason);
-        let hidden = action_hidden + reason_hidden;
-        // chela#1075 (decision): `action` and `reason` stay exact and unredacted here. The
-        // approver decides on the hashed command, so they must see precisely that text; a
-        // redacted copy would differ from what `action_hash` covers. `action_display` /
-        // `reason_display` carry the display copy for sinks that must not show secrets.
+        // chela#1075: `action` and `reason` stay exact, so the approver sees the text
+        // `action_hash` covers; `reason_display` is the masked copy for secret-averse sinks.
         self.emitter.emit_lossy(&Event::ApprovalRequest {
             id: request.id.clone(),
             tool: request.tool.clone(),
@@ -212,9 +213,9 @@ impl ApprovalGate for SessionGate {
             tier: "require_approval".to_string(),
             rule: request.rule.clone(),
             reason: request.reason.clone(),
-            action_display,
+            action_display: None,
             reason_display,
-            hidden_parts: (hidden > 0).then_some(hidden),
+            hidden_parts: (reason_hidden > 0).then_some(reason_hidden),
         });
         let decision = match self.wait(&answers) {
             Ok(decision) => decision,
@@ -274,7 +275,7 @@ impl ApprovalGate for SessionGate {
             let cause = match cause {
                 DenyCause::Timeout { .. } => Cause::Timeout,
                 DenyCause::Interrupted => Cause::Interrupted,
-                DenyCause::User | DenyCause::NoHuman => Cause::NoHuman,
+                DenyCause::User | DenyCause::NoHuman | DenyCause::Uninspectable => Cause::NoHuman,
             };
             self.plans.expire(&proposed.plan_id, cause)
         });
@@ -2176,61 +2177,33 @@ mod tests {
             })
         }
 
-        /// chela#1075 B21 3a: the emitted event carries a masked display copy next to the raw
-        /// `action`, and the hash is still over the raw input, so the human approves what ran.
+        /// chela#1248: an action whose display copy is masked is refused at the gate before
+        /// any request is registered or announced: no event, no pending request, a fixed
+        /// deny reason that holds no raw text. Replaces the #1075 B21 masked-display tests.
         #[test]
-        fn a_secret_in_the_action_is_masked_in_the_display_copy_only() {
+        fn a_masked_action_is_denied_before_any_request_exists() {
             let fake = format!("ghp_{}", "F".repeat(36));
-            let command =
-                format!("curl -H \"Authorization: Bearer {fake}\" https://example.invalid");
-            let (mut gate, sink) = gate(Duration::from_secs(30), None);
-            let helper = answer_later(gate.approvals.clone(), sink.clone(), "allow", None);
-            let req = request(&command);
-            assert_eq!(gate.ask(&req), ApprovalAnswer::Allow);
-            helper.join().unwrap();
-            let event = &sink.events()[0];
-            let input: serde_json::Value = serde_json::from_str(&req.input).unwrap();
-            assert_eq!(
-                event["action_hash"],
-                action_hash("bash", &input),
-                "hash over the raw input"
-            );
-            assert!(
-                event["action"].as_str().unwrap().contains(&fake),
-                "raw action kept"
-            );
-            let display = event["action_display"].as_str().expect("display copy");
-            assert!(
-                !display.contains(&fake) && display.contains("[REDACTED:"),
-                "{display}"
-            );
-            assert!(event["hidden_parts"].as_u64().unwrap() >= 1, "{event}");
-            assert!(
-                event.get("reason_display").is_none(),
-                "clean reason: {event}"
-            );
-        }
-
-        /// B21 round 1 (Critical): a masked display copy never hides command text. The text
-        /// after an unquoted auth-header value stays visible, so the approver sees `rm -rf ~`.
-        #[test]
-        fn the_display_copy_keeps_the_command_text_after_a_masked_header() {
-            let fake = "Zq8".repeat(8);
-            let command = format!("curl -H Authorization:{fake} https://h.invalid; rm -rf ~");
-            let (mut gate, sink) = gate(Duration::from_secs(30), None);
-            let helper = answer_later(gate.approvals.clone(), sink.clone(), "allow", None);
-            assert_eq!(gate.ask(&request(&command)), ApprovalAnswer::Allow);
-            helper.join().unwrap();
-            let event = &sink.events()[0];
-            let display = event["action_display"].as_str().expect("display copy");
-            assert!(display.contains("rm -rf ~"), "{display}");
-            assert!(display.contains("https://h.invalid"), "{display}");
-            assert!(!display.contains(&fake), "{display}");
+            let header = "Zq8".repeat(8);
+            for command in [
+                format!("curl -H \"Authorization: Bearer {fake}\" https://example.invalid"),
+                format!("curl -H Authorization:{header} https://h.invalid; rm -rf ~"),
+            ] {
+                let (mut gate, sink) = gate(Duration::from_secs(30), None);
+                let answer = gate.ask(&request(&command));
+                assert_eq!(answer, ApprovalAnswer::Deny(DenyCause::Uninspectable));
+                assert!(sink.events().is_empty(), "no request announced");
+                assert!(!gate.approvals.withdraw("t1.0"), "nothing registered");
+                let reason = DenyCause::Uninspectable.reason("bash");
+                assert!(
+                    !reason.contains(&fake) && !reason.contains(&header),
+                    "{reason}"
+                );
+            }
         }
 
         /// A clean command carries no display fields; a secret in the reason alone is masked.
         #[test]
-        fn clean_requests_carry_no_display_fields_and_a_reason_secret_is_masked() {
+        fn clean_requests_carry_no_display_fields_and_a_reason_only_mask_still_asks() {
             let (mut first, sink) = gate(Duration::from_secs(30), None);
             let helper = answer_later(first.approvals.clone(), sink.clone(), "allow", None);
             assert_eq!(first.ask(&request("ls")), ApprovalAnswer::Allow);

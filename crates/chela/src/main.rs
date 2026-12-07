@@ -39,7 +39,7 @@ use chela_policy::{
 use chela_providers::model_registry::{self, Lookup, Registry};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
-use chela_transport::text::TextRenderer;
+use chela_transport::text::{separator_forms, TextRenderer};
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 
 /// chela#651 P1a (L2 I2): best-effort diagnostics only — never let a failed `eprintln!` turn a
@@ -85,6 +85,8 @@ USAGE:
     chela login               # writes a credential v1 does NOT consume — see AUTH
     chela login codex         # ChatGPT/Codex subscription device-code login
     chela login grok          # xAI Grok subscription device-code login
+    chela usage grok          # Grok subscription credit usage (no account identity)
+    chela usage budget        # current host paid-API budget (read-only)
     chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
     chela mcp list|add|remove|check\n    chela --help | --version
 
@@ -105,7 +107,8 @@ OPTIONS:
         --model <model>       Override the configured model. Prefix agent/ to use
                           Claude Code subscription auth (e.g. agent/claude-sonnet-5),
                           or chatgpt-codex/ to use a ChatGPT subscription
-                          (e.g. chatgpt-codex/gpt-5.5) — see AUTH
+                          (e.g. chatgpt-codex/gpt-5.5), or grok-sub/ to use a Grok subscription
+                          (e.g. grok-sub/grok-4.7) — see AUTH
         --sandbox <preset>    Operator sandbox: read-only | workspace-write | danger-full-access
                           Operator verify commands run outside the sandbox.
         --gh-token-file <path>  Grant confined Bash a GitHub token from an absolute file path
@@ -164,7 +167,9 @@ AUTH:
     official Codex CLI's ~/.codex/auth.json; tokens are stored at
     $CHELA_HOME/codex-auth/default.json and refreshed automatically. `chela login grok` stores
     an xAI Grok subscription token (device-code flow) at $CHELA_HOME/grok-auth/default.json;
-    no model uses it yet. Otherwise:
+    a grok-sub/ model uses it and the token is refreshed automatically. `chela usage grok`
+    prints subscription credit usage and no account identity. `x_search` searches X, spends
+    those credits, and is offered only when a Grok credential is stored. Otherwise:
     ANTHROPIC_API_KEY, else ANTHROPIC_AUTH_TOKEN, else exit 3. No stored credential is read —
     chela's own or otherwise — unless --auth subscription: then a bare Anthropic model (and
     every Anthropic --fallback candidate) uses the stored OAuth token, and the request is sent
@@ -389,6 +394,14 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             Err(code) => exit(code),
         },
         Ok(Cli::LoginGrok) => match run_login_grok_command() {
+            Ok(()) => ProcessExitCode::SUCCESS,
+            Err(code) => exit(code),
+        },
+        Ok(Cli::UsageGrok) => match run_usage_grok_command() {
+            Ok(()) => ProcessExitCode::SUCCESS,
+            Err(code) => exit(code),
+        },
+        Ok(Cli::UsageBudget) => match run_usage_budget_command() {
             Ok(()) => ProcessExitCode::SUCCESS,
             Err(code) => exit(code),
         },
@@ -834,6 +847,9 @@ enum Cli {
     LoginCodex,
     /// chela#1240: xAI Grok subscription device-code login.
     LoginGrok,
+    /// chela#1240 PR-3: Grok subscription credit usage.
+    UsageGrok,
+    UsageBudget,
     /// chela#545: post-deploy smoke test.
     SelfTest,
     Logs(logs::LogsOptions),
@@ -931,6 +947,25 @@ impl Cli {
                 ));
             }
             return Ok(Self::Login);
+        }
+        if args[0] == "usage" {
+            const TARGETS: &str = "supported: `grok`, `budget`";
+            let target = args
+                .get(1)
+                .filter(|target| !target.is_empty())
+                .ok_or_else(|| format!("usage requires a target — {TARGETS}"))?;
+            let command = match target.as_str() {
+                "grok" => Self::UsageGrok,
+                "budget" => Self::UsageBudget,
+                _ => return Err(format!("unknown usage target {target:?} — {TARGETS}")),
+            };
+            if args.len() > 2 {
+                return Err(format!(
+                    "usage {target} takes no further arguments, got {:?}",
+                    &args[2..]
+                ));
+            }
+            return Ok(command);
         }
         if args.iter().any(|a| a == "--self-test") {
             return if args.len() == 1 {
@@ -2126,6 +2161,69 @@ fn run_login_grok_command() -> Result<(), ExitCode> {
     Ok(())
 }
 
+/// `chela usage grok` — credit figures only. Exit 3 is auth, exit 1 is any other failure.
+fn run_usage_grok_command() -> Result<(), ExitCode> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            eprintln!("chela: {error}");
+            ExitCode::Internal
+        })?;
+    usage_grok_exit(runtime.block_on(chela_providers::grok_usage::fetch_report()))
+}
+
+#[rustfmt::skip] // one line: LOC budget
+fn usage_grok_exit(result: Result<String, chela_providers::grok_usage::GrokUsageError>) -> Result<(), ExitCode> {
+    match result {
+        Ok(text) => { println!("{text}"); Ok(()) }
+        // No usable fields stays that sentence, on stdout, with a failed status.
+        Err(error) if error.to_string() == chela_providers::grok_usage::EMPTY_REPORT => { println!("{error}"); Err(ExitCode::TaskFailed) }
+        Err(error) => { eprintln!("chela: {error}"); Err(match error { chela_providers::grok_usage::GrokUsageError::Auth(_) => ExitCode::ProviderAuth, chela_providers::grok_usage::GrokUsageError::Failed(_) => ExitCode::TaskFailed }) }
+    }
+}
+
+fn run_usage_budget_command() -> Result<(), ExitCode> {
+    use chela_context::paid_budget::{format_usd, SendGuard};
+    let Some(ledger) = ChelaConfig::load()
+        .and_then(|config| config.paid_budget_ledger())
+        .map_err(|error| {
+            eprintln!("chela: {error}");
+            ExitCode::TaskFailed
+        })?
+    else {
+        println!("paid budget: off (paid_budget_usd_per_period unset)");
+        return Ok(());
+    };
+    let path = ledger.path().expect("budget ledger always has a path");
+    let now = std::time::UNIX_EPOCH
+        .elapsed()
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .ok_or_else(|| {
+            eprintln!("chela: invalid system clock for paid budget usage");
+            ExitCode::TaskFailed
+        })?;
+    let snapshot = ledger.snapshot(now).map_err(|error| {
+        eprintln!(
+            "chela: could not read paid budget ledger {}: {error}",
+            chela_providers::sanitize_for_terminal(&path.display().to_string())
+        );
+        ExitCode::TaskFailed
+    })?;
+    let Some(snapshot) = snapshot else {
+        println!("no paid budget ledger yet");
+        return Ok(());
+    };
+    println!("period: {}", snapshot.period);
+    println!("cap: {}", format_usd(snapshot.cap.into()));
+    println!("settled: {}", format_usd(snapshot.settled));
+    println!("reserved_live: {}", format_usd(snapshot.reserved_live));
+    println!("remaining: {}", format_usd(snapshot.remaining.into()));
+    println!("warnings_emitted: {:?}", snapshot.warnings_emitted);
+    Ok(())
+}
+
 /// The line that tells the user where to approve the Grok login. Both values come from the
 /// server, so they are sanitised before they reach the terminal.
 fn grok_device_prompt(user_code: &str, uri: &str) -> String {
@@ -2201,6 +2299,57 @@ fn redact_json_leaves(
                 .collect(),
         ),
         Value::Null => Value::Null,
+    }
+}
+
+/// chela#1261: show the spaced form, with spans from it and from the separator-deleted form.
+fn redact_separated(redactor: &chela_context::redactor::SecretRedactor, text: &str) -> String {
+    let forms = separator_forms(text);
+    let mut spans = redactor.display_spans(&forms.spaced);
+    if forms.joined != forms.spaced {
+        for span in redactor.display_spans(&forms.joined) {
+            let range = forms.joined_at[span.range.start]..forms.joined_at[span.range.end];
+            if !range.is_empty() {
+                spans.push(chela_transport::scrub::Span {
+                    range,
+                    label: span.label,
+                    known: span.known,
+                });
+            }
+        }
+    }
+    chela_transport::scrub::replace_spans(&forms.spaced, spans)
+}
+
+/// JSON strings and keys through [`redact_separated`] so `\u001b` is a real control first.
+fn fold_tool_input(redactor: &chela_context::redactor::SecretRedactor, input: &str) -> String {
+    fn walk(
+        redactor: &chela_context::redactor::SecretRedactor,
+        value: &serde_json::Value,
+    ) -> serde_json::Value {
+        match value {
+            serde_json::Value::String(s) => {
+                serde_json::Value::String(redact_separated(redactor, s))
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(|v| walk(redactor, v)).collect())
+            }
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.iter()
+                    .map(|(k, v)| (redact_separated(redactor, k), walk(redactor, v)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(input) else {
+        return redact_separated(redactor, input);
+    };
+    let folded = walk(redactor, &value);
+    if folded == value {
+        input.to_string()
+    } else {
+        folded.to_string()
     }
 }
 
@@ -3223,7 +3372,7 @@ impl TurnObserver for TextObserver {
     fn on_tool_call(&mut self, id: &str, name: &str, input: &str) {
         self.tool_starts
             .insert(id.to_string(), std::time::Instant::now());
-        let shown = redact_tool_input(&self.redactor, input);
+        let shown = redact_tool_input(&self.redactor, &fold_tool_input(&self.redactor, input));
         lock_renderer(&self.renderer).render_tool_call(&label_safe(&self.redactor, name), &shown);
     }
     fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
@@ -3412,6 +3561,7 @@ fn known_credential_paths() -> HashSet<std::path::PathBuf> {
     let mut paths: HashSet<_> = chela_providers::credentials_path().into_iter().collect();
     paths.extend(chela_providers::claude_code_credential_paths());
     paths.extend(chela_providers::codex_credential_paths());
+    paths.extend(chela_providers::grok_credential_paths());
     paths
 }
 
@@ -3478,7 +3628,7 @@ fn policy_base_chain(
     profile: Option<&str>,
     config_tier: chela_policy::TierPolicy,
     selected: Box<dyn PolicyEngine>,
-    forced: &std::collections::BTreeSet<String>,
+    approval_tiers: Option<std::collections::HashMap<String, chela_policy::ToolTier>>,
 ) -> PolicyChain {
     let mut chain = PolicyChain::new().push(GitSafetyPolicy).push(BudgetPolicy);
     if let Some(profile_name) = profile {
@@ -3492,17 +3642,10 @@ fn policy_base_chain(
     if !config_tier.is_empty() {
         chain = chain.push(config_tier);
     }
-    // chela#1192 K3 / chela#1202: the forced set — `approval_set` — defaults to
-    // `require_approval`: the command tools of an attended session with no operator tier for
-    // any of them, or a spawned child's frozen copy of its attended parent's approval set.
-    // Pushed BEFORE `selected` and never replacing it: a later terminal deny (headless L1/L2,
-    // chela#24) still wins over this Ask, so no non-tier deny is ever turned into an approval.
-    if !forced.is_empty() {
+    // Keep the selected policy: a terminal deny still wins over an Ask.
+    if let Some(tiers) = approval_tiers {
         chain = chain.push(chela_policy::TierPolicy::new(
-            forced
-                .iter()
-                .map(|tool| (tool.clone(), chela_policy::ToolTier::RequireApproval))
-                .collect(),
+            tiers,
             chela_policy::ToolTier::AutoAllow,
         ));
     }
@@ -3525,58 +3668,99 @@ fn spawn_approval_tools(
         .collect()
 }
 
+fn paid_budget_warning(
+    cap: Option<i64>,
+    ctx: &chela_tools::file_ops::ConfinementContext,
+    confined: bool,
+) -> Option<String> {
+    let cap = cap?;
+    let exposed = ctx.paid_budget_dir.as_ref().is_some_and(|dir| {
+        let resolved = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        std::iter::once(&ctx.root)
+            .chain(&ctx.trusted_paths)
+            .any(|root| dir.starts_with(root) || resolved.starts_with(root))
+    });
+    (!confined || exposed).then(|| format!("[chela] WARNING: paid budget cap ${:.6}; model-launched processes can modify the policy and ledger", cap as f64 / 1_000_000.0))
+}
+
+/// True when a sandbox preset was set on the CLI or in config. The notice uses this.
+fn sandbox_requested(cli: Option<SandboxPreset>, config_preset: Option<SandboxPreset>) -> bool {
+    cli.or(config_preset).is_some()
+}
+
 /// chela#1192 K3: the one-time startup notice for the case a human CANNOT approve bash —
-/// headless policy with credentials on disk and no active confinement denies bash
-/// terminally (chela#24), so the default `require_approval` tier never gets to ask.
-/// Says how to make bash approvable instead of leaving a UI to wonder where its card went.
+/// headless policy with credentials (on disk or in the environment) and no active
+/// confinement denies bash terminally (chela#24), so the default `require_approval` tier
+/// never gets to ask. Says how to make bash approvable instead of leaving a UI to wonder
+/// where its card went. When `--sandbox` was already passed, names that instead of telling
+/// the operator to pass it again. `sandbox_note` is the confinement warning, when one exists.
 fn bash_unavailable_notice(
     approval_channel: bool,
     policy_choice: PolicyChoice,
     ctx: &PolicyContext,
+    sandbox_requested: bool,
+    sandbox_note: Option<&str>,
 ) -> Option<String> {
     (approval_channel
         && policy_choice == PolicyChoice::Headless
         && ctx.has_credentials
         && !ctx.confinement_active)
         .then(|| {
-            "credentials are on disk and confinement is off: bash is denied for this run \
-             (chela#24) and cannot be approved. Start with --sandbox <preset> to make bash \
-             approvable."
-                .to_string()
+            let remedy = if sandbox_requested {
+                match sandbox_note.filter(|note| !note.is_empty()) {
+                    Some(note) => {
+                        format!("--sandbox was requested but confinement is not active: {note}")
+                    }
+                    None => "--sandbox was requested but confinement is not active".to_string(),
+                }
+            } else {
+                "Start with --sandbox <preset> to make bash approvable".to_string()
+            };
+            format!(
+                "credentials are available (on disk or in the environment) and confinement is \
+                 off: bash is denied for this run (chela#24) and cannot be approved. {remedy}."
+            )
         })
 }
 
-/// chela#1192 K3: whether `--approval-channel` runs get the default `require_approval`
-/// tier for command tools — only when the operator's `tool_tiers` names none of them
-/// (an explicit `auto_allow`/`forbidden`/`require_approval` on `bash` or `monitor_start`
-/// always wins).
+/// chela#1197: default `require_approval` for command tools under `--approval-channel`,
+/// unless `tool_tiers` names `bash`. [`chela_policy::TierPolicy`] resolves an explicit key
+/// first, then aliases a command tool to `bash`, never `bash` to `monitor_start`. A
+/// `monitor_start`-only key must not turn off asking for bash. An explicit key on another
+/// command tool is `auto_allow` in this layer so the earlier config tier still decides it
+/// (an `Ask` here would outrank that `Allow`).
 fn approval_default_for_commands(
     approval_channel: bool,
     tool_tiers: &std::collections::HashMap<String, chela_policy::ToolTier>,
-) -> bool {
-    approval_channel
-        && !tool_tiers
-            .keys()
-            .any(|tool| chela_policy::is_command_tool(tool))
+) -> Option<std::collections::HashMap<String, chela_policy::ToolTier>> {
+    if !approval_channel || tool_tiers.contains_key("bash") {
+        return None;
+    }
+    Some(
+        chela_policy::COMMAND_TOOLS
+            .iter()
+            .map(|tool| {
+                let tier = if *tool != "bash" && tool_tiers.contains_key(*tool) {
+                    chela_policy::ToolTier::AutoAllow
+                } else {
+                    chela_policy::ToolTier::RequireApproval
+                };
+                ((*tool).to_string(), tier)
+            })
+            .collect(),
+    )
 }
 
-/// chela#1202: the tools forced to `require_approval` in this process — the frozen approval set
-/// of an attended parent (a spawned child), else the K3 default for command tools, else none.
-fn approval_set(
-    parent_tools: Option<&std::collections::BTreeSet<String>>,
-    approval_channel: bool,
-    tool_tiers: &std::collections::HashMap<String, chela_policy::ToolTier>,
-) -> std::collections::BTreeSet<String> {
-    match parent_tools {
-        Some(set) => set.clone(),
-        None if approval_default_for_commands(approval_channel, tool_tiers) => {
-            chela_policy::COMMAND_TOOLS
-                .iter()
-                .map(|tool| (*tool).to_string())
-                .collect()
-        }
-        None => std::collections::BTreeSet::new(),
-    }
+/// chela#1202: a spawned child uses the frozen parent approval set.
+fn frozen_approval_tiers(
+    parent_tools: &std::collections::BTreeSet<String>,
+) -> Option<std::collections::HashMap<String, chela_policy::ToolTier>> {
+    (!parent_tools.is_empty()).then(|| {
+        parent_tools
+            .iter()
+            .map(|tool| (tool.clone(), chela_policy::ToolTier::RequireApproval))
+            .collect()
+    })
 }
 
 /// chela#1202: the one policy stack both the direct path and the agent/ bridge run:
@@ -4080,6 +4264,17 @@ fn apply_bridge_and_extra_tools(
     }
 }
 
+/// A refused Codex or Grok base URL fails startup. The message does not quote the value.
+fn base_url_or_fail(
+    emitter: &StreamEmitter,
+    kind: chela_providers::ProviderKind,
+) -> Result<String, ExitCode> {
+    kind.resolve_base_url().map_err(|error| {
+        let (code, message) = chela_providers::classify_auth_failure(&error);
+        fail(emitter, ExitCode::ProviderAuth, code, &message)
+    })
+}
+
 /// chela#651 P1a: `emitter = Some(..)` makes the runtime's observer write to
 /// THAT emitter (the session spool), so every kernel event shares its seq
 /// counter and fail-closed latch; `None` builds the usual stdout/log emitter.
@@ -4181,20 +4376,18 @@ fn build_runtime_with_emitter(
     // chela#286: compose git safety + budget + tier + selected policy into a chain,
     // then wrap with PhasePolicyLayer for plan/act mode. Built after config load
     // because TierPolicy reads tool_tiers from config.
-    // chela#1202: `forced` is this process's approval set, built once and used by the direct
-    // path, the agent/ bridge and the spawn gate below.
-    let forced = approval_set(
-        options.approval_parent_tools.as_ref(),
-        options.approval_channel,
-        config.tool_tiers(),
-    );
+    // Share the same approval layer between direct and agent/ bridge paths.
+    let approval_tiers = match options.approval_parent_tools.as_ref() {
+        Some(parent) => frozen_approval_tiers(parent),
+        None => approval_default_for_commands(options.approval_channel, config.tool_tiers()),
+    };
     // One builder for the direct path and the agent/ bridge, so `forced` cannot drift apart.
     let base_chain_for = |selected: Box<dyn PolicyEngine>| {
         policy_base_chain(
             options.profile.as_deref(),
             chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
             selected,
-            &forced,
+            approval_tiers.clone(),
         )
     };
     let chain = base_chain_for(selected_policy);
@@ -4421,7 +4614,8 @@ fn build_runtime_with_emitter(
     }
     let mut trusted_roots: Vec<std::path::PathBuf> = vec![task_state_root];
     trusted_roots.extend(options.trusted_paths.iter().map(std::path::PathBuf::from));
-    let confinement = match chela_tools::file_ops::ConfinementContext::with_trusted(trusted_roots) {
+    use chela_tools::file_ops::ConfinementContext;
+    let confinement = match ConfinementContext::with_trusted(trusted_roots) {
         Ok(ctx) => ctx,
         Err(error) => {
             return Err(fail(
@@ -4431,6 +4625,12 @@ fn build_runtime_with_emitter(
                 &error.to_string(),
             ));
         }
+    };
+    let confinement = ConfinementContext {
+        paid_budget_dir: config
+            .paid_budget_host_home()
+            .map(|home| home.join(".chela")),
+        ..confinement
     };
     let hermetic = options.hermetic.is_some(); // chela#629: --self-test never looks above its scratch dir
     let mut system_prompt =
@@ -4470,6 +4670,20 @@ fn build_runtime_with_emitter(
             chela_kernel::builtin_skills::has_builtins(),
         )
     };
+    // Off for agent/ and hermetic runs (load_in is not called), and when no Grok credential is stored.
+    let grok_loaded = if is_agent_model || hermetic {
+        Ok(None)
+    } else {
+        chela_providers::codex_auth_store::load_in(
+            chela_providers::codex_auth_store::AuthStore::Grok,
+            "default",
+        )
+    };
+    let (x_search_spec, x_search_note) =
+        chela_tools::x_search::x_search_enabled(is_agent_model, hermetic, grok_loaded);
+    if let Some(line) = x_search_note {
+        eprintln!("{line}");
+    }
     if !is_agent_model && !skill_registry.is_empty() {
         let names = skill_registry.skill_names().join(", ");
         eprintln!(
@@ -4516,6 +4730,9 @@ fn build_runtime_with_emitter(
         .collect();
     if skill_spec.is_some() {
         allowed.insert("skill".to_string());
+    }
+    if x_search_spec.is_some() {
+        allowed.insert("x_search".to_string());
     }
     if agent_spec.is_some() {
         allowed.insert(chela_tools::agent_defs::AGENT_TOOL.to_string());
@@ -4647,6 +4864,13 @@ fn build_runtime_with_emitter(
     };
     let user_home = std::env::var_os("HOME");
     let sandbox_status = chela_tools::bash::preset_sandbox_status(&cwd, sandbox_preset);
+    if let Some(message) = paid_budget_warning(
+        config.paid_budget().period_cap_micros,
+        &confinement,
+        sandbox_status.filesystem_active,
+    ) {
+        eprintln!("{message}");
+    }
     let (confinement_active, warning) = preset_confinement_active(
         &policy_context,
         &cwd.join(config.home()),
@@ -4657,12 +4881,20 @@ fn build_runtime_with_emitter(
         &sandbox_status,
     );
     policy_context.confinement_active = confinement_active;
+    let sandbox_note = match &warning {
+        Some(Event::Error { message, .. }) => Some(message.clone()),
+        _ => None,
+    };
     if let Some(warning) = warning {
         emitter.emit_lossy(&warning);
     }
-    if let Some(message) =
-        bash_unavailable_notice(options.approval_channel, policy_choice, &policy_context)
-    {
+    if let Some(message) = bash_unavailable_notice(
+        options.approval_channel,
+        policy_choice,
+        &policy_context,
+        sandbox_requested(options.sandbox_preset, config.sandbox_preset()),
+        sandbox_note.as_deref(),
+    ) {
         emitter.emit_lossy(&Event::Error {
             code: "bash_unavailable".to_string(),
             fatal: false,
@@ -4874,6 +5106,13 @@ fn build_runtime_with_emitter(
             input_schema: spec.input_schema,
         });
     }
+    if let Some(spec) = x_search_spec.filter(|spec| allowed.contains(spec.name.as_str())) {
+        extra_tools.push(chela_rpc::McpToolDef {
+            name: spec.name,
+            description: spec.description,
+            input_schema: spec.input_schema,
+        });
+    }
     // chela#651 P1d: plan mode exists only with the human channel.
     if options.approval_channel {
         extra_tools.push(chela_rpc::McpToolDef {
@@ -4930,7 +5169,68 @@ fn build_runtime_with_emitter(
                 chela_providers::Credential::new(codex_auth.access_token),
                 codex_auth.account_id,
             )
-            .with_base_url(chela_providers::ProviderKind::ChatGptCodex.resolve_base_url())
+            .with_base_url(base_url_or_fail(
+                &emitter,
+                chela_providers::ProviderKind::ChatGptCodex,
+            )?)
+            .with_redactor(secret_redactor.clone());
+            match chela_tools::ChatGptCodexRuntimeClient::new_from_client(
+                client,
+                model,
+                config.loop_config().clone(),
+                allowed.clone(),
+            ) {
+                Ok(c) => {
+                    let c = if extra_tools.is_empty() {
+                        c
+                    } else {
+                        c.with_extra_tools(extra_tools)
+                    };
+                    Box::new(c)
+                }
+                Err(error) => {
+                    return Err(fail(&emitter, ExitCode::Internal, "provider_init", &error))
+                }
+            }
+        }
+        chela_providers::ProviderKind::Grok => {
+            let runtime = match tokio::runtime::Runtime::new() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let (code, message) = chela_providers::classify_auth_failure(
+                        &chela_providers::ApiError::Io(error),
+                    );
+                    return Err(fail(&emitter, ExitCode::ProviderAuth, code, &message));
+                }
+            };
+            let resolution = runtime.block_on(
+                chela_providers::login_grok::resolve_grok_for_profile("default"),
+            );
+            let grok_auth = match resolution {
+                Ok(Some(auth)) => auth,
+                Ok(None) => {
+                    return Err(fail(
+                        &emitter,
+                        ExitCode::ProviderAuth,
+                        "provider_auth",
+                        "no Grok auth found — run `chela login grok`",
+                    ));
+                }
+                Err(error) => {
+                    let (code, message) = chela_providers::classify_auth_failure(&error);
+                    return Err(fail(&emitter, ExitCode::ProviderAuth, code, &message));
+                }
+            };
+            let version = runtime.block_on(chela_providers::grok_auth::client_version_for_build());
+            let client = chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new(grok_auth.access_token),
+                grok_auth.account_id,
+            )
+            .with_base_url(base_url_or_fail(
+                &emitter,
+                chela_providers::ProviderKind::Grok,
+            )?)
+            .with_flavor(chela_providers::responses_api::ResponsesFlavor::Grok { version })
             .with_redactor(secret_redactor.clone());
             match chela_tools::ChatGptCodexRuntimeClient::new_from_client(
                 client,
@@ -4964,7 +5264,7 @@ fn build_runtime_with_emitter(
                 }
             };
             let client = chela_providers::openai::OpenAIClient::new(api_key)
-                .with_base_url(provider_kind.resolve_base_url())
+                .with_base_url(base_url_or_fail(&emitter, provider_kind)?)
                 .with_redactor(secret_redactor.clone());
             match chela_tools::OpenAIRuntimeClient::new_from_client(
                 client,
@@ -5021,7 +5321,29 @@ fn build_runtime_with_emitter(
     // so an Anthropic candidate resolves the same stored OAuth token
     // the primary client used, instead of always requiring an env-var key.
     let use_subscription_auth = options.auth == Some(AuthChoice::Subscription);
-    let api_client: Box<dyn chela_kernel::ApiClient> =
+    let paid_budget = config.paid_budget_ledger().map_err(|e| {
+        fail(
+            &emitter,
+            ExitCode::Internal,
+            "paid_budget_unavailable",
+            &e.to_string(),
+        )
+    })?;
+    let paid_budget = paid_budget.map(|ledger| {
+        let cap = config.paid_budget().task_cap_micros;
+        let budget_emitter = emitter.clone();
+        Arc::new(
+            chela_context::paid_budget::TaskGuard::new(ledger, model_table.clone(), cap)
+                .with_warning(move |code, line| {
+                    budget_emitter.emit_lossy(&Event::Error {
+                        code: code.into(),
+                        message: line.into(),
+                        fatal: false,
+                    });
+                }),
+        )
+    });
+    let api_client: Box<dyn chela_kernel::ApiClient> = Box::new(
         chela_tools::fallback_client::wrap_with_fallback(
             api_client,
             &model_for_pricing,
@@ -5030,7 +5352,9 @@ fn build_runtime_with_emitter(
             &allowed,
             use_subscription_auth,
             &secret_redactor,
-        );
+        )
+        .with_paid_budget(paid_budget),
+    );
 
     let cwd_str = cwd.to_string_lossy();
     if lifetime.and_then(lifetime::Lifetime::checkpoint).is_some() {
@@ -6769,6 +7093,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let mut line = String::new();
     // chela#839 (B3): a pending steer runs ahead of queued plain lines.
     let mut pending_prompt: Option<String> = None;
+    let mut credits_retry_prompt: Option<String> = None;
     let mut final_code = ExitCode::Clean;
     // chela#827 PR-A review (round 3): structured counterpart to the
     // eprintln below, so a stream-json consumer can tell a dead signal
@@ -7034,6 +7359,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 break;
             }
+            LineAction::Retry if credits_retry_prompt.is_some() => {
+                credits_retry_prompt.take().expect("checked above")
+            }
             LineAction::Retry => {
                 // chela#489: /retry — re-inject last failed task.
                 // chela#555: scan BACKWARDS past the 0-turn exhausted husks
@@ -7188,7 +7516,20 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 let report = runtime.compact_manual(arg);
                 drop(busy_echo);
                 drop(turn_guard);
-                report_manual_compact(&report);
+                match report {
+                    Ok(report) => report_manual_compact(&report),
+                    Err(error) => {
+                        report_interactive_billing_error(
+                            &emitter,
+                            text_renderer.as_ref(),
+                            &error.to_string(),
+                        );
+                        if delivery_failed_any(&emitter, text_renderer.as_ref()) {
+                            final_code = ExitCode::Internal;
+                            break;
+                        }
+                    }
+                }
                 // Same as /model: redraw the prompt block after a non-task
                 // command.
                 if let Some(ref renderer) = text_renderer {
@@ -7276,6 +7617,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#876 PR-A: no kernel echo while the turn runs — typed or
         // pasted lines surface as `chela: queued` acks instead of raw bytes
         // interleaved with the turn's output.
+        // A new turn supersedes the last billing-blocked prompt.
+        credits_retry_prompt = None;
         let busy_echo = plain_input::BusyEcho::begin();
         // chela#836: known race, shared with Ctrl-C and deliberately not
         // "fixed" — any STOP read by the reader thread before
@@ -7772,21 +8115,35 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     }
                     continue;
                 }
+                if error.is_credits_exhausted() && runtime.task_state().is_none() {
+                    // Billing rejected the turn before it saved any task state.
+                    credits_retry_prompt = Some(prompt);
+                }
                 let error_message = interactive_error_advice(code, &error);
                 // The task ended — with an error. Its billed responses still count:
                 // the error turn_end carries them, then the pair closes before any
                 // break/continue decision (chela#280).
                 let turn_spend = usage_ledger.end_turn();
                 add_error_turn_cost(&text_renderer, turn_spend.1, turn_spend.0.as_ref());
-                let outcome = fail_aware(
-                    &emitter,
-                    text_renderer.as_ref(),
-                    output_format,
-                    code,
-                    error_code,
-                    &error_message,
-                    turn_spend,
-                );
+                let outcome = if error.is_credits_exhausted() {
+                    report_interactive_billing_error(
+                        &emitter,
+                        text_renderer.as_ref(),
+                        &error_message,
+                    );
+                    emit_failed_turn_end(&emitter, turn_spend);
+                    code
+                } else {
+                    fail_aware(
+                        &emitter,
+                        text_renderer.as_ref(),
+                        output_format,
+                        code,
+                        error_code,
+                        &error_message,
+                        turn_spend,
+                    )
+                };
                 let (task_usage, task_cost) = usage_ledger.end_task();
                 emitter.emit_lossy(&Event::TaskEnd {
                     task_number,
@@ -8051,6 +8408,14 @@ fn classify_line(raw: &str) -> LineAction {
 fn model_auth_status(provider: &str, _model: &str) -> Option<bool> {
     if provider.eq_ignore_ascii_case("codex") {
         let auth = chela_providers::codex_auth_store::load_for_profile("default").ok()??;
+        return Some(!auth.is_expired(30));
+    }
+    if provider.eq_ignore_ascii_case("grok") || provider.eq_ignore_ascii_case("xai-grok") {
+        let auth = chela_providers::codex_auth_store::load_in(
+            chela_providers::codex_auth_store::AuthStore::Grok,
+            "default",
+        )
+        .ok()??;
         return Some(!auth.is_expired(30));
     }
     if provider.eq_ignore_ascii_case("anthropic") {
@@ -8485,6 +8850,15 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
         // `TurnEnd::ContextExhausted` produces) so drivers and the exit hook
         // read "context gone", not "turn failed". Re-sending cannot succeed.
         (ExitCode::ContextExhausted, "context_exhausted")
+    } else if matches!(
+        error.kind(),
+        "paid_budget_exhausted"
+            | "task_budget_exhausted"
+            | "paid_budget_unavailable"
+            | "credits_exhausted"
+            | "child_credit_status_unknown"
+    ) {
+        (ExitCode::TaskFailed, error.kind())
     } else {
         (ExitCode::TaskFailed, "turn_failed")
     }
@@ -8527,6 +8901,7 @@ fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) 
             "{error} — your conversation is preserved; re-send, or `/model <name>` to switch \
              models, then `/retry`"
         ),
+        _ if error.is_credits_exhausted() => error.to_string(),
         _ => format!("{error} — your conversation is preserved; re-send your message to retry"),
     }
 }
@@ -8943,6 +9318,23 @@ fn refuse_unloaded_goal(
     }
 }
 
+/// Report a credit refusal without ending the interactive session.
+fn report_interactive_billing_error(
+    emitter: &StreamEmitter,
+    renderer: Option<&Arc<Mutex<TextRenderer>>>,
+    message: &str,
+) {
+    if let Some(renderer) = renderer {
+        lock_renderer(renderer).render_error("credits_exhausted", message, true);
+    }
+    emitter.emit_lossy(&Event::Error {
+        code: "credits_exhausted".to_string(),
+        fatal: false,
+        message: message.to_string(),
+    });
+}
+
+/// Emit a terminal `error` event, then a `turn_end`, and return the code.
 fn fail(emitter: &StreamEmitter, code: ExitCode, error_code: &str, message: &str) -> ExitCode {
     fail_turn(emitter, code, error_code, message, (None, None))
 }
@@ -8953,13 +9345,22 @@ fn fail_turn(
     code: ExitCode,
     error_code: &str,
     message: &str,
-    (usage, cost_usd): TurnSpend,
+    turn: TurnSpend,
 ) -> ExitCode {
     emitter.emit_lossy(&Event::Error {
         code: error_code.to_string(),
         fatal: true,
         message: message.to_string(),
     });
+    emit_failed_turn_end(emitter, turn);
+    // Delivery failure outranks an outcome the caller could not receive.
+    if emitter.delivery_failed() {
+        return ExitCode::Internal;
+    }
+    code
+}
+
+fn emit_failed_turn_end(emitter: &StreamEmitter, (usage, cost_usd): TurnSpend) {
     emitter.emit_lossy(&Event::TurnEnd {
         stop_reason: "error".to_string(),
         cost_usd,
@@ -8969,14 +9370,6 @@ fn fail_turn(
         context_exhausted: false,
         usage,
     });
-    // If the error itself could not be delivered, the caller learns nothing from the exit
-    // code we intended — so an undeliverable stream outranks the logical failure.
-    // In a framed session these emits are only queued (chela#678 hold), so this check
-    // cannot see their delivery; session_mode's startup arm re-checks after the flush.
-    if emitter.delivery_failed() {
-        return ExitCode::Internal;
-    }
-    code
 }
 
 /// UTC date as `YYYY-MM-DD`, for the prompt's environment section.
@@ -9050,6 +9443,22 @@ fn build_emitter(format: OutputFormat) -> EmitterConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paid_budget_startup_warning_requires_a_cap_and_exposure() {
+        use std::path::PathBuf;
+        let mut ctx = chela_tools::file_ops::ConfinementContext {
+            root: PathBuf::from("/workspace"),
+            trusted_paths: vec![],
+            paid_budget_dir: Some(PathBuf::from("/home/operator/.chela")),
+        };
+        assert!(super::paid_budget_warning(None, &ctx, false).is_none());
+        assert!(super::paid_budget_warning(Some(50_000), &ctx, true).is_none());
+        let warning = super::paid_budget_warning(Some(50_000), &ctx, false).unwrap();
+        assert!(warning.contains("$0.050000") && warning.contains("modify the policy and ledger"));
+        ctx.root = PathBuf::from("/home/operator");
+        assert!(super::paid_budget_warning(Some(50_000), &ctx, true).is_some());
+    }
+
     /// chela#1240: the Grok device prompt shows the code and URL, and a control character
     /// the server put in either cannot act on the terminal.
     #[test]
@@ -9392,12 +9801,7 @@ mod tests {
         assert_eq!(
             super::spawn_approval_tools(
                 &enabled,
-                &super::policy_base_chain(
-                    profile,
-                    tiers,
-                    Box::new(super::AllowAllPolicy),
-                    &std::collections::BTreeSet::new()
-                )
+                &super::policy_base_chain(profile, tiers, Box::new(super::AllowAllPolicy), None)
             ),
             enabled
         );
@@ -9450,7 +9854,7 @@ mod tests {
             Some("plan"),
             empty_config_tier,
             Box::new(AllowAllPolicy),
-            &std::collections::BTreeSet::new(),
+            None,
         );
         let decision = chain.check("bash", &serde_json::json!({"command": "true"}), None);
         assert!(
@@ -9461,12 +9865,8 @@ mod tests {
             std::collections::HashMap::new(),
             chela_policy::ToolTier::AutoAllow,
         );
-        let chain = super::policy_base_chain(
-            None,
-            empty_config_tier,
-            Box::new(AllowAllPolicy),
-            &std::collections::BTreeSet::new(),
-        );
+        let chain =
+            super::policy_base_chain(None, empty_config_tier, Box::new(AllowAllPolicy), None);
         assert!(matches!(
             chain.check("bash", &serde_json::json!({"command": "true"}), None),
             chela_policy::PolicyDecision::Allow
@@ -9477,9 +9877,9 @@ mod tests {
 
     mod approval_default {
         use super::super::{
-            approval_default_for_commands, approval_set, bash_unavailable_notice,
-            policy_base_chain, AllowAllPolicy, HeadlessPolicy, PolicyChoice, PolicyContext,
-            PolicyEngine,
+            approval_default_for_commands, bash_unavailable_notice, policy_base_chain,
+            sandbox_requested, AllowAllPolicy, HeadlessPolicy, PolicyChoice, PolicyContext,
+            PolicyEngine, SandboxPreset,
         };
         use chela_policy::{Approval, PolicyDecision, ToolTier};
         use serde_json::json;
@@ -9513,7 +9913,7 @@ mod tests {
                 profile,
                 chela_policy::TierPolicy::new(config.clone(), ToolTier::AutoAllow),
                 selected,
-                &approval_set(None, approval_channel, config),
+                approval_default_for_commands(approval_channel, config),
             )
         }
 
@@ -9591,7 +9991,7 @@ mod tests {
         fn unrelated_tier_config_keeps_default() {
             // B7: the default is keyed on command-tool keys, not on "config empty".
             let cfg = tiers(&[("write_file", ToolTier::RequireApproval)]);
-            assert!(approval_default_for_commands(true, &cfg));
+            assert!(approval_default_for_commands(true, &cfg).is_some());
             let c = chain(None, &cfg, Box::new(HeadlessPolicy), true);
             let got = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
             assert!(asks(&got), "{got:?}");
@@ -9607,11 +10007,40 @@ mod tests {
                 Some(&ctx(false, false)),
             );
             assert!(asks(&got), "{got:?}");
+            // chela#1197: a monitor_start key does not resolve bash, so bash still asks.
             let cfg = tiers(&[("monitor_start", ToolTier::AutoAllow)]);
             assert!(
-                !approval_default_for_commands(true, &cfg),
-                "an operator tier on any command tool suppresses the default"
+                approval_default_for_commands(true, &cfg).is_some(),
+                "a monitor_start tier does not resolve bash"
             );
+        }
+
+        #[test]
+        fn monitor_start_forbidden_still_asks_for_bash() {
+            let cfg = tiers(&[("monitor_start", ToolTier::Forbidden)]);
+            let c = chain(None, &cfg, Box::new(HeadlessPolicy), true);
+            let bash = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
+            assert!(asks(&bash), "{bash:?}");
+            let mon = c.check_with_approval(
+                "monitor_start",
+                &json!({"command": "tail -f x"}),
+                Some(&ctx(false, false)),
+            );
+            assert!(is_headless_deny(&mon, "tier.forbidden"), "{mon:?}");
+        }
+
+        #[test]
+        fn monitor_start_auto_allow_still_asks_for_bash() {
+            let cfg = tiers(&[("monitor_start", ToolTier::AutoAllow)]);
+            let c = chain(None, &cfg, Box::new(HeadlessPolicy), true);
+            let bash = c.check_with_approval("bash", &ls(), Some(&ctx(false, false)));
+            assert!(asks(&bash), "{bash:?}");
+            let mon = c.check_with_approval(
+                "monitor_start",
+                &json!({"command": "tail -f x"}),
+                Some(&ctx(false, false)),
+            );
+            assert_eq!(mon, Approval::Decided(PolicyDecision::Allow), "{mon:?}");
         }
 
         #[test]
@@ -9732,29 +10161,93 @@ mod tests {
 
         #[test]
         fn default_is_off_without_the_channel() {
-            assert!(!approval_default_for_commands(false, &HashMap::new()));
-            assert!(approval_default_for_commands(true, &HashMap::new()));
+            assert!(approval_default_for_commands(false, &HashMap::new()).is_none());
+            assert!(approval_default_for_commands(true, &HashMap::new()).is_some());
         }
 
         #[test]
         fn startup_warns_bash_unavailable_under_approval_channel() {
-            let msg = bash_unavailable_notice(true, PolicyChoice::Headless, &ctx(true, false))
-                .expect("notice");
-            assert!(msg.contains("--sandbox"), "{msg}");
+            let msg = bash_unavailable_notice(
+                true,
+                PolicyChoice::Headless,
+                &ctx(true, false),
+                false,
+                None,
+            )
+            .expect("notice");
+            assert!(msg.contains("Start with --sandbox"), "{msg}");
+            assert!(msg.contains("on disk or in the environment"), "{msg}");
             assert!(msg.contains("chela#24"), "{msg}");
+        }
+
+        #[test]
+        fn notice_omits_start_with_sandbox_when_sandbox_was_requested() {
+            let msg = bash_unavailable_notice(
+                true,
+                PolicyChoice::Headless,
+                &ctx(true, false),
+                true,
+                Some("namespace probe failed"),
+            )
+            .expect("notice");
+            assert!(!msg.contains("Start with --sandbox"), "{msg}");
+            assert!(msg.contains("was requested"), "{msg}");
+            assert!(msg.contains("namespace probe failed"), "{msg}");
+            let plain = bash_unavailable_notice(
+                true,
+                PolicyChoice::Headless,
+                &ctx(true, false),
+                false,
+                None,
+            )
+            .expect("notice");
+            assert!(plain.contains("Start with --sandbox"), "{plain}");
+        }
+
+        /// chela#1261: a config preset with no CLI flag is still a requested sandbox.
+        #[test]
+        fn notice_omits_start_with_sandbox_when_only_the_config_preset_is_set() {
+            let requested = sandbox_requested(None, Some(SandboxPreset::ReadOnly));
+            assert!(requested);
+            assert!(!sandbox_requested(None, None));
+            let msg = bash_unavailable_notice(
+                true,
+                PolicyChoice::Headless,
+                &ctx(true, false),
+                requested,
+                Some("namespace probe failed"),
+            )
+            .expect("notice");
+            assert!(!msg.contains("Start with --sandbox"), "{msg}");
+            assert!(msg.contains("was requested"), "{msg}");
+            assert!(msg.contains("namespace probe failed"), "{msg}");
         }
 
         #[test]
         fn no_notice_without_channel_or_when_bash_is_askable() {
             let c = ctx(true, false);
-            assert!(bash_unavailable_notice(false, PolicyChoice::Headless, &c).is_none());
             assert!(
-                bash_unavailable_notice(true, PolicyChoice::Headless, &ctx(true, true)).is_none()
+                bash_unavailable_notice(false, PolicyChoice::Headless, &c, false, None).is_none()
             );
+            assert!(bash_unavailable_notice(
+                true,
+                PolicyChoice::Headless,
+                &ctx(true, true),
+                false,
+                None
+            )
+            .is_none());
+            assert!(bash_unavailable_notice(
+                true,
+                PolicyChoice::Headless,
+                &ctx(false, false),
+                false,
+                None
+            )
+            .is_none());
             assert!(
-                bash_unavailable_notice(true, PolicyChoice::Headless, &ctx(false, false)).is_none()
+                bash_unavailable_notice(true, PolicyChoice::AllowAll, &c, false, None).is_none()
             );
-            assert!(bash_unavailable_notice(true, PolicyChoice::AllowAll, &c).is_none());
         }
     }
 
@@ -11531,6 +12024,105 @@ mod tests {
         assert!(!lines.contains(&ghp), "{lines:?}");
     }
 
+    /// chela#1140 (A2): a bash command carrying ESC and a `ghp_` token renders neither.
+    #[test]
+    fn a2_text_observer_tool_call_strips_esc_and_redacts_ghp() {
+        let renderer = std::sync::Arc::new(std::sync::Mutex::new(
+            chela_transport::text::TextRenderer::new(),
+        ));
+        renderer.lock().unwrap().record_lines();
+        let mut obs = super::TextObserver {
+            renderer: renderer.clone(),
+            tool_starts: std::collections::HashMap::new(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+        };
+        use chela_kernel::TurnObserver;
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        obs.on_tool_call(
+            "1",
+            "bash",
+            &format!(r#"{{"command":"curl -H \u001b[2J {ghp}"}}"#),
+        );
+        let lines = renderer.lock().unwrap().recorded_lines().join("\n");
+        assert!(!lines.contains('\u{1b}'), "{lines:?}");
+        assert!(!lines.contains("ghp"), "{lines:?}");
+    }
+
+    fn recorded_bash_call(
+        redactor: chela_context::redactor::SecretRedactor,
+        input: &str,
+    ) -> String {
+        let renderer = std::sync::Arc::new(std::sync::Mutex::new(
+            chela_transport::text::TextRenderer::new(),
+        ));
+        renderer.lock().unwrap().record_lines();
+        let mut obs = super::TextObserver {
+            renderer: renderer.clone(),
+            tool_starts: std::collections::HashMap::new(),
+            redactor,
+        };
+        chela_kernel::TurnObserver::on_tool_call(&mut obs, "1", "bash", input);
+        let guard = renderer.lock().unwrap();
+        guard.recorded_lines().join("\n")
+    }
+
+    fn empty_redactor() -> chela_context::redactor::SecretRedactor {
+        chela_context::redactor::SecretRedactor::new(&Default::default())
+    }
+
+    #[test]
+    fn a2_ghp_split_by_zwsp_is_not_on_the_tool_line() {
+        let token = format!("ghp_{}", "K".repeat(36));
+        let (a, b) = token.split_at(20);
+        let sep = '\u{200b}';
+        let input = format!(r#"{{"description":"{a}{sep}{b}"}}"#);
+        let lines = recorded_bash_call(empty_redactor(), &input);
+        assert!(!lines.is_empty() && !lines.contains(&token), "{lines:?}");
+    }
+
+    #[test]
+    fn a2_ghp_split_by_json_esc_is_not_on_the_tool_line() {
+        let token = format!("ghp_{}", "K".repeat(20));
+        let (a, b) = token.split_at(14);
+        let input = format!(r#"{{"command":"{a}\u001b{b}"}}"#);
+        let lines = recorded_bash_call(empty_redactor(), &input);
+        assert!(!lines.is_empty() && !lines.contains(&token), "{lines:?}");
+    }
+
+    #[test]
+    fn a2_known_value_split_by_bidi_is_not_on_the_tool_line() {
+        let known = "QAKnownSyntheticValue917234567";
+        let (a, b) = known.split_at(12);
+        let sep = '\u{202E}';
+        let input = format!(r#"{{"description":"{a}{sep}{b}"}}"#);
+        let lines = recorded_bash_call(redactor_of(&[("K", known)]), &input);
+        assert!(!lines.is_empty() && !lines.contains(known), "{lines:?}");
+    }
+
+    /// chela#1261: a tab in `echo a<TAB>b` stays a space. Deleting it would render `ab`.
+    #[test]
+    fn a2_tab_in_a_bash_command_is_a_space_on_the_tool_line() {
+        let lines = recorded_bash_call(empty_redactor(), "{\"command\":\"echo a\\tb\"}");
+        assert!(lines.contains("a b"), "{lines:?}");
+        assert!(!lines.contains("ab"), "{lines:?}");
+    }
+
+    /// chela#1259: tab, CR and U+2028 split a `ghp_` token the way a bidi mark does.
+    /// The joined form is redacted; the line shows the spaced form without the token.
+    #[test]
+    fn a2_ghp_split_by_tab_cr_or_line_separator_is_not_on_the_tool_line() {
+        let token = format!("ghp_{}", "K".repeat(36));
+        let (a, b) = token.split_at(20);
+        for sep in ['\t', '\r', '\u{2028}'] {
+            let input = format!(r#"{{"description":"{a}{sep}{b}"}}"#);
+            let lines = recorded_bash_call(empty_redactor(), &input);
+            assert!(
+                !lines.is_empty() && !lines.contains("ghp_"),
+                "{sep:?} {lines:?}"
+            );
+        }
+    }
+
     /// chela#651 P1b: `--approval-channel` needs a framed, authenticated session and
     /// cannot ride on `--attach`.
     #[test]
@@ -13042,6 +13634,18 @@ truncated-stream gap"
             PolicyChoice::AllowAll
         );
 
+        // chela#1240: a Grok-only login is a credential too — never allow-all.
+        std::fs::remove_file(dir.join("credentials.json")).expect("remove credentials.json");
+        std::fs::create_dir_all(dir.join("grok-auth")).expect("create grok-auth");
+        std::fs::write(dir.join("grok-auth").join("default.json"), "{}").expect("write grok");
+        let (_, has_credentials) = measure_credentials();
+        assert_eq!(
+            resolve_policy_choice(None, has_credentials),
+            PolicyChoice::Headless,
+            "grok-auth/default.json alone — headless"
+        );
+        assert!(known_credential_paths().contains(&dir.join("grok-auth").join("default.json")));
+
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&claude_home);
     }
@@ -13276,6 +13880,53 @@ truncated-stream gap"
     }
 
     #[test]
+    fn usage_grok_parses_and_rejects_extras() {
+        assert_eq!(Cli::parse(&args(&["usage", "grok"])), Ok(Cli::UsageGrok));
+        let missing = Cli::parse(&args(&["usage"])).expect_err("missing");
+        assert!(missing.contains("`grok`"), "{missing}");
+        let unknown = Cli::parse(&args(&["usage", "codex"])).expect_err("unknown");
+        assert!(unknown.contains("`grok`"), "{unknown}");
+        let extra = Cli::parse(&args(&["usage", "grok", "x"])).expect_err("extra");
+        assert!(extra.contains("takes no further arguments"), "{extra}");
+        assert!(super::USAGE.contains("chela usage grok"));
+        assert!(super::USAGE.contains("x_search"));
+    }
+
+    #[test]
+    fn usage_budget_parses_and_rejects_extras() {
+        assert_eq!(
+            Cli::parse(&args(&["usage", "budget"])),
+            Ok(Cli::UsageBudget)
+        );
+        let extra = Cli::parse(&args(&["usage", "budget", "--json"])).unwrap_err();
+        assert!(
+            extra.contains("usage budget takes no further arguments"),
+            "{extra}"
+        );
+        assert!(Cli::parse(&args(&["usage"]))
+            .unwrap_err()
+            .contains("`budget`"));
+        assert!(super::USAGE.contains("chela usage budget"));
+    }
+
+    #[test]
+    fn empty_grok_usage_prints_and_exits_1() {
+        let empty = Err(chela_providers::grok_usage::GrokUsageError::Failed(
+            chela_providers::grok_usage::EMPTY_REPORT.to_string(),
+        ));
+        assert_eq!(super::usage_grok_exit(empty), Err(ExitCode::TaskFailed));
+        assert!(super::usage_grok_exit(Ok("Credits used: 9%".to_string())).is_ok());
+        let other = Err(chela_providers::grok_usage::GrokUsageError::Failed(
+            "usage grok failed: Grok credential unreadable".to_string(),
+        ));
+        assert_eq!(super::usage_grok_exit(other), Err(ExitCode::TaskFailed));
+        let auth = Err(chela_providers::grok_usage::GrokUsageError::Auth(
+            "no Grok login — run `chela login grok`".to_string(),
+        ));
+        assert_eq!(super::usage_grok_exit(auth), Err(ExitCode::ProviderAuth));
+    }
+
+    #[test]
     fn parses_interactive_mode() {
         let parsed =
             Cli::parse(&args(&["--interactive", "--model", "claude-sonnet-5"])).expect("parse");
@@ -13475,6 +14126,52 @@ truncated-stream gap"
     #[test]
     fn model_auth_status_unknown_provider_is_none() {
         assert_eq!(super::model_auth_status("not-a-provider", "m"), None);
+    }
+
+    /// B12: the registry name `xai-grok` reads the Grok store. An unreadable file is
+    /// unknown (`None`), not a definite expiry.
+    #[test]
+    fn model_auth_status_xai_grok_unreadable_store_is_unknown() {
+        let _lock = test_env_lock();
+        let home = std::env::temp_dir().join(format!(
+            "chela-auth-status-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&home).expect("home");
+        let guard = EnvVarGuard::set("CHELA_HOME", &home);
+        let auth = chela_providers::CodexAuth {
+            access_token: "fake-access-not-a-token".into(),
+            refresh_token: "fake-refresh-not-a-token".into(),
+            expires_at: 4_102_444_800,
+            account_id: String::new(),
+        };
+        chela_providers::codex_auth_store::save_login_in(
+            chela_providers::codex_auth_store::AuthStore::Grok,
+            "default",
+            &auth,
+        )
+        .expect("save");
+        assert_eq!(
+            super::model_auth_status("xai-grok", "grok-sub/grok-4.7"),
+            Some(true)
+        );
+        assert_eq!(
+            super::model_auth_status("grok", "grok-sub/grok-4.7"),
+            Some(true)
+        );
+        let path = home.join("grok-auth").join("default.json");
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("unreadable");
+        assert_eq!(
+            super::model_auth_status("xai-grok", "grok-sub/grok-4.7"),
+            None
+        );
+        drop(guard);
+        std::fs::remove_dir_all(&home).ok();
     }
 
     // ---- chela#555: /retry backwards selection ----
@@ -14156,7 +14853,9 @@ truncated-stream gap"
         assert_eq!(runtime.goal(), None);
         // B3: `compact_manual` is the third entry point that could reach a provider
         // (run_turn, run_turn_with_skill, compact_manual): refused, NoApi never called.
-        let report = runtime.compact_manual(None);
+        let report = runtime
+            .compact_manual(None)
+            .expect("goal-load refusal report");
         assert!(
             matches!(
                 &report.pre_compact_outcome,
@@ -16012,7 +16711,7 @@ truncated-stream gap"
             )
             .with_hook_engine(chela_hooks::HookEngine::new(hooks))
             .with_observer(Box::new(observer));
-            let report = runtime.compact_manual(None);
+            let report = runtime.compact_manual(None).unwrap();
             assert!(matches!(
                 report.pre_compact_outcome,
                 chela_hooks::PreCompactOutcome::Blocked { .. }
@@ -16565,7 +17264,12 @@ mod t1202_tests {
         ov: ConfigOverrides,
         human: Option<&str>,
     ) -> Box<dyn PolicyEngine> {
-        let base = policy_base_chain(profile, tier, Box::new(AllowAllPolicy), forced);
+        let base = policy_base_chain(
+            profile,
+            tier,
+            Box::new(AllowAllPolicy),
+            frozen_approval_tiers(forced),
+        );
         policy_stack(base, ov, human.map(str::to_string))
     }
 
@@ -16824,13 +17528,14 @@ mod t1202_tests {
     fn t1202_approval_set_sources() {
         let parent = set(&["write_file"]);
         assert_eq!(
-            approval_set(Some(&parent), false, &HashMap::new()),
-            parent,
-            "the parent's set wins"
+            frozen_approval_tiers(&parent).unwrap(),
+            HashMap::from([("write_file".into(), ToolTier::RequireApproval)]),
+            "the parent set is frozen"
         );
-        assert!(approval_set(None, false, &HashMap::new()).is_empty());
-        let k3 = approval_set(None, true, &HashMap::new());
-        assert!(k3.contains("bash") && k3.iter().all(|t| chela_policy::is_command_tool(t)));
+        assert!(frozen_approval_tiers(&set(&[])).is_none());
+        assert!(approval_default_for_commands(false, &HashMap::new()).is_none());
+        let k3 = approval_default_for_commands(true, &HashMap::new()).unwrap();
+        assert!(k3.contains_key("bash") && k3.keys().all(|t| chela_policy::is_command_tool(t)));
     }
 
     #[test]
@@ -16845,7 +17550,7 @@ mod t1202_tests {
                 None,
                 cfg(&[], ToolTier::AutoAllow),
                 Box::new(AllowAllPolicy),
-                &s,
+                frozen_approval_tiers(&s),
             ),
         );
         assert!(own.is_superset(&s), "{own:?}");

@@ -168,10 +168,54 @@ pub fn build_bare_client(
                 Credential::new(codex_auth.access_token),
                 codex_auth.account_id,
             )
-            .with_base_url(ProviderKind::ChatGptCodex.resolve_base_url())
+            .with_base_url(
+                ProviderKind::ChatGptCodex
+                    .resolve_base_url()
+                    .map_err(|error| error.to_string())?,
+            )
             // chela#825: the primary always wires the secret redactor — a
             // candidate that skipped it would send conversation content to the
             // candidate provider unredacted.
+            .with_redactor(redactor.clone());
+            finish(
+                model,
+                ChatGptCodexRuntimeClient::new_from_client(
+                    client,
+                    model,
+                    loop_config,
+                    allowed.clone(),
+                )
+                .map(|c| {
+                    if extra_tools.is_empty() {
+                        c
+                    } else {
+                        c.with_extra_tools(extra_tools.to_vec())
+                    }
+                }),
+            )
+        }
+        ProviderKind::Grok => {
+            let runtime = tokio::runtime::Runtime::new()
+                .map_err(|error| format!("tokio runtime for {model}: {error}"))?;
+            let resolution = runtime
+                .block_on(chela_providers::login_grok::resolve_grok_for_profile(
+                    "default",
+                ))
+                .map_err(|error| format!("grok auth for {model}: {error}"))?;
+            let grok_auth = resolution.ok_or_else(|| {
+                format!("no Grok auth found for candidate {model} — run `chela login grok`")
+            })?;
+            let version = runtime.block_on(chela_providers::grok_auth::client_version_for_build());
+            let client = chela_providers::responses_api::ResponsesApiClient::new(
+                Credential::new(grok_auth.access_token),
+                grok_auth.account_id,
+            )
+            .with_base_url(
+                ProviderKind::Grok
+                    .resolve_base_url()
+                    .map_err(|error| error.to_string())?,
+            )
+            .with_flavor(chela_providers::responses_api::ResponsesFlavor::Grok { version })
             .with_redactor(redactor.clone());
             finish(
                 model,
@@ -201,7 +245,7 @@ pub fn build_bare_client(
                 }
             };
             let client = chela_providers::openai::OpenAIClient::new(api_key)
-                .with_base_url(kind.resolve_base_url())
+                .with_base_url(kind.resolve_base_url().map_err(|error| error.to_string())?)
                 // chela#825: same redaction guarantee as the primary (see the
                 // Codex arm above).
                 .with_redactor(redactor.clone());
@@ -277,7 +321,7 @@ pub fn wrap_with_fallback(
     allowed: &BTreeSet<String>,
     use_subscription_auth: bool,
     redactor: &chela_context::redactor::SecretRedactor,
-) -> Box<dyn ApiClient> {
+) -> FallbackApiClient {
     let mut fb = build_fallback_client(
         primary,
         primary_model,
@@ -293,7 +337,7 @@ pub fn wrap_with_fallback(
     // chela#639 review: CHELA_AUTH_BACKOFF_SECS overrides the 30/60/120 s auth
     // backoff; a non-UTF-8 value is passed on (lossy) so it is warned, not dropped.
     let raw = std::env::var_os("CHELA_AUTH_BACKOFF_SECS").map(|v| v.to_string_lossy().into_owned());
-    Box::new(fb.with_auth_backoff_override(raw))
+    fb.with_auth_backoff_override(raw)
 }
 
 /// Builds the (unboxed) `FallbackApiClient` behind [`wrap_with_fallback`],
@@ -1010,8 +1054,7 @@ mod tests {
         .unwrap_or_else(|error| panic!("build_bare_client for glm-5.3 failed: {error}"));
         std::env::remove_var("GLM_API_KEY");
 
-        wrapped
-            .add_model_runtime(second, "glm-5.3".to_string())
+        ApiClient::add_model_runtime(&mut wrapped, second, "glm-5.3".to_string())
             .unwrap_or_else(|error| panic!("add_model_runtime for glm-5.3 failed: {error}"));
         let (gi2, mi2) = wrapped
             .find_model("glm-5.3")

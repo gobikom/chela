@@ -412,15 +412,41 @@ def test_malformed_tree_changed_after_hash_weakens(val):
 # --- an escaped child: caught up to the start of verify ----------------------------------------------
 
 ESCAPEE = ("python3 -c 'import os,time\nos.setsid()\nt=time.time()\nf=open(\"late.txt\",\"w\")\n"
-           "while time.time()-t<20:\n f.write(\"x\"*50);f.flush()\n' >/dev/null 2>&1 & echo $! > {pidfile}")
+           "f.write(\"x\"*50);f.flush();open(\"{ready}\",\"w\").close()\n"
+           "while time.time()-t<20:\n f.write(\"x\"*50);f.flush()\n' >/dev/null 2>&1 & echo $! > {pidfile}; "
+           # the stub waits (30 s, polling) for the child's marker, written after setsid and its first
+           # write, so host load cannot let killpg reap it before it escaped (#1195)
+           "i=0; while [ ! -e {ready} ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done")
 
 
 def test_an_escaped_child_writing_after_the_hash_is_flagged(tmp_path, monkeypatch, ctx):
     pidfile = tmp_path / "esc.pid"
+    ready = tmp_path / "esc.ready"
     _fake_homes(tmp_path, monkeypatch)
+    # The harness hashes the tree after the stub exits (`post`) and once more right before verify. A
+    # spinning escapee can be starved of CPU between the two, so the write this test is about would
+    # never land (#1195). Before the second hash that sees late.txt, wait (30 s) until the escapee
+    # has demonstrably grown it past what the first one saw: a barrier, not a sleep.
+    real_hashes, seen = run.tree_hashes, []
+
+    def synced_hashes(root):
+        late = Path(root) / "late.txt"
+        if late.exists():
+            if seen:
+                deadline = time.time() + 30
+                while late.stat().st_size <= seen[0] and time.time() < deadline:
+                    time.sleep(0.02)
+            else:
+                out = real_hashes(root)
+                seen.append(late.stat().st_size)  # after the hash: it never saw more than this
+                return out
+        return real_hashes(root)
+
+    monkeypatch.setattr(run, "tree_hashes", synced_hashes)
     try:
         r = _stub_run_one(tmp_path, monkeypatch, "chela-codex", {**ctx, "secrets": {}},
-                          script=ESCAPEE.format(pidfile=pidfile))
+                          script=ESCAPEE.format(pidfile=pidfile, ready=ready))
+        assert ready.exists(), "the escapee never reported it had left the group"
         assert r.get("tree_changed_after_hash") == ["late.txt"], r
         assert r["tree_changed_after_hash_count"] == 1
         assert "tree_changed_after_hash" in report.flags({**r, "cost_usd": 0.1})

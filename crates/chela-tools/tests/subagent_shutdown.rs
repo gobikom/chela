@@ -250,13 +250,21 @@ fn t_sync_shutdown_stops_attendance_retry() {
 #[test]
 fn t_sync_shutdown_refuses_queued_start() {
     let _turn = Turn::take();
-    let f = Fixture::new("queued", "sleep 30");
+    let f = Fixture::new(
+        "queued",
+        r#"while [ $# -gt 0 ]; do [ "$1" = --result ] && R="$2"; shift; done
+        printf '%s\n' '{"status":"error","exit_reason":"interrupted"}' > "$R"
+        touch "$0.ready"
+        sleep 30"#,
+    );
     let budget = Arc::new(ProactiveBudget::new(Limits::default()));
     let ctx = f.ctx(Background::with_limits(1, 1), Some(budget), |_| {});
     ctx.dispatch("toolu_a", BG_CALL).expect("first starts");
     let end = Instant::now() + Duration::from_secs(10);
-    while f.starts() < 1 {
-        assert!(Instant::now() < end, "the first child never started");
+    // Publish the controlled exit reason before killing the fake child. Without it,
+    // the worker correctly reports a terminal unknown-credit stop instead of a notice.
+    while !f.dir.join("fake-chela.ready").exists() {
+        assert!(Instant::now() < end, "the first child never became ready");
         std::thread::sleep(Duration::from_millis(20));
     }
     let queued = ctx.dispatch("toolu_b", BG_CALL).expect("second queues");
