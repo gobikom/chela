@@ -1265,6 +1265,37 @@ fn open_confined(path: &str, ctx: &ConfinementContext) -> io::Result<(File, Path
     Ok((file, checked))
 }
 
+const PAID_BUDGET_FILES: [&str; 5] = [
+    "config.toml",
+    "budget.db",
+    "budget.db-wal",
+    "budget.db-shm",
+    "budget.db-journal",
+];
+
+fn paid_budget_write_denied() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "host paid-budget policy and ledger are read-only to tools",
+    )
+}
+
+#[cfg(unix)]
+fn refuse_paid_budget_inode(handle: &fs::Metadata, ctx: &ConfinementContext) -> io::Result<()> {
+    if let Some(dir) = &ctx.paid_budget_dir {
+        for name in PAID_BUDGET_FILES {
+            match fs::metadata(dir.join(name)) {
+                Ok(meta) if same_object(handle, &meta).is_ok() => {
+                    return Err(paid_budget_write_denied())
+                }
+                Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                _ => (),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn refuse_paid_budget_write(path: &Path, ctx: &ConfinementContext) -> io::Result<()> {
     if let Some(dir) = &ctx.paid_budget_dir {
         let dir = match dir.canonicalize() {
@@ -1278,23 +1309,14 @@ fn refuse_paid_budget_write(path: &Path, ctx: &ConfinementContext) -> io::Result
             }
             Err(error) => return Err(error),
         };
-        for name in [
-            "config.toml",
-            "budget.db",
-            "budget.db-wal",
-            "budget.db-shm",
-            "budget.db-journal",
-        ] {
+        for name in PAID_BUDGET_FILES {
             let protected = dir.join(name);
             let same_leaf = path.parent() == Some(dir.as_path())
                 && path
                     .file_name()
                     .is_some_and(|leaf| leaf.eq_ignore_ascii_case(name));
             if same_leaf || protected.canonicalize().is_ok_and(|target| target == path) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "host paid-budget policy and ledger are read-only to tools",
-                ));
+                return Err(paid_budget_write_denied());
             }
         }
     }
@@ -1312,6 +1334,8 @@ fn open_confined_for_write(path: &str, ctx: &ConfinementContext) -> io::Result<(
         .write(true)
         .open(&checked)?;
     verify_handle_matches_path(&file, &checked, ctx)?;
+    #[cfg(unix)]
+    refuse_paid_budget_inode(&file.metadata()?, ctx)?;
     Ok((file, checked))
 }
 
@@ -2043,6 +2067,39 @@ mod tests {
             protected(write_file_with_ctx(".chela/config.toml", "rewrite", &ctx).unwrap_err());
             protected(
                 super::edit_file_with_ctx("alias", "original", "rewrite", false, &ctx).unwrap_err(),
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paid_budget_hardlink_alias_is_not_writable() {
+        in_workspace("protected-budget-hardlink", |root| {
+            let dir = root.join(".chela");
+            std::fs::create_dir(&dir).unwrap();
+            let mut ctx = ConfinementContext::workspace_only().unwrap();
+            ctx.paid_budget_dir = Some(dir.clone());
+            for name in ["config.toml", "budget.db"] {
+                let protected = dir.join(name);
+                std::fs::write(&protected, "original").unwrap();
+                let alias = format!("alias-{name}");
+                std::fs::hard_link(&protected, root.join(&alias)).unwrap();
+                let write = write_file_with_ctx(&alias, "rewrite", &ctx);
+                let edit = super::edit_file_with_ctx(&alias, "original", "rewrite", false, &ctx);
+                assert!(write
+                    .unwrap_err()
+                    .to_string()
+                    .contains("read-only to tools"));
+                assert!(edit.unwrap_err().to_string().contains("read-only to tools"));
+                assert_eq!(std::fs::read_to_string(protected).unwrap(), "original");
+            }
+            // Negative control: a hardlink of an unprotected file stays writable.
+            std::fs::write(root.join("plain"), "original").unwrap();
+            std::fs::hard_link(root.join("plain"), root.join("plain-alias")).unwrap();
+            write_file_with_ctx("plain-alias", "rewrite", &ctx).expect("unprotected link writes");
+            assert_eq!(
+                std::fs::read_to_string(root.join("plain")).unwrap(),
+                "rewrite"
             );
         });
     }

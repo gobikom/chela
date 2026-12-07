@@ -60,6 +60,17 @@ const HARD_STOP_MSG: &str = "proactive_hard_stop: a hard STOP file is present; b
 /// Bound on reaping a killed leader. An unbounded `wait` hangs the turn when SIGKILL misses.
 const REAP_GRACE: Duration = Duration::from_millis(500);
 static SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn agents_log(line: String) {
+    eprintln!("{line}");
+    #[cfg(test)]
+    TEST_LOG
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(line);
+}
 
 /// Lifecycle notes the binary turns into `subagent_start` / `subagent_end` events
 /// (chela-tools does not depend on chela-transport).
@@ -237,7 +248,9 @@ impl Background {
 
     pub(crate) fn take_credit_stop(&self) -> Option<RuntimeError> {
         let (id, stop) = self.lock().credit_stop.take()?;
-        eprintln!("[agents] credit stop from background agent {id} applied");
+        agents_log(format!(
+            "[agents] credit stop from background agent {id} applied"
+        ));
         Some(stop)
     }
 
@@ -322,10 +335,13 @@ impl Background {
 
     fn record_credit_stop(state: &mut BackgroundState, id: String, stop: RuntimeError) {
         if state.credit_stop.is_none() {
-            eprintln!("[agents] background agent {id} hit a credit stop");
+            agents_log(format!("[agents] background agent {id} hit a credit stop"));
             state.credit_stop = Some((id, stop));
         } else {
-            eprintln!("[agents] background agent {id} credit stop dropped: one already pending");
+            agents_log(format!(
+                "[agents] background agent {id} credit stop dropped: {} (one already pending)",
+                stop.kind()
+            ));
         }
     }
 
@@ -1180,10 +1196,12 @@ impl SubagentContext {
                 .collect();
             handles
                 .into_iter()
-                .map(|handle| {
+                .zip(calls)
+                .map(|(handle, (id, _, _))| {
                     handle.join().unwrap_or_else(|_| {
+                        agents_log(format!("[agents] subagent {id} worker panicked"));
                         self.cost_lost();
-                        Err(ToolError::new("the subagent thread panicked"))
+                        Err(ToolError::child_credit_status_unknown())
                     })
                 })
                 .collect()
@@ -1349,14 +1367,25 @@ impl SubagentContext {
             Ok(text) => match serde_json::from_str(text) {
                 Ok(result) => Some(result),
                 Err(err) => {
-                    eprintln!(
-                        "[agents] child result {} unreadable: {err}",
-                        result_path.display()
-                    );
+                    agents_log(format!(
+                        "[agents] child result {} unreadable: {:?} at line {} column {}",
+                        result_path.display(),
+                        err.classify(),
+                        err.line(),
+                        err.column()
+                    ));
                     None
                 }
             },
-            Err(_) => None,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                agents_log(format!(
+                    "[agents] child result {} unreadable: {:?}",
+                    result_path.display(),
+                    err.kind()
+                ));
+                None
+            }
         };
         let cost = result
             .as_ref()
@@ -1463,7 +1492,13 @@ impl SubagentContext {
                 Err(e) => {
                     return fail(
                         "error",
-                        format!("result.json unparseable at {}: {e}", result_path.display()),
+                        format!(
+                            "result.json unparseable at {}: {:?} at line {} column {}",
+                            result_path.display(),
+                            e.classify(),
+                            e.line(),
+                            e.column()
+                        ),
                     )
                 }
             },
@@ -3611,6 +3646,7 @@ mod tests {
             "bg-malformed",
             &logging(
                 r#"while [ $# -gt 0 ]; do [ "$1" = --result ] && R="$2"; shift; done
+            printf '%s' "$R" > "$(dirname "$0")/result-path"
             echo '{not json' > "$R"
             echo '{"type":"error","fatal":true,"code":"provider_auth","message":"fixture error"}' > "$L"
             exit 3"#,
@@ -3626,6 +3662,79 @@ mod tests {
             "{notices:?}"
         );
         assert!(notices[0].contains("exited 3"), "{notices:?}");
+        assert_result_logged(&f, "Syntax at line");
+    }
+
+    fn test_logs() -> Vec<String> {
+        TEST_LOG
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn assert_result_logged(f: &Fixture, diagnostic: &str) {
+        let path = std::fs::read_to_string(f.dir.join("result-path")).unwrap();
+        let expected = format!("[agents] child result {path} unreadable: {diagnostic}");
+        assert!(path.ends_with("/result.json"));
+        let logs = test_logs();
+        assert!(logs.iter().any(|line| line.starts_with(&expected)));
+    }
+
+    #[test]
+    fn unreadable_result_logs_path_and_error_kind() {
+        let f = Fixture::new(
+            "unreadable-result",
+            r#"
+            while [ $# -gt 0 ]; do [ "$1" = --result ] && R="$2"; shift; done
+            printf '%s' "$R" > "$(dirname "$0")/result-path"
+            mkdir "$R""#,
+        );
+        let outcome = f.ctx().run_blocking("unreadable-result", CALL);
+        let error = outcome.expect_err("unreadable result.json is a tool error");
+        assert!(error.credit_stop().is_none());
+        assert!(
+            error.to_string().contains("cannot read result.json at"),
+            "{error}"
+        );
+        assert_result_logged(&f, "IsADirectory");
+    }
+
+    #[test]
+    fn background_logs_applied_and_dropped_credit_stops() {
+        let bg = Background::default();
+        let stop = || {
+            ToolError::child_credit_status_unknown()
+                .credit_stop()
+                .unwrap()
+        };
+        bg.finish("log-first".into(), Err(stop()));
+        bg.finish("log-second".into(), Err(stop()));
+        assert!(bg.take_credit_stop().is_some());
+        let logs = test_logs();
+        for diagnostic in [
+            "background agent log-first hit a credit stop",
+            "credit stop from background agent log-first applied",
+            "background agent log-second credit stop dropped: child_credit_status_unknown",
+        ] {
+            assert!(
+                logs.iter().any(|line| line.contains(diagnostic)),
+                "missing {diagnostic}"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_all_panic_is_a_credit_status_unknown_stop() {
+        let f = Fixture::new("dispatch-panic", &writes("x"));
+        let mut ctx = f.ctx();
+        ctx.on_note = Some(Arc::new(|_| panic!("fixture audit sink panicked")));
+        let results = Arc::new(ctx).dispatch_all(&[call_for("dispatch-panic", "")]);
+        let stop = results[0].as_ref().unwrap_err().credit_stop().unwrap();
+        assert_eq!(stop.kind(), "child_credit_status_unknown");
+        let logs = test_logs();
+        assert!(logs
+            .iter()
+            .any(|line| line == "[agents] subagent dispatch-panic worker panicked"));
     }
 
     #[test]

@@ -14,13 +14,17 @@ use crate::secret::Credential;
 use crate::sse::SseParser;
 use crate::types::{MessageRequest, MessageResponse, StreamEvent, SystemBlock, SystemPrompt};
 
-const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Prefix of an Anthropic OAuth (subscription) access token, as issued by the Claude Code
 /// login flow and stored under `claudeAiOauth.accessToken` (`sk-ant-oat01-…` today; the
 /// version digits follow the prefix, so match on the letters only). API keys are `sk-ant-api…`.
 const OAUTH_ACCESS_TOKEN_PREFIX: &str = "sk-ant-oat";
+
+pub(crate) fn is_oauth_access_token(token: &Credential) -> bool {
+    token.expose_secret().starts_with(OAUTH_ACCESS_TOKEN_PREFIX)
+}
 /// Beta header Claude Code sends with an OAuth token.
 const OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
 /// Anthropic gates OAuth-token traffic on this identity line at the head of `system`:
@@ -220,8 +224,7 @@ impl AuthSource {
     /// `ANTHROPIC_AUTH_TOKEN` that points at a compatible proxy is left untouched.
     #[must_use]
     pub fn is_subscription_oauth(&self) -> bool {
-        self.bearer_token()
-            .is_some_and(|token| token.expose_secret().starts_with(OAUTH_ACCESS_TOKEN_PREFIX))
+        self.bearer_token().is_some_and(is_oauth_access_token)
     }
 
     #[must_use]
@@ -492,6 +495,11 @@ impl AnthropicClient {
         &self.auth
     }
 
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     /// chela#1110: a non-reversible fingerprint of the credential (never the credential), so a
     /// reload that kept the same rejected token is detectable (see `fallback.rs` `try_active`).
     /// `None` when there is no credential.
@@ -606,30 +614,25 @@ impl AnthropicClient {
         request: &MessageRequest,
     ) -> Result<(reqwest::Response, Option<crate::paid_send::Hold>), ApiError> {
         let mut attempts = 0;
-        let mut last_error: Option<ApiError>;
+        let mut last_error = None;
 
         loop {
             attempts += 1;
-            match self.send_raw_request(request).await {
+            let result = match self.send_raw_request(request).await {
                 Ok((response, hold)) => {
-                    match expect_success(response, self.provider_label.as_deref(), hold).await {
-                        Ok(result) => return Ok(result),
-                        // chela#882: rate-limited responses are returned at once,
-                        // carrying `retry_after` for the layer above —
-                        // `fallback.rs::try_active`, the ONE layer that will own
-                        // rate-limit waits once PR-B's retry policy lands; PR-A
-                        // does no waiting anywhere. Short transport/5xx retries
-                        // (408/409/5xx) are unaffected.
-                        Err(error) if error.is_rate_limited() => return Err(error),
-                        Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => {
-                            last_error = Some(error);
-                        }
-                        Err(error) => return Err(error),
-                    }
+                    expect_success(response, self.provider_label.as_deref(), hold).await
                 }
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(result) => return Ok(result),
+                // chela#882: rate limits are returned at once with retry_after for fallback.
                 Err(error) if error.is_rate_limited() => return Err(error),
                 Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => {
                     last_error = Some(error);
+                }
+                Err(ApiError::PaidBudget(error, path, None)) => {
+                    return Err(ApiError::PaidBudget(error, path, last_error.map(Box::new)));
                 }
                 Err(error) => return Err(error),
             }
@@ -660,7 +663,11 @@ impl AnthropicClient {
         let bytes = wire
             .body()
             .and_then(reqwest::Body::as_bytes)
-            .ok_or_else(|| guard.refusal(chela_context::paid_budget::BudgetError::InvalidAmount))?;
+            .ok_or_else(|| {
+                guard.refusal(chela_context::paid_budget::BudgetError::MissingInput(
+                    "buffered request body",
+                ))
+            })?;
         let hold = guard.reserve(&request.model, bytes.len(), request.max_tokens)?;
         match crate::paid_send::http().execute(wire).await {
             Ok(response) => Ok((response, Some(hold))),
@@ -2102,10 +2109,19 @@ mod tests {
                     result.unwrap_err().is_credits_exhausted(),
                     payload == BILLING
                 ),
-                _ => assert!(matches!(
-                    result,
-                    Err(crate::ApiError::PaidBudget(BudgetError::Exhausted, _))
-                )),
+                _ => {
+                    let error = result.unwrap_err();
+                    assert!(matches!(
+                        error,
+                        ApiError::PaidBudget(BudgetError::Exhausted, ..)
+                    ));
+                    let cause = std::error::Error::source(&error)
+                        .and_then(|e| e.downcast_ref::<ApiError>());
+                    assert!(
+                        matches!(cause, Some(ApiError::Api { status, .. }) if status.as_u16() == 502)
+                    );
+                    assert!(error.to_string().contains("502"));
+                }
             }
             server.join().unwrap();
             probe.set_nonblocking(true).unwrap();

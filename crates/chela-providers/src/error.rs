@@ -84,6 +84,7 @@ pub enum ApiError {
     PaidBudget(
         chela_context::paid_budget::BudgetError,
         Option<std::path::PathBuf>,
+        Option<Box<ApiError>>,
     ),
     MissingApiKey,
     MissingProviderKey {
@@ -525,10 +526,15 @@ pub fn parse_error_code(body: &str) -> Option<String> {
 impl Display for ApiError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::PaidBudget(error, path) => {
+            // Deliberately embeds the cause: the runtime flattens errors with to_string(),
+            // so chain walkers (source()) may show it a second time.
+            Self::PaidBudget(error, path, cause) => {
                 write!(f, "paid call refused: {error}")?;
                 if let Some(path) = path {
                     write!(f, " ({})", path.display())?;
+                }
+                if let Some(cause) = cause {
+                    write!(f, "; previous attempt: {cause}")?;
                 }
                 Ok(())
             }
@@ -634,7 +640,14 @@ pub(crate) async fn bound_response_headers<T>(
     ran
 }
 
-impl std::error::Error for ApiError {}
+impl std::error::Error for ApiError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::PaidBudget(_, _, Some(cause)) => Some(cause.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 impl From<reqwest::Error> for ApiError {
     fn from(value: reqwest::Error) -> Self {

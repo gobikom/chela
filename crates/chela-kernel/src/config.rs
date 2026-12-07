@@ -356,6 +356,7 @@ const PAID_BUDGET_KEYS: [(&str, &str); 5] = [
     ("paid_budget_mode", "CHELA_PAID_BUDGET_MODE"),
 ];
 
+/// HOME must be set to an absolute path; chela does not fall back to the passwd entry.
 fn home_env() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -556,6 +557,9 @@ impl ChelaConfig {
     /// A missing config file is not an error; an unreadable or malformed one is
     /// — a silently ignored config is a config that lies about what ran.
     ///
+    /// HOME must be set to an absolute path; chela does not fall back to the passwd entry.
+    /// Host paid-budget policy and ledger live under `$HOME/.chela`.
+    ///
     /// # Errors
     /// Returns [`ConfigError`] if the home directory cannot be determined, if the
     /// config file exists but cannot be read or parsed, or if a recognised field
@@ -563,7 +567,7 @@ impl ChelaConfig {
     pub fn load() -> Result<Self, ConfigError> {
         let home = home_env().ok_or_else(|| ConfigError::Field {
             key: "HOME",
-            message: "cannot resolve the absolute home for host paid-budget policy".into(),
+            message: "HOME must be set to an absolute path; chela does not fall back to the passwd entry (host paid-budget policy and ledger live under $HOME/.chela)".into(),
         })?;
         Self::load_from(Self::defaults()?, home)
     }
@@ -2050,12 +2054,22 @@ mod tests {
 
     #[test]
     fn load_rejects_relative_home() {
-        for home in ["rel/path", ""] {
-            with_env(&[("HOME", Some(home))], || {
-                assert!(matches!(
-                    ChelaConfig::load(),
-                    Err(ConfigError::Field { key: "HOME", .. })
-                ));
+        for home in [Some("rel/path"), Some(""), None] {
+            with_env(
+                &[
+                    ("HOME", home),
+                    (CHELA_HOME_ENV, Some("/tmp/explicit-chela")),
+                ],
+                || {
+                    let error = ChelaConfig::load().unwrap_err();
+                    assert!(matches!(error, ConfigError::Field { key: "HOME", .. }));
+                    assert!(error.to_string().contains("absolute"));
+                    assert!(error
+                        .to_string()
+                        .contains("does not fall back to the passwd entry"));
+                },
+            );
+            with_env(&[("HOME", home), (CHELA_HOME_ENV, None)], || {
                 assert!(default_home().is_err());
             });
         }

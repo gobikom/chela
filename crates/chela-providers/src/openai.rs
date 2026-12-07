@@ -44,7 +44,7 @@ impl OpenAIClient {
         };
         let auth = ProviderAuth::ApiKey(self.api_key.clone());
         self.paid_guard = guard
-            .filter(|_| is_paid_api(kind, &auth))
+            .filter(|_| is_paid_api(kind, &auth, &self.base_url))
             .map(PaidGuard::new);
     }
 
@@ -145,7 +145,9 @@ impl OpenAIClient {
                         .max_completion_tokens
                         .or(request.max_tokens)
                         .ok_or_else(|| {
-                            guard.refusal(chela_context::paid_budget::BudgetError::InvalidAmount)
+                            guard.refusal(chela_context::paid_budget::BudgetError::MissingInput(
+                                "max_completion_tokens or max_tokens",
+                            ))
                         })?,
                 )
             })
@@ -642,6 +644,20 @@ mod paid_wire_tests {
         }
         let dir = Cleanup(dir);
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut missing = OpenAIClient::new(Credential::new("fixture"));
+        missing.set_send_guard(
+            crate::ProviderKind::OpenAI,
+            Some(Arc::new(BudgetLedger::new(dir.0.join("unused"), cap))),
+        );
+        let result = runtime.block_on(missing.stream_chat(&OpenAIChatRequest {
+            max_tokens: None,
+            ..req.clone()
+        }));
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("max_completion_tokens"));
         let done = "data: [DONE]\n\n";
         let partial_usage = "data: {\"model\":\"gpt-5.5\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n";
         let final_usage = |model: &str| {
@@ -723,7 +739,7 @@ mod paid_wire_tests {
                 let retry = runtime.block_on(client.stream_chat(&req));
                 assert!(matches!(
                     retry,
-                    Err(ApiError::PaidBudget(BudgetError::Exhausted, _))
+                    Err(ApiError::PaidBudget(BudgetError::Exhausted, ..))
                 ));
                 let probe = probe.unwrap();
                 probe.set_nonblocking(true).unwrap();
