@@ -29,6 +29,14 @@ session, another machine). Each item is a gate that was first caught by CI, a re
 or the merger instead of by the executor, during chela#545 and after it:
 - Before every push: `tools/prepush-fast.sh` (fmt, LOC, vendor audit, clippy,
   touched-crate tests). It is a fast subset; the next item still applies.
+- **macOS:** `tools/local-gates.sh` does not run there. It exits 2 at once on
+  `os.waitid`, which is Linux-only. Even with that shimmed, 19 steps failed on the
+  dev Mac (chela#1284) because the steps assume the goko runner's tools: the Mac's
+  system Python 3.9 lacks `-P`, bash is 3.2, and `ci-slot` is missing. Do not patch or
+  shim it locally. On a Mac, run
+  `tools/prepush-fast.sh`, open the PR, and treat CI's `check` job as the full gate.
+  In the PR body, write "local-gates: not run (macOS); CI `check` is the gate" in place
+  of the LOCAL-GATES block. The orchestrator can still run it on goko.
 - Merge or rebase onto current `origin/main`, then run `tools/local-gates.sh` before
   opening the PR. It runs every `run:` step of CI's `check` job, in order, read from
   `.github/workflows/ci.yml` (`--list` shows them). Off the goko runner the workflow's
