@@ -19,12 +19,26 @@ SKIPS=""
 fail() { echo "CI-TARGET-DIR-TEST FAIL: $*"; FAILS=$((FAILS + 1)); }
 pass() { echo "CI-TARGET-DIR-TEST ok:   $*"; }
 
+# agent-devops#1227: the host PATH minus every dir that holds an sccache. The CI arm exports
+# RUSTC_WRAPPER when sccache is on PATH, and the hosts that run this test have it installed,
+# so a case that pins GITHUB_ENV or the output exactly must not see it. A case that passes
+# its own PATH= still wins (env applies the later assignment).
+NOSCCACHE_PATH=""
+IFS=: read -r -a host_path_dirs <<<"$PATH"
+for d in "${host_path_dirs[@]}"; do
+  [ -x "$d/sccache" ] || NOSCCACHE_PATH="${NOSCCACHE_PATH:+$NOSCCACHE_PATH:}$d"
+done
+if PATH="$NOSCCACHE_PATH" command -v sccache >/dev/null 2>&1; then
+  echo "CI-TARGET-DIR-TEST FAIL: sccache still resolves on the stripped PATH ($NOSCCACHE_PATH)"
+  exit 1
+fi
+
 # run <case> <expected-exit> NAME=value... — a bare environment plus the given variables.
 run() {
   local name=$1 want=$2 got=0
   shift 2
   CASES=$((CASES + 1))
-  OUT=$(cd "$SCRATCH/checkout" && env -i PATH="$PATH" HOME="$SCRATCH/home" "$@" bash "$SCRIPT" 2>&1) || got=$?
+  OUT=$(cd "$SCRATCH/checkout" && env -i PATH="$NOSCCACHE_PATH" HOME="$SCRATCH/home" "$@" bash "$SCRIPT" 2>&1) || got=$?
   if [ "$got" -ne "$want" ]; then
     fail "$name: exit $got, expected $want: $OUT"
     return 1
@@ -32,11 +46,14 @@ run() {
 }
 mkdir -p "$SCRATCH/home" "$SCRATCH/checkout"
 
-# CI arm: the per-runner dir is created, exported once, and logged.
+# CI arm: the per-runner dir is created, exported once, and logged. PATH is pinned to a
+# scratch dir without sccache so the case observes the script alone (the sccache export
+# has its own dedicated cases below); the host running this test may well have sccache.
+mkdir -p "$SCRATCH/bin-no"
 for runner in goko-runner-chela goko-runner-chela-2; do
   envf="$SCRATCH/env-$runner"
   : > "$envf"
-  if run "ci-$runner" 0 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf"; then
+  if run "ci-$runner" 0 GITHUB_ACTIONS=true RUNNER_NAME="$runner" GITHUB_ENV="$envf" PATH="$SCRATCH/bin-no:/usr/bin:/bin"; then
     want="$SCRATCH/home/.cache/chela-ci/$runner/target"
     if [ "$(cat "$envf")" != "CARGO_TARGET_DIR=$want" ]; then fail "ci-$runner: GITHUB_ENV holds '$(cat "$envf")'"
     elif [ ! -d "$want" ]; then fail "ci-$runner: $want was not created"
@@ -47,6 +64,36 @@ done
 # The two runners never share a dir.
 [ "$(cat "$SCRATCH/env-goko-runner-chela")" != "$(cat "$SCRATCH/env-goko-runner-chela-2")" ] &&
   pass "ci-distinct: the two runners get different dirs" || fail "ci-distinct: both runners got the same dir"
+
+# agent-devops#1227: the sccache export. Hermetic — a scratch bin decides presence, so
+# the test observes both arms regardless of whether the host running it has sccache.
+mkdir -p "$SCRATCH/bin-yes"
+printf '#!/bin/sh\nexit 0\n' > "$SCRATCH/bin-yes/sccache" && chmod +x "$SCRATCH/bin-yes/sccache"
+envf="$SCRATCH/env-sccache"
+: > "$envf"
+if run "ci-sccache-yes" 0 GITHUB_ACTIONS=true RUNNER_NAME=goko-runner-chela GITHUB_ENV="$envf" PATH="$SCRATCH/bin-yes:/usr/bin:/bin"; then
+  if [ "$(cat "$envf")" = "CARGO_TARGET_DIR=$SCRATCH/home/.cache/chela-ci/goko-runner-chela/target
+RUSTC_WRAPPER=sccache" ]; then
+    pass "ci-sccache-yes: RUSTC_WRAPPER=sccache exported after the target dir"
+  else fail "ci-sccache-yes: GITHUB_ENV holds '$(cat "$envf")'"; fi
+fi
+envf="$SCRATCH/env-nosccache"
+: > "$envf"
+if run "ci-sccache-no" 0 GITHUB_ACTIONS=true RUNNER_NAME=goko-runner-chela GITHUB_ENV="$envf" PATH="$SCRATCH/bin-no:/usr/bin:/bin"; then
+  if grep -q '^RUSTC_WRAPPER=' "$envf"; then
+    fail "ci-sccache-no: RUSTC_WRAPPER exported without sccache: '$(cat "$envf")'"
+  elif grep -qxF "sccache not found; compiling without a shared compiler cache" <<<"$OUT"; then
+    pass "ci-sccache-no: no RUSTC_WRAPPER, absence logged"
+  else fail "ci-sccache-no: absence log line missing: $OUT"; fi
+fi
+# Refusals must hold with sccache present too — a broken compiler cache cannot become a
+# bypass vector through the refusal arms.
+envf="$SCRATCH/env-bad"
+: > "$envf"
+if run "ci-refuse-unsafe-with-sccache" 1 GITHUB_ACTIONS=true RUNNER_NAME='x;rm' GITHUB_ENV="$envf" PATH="$SCRATCH/bin-yes:/usr/bin:/bin"; then
+  if [ -s "$envf" ]; then fail "ci-refuse-unsafe-with-sccache: GITHUB_ENV was written"
+  else pass "ci-refuse-unsafe-with-sccache: refused before any sccache export"; fi
+fi
 
 # CI arm refusals: nothing exported, no dir under .cache.
 for bad in '' . .. 'a b' 'x;rm' '../x' 'a/b' "$(printf 'a\nCARGO_TARGET_DIR=/tmp')"; do

@@ -221,6 +221,21 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
     exit 1
   fi
   printf '%s\n' "cargo target dir for runner $RUNNER_NAME: $dir"
+  # agent-devops#1227 (option A): a shared compiler cache, when sccache is installed, so
+  # the per-runner target dirs regrow less between trims. Compilation results come from
+  # the shared SCCACHE_DIR (set in the runner service env, not here) and the target dir
+  # keeps what a run links. Optional by design: no sccache on PATH (fork CI, containers,
+  # hosted runners) means the job runs exactly as before. The #708 invariant is untouched:
+  # the final test binary is still linked into this run's own target dir.
+  if command -v sccache >/dev/null 2>&1; then
+    if ! printf '%s\n' "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"; then
+      printf '%s\n' "::error::could not write RUSTC_WRAPPER to GITHUB_ENV"
+      exit 1
+    fi
+    printf '%s\n' "sccache enabled (shared compiler cache via $(one_line "$(command -v sccache)"))"
+  else
+    printf '%s\n' "sccache not found; compiling without a shared compiler cache"
+  fi
 else
   if [ -n "${CARGO_TARGET_DIR:-}" ]; then
     printf '%s\n' "::error::CARGO_TARGET_DIR is set ($(one_line "$CARGO_TARGET_DIR")) outside GitHub Actions; a local gate run builds into its own checkout's target/, never a dir another run can share"
