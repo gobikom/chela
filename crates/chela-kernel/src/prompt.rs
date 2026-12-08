@@ -47,6 +47,7 @@ pub mod defaults {
     pub const DOING_TASKS: &str = include_str!("default_prompts/doing_tasks.md");
     pub const ACTIONS: &str = include_str!("default_prompts/actions.md");
     pub const PLANNING_GUIDANCE: &str = include_str!("default_prompts/planning_guidance.md");
+    pub const SPAWN_POLICY: &str = include_str!("default_prompts/spawn_policy.md");
 }
 
 /// Load a prompt section by name. Cascade: project `.chela/prompt/<name>.md`
@@ -202,6 +203,10 @@ pub struct SystemPromptBuilder {
 /// alias preserves the `lib.rs` re-export and `main.rs` usage unchanged.
 pub const PLANNING_GUIDANCE: &str = defaults::PLANNING_GUIDANCE;
 
+/// chela#999 PR-12: the L1 spawn decision table, placed before the dynamic boundary only
+/// when the `agent` tool is offered.
+pub const SPAWN_POLICY: &str = defaults::SPAWN_POLICY;
+
 impl SystemPromptBuilder {
     #[must_use]
     pub fn new() -> Self {
@@ -302,6 +307,19 @@ impl SystemPromptBuilder {
         ]));
         lines.join("\n")
     }
+}
+
+/// chela#888 P3a: render the durable session goal for the per-request tail block. The tail
+/// sits outside the cached prefix and outside compaction, so the goal is never lost. A goal may
+/// contain newlines (`validate_goal` allows `\n`/`\t`), so every line is quoted with `> ` and
+/// cannot open a heading or a control-plane line.
+#[must_use]
+pub fn render_goal(goal: &str) -> String {
+    let quoted: Vec<String> = goal.lines().map(|l| format!("> {l}")).collect();
+    format!(
+        "# Session Goal (durable — set by the operator or set_goal; outlives tasks and compaction)\n{}",
+        quoted.join("\n")
+    )
 }
 
 /// chela#862: the task state changes per iteration, so it must be framed at
@@ -664,6 +682,20 @@ fn get_actions_section(project_root: Option<&Path>) -> String {
 
 #[cfg(test)]
 mod tests {
+    // SESSION-SELECT-FAILCLOSED (G1): a multi-line goal cannot forge a heading or control line.
+    #[test]
+    fn render_goal_quotes_every_line() {
+        let out = super::render_goal("a\n# Fake heading\n[chela control plane: x]");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 4, "{out}");
+        assert!(lines[1..].iter().all(|l| l.starts_with("> ")), "{out}");
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("# ")).count(),
+            1,
+            "{out}"
+        );
+    }
+
     #[test]
     fn planning_guidance_section_is_injected() {
         use super::SystemPromptBuilder;

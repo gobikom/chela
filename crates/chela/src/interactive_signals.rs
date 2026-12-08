@@ -10,7 +10,6 @@
 //! [`spawn_plain_signal_thread`], instead of reusing [`SignalThread`]'s
 //! "any first terminal signal ends the session" rule.
 
-use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,17 +17,6 @@ use std::time::{Duration, Instant};
 use chela_kernel::interrupt::CancellationToken;
 use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter};
-
-/// chela#651 P1a (L2 I2): best-effort diagnostics only — never let a failed
-/// `eprintln!` turn a signal-handling bug into a panic (session mode's
-/// stderr can be a log file on a full disk).
-macro_rules! elog {
-    ($($arg:tt)*) => {{
-        let _ = writeln!(std::io::stderr(), $($arg)*);
-    }};
-}
-
-pub(crate) use elog;
 
 /// The terminal-signal set (SIGTERM/SIGINT/SIGHUP/SIGQUIT).
 ///
@@ -350,6 +338,10 @@ pub(crate) fn cancel_running_turn_or_hint(
         token.cancel();
         true
     } else {
+        // chela#999 PR-1 (B15): idle Ctrl-C also drops pending wakes.
+        if let Some(note) = crate::proactive::cancel_pending(crate::proactive::installed_hub()) {
+            elog!("{note}");
+        }
         elog!("chela: Ctrl-C again to exit");
         false
     }

@@ -176,6 +176,32 @@ pub enum PlanAnswer {
     Deny(DenyCause),
 }
 
+/// chela#1202: the gate of a spawned child of an attended parent. The child has no human and
+/// no exact-call approval from the parent, so every request is answered `NoHuman` at once.
+/// Installing it moves the child onto the parent's approval path (`check_with_approval`,
+/// which applies no override), so it decides exactly as an attended parent whose human always
+/// says no. Never waits; never offers plan mode.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RefuseGate;
+
+impl ApprovalGate for RefuseGate {
+    fn ask(&mut self, _request: &ApprovalRequest) -> ApprovalAnswer {
+        ApprovalAnswer::Deny(DenyCause::NoHuman)
+    }
+
+    fn propose_plan(&mut self, _steps: &[PlanStep]) -> PlanAnswer {
+        PlanAnswer::Deny(DenyCause::NoHuman)
+    }
+
+    fn plan_step(&mut self, _step_id: &str, _status: StepStatus) -> Result<(), String> {
+        Err("plan mode needs --approval-channel".into())
+    }
+
+    fn take_plan_notes(&mut self) -> Vec<PlanNote> {
+        Vec::new()
+    }
+}
+
 /// The human channel shared by every place a tool call is decided: the runtime's
 /// direct tool loop, skill bash steps, and the `agent/` bridge. Created empty for every
 /// runtime; only an `--approval-channel` session [`install`](Self::install)s a gate.
@@ -336,5 +362,58 @@ mod redacted_copy_tests {
         let request = request.with_redactor(&redactor);
         assert!(!request.action_redacted.contains("fake-plain-secret-value"));
         assert!(request.action.contains("fake-plain-secret-value"));
+    }
+}
+
+#[cfg(test)]
+mod refuse_gate_tests {
+    use super::*;
+    use chela_policy::{PolicyChain, TierPolicy, ToolTier};
+
+    fn ask_request() -> ApprovalRequest {
+        ApprovalRequest::new(
+            "a-0".to_string(),
+            "bash",
+            &serde_json::json!({ "command": "ls" }),
+            "tier.approval-required",
+            "why",
+        )
+    }
+
+    /// chela#1202: every gate method refuses, never waits, never offers a plan.
+    #[test]
+    fn refuse_gate_refuses_every_method() {
+        let mut gate = RefuseGate;
+        assert_eq!(
+            gate.ask(&ask_request()),
+            ApprovalAnswer::Deny(DenyCause::NoHuman)
+        );
+        assert_eq!(gate.propose_plan(&[]), PlanAnswer::Deny(DenyCause::NoHuman));
+        assert!(gate.plan_step("s1", StepStatus::Started).is_err());
+        assert!(gate.take_plan_notes().is_empty());
+    }
+
+    /// chela#1202: a tier Ask under an installed `RefuseGate` is a deny carrying the tier's
+    /// rule id and the NoHuman reason; the same chain without a gate is the plain deny.
+    #[test]
+    fn decide_under_refuse_gate_denies_a_tier_ask() {
+        let tiers = [("bash".to_string(), ToolTier::RequireApproval)];
+        let engine = PolicyChain::new().push(TierPolicy::new(tiers.into(), ToolTier::AutoAllow));
+        let channel = ApprovalChannel::default();
+        channel.install(Box::new(RefuseGate));
+        let (decision, _) = channel.decide(
+            &engine,
+            "bash",
+            r#"{"command":"ls"}"#.to_string(),
+            None,
+            &mut |_| {},
+        );
+        match decision {
+            PolicyDecision::Deny { policy_id, reason } => {
+                assert_eq!(policy_id, "tier.approval-required");
+                assert!(reason.contains("no human is attached"), "{reason}");
+            }
+            other => panic!("expected deny, got {other:?}"),
+        }
     }
 }

@@ -38,7 +38,10 @@ use chela_kernel::{
     BridgeToolHandler, FailedCall, LoopConfig, PermissionMode, RuntimeError, SkillExecution,
     SkillPreparer, SkillRegistry, StreamOutcome, TaskState, TokenUsage, ToolError, ToolExecutor,
 };
-use chela_policy::{SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL, UPDATE_TASK_AC_TOOL};
+use chela_policy::{
+    GET_GOAL_TOOL, GOAL_STATUS_TOOL, SET_GOAL_TOOL, SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL,
+    UPDATE_TASK_AC_TOOL,
+};
 use chela_providers::{
     read_base_url, AnthropicClient, AuthSource, CacheControl, ContentBlockDelta, InputContentBlock,
     InputMessage, MessageRequest, MessageResponse, OutputContentBlock,
@@ -57,11 +60,13 @@ use crate::http::HttpFetchInput;
 pub mod agent_defs;
 pub mod agents;
 pub mod bash;
+pub mod budget;
 pub mod fallback_client;
 pub mod file_ops;
 pub mod http;
 pub mod monitor;
 pub mod sandbox;
+pub mod spawn_gate;
 pub mod subagent;
 
 mod await_reply;
@@ -570,6 +575,34 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
                     }
                 },
                 "required": ["phase"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        // chela#888 P3a: durable session goal (intercepted by the runtime).
+        ToolSpec {
+            name: GET_GOAL_TOOL.to_string(),
+            description: "Read the durable session goal set by the operator or by set_goal. \
+                          Intercepted by the runtime.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        ToolSpec {
+            name: SET_GOAL_TOOL.to_string(),
+            description: "Set the durable session goal (max 2000 characters). It outlives \
+                          tasks and compaction and is shown to you on every request. Use it \
+                          for the session's overall objective; use set_task_goal for the \
+                          current task. Intercepted by the runtime.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "goal": { "type": "string" }
+                },
+                "required": ["goal"],
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::ReadOnly,
@@ -1553,6 +1586,9 @@ pub struct ChelaToolExecutor {
     monitor_supervisor: monitor::MonitorSupervisor,
     /// chela#750: the `agent` tool's runner; `None` leaves the tool unrouted.
     subagents: Option<Arc<subagent::SubagentContext>>,
+    /// chela#999 PR-1: the `--proactive` wake hub; `None` leaves `wake_after`
+    /// unavailable.
+    wake: Option<Arc<chela_kernel::wake::WakeHub>>,
 }
 
 impl std::fmt::Debug for ChelaToolExecutor {
@@ -1597,6 +1633,13 @@ impl ChelaToolExecutor {
     #[must_use]
     pub fn with_subagents(mut self, ctx: subagent::SubagentContext) -> Self {
         self.subagents = Some(Arc::new(ctx));
+        self
+    }
+
+    /// chela#999 PR-1: route `wake_after` to the session's wake hub.
+    #[must_use]
+    pub fn with_wake(mut self, hub: Arc<chela_kernel::wake::WakeHub>) -> Self {
+        self.wake = Some(hub);
         self
     }
 
@@ -2235,6 +2278,14 @@ impl ToolExecutor for ChelaToolExecutor {
         if tool_name == "report_phase" {
             return Ok("Phase reported.".to_string());
         }
+        // chela#888 P3a (B14): the goal tools live in the runtime's session store; the
+        // agent-bridge path has none. Fail loudly, never an Ok.
+        if [GET_GOAL_TOOL, SET_GOAL_TOOL, GOAL_STATUS_TOOL].contains(&tool_name) {
+            return Err(ToolError::new(format!(
+                "{tool_name} is handled by the runtime on the direct-API path and is not \
+                 available on the agent-bridge path (chela#888 P3a); the operator can use /goal"
+            )));
+        }
         if [SET_TASK_GOAL_TOOL, UPDATE_TASK_AC_TOOL, TASK_PHASE_TOOL].contains(&tool_name) {
             // chela#285 review (H1): an Ok here would be a success-shaped
             // lie masking a broken dispatch path. Fail loudly instead.
@@ -2247,6 +2298,16 @@ impl ToolExecutor for ChelaToolExecutor {
         // chela#517 A1: await_reply is never cacheable — it sleeps for up to
         // minutes and mutates (.consumed marker). Intercepted before the
         // cache like ping_reply/agent_send.
+        // chela#999 PR-1: wake_after mutates the hub; never cached.
+        if tool_name == "wake_after" {
+            let Some(hub) = &self.wake else {
+                return Err(ToolError::new(
+                    "tool `wake_after` is not available in this session",
+                ));
+            };
+            return run_wake_after(hub, input);
+        }
+
         if tool_name == "await_reply" {
             let input_value: Value = serde_json::from_str(input)
                 .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
@@ -2603,7 +2664,9 @@ pub fn agent_tool_spec(reg: &agent_defs::AgentRegistry) -> Option<ToolSpec> {
         name: agent_defs::AGENT_TOOL.to_string(),
         description: format!(
             "Run an isolated subagent (not a tmux peer; see agent_send) with its own context and \
-             tools; only its final result returns. subagent_type must be one of:{listing}"
+             tools; only its final result returns. See 'Spawn decision policy' in the system \
+             prompt; use `items` for N same-shaped tasks. subagent_type must be `fork` or one \
+             of:{listing}"
         ),
         input_schema: json!({
             "type": "object",
@@ -2611,15 +2674,81 @@ pub fn agent_tool_spec(reg: &agent_defs::AgentRegistry) -> Option<ToolSpec> {
                 "subagent_type": { "type": "string" },
                 "description": { "type": "string", "description": "3-5 word summary" },
                 "prompt": { "type": "string", "description": "The task for the subagent" },
-                "run_in_background": { "type": "boolean" },
+                "run_in_background": { "type": "boolean", "description": "Return an id at once; the result arrives later as a notice. May answer status queued when other background agents are running; refused when the queue is full, so wait for a notice." },
                 "model": { "type": "string" },
-                "timeout_secs": { "type": "integer", "minimum": 1, "description": "Optional total cap in seconds. Values below the operator floor are raised. Omit to use only the 600s no-progress limit." }
+                "timeout_secs": { "type": "integer", "minimum": 1, "description": "Optional total cap in seconds. Values below the operator floor are raised. Omit to use only the 600s no-progress limit." },
+                "items": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": subagent::MAX_FANOUT, "description": "Fan-out: one background child per item, each given prompt plus its item. Needs run_in_background: true. Returns at once; one combined notice arrives when all have ended." }
             },
             "required": ["subagent_type", "description", "prompt"],
             "additionalProperties": false
         }),
         required_permission: PermissionMode::DangerFullAccess,
     })
+}
+
+/// chela#999 PR-1: the `wake_after` tool, added only in a `--proactive`
+/// session (not in `chela_tool_specs`).
+#[must_use]
+pub fn wake_after_spec() -> ToolSpec {
+    use chela_kernel::wake::{TIMER_MAX_SECS, TIMER_MIN_SECS};
+    ToolSpec {
+        name: "wake_after".to_string(),
+        description: format!(
+            "Start a new turn by yourself after a delay, when the REPL is idle. Use it to \
+             check on long work later. {TIMER_MIN_SECS}-{TIMER_MAX_SECS} seconds; at most 8 \
+             pending; the operator can stop wakes at any time."
+        ),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "seconds": { "type": "integer", "minimum": TIMER_MIN_SECS, "maximum": TIMER_MAX_SECS },
+                "label": { "type": "string", "maxLength": 80, "description": "What to do on wake" }
+            },
+            "required": ["seconds"],
+            "additionalProperties": false
+        }),
+        required_permission: PermissionMode::ReadOnly,
+    }
+}
+
+/// chela#999 PR-4: the wake self-check answer, offered only in a `--proactive` session
+/// (alongside `wake_after`). The runtime intercepts it; the executor refuses it (bridge path).
+#[must_use]
+pub fn goal_status_spec() -> ToolSpec {
+    ToolSpec {
+        name: GOAL_STATUS_TOOL.to_string(),
+        description: "Answer the goal self-check of a wake turn: continue (more work to do), \
+             done (the session goal is reached) or blocked (give why). done and blocked stop \
+             further wakes until the operator replies."
+            .to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "enum": ["continue", "done", "blocked"] },
+                "why": { "type": "string", "maxLength": 200 }
+            },
+            "required": ["status"],
+            "additionalProperties": false
+        }),
+        required_permission: PermissionMode::ReadOnly,
+    }
+}
+
+fn run_wake_after(hub: &chela_kernel::wake::WakeHub, input: &str) -> Result<String, ToolError> {
+    let value: Value = serde_json::from_str(input)
+        .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+    let seconds = value
+        .get("seconds")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ToolError::new("`seconds` must be a positive integer"))?;
+    let label = value.get("label").and_then(Value::as_str).unwrap_or("");
+    let pending = hub
+        .set_timer(std::time::Instant::now(), seconds, label)
+        .map_err(ToolError::new)?;
+    let label = chela_kernel::wake::clean_label(label);
+    Ok(format!(
+        "wake set: in {seconds}s (\"{label}\"), {pending} pending"
+    ))
 }
 
 /// MCP bridge that enforces policy before executing tools on behalf of a
@@ -6564,6 +6693,7 @@ mod tests {
         // chela#517 A1 adds await_reply (19 -> 20);
         // chela#594 adds read_files (20 -> 21);
         // chela#610 adds monitor_start/check/stop (21 -> 24).
+        // chela#888 P3a adds get_goal + set_goal (25 -> 27).
         // The exact-order assertion is the guard: it catches a spec silently
         // reordered or dropped, not just the count.
         let specs = chela_tool_specs();
@@ -6592,6 +6722,8 @@ mod tests {
                 "set_task_goal",
                 "update_task_ac",
                 "task_phase",
+                "get_goal",
+                "set_goal",
                 "agent_status",
                 "content_store",
                 "content_peek",
@@ -6929,6 +7061,22 @@ mod tests {
         assert!(error.to_string().contains("not enabled"));
     }
 
+    /// chela#888 P3a (B14): the goal tools are runtime-intercepted; on the executor / agent-bridge
+    /// path they fail loudly with an error naming the limit, never an `Ok`.
+    #[test]
+    fn goal_tools_fail_loudly_on_the_executor_path() {
+        let mut executor = ChelaToolExecutor::new();
+        for (name, input) in [("get_goal", "{}"), ("set_goal", r#"{"goal":"x"}"#)] {
+            let err = executor
+                .execute(name, input)
+                .expect_err("goal tools must not succeed on the executor path");
+            assert!(err.to_string().contains("agent-bridge"), "{name}: {err}");
+        }
+        let specs = tool_specs_for_allowed_tools(None);
+        assert!(specs.iter().any(|s| s.name == "get_goal"));
+        assert!(specs.iter().any(|s| s.name == "set_goal"));
+    }
+
     #[test]
     fn executor_rejects_invalid_json_input() {
         let mut executor = ChelaToolExecutor::new();
@@ -6947,7 +7095,7 @@ mod tests {
         assert!(specs
             .iter()
             .all(|spec| allowed.contains(spec.name.as_str())));
-        assert_eq!(tool_specs_for_allowed_tools(None).len(), 25); // chela#610: +monitor_start/check/stop
+        assert_eq!(tool_specs_for_allowed_tools(None).len(), 27); // chela#610: +monitor_start/check/stop; chela#888: +get_goal/set_goal
     }
 
     struct RestoreBaseUrl(Option<String>);
@@ -7312,7 +7460,8 @@ mod tests {
     #[test]
     fn child_without_an_approval_channel_denies_a_require_approval_tool_at_once() {
         // A subagent child is started without `--approval-channel`, so its bridge has an
-        // empty channel: a RequireApproval tool is denied on the spot, never waited on.
+        // empty channel (no gate here; an attended parent's child adds a refusing
+        // gate): a RequireApproval tool is denied on the spot, never waited on.
         use chela_kernel::approval::ApprovalChannel;
         use chela_kernel::BridgeToolHandler;
         let tiers = [("bash".to_string(), chela_policy::ToolTier::RequireApproval)];
@@ -9685,6 +9834,67 @@ mod agent_spec_tests {
         assert!(spec.description.len() < 6000, "{}", spec.description.len());
         assert!(agent_tool_spec(&agent_defs::AgentRegistry::default()).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+    /// chela#999 PR-4 (G16): `goal_status` is not a default tool, has the typed schema, and
+    /// the executor (bridge path) refuses it loudly.
+    #[test]
+    fn goal_status_spec_is_typed_and_refused_by_the_executor() {
+        assert!(!chela_tool_specs().iter().any(|s| s.name == "goal_status"));
+        let spec = goal_status_spec();
+        assert_eq!(spec.name, "goal_status");
+        assert_eq!(
+            spec.input_schema["properties"]["status"]["enum"],
+            json!(["continue", "done", "blocked"])
+        );
+        assert_eq!(spec.input_schema["additionalProperties"], json!(false));
+        let error = ChelaToolExecutor::new()
+            .execute("goal_status", r#"{"status":"done"}"#)
+            .expect_err("bridge path");
+        assert!(
+            error.to_string().contains("handled by the runtime"),
+            "{error}"
+        );
+    }
+
+    /// chela#999 PR-1 (AC2, T-OFF): `wake_after` exists only with a hub, is
+    /// outside the v0 surface, and refuses out-of-bounds values.
+    #[test]
+    fn wake_after_needs_a_hub_and_enforces_bounds() {
+        use chela_kernel::wake::{WakeHub, MIN_WAKE_GAP};
+        use chela_kernel::ToolExecutor;
+        assert!(!chela_tool_specs().iter().any(|s| s.name == "wake_after"));
+        let spec = wake_after_spec();
+        assert_eq!(spec.required_permission, PermissionMode::ReadOnly);
+        assert_eq!(spec.input_schema["required"], json!(["seconds"]));
+        let input = r#"{"seconds":300,"label":"check\u0007 build"}"#;
+        let err = ChelaToolExecutor::new()
+            .execute("wake_after", input)
+            .expect_err("no hub");
+        assert!(
+            err.to_string().contains("not available in this session"),
+            "{err}"
+        );
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        let mut executor = ChelaToolExecutor::new().with_wake(Arc::clone(&hub));
+        let err = executor
+            .execute("wake_after", input)
+            .expect_err("not armed");
+        assert!(err.to_string().contains("not armed"), "{err}");
+        hub.arm();
+        assert_eq!(
+            executor.execute("wake_after", input).expect("set"),
+            "wake set: in 300s (\"check build\"), 1 pending"
+        );
+        for bad in [
+            r#"{"seconds":9}"#,
+            r#"{"seconds":3601}"#,
+            r#"{"seconds":-1}"#,
+            r#"{}"#,
+            "x",
+        ] {
+            assert!(executor.execute("wake_after", bad).is_err(), "{bad}");
+        }
+        assert!(executor.execute("wake_after", r#"{"seconds":10}"#).is_ok());
     }
 
     #[test]

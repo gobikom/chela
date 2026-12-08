@@ -62,6 +62,223 @@ fn text(usage: &str) -> String {
 
 const CACHED: &str = r#"{"input_tokens":30,"output_tokens":12,"cache_creation_input_tokens":0,"cache_read_input_tokens":2000}"#;
 
+#[test]
+fn proactive_rejects_each_unenforced_control_before_prompt_acquisition() {
+    for (flag, value) in [
+        ("--proactive-max-spawns", Some("0")),
+        ("--proactive-max-wakes", Some("0")),
+        ("--proactive-max-forks", Some("0")),
+        ("--proactive-max-usd", Some("1")),
+        ("--proactive-max-tokens", Some("1")),
+        ("--proactive-raise-limits", None),
+        ("--run-budget", Some("1")),
+        ("--unattended", None),
+        ("--idle-min", Some("5")),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args(["--proactive", "--proactive-max-wall", "1s", "--prompt-file"])
+            .arg(home.path().join("nonexistent"))
+            .arg(flag)
+            .args(value)
+            .env("CHELA_HOME", home.path())
+            .env("CHELA_EVENT_LOG", "0")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{flag}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "{flag} not supported for one-shot until PR-6b (chela#999)"
+            )),
+            "{stderr}"
+        );
+        assert!(!home.path().join("sessions.db").exists());
+    }
+}
+
+#[test]
+fn proactive_missing_prompt_publishes_usage_without_a_session() {
+    let root = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args([
+            "--proactive",
+            "--proactive-max-wall",
+            "1s",
+            "--output-format",
+            "stream-json",
+            "--prompt-file",
+        ])
+        .arg(root.path().join("missing"))
+        .env("CHELA_HOME", root.path())
+        .env("CHELA_EVENT_LOG", "0")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let wire: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(wire["type"], "process_end");
+    assert_eq!(wire["reason"], "usage");
+    assert_eq!(wire["exit_code"], 2);
+    assert!(!root.path().join("sessions.db").exists());
+}
+
+#[test]
+fn proactive_terminal_and_targeted_stop() {
+    for (tag, code, reason) in [
+        ("proactive-terminal", 0, "task_finished"),
+        ("proactive-preset-stop", 8, "stopped"),
+    ] {
+        let (events, stderr, status) = run(
+            tag,
+            vec![text(CACHED)],
+            &["-p", "-", "--proactive", "--proactive-max-wall", "5s"],
+            "test prompt",
+        );
+        assert_eq!(status, Some(code), "{stderr}\n{events:?}");
+        assert_eq!(
+            events.iter().filter(|e| e["type"] == "process_end").count(),
+            1
+        );
+        let end = events.last().unwrap();
+        assert_eq!(end["type"], "process_end");
+        assert_eq!(end["exit_code"], code);
+        assert_eq!(end["reason"], reason);
+        assert_eq!(events.iter().any(|e| e["type"] == "task_start"), code == 0);
+    }
+}
+
+#[test]
+fn proactive_closed_stdout_is_not_clean() {
+    for format in ["stream-json", "text"] {
+        let (_, stderr, code) = run(
+            "proactive-closed-output",
+            vec![text(CACHED)],
+            &[
+                "-p",
+                "test",
+                "--proactive",
+                "--proactive-max-wall",
+                "5s",
+                "--output-format",
+                format,
+            ],
+            "",
+        );
+        assert_eq!(code, Some(10), "{format}: {stderr}");
+    }
+}
+
+/// A6.32 boundary 1 (P-FINALIZE-NO-PANIC): in text mode the terminal line goes to stderr.
+/// With stderr closed that write fails, the outcome resolves terminal_write_failed, and
+/// its diagnostic must not panic: exit 10, never 101.
+#[test]
+fn proactive_closed_stderr_publishes_write_failed_not_a_panic() {
+    let args = ["-p", "test", "--proactive", "--proactive-max-wall", "5s"];
+    let text_mode = [&args[..], &["--output-format", "text"]].concat();
+    let (_, _, code) = run(
+        "proactive-closed-stderr",
+        vec![text(CACHED)],
+        &text_mode,
+        "",
+    );
+    assert_eq!(code, Some(10));
+}
+
+/// A6.33 boundary 1 (P-ONE-SHOT-PANIC-BOUNDARY): the model never answers the delegation
+/// ping, so its callback is still pending after the turn. With stderr closed, the
+/// callback's stderr line panics before Claim. The boundary still publishes process_end
+/// with the resolved code: exit 10, never 101.
+#[test]
+fn proactive_pending_callback_with_closed_stderr_publishes_process_end() {
+    let root = tempfile::tempdir().unwrap();
+    let reply = root.path().join("home/.task-state");
+    let prompt = format!(
+        "[Ping from psak | tmux:chela-1182-no-such-session | reply:{}] check the build",
+        reply.display()
+    );
+    let (events, _, code) = run_in(
+        root.path(),
+        MODEL,
+        "proactive-closed-stderr-callback",
+        vec![text(CACHED)],
+        &["-p", &prompt, "--proactive", "--proactive-max-wall", "5s"],
+        "",
+    );
+    assert_eq!(code, Some(10), "{events:?}");
+    assert!(reply.join("reply.md").exists(), "the pending callback ran");
+    let end = events.last().unwrap();
+    assert_eq!(end["type"], "process_end");
+    assert_eq!(end["exit_code"], 10);
+    assert_eq!(end["reason"], "task_error");
+}
+
+/// A6.34 boundary 1 (P-ONE-SHOT-PANIC-BOUNDARY in `main`): the lifetime arms, then the
+/// stdin read fails (invalid UTF-8) and parse returns Err. Event-log setup fails (`logs`
+/// is a file), and its stderr warning panics on a pipe with no reader. Main's boundary
+/// still publishes process_end with the resolved USAGE: exit 2, never 101.
+#[test]
+fn proactive_stdin_read_error_with_broken_stderr_publishes_process_end() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("logs"), "not a directory\n").unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args(["-p", "-", "--proactive", "--proactive-max-wall", "5s"])
+        .args(["--output-format", "stream-json"])
+        .env_clear()
+        .env("HOME", root.path())
+        .env("CHELA_HOME", root.path())
+        .env("CHELA_EVENT_LOG", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"\xff\xfe not utf-8").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    let end: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(end["type"], "process_end");
+    assert_eq!(end["exit_code"], 2);
+    assert_eq!(end["reason"], "usage");
+}
+
+#[test]
+fn proactive_first_turn_completes_the_stored_goal() {
+    fn goal_call(name: &str, input: &str) -> String {
+        let block = serde_json::json!({"type":"tool_use","id":name,"name":name,"input":{}});
+        let delta = serde_json::json!({"type":"input_json_delta","partial_json":input});
+        sse(&block.to_string(), &delta.to_string(), "tool_use", CACHED)
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (events, stderr, code) = run_in(
+        root.path(),
+        MODEL,
+        "proactive-goal",
+        vec![
+            goal_call("set_goal", r#"{"goal":"test"}"#),
+            goal_call("goal_status", r#"{"status":"done"}"#),
+            text(CACHED),
+        ],
+        &["-p", "test", "--proactive", "--proactive-max-wall", "5s"],
+        "",
+    );
+    assert_eq!(code, Some(0), "{stderr}\n{events:?}");
+    assert_eq!(
+        events.iter().filter(|e| e["type"] == "goal_done").count(),
+        1
+    );
+    assert_eq!(events.last().unwrap()["type"], "process_end");
+    let db = rusqlite::Connection::open(root.path().join("chela-home/sessions.db")).unwrap();
+    let status: String = db
+        .query_row("SELECT status FROM goals", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(status, "done");
+}
+
 /// Runs chela against a loopback mock answering the i-th request with `script[i]` (the last
 /// repeats), in a fresh sandbox under the OS temp dir; returns the events, stderr and exit code.
 fn run(
@@ -116,6 +333,12 @@ fn run_raw(
 ) -> (String, String, Option<i32>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    // A6.32: startup always writes stderr, so the closed-stderr run closes it only once the
+    // first request has arrived, and the mock answers only after that.
+    let (arrived, request_seen) = std::sync::mpsc::channel();
+    let (closed, stderr_closed) = std::sync::mpsc::channel::<()>();
+    let closes_stderr = tag.starts_with("proactive-closed-stderr");
+    let mock_gate = closes_stderr.then_some((arrived, stderr_closed));
     let served_model = model.to_string();
     std::thread::spawn(move || {
         for (i, stream) in listener.incoming().enumerate() {
@@ -146,6 +369,10 @@ fn run_raw(
                     _ => break,
                 }
             }
+            if let Some((arrived, stderr_closed)) = mock_gate.as_ref().filter(|_| i == 0) {
+                let _ = arrived.send(());
+                let _ = stderr_closed.recv();
+            }
             // chela#1003: the fixtures' `message_start` names `mock`; a real response names
             // the model that served it, which here is the requested one. A script that names
             // another model keeps it.
@@ -173,6 +400,10 @@ fn run_raw(
     if let Some(config) = config {
         std::fs::write(root.join("chela-home/config.json"), config).expect("write config");
     }
+    if tag == "proactive-preset-stop" {
+        std::fs::create_dir(root.join("chela-home/proactive")).unwrap();
+        std::fs::write(root.join("chela-home/proactive/STOP-chela"), "hard\n").unwrap();
+    }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
     let log_canary = tag == "gh-canary";
     cmd.env_clear();
@@ -199,6 +430,15 @@ fn run_raw(
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn chela");
+    if tag == "proactive-closed-output" {
+        drop(child.stdout.take());
+    }
+    if closes_stderr {
+        let seen = request_seen.recv_timeout(std::time::Duration::from_secs(60));
+        drop(child.stderr.take());
+        drop(closed);
+        seen.expect("chela reached the provider request");
+    }
     let mut pipe = child.stdin.take().expect("stdin");
     pipe.write_all(stdin.as_bytes()).expect("write stdin");
     drop(pipe);
@@ -1543,6 +1783,115 @@ fn text_session_total_keeps_restored_unknown_spend() {
             "partial, not exact: {line}\n{all}"
         );
     }
+}
+
+// ---- chela#999 PR-4a: SESSION-SELECT-PROOF / GOAL-LOAD-FAILCLOSED wired through the binary ----
+
+/// Seeds one persisted session for the sandbox cwd with a one-shot run, then returns the db.
+fn seed_session(root: &std::path::Path, tag: &str, result: &str) -> std::path::PathBuf {
+    let args = ["-p", "hi", "--result", result];
+    let (_, err, code) = run_in(root, MODEL, tag, vec![text(CACHED)], &args, "");
+    assert_eq!(code, Some(0), "seed stderr:\n{err}");
+    root.join("chela-home/sessions.db")
+}
+
+fn sql(db: &std::path::Path, statement: &str) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute_batch(statement)
+        .unwrap();
+}
+
+const LIVE_OWNER: &str = "UPDATE sessions SET owner_token='other-process', heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ','now');";
+
+fn assert_refused(evs: &[Value], err: &str, code: Option<i32>, want: &str, reason: &str) {
+    assert_eq!(code, Some(2), "exit code (PolicyBlock); stderr:\n{err}");
+    let e = evs
+        .iter()
+        .find(|e| e["type"] == "error" && e["fatal"] == true)
+        .unwrap_or_else(|| panic!("no fatal error event in {evs:?}\nstderr:\n{err}"));
+    assert_eq!(e["code"], want, "{e}");
+    assert!(
+        e.to_string().contains(reason),
+        "reason {reason:?} missing from {e}"
+    );
+    assert!(
+        !evs.iter().any(|e| e["type"] == "provider_usage"),
+        "no provider call before the refusal: {evs:?}"
+    );
+}
+
+#[test]
+fn resume_refuses_a_live_owned_session_that_has_a_goal() {
+    let root = std::env::temp_dir().join(format!("chela-999-sel-goal-{}", std::process::id()));
+    let (dir, result) = result_dir("sel-goal");
+    let db = seed_session(&root, "sel-goal", &result);
+    sql(
+        &db,
+        &format!("{LIVE_OWNER} INSERT INTO goals (session_id, goal, set_by) SELECT id, 'keep me', 'operator' FROM sessions;"),
+    );
+    let (evs, err, code) = run_in(
+        &root,
+        MODEL,
+        "sel-goal",
+        vec![text(CACHED)],
+        &["--interactive", "--resume"],
+        "",
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_refused(&evs, &err, code, "session-select-failed", "has a goal");
+}
+
+#[test]
+fn proactive_resume_refuses_a_live_owned_session_with_budget_state() {
+    let root = std::env::temp_dir().join(format!("chela-999-sel-pro-{}", std::process::id()));
+    let (dir, result) = result_dir("sel-pro");
+    let db = seed_session(&root, "sel-pro", &result);
+    sql(
+        &db,
+        &format!("{LIVE_OWNER} INSERT INTO proactive_state (session_id, wakes, spawns, forks, usd, tokens, cost_unknown, usd_unknown, tokens_unknown, closed, max_wakes, max_spawns, max_forks, updated_at) SELECT id,1,0,0,0,0,0,0,0,'done',1,1,1,'2030-01-01T00:00:00Z' FROM sessions;"),
+    );
+    let (evs, err, code) = run_in(
+        &root,
+        MODEL,
+        "sel-pro",
+        vec![text(CACHED)],
+        &["--interactive", "--resume", "--proactive"],
+        "",
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_refused(
+        &evs,
+        &err,
+        code,
+        "session-select-failed",
+        "proactive budget state",
+    );
+}
+
+#[test]
+fn resume_of_a_claimable_session_with_an_unreadable_goal_is_refused() {
+    let root = std::env::temp_dir().join(format!("chela-999-sel-load-{}", std::process::id()));
+    let (dir, result) = result_dir("sel-load");
+    let db = seed_session(&root, "sel-load", &result);
+    // a goals table the host cannot read (no `set_by` column): load_goal errors at resume
+    sql(
+        &db,
+        "DROP TABLE goals; CREATE TABLE goals (session_id TEXT PRIMARY KEY, goal TEXT);",
+    );
+    let (evs, err, code) = run_in(
+        &root,
+        MODEL,
+        "sel-load",
+        vec![text(CACHED)],
+        &["--interactive", "--resume"],
+        "",
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_refused(&evs, &err, code, "goal-load-failed", "goal");
 }
 
 /// chela#765 (T-V2): `chela --version` is `chela <semver>+<sha>` — 7 hex characters or

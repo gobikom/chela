@@ -3704,6 +3704,8 @@ issue sweep. Two changes make it MODIFIED:
 | 2026-10-31 | crates/chela-kernel/src/conversation.rs | `cumulative_cost_usd` prices at the active model's rate (`api_client.active_model()` via `pricing_for_model`), Opus-tier fallback only when the model is unknown | chela#752: task start/end cost and the archived task record were still 5x over for Sonnet through the no-pricing `estimate_cost_usd()` |
 | 2026-10-31 | crates/chela/src/main.rs | New `turn_cost_usd` replaces the two inline `pricing_for_model(..).map(..)` turn-cost sites; an unpriced model id is named on stderr once per model | chela#752: an unmatched model id became `n/a` with nothing naming it |
 | 2026-11-10 | crates/chela-providers/src/model_registry.rs | Added serde_yaml_ng 0.10 (one direct YAML dependency) | agent-devops#1348 PR-3: maintained YAML parser handles nested and flow-style registry maps; hand-written flat secrets parser cannot implement the frozen contract; archived serde_yaml intentionally avoided |
+| 2026-11-30 | crates/chela-tools/src/lib.rs | `agent` spec: optional `items` array (1 to `MAX_FANOUT`) and one description sentence pointing at the spawn decision policy | chela#999 b2: fan-out batch form; the model is told when to use it |
+| 2026-11-30 | crates/chela-kernel/src/prompt.rs | New `defaults::SPAWN_POLICY` (`default_prompts/spawn_policy.md`) and its `SPAWN_POLICY` re-export | chela#999 PR-12: the L1 spawn table, inserted before the dynamic boundary only when `agent` is offered |
 
 ## chela#874 — the all-pins-skipped line says what BLOBS.sha actually enforces (2026-11-23)
 

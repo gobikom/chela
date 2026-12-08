@@ -63,10 +63,21 @@ impl McpRegistry {
     /// Servers that fail to start are logged and skipped — a single broken
     /// server does not block the rest.
     pub async fn from_config(servers: &HashMap<String, McpServerConfig>) -> Result<Self, McpError> {
+        Self::from_config_while(servers, || true).await
+    }
+
+    /// Check admission immediately before each connection, including after a slow handshake.
+    pub async fn from_config_while(
+        servers: &HashMap<String, McpServerConfig>,
+        mut admit: impl FnMut() -> bool,
+    ) -> Result<Self, McpError> {
         let total = servers.len();
         let mut clients = Vec::new();
         let mut failed = 0usize;
         for (name, config) in servers {
+            if !admit() {
+                break;
+            }
             match McpClient::connect(name, config).await {
                 Ok(client) => clients.push(client),
                 Err(e) => {

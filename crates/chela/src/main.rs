@@ -22,7 +22,7 @@ use std::process::ExitCode as ProcessExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chela_context::{ModelTable, SessionStore};
+use chela_context::{ModelTable, Selected, SessionStore};
 use chela_hooks::{
     validate_compact_hooks, validate_hooks, validate_post_compact_hooks, HookEngine,
     HookPolicyEngine, HooksSection, PreCompactOutcome,
@@ -42,13 +42,28 @@ use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::text::{separator_forms, TextRenderer};
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 
+/// chela#651 P1a (L2 I2): best-effort diagnostics only — never let a failed `eprintln!` turn a
+/// signal-handling bug into a panic (session mode's stderr can be a log file on a full disk).
+/// Defined here, ahead of the `mod` items, so it is in scope in every module on every OS.
+macro_rules! elog {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 #[cfg(unix)]
 mod interactive_signals;
+mod lifetime;
 mod logs;
 #[cfg(unix)]
 mod mcp_cli;
+mod outcome;
+use outcome::{Reply, Terminal};
 #[cfg(unix)]
 mod plain_input;
+mod proactive;
+mod proposals;
 mod self_test;
 #[cfg(unix)]
 mod session_mode;
@@ -318,10 +333,52 @@ fn run_main() -> ProcessExitCode {
         return exit(ExitCode::Internal);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let recovery = Recovery::default();
+    lifetime::Lifetime::panic_boundary(
+        || recovery.armed.get().map(|(life, format)| (life, *format)),
+        || run_cli(&args, &recovery),
+        |life, format, end, detail| {
+            stderr_line("panic", detail);
+            let fallback = || fallback_one_shot_emitter(format);
+            let emitter = recovery.emitter.get().cloned().unwrap_or_else(fallback);
+            let code = finish_one_shot(life, &emitter, end, format, Some(detail), || ());
+            #[cfg(not(target_os = "linux"))]
+            chela_providers::process_group::kill_all();
+            exit(code)
+        },
+    )
+}
 
-    match Cli::parse(&args) {
+/// P-ONE-SHOT-PANIC-BOUNDARY (A6.34): what `main`'s boundary reads after an unwind.
+/// `armed` is set the moment `Lifetime::arm` succeeds, `emitter` once the strict
+/// one-shot emitter is built.
+#[derive(Default)]
+struct Recovery {
+    armed: std::cell::OnceCell<(lifetime::Lifetime, OutputFormat)>,
+    emitter: std::cell::OnceCell<StreamEmitter>,
+}
+
+/// The CLI after the pre-arm setup. `main` runs it only inside its panic boundary, so
+/// every path that holds an armed lifetime (parse reads, `Err`, one-shot) is covered.
+fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
+    let mut requested_format = None;
+    let mut arm_failed = false;
+    let parsed = Cli::parse_with_arm(args, &mut requested_format, |wall, format| {
+        arm_failed = true;
+        let started = std::time::Instant::now();
+        let home = chela_kernel::default_home().map_err(|e| e.to_string())?;
+        let (agent, _) = chela_kernel::agent_config();
+        let probe = lifetime::RunStop(home, proactive::session_name(&agent));
+        let life = lifetime::Lifetime::arm(started, wall, Some(Arc::new(probe)))
+            .map_err(|e| format!("cannot arm proactive lifetime: {e}"))?;
+        // `arm` is FnOnce, so the cell is still empty here.
+        let _ = recovery.armed.set((life, format));
+        Ok(())
+    });
+    match parsed {
         Ok(Cli::Help) => {
-            print!("{USAGE}");
+            // Append only to explicit help so legacy parse-error stderr stays byte-identical.
+            print!("{USAGE}\nPROACTIVE ONE-SHOT:\n    -p <task> --proactive --proactive-max-wall <duration>\n    Use -p - to read stdin. STOP exits 8; the wall limit exits 9.\n    The deadline covers the parent only; forced exit may leave MCP children running.\n");
             ProcessExitCode::SUCCESS
         }
         Ok(Cli::Version) => {
@@ -361,7 +418,7 @@ fn run_main() -> ProcessExitCode {
         #[cfg(not(unix))]
         Ok(Cli::Mcp(_)) => refuse_unsupported_mode("mcp"),
         Ok(Cli::OneShot(options)) => {
-            let code = run_one_shot(options);
+            let code = run_one_shot_bounded(options, recovery);
             // chela#1008: Linux takes a still-running background subagent down with
             // PR_SET_PDEATHSIG, macOS with the child's parent watch; also signal every
             // tracked group on the way out, so a normal exit does not wait on either.
@@ -433,7 +490,39 @@ fn run_main() -> ProcessExitCode {
                 u8::try_from(chela_orchestrate::supervise::run_supervise(args)).unwrap_or(10),
             )
         }
-        Err(message) => usage_failure(&message),
+        Err(message) => {
+            if let Some((life, format)) = recovery.armed.get() {
+                life.latch(Terminal::USAGE);
+                let emitter = recovery
+                    .emitter
+                    .get_or_init(|| strict_one_shot_emitter(*format, life));
+                stderr_line("usage", &message);
+                exit(finish_one_shot(
+                    life,
+                    emitter,
+                    Terminal::USAGE,
+                    *format,
+                    Some(&message),
+                    || (),
+                ))
+            } else if args.iter().any(|arg| arg == "--proactive-max-wall")
+                || (args.iter().any(|arg| arg == "--proactive")
+                    && !args.iter().any(|arg| arg == "--interactive"))
+            {
+                let format =
+                    resolve_format(requested_format.as_deref(), std::io::stdout().is_terminal())
+                        .unwrap_or(OutputFormat::StreamJson);
+                let (code, kind) = if arm_failed {
+                    (ExitCode::Internal, "lifetime-arm")
+                } else {
+                    (ExitCode::PolicyBlock, "usage")
+                };
+                stderr_line(kind, &message);
+                exit(fail(&build_emitter(format).emitter, code, kind, &message))
+            } else {
+                usage_failure(&message)
+            }
+        }
     }
 }
 
@@ -668,6 +757,20 @@ struct CommonOptions {
     /// chela#651 P1b: `--approval-channel` — a human answers on the framed,
     /// authenticated channel. Requires framed input; hardened at startup.
     approval_channel: bool,
+    /// chela#1202: `--approval-parent-tools <csv>` (internal, hidden) — this process is a child of
+    /// an attended parent and decides as the parent does, under the parent's frozen approval set
+    /// and a gate that always refuses. Never set together with `approval_channel`.
+    approval_parent_tools: Option<std::collections::BTreeSet<String>>,
+    /// chela#999 PR-1: `--proactive` — timers and background completions may
+    /// start a turn at idle (plain `--interactive` only; off by default).
+    proactive: bool,
+    /// chela#999 PR-2: the session limits of a `--proactive` run (`--proactive-max-*`).
+    proactive_limits: chela_tools::budget::Limits,
+    /// chela#999 PR-3: `--proactive-raise-limits` — a resumed budget may be widened.
+    proactive_raise_limits: bool,
+    /// chela#999 PR-5: `--unattended [--idle-min N]` — the idle minutes after which an
+    /// action needing approval becomes a proposal. `None`: the flag is off.
+    unattended_idle_min: Option<u32>,
     /// chela#1192 K1: `--include-partial-messages` — emit `message_delta` previews.
     include_partial_messages: bool,
 }
@@ -721,6 +824,8 @@ struct OneShotOptions {
     recall_server: Option<String>,
     tools: Option<Vec<String>>,
     system_prompt_file: Option<std::path::PathBuf>,
+    /// chela#1202: see `CommonOptions::approval_parent_tools`.
+    approval_parent_tools: Option<std::collections::BTreeSet<String>>,
 }
 
 /// chela#412: options for the `--supervise` respawn loop.
@@ -798,7 +903,11 @@ impl Cli {
     ///
     /// Unknown flags are rejected rather than ignored: silently accepting `--outputformat`
     /// would run with a format the caller did not ask for.
-    fn parse(args: &[String]) -> Result<Self, String> {
+    fn parse_with_arm(
+        args: &[String],
+        output_format: &mut Option<String>,
+        arm: impl FnOnce(std::time::Duration, OutputFormat) -> Result<(), String>,
+    ) -> Result<Self, String> {
         if args.is_empty() {
             return Err("no arguments given".to_string());
         }
@@ -879,7 +988,6 @@ impl Cli {
         let mut model = None;
         let mut model_registry_path = None;
         let mut cwd = None;
-        let mut output_format = None;
         let mut policy = None;
         let mut auth = None;
         let mut interactive = false;
@@ -908,14 +1016,37 @@ impl Cli {
         let mut session_dir: Option<std::path::PathBuf> = None;
         let mut detach = false;
         let mut approval_channel = false;
+        let mut approval_parent_tools: Option<std::collections::BTreeSet<String>> = None;
+        let mut proactive = false;
+        let mut wall = None;
+        let mut proactive_limits = chela_tools::budget::Limits::default();
+        let mut budget_flag = false;
+        let mut proactive_raise_limits = false;
+        let mut unattended = false;
+        let mut idle_min: Option<u32> = None;
         let mut include_partial_messages = false;
         let mut from_seq: Option<u64> = None;
         let mut steal = false;
         let mut attach_dir: Option<std::path::PathBuf> = None;
 
+        let mut unsupported_proactive_control = None;
         let mut index = 0;
         while index < args.len() {
             let arg = args[index].as_str();
+            if matches!(
+                arg,
+                "--unattended"
+                    | "--idle-min"
+                    | "--proactive-raise-limits"
+                    | "--proactive-max-spawns"
+                    | "--proactive-max-wakes"
+                    | "--proactive-max-forks"
+                    | "--proactive-max-usd"
+                    | "--proactive-max-tokens"
+                    | "--run-budget"
+            ) {
+                unsupported_proactive_control.get_or_insert(arg);
+            }
             let value = |name: &str| -> Result<String, String> {
                 args.get(index + 1)
                     .filter(|value| !value.starts_with('-'))
@@ -924,7 +1055,13 @@ impl Cli {
             };
             match arg {
                 "-p" | "--prompt" => {
-                    prompt = Some(value("--prompt")?);
+                    if args.get(index + 1).is_some_and(|arg| arg == "-")
+                        && args.iter().any(|arg| arg == "--proactive")
+                    {
+                        prompt = Some("-".into());
+                    } else {
+                        prompt = Some(value("--prompt")?);
+                    }
                     index += 2;
                 }
                 "--prompt-file" => {
@@ -1040,7 +1177,7 @@ impl Cli {
                     index += 2;
                 }
                 "--output-format" => {
-                    output_format = Some(value("--output-format")?);
+                    *output_format = Some(value("--output-format")?);
                     index += 2;
                 }
                 "--result" => {
@@ -1147,6 +1284,78 @@ impl Cli {
                     approval_channel = true;
                     index += 1;
                 }
+                // chela#1202: internal; the parent's frozen approval set (may be empty).
+                "--approval-parent-tools" => {
+                    approval_parent_tools = Some(
+                        value("--approval-parent-tools")?
+                            .split(',')
+                            .filter(|tool| !tool.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                    );
+                    index += 2;
+                }
+                "--proactive" => {
+                    proactive = true;
+                    index += 1;
+                }
+                "--proactive-raise-limits" => {
+                    proactive_raise_limits = true;
+                    index += 1;
+                }
+                "--unattended" => {
+                    unattended = true;
+                    index += 1;
+                }
+                "--idle-min" => {
+                    idle_min = Some(proposals::parse_idle_min(&value("--idle-min")?)?);
+                    index += 2;
+                }
+                "--proactive-max-wall" => {
+                    wall =
+                        Some(chela_kernel::wake::parse_dur(&value(arg)?).ok_or(
+                            "--proactive-max-wall requires a positive duration (up to 24h)",
+                        )?);
+                    index += 2;
+                }
+                "--proactive-max-wakes" => {
+                    proactive_limits.max_wakes = parse_budget_count(
+                        "--proactive-max-wakes",
+                        &value("--proactive-max-wakes")?,
+                    )?;
+                    budget_flag = true;
+                    index += 2;
+                }
+                "--proactive-max-spawns" => {
+                    proactive_limits.max_spawns = parse_budget_count(
+                        "--proactive-max-spawns",
+                        &value("--proactive-max-spawns")?,
+                    )?;
+                    budget_flag = true;
+                    index += 2;
+                }
+                "--proactive-max-forks" => {
+                    proactive_limits.max_forks = parse_budget_count(
+                        "--proactive-max-forks",
+                        &value("--proactive-max-forks")?,
+                    )?;
+                    budget_flag = true;
+                    index += 2;
+                }
+                "--proactive-max-usd" => {
+                    proactive_limits.max_usd =
+                        Some(parse_budget_usd(&value("--proactive-max-usd")?)?);
+                    budget_flag = true;
+                    index += 2;
+                }
+                "--proactive-max-tokens" => {
+                    let text = value("--proactive-max-tokens")?;
+                    proactive_limits.max_tokens = Some(text.parse::<u64>().map_err(|_| {
+                        "--proactive-max-tokens must be a non-negative integer".to_string()
+                    })?);
+                    budget_flag = true;
+                    index += 2;
+                }
                 "--include-partial-messages" => {
                     include_partial_messages = true;
                     index += 1;
@@ -1169,6 +1378,58 @@ impl Cli {
                 other => return Err(format!("unrecognised argument: {other}")),
             }
         }
+        let one_shot_proactive = proactive && !interactive;
+        if wall.is_some() && !one_shot_proactive {
+            return Err("--proactive-max-wall needs a proactive one-shot run".into());
+        }
+        if one_shot_proactive {
+            if orchestrate
+                || supervise
+                || resume
+                || result_path.is_some()
+                || continue_session
+                || sessions
+                || input_format.is_some()
+                || session_dir.is_some()
+                || detach
+                || attach_dir.is_some()
+                || from_seq.is_some()
+                || steal
+                || approval_channel
+            {
+                return Err(
+                    "--proactive needs plain --interactive or a standalone one-shot run".into(),
+                );
+            }
+            if prompt.is_some() && prompt_file.is_some() {
+                return Err("-p/--prompt and --prompt-file are mutually exclusive".into());
+            }
+            if let Some(flag) = unsupported_proactive_control {
+                return Err(format!(
+                    "{flag} not supported for one-shot until PR-6b (chela#999)"
+                ));
+            }
+            if prompt.is_none() && prompt_file.is_none() {
+                return Err("proactive one-shot requires -p/--prompt or --prompt-file".into());
+            }
+            let format = resolve_format(output_format.as_deref(), std::io::stdout().is_terminal())?;
+            arm(
+                wall.ok_or("proactive one-shot requires --proactive-max-wall")?,
+                format,
+            )?;
+        }
+        if !one_shot_proactive && prompt.as_deref() == Some("-") {
+            return Err("--prompt requires a value".into());
+        }
+        if one_shot_proactive && prompt.as_deref() == Some("-") {
+            use std::io::Read;
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|e| format!("stdin: {e}"))?;
+            prompt = Some(text);
+        }
+        // Keep the legacy file-read ordering and error messages.
         // chela#469: the prompt from a file keeps it (and any nonce in it) out of argv.
         if let Some(path) = prompt_file {
             if prompt.is_some() {
@@ -1198,6 +1459,30 @@ impl Cli {
             || from_seq.is_some()
             || steal
             || approval_channel;
+        if budget_flag && !proactive {
+            return Err("--proactive-max-* needs --proactive".to_string());
+        }
+        if proactive_raise_limits && !proactive {
+            return Err("--proactive-raise-limits needs --proactive".to_string());
+        }
+        if unattended && !proactive {
+            return Err("--unattended needs --proactive".to_string());
+        }
+        if idle_min.is_some() && !unattended {
+            return Err("--idle-min needs --unattended".to_string());
+        }
+        // chela#999 PR-1: plain --interactive only in this version.
+        if proactive && (session_flag || orchestrate || supervise || result_path.is_some()) {
+            return Err("--proactive needs plain --interactive in this version".to_string());
+        }
+        // chela#1202: `--approval-parent-tools` is a spawned child's own flag (it legitimately
+        // pairs with `--result`), but the orchestrate/supervise/attach modes never read it.
+        if approval_parent_tools.is_some() && (orchestrate || supervise || attach_dir.is_some()) {
+            return Err(
+                "--approval-parent-tools cannot be combined with --orchestrate, --supervise or --attach"
+                    .to_string(),
+            );
+        }
         if session_flag && (orchestrate || supervise || result_path.is_some()) {
             return Err(
                 "--input-format/--session-dir/--detach/--attach/--from-seq/--steal/--approval-channel cannot be combined with --orchestrate, --supervise or --result"
@@ -1389,6 +1674,7 @@ impl Cli {
                 recall_server: recall_server.clone(),
                 tools: tools.clone(),
                 system_prompt_file: system_prompt_file.clone(),
+                approval_parent_tools: approval_parent_tools.clone(),
             }));
         }
 
@@ -1443,6 +1729,12 @@ impl Cli {
         }
         if input_format.is_some() && !interactive {
             return Err("--input-format requires --interactive".to_string());
+        }
+        if approval_channel && approval_parent_tools.is_some() {
+            return Err(
+                "--approval-parent-tools is internal and cannot be combined with --approval-channel"
+                    .to_string(),
+            );
         }
         if include_partial_messages && !interactive {
             return Err("--include-partial-messages requires --interactive".to_string());
@@ -1505,6 +1797,11 @@ impl Cli {
                 session_dir,
                 detach,
                 approval_channel,
+                approval_parent_tools: approval_parent_tools.clone(),
+                proactive,
+                proactive_limits,
+                proactive_raise_limits,
+                unattended_idle_min: unattended.then(|| idle_min.unwrap_or(10)),
                 include_partial_messages,
             }));
         }
@@ -1535,6 +1832,7 @@ impl Cli {
             recall_server,
             tools,
             system_prompt_file,
+            approval_parent_tools,
         }))
     }
 
@@ -2125,6 +2423,8 @@ type TurnSpend = (Option<UsageTotals>, Option<f64>);
 #[derive(Default)]
 struct LedgerState {
     table: Option<Arc<ModelTable>>,
+    /// chela#999 PR-2: the `--proactive` session budget, fed one cost per provider call.
+    budget: Option<Arc<chela_tools::budget::ProactiveBudget>>,
     turn: UsageTotals,
     task: UsageTotals,
     process: UsageTotals,
@@ -2153,9 +2453,13 @@ impl LedgerState {
 }
 
 impl UsageLedger {
-    fn with_table(table: Option<Arc<ModelTable>>) -> Self {
+    fn with_table(
+        table: Option<Arc<ModelTable>>,
+        budget: Option<Arc<chela_tools::budget::ProactiveBudget>>,
+    ) -> Self {
         Self(Arc::new(Mutex::new(LedgerState {
             table,
+            budget,
             ..LedgerState::default()
         })))
     }
@@ -2177,6 +2481,17 @@ impl UsageLedger {
         state.process.add(tokens);
         if let Some(usage) = usage {
             state.price(*usage, model);
+        }
+        if let Some(budget) = &state.budget {
+            // One report per provider call; a call with no usage has an unknown cost.
+            match usage {
+                None => budget.add_cost(None, None),
+                Some(u) => {
+                    let used = u64::from(u.input_tokens) + u64::from(u.output_tokens);
+                    let cost = model.and_then(|m| call_cost_usd(*u, m, state.table.as_deref()));
+                    budget.add_cost(cost, Some(used));
+                }
+            }
         }
     }
 
@@ -3284,6 +3599,23 @@ fn agent_child_args(
     args
 }
 
+/// chela#1202: the child's argv tail. `--approval-parent-tools` carries the parent's approval set
+/// iff the parent is attended (`--approval-channel`) or is itself such a child (nesting), so an
+/// unattended parent's argv is byte-identical to before.
+fn child_passthrough(
+    mut args: Vec<String>,
+    attended: bool,
+    approval_tools: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    if attended {
+        args.extend([
+            "--approval-parent-tools".to_string(),
+            approval_tools.iter().cloned().collect::<Vec<_>>().join(","),
+        ]);
+    }
+    args
+}
+
 fn policy_flag(p: PolicyChoice) -> &'static str {
     ["allow-all", "headless"][usize::from(p == PolicyChoice::Headless)]
 }
@@ -3296,7 +3628,7 @@ fn policy_base_chain(
     profile: Option<&str>,
     config_tier: chela_policy::TierPolicy,
     selected: Box<dyn PolicyEngine>,
-    approval_default: Option<std::collections::HashMap<String, chela_policy::ToolTier>>,
+    approval_tiers: Option<std::collections::HashMap<String, chela_policy::ToolTier>>,
 ) -> PolicyChain {
     let mut chain = PolicyChain::new().push(GitSafetyPolicy).push(BudgetPolicy);
     if let Some(profile_name) = profile {
@@ -3310,17 +3642,30 @@ fn policy_base_chain(
     if !config_tier.is_empty() {
         chain = chain.push(config_tier);
     }
-    // chela#1192 K3: with a human on the approval channel and no operator tier for bash,
-    // command tools default to `require_approval`. Pushed BEFORE `selected` and never
-    // replacing it: a later terminal deny (headless L1/L2, chela#24) still wins over this
-    // Ask, so no non-tier deny is ever turned into an approval.
-    if let Some(tiers) = approval_default {
+    // Keep the selected policy: a terminal deny still wins over an Ask.
+    if let Some(tiers) = approval_tiers {
         chain = chain.push(chela_policy::TierPolicy::new(
             tiers,
             chela_policy::ToolTier::AutoAllow,
         ));
     }
     chain.push_boxed(selected)
+}
+
+fn spawn_approval_tools(
+    enabled: &std::collections::BTreeSet<String>,
+    chain: &PolicyChain,
+) -> std::collections::BTreeSet<String> {
+    enabled
+        .iter()
+        .filter(|tool| {
+            !matches!(
+                chain.check(tool, &serde_json::Value::Null, None),
+                chela_policy::PolicyDecision::Allow
+            )
+        })
+        .cloned()
+        .collect()
 }
 
 fn paid_budget_warning(
@@ -3406,6 +3751,39 @@ fn approval_default_for_commands(
     )
 }
 
+/// chela#1202: a spawned child uses the frozen parent approval set.
+fn frozen_approval_tiers(
+    parent_tools: &std::collections::BTreeSet<String>,
+) -> Option<std::collections::HashMap<String, chela_policy::ToolTier>> {
+    (!parent_tools.is_empty()).then(|| {
+        parent_tools
+            .iter()
+            .map(|tool| (tool.clone(), chela_policy::ToolTier::RequireApproval))
+            .collect()
+    })
+}
+
+/// chela#1202: the one policy stack both the direct path and the agent/ bridge run:
+/// PhasePolicyLayer(OverridePolicy?(base chain)). One builder so the two cannot drift.
+/// Invariant: phase restrictions wrap overrides, so a phase cannot be overridden.
+fn policy_stack(
+    base: PolicyChain,
+    config_overrides: chela_policy::ConfigOverrides,
+    human_override: Option<String>,
+) -> Box<dyn PolicyEngine> {
+    let with_overrides: Box<dyn PolicyEngine> =
+        if !config_overrides.is_empty() || human_override.is_some() {
+            Box::new(chela_policy::OverridePolicy::new(
+                Box::new(base),
+                config_overrides,
+                human_override,
+            ))
+        } else {
+            Box::new(base)
+        };
+    Box::new(PhasePolicyLayer::new(with_overrides))
+}
+
 /// chela#858: decide which executor carries the MCP registry and whether an
 /// agent/ bridge is built. EVERY agent/ model gets a bridge — with or without
 /// MCP — so none of its tool calls can run outside the policy chain. Returns
@@ -3456,6 +3834,7 @@ fn build_agent_bridge(
     hook_engine: &HookEngine,
     policy_context: PolicyContext,
     approval_channel: Arc<chela_kernel::approval::ApprovalChannel>,
+    unattended: Option<&proposals::Unattended>,
 ) -> chela_tools::PolicyAwareBridge {
     let has_hooks = hook_engine.has_hooks();
     let policy: Box<dyn PolicyEngine> = if has_hooks {
@@ -3463,12 +3842,24 @@ fn build_agent_bridge(
     } else {
         policy
     };
+    let policy = propose_wrap(unattended, policy);
     let bridge = chela_tools::PolicyAwareBridge::new(executor, policy, Some(policy_context))
         .with_approval_channel(approval_channel);
     if has_hooks {
         bridge.with_hook_engine(hook_engine.clone())
     } else {
         bridge
+    }
+}
+
+/// chela#999 PR-5: the outermost layer of an `--unattended` session; otherwise `policy`.
+fn propose_wrap(
+    unattended: Option<&proposals::Unattended>,
+    policy: Box<dyn PolicyEngine>,
+) -> Box<dyn PolicyEngine> {
+    match unattended {
+        Some(u) => u.wrap(policy),
+        None => policy,
     }
 }
 
@@ -3646,9 +4037,7 @@ struct RuntimeBundle {
     runtime: ConversationRuntime<Box<dyn chela_kernel::ApiClient>, ChelaToolExecutor>,
     emitter: StreamEmitter,
     /// Agent identity is baked into the emitter at construction (envelope
-    /// injection, chela#280) — kept here so future call sites can read it
-    /// without re-deriving the env config.
-    #[allow(dead_code)]
+    /// injection, chela#280); chela#999 PR-1 reads it for `STOP-<session>`.
     agent_id: String,
     log_prompts: bool,
     context_gauge: Arc<AtomicU8>,
@@ -3670,6 +4059,55 @@ struct RuntimeBundle {
     /// and `--fallback` candidates route through `build_bare_client`, which
     /// must wire the same one or requests after a switch go out unredacted.
     secret_redactor: chela_context::redactor::SecretRedactor,
+    /// chela#999 PR-1: the --proactive hub and the background-agent pool.
+    wake_hub: Option<Arc<chela_kernel::wake::WakeHub>>,
+    background: Option<Arc<chela_tools::subagent::Background>>,
+    /// chela#999 PR-2: the session budget of a `--proactive` run.
+    budget: Option<Arc<chela_tools::budget::ProactiveBudget>>,
+    /// chela#999 PR-5: `--unattended` — the idle clock and the proposal store.
+    unattended: Option<proposals::Unattended>,
+}
+
+/// chela#999 PR-2: a `--proactive-max-*` count; `0` is valid and means none of that kind.
+fn parse_budget_count(flag: &str, text: &str) -> Result<u32, String> {
+    text.parse::<u32>()
+        .map_err(|_| format!("{flag} must be a non-negative integer"))
+}
+
+/// chela#999 PR-2: `--proactive-max-usd` is finite and not negative.
+fn parse_budget_usd(text: &str) -> Result<f64, String> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or_else(|| "--proactive-max-usd must be a finite number, 0 or more".to_string())
+}
+
+/// chela#999 PR-1/PR-4: `wake_after` and `goal_status` exist only in a --proactive session.
+fn proactive_tool_names(proactive: bool) -> Vec<String> {
+    if proactive {
+        vec![
+            chela_tools::wake_after_spec().name,
+            chela_tools::goal_status_spec().name,
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
+/// chela#999 PR-1/PR-4: offer `wake_after` and `goal_status` only when enabled (T-OFF).
+fn push_wake_tool(extra_tools: &mut Vec<chela_rpc::McpToolDef>, allowed: &BTreeSet<String>) {
+    for spec in [
+        chela_tools::wake_after_spec(),
+        chela_tools::goal_status_spec(),
+    ] {
+        if allowed.contains(&spec.name) {
+            extra_tools.push(chela_rpc::McpToolDef {
+                name: spec.name,
+                description: spec.description,
+                input_schema: spec.input_schema,
+            });
+        }
+    }
 }
 
 /// chela#750: the parent's `agent` tool_use id, when this process is a subagent.
@@ -3699,12 +4137,64 @@ fn subagent_system_prompt(
     Ok(out)
 }
 
+/// chela#999 PR-12: with the `agent` tool on, the spawn table goes right before the dynamic
+/// boundary (cache-stable); with it off the sections are returned unchanged.
+fn with_spawn_policy(mut sections: Vec<String>, agent: bool) -> Vec<String> {
+    if let Some(at) = sections
+        .iter()
+        .position(|s| agent && s == chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+    {
+        sections.insert(at, chela_kernel::SPAWN_POLICY.to_string());
+    }
+    sections
+}
+
 fn subagent_event_sink(
     emitter: StreamEmitter,
-) -> std::sync::Arc<dyn Fn(chela_tools::subagent::SubagentNote) + Send + Sync> {
+    hub: Option<Arc<chela_kernel::wake::WakeHub>>,
+) -> chela_tools::subagent::NoteSink {
     use chela_tools::subagent::SubagentNote;
-    std::sync::Arc::new(move |note| {
-        emitter.emit_lossy(&match note {
+    Arc::new(move |note| {
+        let required = matches!(&note, SubagentNote::Decision { .. });
+        let event = match note {
+            SubagentNote::Decision {
+                attempt_id,
+                source,
+                decision,
+            } => {
+                use chela_tools::spawn_gate::{Chosen, Down};
+                Event::SpawnDecision {
+                    attempt_id,
+                    source: source.into(),
+                    reason: decision.reason.into(),
+                    chosen: match decision.chosen {
+                        Chosen::Subagent => "subagent",
+                        Chosen::Fork => "fork",
+                    }
+                    .into(),
+                    downgraded_to: match decision.downgraded_to {
+                        Down::None => "none",
+                        Down::Subagent => "subagent",
+                        Down::Proposal => "proposal",
+                        Down::Refused => "refused",
+                    }
+                    .into(),
+                }
+            }
+            SubagentNote::BudgetCharge {
+                call_id,
+                kind,
+                spent,
+                max,
+            } => Event::BudgetCharge {
+                call_id: Some(call_id),
+                kind: kind.to_string(),
+                spent,
+                max,
+            },
+            SubagentNote::BudgetExhausted { reason } => {
+                proactive::on_budget_exhausted(&reason, hub.as_deref())
+            }
             SubagentNote::Start {
                 call_id,
                 subagent_type,
@@ -3729,12 +4219,20 @@ fn subagent_event_sink(
                 cost_usd,
                 child_log,
             },
-        });
+        };
+        if required {
+            emitter.emit_required(&event).map_err(|error| {
+                chela_kernel::ToolError::new(format!("spawn decision delivery failed: {error}"))
+            })
+        } else {
+            emitter.emit_lossy(&event);
+            Ok(())
+        }
     })
 }
 
 fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
-    build_runtime_with_emitter(options, None)
+    build_runtime_with_emitter(options, None, None)
 }
 
 /// chela#814 (review R1 on PR #857, Important finding): extracted from the Anthropic
@@ -3780,9 +4278,37 @@ fn base_url_or_fail(
 /// chela#651 P1a: `emitter = Some(..)` makes the runtime's observer write to
 /// THAT emitter (the session spool), so every kernel event shares its seq
 /// counter and fail-closed latch; `None` builds the usual stdout/log emitter.
+fn build_mcp_runtime(
+    life: Option<&lifetime::Lifetime>,
+    emitter: &StreamEmitter,
+) -> Result<tokio::runtime::Runtime, ExitCode> {
+    mcp_runtime_or_fail(life.is_some(), emitter, tokio::runtime::Runtime::new())
+}
+
+/// A6.32 M1: a proactive runtime failure is a startup failure and latches nothing; the
+/// caller publishes INTERNAL with `last_fatal_error` as its detail.
+fn mcp_runtime_or_fail(
+    proactive: bool,
+    emitter: &StreamEmitter,
+    runtime: std::io::Result<tokio::runtime::Runtime>,
+) -> Result<tokio::runtime::Runtime, ExitCode> {
+    if !proactive {
+        return Ok(runtime.expect("tokio runtime for MCP"));
+    }
+    runtime.map_err(|error| {
+        fail(
+            emitter,
+            ExitCode::Internal,
+            "mcp_runtime_failed",
+            &error.to_string(),
+        )
+    })
+}
+
 fn build_runtime_with_emitter(
     options: CommonOptions,
     emitter: Option<StreamEmitter>,
+    lifetime: Option<&lifetime::Lifetime>,
 ) -> Result<RuntimeBundle, ExitCode> {
     let EmitterConfig {
         emitter,
@@ -3850,27 +4376,27 @@ fn build_runtime_with_emitter(
     // chela#286: compose git safety + budget + tier + selected policy into a chain,
     // then wrap with PhasePolicyLayer for plan/act mode. Built after config load
     // because TierPolicy reads tool_tiers from config.
-    let chain = policy_base_chain(
-        options.profile.as_deref(),
-        chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
-        selected_policy,
-        approval_default_for_commands(options.approval_channel, config.tool_tiers()),
+    // Share the same approval layer between direct and agent/ bridge paths.
+    let approval_tiers = match options.approval_parent_tools.as_ref() {
+        Some(parent) => frozen_approval_tiers(parent),
+        None => approval_default_for_commands(options.approval_channel, config.tool_tiers()),
+    };
+    // One builder for the direct path and the agent/ bridge, so `forced` cannot drift apart.
+    let base_chain_for = |selected: Box<dyn PolicyEngine>| {
+        policy_base_chain(
+            options.profile.as_deref(),
+            chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
+            selected,
+            approval_tiers.clone(),
+        )
+    };
+    let chain = base_chain_for(selected_policy);
+    // chela#286 Step 6: OverridePolicy, then PhasePolicyLayer (see `policy_stack`).
+    let mut policy_engine = policy_stack(
+        chain,
+        chela_policy::load_config_overrides(config.home()),
+        std::env::var("CHELA_POLICY_OVERRIDE").ok(),
     );
-    // chela#286 Step 6: wrap inner chain with OverridePolicy, then PhasePolicyLayer.
-    // Invariant: phase restrictions wrap overrides → phase cannot be overridden.
-    let config_overrides = chela_policy::load_config_overrides(config.home());
-    let human_override = std::env::var("CHELA_POLICY_OVERRIDE").ok();
-    let with_overrides: Box<dyn PolicyEngine> =
-        if !config_overrides.is_empty() || human_override.is_some() {
-            Box::new(chela_policy::OverridePolicy::new(
-                Box::new(chain),
-                config_overrides,
-                human_override,
-            ))
-        } else {
-            Box::new(chain)
-        };
-    let mut policy_engine: Box<dyn PolicyEngine> = Box::new(PhasePolicyLayer::new(with_overrides));
     // chela#625: --self-test (hermetic) allows only its `echo test` probe. The gate sits
     // outside the override layer, so no policy override can lift its denial.
     if options.hermetic.is_some() {
@@ -3931,6 +4457,11 @@ fn build_runtime_with_emitter(
     } else {
         policy_engine
     };
+    // chela#999 PR-5: outermost, around hooks too; absent without --unattended (AC2).
+    let unattended = options
+        .unattended_idle_min
+        .map(proposals::Unattended::after_idle);
+    let policy_engine = propose_wrap(unattended.as_ref(), policy_engine);
 
     let model = {
         let raw = options.model.unwrap_or_else(|| {
@@ -4189,6 +4720,7 @@ fn build_runtime_with_emitter(
     } else {
         chela_tools::agent_tool_spec(&agent_registry)
     };
+    system_prompt = with_spawn_policy(system_prompt, agent_spec.is_some());
     for (path, why) in agent_registry.errors() {
         eprintln!("[agents] {} did not load: {why}", path.display());
     }
@@ -4205,6 +4737,7 @@ fn build_runtime_with_emitter(
     if agent_spec.is_some() {
         allowed.insert(chela_tools::agent_defs::AGENT_TOOL.to_string());
     }
+    allowed.extend(proactive_tool_names(options.proactive));
     allowed.retain(|name| !hermetic || name == "bash"); // chela#625: --self-test offers the probe tool only
 
     for tool_name in config.tool_tiers().keys() {
@@ -4243,8 +4776,11 @@ fn build_runtime_with_emitter(
                     )
                 })
                 .collect();
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime for MCP");
-        match rt.block_on(chela_rpc::McpRegistry::from_config(&mcp_configs)) {
+        let rt = build_mcp_runtime(lifetime, &emitter)?;
+        match rt.block_on(chela_rpc::McpRegistry::from_config_while(
+            &mcp_configs,
+            || lifetime.is_none_or(lifetime::Lifetime::admit_mcp),
+        )) {
             Ok(registry) => {
                 let n_servers = registry.server_count();
                 mcp_server_count = n_servers;
@@ -4397,6 +4933,16 @@ fn build_runtime_with_emitter(
     // chela#651 P1b: one approval channel for the runtime AND the agent/ bridge;
     // empty (never waits) unless an --approval-channel session installs a gate.
     let approval_channel = std::sync::Arc::new(chela_kernel::approval::ApprovalChannel::default());
+    // chela#1202: a child of an attended parent gets a gate that always refuses. With a gate the
+    // channel decides on the parent's approval path (`check_with_approval`: no override applies),
+    // so the child is never looser than the parent. One Arc: the runtime and the bridge share it.
+    debug_assert!(
+        !(options.approval_channel && options.approval_parent_tools.is_some()),
+        "--approval-channel and --approval-parent-tools are mutually exclusive (parse-time)"
+    );
+    if options.approval_parent_tools.is_some() {
+        approval_channel.install(Box::new(chela_kernel::approval::RefuseGate));
+    }
     // chela#651 P1c review r2: a failed secret-config load must refuse user reads —
     // set on the shared base builder so every executor built from it carries it.
     let secret_scan_unavailable = loaded_secrets.is_none();
@@ -4420,25 +4966,12 @@ fn build_runtime_with_emitter(
         };
         // The same base chain as the direct path, `--profile` tiers included
         // (PR #990 review: the bridge chain used to omit them).
-        let bridge_chain = policy_base_chain(
-            options.profile.as_deref(),
-            chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
-            bridge_selected,
-            approval_default_for_commands(options.approval_channel, config.tool_tiers()),
-        );
-        let bridge_overrides = chela_policy::load_config_overrides(config.home());
-        let bridge_human = std::env::var("CHELA_POLICY_OVERRIDE").ok();
-        let bridge_with_overrides: Box<dyn PolicyEngine> =
-            if !bridge_overrides.is_empty() || bridge_human.is_some() {
-                Box::new(chela_policy::OverridePolicy::new(
-                    Box::new(bridge_chain),
-                    bridge_overrides,
-                    bridge_human,
-                ))
-            } else {
-                Box::new(bridge_chain)
-            };
-        Box::new(PhasePolicyLayer::new(bridge_with_overrides))
+        let bridge_chain = base_chain_for(bridge_selected);
+        policy_stack(
+            bridge_chain,
+            chela_policy::load_config_overrides(config.home()),
+            std::env::var("CHELA_POLICY_OVERRIDE").ok(),
+        )
     };
     let (bridge, executor, mcp_runtime) = select_agent_bridge(
         mcp_registry,
@@ -4451,6 +4984,7 @@ fn build_runtime_with_emitter(
                 &hook_engine,
                 policy_context.clone(),
                 approval_channel.clone(),
+                unattended.as_ref(),
             )
         },
     );
@@ -4479,15 +5013,46 @@ fn build_runtime_with_emitter(
     let executor = executor.with_agents_dir(agents_dir());
     // chela#750: the runner gets the FINAL enabled set, so a restricted parent cannot
     // spawn a less restricted child.
-    let executor = match &agent_spec {
-        Some(_) => {
-            let passthrough = agent_child_args(
-                &options.trusted_paths,
-                child_policy_args(options.policy, policy_choice),
-                options.profile.as_deref(),
-                options.auth,
-                sandbox_preset,
-                &sandbox_gh,
+    // chela#999 PR-1: hoisted so the wake thread can see finished background agents.
+    let background = agent_spec.as_ref().map(|_| {
+        let (max, queue) = chela_tools::subagent::background_limits(
+            std::env::var_os("CHELA_AGENT_MAX_BACKGROUND").as_deref(),
+            std::env::var_os("CHELA_AGENT_BACKGROUND_QUEUE").as_deref(),
+        );
+        Arc::new(chela_tools::subagent::Background::with_limits(max, queue))
+    });
+    // chela#999 PR-2: the hub and the session budget exist before the runner, which charges it.
+    let wake_hub = options.proactive.then(|| {
+        Arc::new(chela_kernel::wake::WakeHub::new(
+            chela_kernel::wake::MIN_WAKE_GAP,
+        ))
+    });
+    let budget = options.proactive.then(|| {
+        Arc::new(chela_tools::budget::ProactiveBudget::new(
+            options.proactive_limits.clone(),
+        ))
+    });
+    let executor = match (&agent_spec, &background) {
+        (Some(_), Some(background)) => {
+            // chela#1202: computed once; the spawn gate and the child's argv carry the same set.
+            let approval_tools = spawn_approval_tools(
+                &allowed,
+                &base_chain_for(match policy_choice {
+                    PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
+                    PolicyChoice::Headless => Box::new(HeadlessPolicy),
+                }),
+            );
+            let passthrough = child_passthrough(
+                agent_child_args(
+                    &options.trusted_paths,
+                    child_policy_args(options.policy, policy_choice),
+                    options.profile.as_deref(),
+                    options.auth,
+                    sandbox_preset,
+                    &sandbox_gh,
+                ),
+                options.approval_channel || options.approval_parent_tools.is_some(),
+                &approval_tools,
             );
             match std::env::current_exe() {
                 Ok(chela_bin) => executor.with_subagents(chela_tools::subagent::SubagentContext {
@@ -4503,8 +5068,13 @@ fn build_runtime_with_emitter(
                     ),
                     logs_dir: None,
                     cancel: None,
-                    on_note: Some(subagent_event_sink(emitter.clone())),
-                    background: Default::default(),
+                    on_note: Some(subagent_event_sink(emitter.clone(), wake_hub.clone())),
+                    approval_tools,
+                    attendance: unattended
+                        .as_ref()
+                        .map(proposals::Unattended::spawn_attendance),
+                    background: Arc::clone(background),
+                    budget: budget.clone(),
                 }),
                 Err(error) => {
                     eprintln!("[agents] agent tool unavailable: cannot resolve own path: {error}");
@@ -4512,10 +5082,16 @@ fn build_runtime_with_emitter(
                 }
             }
         }
+        _ => executor,
+    };
+    // chela#999 PR-1: one hub per --proactive session; armed later by the REPL.
+    let executor = match &wake_hub {
+        Some(hub) => executor.with_wake(Arc::clone(hub)),
         None => executor,
     };
     // Add skill tool spec to extra_tools so the provider sends it to the model.
     let mut extra_tools = extra_tools;
+    push_wake_tool(&mut extra_tools, &allowed);
     if let Some(spec) = agent_spec {
         extra_tools.push(chela_rpc::McpToolDef {
             name: spec.name,
@@ -4781,47 +5357,27 @@ fn build_runtime_with_emitter(
     );
 
     let cwd_str = cwd.to_string_lossy();
-    let open_fresh_session_store = || {
-        SessionStore::open_or_create(&store_path, &model_for_pricing, &cwd_str)
-            .map(Some)
-            .unwrap_or_else(|error| {
-                eprintln!("[chela] WARNING: session persistence unavailable: {error}");
-                None
-            })
-    };
-    let mut resumed_session_store = false;
-    let mut session_store = if !options.persist {
-        None
-    } else if options.resume {
-        match SessionStore::resume_latest(&store_path, &cwd_str) {
-            Ok(Some(store)) => {
-                resumed_session_store = true;
-                Some(store)
-            }
-            Ok(None) => {
-                eprintln!("[chela] WARNING: no resumable session found — starting fresh");
-                open_fresh_session_store()
-            }
-            Err(error) => {
-                eprintln!("[chela] WARNING: resume failed: {error} — starting fresh session");
-                open_fresh_session_store()
-            }
-        }
-    } else if options.continue_session {
-        match SessionStore::resume_latest(&store_path, &cwd_str) {
-            Ok(Some(store)) => {
-                resumed_session_store = true;
-                Some(store)
-            }
-            Ok(None) => open_fresh_session_store(),
-            Err(error) => {
-                eprintln!("[chela] WARNING: continue failed: {error} — starting fresh");
-                open_fresh_session_store()
-            }
-        }
-    } else {
-        open_fresh_session_store()
-    };
+    if lifetime.and_then(lifetime::Lifetime::checkpoint).is_some() {
+        return Err(ExitCode::Internal);
+    }
+    let (mut session_store, resumed_session_store) = select_session_store(
+        options.persist,
+        options.resume,
+        options.continue_session,
+        &store_path,
+        &model_for_pricing,
+        &cwd_str,
+        options.proactive,
+    )
+    .map_err(|m| fail(&emitter, ExitCode::PolicyBlock, "session-select-failed", &m))?;
+    if lifetime.is_some() && session_store.is_none() {
+        return Err(fail(
+            &emitter,
+            ExitCode::Internal,
+            "session-store-unavailable",
+            "proactive one-shot requires a writable session store",
+        ));
+    }
     let mut resumed_completed_count = 0_u32;
     let mut resumed_spend = None;
     let (initial_session, initial_turn) = if let Some(store) = &session_store {
@@ -4838,8 +5394,28 @@ fn build_runtime_with_emitter(
                     (state.session, state.turn_number)
                 }
                 Err(error) => {
+                    match store.fresh_guard(options.proactive) {
+                        Ok(None) => {}
+                        Ok(Some(reason)) => {
+                            return Err(fail(
+                                &emitter,
+                                ExitCode::PolicyBlock,
+                                "session-select-failed",
+                                &format!("session load: {reason}; load error: {error}"),
+                            ));
+                        }
+                        Err(e) => {
+                            return Err(fail(
+                                &emitter,
+                                ExitCode::PolicyBlock,
+                                "session-select-failed",
+                                &format!("session load: cannot prove that the named session has no goal or proactive budget ({e}; load error: {error}); repair the session database or start without --resume/--continue"),
+                            ));
+                        }
+                    }
                     eprintln!("[chela] WARNING: session load failed: {error} — starting fresh session (old session preserved on disk)");
-                    session_store = open_fresh_session_store();
+                    session_store =
+                        open_fresh_session_store(&store_path, &model_for_pricing, &cwd_str);
                     (Session::new(), 0)
                 }
             }
@@ -4963,8 +5539,15 @@ fn build_runtime_with_emitter(
                 })
                 .collect();
         if !memory_mcp_configs.is_empty() {
-            let memory_rt = tokio::runtime::Runtime::new().expect("tokio runtime for memory MCP");
-            match memory_rt.block_on(chela_rpc::McpRegistry::from_config(&memory_mcp_configs)) {
+            let memory_rt = if lifetime.is_some() {
+                build_mcp_runtime(lifetime, &emitter)?
+            } else {
+                tokio::runtime::Runtime::new().expect("tokio runtime for memory MCP")
+            };
+            match memory_rt.block_on(chela_rpc::McpRegistry::from_config_while(
+                &memory_mcp_configs,
+                || lifetime.is_none_or(lifetime::Lifetime::admit_mcp),
+            )) {
                 Ok(registry) => {
                     let n = registry.server_count();
                     eprintln!("[memory] connected to {n} memory server(s)");
@@ -4995,17 +5578,44 @@ fn build_runtime_with_emitter(
     if resumed_completed_count > 0 {
         runtime.set_completed_task_count(resumed_completed_count);
     }
+    // chela#999 PR-3: bind the budget to the store actually used, before any charge.
+    if let Some(budget) = budget.as_deref().filter(|_| options.proactive) {
+        let ledger = session_store
+            .as_ref()
+            .map(|s| s.proactive_ledger().map_err(|e| e.to_string()));
+        match attach_proactive_ledger(
+            budget,
+            ledger,
+            options.persist,
+            options.proactive_raise_limits,
+        ) {
+            Some(restore) => log_proactive_restore(&restore, Some(budget), &emitter),
+            None => {
+                elog!("[proactive] budget is not persisted (persistence is off)")
+            }
+        }
+    }
+    if let Some(u) = &unattended {
+        u.attach(session_store.as_ref());
+    }
     if let Some(store) = session_store.take() {
         runtime = runtime.with_session_store(store);
     }
+    refuse_unloaded_goal(&emitter, runtime.goal_load_error())?;
     let context_gauge = Arc::new(AtomicU8::new(0));
-    let usage_ledger = UsageLedger::with_table(model_table);
+    let usage_ledger = UsageLedger::with_table(model_table, budget.clone());
 
     // Observer wiring: text mode uses TextObserver (renders to stdout),
     // stream-json mode uses StreamObserver (emits NDJSON to stdout).
     let text_renderer: Option<Arc<Mutex<TextRenderer>>> =
         if options.output_format == OutputFormat::Text {
-            Some(Arc::new(Mutex::new(TextRenderer::new())))
+            let renderer = TextRenderer::new();
+            let renderer = if let Some(life) = lifetime {
+                renderer.with_strict_delivery(Arc::new(life.clone()))
+            } else {
+                renderer
+            };
+            Some(Arc::new(Mutex::new(renderer)))
         } else {
             None
         };
@@ -5049,7 +5659,60 @@ fn build_runtime_with_emitter(
         allowed_tools: allowed.clone(),
         use_subscription_auth,
         secret_redactor,
+        wake_hub,
+        background,
+        budget,
+        unattended,
     })
+}
+
+/// chela#999 PR-3 (LEDGER-OR-CLOSED): bind the budget to the store actually used. With
+/// persistence on, no store is a failure and closes the budget; with it off, memory-only.
+fn attach_proactive_ledger(
+    budget: &chela_tools::budget::ProactiveBudget,
+    ledger: Option<Result<chela_context::store::ProactiveLedger, String>>,
+    persist: bool,
+    raise: bool,
+) -> Option<chela_tools::budget::Restore> {
+    let closed = |problem: String| {
+        budget.close(&problem);
+        Some(chela_tools::budget::Restore {
+            problem: Some(problem),
+            ..chela_tools::budget::Restore::default()
+        })
+    };
+    match ledger {
+        Some(Ok(ledger)) => Some(budget.attach_ledger(ledger, raise)),
+        Some(Err(error)) => closed(format!("proactive state unavailable: {error}")),
+        None if persist => {
+            closed("proactive state unavailable: session store could not be opened".to_string())
+        }
+        None => None,
+    }
+}
+
+/// chela#999 PR-3: tell the operator what the restore did.
+fn log_proactive_restore(
+    restore: &chela_tools::budget::Restore,
+    budget: Option<&chela_tools::budget::ProactiveBudget>,
+    emitter: &chela_transport::StreamEmitter,
+) {
+    if let Some(problem) = &restore.problem {
+        elog!("[proactive] {problem}: no new wakes or agents this session");
+    }
+    for (name, stored) in &restore.clamped {
+        elog!("[proactive] {name} kept at stored {stored} (use --proactive-raise-limits to raise)");
+    }
+    if let Some((from, to)) = &restore.raised {
+        let (from, to) = (format!("{from:?}"), format!("{to:?}"));
+        elog!("[proactive] limits raised: {from} -> {to}");
+        emitter.emit_lossy(&chela_transport::Event::BudgetRaised { from, to });
+    }
+    if restore.resumed {
+        if let Some(budget) = budget {
+            elog!("[proactive] budget restored: {}", budget.status());
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -5164,7 +5827,171 @@ fn write_result_or_fail(
     None
 }
 
-fn run_one_shot(options: OneShotOptions) -> ExitCode {
+fn terminal_for_exit(code: ExitCode) -> Terminal {
+    match code {
+        ExitCode::Clean => Terminal::DONE,
+        ExitCode::TaskFailed => Terminal::TASK_FAILED,
+        ExitCode::PolicyBlock => Terminal::USAGE,
+        ExitCode::Budget => Terminal::BUDGET,
+        ExitCode::Stopped => Terminal::STOP,
+        ExitCode::MaxWall => Terminal::WALL,
+        _ => Terminal::fatal(code, 9).unwrap_or(Terminal::INTERNAL),
+    }
+}
+
+fn published_exit(reply: Reply) -> ExitCode {
+    let terminal = match reply {
+        Reply::Committed { code, .. } | Reply::Final(code) | Reply::Forced(code) => code,
+        _ => unreachable!("only the one-shot owner finalizes"),
+    };
+    match terminal.code() {
+        0 => ExitCode::Clean,
+        1 => ExitCode::TaskFailed,
+        2 => ExitCode::PolicyBlock,
+        3 => ExitCode::ProviderAuth,
+        4 => ExitCode::ContextExhausted,
+        5 => ExitCode::Migrated,
+        6 => ExitCode::Budget,
+        7 => ExitCode::Blocked,
+        8 => ExitCode::Stopped,
+        9 => ExitCode::MaxWall,
+        _ => ExitCode::Internal,
+    }
+}
+
+fn strict_one_shot_emitter(format: OutputFormat, life: &lifetime::Lifetime) -> StreamEmitter {
+    let emitter = build_emitter(format).emitter;
+    // Built here directly as stdout or log-only, never as a spool or held emitter.
+    match emitter.clone().with_strict_delivery(Arc::new(life.clone())) {
+        Ok(strict) => strict,
+        Err(error) => {
+            life.latch(Terminal::DELIVERY_FAILED);
+            stderr_line("strict delivery", &error.to_string());
+            emitter
+        }
+    }
+}
+
+fn finish_one_shot(
+    life: &lifetime::Lifetime,
+    emitter: &StreamEmitter,
+    candidate: Terminal,
+    format: OutputFormat,
+    detail: Option<&str>,
+    teardown: impl FnOnce(),
+) -> ExitCode {
+    published_exit(life.finish(
+        emitter,
+        candidate,
+        (
+            None,
+            Event::ProcessEnd {
+                tasks_completed: 0,
+                total_cost_usd: None,
+                duration_secs: 0.0,
+                exit_code: 0,
+                reason: None,
+                usage: None,
+            },
+            detail,
+        ),
+        format == OutputFormat::Text,
+        |_| {
+            teardown();
+            Ok(())
+        },
+        diagnose_one_shot,
+    ))
+}
+
+fn diagnose_one_shot(kind: &str, error: &std::io::Error) {
+    stderr_line(kind, &error.to_string());
+}
+
+/// P-FINALIZE-NO-PANIC (A6.32): `eprintln!` panics when stderr is broken, so every
+/// proactive diagnostic writes through here and ignores the result.
+fn stderr_line(kind: &str, detail: &str) {
+    let _ = writeln!(std::io::stderr(), "{}", stderr_error_line(kind, detail));
+}
+
+/// P-ONE-SHOT-PANIC-BOUNDARY (A6.33, A6.34): `main`'s boundary covers this whole call.
+/// The emitter is built into `recovery` (`build_emitter` can panic on its stderr warning);
+/// once built, a later panic finishes through that same emitter.
+fn run_one_shot_bounded(options: OneShotOptions, recovery: &Recovery) -> ExitCode {
+    let Some((life, _)) = recovery.armed.get() else {
+        return run_one_shot_with_lifetime(options, None, None);
+    };
+    let format = options.output_format;
+    let emitter = recovery
+        .emitter
+        .get_or_init(|| strict_one_shot_emitter(format, life));
+    run_one_shot_with_lifetime(options, Some(life), Some(emitter.clone()))
+}
+
+/// A6.33: the emitter for a panic while the strict one was being built. It reads no
+/// event-log config, so the terminal goes to stdout (stream-json) or nowhere but stderr.
+fn fallback_one_shot_emitter(format: OutputFormat) -> StreamEmitter {
+    let (agent_id, _) = chela_kernel::agent_config();
+    match format {
+        OutputFormat::Text => StreamEmitter::log_only(None, &agent_id),
+        OutputFormat::StreamJson => StreamEmitter::stdout(&agent_id),
+    }
+}
+
+/// chela#1202: the one-shot → common options conversion, its own function so a test can pin that
+/// every field (the parent's approval set included) survives it.
+fn one_shot_common(
+    options: OneShotOptions,
+    output_format: OutputFormat,
+    has_result_path: bool,
+    has_lifetime: bool,
+) -> CommonOptions {
+    CommonOptions {
+        model: options.model,
+        model_registry_path: options.model_registry_path,
+        registry: options.registry,
+        cwd: options.cwd,
+        policy: options.policy,
+        auth: options.auth,
+        output_format,
+        verbose: options.verbose,
+        trusted_paths: options.trusted_paths,
+        sandbox_preset: options.sandbox_preset,
+        sandbox_gh: options.sandbox_gh,
+        fallback_models: options.fallback_models,
+        resume: false,
+        continue_session: false,
+        sessions: false,
+        persist: has_result_path || has_lifetime,
+        profile: options.profile,
+        mcp_allowlist: options.mcp_allowlist,
+        recall_server: options.recall_server,
+        tools: options.tools,
+        system_prompt_file: options.system_prompt_file,
+        hermetic: None,
+        input_format: None,
+        session_dir: None,
+        detach: false,
+        approval_channel: false,
+        approval_parent_tools: options.approval_parent_tools,
+        proactive: has_lifetime,
+        proactive_limits: chela_tools::budget::Limits::default(),
+        proactive_raise_limits: false,
+        unattended_idle_min: None,
+        include_partial_messages: false,
+    }
+}
+
+fn run_one_shot_with_lifetime(
+    options: OneShotOptions,
+    lifetime: Option<&lifetime::Lifetime>,
+    lifetime_emitter: Option<StreamEmitter>,
+) -> ExitCode {
+    if let (Some(life), Some(emitter)) = (lifetime, &lifetime_emitter) {
+        if let Some(end) = life.checkpoint() {
+            return finish_one_shot(life, emitter, end, options.output_format, None, || ());
+        }
+    }
     let process_start_for_result = std::time::Instant::now();
     let output_format = options.output_format;
     let result_path = options.result_path.clone();
@@ -5184,37 +6011,29 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         None
     };
 
-    let bundle = match build_runtime(CommonOptions {
-        model: options.model,
-        model_registry_path: options.model_registry_path,
-        registry: options.registry,
-        cwd: options.cwd,
-        policy: options.policy,
-        auth: options.auth,
+    let common = one_shot_common(
+        options,
         output_format,
-        verbose: options.verbose,
-        trusted_paths: options.trusted_paths,
-        sandbox_preset: options.sandbox_preset,
-        sandbox_gh: options.sandbox_gh,
-        fallback_models: options.fallback_models,
-        resume: false,
-        continue_session: false,
-        sessions: false,
-        persist: validated_result_path.is_some(),
-        profile: options.profile,
-        mcp_allowlist: options.mcp_allowlist,
-        recall_server: options.recall_server,
-        tools: options.tools,
-        system_prompt_file: options.system_prompt_file,
-        hermetic: None,
-        input_format: None,
-        session_dir: None,
-        detach: false,
-        approval_channel: false,
-        include_partial_messages: false,
-    }) {
+        validated_result_path.is_some(),
+        lifetime.is_some(),
+    );
+    let bundle = match build_runtime_with_emitter(common, lifetime_emitter.clone(), lifetime) {
         Ok(b) => b,
         Err(code) => {
+            if let (Some(life), Some(emitter)) = (lifetime, &lifetime_emitter) {
+                let terminal = terminal_for_exit(code);
+                if terminal != Terminal::DONE && terminal != Terminal::TASK_FAILED {
+                    life.latch(terminal);
+                }
+                let detail = chela_transport::last_fatal_error();
+                if output_format == OutputFormat::Text {
+                    if let Some(detail) = &detail {
+                        stderr_line("startup", detail);
+                    }
+                }
+                let detail = detail.as_deref();
+                return finish_one_shot(life, emitter, terminal, output_format, detail, || ());
+            }
             // chela#626: a text-mode startup failure names its cause on stderr — first, so a
             // failed result write below cannot skip it.
             let code = chela_transport::startup_failed(code, output_format == OutputFormat::Text);
@@ -5264,8 +6083,25 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         // chela#825: one-shot mode never switches models — no candidate is
         // built here, so the redactor's value is unused.
         secret_redactor: _,
+        // chela#999 PR-1: --proactive is plain --interactive only.
+        wake_hub: _,
+        background: _,
+        budget: _,
+        unattended: _,
     } = bundle;
     let skill_count = skill_summaries.len();
+    if let Some(life) = lifetime {
+        if let Some(end) = life.checkpoint() {
+            return finish_one_shot(life, &emitter, end, output_format, None, move || {
+                drop(runtime);
+                drop(text_renderer);
+                drop(_mcp_runtime_guard);
+            });
+        }
+        chela_kernel::interrupt::install_session_token(&life.token);
+        runtime.with_interrupt_token(life.token.clone());
+        runtime.enable_goal_check();
+    }
 
     // chela#412: seed from a prior session when --continue <id> is given.
     // Uses load_for_continue directly (not seed_from_prior) because
@@ -5276,6 +6112,12 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
         if let Some(store) = runtime.session_store() {
             match store.load_for_continue(prior_id) {
                 Ok(ctx) => {
+                    if let Some(e) = &ctx.goal_error {
+                        let msg = format!(
+                            "--continue {prior_id}: the parent session goal could not be read: {e} — aborting"
+                        );
+                        return fail(&emitter, ExitCode::PolicyBlock, "goal-load-failed", &msg);
+                    }
                     // HEAD check (AC-J): verify worktree matches the handoff SHA.
                     if let Some(ref expected_sha) = ctx.handoff_commit_sha {
                         // chela#1214: no git spawn where the OS cannot supervise it; the
@@ -5323,6 +6165,16 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                     let migrate_config = chela_orchestrate::migrate::MigrateConfig::default();
                     let new_depth = ctx.chain_depth + 1;
                     if new_depth >= migrate_config.max_chain_depth {
+                        if let Err(m) =
+                            fresh_allowed("--continue <id>: chain depth", Ok(ctx.goal.is_some()))
+                        {
+                            return fail(
+                                &emitter,
+                                ExitCode::PolicyBlock,
+                                "session-select-failed",
+                                &m,
+                            );
+                        }
                         eprintln!(
                             "[chela] WARNING: chain depth {new_depth} exceeds max {} — running fresh",
                             migrate_config.max_chain_depth
@@ -5356,19 +6208,59 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
                         if let Some(task_state) = ctx.task_state {
                             runtime.restore_task_state(task_state);
                         }
+                        // chela#888 P3a: the child session inherits the parent's durable goal.
+                        if let Some(goal) = ctx.goal {
+                            if let Err(e) = runtime.adopt_goal(&goal) {
+                                let msg = format!(
+                                    "--continue {prior_id}: goal not carried over: {e} — aborting"
+                                );
+                                return fail(
+                                    &emitter,
+                                    ExitCode::PolicyBlock,
+                                    "goal-load-failed",
+                                    &msg,
+                                );
+                            }
+                        }
                         eprintln!(
                             "[chela] continued from session {prior_id} (chain depth {chain_depth})"
                         );
                     }
                 }
                 Err(e) => {
+                    let proof = missing_session_proof(&e);
+                    if let Err(m) = fresh_allowed("--continue <id>", proof) {
+                        return fail(&emitter, ExitCode::PolicyBlock, "session-select-failed", &m);
+                    }
                     eprintln!(
                         "[chela] WARNING: could not load session {prior_id}: {e} — running fresh"
                     );
                 }
             }
-        } else {
-            eprintln!("[chela] WARNING: no session store for --continue — running fresh");
+        } else if let Err(m) = fresh_allowed("--continue <id>", Err("no session store".into())) {
+            return fail(&emitter, ExitCode::PolicyBlock, "session-select-failed", &m);
+        }
+    }
+
+    let goal_baseline = lifetime.map(|_| {
+        let cwd = std::env::current_dir()
+            .map_err(|error| stderr_line("goal", &format!("goal base cwd unknown: {error}")))
+            .ok();
+        let head = proactive::head_for_goal(cwd.as_deref());
+        runtime.set_one_shot_goal_base(head.clone());
+        (
+            head,
+            runtime.goal_state() == Some(&chela_kernel::wake::GoalState::Done),
+            cwd,
+        )
+    });
+    if let Some(life) = lifetime {
+        if let Some(end) = life.checkpoint() {
+            return finish_one_shot(life, &emitter, end, output_format, None, move || {
+                drop(runtime);
+                drop(text_renderer);
+                drop(_mcp_runtime_guard);
+            });
         }
     }
 
@@ -5388,24 +6280,170 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
     // Task-level lifecycle: once per user prompt. In one-shot mode the task
     // and the process overlap — both pairs are emitted (chela#280).
     let task_start = std::time::Instant::now();
-    let (task_prompt, task_prompt_truncated) = truncate_prompt(&options.prompt, log_prompts);
+    let (task_prompt, task_prompt_truncated) = truncate_prompt(&prompt_for_result, log_prompts);
     emitter.emit_lossy(&Event::TaskStart {
         task_number: 1,
         prompt: task_prompt,
         prompt_truncated: task_prompt_truncated,
         model: Some(model_for_pricing.clone()),
+        wake_source: None,
     });
 
-    let outcome = {
-        // chela#282: a panicking run_turn must still close both lifecycle
-        // levels before the panic continues out of the process.
-        // chela#366: the heartbeat guard lives INSIDE the closure so its Drop
-        // joins the heartbeat thread before the panic path emits the close
-        // events — the same no-heartbeat-after-turn_end guarantee the normal
-        // path has. Outside the closure the guard would only drop during the
-        // unwind, leaving a window where a heartbeat lands after process_end.
-        // Text mode: no heartbeat (TextRenderer has its own spinner).
-        let panic_cb = make_panic_delegation_callback(&runtime);
+    // chela#282: a panicking run_turn must still close both lifecycle
+    // levels before the panic continues out of the process.
+    let panic_cb = make_panic_delegation_callback(&runtime);
+    let outcome = if let Some(life) = lifetime {
+        let turn_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // chela#366: the heartbeat guard lives INSIDE the closure so its Drop
+            // joins the heartbeat thread before the panic path emits the close
+            // events — the same no-heartbeat-after-turn_end guarantee the normal
+            // path has. Outside the closure the guard would only drop during the
+            // unwind, leaving a window where a heartbeat lands after process_end.
+            // Text mode: no heartbeat (TextRenderer has its own spinner).
+            let _heartbeat = text_renderer
+                .is_none()
+                .then(|| emitter.start_heartbeat(context_gauge.clone()));
+            runtime.run_turn(prompt_for_result.clone())
+        }));
+        let (code, detail, completed) = match turn_result {
+            Ok(outcome) => {
+                let code = match &outcome {
+                    Ok(summary) => exit_code_for_completed_turn(summary.ended),
+                    Err(error) => exit_outcome_for_turn_error(error).0,
+                };
+                let terminal = terminal_for_exit(code);
+                if !matches!(terminal, Terminal::DONE | Terminal::TASK_FAILED) {
+                    life.latch(terminal);
+                }
+                let _ = life.checkpoint();
+                send_pending_delegation_callback(&mut runtime, &outcome);
+                let (usage, cost_usd) = usage_ledger.end_turn();
+                match outcome {
+                    Ok(summary) => {
+                        let reason = stop_reason_for(&summary);
+                        if let Some(renderer) = &text_renderer {
+                            lock_renderer(renderer).render_turn_end(
+                                reason,
+                                cost_usd,
+                                usage.as_ref(),
+                                summary.context_exhausted,
+                                summary.iterations,
+                            );
+                        }
+                        emitter.emit_lossy(&Event::TurnEnd {
+                            stop_reason: reason.into(),
+                            cost_usd,
+                            context_exhausted: summary.context_exhausted,
+                            usage,
+                        });
+                        (
+                            terminal,
+                            None,
+                            code == ExitCode::Clean && summary.ended != TurnEnd::Interrupted,
+                        )
+                    }
+                    Err(error) => {
+                        let detail = error.to_string();
+                        fail_aware(
+                            &emitter,
+                            text_renderer.as_ref(),
+                            output_format,
+                            code,
+                            exit_outcome_for_turn_error(&error).1,
+                            &detail,
+                            (usage, cost_usd),
+                        );
+                        (terminal, Some(detail), false)
+                    }
+                }
+            }
+            Err(payload) => {
+                life.latch(Terminal::DELIVERY_FAILED);
+                // A6.32 M3: the payload is the detail; finish sanitizes it.
+                let text = lifetime::panic_text(&*payload);
+                let detail = format!("panic during task turn: {text}");
+                emitter.fail_closed_lost_event();
+                let (usage, cost_usd) = usage_ledger.end_turn();
+                emitter.emit_lossy(&Event::TurnEnd {
+                    stop_reason: "panic".into(),
+                    cost_usd,
+                    context_exhausted: false,
+                    usage,
+                });
+                if let Some(callback) = panic_cb {
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback))
+                    {
+                        let text = lifetime::panic_text(&*payload);
+                        stderr_line("delegation-callback", &format!("panicked: {text}"));
+                    }
+                }
+                (Terminal::DELIVERY_FAILED, Some(detail), false)
+            }
+        };
+        let (code, detail) = if life.checkpoint().is_none() && completed {
+            let goal = runtime
+                .session_store()
+                .map(|store| store.load_goal())
+                .transpose();
+            match goal {
+                Err(error) => {
+                    // A6.33: a goal-store read error is internal, not a delivery failure.
+                    life.latch(Terminal::INTERNAL);
+                    let detail = format!("goal-probe-failed: {error}");
+                    stderr_line("goal", &detail);
+                    (Terminal::INTERNAL, Some(detail))
+                }
+                Ok(_) => {
+                    if let Some((head, was_done, cwd)) = goal_baseline {
+                        if let Some(event) = proactive::after_turn(
+                            &mut runtime,
+                            head.as_deref(),
+                            was_done,
+                            false,
+                            cwd.as_deref(),
+                        ) {
+                            emitter.emit_lossy(&event);
+                        }
+                    }
+                    (code, detail)
+                }
+            }
+        } else {
+            (code, detail)
+        };
+        let (usage, cost_usd) = usage_ledger.end_task();
+        let task = Event::TaskEnd {
+            task_number: 1,
+            turns: u32::from(completed),
+            cost_usd,
+            duration_secs: task_start.elapsed().as_secs_f64(),
+            exit_reason: None,
+            usage,
+        };
+        let (usage, total_cost_usd) = usage_ledger.process();
+        let end = Event::ProcessEnd {
+            tasks_completed: u32::from(completed),
+            total_cost_usd,
+            duration_secs: process_start.elapsed().as_secs_f64(),
+            exit_code: 0,
+            reason: None,
+            usage,
+        };
+        return published_exit(life.finish(
+            &emitter,
+            code,
+            (Some(task), end, detail.as_deref()),
+            output_format == OutputFormat::Text,
+            |_| {
+                drop(runtime);
+                drop(text_renderer);
+                drop(_mcp_runtime_guard);
+                Ok(())
+            },
+            diagnose_one_shot,
+        ));
+    } else {
         run_turn_catching_panic(
             &emitter,
             1,
@@ -5415,12 +6453,10 @@ fn run_one_shot(options: OneShotOptions) -> ExitCode {
             &process_start,
             panic_cb,
             || {
-                let _heartbeat = if text_renderer.is_none() {
-                    Some(emitter.start_heartbeat(context_gauge.clone()))
-                } else {
-                    None
-                };
-                runtime.run_turn(options.prompt)
+                let _heartbeat = text_renderer
+                    .is_none()
+                    .then(|| emitter.start_heartbeat(context_gauge.clone()));
+                runtime.run_turn(prompt_for_result.clone())
             },
         )
     };
@@ -5879,8 +6915,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         registry,
         mut runtime,
         emitter,
-        // agent identity is baked into the emitter (envelope injection, chela#280)
-        agent_id: _,
+        // agent identity is baked into the emitter (envelope injection, chela#280);
+        // chela#999 PR-1 also names the session STOP file after it.
+        agent_id,
         log_prompts,
         context_gauge,
         usage_ledger,
@@ -5898,6 +6935,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         use_subscription_auth,
         // chela#825: candidate clients must wire the primary's redactor.
         secret_redactor,
+        wake_hub,
+        background,
+        budget,
+        unattended,
     } = bundle;
     // chela#832 (AC-B5): runs `kill_all()` on every exit from here on — EOF,
     // `/exit`, a stdin error, or an uncaught panic unwind.
@@ -5988,15 +7029,67 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // exactly one reader in the plain path) — a STOP typed mid-turn is acted
     // on at once instead of waiting for the turn to end, and every other
     // line arrives in input order on this channel.
-    let input_rx = match plain_input::spawn_plain_input_thread(
+    let (input_rx, wake_sender) = match plain_input::spawn_plain_input_thread(
         interrupt_token.clone(),
         turn_running.clone(),
         Arc::clone(&steering_inbox),
         steering_ack,
     ) {
-        Ok(receiver) => receiver,
+        Ok(pair) => pair,
         Err(error) => return fail_startup("stdin_thread_spawn_failed", error),
     };
+    // chela#999 PR-4: `goal_status` and the goal bookkeeping exist only with --proactive.
+    let goal_check = wake_hub.is_some();
+    if goal_check {
+        runtime.enable_goal_check();
+    }
+    // Amendment R1-fix: an unreadable cwd is said once; only the goal base / diff degrade.
+    let cwd = match std::env::current_dir() {
+        Ok(dir) => Some(dir),
+        Err(e) => {
+            if goal_check {
+                elog!(
+                    "chela: [proactive] cwd unreadable ({e}): goal base commit and diff disabled"
+                );
+            }
+            None
+        }
+    };
+    let mut held_reported: Option<String> = None;
+    // chela#999 PR-1: --proactive arms the hub unless a STOP file is present.
+    let (proactive, unarmed) = match wake_hub
+        .map(|hub| proactive::setup(hub, config.home().clone(), &agent_id, background, budget))
+    {
+        Some(proactive::Setup::Armed(p)) => (Some(p), None),
+        Some(proactive::Setup::Unarmed(u)) => (None, Some(u)),
+        None => (None, None),
+    };
+    match &proactive {
+        Some(p) => {
+            if let Err(error) = proactive::spawn_wake_thread(
+                p,
+                turn_running.clone(),
+                wake_sender,
+                interrupt_token.clone(),
+            ) {
+                return fail_startup("wake_thread_spawn_failed", error);
+            }
+        }
+        // Only the reader may hold a sender, so a closed channel still means EOF.
+        None => {
+            drop(wake_sender);
+            // chela#1048: a STOP file at start leaves the hub unarmed, but a hard
+            // STOP is still enforced for the whole session.
+            if let Some(u) = unarmed {
+                if let Err(error) =
+                    proactive::spawn_halt_thread(u, turn_running.clone(), interrupt_token.clone())
+                {
+                    return fail_startup("halt_thread_spawn_failed", error);
+                }
+            }
+        }
+    }
+    let mut stop_reported = chela_kernel::wake::Stop::None;
     let mut line = String::new();
     // chela#839 (B3): a pending steer runs ahead of queued plain lines.
     let mut pending_prompt: Option<String> = None;
@@ -6107,6 +7200,26 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             lock_renderer(renderer).render_prompt_block();
         }
         line.clear();
+        // chela#999 PR-2: a cost report that passed a cap closes the budget; say so once.
+        if let Some(p) = proactive.as_ref() {
+            if let Some(note) = proactive::budget_closed_event(p.budget.as_deref(), &p.hub) {
+                emitter.emit_lossy(&note);
+            }
+        }
+        // chela#999 PR-4: an operator action made the goal active again — wakes may run.
+        if let Some(p) = proactive.as_ref() {
+            let gate = proactive::goal_gate(
+                runtime.session_store(),
+                runtime.goal_state(),
+                runtime.goal().is_some(),
+            );
+            if gate.is_ok() {
+                p.goal_held.store(false, Ordering::SeqCst);
+                held_reported = None;
+            }
+        }
+        // chela#999 PR-1: set only when this turn is a wake turn.
+        let mut wake_source: Option<String> = None;
         // chela#839 (B3): a pending steer beats the input queue — it runs as
         // the next prompt before any already-queued plain line.
         if let Some(text) = pending_prompt.take() {
@@ -6122,10 +7235,83 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             // cleanly instead of hanging on a dead reader. Signal-thread death,
             // by contrast, is loud (on_signal_thread_dead below) because a
             // signal collector dying leaves the process deaf to Ctrl-C.
-            match input_rx.recv() {
+            // chela#999 PR-1: a `Wake` nudge is resolved here — a waiting line
+            // first, then the STOP files, then the hub (Invariant PROACTIVE-BOUNDED).
+            let received = loop {
+                let input = input_rx.recv();
+                // chela#999 PR-1 v2: one STOP read per recv, reported before any
+                // input is consumed (enforcement is the wake thread's halt flag).
+                let stop = proactive.as_ref().map(|p| {
+                    let (stop, path, _) = proactive::stop_state(&p.home, p.session.as_deref());
+                    if proactive::stop_changed(stop, &mut stop_reported)
+                        && stop != chela_kernel::wake::Stop::None
+                    {
+                        let event = proactive::stop_event(stop, path.as_deref(), &interrupt_token);
+                        if let Event::ProactiveStop { hard, path } = &event {
+                            eprintln!(
+                                "[proactive] STOP file present ({path}): wakes held{}",
+                                if *hard {
+                                    "; cancelling running agents"
+                                } else {
+                                    ""
+                                }
+                            );
+                        }
+                        emitter.emit_lossy(&event);
+                    }
+                    stop
+                });
+                let (Ok(plain_input::PlainInput::Wake), Some(p), Some(stop)) =
+                    (&input, proactive.as_ref(), stop)
+                else {
+                    break input;
+                };
+                p.nudged.store(false, Ordering::SeqCst);
+                let goal = proactive::goal_gate(
+                    runtime.session_store(),
+                    runtime.goal_state(),
+                    runtime.goal().is_some(),
+                );
+                match proactive::next_after_wake(
+                    &input_rx,
+                    &p.hub,
+                    std::time::Instant::now(),
+                    stop,
+                    &goal,
+                ) {
+                    proactive::AfterWake::Input(next) => break Ok(next),
+                    proactive::AfterWake::Stopped => {}
+                    proactive::AfterWake::Held(reason) => {
+                        p.goal_held.store(true, Ordering::SeqCst);
+                        if proactive::held_changed(Some(&reason), &mut held_reported) {
+                            eprintln!("[proactive] wakes held: {reason}");
+                            emitter.emit_lossy(&Event::GoalHeld { reason });
+                        }
+                    }
+                    proactive::AfterWake::Turn(event) => {
+                        // chela#999 PR-2: charge the wake before its turn.
+                        let (go, note) = proactive::charge_wake(p.budget.as_deref(), &p.hub);
+                        if let Some(note) = note {
+                            emitter.emit_lossy(&note);
+                        }
+                        if !go {
+                            continue;
+                        }
+                        eprintln!("{}", proactive::announce(&event));
+                        wake_source = Some(chela_kernel::wake::source_tag(&event));
+                        break Ok(plain_input::PlainInput::Line(
+                            chela_kernel::wake::render_with(&event, true),
+                        ));
+                    }
+                    proactive::AfterWake::Nothing => {}
+                }
+            };
+            match received {
                 Ok(plain_input::PlainInput::Line(received)) => {
                     line.push_str(&received);
                 }
+                // Only a --proactive session has a wake sender.
+                Ok(plain_input::PlainInput::Wake) => continue,
                 Ok(plain_input::PlainInput::Eof) | Err(_) => {
                     render_end(&text_renderer);
                     if text_renderer
@@ -6151,7 +7337,17 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
             }
         }
-        let prompt = match classify_line(&line) {
+        // chela#999 PR-5: only a human line (a prompt or any slash command) resets idle.
+        if let Some(u) = &unattended {
+            u.on_line(wake_source.is_some());
+        }
+        // chela#999 PR-1: a wake turn's text is never a slash command.
+        let action = if wake_source.is_some() {
+            LineAction::Send(line.trim().to_string())
+        } else {
+            classify_line(&line)
+        };
+        let prompt = match action {
             LineAction::Skip => continue,
             LineAction::Quit => {
                 render_end(&text_renderer);
@@ -6279,6 +7475,20 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 continue;
             }
+            LineAction::Goal(arg) => {
+                // chela#888 P3a: show / set / clear the durable goal, between turns — no task
+                // boundary, no turn events.
+                eprintln!("{}", handle_goal_command(arg.as_deref(), &mut runtime));
+                // chela#999 PR-4 (G12): a new goal's base is HEAD now.
+                if goal_check {
+                    let head = proactive::head_for_goal(cwd.as_deref());
+                    proactive::sync_goal_base(&mut runtime, head.as_deref());
+                }
+                if let Some(ref renderer) = text_renderer {
+                    lock_renderer(renderer).render_prompt_block();
+                }
+                continue;
+            }
             LineAction::Compact(arg) => {
                 // chela#844 W3-2: manual compaction, between turns — no task
                 // boundary, no turn_start/turn_end. The token re-arm +
@@ -6331,6 +7541,31 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         };
 
         let trimmed = prompt.trim();
+        // chela#999 PR-1: `/proactive` exists only in a --proactive session.
+        if let Some(p) = proactive.as_ref() {
+            if let Some(arg) = proactive_arg(trimmed) {
+                eprintln!(
+                    "{}",
+                    proactive::command(arg, &p.hub, std::time::Instant::now(), p.budget.as_deref())
+                );
+                if let Some(ref renderer) = text_renderer {
+                    lock_renderer(renderer).render_prompt_block();
+                }
+                continue;
+            }
+        }
+        // chela#999 PR-5: `/proposals` exists only in an --unattended session.
+        if let (Some(u), Some(arg)) = (&unattended, proposals::proposals_arg(trimmed)) {
+            let run = |id, tool: &str, input: &str| {
+                proposals::Unattended::replay(&mut runtime, id, tool, input)
+            };
+            let redact = |t: &str| secret_redactor.redact(t);
+            eprintln!("{}", proposals::command(arg, u, run, redact));
+            if let Some(ref renderer) = text_renderer {
+                lock_renderer(renderer).render_prompt_block();
+            }
+            continue;
+        }
         if trimmed == "/status" {
             if let Some(ref renderer) = text_renderer {
                 session_spend(&mut lock_renderer(renderer), usage_ledger.process());
@@ -6359,6 +7594,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 continue;
             }
         }
+
+        // chela#999 PR-4: a wake turn must answer the self-check; a human line reopens the
+        // goal (G11). One `rev-parse` per turn for the base commit.
+        let head_before = goal_check
+            .then(|| proactive::head_for_goal(cwd.as_deref()))
+            .flatten();
+        let goal_was_done =
+            goal_check && proactive::before_turn(&mut runtime, wake_source.is_some());
 
         // Task-level lifecycle (chela#280): one TaskStart/TaskEnd pair per user
         // prompt, nested inside the single ProcessStart/ProcessEnd pair.
@@ -6413,6 +7656,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             prompt: task_prompt,
             prompt_truncated: task_prompt_truncated,
             model: Some(model_for_pricing.clone()),
+            wake_source: wake_source.take(),
         });
         // chela#839: steers are accepted until the post-turn close.
         steering_inbox.open();
@@ -6483,7 +7727,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         let leftover = steering_inbox.close();
                         if !leftover.is_empty() {
                             if steering_ack {
-                                interactive_signals::elog!(
+                                elog!(
                                     "chela: steering arrived after the last step; running it as the next prompt"
                                 );
                             }
@@ -6602,19 +7846,32 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // again, not routed as a turn-cancel.
         drop(busy_echo);
         drop(turn_guard);
+        if goal_check {
+            let failed = !matches!(&outcome, Ok(summary) if summary.ended != TurnEnd::Interrupted);
+            let done = proactive::after_turn(
+                &mut runtime,
+                head_before.as_deref(),
+                goal_was_done,
+                failed,
+                cwd.as_deref(),
+            );
+            if let Some(event) = done {
+                emitter.emit_lossy(&event);
+            }
+        }
         // chela#839: refuse further offers atomically. On Interrupted the
         // leftover is dropped with an always-on warning (B4); anything else
         // runs as the next prompt ahead of queued lines (B3) — never lost.
         let leftover = steering_inbox.close();
         if !leftover.is_empty() {
             if matches!(&outcome, Ok(summary) if summary.ended == TurnEnd::Interrupted) {
-                interactive_signals::elog!(
+                elog!(
                     "chela: steering dropped: turn was stopped ({})",
                     leftover.len()
                 );
             } else {
                 if steering_ack {
-                    interactive_signals::elog!(
+                    elog!(
                         "chela: steering arrived after the last step; running it as the next prompt"
                     );
                 }
@@ -6950,7 +8207,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#839 (review R1): a steer queued as the next prompt (B3) cannot
     // run once the loop is exiting — say so instead of vanishing.
     if pending_prompt.is_some() {
-        interactive_signals::elog!("chela: steering dropped: chela is exiting");
+        elog!("chela: steering dropped: chela is exiting");
     }
     // chela#347 (AC3): interactive process exit (EOF, /exit, /quit, delivery
     // failure, auth/policy break). A delegation whose task never reached a
@@ -6992,7 +8249,36 @@ enum LineAction {
     Model(Option<String>),
     /// chela#844 W3-2: `/compact` (None → bare) or `/compact <instructions>`.
     Compact(Option<String>),
+    /// chela#888 P3a: `/goal` (None → show), `/goal clear`, or `/goal <text>`.
+    Goal(Option<String>),
     Send(String),
+}
+
+/// chela#888 P3a: run one `/goal` command against the runtime; returns the line to print.
+/// `/goal clear` clears, so a goal whose text is literally "clear" cannot be set from the REPL.
+fn handle_goal_command<C, T>(arg: Option<&str>, runtime: &mut ConversationRuntime<C, T>) -> String
+where
+    C: chela_kernel::ApiClient,
+    T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+{
+    match arg {
+        None => match (runtime.goal(), runtime.goal_load_error()) {
+            // Continuation lines are indented so a multi-line goal cannot forge a `[chela]` line.
+            (Some(goal), _) => format!("[chela] goal: {}", goal.replace('\n', "\n    ")),
+            (None, Some(e)) => format!("[chela] goal: could not be loaded ({e})"),
+            (None, None) => "[chela] goal: none set".to_string(),
+        },
+        Some("clear") => match runtime.clear_goal() {
+            Ok(true) => "[chela] goal cleared".to_string(),
+            Ok(false) => "[chela] goal: none set".to_string(),
+            Err(e) => format!("[chela] /goal: {e}"),
+        },
+        Some(text) => match runtime.set_goal(text, "operator") {
+            Ok(true) => "[chela] goal set".to_string(),
+            Ok(false) => "[chela] goal set (not persisted)".to_string(),
+            Err(e) => format!("[chela] /goal: {e}"),
+        },
+    }
 }
 
 /// Outcomes `/retry` resumes: every unfinished one — Failed, Exhausted, AuthExpired
@@ -7072,6 +8358,12 @@ fn report_manual_compact(report: &chela_kernel::conversation::ManualCompactRepor
     }
 }
 
+/// chela#999 PR-1: the argument of a one-line `/proactive[ <arg>]`.
+fn proactive_arg(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("/proactive")?;
+    (!trimmed.contains('\n') && (rest.is_empty() || rest.starts_with(' '))).then(|| rest.trim())
+}
+
 fn classify_line(raw: &str) -> LineAction {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -7098,6 +8390,12 @@ fn classify_line(raw: &str) -> LineAction {
         // (`/compacting`, `/compactx`, mid-sentence) falls through to Send.
         let arg = arg.trim();
         LineAction::Compact((!arg.is_empty()).then(|| arg.to_string()))
+    } else if trimmed == "/goal" {
+        // chela#888 P3a: every near-miss (`/goals`, `/goalx`, mid-sentence) falls through to Send.
+        LineAction::Goal(None)
+    } else if let Some(arg) = trimmed.strip_prefix("/goal ") {
+        let arg = arg.trim();
+        LineAction::Goal((!arg.is_empty()).then(|| arg.to_string()))
     } else {
         LineAction::Send(trimmed.to_string())
     }
@@ -7931,6 +9229,95 @@ where
     }
 }
 
+/// SESSION-SELECT-FAILCLOSED: a fresh session may replace a session the user named only when
+/// the store proved that the named session has no goal (`Ok(false)`); a goal, or no proof, refuses.
+fn fresh_allowed(site: &str, named_goal: Result<bool, String>) -> Result<(), String> {
+    match named_goal {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!(
+            "{site}: the named session has a goal and a fresh session would drop it; retry when that session is free, or start without --resume/--continue"
+        )),
+        Err(e) => Err(format!(
+            "{site}: cannot prove that the named session has no goal ({e}); repair the session database or start without --resume/--continue"
+        )),
+    }
+}
+
+/// F7: only "no such session" proves there is no goal to drop; any other load error does not.
+fn missing_session_proof(e: &chela_context::StoreError) -> Result<bool, String> {
+    match e {
+        chela_context::StoreError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        other => Err(other.to_string()),
+    }
+}
+
+fn open_fresh_session_store(path: &Path, model: &str, cwd: &str) -> Option<SessionStore> {
+    SessionStore::open_or_create(path, model, cwd)
+        .map(Some)
+        .unwrap_or_else(|error| {
+            eprintln!("[chela] WARNING: session persistence unavailable: {error}");
+            None
+        })
+}
+
+/// Pick the session store (F0-F4). Returns `(store, resumed)`; `--resume` wins over `--continue`.
+/// SESSION-SELECT-PROOF: the store selects, claims or proves-and-replaces in ONE transaction;
+/// `proactive` also requires that the replaced session has no proactive budget row.
+fn select_session_store(
+    persist: bool,
+    resume: bool,
+    continue_latest: bool,
+    path: &Path,
+    model: &str,
+    cwd: &str,
+    proactive: bool,
+) -> Result<(Option<SessionStore>, bool), String> {
+    if !persist || !(resume || continue_latest) {
+        return Ok((
+            persist
+                .then(|| open_fresh_session_store(path, model, cwd))
+                .flatten(),
+            false,
+        ));
+    }
+    let site = if resume { "--resume" } else { "--continue" };
+    match SessionStore::select_for_resume(path, cwd, model, proactive) {
+        Ok(Selected::Resumed(store)) => Ok((Some(store), true)),
+        Ok(Selected::Fresh(store)) => {
+            eprintln!("[chela] WARNING: no resumable session available (none found, or the latest is in use by another live chela process and holds no goal) — starting fresh");
+            Ok((Some(store), false))
+        }
+        Ok(Selected::Refused(reason)) => Err(format!("{site}: {reason}")),
+        Err(error) => Err(format!(
+            "{site}: session selection failed: cannot prove that no goal or proactive budget would be dropped ({error}); repair the session database or start without --resume/--continue"
+        )),
+    }
+}
+
+/// Emit a terminal `error` event, then a `turn_end`, and return the code.
+///
+/// Both are emitted so a consumer keying on `turn_end` still sees the turn close — an error
+/// that ends the stream without one is indistinguishable from a crash.
+/// GOAL-LOAD-FAILCLOSED host side: a runtime whose stored goal could not be loaded is never
+/// served (no turn, no REPL, no session loop) — the process exits `PolicyBlock` with the reason.
+fn refuse_unloaded_goal(
+    emitter: &StreamEmitter,
+    goal_load_error: Option<&str>,
+) -> Result<(), ExitCode> {
+    match goal_load_error {
+        None => Ok(()),
+        Some(e) => Err(fail(
+            emitter,
+            ExitCode::PolicyBlock,
+            "goal-load-failed",
+            &format!(
+                "the stored session goal could not be loaded ({e}); \
+                 repair the session database or start a new session"
+            ),
+        )),
+    }
+}
+
 /// Report a credit refusal without ending the interactive session.
 fn report_interactive_billing_error(
     emitter: &StreamEmitter,
@@ -8090,6 +9477,12 @@ mod tests {
         );
     }
 
+    impl super::Cli {
+        fn parse(args: &[String]) -> Result<Self, String> {
+            Self::parse_with_arm(args, &mut None, |_, _| Ok(()))
+        }
+    }
+
     // chela#1178 T4: the one stderr line a refused mode prints (pinned on every host).
     #[test]
     fn the_unsupported_mode_line_names_the_mode_and_the_issue() {
@@ -8221,6 +9614,7 @@ mod tests {
                     &no_hooks,
                     PolicyContext::default(),
                     Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+                    None,
                 )
             });
             assert!(bridge.is_some(), "agent/ always gets a bridge");
@@ -8251,6 +9645,7 @@ mod tests {
             &no_hooks,
             PolicyContext::default(),
             Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            None,
         );
         let (marker, input) = agent_bridge_touch(&root);
         let result = bridge.call_tool("bash", &input);
@@ -8284,6 +9679,7 @@ mod tests {
             &no_hooks,
             PolicyContext::default(),
             Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            None,
         );
         let (marker, input) = agent_bridge_touch(&root);
         let result = bridge.call_tool("bash", &input);
@@ -8292,6 +9688,90 @@ mod tests {
             "{result:?}"
         );
         assert!(!marker.exists(), "a policy-denied call never runs");
+    }
+
+    fn bash_requires_approval() -> chela_policy::TierPolicy {
+        chela_policy::TierPolicy::new(
+            [("bash".to_string(), chela_policy::ToolTier::RequireApproval)].into(),
+            chela_policy::ToolTier::AutoAllow,
+        )
+    }
+
+    /// chela#999 PR-5 (deviation 1): the propose layer sits outside the hooks, so an
+    /// unattended call a PreToolUse hook denies stores no proposal; one it passes does.
+    #[test]
+    fn unattended_hook_deny_stores_no_proposal() {
+        use super::{HookEngine, HookPolicyEngine, HooksSection, PolicyEngine};
+        let root = agent_bridge_scratch("pr5-hook");
+        let store =
+            chela_context::SessionStore::open_or_create(&root.join("s.db"), "m", "/tmp/pr5-hook")
+                .expect("store");
+        let u = super::proposals::Unattended::always_unattended();
+        assert!(u.attach(Some(&store)));
+        let input = serde_json::json!({"command": "ls"});
+        for (hook, rows) in [("exit 2", 0), ("exit 0", 1)] {
+            let hooks = HookEngine::new(HooksSection {
+                pre_tool_use: vec![agent_bridge_hook(hook.to_string())],
+                ..HooksSection::default()
+            });
+            let policy = super::propose_wrap(
+                Some(&u),
+                Box::new(HookPolicyEngine::new(
+                    Box::new(bash_requires_approval()),
+                    hooks,
+                )),
+            );
+            let decision = policy.check("bash", &input, None);
+            assert!(
+                matches!(decision, chela_policy::PolicyDecision::Deny { .. }),
+                "{decision:?}"
+            );
+            let stored = store
+                .proposal_book()
+                .expect("book")
+                .list()
+                .expect("list")
+                .len();
+            assert_eq!(stored, rows, "{hook}: {decision:?}");
+        }
+    }
+
+    /// chela#999 PR-5: the agent/ bridge is wrapped too: an unattended approval-needing
+    /// call is stored as a proposal and never runs.
+    #[test]
+    fn unattended_agent_bridge_proposes_and_never_runs() {
+        use super::{Arc, ChelaToolExecutor, HookEngine, HooksSection, PolicyContext};
+        use chela_kernel::BridgeToolHandler as _;
+        let root = agent_bridge_scratch("pr5-bridge");
+        let store =
+            chela_context::SessionStore::open_or_create(&root.join("s.db"), "m", "/tmp/pr5-bridge")
+                .expect("store");
+        let u = super::proposals::Unattended::always_unattended();
+        assert!(u.attach(Some(&store)));
+        let mut bridge = super::build_agent_bridge(
+            ChelaToolExecutor::new(),
+            Box::new(bash_requires_approval()),
+            &HookEngine::new(HooksSection::default()),
+            PolicyContext::default(),
+            Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            Some(&u),
+        );
+        let (marker, input) = agent_bridge_touch(&root);
+        let result = bridge.call_tool("bash", &input);
+        assert!(
+            format!("{result:?}").contains("proposed, not executed (proposal #1)"),
+            "{result:?}"
+        );
+        assert!(!marker.exists(), "a proposal never runs");
+        assert_eq!(
+            store
+                .proposal_book()
+                .expect("book")
+                .list()
+                .expect("list")
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -8314,6 +9794,50 @@ mod tests {
             super::select_agent_bridge(None, false, ChelaToolExecutor::new, make);
         assert!(bridge.is_none(), "a non-agent model never gets a bridge");
         assert!(guard.is_none());
+    }
+
+    fn spawn_tier_case(profile: Option<&str>, tool: &str, tiers: chela_policy::TierPolicy) {
+        let enabled = [tool.to_owned()].into_iter().collect();
+        assert_eq!(
+            super::spawn_approval_tools(
+                &enabled,
+                &super::policy_base_chain(profile, tiers, Box::new(super::AllowAllPolicy), None)
+            ),
+            enabled
+        );
+    }
+
+    #[test]
+    fn t_a2_default_tier_counts() {
+        spawn_tier_case(
+            None,
+            "read_file",
+            chela_policy::TierPolicy::new(
+                Default::default(),
+                chela_policy::ToolTier::RequireApproval,
+            ),
+        );
+    }
+
+    #[test]
+    fn t_a2_bash_alias_counts() {
+        spawn_tier_case(
+            None,
+            "monitor_start",
+            chela_policy::TierPolicy::new(
+                [("bash".into(), chela_policy::ToolTier::RequireApproval)].into(),
+                chela_policy::ToolTier::AutoAllow,
+            ),
+        );
+    }
+
+    #[test]
+    fn t_a2_profile_tier_counts() {
+        spawn_tier_case(
+            Some("review"),
+            "bash",
+            chela_policy::TierPolicy::new(Default::default(), chela_policy::ToolTier::AutoAllow),
+        );
     }
 
     #[test]
@@ -8750,6 +10274,7 @@ mod tests {
             &engine,
             PolicyContext::default(),
             Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            None,
         );
         let (marker, input) = agent_bridge_touch(&root);
         let result = bridge.call_tool("bash", &input);
@@ -8777,6 +10302,7 @@ mod tests {
             &engine,
             PolicyContext::default(),
             Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            None,
         );
         let (marker, input) = agent_bridge_touch(&root);
         let result = bridge.call_tool("bash", &input);
@@ -9040,12 +10566,15 @@ mod tests {
     use super::select_retry_task;
     use super::{
         build_policy_context, classify_line, exit_code_for_completed_turn,
-        exit_outcome_for_turn_error, known_credential_paths, path_might_hold_credentials,
-        resolve_format, resolve_policy_choice, run_turn_catching_panic, status_for,
-        stop_reason_for, today, truncate_prompt, validate_result_path, Cli, CommonOptions,
-        LineAction, OneShotOptions, OutputFormat, PolicyChoice, TurnEnd, PROMPT_LOG_LIMIT,
+        exit_outcome_for_turn_error, handle_goal_command, known_credential_paths,
+        path_might_hold_credentials, resolve_format, resolve_policy_choice,
+        run_turn_catching_panic, status_for, stop_reason_for, today, truncate_prompt,
+        validate_result_path, Cli, CommonOptions, LineAction, OneShotOptions, OutputFormat,
+        PolicyChoice, TurnEnd, PROMPT_LOG_LIMIT,
     };
     use super::{call_cost_usd, UsageLedger};
+    use super::{fresh_allowed, missing_session_proof, select_session_store};
+    use chela_context::SessionStore;
     use chela_kernel::{RuntimeError, TaskOutcome, TaskState, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
 
@@ -9121,6 +10650,484 @@ mod tests {
         chela_kernel::TurnObserver::on_provider_warning(&mut composite, "dropped delta");
         assert_eq!(*a.lock().unwrap(), ["dropped delta"]);
         assert_eq!(*b.lock().unwrap(), ["dropped delta"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t35_cli_replay_event_order_runs() {
+        spawn_replay(false, false, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t35_cli_replay_event_order_denied() {
+        spawn_replay(true, false, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t35_cli_replay_runs_while_unattended() {
+        spawn_replay(false, true, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t35_cli_replay_without_grant_reproposes() {
+        spawn_replay(false, true, true);
+    }
+
+    #[cfg(unix)]
+    fn spawn_replay(deny: bool, always_unattended: bool, different_input: bool) {
+        use chela_kernel::{ApiClient, ApiRequest, RuntimeError, StreamOutcome, ToolExecutor};
+        use chela_policy::{TierPolicy, ToolTier};
+        use chela_tools::budget::ProactiveBudget;
+        use chela_tools::subagent::{SubagentContext, STALL};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        struct NoApi;
+        impl ApiClient for NoApi {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                panic!("proposal must not call the model")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child");
+        std::fs::write(&child, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\nif [ \"$1\" = --result ]; then printf '{\"summary\":\"replayed\"}' > \"$2\"; fi\nshift\ndone\n").unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store =
+            chela_context::SessionStore::open_or_create(&dir.path().join("s.db"), "m", "/tmp")
+                .unwrap();
+        let unattended = if always_unattended {
+            super::proposals::Unattended::always_unattended()
+        } else {
+            super::proposals::Unattended::after_idle(60)
+        };
+        assert!(unattended.attach(Some(&store)));
+        let recorder = Arc::new(EventRecorder::new());
+        let emitter =
+            chela_transport::StreamEmitter::new(Box::new(WriteInto(recorder.clone())), "test");
+        let budget = Arc::new(ProactiveBudget::new(Default::default()));
+        let spawn_context = || SubagentContext {
+            chela_bin: child.clone(),
+            parent_model: "m".into(),
+            parent_agent_id: "p".into(),
+            enabled: ["read_file".into(), "bash".into(), "agent".into()].into(),
+            passthrough: vec![],
+            registry: Default::default(),
+            stall: STALL,
+            caller_timeout_floor: STALL,
+            logs_dir: Some(dir.path().into()),
+            cancel: None,
+            on_note: Some(super::subagent_event_sink(emitter.clone(), None)),
+            background: Arc::default(),
+            budget: Some(budget.clone()),
+            approval_tools: ["bash".into()].into(),
+            attendance: Some(unattended.spawn_attendance()),
+        };
+        let mut tool = chela_tools::ChelaToolExecutor::new().with_subagents(spawn_context());
+        let input = r#"{"subagent_type":"fork","description":"d","prompt":"p"}"#;
+        if !always_unattended {
+            unattended.expire_attendance();
+        }
+        let out = tool.execute_call("unattended", "agent", input).unwrap();
+        let rows = store.proposal_book().unwrap().list().unwrap();
+        assert_eq!(rows.len(), 1);
+        let id = rows[0].id;
+        assert_eq!(out, format!("proposed, not executed (proposal #{id})"));
+        assert_eq!(budget.spent().spawns, 0);
+        let invalid = tool.execute_call("invalid", "agent", "{");
+        assert!(invalid.is_err());
+        assert_eq!(budget.spent().spawns, 0);
+        let tier = if deny {
+            ToolTier::Forbidden
+        } else {
+            ToolTier::RequireApproval
+        };
+        let policy = unattended.wrap(Box::new(TierPolicy::new(
+            [("agent".into(), tier)].into(),
+            ToolTier::AutoAllow,
+        )));
+        let observer = super::StreamObserver {
+            emitter: emitter.clone(),
+            context_gauge: Arc::default(),
+            usage: Default::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+            partial: None,
+            wire_emitted: false,
+        };
+        let mut rt = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            tool,
+            policy,
+            vec![],
+        )
+        .with_observer(Box::new(observer));
+        let mut command = |line: &str| {
+            let arg = super::proposals::proposals_arg(line).unwrap();
+            super::proposals::command(
+                arg,
+                &unattended,
+                |id, name, input| {
+                    if different_input {
+                        // Dispatch directly so the independent policy pass cannot mask
+                        // SpawnReplay's rejection of a different payload for the same ID.
+                        let mut changed: serde_json::Value = serde_json::from_str(input).unwrap();
+                        changed["prompt"] = serde_json::json!("different prompt");
+                        let output = Arc::new(spawn_context())
+                            .dispatch(&format!("proposal-{id}"), &changed.to_string())
+                            .unwrap();
+                        chela_kernel::ApprovedOutcome::Ran { ok: true, output }
+                    } else {
+                        super::proposals::Unattended::replay(&mut rt, id, name, input)
+                    }
+                },
+                str::to_string,
+            )
+        };
+        command(&format!("/proposals show {id}"));
+        let out = command(&format!("/proposals approve {id}"));
+        assert!(rt.session().messages.is_empty());
+        let rows = store.proposal_book().unwrap().list().unwrap();
+        if different_input {
+            assert_eq!(rows.len(), 2, "{out}");
+            assert_eq!(rows[0].id, id);
+            assert_eq!(rows[0].status, "refused");
+            assert_eq!(rows[1].status, "open");
+            let mut expected: serde_json::Value = serde_json::from_str(&rows[0].input).unwrap();
+            expected["prompt"] = serde_json::json!("different prompt");
+            assert_eq!(rows[1].input, expected.to_string());
+            assert_eq!(budget.spent().spawns, 0);
+            assert_eq!(
+                recorder.types(),
+                ["spawn_decision", "spawn_decision", "spawn_decision"]
+            );
+            let replay = recorder.events().last().unwrap();
+            assert_eq!(replay["attempt_id"], format!("proposal-{id}"));
+            assert_eq!(replay["downgraded_to"], "proposal");
+            return;
+        }
+        assert_eq!(rows.len(), 1, "replay must not create another proposal");
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].status, if deny { "refused" } else { "executed" });
+        assert_eq!(budget.spent().spawns, if deny { 0 } else { 1 });
+        let events: Vec<_> = recorder.events().collect();
+        assert_eq!(events[0]["type"], "spawn_decision");
+        assert_eq!(events[0]["downgraded_to"], "proposal");
+        assert_eq!(events[0]["attempt_id"], "unattended");
+        assert_eq!(events[0]["source"], "model");
+        assert_eq!(events[0]["chosen"], "fork");
+        assert_eq!(events[0]["reason"], "unattended");
+        assert_eq!(events[1]["type"], "spawn_decision");
+        assert_eq!(events[1]["downgraded_to"], "refused");
+        assert_eq!(events[1]["attempt_id"], "invalid");
+        assert_eq!(events[1]["reason"], "invalid_input");
+        assert_eq!(events[2]["type"], "policy_evaluated");
+        if deny {
+            assert!(out.contains("refused"));
+            assert_eq!(
+                recorder.types(),
+                [
+                    "spawn_decision",
+                    "spawn_decision",
+                    "policy_evaluated",
+                    "policy_block"
+                ]
+            );
+        } else {
+            assert!(
+                out.contains("executed") && out.contains("replayed"),
+                "{out}"
+            );
+            assert_eq!(
+                recorder.types(),
+                [
+                    "spawn_decision",
+                    "spawn_decision",
+                    "policy_evaluated",
+                    "spawn_decision",
+                    "budget_charge",
+                    "subagent_start",
+                    "subagent_end"
+                ]
+            );
+            assert_eq!(events[3]["attempt_id"], format!("proposal-{id}"));
+            assert_eq!(events[3]["source"], "model");
+            assert_eq!(events[3]["downgraded_to"], "subagent");
+            assert_eq!(events[3]["reason"], "fork_unavailable");
+            assert_eq!(events[4]["call_id"], events[3]["attempt_id"]);
+            assert_eq!(events[5]["call_id"], events[3]["attempt_id"]);
+            assert_eq!(events[6]["call_id"], events[3]["attempt_id"]);
+        }
+    }
+
+    /// chela#999 b2: a runner wired to an event recorder, with a child that always succeeds.
+    #[cfg(unix)]
+    fn fanout_runner(
+        dir: &std::path::Path,
+        max_spawns: u32,
+        attendance: Option<chela_tools::subagent::SpawnAttendance>,
+    ) -> (
+        chela_tools::subagent::SubagentContext,
+        std::sync::Arc<EventRecorder>,
+        chela_transport::StreamEmitter,
+        std::sync::Arc<chela_tools::budget::ProactiveBudget>,
+    ) {
+        use chela_tools::budget::{Limits, ProactiveBudget};
+        use chela_tools::subagent::{Background, SubagentContext, STALL};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        let child = dir.join("child");
+        std::fs::write(&child, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\nif [ \"$1\" = --result ]; then printf '{\"summary\":\"done\"}' > \"$2\"; fi\nshift\ndone\n").unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let recorder = Arc::new(EventRecorder::new());
+        let emitter =
+            chela_transport::StreamEmitter::new(Box::new(WriteInto(recorder.clone())), "test");
+        let budget = Arc::new(ProactiveBudget::new(Limits {
+            max_spawns,
+            ..Limits::default()
+        }));
+        let ctx = SubagentContext {
+            chela_bin: child,
+            parent_model: "m".into(),
+            parent_agent_id: "p".into(),
+            enabled: ["read_file".into(), "bash".into(), "agent".into()].into(),
+            passthrough: vec![],
+            registry: Default::default(),
+            stall: STALL,
+            caller_timeout_floor: STALL,
+            logs_dir: Some(dir.into()),
+            cancel: None,
+            on_note: Some(super::subagent_event_sink(emitter.clone(), None)),
+            // Three run at once, so items 3 and 4 are queued and gated at their start.
+            background: Arc::new(Background::with_limits(3, 8)),
+            budget: Some(budget.clone()),
+            approval_tools: ["bash".into()].into(),
+            attendance,
+        };
+        (ctx, recorder, emitter, budget)
+    }
+
+    #[cfg(unix)]
+    const FAN5: &str = r#"{"subagent_type":"fork","description":"d","prompt":"p","items":["a","b","c","d","e"],"run_in_background":true}"#;
+
+    /// T-ORDER-FANOUT: per `<call_id>#<i>`, one spawn_decision before its charge and start;
+    /// a refused item (active or queued) has neither.
+    #[cfg(unix)]
+    #[test]
+    fn t_order_fanout_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, recorder, _, budget) = fanout_runner(dir.path(), 3, None);
+        let ctx = std::sync::Arc::new(ctx);
+        ctx.dispatch("fan", FAN5).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !ctx.background.has_done() && std::time::Instant::now() < deadline {
+            ctx.background.wait(std::time::Duration::from_millis(200));
+        }
+        let notices = ctx.background.take();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with(
+                "Fan-out round fan (fork) finished: spawned=5 ok=3 failed=0 refused=2"
+            ),
+            "{notices:?}"
+        );
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        for i in 0..5 {
+            let id = format!("fan#{i}");
+            let at = |ty: &str, key: &str| -> Vec<usize> {
+                (0..events.len())
+                    .filter(|&n| events[n]["type"] == ty && events[n][key] == id.as_str())
+                    .collect()
+            };
+            let decision = at("spawn_decision", "attempt_id");
+            assert_eq!(decision.len(), 1, "{id}: {events:?}");
+            let (charge, start) = (
+                at("budget_charge", "call_id"),
+                at("subagent_start", "call_id"),
+            );
+            if i < 3 {
+                assert_eq!((charge.len(), start.len()), (1, 1), "{id}: {events:?}");
+                assert!(
+                    decision[0] < charge[0] && charge[0] < start[0],
+                    "{id}: {events:?}"
+                );
+            } else {
+                assert!(charge.is_empty() && start.is_empty(), "{id}: {events:?}");
+                assert_eq!(events[decision[0]]["downgraded_to"], "refused");
+                assert_eq!(events[decision[0]]["reason"], "budget");
+            }
+        }
+        assert_eq!(budget.spent().spawns, 3);
+    }
+
+    /// T-OUTERBATCH (B9): outer `agent` = RequireApproval while unattended stores the whole
+    /// batch as one canonical row; nothing reaches the spawn gate; approve is refused.
+    #[cfg(unix)]
+    #[test]
+    fn t_fanout_outer_policy_whole_batch() {
+        check_fanout_outer_policy(true);
+    }
+
+    /// T-OUTERBATCH (B10): without an explicit background flag, replay fails validation.
+    #[cfg(unix)]
+    #[test]
+    fn t_fanout_outer_policy_whole_batch_omitted_flag() {
+        check_fanout_outer_policy(false);
+    }
+
+    #[cfg(unix)]
+    fn check_fanout_outer_policy(background: bool) {
+        use chela_kernel::{ApiClient, ApiRequest, AssistantEvent, RuntimeError, StreamOutcome};
+        use chela_policy::{TierPolicy, ToolTier};
+        struct Script(Vec<Vec<AssistantEvent>>);
+        impl ApiClient for Script {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if self.0.is_empty() {
+                    return Err(RuntimeError::new("script exhausted"));
+                }
+                Ok(StreamOutcome {
+                    events: self.0.remove(0),
+                    provider_finished: true,
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            chela_context::SessionStore::open_or_create(&dir.path().join("s.db"), "m", "/tmp")
+                .unwrap();
+        let unattended = super::proposals::Unattended::always_unattended();
+        assert!(unattended.attach(Some(&store)));
+        let (ctx, recorder, emitter, budget) =
+            fanout_runner(dir.path(), 5, Some(unattended.spawn_attendance()));
+        let policy = unattended.wrap(Box::new(TierPolicy::new(
+            [("agent".into(), ToolTier::RequireApproval)].into(),
+            ToolTier::AutoAllow,
+        )));
+        let mut batch = FAN5.replace(r#","d","e""#, "");
+        if !background {
+            batch = batch.replace(",\"run_in_background\":true", "");
+        }
+        let script = Script(vec![
+            vec![
+                AssistantEvent::ToolUse {
+                    id: "batch".into(),
+                    name: "agent".into(),
+                    input: batch,
+                },
+                AssistantEvent::MessageStop,
+            ],
+            vec![
+                AssistantEvent::TextDelta("noted".into()),
+                AssistantEvent::MessageStop,
+            ],
+        ]);
+        let mut rt = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            script,
+            chela_tools::ChelaToolExecutor::new().with_subagents(ctx),
+            policy,
+            vec![],
+        )
+        .with_observer(Box::new(super::StreamObserver {
+            emitter,
+            context_gauge: std::sync::Arc::default(),
+            usage: Default::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+            partial: None,
+            wire_emitted: false,
+        }));
+        rt.run_turn("fan out").unwrap();
+        let rows = store.proposal_book().unwrap().list().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row: serde_json::Value = serde_json::from_str(&rows[0].input).unwrap();
+        assert_eq!(row.to_string(), rows[0].input, "canonical");
+        assert_eq!(row["items"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            row.get("run_in_background"),
+            background.then_some(&serde_json::Value::Bool(true))
+        );
+        let launched = |types: Vec<String>| {
+            types
+                .iter()
+                .any(|t| t == "subagent_start" || t == "budget_charge")
+        };
+        assert!(!recorder.types().iter().any(|t| t == "spawn_decision"));
+        assert!(!launched(recorder.types()), "{:?}", recorder.types());
+        assert_eq!(budget.spent().spawns, 0);
+        let id = rows[0].id;
+        let mut command = |line: &str| {
+            super::proposals::command(
+                super::proposals::proposals_arg(line).unwrap(),
+                &unattended,
+                |id, name, input| super::proposals::Unattended::replay(&mut rt, id, name, input),
+                str::to_string,
+            )
+        };
+        command(&format!("/proposals show {id}"));
+        let out = command(&format!("/proposals approve {id}"));
+        let rows = store.proposal_book().unwrap().list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].input, row.to_string());
+        let decisions: Vec<_> = recorder
+            .events()
+            .filter(|event| event["type"] == "spawn_decision")
+            .collect();
+        if background {
+            assert!(out.contains("proposal.background"), "{out}");
+            assert_eq!(rows[0].status, "refused");
+            assert!(decisions.is_empty(), "{decisions:?}");
+        } else {
+            assert!(
+                out.contains("items requires run_in_background: true"),
+                "{out}"
+            );
+            assert_eq!(rows[0].status, "failed");
+            assert_eq!(decisions.len(), 1, "{decisions:?}");
+            assert_eq!(decisions[0]["reason"], "invalid_input");
+        }
+        assert!(!launched(recorder.types()), "{:?}", recorder.types());
+        assert_eq!(budget.spent().spawns, 0);
+    }
+
+    fn prompt_sections() -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        chela_kernel::load_system_prompt(dir.path(), "2026-11-30", "linux", "", "m", false).unwrap()
+    }
+
+    /// T37: with the `agent` tool off the system prompt is unchanged, byte for byte.
+    #[test]
+    fn t37_prompt_agent_off_identical() {
+        let base = prompt_sections();
+        let off = super::with_spawn_policy(base.clone(), false);
+        assert_eq!(off.concat().as_bytes(), base.concat().as_bytes());
+        assert_eq!(off, base);
+        assert!(!off.iter().any(|s| s == chela_kernel::SPAWN_POLICY));
+    }
+
+    #[test]
+    fn t37_prompt_without_boundary_stays_unchanged() {
+        let sections = vec!["static instructions".into(), "dynamic content".into()];
+        assert_eq!(super::with_spawn_policy(sections.clone(), true), sections);
+    }
+
+    /// T37: with it on, the table sits right before the boundary and nothing after moved.
+    #[test]
+    fn t37_prompt_agent_on_table_before_boundary() {
+        let base = prompt_sections();
+        let at = base
+            .iter()
+            .position(|s| s == chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+            .unwrap();
+        let on = super::with_spawn_policy(base.clone(), true);
+        assert_eq!(on[..at], base[..at]);
+        assert_eq!(on[at], chela_kernel::SPAWN_POLICY);
+        assert_eq!(on[at + 1..], base[at..]);
+        assert!(chela_kernel::SPAWN_POLICY.starts_with("# Spawn decision policy"));
+        assert!(chela_kernel::SPAWN_POLICY.ends_with(
+            "The harness may narrow your choice (fork→subagent, →proposal, →refused); a refusal names its reason."
+        ));
     }
 
     struct ClosedSink(std::io::ErrorKind);
@@ -10418,10 +12425,18 @@ mod tests {
         let prod = SRC.split("#[cfg(test)]").next().expect("test mod exists");
         let bytes = prod.as_bytes();
         let mut sites = 0usize;
-        let needle = "run_turn_catching_panic(";
+        let legacy = "run_turn_catching_panic(";
+        let proactive = "let turn_result = std::panic::catch_unwind(";
         let mut cursor = 0usize;
-        while let Some(rel) = prod[cursor..].find(needle) {
-            let start = cursor + rel;
+        while let Some((start, needle)) = [legacy, proactive]
+            .into_iter()
+            .filter_map(|needle| {
+                prod[cursor..]
+                    .find(needle)
+                    .map(|rel| (cursor + rel, needle))
+            })
+            .min_by_key(|(start, _)| *start)
+        {
             let line_start = prod[..start].rfind('\n').map_or(0, |i| i + 1);
             let line = &prod[line_start..start];
             if line.trim_start().starts_with("fn ") || line.trim_start().starts_with("///") {
@@ -10451,7 +12466,112 @@ mod tests {
             sites += 1;
             cursor = call_end + 1;
         }
-        assert_eq!(sites, 4, "expected the 4 production wrapper call sites");
+        assert_eq!(
+            sites, 5,
+            "expected four legacy sites and one proactive site"
+        );
+    }
+
+    /// A6.32 boundary 4 (M2): every runtime/renderer/MCP-guard drop in the proactive one-shot
+    /// sits inside the teardown argument of a finish call, so none runs before Claim.
+    #[test]
+    fn one_shot_drops_run_inside_the_guarded_teardown() {
+        const SRC: &str = include_str!("main.rs");
+        let start = SRC
+            .find("\nfn run_one_shot_with_lifetime(")
+            .expect("fn exists");
+        let body = &SRC[start..start + SRC[start..].find("\n}\n").expect("fn end")];
+        let calls: Vec<(usize, usize)> = ["finish_one_shot(", "life.finish("]
+            .iter()
+            .flat_map(|needle| body.match_indices(needle).map(|(at, n)| at + n.len() - 1))
+            .map(|open| {
+                let close = matching_delimiter(body.as_bytes(), open, b'(', b')').unwrap();
+                (open, close)
+            })
+            .collect();
+        let drops: Vec<usize> = body.match_indices("drop(").map(|(at, _)| at).collect();
+        assert_eq!(drops.len(), 9, "three teardowns of three drops each");
+        for at in drops {
+            assert!(
+                calls.iter().any(|&(open, close)| open < at && at < close),
+                "drop outside a finish teardown: {}",
+                &body[at..at + 40]
+            );
+        }
+    }
+
+    /// A6.34 boundary 2: `main` enters the one panic boundary before parse, so no path in
+    /// `main` holds an armed lifetime outside it. Arming, parsing and every dispatch arm run
+    /// in `run_cli`, which only the boundary's body calls; no second boundary is nested.
+    #[test]
+    fn main_owns_the_one_shot_panic_boundary() {
+        const SRC: &str = include_str!("main.rs");
+        let prod = &SRC[..SRC
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("tests module")];
+        let fn_body = |name: &str| {
+            let start = prod.find(name).expect("fn exists");
+            &prod[start..start + prod[start..].find("\n}\n").expect("fn end")]
+        };
+        // chela#999 sync: main 1.49.1 split `main` into a wrapper (`run_main`, then the final
+        // warning flush) and `run_main`, which now holds the boundary.
+        assert!(fn_body("\nfn main() -> ProcessExitCode {").contains("run_main()"));
+        let main = fn_body("\nfn run_main() -> ProcessExitCode {");
+        let call = main
+            .find("lifetime::Lifetime::panic_boundary(")
+            .expect("main calls the boundary");
+        let open = call + main[call..].find('(').unwrap();
+        let close = matching_delimiter(main.as_bytes(), open, b'(', b')').unwrap();
+        let (inside, outside) = (&main[open..close], [&main[..call], &main[close..]].concat());
+        assert!(inside.contains("|| run_cli(&args, &recovery)"));
+        for needle in ["life", "recovery.", "parse_with_arm", "Cli::"] {
+            assert!(
+                !outside.contains(needle),
+                "`{needle}` outside main's boundary"
+            );
+        }
+        assert_eq!(prod.matches("panic_boundary(").count(), 1, "one boundary");
+        let run_cli = fn_body("\nfn run_cli(");
+        for (needle, uses) in [
+            ("run_cli(", 2),
+            ("parse_with_arm(", 2),
+            ("Lifetime::arm(", 1),
+        ] {
+            assert_eq!(prod.matches(needle).count(), uses, "{needle}");
+            assert!(
+                run_cli.contains(needle) || inside.contains(needle),
+                "{needle}"
+            );
+        }
+        assert!(!run_cli.contains("catch_unwind") && !main.contains("catch_unwind"));
+    }
+
+    /// A6.32 boundary 5 (M1): a proactive tokio-runtime failure is a startup failure. It
+    /// records no delivery failure (no DELIVERY_FAILED latch), returns Internal, which
+    /// publishes INTERNAL, and leaves its cause as the detail.
+    #[test]
+    fn proactive_mcp_runtime_failure_is_internal_with_detail() {
+        use std::sync::{atomic::Ordering::Relaxed, Arc};
+        struct Recorder(std::sync::atomic::AtomicUsize);
+        impl chela_transport::FailureRecorder for Recorder {
+            fn record(&self, _: chela_transport::DeliveryFailure) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+        let recorder = Arc::new(Recorder(Default::default()));
+        let events = Arc::new(EventRecorder::new());
+        let emitter =
+            chela_transport::StreamEmitter::new(Box::new(WriteInto(events.clone())), "test")
+                .with_strict_delivery(recorder.clone())
+                .unwrap();
+        let error = std::io::Error::other("no worker threads");
+        let code = super::mcp_runtime_or_fail(true, &emitter, Err(error)).unwrap_err();
+        assert_eq!(code, ExitCode::Internal);
+        assert_eq!(super::terminal_for_exit(code), super::Terminal::INTERNAL);
+        assert_eq!(recorder.0.load(Relaxed), 0);
+        let error = events.events().find(|e| e["type"] == "error").unwrap();
+        assert_eq!(error["code"], "mcp_runtime_failed");
+        assert_eq!(error["message"], "no worker threads");
     }
 
     fn matching_delimiter(src: &[u8], open: usize, left: u8, right: u8) -> Option<usize> {
@@ -10532,7 +12652,9 @@ mod tests {
             if t.starts_with("fn run_turn_catching_panic") || t.starts_with("///") {
                 continue; // definition + doc comments, not call sites
             }
-            if line.contains("run_turn_catching_panic(") {
+            if line.contains("run_turn_catching_panic(")
+                || line.contains("let turn_result = std::panic::catch_unwind(")
+            {
                 wrapped += 1;
             }
             if line.contains(".run_turn") {
@@ -11028,6 +13150,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -11067,6 +13190,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -11107,6 +13231,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -11214,6 +13339,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -11416,6 +13542,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
 
@@ -11443,6 +13570,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -11831,6 +13959,11 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                approval_parent_tools: None,
+                proactive: false,
+                proactive_limits: chela_tools::budget::Limits::default(),
+                proactive_raise_limits: false,
+                unattended_idle_min: None,
                 include_partial_messages: false,
             })
         );
@@ -11868,6 +14001,11 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                approval_parent_tools: None,
+                proactive: false,
+                proactive_limits: chela_tools::budget::Limits::default(),
+                proactive_raise_limits: false,
+                unattended_idle_min: None,
                 include_partial_messages: false,
             })
         );
@@ -11918,6 +14056,11 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                approval_parent_tools: None,
+                proactive: false,
+                proactive_limits: chela_tools::budget::Limits::default(),
+                proactive_raise_limits: false,
+                unattended_idle_min: None,
                 include_partial_messages: false,
             })
         );
@@ -12133,6 +14276,131 @@ truncated-stream gap"
         assert!(!super::is_retryable_outcome(TaskOutcome::PolicyDenied));
     }
 
+    /// chela#999 PR-4 (G16, AC7): `goal_status` is offered with `wake_after`, only when
+    /// --proactive allowed them.
+    #[test]
+    fn goal_status_tool_only_with_proactive() {
+        let mut tools = Vec::new();
+        crate::push_wake_tool(&mut tools, &std::collections::BTreeSet::new());
+        assert!(tools.is_empty());
+        let allowed =
+            std::collections::BTreeSet::from(["wake_after".to_string(), "goal_status".to_string()]);
+        crate::push_wake_tool(&mut tools, &allowed);
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["wake_after", "goal_status"]);
+        // the allow-list build_runtime_with_emitter extends
+        assert!(crate::proactive_tool_names(false).is_empty());
+        assert_eq!(
+            crate::proactive_tool_names(true),
+            ["wake_after".to_string(), "goal_status".to_string()]
+        );
+    }
+
+    /// chela#999 PR-1 T-OFF: without --proactive there is no `wake_after`
+    /// tool and `/proactive status` is an ordinary prompt; the flag is plain
+    /// --interactive only.
+    #[test]
+    fn proactive_is_off_by_default() {
+        let mut tools = Vec::new();
+        crate::push_wake_tool(&mut tools, &std::collections::BTreeSet::new());
+        assert!(tools.is_empty());
+        crate::push_wake_tool(
+            &mut tools,
+            &std::collections::BTreeSet::from(["wake_after".to_string()]),
+        );
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "wake_after");
+        assert_eq!(
+            classify_line("/proactive status"),
+            LineAction::Send("/proactive status".to_string())
+        );
+        assert_eq!(crate::proactive_arg("/proactive status"), Some("status"));
+        assert_eq!(crate::proactive_arg("/proactive"), Some(""));
+        assert_eq!(crate::proactive_arg("/proactivex"), None);
+        assert_eq!(crate::proactive_arg("/proactive off\nmore"), None);
+        let parsed = Cli::parse(&args(&["--interactive", "--proactive"]));
+        assert!(matches!(&parsed, Ok(Cli::Interactive(o)) if o.proactive));
+        let parsed = Cli::parse(&args(&["--interactive"]));
+        assert!(matches!(&parsed, Ok(Cli::Interactive(o)) if !o.proactive));
+        assert!(matches!(
+            Cli::parse(&args(&["--proactive", "-p", "x"])),
+            Err(message) if message.contains("requires --proactive-max-wall")
+        ));
+        for argv in [
+            &[
+                "--interactive",
+                "--proactive",
+                "--input-format",
+                "stream-json",
+            ][..],
+            &[
+                "--supervise",
+                "--proactive",
+                "-p",
+                "x",
+                "--result",
+                "/tmp/r",
+            ][..],
+        ] {
+            let parsed = Cli::parse(&args(argv));
+            assert!(
+                matches!(&parsed, Err(m) if m.contains("--proactive needs plain --interactive")),
+                "{argv:?}"
+            );
+        }
+    }
+
+    /// chela#999 PR-2 T-BAD: the five limit flags, their values and their precondition.
+    #[test]
+    fn proactive_limit_flags_parse_and_reject_bad_values() {
+        let parsed = Cli::parse(&args(&[
+            "--interactive",
+            "--proactive",
+            "--proactive-max-wakes",
+            "2",
+            "--proactive-max-spawns",
+            "0",
+            "--proactive-max-forks",
+            "3",
+            "--proactive-max-usd",
+            "0.5",
+            "--proactive-max-tokens",
+            "1000",
+        ]));
+        let Ok(Cli::Interactive(o)) = &parsed else {
+            panic!("{parsed:?}")
+        };
+        let l = &o.proactive_limits;
+        assert_eq!((l.max_wakes, l.max_spawns, l.max_forks), (2, 0, 3));
+        assert_eq!((l.max_usd, l.max_tokens), (Some(0.5), Some(1000)));
+        let parsed = Cli::parse(&args(&["--interactive", "--proactive"]));
+        assert!(
+            matches!(&parsed, Ok(Cli::Interactive(o)) if o.proactive_limits.max_wakes == 50
+                && o.proactive_limits.max_spawns == 20 && o.proactive_limits.max_forks == 20
+                && o.proactive_limits.max_usd.is_none() && o.proactive_limits.max_tokens.is_none())
+        );
+        let parsed = Cli::parse(&args(&["--interactive", "--proactive-max-wakes", "2"]));
+        assert!(
+            matches!(&parsed, Err(m) if m.contains("--proactive-max-* needs --proactive")),
+            "{parsed:?}"
+        );
+        for (flag, bad) in [
+            ("--proactive-max-wakes", "-1"),
+            ("--proactive-max-spawns", "x"),
+            ("--proactive-max-forks", "1.5"),
+            ("--proactive-max-usd", "-0.1"),
+            ("--proactive-max-usd", "NaN"),
+            ("--proactive-max-usd", "inf"),
+            ("--proactive-max-tokens", "-5"),
+        ] {
+            let parsed = Cli::parse(&args(&["--interactive", "--proactive", flag, bad]));
+            assert!(
+                matches!(&parsed, Err(m) if m.contains(flag)),
+                "{flag} {bad}: {parsed:?}"
+            );
+        }
+    }
+
     #[test]
     fn classify_line_skips_empty_and_whitespace() {
         assert_eq!(classify_line(""), LineAction::Skip);
@@ -12222,6 +14490,422 @@ truncated-stream gap"
         assert_eq!(
             classify_line("/modelfoo"),
             LineAction::Send("/modelfoo".to_string())
+        );
+    }
+
+    // chela#888 P3a (B12)
+    #[test]
+    fn classify_line_goal() {
+        assert_eq!(classify_line("/goal"), LineAction::Goal(None));
+        assert_eq!(classify_line("/goal\n"), LineAction::Goal(None));
+        assert_eq!(classify_line("/goal  "), LineAction::Goal(None));
+        assert_eq!(
+            classify_line("/goal ship it"),
+            LineAction::Goal(Some("ship it".to_string()))
+        );
+        assert_eq!(
+            classify_line("/goal clear"),
+            LineAction::Goal(Some("clear".to_string()))
+        );
+        for near_miss in ["/goals", "/goalx", "x /goal", "/goal\u{a0}x", "/goal-set"] {
+            assert_eq!(
+                classify_line(near_miss),
+                LineAction::Send(near_miss.to_string()),
+                "{near_miss:?} must reach the model"
+            );
+        }
+        assert_eq!(
+            classify_line("/goal a\nb"),
+            LineAction::Send("/goal a\nb".to_string()),
+            "a multi-line paste is a prompt, never a command"
+        );
+    }
+
+    // chela#888 P3a: show / set / clear / error lines of the `/goal` handler.
+    #[test]
+    fn handle_goal_command_show_set_clear_and_error() {
+        struct NoApi;
+        impl chela_kernel::ApiClient for NoApi {
+            fn stream(
+                &mut self,
+                _request: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, chela_kernel::RuntimeError> {
+                unreachable!("/goal never calls the model")
+            }
+        }
+        let mut runtime = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            chela_kernel::StaticToolExecutor::new(),
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        assert_eq!(
+            handle_goal_command(None, &mut runtime),
+            "[chela] goal: none set"
+        );
+        assert_eq!(
+            handle_goal_command(Some("clear"), &mut runtime),
+            "[chela] goal: none set"
+        );
+        assert_eq!(
+            handle_goal_command(Some("ship it"), &mut runtime),
+            "[chela] goal set (not persisted)"
+        );
+        assert_eq!(
+            handle_goal_command(None, &mut runtime),
+            "[chela] goal: ship it"
+        );
+        let too_long = "x".repeat(chela_kernel::conversation::MAX_GOAL_CHARS + 1);
+        let line = handle_goal_command(Some(&too_long), &mut runtime);
+        assert!(
+            line.starts_with("[chela] /goal: goal is 2001 characters"),
+            "{line}"
+        );
+        assert_eq!(
+            runtime.goal(),
+            Some("ship it"),
+            "a rejected set changes nothing"
+        );
+        assert_eq!(
+            handle_goal_command(Some("clear"), &mut runtime),
+            "[chela] goal cleared"
+        );
+        assert_eq!(runtime.goal(), None);
+    }
+
+    // chela#888 P3a (B8, AC7): a write that cannot persist is reported and changes nothing.
+    #[test]
+    fn goal_write_failure_is_reported_and_changes_neither_memory_nor_row() {
+        struct NoApi;
+        impl chela_kernel::ApiClient for NoApi {
+            fn stream(
+                &mut self,
+                _request: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, chela_kernel::RuntimeError> {
+                unreachable!()
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("chela-goal-wfail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.db");
+        let store =
+            chela_context::SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-wfail")
+                .unwrap();
+        let session_id = store.session_id().to_string();
+        let mut runtime = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            chela_kernel::StaticToolExecutor::new(),
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_session_store(store);
+        assert_eq!(
+            handle_goal_command(Some("old"), &mut runtime),
+            "[chela] goal set"
+        );
+        // another process takes the session over
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other
+            .execute(
+                "UPDATE sessions SET owner_token='stolen' WHERE id=?1",
+                [&session_id],
+            )
+            .unwrap();
+        let line = handle_goal_command(Some("new"), &mut runtime);
+        assert!(line.starts_with("[chela] /goal: goal not saved"), "{line}");
+        let line = handle_goal_command(Some("clear"), &mut runtime);
+        assert!(
+            line.starts_with("[chela] /goal: goal not cleared"),
+            "{line}"
+        );
+        assert_eq!(runtime.goal(), Some("old"), "memory unchanged");
+        let row: String = other
+            .query_row(
+                "SELECT goal FROM goals WHERE session_id=?1",
+                [&session_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(row, "old", "row unchanged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // chela#888 P3a review R1: an unreadable stored goal is reported and never overwritten;
+    // control characters are refused; a multi-line goal cannot forge a `[chela]` line.
+    const SC: &str = "/tmp/chela-select-cwd";
+
+    /// A sessions.db path in a unique dir; `bad` makes its parent a regular file (opens fail).
+    fn db(tag: &str, bad: bool) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("chela-sel-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("f"), b"x").unwrap();
+        d.join(if bad { "f/s.db" } else { "s.db" })
+    }
+    fn sel(p: &std::path::Path, resume: bool) -> Result<(bool, bool), String> {
+        select_session_store(true, resume, !resume, p, "m", SC, false)
+            .map(|(s, r)| (s.is_some(), r))
+    }
+    fn sel_p(p: &std::path::Path) -> Result<(bool, bool), String> {
+        select_session_store(true, true, false, p, "m", SC, true).map(|(s, r)| (s.is_some(), r))
+    }
+    fn proactive_row(p: &std::path::Path, id: &str, closed: Option<&str>) {
+        rusqlite::Connection::open(p)
+            .unwrap()
+            .execute(
+                "INSERT INTO proactive_state (session_id, wakes, spawns, forks, usd, tokens, cost_unknown, usd_unknown, tokens_unknown, closed, max_wakes, max_spawns, max_forks, updated_at) VALUES (?1,0,0,0,0,0,0,0,0,?2,1,1,1,'2030-01-01T00:00:00Z')",
+                rusqlite::params![id, closed],
+            )
+            .unwrap();
+    }
+    fn live(p: &std::path::Path, goal: bool) -> SessionStore {
+        let mut s = SessionStore::open_or_create(p, "m", SC).unwrap();
+        if goal {
+            s.set_goal("keep me", "operator").unwrap();
+        }
+        s
+    }
+    fn drop_table(p: &std::path::Path, t: &str) {
+        rusqlite::Connection::open(p)
+            .unwrap()
+            .execute(&format!("DROP TABLE {t}"), [])
+            .unwrap();
+    }
+
+    // SESSION-SELECT-FAILCLOSED: the verdict arms, then one test per fresh-fallback site.
+    #[test]
+    fn fresh_allowed_verdict_arms() {
+        assert!(fresh_allowed("s", Ok(false)).is_ok());
+        assert!(fresh_allowed("s", Ok(true))
+            .unwrap_err()
+            .contains("has a goal"));
+        assert!(fresh_allowed("s", Err("boom".into()))
+            .unwrap_err()
+            .contains("boom"));
+    }
+    #[test]
+    fn select_plain_start_is_fresh() {
+        let p = db("plain", false);
+        assert!(select_session_store(true, false, false, &p, "m", SC, false)
+            .unwrap()
+            .0
+            .is_some());
+        assert!(select_session_store(false, true, false, &p, "m", SC, false)
+            .unwrap()
+            .0
+            .is_none());
+    }
+    #[test]
+    fn select_resume_without_session_is_fresh() {
+        assert_eq!(sel(&db("r0", false), true), Ok((true, false)));
+    }
+    #[test]
+    fn select_resume_refuses_live_owned_goal() {
+        let p = db("r1", false);
+        let _l = live(&p, true);
+        assert!(sel(&p, true).unwrap_err().contains("has a goal"));
+    }
+    #[test]
+    fn select_resume_allows_live_owned_without_goal() {
+        let p = db("r2", false);
+        let _l = live(&p, false);
+        assert_eq!(sel(&p, true), Ok((true, false)));
+    }
+    #[test]
+    fn select_resume_refuses_store_error() {
+        assert!(sel(&db("r3", true), true)
+            .unwrap_err()
+            .contains("cannot prove"));
+    }
+    #[test]
+    fn select_continue_without_session_is_fresh() {
+        assert_eq!(sel(&db("c0", false), false), Ok((true, false)));
+    }
+    #[test]
+    fn select_continue_refuses_live_owned_goal() {
+        let p = db("c1", false);
+        let _l = live(&p, true);
+        assert!(sel(&p, false).unwrap_err().starts_with("--continue"));
+    }
+    #[test]
+    fn select_continue_refuses_store_error() {
+        assert!(sel(&db("c3", true), false)
+            .unwrap_err()
+            .contains("cannot prove"));
+    }
+    // B7/B8: under --proactive a live-owned row with a proactive_state row (open or closed)
+    // refuses; without --proactive the same row falls back fresh.
+    #[test]
+    fn select_proactive_resume_refuses_live_owned_proactive_row() {
+        for closed in [None, Some("done")] {
+            let p = db("p7", false);
+            let l = live(&p, false);
+            proactive_row(&p, l.session_id(), closed);
+            let e = sel_p(&p).unwrap_err();
+            assert!(e.starts_with("--resume") && e.contains("proactive"), "{e}");
+            assert_eq!(sel(&p, true), Ok((true, false)), "B8: no --proactive");
+        }
+    }
+    // B9: the load-error site asks the claimed store's own guard.
+    #[test]
+    fn load_error_site_guard_checks_goal_and_proactive() {
+        let p = db("f5", false);
+        let mut s = live(&p, false);
+        assert_eq!(s.fresh_guard(true).unwrap(), None);
+        proactive_row(&p, s.session_id(), None);
+        assert!(s.fresh_guard(true).unwrap().is_some());
+        assert_eq!(s.fresh_guard(false).unwrap(), None);
+        s.set_goal("keep me", "operator").unwrap();
+        assert!(s.fresh_guard(false).unwrap().is_some());
+        drop_table(&p, "goals");
+        assert!(s.fresh_guard(false).is_err());
+    }
+    #[test]
+    fn fresh_at_chain_depth_needs_no_goal() {
+        assert!(fresh_allowed("depth", Ok(false)).is_ok());
+        assert!(fresh_allowed("depth", Ok(true)).is_err());
+    }
+    #[test]
+    fn continue_id_not_found_is_fresh_other_errors_refuse() {
+        let p = db("f7", false);
+        let s = live(&p, false);
+        assert_eq!(
+            missing_session_proof(&s.load_for_continue("x").unwrap_err()),
+            Ok(false)
+        );
+        drop_table(&p, "sessions");
+        assert!(missing_session_proof(&s.load_for_continue("x").unwrap_err()).is_err());
+    }
+    #[test]
+    fn continue_id_without_store_refuses() {
+        assert!(fresh_allowed("--continue <id>", Err("no session store".into())).is_err());
+    }
+
+    #[test]
+    fn goal_load_failure_is_reported_and_blocks_overwrite() {
+        struct NoApi;
+        impl chela_kernel::ApiClient for NoApi {
+            fn stream(
+                &mut self,
+                _request: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, chela_kernel::RuntimeError> {
+                unreachable!()
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("chela-goal-lfail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.db");
+        let store =
+            chela_context::SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-lfail")
+                .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DROP TABLE goals", [])
+            .unwrap();
+        let mut runtime = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            chela_kernel::StaticToolExecutor::new(),
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_session_store(store);
+        assert!(runtime.goal_load_error().is_some());
+        let shown = handle_goal_command(None, &mut runtime);
+        assert!(
+            shown.starts_with("[chela] goal: could not be loaded"),
+            "{shown}"
+        );
+        for arg in [Some("new"), Some("clear")] {
+            let line = handle_goal_command(arg, &mut runtime);
+            assert!(line.contains("not overwriting"), "{line}");
+        }
+        assert_eq!(runtime.goal(), None);
+        // GOAL-LOAD-FAILCLOSED (T3/T4/T7/T8): no turn runs (NoApi would panic), the host maps
+        // the refusal to a policy block.
+        let err = runtime.run_turn("go").unwrap_err();
+        assert_eq!(err.policy_id(), Some("goal-load-failed"));
+        assert!(err.to_string().contains("could not be loaded"), "{err}");
+        let err = runtime.run_turn_with_skill("go", "skill").unwrap_err();
+        assert_eq!(err.policy_id(), Some("goal-load-failed"));
+        assert_eq!(exit_outcome_for_turn_error(&err).0, ExitCode::PolicyBlock);
+        // T5: the read tool never says "no goal" while the load error is set.
+        let (text, is_err) = runtime.handle_goal_tool("get_goal", "{}");
+        assert!(is_err && text.contains("could not be loaded"), "{text}");
+        assert!(!text.contains("No session goal is set"), "{text}");
+        // T6: every writer refuses and the stored state is untouched.
+        let (text, is_err) = runtime.handle_goal_tool("set_goal", r#"{"goal":"x"}"#);
+        assert!(is_err && text.contains("not overwriting"), "{text}");
+        assert!(runtime
+            .set_goal("x", "operator")
+            .unwrap_err()
+            .contains("not overwriting"));
+        assert!(runtime
+            .clear_goal()
+            .unwrap_err()
+            .contains("not overwriting"));
+        assert!(runtime
+            .adopt_goal("x")
+            .unwrap_err()
+            .contains("not overwriting"));
+        assert_eq!(runtime.goal(), None);
+        // B3: `compact_manual` is the third entry point that could reach a provider
+        // (run_turn, run_turn_with_skill, compact_manual): refused, NoApi never called.
+        let report = runtime
+            .compact_manual(None)
+            .expect("goal-load refusal report");
+        assert!(
+            matches!(
+                &report.pre_compact_outcome,
+                chela_hooks::PreCompactOutcome::Blocked { reason } if reason.contains("could not be loaded")
+            ),
+            "{:?}",
+            report.pre_compact_outcome
+        );
+        assert!(!report.rewrote_session);
+        assert_eq!(report.tokens_before, report.tokens_after);
+        // B5: the host refuses to serve the runtime at its single build site.
+        let emitter = chela_transport::StreamEmitter::log_only(None, "test");
+        assert_eq!(
+            super::refuse_unloaded_goal(&emitter, runtime.goal_load_error()),
+            Err(ExitCode::PolicyBlock)
+        );
+        assert_eq!(super::refuse_unloaded_goal(&emitter, None), Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goal_rejects_control_chars_and_indents_multiline_display() {
+        struct NoApi;
+        impl chela_kernel::ApiClient for NoApi {
+            fn stream(
+                &mut self,
+                _request: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, chela_kernel::RuntimeError> {
+                unreachable!()
+            }
+        }
+        let mut runtime = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            chela_kernel::StaticToolExecutor::new(),
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        for bad in ["a\u{1b}[31mb", "a\u{202e}b", "a\u{7}b", "a\u{0}b"] {
+            let line = handle_goal_command(Some(bad), &mut runtime);
+            assert!(line.contains("control or invisible"), "{bad:?}: {line}");
+        }
+        assert_eq!(runtime.goal(), None);
+        assert_eq!(
+            handle_goal_command(Some("line one\n[chela] forged"), &mut runtime),
+            "[chela] goal set (not persisted)"
+        );
+        assert_eq!(
+            handle_goal_command(None, &mut runtime),
+            "[chela] goal: line one\n    [chela] forged"
         );
     }
 
@@ -12905,6 +15589,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -12939,6 +15624,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -12971,6 +15657,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                approval_parent_tools: None,
             })
         );
     }
@@ -13033,6 +15720,11 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                approval_parent_tools: None,
+                proactive: false,
+                proactive_limits: chela_tools::budget::Limits::default(),
+                proactive_raise_limits: false,
+                unattended_idle_min: None,
                 include_partial_messages: false,
             })
         );
@@ -14209,5 +16901,659 @@ truncated-stream gap"
         assert_eq!(selected.len(), 1);
         assert!(selected.contains_key("real"));
         assert!(!selected.contains_key("bogus"));
+    }
+
+    fn pr3_store(name: &str) -> (std::path::PathBuf, chela_context::store::SessionStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "chela-pr3-{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("sessions.db");
+        let store =
+            chela_context::store::SessionStore::open_or_create(&path, "m", "/tmp/chela-pr3")
+                .expect("store");
+        (path, store)
+    }
+
+    fn pr3_budget() -> chela_tools::budget::ProactiveBudget {
+        chela_tools::budget::ProactiveBudget::new(chela_tools::budget::Limits {
+            max_wakes: 5,
+            ..chela_tools::budget::Limits::default()
+        })
+    }
+
+    fn pr3_row(
+        store: &chela_context::store::SessionStore,
+    ) -> Option<chela_context::store::StoredProactive> {
+        store
+            .proactive_ledger()
+            .expect("ledger")
+            .load()
+            .expect("load")
+    }
+
+    /// T-RES-OFF (B5): a session that never attaches a budget leaves the stored row alone.
+    #[test]
+    fn proactive_budget_off_session_leaves_the_row_alone() {
+        let (_p, store) = pr3_store("off");
+        let first = pr3_budget();
+        first.attach_ledger(store.proactive_ledger().expect("l"), false);
+        first.charge(chela_tools::budget::Kind::Wake).expect("wake");
+        let before = pr3_row(&store);
+        assert!(before.is_some());
+        // A later non-proactive resume builds no budget and calls no ledger method.
+        assert_eq!(pr3_row(&store), before);
+    }
+
+    /// T-NOSTORE (B13): a budget never attached to a ledger stays memory-only and open.
+    #[test]
+    fn proactive_budget_without_a_store_is_not_persisted() {
+        let b = pr3_budget();
+        assert!(b.exhausted().is_none());
+        assert!(b.charge(chela_tools::budget::Kind::Wake).is_ok());
+    }
+
+    /// T22 (B6): `/retry` selects a task and injects a prompt; it charges nothing and writes no row.
+    #[test]
+    fn proactive_budget_retry_selection_changes_no_counter() {
+        let (_p, store) = pr3_store("retry");
+        let b = pr3_budget();
+        b.attach_ledger(store.proactive_ledger().expect("l"), false);
+        b.charge(chela_tools::budget::Kind::Wake).expect("wake");
+        let (spent, row) = (b.spent(), pr3_row(&store));
+        let mut real = husk(1);
+        real.task_state = Some(saved_state("one"));
+        assert!(select_retry_task(&[real]).is_some());
+        assert_eq!((b.spent(), pr3_row(&store)), (spent, row));
+    }
+
+    /// T-WFAIL (B10): a failed write refuses the charge, leaves the counter and closes once.
+    #[test]
+    fn proactive_budget_failed_write_refuses_and_closes() {
+        let (path, store) = pr3_store("wfail");
+        let b = pr3_budget();
+        b.attach_ledger(store.proactive_ledger().expect("l"), false);
+        b.charge(chela_tools::budget::Kind::Wake).expect("wake");
+        rusqlite::Connection::open(&path)
+            .expect("open")
+            .execute_batch("DROP TABLE proactive_state;")
+            .expect("drop");
+        let refused = b
+            .charge(chela_tools::budget::Kind::Wake)
+            .expect_err("write fails");
+        assert!(
+            refused.reason.starts_with("proactive state write failed"),
+            "{refused:?}"
+        );
+        assert!(refused.first);
+        assert_eq!(b.spent().wakes, 1, "counter unchanged");
+        let again = b
+            .charge(chela_tools::budget::Kind::Spawn)
+            .expect_err("closed");
+        assert!(!again.first);
+    }
+
+    fn pr3_deny_writes(path: &std::path::Path, update_only: bool) {
+        let mut sql = "CREATE TRIGGER deny_u BEFORE UPDATE ON proactive_state \
+                       BEGIN SELECT RAISE(ABORT,'denied'); END;"
+            .to_string();
+        if !update_only {
+            sql.push_str(
+                "CREATE TRIGGER deny_i BEFORE INSERT ON proactive_state \
+                 BEGIN SELECT RAISE(ABORT,'denied'); END;",
+            );
+        }
+        rusqlite::Connection::open(path)
+            .expect("open")
+            .execute_batch(&sql)
+            .expect("triggers");
+    }
+
+    /// T-R1a (B-a): persistence on and no store closes the budget.
+    #[test]
+    fn proactive_budget_persist_on_without_store_is_closed() {
+        let b = pr3_budget();
+        let r = super::attach_proactive_ledger(&b, None, true, false).expect("restore");
+        assert_eq!(
+            r.problem.as_deref(),
+            Some("proactive state unavailable: session store could not be opened")
+        );
+        assert!(b.charge(chela_tools::budget::Kind::Wake).is_err());
+        assert!(b.exhausted().is_some());
+    }
+
+    /// T-R1b (B-b): persistence off and no store stays memory-only.
+    #[test]
+    fn proactive_budget_persist_off_without_store_is_memory_only() {
+        let b = pr3_budget();
+        assert!(super::attach_proactive_ledger(&b, None, false, false).is_none());
+        assert!(b.charge(chela_tools::budget::Kind::Wake).is_ok());
+    }
+
+    /// T-R1c (B-c): a ledger that cannot be opened closes the budget.
+    #[test]
+    fn proactive_budget_ledger_open_error_closes() {
+        let b = pr3_budget();
+        let r = super::attach_proactive_ledger(&b, Some(Err("x".to_string())), true, false)
+            .expect("restore");
+        assert_eq!(r.problem.as_deref(), Some("proactive state unavailable: x"));
+        assert!(b.charge(chela_tools::budget::Kind::Wake).is_err());
+    }
+
+    /// T-R2 (B-d): a failed add_cost write is reported once and shows in status.
+    #[test]
+    fn proactive_budget_add_cost_write_failure_is_reported() {
+        let (path, store) = pr3_store("r2");
+        let b = pr3_budget();
+        b.attach_ledger(store.proactive_ledger().expect("l"), false);
+        b.charge(chela_tools::budget::Kind::Wake).expect("wake");
+        pr3_deny_writes(&path, false);
+        b.add_cost(Some(0.1), Some(5));
+        assert!(b.status().contains("spend not saved"), "{}", b.status());
+        assert!(b.note_unsaved().is_some());
+        assert!(b.note_unsaved().is_none());
+        assert_eq!(b.spent().tokens, 5);
+    }
+
+    /// T-R3 (B-e): a failed reopen reports no raise and closes the budget.
+    #[test]
+    fn proactive_budget_failed_reopen_reports_no_raise() {
+        let (path, store) = pr3_store("r3");
+        let first = chela_tools::budget::ProactiveBudget::new(chela_tools::budget::Limits {
+            max_wakes: 1,
+            ..chela_tools::budget::Limits::default()
+        });
+        first.attach_ledger(store.proactive_ledger().expect("l"), false);
+        first.charge(chela_tools::budget::Kind::Wake).expect("wake");
+        assert!(first.charge(chela_tools::budget::Kind::Wake).is_err());
+        pr3_deny_writes(&path, true);
+        let b = pr3_budget();
+        let r = b.attach_ledger(store.proactive_ledger().expect("l"), true);
+        assert!(r.raised.is_none(), "{r:?}");
+        assert!(r.problem.is_some());
+        assert!(b.exhausted().is_some());
+        assert!(b.status().contains("spend not saved"), "{}", b.status());
+    }
+
+    /// T-R4 (B-f): a failed close save is recorded and reported.
+    #[test]
+    fn proactive_budget_close_save_failure_is_reported() {
+        let (path, store) = pr3_store("r4");
+        let b = pr3_budget();
+        b.attach_ledger(store.proactive_ledger().expect("l"), false);
+        pr3_deny_writes(&path, false);
+        b.close("stop");
+        assert!(b.note_unsaved().is_some());
+        assert!(b.status().contains("spend not saved"), "{}", b.status());
+    }
+
+    /// B8: an unreadable row starts the budget closed and overwrites nothing.
+    #[test]
+    fn proactive_budget_corrupt_row_starts_closed() {
+        let (path, store) = pr3_store("corrupt");
+        let first = pr3_budget();
+        first.attach_ledger(store.proactive_ledger().expect("l"), false);
+        first.charge(chela_tools::budget::Kind::Wake).expect("wake");
+        rusqlite::Connection::open(&path)
+            .expect("open")
+            .execute("UPDATE proactive_state SET usd=-1", [])
+            .expect("corrupt");
+        let again = pr3_budget();
+        let restore = again.attach_ledger(store.proactive_ledger().expect("l"), false);
+        assert!(restore.problem.is_some());
+        assert_eq!(
+            again.exhausted().as_deref(),
+            Some("stored proactive state unreadable")
+        );
+        let raw: i64 = rusqlite::Connection::open(&path)
+            .expect("open")
+            .query_row("SELECT wakes FROM proactive_state", [], |r| r.get(0))
+            .expect("row");
+        assert_eq!(raw, 1, "nothing overwritten");
+    }
+
+    /// chela#999 PR-5 T-flags: `--unattended` needs `--proactive`, `--idle-min` needs
+    /// `--unattended` and is 1..=1440; the default idle limit is 10 minutes.
+    #[test]
+    fn unattended_flags_are_validated() {
+        let err = |a: &[&str], needle: &str| {
+            let parsed = Cli::parse(&args(a));
+            assert!(
+                matches!(&parsed, Err(m) if m.contains(needle)),
+                "{a:?}: {parsed:?}"
+            );
+        };
+        err(
+            &["--interactive", "--unattended"],
+            "--unattended needs --proactive",
+        );
+        err(
+            &["--interactive", "--proactive", "--idle-min", "5"],
+            "--idle-min needs --unattended",
+        );
+        for bad in ["0", "abc", "1441", "2.5"] {
+            err(
+                &[
+                    "--interactive",
+                    "--proactive",
+                    "--unattended",
+                    "--idle-min",
+                    bad,
+                ],
+                "--idle-min must be",
+            );
+        }
+        err(
+            &[
+                "--interactive",
+                "--proactive",
+                "--unattended",
+                "--idle-min",
+                "-1",
+            ],
+            "--idle-min requires a value",
+        );
+        let idle = |a: &[&str]| match Cli::parse(&args(a)) {
+            Ok(Cli::Interactive(o)) => o.unattended_idle_min,
+            other => panic!("{a:?}: {other:?}"),
+        };
+        assert_eq!(idle(&["--interactive", "--proactive"]), None);
+        assert_eq!(
+            idle(&["--interactive", "--proactive", "--unattended"]),
+            Some(10)
+        );
+        assert_eq!(
+            idle(&[
+                "--interactive",
+                "--proactive",
+                "--unattended",
+                "--idle-min",
+                "1440"
+            ]),
+            Some(1440)
+        );
+    }
+
+    /// chela#999 PR-5 AC2: without `--unattended` the chain is the one given, unwrapped.
+    #[test]
+    fn no_unattended_means_no_propose_layer() {
+        use super::{
+            proposals, AllowAllPolicy, HookEngine, HookPolicyEngine, HooksSection, PolicyChain,
+            PolicyEngine,
+        };
+        let chain: Box<dyn PolicyEngine> = Box::new(PolicyChain::new());
+        assert_eq!(super::propose_wrap(None, chain).policy_id(), "chain");
+        let hooks: Box<dyn PolicyEngine> = Box::new(HookPolicyEngine::new(
+            Box::new(AllowAllPolicy),
+            HookEngine::new(HooksSection::default()),
+        ));
+        let u = proposals::Unattended::always_unattended();
+        let wrapped = super::propose_wrap(Some(&u), hooks);
+        let input = serde_json::json!({});
+        assert_eq!(wrapped.policy_id(), "hook-policy", "forwards the inner id");
+        assert!(matches!(
+            wrapped.check("read_file", &input, None),
+            chela_policy::PolicyDecision::Allow
+        ));
+    }
+
+    /// T-FLAG: the raise flag needs `--proactive`; with it the option is set.
+    #[test]
+    fn proactive_budget_raise_flag_needs_proactive() {
+        let parsed = Cli::parse(&args(&["--interactive", "--proactive-raise-limits"]));
+        assert!(
+            matches!(&parsed, Err(m) if m.contains("--proactive-raise-limits needs --proactive")),
+            "{parsed:?}"
+        );
+        let parsed = Cli::parse(&args(&[
+            "--interactive",
+            "--proactive",
+            "--proactive-raise-limits",
+        ]));
+        assert!(
+            matches!(&parsed, Ok(Cli::Interactive(o)) if o.proactive_raise_limits),
+            "{parsed:?}"
+        );
+        let parsed = Cli::parse(&args(&["--interactive", "--proactive"]));
+        assert!(matches!(&parsed, Ok(Cli::Interactive(o)) if !o.proactive_raise_limits));
+    }
+}
+
+/// chela#1202: a spawned child of an attended parent is never looser than the parent.
+/// Invariant: every tool in the parent's approval set is decided in the child on the approval path
+/// (`ApprovalChannel::decide` with a refusing gate), where no override and no tier source applies.
+#[cfg(test)]
+mod t1202_tests {
+    use super::*;
+    use chela_kernel::approval::{ApprovalChannel, RefuseGate};
+    use chela_policy::{ConfigOverrides, OverrideEntry, PolicyDecision, ToolTier};
+    use std::collections::{BTreeSet, HashMap};
+
+    fn parse_cli(args: &[String]) -> Result<Cli, String> {
+        Cli::parse_with_arm(args, &mut None, |_, _| Ok(()))
+    }
+
+    const TIER: &str = "tier.approval-required";
+
+    fn set(tools: &[&str]) -> BTreeSet<String> {
+        tools.iter().map(|t| (*t).to_string()).collect()
+    }
+
+    fn overrides(policy_id: &str) -> ConfigOverrides {
+        ConfigOverrides::new(vec![OverrideEntry {
+            policy_id: policy_id.to_string(),
+            reason: "t1202".to_string(),
+            expires: None,
+        }])
+    }
+
+    fn cfg(pairs: &[(&str, ToolTier)], default: ToolTier) -> chela_policy::TierPolicy {
+        let tiers: HashMap<String, ToolTier> =
+            pairs.iter().map(|(k, v)| ((*k).to_string(), *v)).collect();
+        chela_policy::TierPolicy::new(tiers, default)
+    }
+
+    /// The child's engine built by the SAME functions `build_runtime_with_emitter` uses.
+    fn engine(
+        profile: Option<&str>,
+        tier: chela_policy::TierPolicy,
+        forced: &BTreeSet<String>,
+        ov: ConfigOverrides,
+        human: Option<&str>,
+    ) -> Box<dyn PolicyEngine> {
+        let base = policy_base_chain(
+            profile,
+            tier,
+            Box::new(AllowAllPolicy),
+            frozen_approval_tiers(forced),
+        );
+        policy_stack(base, ov, human.map(str::to_string))
+    }
+
+    /// Decided as the child decides it: through a channel with the refusing gate installed.
+    fn child_decide(engine: &dyn PolicyEngine, tool: &str, input: &str) -> PolicyDecision {
+        let channel = ApprovalChannel::default();
+        channel.install(Box::new(RefuseGate));
+        channel
+            .decide(engine, tool, input.to_string(), None, &mut |_| {})
+            .0
+    }
+
+    fn denied_by(d: &PolicyDecision, id: &str) -> bool {
+        matches!(d, PolicyDecision::Deny { policy_id, .. } | PolicyDecision::DenyTerminal { policy_id, .. } if policy_id == id)
+    }
+
+    const LS: &str = r#"{"command":"ls"}"#;
+
+    #[test]
+    fn t1202_env_override_cannot_lift_child_approval() {
+        let e = engine(
+            None,
+            cfg(&[], ToolTier::AutoAllow),
+            &set(&["bash"]),
+            ConfigOverrides::default(),
+            Some(TIER),
+        );
+        assert!(denied_by(&child_decide(e.as_ref(), "bash", LS), TIER));
+        // Control: the same engine on the no-gate `check` path IS lifted, so the test bites.
+        assert_eq!(
+            chela_kernel::evaluate_policy(e.as_ref(), "bash", LS, None),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn t1202_config_override_file_cannot_lift_child_approval() {
+        let e = engine(
+            None,
+            cfg(&[], ToolTier::AutoAllow),
+            &set(&["bash"]),
+            overrides(TIER),
+            None,
+        );
+        assert!(denied_by(&child_decide(e.as_ref(), "bash", LS), TIER));
+        assert_eq!(
+            chela_kernel::evaluate_policy(e.as_ref(), "bash", LS, None),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn t1202_disk_tier_auto_allow_cannot_lift_forced_tier() {
+        let e = engine(
+            None,
+            cfg(&[("bash", ToolTier::AutoAllow)], ToolTier::AutoAllow),
+            &set(&["bash"]),
+            ConfigOverrides::default(),
+            None,
+        );
+        assert!(denied_by(&child_decide(e.as_ref(), "bash", LS), TIER));
+    }
+
+    #[test]
+    fn t1202_profile_tier_cannot_lift_forced_tier() {
+        for profile in ["implement", "review"] {
+            let e = engine(
+                Some(profile),
+                cfg(&[], ToolTier::AutoAllow),
+                &set(&["bash"]),
+                ConfigOverrides::default(),
+                None,
+            );
+            let d = child_decide(e.as_ref(), "bash", LS);
+            assert!(!matches!(d, PolicyDecision::Allow), "{profile}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn t1202_non_command_tool_in_parent_set_is_denied() {
+        let input = r#"{"path":"a.txt","content":"x"}"#;
+        let e = engine(
+            None,
+            cfg(&[], ToolTier::AutoAllow),
+            &set(&["write_file"]),
+            ConfigOverrides::default(),
+            Some(TIER),
+        );
+        assert!(denied_by(
+            &child_decide(e.as_ref(), "write_file", input),
+            TIER
+        ));
+    }
+
+    #[test]
+    fn t1202_tool_outside_parent_set_unchanged() {
+        let e = engine(
+            None,
+            cfg(&[], ToolTier::AutoAllow),
+            &set(&["bash"]),
+            ConfigOverrides::default(),
+            None,
+        );
+        assert_eq!(
+            child_decide(e.as_ref(), "read_file", r#"{"path":"README.md"}"#),
+            PolicyDecision::Allow
+        );
+        let empty = engine(
+            None,
+            cfg(&[], ToolTier::AutoAllow),
+            &set(&[]),
+            ConfigOverrides::default(),
+            None,
+        );
+        assert_eq!(
+            child_decide(empty.as_ref(), "bash", LS),
+            PolicyDecision::Allow,
+            "an empty set forces nothing"
+        );
+    }
+
+    #[test]
+    fn t1202_terminal_deny_stays_terminal_in_child() {
+        let e = engine(
+            None,
+            cfg(&[], ToolTier::AutoAllow),
+            &set(&["bash"]),
+            ConfigOverrides::default(),
+            None,
+        );
+        let d = child_decide(e.as_ref(), "bash", r#"{"command":"git push origin main"}"#);
+        assert!(
+            matches!(
+                d,
+                PolicyDecision::Deny { .. } | PolicyDecision::DenyTerminal { .. }
+            ),
+            "{d:?}"
+        );
+        assert!(
+            !denied_by(&d, TIER),
+            "the git-safety deny wins, it never reaches the gate: {d:?}"
+        );
+    }
+
+    #[test]
+    fn t1202_non_object_input_denied() {
+        let e = engine(
+            None,
+            cfg(&[], ToolTier::AutoAllow),
+            &set(&["bash"]),
+            ConfigOverrides::default(),
+            Some(TIER),
+        );
+        for input in ["[1]", "\"ls\"", "not json"] {
+            let d = child_decide(e.as_ref(), "bash", input);
+            assert!(!matches!(d, PolicyDecision::Allow), "{input}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn t1202_parse_approval_parent_tools() {
+        let parsed = parse_cli(&[
+            "-p".to_string(),
+            "x".to_string(),
+            "--approval-parent-tools".to_string(),
+            "write_file,bash".to_string(),
+        ]);
+        let Ok(Cli::OneShot(o)) = parsed else {
+            panic!("must parse: {parsed:?}")
+        };
+        assert_eq!(o.approval_parent_tools, Some(set(&["bash", "write_file"])));
+        let empty = parse_cli(&[
+            "-p".to_string(),
+            "x".to_string(),
+            "--approval-parent-tools".to_string(),
+            String::new(),
+        ]);
+        assert!(
+            matches!(&empty, Ok(Cli::OneShot(o)) if o.approval_parent_tools == Some(BTreeSet::new())),
+            "{empty:?}"
+        );
+        let none = parse_cli(&["-p".to_string(), "x".to_string()]);
+        assert!(matches!(&none, Ok(Cli::OneShot(o)) if o.approval_parent_tools.is_none()));
+        let both = parse_cli(
+            &[
+                "--interactive",
+                "--input-format",
+                "stream-json",
+                "--approval-channel",
+                "--approval-parent-tools",
+                "bash",
+            ]
+            .map(String::from),
+        );
+        assert!(
+            matches!(&both, Err(m) if m.contains("cannot be combined")),
+            "{both:?}"
+        );
+        let missing = parse_cli(&[
+            "-p".to_string(),
+            "x".to_string(),
+            "--approval-parent-tools".to_string(),
+        ]);
+        assert!(missing.is_err(), "flag without value");
+        for mode in [
+            ["--orchestrate"].as_slice(),
+            &["--supervise"],
+            &["--attach", "/x"],
+        ] {
+            let mut args: Vec<String> = mode.iter().map(|s| s.to_string()).collect();
+            args.extend(["--approval-parent-tools", "bash"].map(String::from));
+            let r = parse_cli(&args);
+            assert!(
+                matches!(&r, Err(m) if m.contains("--approval-parent-tools cannot be combined")),
+                "{mode:?}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn t1202_one_shot_conversion_keeps_parent_tools() {
+        let Ok(Cli::OneShot(o)) =
+            parse_cli(&["-p", "x", "--approval-parent-tools", "bash"].map(String::from))
+        else {
+            panic!("must parse")
+        };
+        let common = one_shot_common(o, OutputFormat::Text, false, false);
+        assert_eq!(common.approval_parent_tools, Some(set(&["bash"])));
+        assert!(!common.approval_channel, "a child is never itself attended");
+    }
+
+    #[test]
+    fn t1202_child_passthrough_carries_set_only_when_attended() {
+        let base = vec!["--policy".to_string(), "headless".to_string()];
+        let tools = set(&["write_file", "bash"]);
+        assert_eq!(
+            child_passthrough(base.clone(), false, &tools),
+            base,
+            "unattended argv is unchanged"
+        );
+        let attended = child_passthrough(base.clone(), true, &tools);
+        assert_eq!(&attended[..2], &base[..]);
+        assert_eq!(
+            &attended[2..],
+            ["--approval-parent-tools", "bash,write_file"]
+        );
+        let none = child_passthrough(Vec::new(), true, &BTreeSet::new());
+        assert_eq!(
+            none,
+            ["--approval-parent-tools", ""],
+            "an empty set is still passed"
+        );
+    }
+
+    #[test]
+    fn t1202_approval_set_sources() {
+        let parent = set(&["write_file"]);
+        assert_eq!(
+            frozen_approval_tiers(&parent).unwrap(),
+            HashMap::from([("write_file".into(), ToolTier::RequireApproval)]),
+            "the parent set is frozen"
+        );
+        assert!(frozen_approval_tiers(&set(&[])).is_none());
+        assert!(approval_default_for_commands(false, &HashMap::new()).is_none());
+        let k3 = approval_default_for_commands(true, &HashMap::new()).unwrap();
+        assert!(k3.contains_key("bash") && k3.keys().all(|t| chela_policy::is_command_tool(t)));
+    }
+
+    #[test]
+    fn t1202_nested_child_set_is_superset() {
+        let s = set(&["bash", "write_file"]);
+        let enabled: BTreeSet<String> =
+            ["bash", "write_file", "read_file"].map(String::from).into();
+        // A child built with set S (permissive config and selected policy): its own set ⊇ S.
+        let own = spawn_approval_tools(
+            &enabled,
+            &policy_base_chain(
+                None,
+                cfg(&[], ToolTier::AutoAllow),
+                Box::new(AllowAllPolicy),
+                frozen_approval_tiers(&s),
+            ),
+        );
+        assert!(own.is_superset(&s), "{own:?}");
+        assert!(!own.contains("read_file"));
     }
 }

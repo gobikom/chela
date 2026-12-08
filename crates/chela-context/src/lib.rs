@@ -21,7 +21,8 @@ pub mod usage;
 pub mod worker_result;
 
 pub use git_cmd::{
-    attr_source_supported, hardened_git, hardened_git_diff, hardened_git_unprobed, repo_top_level,
+    attr_source_supported, diff_lines_since, hardened_git, hardened_git_diff,
+    hardened_git_unprobed, head_commit, repo_top_level,
 };
 #[cfg(unix)]
 pub use worker_result::ParentDirGuard;
@@ -43,8 +44,8 @@ pub use session::{
     MessageRole, Session, SessionError, TaskPhase, TaskState, UNASSIGNED_MESSAGE_ID,
 };
 pub use store::{
-    ArchivedTaskRecord, ContinueContext, ResumedState, SearchResult, SessionStore, SessionSummary,
-    StoreError,
+    ArchivedTaskRecord, ContinueContext, GoalRow, ResumedState, SearchResult, Selected,
+    SessionStore, SessionSummary, StoreError,
 };
 pub use tool_cache::{
     cache_policy_for, CachePolicy, CacheStats, ContentWitness, FileFingerprint, HitKind,

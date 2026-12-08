@@ -903,7 +903,9 @@ fn a5_sighup_mid_turn_kills_the_subagent_and_exits() {
     .env("ANTHROPIC_API_KEY", "sk-ant-mock")
     .env("ANTHROPIC_BASE_URL", &url)
     .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
+    // The test observes the event log. Keep event delivery writable: closing a
+    // stream pipe would correctly block the spawn before the signal is sent.
+    .stdout(Stdio::null())
     .stderr(Stdio::null());
     let mut child = cmd.spawn().expect("spawn chela");
     let pid = child.id();
@@ -913,7 +915,6 @@ fn a5_sighup_mid_turn_kills_the_subagent_and_exits() {
         .expect("stdin")
         .write_all(b"review it\n")
         .expect("write prompt");
-    drop(child.stdout.take()); // not read in this test; avoid a full pipe stall
 
     // Wait for the subagent's own log file to appear (named after its pid).
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -1057,7 +1058,9 @@ fn a7_sigterm_mid_turn_kills_the_subagent_and_exits() {
     .env("ANTHROPIC_API_KEY", "sk-ant-mock")
     .env("ANTHROPIC_BASE_URL", &url)
     .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
+    // The test observes the event log. Keep event delivery writable: closing a
+    // stream pipe would correctly block the spawn before the signal is sent.
+    .stdout(Stdio::null())
     .stderr(Stdio::null());
     let mut child = cmd.spawn().expect("spawn chela");
     let pid = child.id();
@@ -1067,7 +1070,6 @@ fn a7_sigterm_mid_turn_kills_the_subagent_and_exits() {
         .expect("stdin")
         .write_all(b"review it\n")
         .expect("write prompt");
-    drop(child.stdout.take()); // not read in this test; avoid a full pipe stall
 
     // Wait for the subagent's own log file to appear (named after its pid).
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -1190,7 +1192,9 @@ fn a8_sigquit_mid_turn_kills_the_subagent_and_exits() {
     .env("ANTHROPIC_API_KEY", "sk-ant-mock")
     .env("ANTHROPIC_BASE_URL", &url)
     .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
+    // The test observes the event log. Keep event delivery writable: closing a
+    // stream pipe would correctly block the spawn before the signal is sent.
+    .stdout(Stdio::null())
     .stderr(Stdio::null());
     let mut child = cmd.spawn().expect("spawn chela");
     let pid = child.id();
@@ -1200,7 +1204,6 @@ fn a8_sigquit_mid_turn_kills_the_subagent_and_exits() {
         .expect("stdin")
         .write_all(b"review it\n")
         .expect("write prompt");
-    drop(child.stdout.take()); // not read in this test; avoid a full pipe stall
 
     // Wait for the subagent's own log file to appear (named after its pid).
     let deadline = Instant::now() + Duration::from_secs(30);

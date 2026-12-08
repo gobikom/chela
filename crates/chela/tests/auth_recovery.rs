@@ -373,8 +373,12 @@ fn assert_one_shot_credits_exhausted(model: &str, provider: &str) {
     // --result refuses a parent others can write to; a umask may leave the sandbox group-writable.
     let result_dir = sandbox.0.join("result");
     std::fs::create_dir_all(&result_dir).unwrap();
-    let private = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700);
-    std::fs::set_permissions(&result_dir, private).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &result_dir,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
     let result_path = result_dir.join("result.json");
     let (url, requests, _) =
         mock_provider_error(0, usize::MAX, "400 Bad Request", CREDITS_EXHAUSTED);

@@ -18,15 +18,16 @@ use chela_context::{
 
 use chela_hooks::{CompactHookPayload, HookEngine, PreCompactOutcome};
 use chela_policy::{
-    PolicyContext, PolicyDecision, PolicyEngine, SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL,
-    UPDATE_TASK_AC_TOOL,
+    PolicyContext, PolicyDecision, PolicyEngine, GET_GOAL_TOOL, GOAL_STATUS_TOOL, SET_GOAL_TOOL,
+    SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL, UPDATE_TASK_AC_TOOL,
 };
 
 use crate::approval::{ApprovalChannel, ApprovalGate, ApprovalRequest};
 use crate::compact::{
     compact_session, is_context_exhausted, CompactTrigger, CompactionConfig, CompactionOutcome,
 };
-use crate::prompt::render_task_state;
+use crate::prompt::{render_goal, render_task_state};
+use crate::wake::{clean_why, parse_goal_state, GoalState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiRequest {
@@ -1086,6 +1087,15 @@ pub enum UserShellOutcome {
     },
     /// The executor could not run it.
     Failed(String),
+}
+
+/// chela#999 PR-5: the result of [`ConversationRuntime::run_approved_tool`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovedOutcome {
+    /// A policy layer other than the tier rule denied it; nothing ran.
+    Refused { policy_id: String, reason: String },
+    /// The executor ran it; `ok` is false when the tool returned an error.
+    Ran { ok: bool, output: String },
 }
 
 /// chela#303: a parsed skill, ready for the runtime to drive.
@@ -2790,6 +2800,25 @@ pub struct ConversationRuntime<C, T> {
     /// `session.task_state` after every mutation so save/load and compaction
     /// use the same value.
     task_state: Option<TaskState>,
+    /// chela#888 P3a: the durable session goal. Persisted in the `goals` table BEFORE this
+    /// copy changes; rendered into every request's tail block (outside compaction).
+    goal: Option<String>,
+    /// chela#999: who set `goal` (`operator`, `model`, `continued`). A non-`model` author is
+    /// protected from a model `set_goal` (non-persisted twin of the store's conditional upsert).
+    goal_set_by: Option<String>,
+    /// chela#888 P3a: set when the stored goal could not be read on resume. While set, set/clear/adopt
+    /// refuse, so an unread goal row is never silently overwritten or lost.
+    goal_load_error: Option<String>,
+    /// chela#999 PR-4: the goal status; `None` while a goal exists means the stored status
+    /// is corrupt (wakes hold). Persisted BEFORE this copy changes, except in
+    /// `end_wake_check`, which sets it even when the write fails (fail closed).
+    goal_state: Option<GoalState>,
+    /// chela#999 PR-4: `goal_status` is offered (a `--proactive` session).
+    goal_check: bool,
+    /// Pre-turn repository baseline for a goal first created during this one-shot.
+    one_shot_goal_base: Option<String>,
+    /// chela#999 PR-4: `Some(answered)` while a wake turn's self-check is open.
+    wake_check: Option<bool>,
     /// chela#347: the delegation this run was launched by, if the first user
     /// input carried a delegation prefix. Drives the exit callback safety
     /// net (AC3) — read by the binary after the turn ends.
@@ -3035,6 +3064,13 @@ where
             observer: Box::new(NoopObserver),
             turn_number: 0,
             task_state,
+            goal: None,
+            goal_set_by: None,
+            goal_load_error: None,
+            goal_state: None,
+            goal_check: false,
+            one_shot_goal_base: None,
+            wake_check: None,
             delegation_info: None,
             current_ping: None,
             current_task_bookmark: None,
@@ -3065,8 +3101,300 @@ where
 
     #[must_use]
     pub fn with_session_store(mut self, store: SessionStore) -> Self {
+        // chela#888 P3a: the single load point of the durable goal (--resume / --continue).
+        match store.load_goal() {
+            Ok(row) => {
+                self.goal_set_by = row.as_ref().map(|r| r.set_by.clone());
+                self.goal_state = row.as_ref().and_then(|r| parse_goal_state(&r.status));
+                self.goal = row.map(|r| r.goal);
+            }
+            Err(e) => {
+                eprintln!(
+                    "[chela] ERROR: goal not loaded: {e} — turns are refused and /goal changes \
+                     are refused in this session"
+                );
+                self.goal_load_error = Some(e.to_string());
+            }
+        }
         self.session_store = Some(store);
         self
+    }
+
+    /// chela#888 P3a: why the stored goal could not be read on resume, if it could not.
+    pub fn goal_load_error(&self) -> Option<&str> {
+        self.goal_load_error.as_deref()
+    }
+
+    fn refuse_if_goal_unloaded(&self) -> Result<(), String> {
+        match &self.goal_load_error {
+            Some(e) => Err(format!(
+                "goal not changed: the stored goal could not be loaded ({e}); not overwriting it"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// chela#888 P3a v2 (GOAL-LOAD-FAILCLOSED): a runtime whose stored goal could not be
+    /// loaded runs no turn — every request would silently drop the goal. Scope: `run_turn` and
+    /// `compact_manual` refuse here; `reset`, `save_task_result` and `archive_and_save` are not
+    /// guarded in the kernel and are unreachable because every host exits at the build site
+    /// (`refuse_unloaded_goal`).
+    fn refuse_turn_if_goal_unloaded(&self) -> Result<(), RuntimeError> {
+        match &self.goal_load_error {
+            Some(e) => Err(RuntimeError::policy_blocked(
+                "goal-load-failed",
+                &format!(
+                    "turn refused: the stored session goal could not be loaded ({e}); repair \
+                     the session database or start a new session"
+                ),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// chela#888 P3a: the durable session goal, if one is set.
+    pub fn goal(&self) -> Option<&str> {
+        self.goal.as_deref()
+    }
+
+    /// chela#888 P3a: set the durable goal. Write-first: the store commits BEFORE memory
+    /// changes, and a failed write leaves the in-memory goal untouched. Returns whether the
+    /// goal was persisted (`false` when this session has no store).
+    pub fn set_goal(&mut self, text: &str, set_by: &str) -> Result<bool, String> {
+        self.refuse_if_goal_unloaded()?;
+        let text = validate_goal(text)?;
+        // GOAL-OPERATOR-AUTHORITY (twin): the store's conditional upsert is authoritative; this
+        // refuses first when memory already knows the goal is not the model's.
+        if set_by == "model" && self.goal_set_by.as_deref().is_some_and(|by| by != "model") {
+            return Err(
+                "goal not saved: the session goal was set by the operator or a parent session; set_goal cannot replace it — ask the operator to change it with /goal"
+                    .to_string(),
+            );
+        }
+        if set_by == "model" && self.goal.is_some() && self.goal_state != Some(GoalState::Active) {
+            return Err(self.goal_closed_error());
+        }
+        let persisted = match self.session_store.as_mut() {
+            Some(store) => {
+                store
+                    .set_goal(&text, set_by)
+                    .map_err(|e| format!("goal not saved: {e}"))?;
+                true
+            }
+            None => false,
+        };
+        self.goal = Some(text);
+        self.goal_set_by = Some(set_by.to_string());
+        self.goal_state = Some(GoalState::Active);
+        Ok(persisted)
+    }
+
+    /// Supply the repository HEAD captured before the first proactive one-shot turn.
+    pub fn set_one_shot_goal_base(&mut self, head: Option<String>) {
+        self.one_shot_goal_base = head;
+    }
+
+    /// chela#999 PR-4: the goal status (`None`: no goal, or a corrupt stored status).
+    pub fn goal_state(&self) -> Option<&GoalState> {
+        self.goal.as_ref().and(self.goal_state.as_ref())
+    }
+
+    /// chela#999 PR-4: offer `goal_status` (a `--proactive` session); without it the tool is
+    /// unknown.
+    pub fn enable_goal_check(&mut self) {
+        self.goal_check = true;
+    }
+
+    /// chela#999 PR-4: a wake turn starts; it must answer `goal_status`.
+    pub fn begin_wake_check(&mut self) {
+        self.wake_check = Some(false);
+    }
+
+    /// chela#999 PR-4 (G7): a wake turn ended with no answer while active → `blocked: no
+    /// goal_status answer`, or `blocked: wake turn failed` when the turn was interrupted or
+    /// errored. `Ok(true)`: blocked and saved; `Ok(false)`: nothing to do; `Err`: blocked in
+    /// memory only, the store write failed (fail closed, the gate reads memory too).
+    pub fn end_wake_check(&mut self, failed: bool) -> Result<bool, String> {
+        if self.wake_check.take() != Some(false) || self.goal_state() != Some(&GoalState::Active) {
+            return Ok(false);
+        }
+        let why = if failed {
+            "wake turn failed"
+        } else {
+            "no goal_status answer"
+        };
+        let blocked = GoalState::Blocked(why.to_string());
+        let saved = self.store_goal_state(&blocked);
+        self.goal_state = Some(blocked);
+        saved.map(|()| true)
+    }
+
+    /// chela#999 PR-4 (G11): an operator line reopens a done / blocked / corrupt goal.
+    /// Returns whether it changed.
+    pub fn reopen_goal(&mut self) -> Result<bool, String> {
+        if self.goal.is_none() || self.goal_state == Some(GoalState::Active) {
+            return Ok(false);
+        }
+        self.store_goal_state(&GoalState::Active)?;
+        self.goal_state = Some(GoalState::Active);
+        Ok(true)
+    }
+
+    /// chela#999 PR-4: record the goal's base commit (store only; no-op without a store).
+    pub fn sync_goal_base(&mut self, sha: &str) -> Result<bool, String> {
+        match self.session_store.as_mut() {
+            Some(store) => store.set_goal_base(sha).map_err(|e| e.to_string()),
+            None => Ok(false),
+        }
+    }
+
+    fn store_goal_state(&mut self, state: &GoalState) -> Result<(), String> {
+        match self.session_store.as_mut() {
+            Some(store) => match store.set_goal_status(&state.as_stored()) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("goal status not saved: the goal row is gone".to_string()),
+                Err(e) => Err(format!("goal status not saved: {e}")),
+            },
+            None => Ok(()),
+        }
+    }
+
+    fn goal_closed_error(&self) -> String {
+        let state = self
+            .goal_state
+            .as_ref()
+            .map_or("corrupt".to_string(), GoalState::as_stored);
+        format!("The goal is already {state}; only the operator can reopen it.")
+    }
+
+    /// chela#999 PR-4: the `goal_status` arm. The first terminal answer wins.
+    fn goal_status_tool(
+        &mut self,
+        object: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<String, String> {
+        if !self.goal_check {
+            return Err(format!("unknown tool: {GOAL_STATUS_TOOL}"));
+        }
+        self.refuse_if_goal_unloaded()?;
+        if self.goal.is_none() {
+            return Err("No session goal is set.".to_string());
+        }
+        if self.goal_state != Some(GoalState::Active) {
+            return Err(self.goal_closed_error());
+        }
+        let why = object.get("why").and_then(serde_json::Value::as_str);
+        let next = match object.get("status").and_then(serde_json::Value::as_str) {
+            Some("continue") => None,
+            Some("done") => Some(GoalState::Done),
+            Some("blocked") => Some(GoalState::Blocked(
+                why.and_then(clean_why)
+                    .ok_or("goal_status blocked needs a non-empty `why`")?,
+            )),
+            _ => return Err("goal_status needs `status`: continue, done or blocked".to_string()),
+        };
+        let reply = match next {
+            Some(state) => {
+                if let (Some(base), Some(store)) =
+                    (&self.one_shot_goal_base, self.session_store.as_mut())
+                {
+                    store.set_goal_base(base).map_err(|e| e.to_string())?;
+                }
+                self.store_goal_state(&state)?;
+                let reply = format!("Goal status: {}.", state.as_stored());
+                self.goal_state = Some(state);
+                reply
+            }
+            None => "Goal status: continue.".to_string(),
+        };
+        if self.wake_check.is_some() {
+            self.wake_check = Some(true);
+        }
+        Ok(reply)
+    }
+
+    /// chela#888 P3a: clear the durable goal (operator only), store first. Returns whether a
+    /// goal existed.
+    pub fn clear_goal(&mut self) -> Result<bool, String> {
+        self.refuse_if_goal_unloaded()?;
+        let deleted = match self.session_store.as_mut() {
+            Some(store) => store
+                .clear_goal()
+                .map_err(|e| format!("goal not cleared: {e}"))?,
+            None => false,
+        };
+        let had = deleted || self.goal.is_some();
+        self.goal = None;
+        self.goal_set_by = None;
+        self.goal_state = None;
+        Ok(had)
+    }
+
+    /// chela#888 P3a: carry a prior session's goal into this (continued) session.
+    pub fn adopt_goal(&mut self, text: &str) -> Result<bool, String> {
+        self.set_goal(text, "continued")
+    }
+
+    /// chela#888 P3a: the request tail block — goal block, then task-state block, joined by a
+    /// blank line; `None` when both are absent (the request is then unchanged).
+    fn request_tail(&self) -> Option<String> {
+        let goal = self.goal.as_deref().map(render_goal);
+        let task = self.task_state.as_ref().map(render_task_state);
+        match (goal, task) {
+            (Some(g), Some(t)) => Some(format!("{g}\n\n{t}")),
+            (g, t) => g.or(t),
+        }
+    }
+
+    /// chela#888 P3a: runtime-intercepted `get_goal` / `set_goal`; chela#999 PR-4: and
+    /// `goal_status`, only after `enable_goal_check`.
+    /// `pub` + hidden only so the host crate's load-failure test can drive the tool arms
+    /// (the kernel has no way to build a failing store).
+    #[doc(hidden)]
+    pub fn handle_goal_tool(&mut self, tool_name: &str, input: &str) -> (String, bool) {
+        let value: serde_json::Value = match serde_json::from_str(input) {
+            Ok(value) => value,
+            Err(error) => return (format!("invalid {tool_name} input JSON: {error}"), true),
+        };
+        let Some(object) = value.as_object() else {
+            return (format!("{tool_name} input must be an object"), true);
+        };
+        match tool_name {
+            GET_GOAL_TOOL => match &self.goal_load_error {
+                Some(e) => (
+                    format!(
+                        "the stored session goal could not be loaded ({e}); it is unknown, \
+                         not unset"
+                    ),
+                    true,
+                ),
+                None => (
+                    self.goal
+                        .clone()
+                        .unwrap_or_else(|| "No session goal is set.".to_string()),
+                    false,
+                ),
+            },
+            SET_GOAL_TOOL => {
+                let Some(goal) = object.get("goal").and_then(serde_json::Value::as_str) else {
+                    return ("set_goal requires a string `goal`".to_string(), true);
+                };
+                match self.set_goal(goal, "model") {
+                    Ok(true) => ("Session goal set.".to_string(), false),
+                    Ok(false) => (
+                        "Session goal set (this session is not persisted, so it will not \
+                         survive a restart)."
+                            .to_string(),
+                        false,
+                    ),
+                    Err(e) => (e, true),
+                }
+            }
+            GOAL_STATUS_TOOL => match self.goal_status_tool(object) {
+                Ok(reply) => (reply, false),
+                Err(e) => (e, true),
+            },
+            _ => (format!("unknown goal tool: {tool_name}"), true),
+        }
     }
 
     /// chela#412: prepend continuation context to the system prompt.
@@ -3150,47 +3478,76 @@ where
     /// headless) blocks. The result never enters the model's context here.
     pub fn run_user_shell(&mut self, command: &str) -> UserShellOutcome {
         let input = serde_json::json!({ "command": command }).to_string();
-        let ctx = self.task_policy_context();
-        let approval =
-            evaluate_with_approval(self.policy_engine.as_ref(), "bash", &input, ctx.as_ref());
-        let decision = match approval {
-            chela_policy::Approval::Ask { .. } => PolicyDecision::Allow,
-            chela_policy::Approval::Decided(decision) => decision,
-        };
-        let summary = truncate_with_marker(&input, 200);
-        match &decision {
-            PolicyDecision::Allow => self.observer.on_policy_evaluated(
-                "bash",
-                "allow",
-                self.policy_engine.policy_id(),
-                Some("user_shell: typed by the user"),
-                Some(&summary),
-            ),
-            PolicyDecision::Deny { policy_id, reason }
-            | PolicyDecision::DenyTerminal { policy_id, reason } => {
-                let verdict = if matches!(decision, PolicyDecision::Deny { .. }) {
-                    "deny"
-                } else {
-                    "deny_terminal"
-                };
-                self.observer.on_policy_evaluated(
-                    "bash",
-                    verdict,
-                    policy_id,
-                    Some(reason),
-                    Some(&summary),
-                );
-                self.observer.on_policy_block(policy_id, reason);
-                return UserShellOutcome::Blocked {
-                    policy_id: policy_id.clone(),
-                    reason: reason.clone(),
-                };
-            }
+        if let Some((policy_id, reason)) =
+            self.human_gate("bash", &input, "user_shell: typed by the user")
+        {
+            return UserShellOutcome::Blocked { policy_id, reason };
         }
         match self.tool_executor.run_user_shell(command) {
             Ok(run) => UserShellOutcome::Ran(run),
             Err(error) => UserShellOutcome::Failed(error.to_string()),
         }
+    }
+
+    /// chela#999 PR-5: run a stored proposal the human approved (`/proposals approve`).
+    /// The same gate as [`Self::run_user_shell`]: the complete chain decides, the tier
+    /// rule's `Ask` is the one waiver, every other deny refuses and emits `policy_block`.
+    /// `input` is executed exactly as stored; the result never enters the model's context.
+    pub fn run_approved_tool(&mut self, tool: &str, input: &str) -> ApprovedOutcome {
+        self.run_approved(tool, input, None)
+    }
+
+    /// Replay an approved proposal with its stable call ID.
+    pub fn run_approved_call(&mut self, call_id: &str, tool: &str, input: &str) -> ApprovedOutcome {
+        self.run_approved(tool, input, Some(call_id))
+    }
+
+    fn run_approved(&mut self, tool: &str, input: &str, call_id: Option<&str>) -> ApprovedOutcome {
+        if let Some((policy_id, reason)) =
+            self.human_gate(tool, input, "proposal: approved by the user")
+        {
+            return ApprovedOutcome::Refused { policy_id, reason };
+        }
+        let result = match call_id {
+            Some(id) => self.tool_executor.execute_call(id, tool, input),
+            None => self.tool_executor.execute(tool, input),
+        };
+        match result {
+            Ok(output) => ApprovedOutcome::Ran { ok: true, output },
+            Err(error) => ApprovedOutcome::Ran {
+                ok: false,
+                output: error.to_string(),
+            },
+        }
+    }
+
+    /// The policy gate of a human-initiated action: `Ask` counts as the human's yes;
+    /// any other deny is reported (`policy_evaluated` + `policy_block`) and returned.
+    fn human_gate(&mut self, tool: &str, input: &str, note: &str) -> Option<(String, String)> {
+        let ctx = self.task_policy_context();
+        let approval =
+            evaluate_with_approval(self.policy_engine.as_ref(), tool, input, ctx.as_ref());
+        let decision = match approval {
+            chela_policy::Approval::Ask { .. } => PolicyDecision::Allow,
+            chela_policy::Approval::Decided(decision) => decision,
+        };
+        let summary = truncate_with_marker(input, 200);
+        let (verdict, policy_id, reason) = match decision {
+            PolicyDecision::Allow => {
+                let id = self.policy_engine.policy_id();
+                self.observer
+                    .on_policy_evaluated(tool, "allow", id, Some(note), Some(&summary));
+                return None;
+            }
+            PolicyDecision::Deny { policy_id, reason } => ("deny", policy_id, reason),
+            PolicyDecision::DenyTerminal { policy_id, reason } => {
+                ("deny_terminal", policy_id, reason)
+            }
+        };
+        self.observer
+            .on_policy_evaluated(tool, verdict, &policy_id, Some(&reason), Some(&summary));
+        self.observer.on_policy_block(&policy_id, &reason);
+        Some((policy_id, reason))
     }
 
     /// chela#651 P1c (K4): read a file for the user. The complete `read_file`
@@ -5087,11 +5444,35 @@ where
     /// business — `exhausted` is reported (B10), never acted on. Interrupt
     /// and outcome reporting is the caller's (main.rs prints one stderr line
     /// per outcome).
+    ///
+    /// Invariant: GOAL-LOAD-FAILCLOSED — with `goal_load_error` set this is refused before
+    /// any provider call or session rewrite; with `run_turn` it is one of the two pub
+    /// provider entry points (the summariser builds its own `ApiRequest`).
     pub fn compact_manual(
         &mut self,
         instructions: Option<String>,
     ) -> Result<ManualCompactReport, RuntimeError> {
-        let summary = self.compact_with(&CompactTrigger::Manual { instructions });
+        let trigger = CompactTrigger::Manual { instructions };
+        if let Some(e) = self.goal_load_error.clone() {
+            let outcome = PreCompactOutcome::Blocked {
+                reason: format!(
+                    "compaction refused: the stored session goal could not be loaded ({e}); \
+                     repair the session database or start a new session"
+                ),
+            };
+            self.emit_pre_compact_outcome(&trigger, &outcome);
+            let tokens = crate::compact::estimate_session_tokens(&self.session);
+            return Ok(ManualCompactReport {
+                outcome: CompactionOutcome::Declined,
+                tokens_before: tokens,
+                tokens_after: tokens,
+                exhausted: is_context_exhausted(&self.session, self.compaction_target_tokens()),
+                interrupted: false,
+                rewrote_session: false,
+                pre_compact_outcome: outcome,
+            });
+        }
+        let summary = self.compact_with(&trigger);
         // chela#870 R1: `/compact` runs between turns, so no turn-end save records its
         // summariser call's spend; a resume would otherwise seed without it.
         self.persist_session();
@@ -5127,6 +5508,7 @@ where
     /// in `RuntimeError::exhausted_retries` so the caller archives the
     /// task instead of keeping the session live.
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
+        self.refuse_turn_if_goal_unloaded()?;
         let input_str: String = user_input.into();
         // chela#517 A3: user-input dedup — content-hash + time-window, ONCE
         // per logical input (here, not in run_turn_inner, so the transient
@@ -5763,7 +6145,7 @@ where
             // chela#862: AC updates never invalidate the cached system+history prefix.
             let request = ApiRequest {
                 system_prompt: self.system_prompt.clone(),
-                task_state: self.task_state.as_ref().map(render_task_state),
+                task_state: self.request_tail(),
                 messages: self.session.messages.clone(),
             };
             self.api_client
@@ -6152,6 +6534,7 @@ where
                 }
                 let is_done_tool = tool_name == DONE_TOOL;
                 let is_task_tool = is_task_state_tool(&tool_name);
+                let is_goal_call = is_goal_tool(&tool_name);
                 // chela#347: the match below MOVES tool_name into each arm's
                 // tool_result construction; snapshot the name for the
                 // post-match annotation.
@@ -6217,6 +6600,11 @@ where
                     }
                     PolicyDecision::Allow if is_task_tool => {
                         let (output, is_error) = self.handle_task_tool(&tool_name, &input);
+                        ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
+                    }
+                    // chela#888 P3a: after the policy/hook decision, exactly like task tools.
+                    PolicyDecision::Allow if is_goal_call => {
+                        let (output, is_error) = self.handle_goal_tool(&tool_name, &input);
                         ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
                     }
                     PolicyDecision::Allow => {
@@ -6979,6 +7367,37 @@ fn extract_goal_from_instruction(instruction: &str, delegation: &DelegationInfo)
             .as_ref()
             .map_or_else(String::new, |id| format!(" ({id})"))
     )
+}
+
+/// chela#888 P3a: longest durable goal, in `char`s. Longer input is an error, never truncated.
+pub const MAX_GOAL_CHARS: usize = 2000;
+
+/// chela#888 P3a (B11): trim; reject empty, over-long, or NUL-bearing text.
+fn validate_goal(text: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("goal must not be empty".to_string());
+    }
+    // NUL, ESC/CSI and other control characters, and bidi overrides, are refused; only newline
+    // and tab survive (the text is printed by `/goal` and embedded in every request tail).
+    if text.chars().any(|c| {
+        (c.is_control() && c != '\n' && c != '\t')
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    }) {
+        return Err("goal must not contain control or invisible characters".to_string());
+    }
+    let chars = text.chars().count();
+    if chars > MAX_GOAL_CHARS {
+        return Err(format!(
+            "goal is {chars} characters; the limit is {MAX_GOAL_CHARS}"
+        ));
+    }
+    Ok(text.to_string())
+}
+
+/// chela#888 P3a: the durable-goal tools, intercepted by the runtime on the direct-API path.
+pub fn is_goal_tool(tool_name: &str) -> bool {
+    matches!(tool_name, GET_GOAL_TOOL | SET_GOAL_TOOL | GOAL_STATUS_TOOL)
 }
 
 pub fn is_task_state_tool(tool_name: &str) -> bool {
@@ -15588,6 +16007,610 @@ for line in sys.stdin:
         assert!(runtime.task_state.is_none());
         assert!(runtime.session.task_state.is_none());
     }
+    // ---- chela#888 P3a: durable session goal ----
+    mod goal_tests {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use super::super::{
+            apply_task_tool_call, ApiClient, ApiRequest, AssistantEvent, ConversationRuntime,
+            RuntimeError, StaticToolExecutor, StreamOutcome, MAX_GOAL_CHARS,
+        };
+        use super::DenyAllPolicy;
+        use crate::permissions::PermissionPolicy;
+        use crate::wake::GoalState;
+        use chela_context::{ContentBlock, ConversationMessage, Session, SessionStore};
+        use chela_policy::PolicyEngine;
+
+        fn finished(events: Vec<AssistantEvent>) -> StreamOutcome {
+            StreamOutcome {
+                events,
+                provider_finished: true,
+            }
+        }
+
+        /// Records every request; first call optionally issues one tool call.
+        struct Observe {
+            requests: Rc<RefCell<Vec<ApiRequest>>>,
+            tool: Option<(&'static str, &'static str)>,
+            calls: usize,
+        }
+        impl ApiClient for Observe {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.requests.borrow_mut().push(request);
+                self.calls += 1;
+                if let (1, Some((name, input))) = (self.calls, self.tool) {
+                    return Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "g1".to_string(),
+                            name: name.to_string(),
+                            input: input.to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+
+        type Seen = Rc<RefCell<Vec<ApiRequest>>>;
+
+        fn runtime_with(
+            session: Session,
+            tool: Option<(&'static str, &'static str)>,
+        ) -> (ConversationRuntime<Observe, StaticToolExecutor>, Seen) {
+            let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+            let runtime = ConversationRuntime::new(
+                session,
+                Observe {
+                    requests: seen.clone(),
+                    tool,
+                    calls: 0,
+                },
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec!["base".to_string()],
+            );
+            (runtime, seen)
+        }
+
+        fn tool_results(summary: &super::super::TurnSummary) -> Vec<(String, bool)> {
+            summary
+                .tool_results
+                .iter()
+                .flat_map(|m| m.blocks.iter())
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult {
+                        output, is_error, ..
+                    } => Some((output.clone(), *is_error)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn db_in(dir: &tempfile::TempDir) -> std::path::PathBuf {
+            dir.path().join("sessions.db")
+        }
+
+        #[test]
+        fn goal_tools_set_then_get() {
+            let (mut rt, _) = runtime_with(Session::new(), None);
+            assert_eq!(
+                rt.handle_goal_tool("get_goal", "{}"),
+                ("No session goal is set.".to_string(), false)
+            );
+            let (out, err) = rt.handle_goal_tool("set_goal", r#"{"goal":"  ship it  "}"#);
+            assert!(!err, "{out}");
+            assert_eq!(rt.goal(), Some("ship it"));
+            assert_eq!(
+                rt.handle_goal_tool("get_goal", "{}"),
+                ("ship it".to_string(), false)
+            );
+        }
+
+        #[test]
+        fn goal_tool_invalid_input_errors_and_changes_nothing() {
+            let (mut rt, _) = runtime_with(Session::new(), None);
+            rt.set_goal("keep me", "operator").unwrap();
+            let long = "x".repeat(MAX_GOAL_CHARS + 1);
+            let long_input = serde_json::json!({ "goal": long }).to_string();
+            let cases: Vec<(&str, String)> = vec![
+                ("not an object", "[]".to_string()),
+                ("not json", "nope".to_string()),
+                ("missing", "{}".to_string()),
+                ("non-string", r#"{"goal":5}"#.to_string()),
+                ("empty", r#"{"goal":""}"#.to_string()),
+                ("whitespace", r#"{"goal":"  \n\t "}"#.to_string()),
+                ("over cap", long_input),
+                ("NUL", r#"{"goal":"a\u0000b"}"#.to_string()),
+                ("ESC", r#"{"goal":"a\u001b[31mb"}"#.to_string()),
+                ("bidi", r#"{"goal":"a\u202eb"}"#.to_string()),
+            ];
+            for (label, input) in cases {
+                let (out, is_error) = rt.handle_goal_tool("set_goal", &input);
+                assert!(is_error, "{label}: {out}");
+                assert_eq!(rt.goal(), Some("keep me"), "{label} changed the goal");
+            }
+            // exactly at the cap passes and is stored untruncated
+            let max = "y".repeat(MAX_GOAL_CHARS);
+            rt.set_goal(&max, "operator").unwrap();
+            assert_eq!(rt.goal().map(str::len), Some(MAX_GOAL_CHARS));
+        }
+
+        #[test]
+        fn goal_reaches_the_request_tail_before_the_task_state() {
+            // B3: neither -> None (request unchanged)
+            let (mut rt, seen) = runtime_with(Session::new(), None);
+            rt.run_turn("one").unwrap();
+            assert_eq!(seen.borrow()[0].task_state, None);
+            // B1: goal only
+            rt.set_goal("the goal", "operator").unwrap();
+            rt.run_turn("two").unwrap();
+            let tail = seen.borrow()[1].task_state.clone().expect("goal tail");
+            assert!(tail.starts_with("# Session Goal"), "{tail}");
+            assert!(tail.ends_with("the goal"), "{tail}");
+            assert!(!tail.contains("# Current Task State"), "{tail}");
+            // B2: goal + task state, goal first, blank line between
+            let _ = apply_task_tool_call(&mut rt.task_state, "set_task_goal", r#"{"goal":"t"}"#);
+            rt.run_turn("three").unwrap();
+            let tail = seen.borrow()[2].task_state.clone().unwrap();
+            let goal_at = tail.find("# Session Goal").unwrap();
+            let task_at = tail.find("# Current Task State").unwrap();
+            assert!(goal_at < task_at, "{tail}");
+            assert!(tail.contains("the goal\n\n# Current Task State"), "{tail}");
+        }
+
+        #[test]
+        fn goal_survives_manual_compaction() {
+            let mut session = Session::new();
+            for _ in 0..10 {
+                session.push(ConversationMessage::user_text("x".repeat(100)));
+            }
+            let (rt, seen) = runtime_with(session, None);
+            let mut rt = rt.with_context_window(1_000);
+            rt.set_goal("outlive compaction", "operator").unwrap();
+            let before = rt.session().messages.len();
+            let report = rt.compact_manual(None).unwrap();
+            assert_eq!(
+                report.outcome,
+                crate::compact::CompactionOutcome::Summarised,
+                "the fixture must really compact"
+            );
+            assert!(rt.session().messages.len() < before);
+            rt.run_turn("after").unwrap();
+            let last = seen.borrow().last().cloned().unwrap();
+            assert!(
+                last.task_state
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("outlive compaction"),
+                "{:?}",
+                last.task_state
+            );
+        }
+
+        #[test]
+        fn goal_is_independent_of_task_state() {
+            let (mut rt, _) = runtime_with(Session::new(), None);
+            rt.set_goal("durable", "operator").unwrap();
+            for (tool, input) in [
+                ("set_task_goal", r#"{"goal":"task one"}"#),
+                ("task_phase", r#"{"phase":"executing"}"#),
+                ("task_phase", r#"{"phase":"verifying"}"#),
+                ("task_phase", r#"{"phase":"done"}"#),
+                ("set_task_goal", r#"{"goal":"task two"}"#),
+            ] {
+                let _ = rt.handle_task_tool(tool, input);
+                assert_eq!(rt.goal(), Some("durable"), "{tool} {input}");
+            }
+            let task_before = rt.task_state.clone();
+            rt.set_goal("durable 2", "operator").unwrap();
+            assert_eq!(
+                rt.task_state, task_before,
+                "set_goal must not touch task state"
+            );
+        }
+
+        #[test]
+        fn goal_survives_resume_and_is_loaded_by_with_session_store() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_in(&dir);
+            let cwd = "/tmp/chela-goal-resume";
+            let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+            let (rt, _) = runtime_with(Session::new(), None);
+            let mut rt = rt.with_session_store(store);
+            assert_eq!(rt.set_goal("resume me", "operator"), Ok(true));
+            drop(rt); // releases ownership
+            let resumed = SessionStore::resume_latest(&path, cwd)
+                .unwrap()
+                .expect("resumable");
+            let (rt2, _) = runtime_with(Session::new(), None);
+            let rt2 = rt2.with_session_store(resumed);
+            assert_eq!(rt2.goal(), Some("resume me"));
+        }
+
+        #[test]
+        fn clear_goal_is_store_first_and_reports_whether_a_goal_existed() {
+            let dir = tempfile::tempdir().unwrap();
+            let store =
+                SessionStore::open_or_create(&db_in(&dir), "m", "/tmp/chela-goal-clear").unwrap();
+            let (rt, _) = runtime_with(Session::new(), None);
+            let mut rt = rt.with_session_store(store);
+            assert_eq!(rt.clear_goal(), Ok(false));
+            rt.set_goal("g", "operator").unwrap();
+            assert_eq!(rt.clear_goal(), Ok(true));
+            assert_eq!(rt.goal(), None);
+            assert_eq!(rt.session_store().unwrap().load_goal().unwrap(), None);
+        }
+
+        /// B7: `--continue <id>` copies the parent's goal into the child row, marked `continued`.
+        #[test]
+        fn adopt_goal_writes_the_child_row_marked_continued() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_in(&dir);
+            let mut parent =
+                SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-adopt-p").unwrap();
+            parent.set_goal("inherit me", "operator").unwrap();
+            let ctx = parent.load_for_continue(parent.session_id()).unwrap();
+            let child =
+                SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-adopt-c").unwrap();
+            let (rt, _) = runtime_with(Session::new(), None);
+            let mut rt = rt.with_session_store(child);
+            assert_eq!(rt.adopt_goal(&ctx.goal.unwrap()), Ok(true));
+            let row = rt.session_store().unwrap().load_goal().unwrap().unwrap();
+            assert_eq!(
+                (row.goal.as_str(), row.set_by.as_str()),
+                ("inherit me", "continued")
+            );
+            assert_eq!(parent.load_goal().unwrap().unwrap().set_by, "operator");
+        }
+
+        /// B13 (persisted): a model `set_goal` over an operator/continued goal is a tool error and
+        /// changes neither memory nor the store row.
+        #[test]
+        fn model_set_goal_cannot_replace_a_protected_goal_persisted() {
+            for by in ["operator", "continued"] {
+                let dir = tempfile::tempdir().unwrap();
+                let store =
+                    SessionStore::open_or_create(&db_in(&dir), "m", "/tmp/chela-goal-b13").unwrap();
+                let (rt, _) = runtime_with(Session::new(), None);
+                let mut rt = rt.with_session_store(store);
+                rt.set_goal("theirs", by).unwrap();
+                let (out, err) = rt.handle_goal_tool("set_goal", r#"{"goal":"hijack"}"#);
+                assert!(err, "{out}");
+                assert!(out.contains("set by the operator"), "{out}");
+                assert_eq!(rt.goal(), Some("theirs"));
+                let row = rt.session_store().unwrap().load_goal().unwrap().unwrap();
+                assert_eq!((row.goal.as_str(), row.set_by.as_str()), ("theirs", by));
+            }
+        }
+
+        /// B13 (non-persisted) + B14: the in-memory twin, and the operator path.
+        #[test]
+        fn model_set_goal_cannot_replace_a_protected_goal_in_memory_and_operator_can() {
+            let (mut rt, _) = runtime_with(Session::new(), None);
+            rt.set_goal("op goal", "operator").unwrap();
+            let (out, err) = rt.handle_goal_tool("set_goal", r#"{"goal":"hijack"}"#);
+            assert!(err, "{out}");
+            assert_eq!(rt.goal(), Some("op goal"));
+            // B14: operator over operator, then clear, then the model may set again
+            assert_eq!(rt.set_goal("op goal 2", "operator"), Ok(false));
+            assert_eq!(rt.clear_goal(), Ok(true));
+            let (_, err) = rt.handle_goal_tool("set_goal", r#"{"goal":"fresh"}"#);
+            assert!(!err);
+            // B14: operator over a model goal
+            assert_eq!(rt.set_goal("op wins", "operator"), Ok(false));
+            assert_eq!(rt.goal(), Some("op wins"));
+        }
+
+        #[test]
+        fn goal_without_a_store_is_held_in_memory_and_says_so() {
+            let (mut rt, _) = runtime_with(Session::new(), None);
+            assert_eq!(rt.set_goal("mem", "model"), Ok(false));
+            let (out, err) = rt.handle_goal_tool("set_goal", r#"{"goal":"mem2"}"#);
+            assert!(!err);
+            assert!(out.contains("not persisted"), "{out}");
+            assert_eq!(rt.goal(), Some("mem2"));
+        }
+
+        #[test]
+        fn goal_tools_run_through_a_turn_after_the_policy_decision() {
+            // allowed: the tool result carries the ack and the goal is set
+            let (mut rt, _) =
+                runtime_with(Session::new(), Some(("set_goal", r#"{"goal":"via tool"}"#)));
+            let summary = rt.run_turn("go").unwrap();
+            assert_eq!(tool_results(&summary), vec![("Session goal set (this session is not persisted, so it will not survive a restart).".to_string(), false)]);
+            assert_eq!(rt.goal(), Some("via tool"));
+            // denied: the policy decision wins; the goal is unchanged
+            let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+            let mut denied = ConversationRuntime::new(
+                Session::new(),
+                Observe {
+                    requests: seen,
+                    tool: Some(("set_goal", r#"{"goal":"denied"}"#)),
+                    calls: 0,
+                },
+                StaticToolExecutor::new(),
+                Box::new(DenyAllPolicy) as Box<dyn PolicyEngine>,
+                vec!["base".to_string()],
+            );
+            let summary = denied.run_turn("go").unwrap();
+            let results = tool_results(&summary);
+            assert!(
+                results[0].1 && results[0].0.contains("policy denies set_goal"),
+                "{results:?}"
+            );
+            assert_eq!(denied.goal(), None);
+        }
+
+        fn checked(
+            tool: Option<(&'static str, &'static str)>,
+        ) -> (
+            ConversationRuntime<Observe, StaticToolExecutor>,
+            tempfile::TempDir,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let store =
+                SessionStore::open_or_create(&db_in(&dir), "m", "/tmp/chela-goal-pr4").unwrap();
+            let (rt, _) = runtime_with(Session::new(), tool);
+            let mut rt = rt.with_session_store(store);
+            rt.enable_goal_check();
+            rt.set_goal("ship", "model").unwrap();
+            (rt, dir)
+        }
+
+        fn stored(rt: &ConversationRuntime<Observe, StaticToolExecutor>) -> String {
+            rt.session_store()
+                .unwrap()
+                .load_goal()
+                .unwrap()
+                .unwrap()
+                .status
+        }
+
+        /// chela#999 PR-4 (G16, T-OFF): without --proactive `goal_status` is unknown.
+        #[test]
+        fn goal_status_unknown_without_goal_check() {
+            let (mut rt, _) = runtime_with(Session::new(), None);
+            rt.set_goal("g", "operator").unwrap();
+            let (out, err) = rt.handle_goal_tool("goal_status", r#"{"status":"done"}"#);
+            assert!(err && out.contains("unknown tool"), "{out}");
+            assert_eq!(rt.goal_state(), Some(&GoalState::Active));
+        }
+
+        /// G2: `continue` keeps the goal active.
+        #[test]
+        fn goal_status_continue_keeps_active() {
+            let (mut rt, _dir) = checked(None);
+            let (out, err) = rt.handle_goal_tool("goal_status", r#"{"status":"continue"}"#);
+            assert_eq!((out.as_str(), err), ("Goal status: continue.", false));
+            assert_eq!(stored(&rt), "active");
+        }
+
+        /// G3 (AC2): `done` is stored at the call and survives a store reopen.
+        #[test]
+        fn goal_status_done_persists_at_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_in(&dir);
+            let cwd = "/tmp/chela-goal-pr4-done";
+            let (rt, _) = runtime_with(Session::new(), None);
+            let mut rt =
+                rt.with_session_store(SessionStore::open_or_create(&path, "m", cwd).unwrap());
+            rt.enable_goal_check();
+            rt.set_goal("ship", "operator").unwrap();
+            let (out, err) = rt.handle_goal_tool("goal_status", r#"{"status":"done"}"#);
+            assert!(!err, "{out}");
+            assert_eq!(stored(&rt), "done");
+            drop(rt);
+            let resumed = SessionStore::resume_latest(&path, cwd).unwrap().unwrap();
+            let (rt, _) = runtime_with(Session::new(), None);
+            let rt = rt.with_session_store(resumed);
+            assert_eq!(rt.goal_state(), Some(&GoalState::Done));
+        }
+
+        /// G4/G5: `blocked` needs a why; it is stored as one line of at most 200 chars.
+        #[test]
+        fn goal_status_blocked_cleans_why() {
+            for input in [
+                r#"{"status":"blocked"}"#,
+                r#"{"status":"blocked","why":""}"#,
+                r#"{"status":"blocked","why":" \n "}"#,
+                r#"{"status":"blocked","why":7}"#,
+            ] {
+                let (mut rt, _dir) = checked(None);
+                let (out, err) = rt.handle_goal_tool("goal_status", input);
+                assert!(err, "{input}: {out}");
+                assert_eq!(stored(&rt), "active", "{input}");
+            }
+            let (mut rt, _dir) = checked(None);
+            let long = format!(
+                r#"{{"status":"blocked","why":"line one\nline two {}"}}"#,
+                "z".repeat(5000)
+            );
+            let (out, err) = rt.handle_goal_tool("goal_status", &long);
+            assert!(!err, "{out}");
+            let status = stored(&rt);
+            assert!(
+                status.starts_with("blocked: line one line two z"),
+                "{status}"
+            );
+            assert_eq!(status.chars().count(), "blocked: ".len() + 200);
+            assert_eq!(rt.goal_state().map(GoalState::as_stored), Some(status));
+        }
+
+        /// G6: unknown status, non-object input, and any call after a terminal answer are
+        /// errors that change nothing (the first terminal answer wins).
+        #[test]
+        fn goal_status_rejects_unknown_and_extra() {
+            let (mut rt, _dir) = checked(None);
+            for bad in [
+                r#"{"status":"finished"}"#,
+                r#"{}"#,
+                r#""done""#,
+                "[1]",
+                "nope",
+            ] {
+                let (out, err) = rt.handle_goal_tool("goal_status", bad);
+                assert!(err, "{bad}: {out}");
+                assert_eq!(stored(&rt), "active");
+            }
+            assert!(!rt.handle_goal_tool("goal_status", r#"{"status":"done"}"#).1);
+            for again in [
+                r#"{"status":"continue"}"#,
+                r#"{"status":"blocked","why":"x"}"#,
+            ] {
+                let (out, err) = rt.handle_goal_tool("goal_status", again);
+                assert!(
+                    err && out.contains("only the operator can reopen it"),
+                    "{out}"
+                );
+                assert_eq!(stored(&rt), "done");
+            }
+        }
+
+        /// G13 (runtime layer): a model `set_goal` cannot reopen a closed goal.
+        #[test]
+        fn goal_model_set_refused_when_done() {
+            let (mut rt, _dir) = checked(None);
+            rt.handle_goal_tool("goal_status", r#"{"status":"blocked","why":"waiting"}"#);
+            let (out, err) = rt.handle_goal_tool("set_goal", r#"{"goal":"new"}"#);
+            assert_eq!(
+                (out.as_str(), err),
+                (
+                    "The goal is already blocked: waiting; only the operator can reopen it.",
+                    true
+                )
+            );
+            assert_eq!(
+                (rt.goal(), stored(&rt).as_str()),
+                (Some("ship"), "blocked: waiting")
+            );
+        }
+
+        /// G14: while active, the model may still replace its own goal; it stays active.
+        #[test]
+        fn set_goal_by_model_allowed_when_active() {
+            let (mut rt, _dir) = checked(None);
+            let (out, err) = rt.handle_goal_tool("set_goal", r#"{"goal":"ship v2"}"#);
+            assert!(!err, "{out}");
+            assert_eq!(
+                (rt.goal(), stored(&rt).as_str()),
+                (Some("ship v2"), "active")
+            );
+        }
+
+        /// G7 (AC3): a wake turn with no answer blocks; one with an answer, or a human turn
+        /// without one, stays active.
+        #[test]
+        fn wake_turn_without_answer_blocks() {
+            let (mut rt, _dir) = checked(None);
+            rt.begin_wake_check();
+            rt.run_turn("[chela wake] 1 event(s)").unwrap();
+            assert_eq!(rt.end_wake_check(false), Ok(true));
+            assert_eq!(stored(&rt), "blocked: no goal_status answer");
+            assert_eq!(rt.end_wake_check(false), Ok(false), "closed once");
+
+            let (mut rt, _dir) = checked(Some(("goal_status", r#"{"status":"continue"}"#)));
+            rt.begin_wake_check();
+            rt.run_turn("[chela wake] 1 event(s)").unwrap();
+            assert_eq!(rt.end_wake_check(false), Ok(false));
+            assert_eq!(stored(&rt), "active");
+        }
+
+        #[test]
+        fn human_turn_without_answer_stays_active() {
+            let (mut rt, _dir) = checked(None);
+            rt.run_turn("hello").unwrap();
+            assert_eq!(rt.end_wake_check(false), Ok(false));
+            assert_eq!(stored(&rt), "active");
+        }
+
+        /// G11/G12 (AC4): only the operator reopens — a human line or `/goal <text>`.
+        #[test]
+        fn goal_reopen_only_by_operator() {
+            let (mut rt, _dir) = checked(None);
+            assert_eq!(rt.reopen_goal(), Ok(false), "already active");
+            rt.handle_goal_tool("goal_status", r#"{"status":"done"}"#);
+            assert!(rt.handle_goal_tool("set_goal", r#"{"goal":"x"}"#).1);
+            assert_eq!(rt.reopen_goal(), Ok(true));
+            assert_eq!(stored(&rt), "active");
+            rt.handle_goal_tool("goal_status", r#"{"status":"done"}"#);
+            assert_eq!(rt.set_goal("next", "operator"), Ok(true));
+            assert_eq!(
+                (stored(&rt).as_str(), rt.goal_state()),
+                ("active", Some(&GoalState::Active))
+            );
+        }
+
+        /// G6 x G7: an erroring `goal_status` call is not an answer; the wake turn blocks.
+        #[test]
+        fn wake_turn_with_an_erroring_answer_blocks() {
+            let (mut rt, _dir) = checked(Some(("goal_status", r#"{"status":"blocked"}"#)));
+            rt.begin_wake_check();
+            rt.run_turn("[chela wake] 1 event(s)").unwrap();
+            assert_eq!(rt.end_wake_check(false), Ok(true));
+            assert_eq!(stored(&rt), "blocked: no goal_status answer");
+        }
+
+        /// G7 (amendment R1-fix): an interrupted or failed wake turn blocks with its own reason.
+        #[test]
+        fn failed_wake_turn_blocks_as_failed() {
+            let (mut rt, _dir) = checked(None);
+            rt.begin_wake_check();
+            assert_eq!(rt.end_wake_check(true), Ok(true));
+            assert_eq!(stored(&rt), "blocked: wake turn failed");
+        }
+
+        /// Amendment R1-fix: a planning-phase wake turn can answer `continue` and stays active.
+        #[test]
+        fn planning_phase_wake_turn_answers_continue() {
+            let dir = tempfile::tempdir().unwrap();
+            let store =
+                SessionStore::open_or_create(&db_in(&dir), "m", "/tmp/chela-goal-plan").unwrap();
+            let engine: Box<dyn PolicyEngine> = Box::new(chela_policy::PhasePolicyLayer::new(
+                Box::new(chela_policy::AllowAllPolicy),
+            ));
+            let mut rt = ConversationRuntime::new(
+                Session::new(),
+                Observe {
+                    requests: Rc::default(),
+                    tool: Some(("goal_status", r#"{"status":"continue"}"#)),
+                    calls: 0,
+                },
+                StaticToolExecutor::new(),
+                engine,
+                vec!["base".to_string()],
+            )
+            .with_policy_context(chela_policy::PolicyContext::default())
+            .with_session_store(store);
+            rt.enable_goal_check();
+            rt.set_goal("ship", "operator").unwrap();
+            rt.restore_task_state(chela_context::TaskState::new("plan it"));
+            rt.begin_wake_check();
+            let summary = rt.run_turn("[chela wake] 1 event(s)").unwrap();
+            assert_eq!(
+                tool_results(&summary),
+                [("Goal status: continue.".to_string(), false)]
+            );
+            assert_eq!(rt.end_wake_check(false), Ok(false));
+            assert_eq!(stored(&rt), "active");
+        }
+
+        /// Amendment R1-fix: `clear_goal` drops the status with the goal.
+        #[test]
+        fn clear_goal_resets_the_goal_state() {
+            let (mut rt, _dir) = checked(None);
+            rt.handle_goal_tool("goal_status", r#"{"status":"done"}"#);
+            assert_eq!(rt.clear_goal(), Ok(true));
+            assert_eq!(rt.goal_state(), None);
+            rt.set_goal("again", "model").unwrap();
+            assert_eq!(rt.goal_state(), Some(&GoalState::Active));
+        }
+    }
+
     mod task_awareness_tests {
         use std::cell::RefCell;
         use std::rc::Rc;
@@ -18509,6 +19532,189 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     runtime.session().messages.is_empty(),
                     "{label}: user_shell never enters the model's context"
                 );
+            }
+        }
+
+        /// Records every model-tool call and every user_shell command it runs.
+        struct CountingExec(Rc<RefCell<Vec<String>>>);
+        impl ToolExecutor for CountingExec {
+            fn execute(&mut self, tool: &str, input: &str) -> Result<String, ToolError> {
+                self.0.borrow_mut().push(format!("{tool} {input}"));
+                if tool == "broken" {
+                    return Err(ToolError::new("tool failed"));
+                }
+                Ok(format!("ran {tool}"))
+            }
+            fn run_user_shell(&mut self, command: &str) -> Result<crate::UserShellRun, ToolError> {
+                self.0.borrow_mut().push(format!("shell {command}"));
+                Ok(crate::UserShellRun {
+                    exit_code: Some(0),
+                    output: "out".to_string(),
+                    truncated: false,
+                })
+            }
+        }
+        impl SkillPreparer for CountingExec {
+            fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+                Err(ToolError::new("no skills in this test"))
+            }
+        }
+
+        fn approved(tool: &str, input: &str) -> (crate::ApprovedOutcome, Vec<String>) {
+            let ran = Rc::new(RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                ToolsThenText {
+                    tools: Vec::new(),
+                    calls: 0,
+                },
+                CountingExec(ran.clone()),
+                engine(),
+                vec!["system".to_string()],
+            );
+            let outcome = runtime.run_approved_tool(tool, input);
+            assert!(
+                runtime.session().messages.is_empty(),
+                "never in the model's context"
+            );
+            let ran = ran.borrow().clone();
+            (outcome, ran)
+        }
+
+        /// chela#999 PR-5 T-approve-deny / T-approve-ask / T-approve-allow: an approved
+        /// proposal runs once, with exactly the stored input, only when every layer but
+        /// the tier rule allows it; a forbidden or git-safety one never reaches the executor.
+        #[test]
+        fn approved_tool_waives_only_the_tier_approval() {
+            let (out, ran) = approved("rm_all", "{}");
+            assert!(
+                matches!(out, crate::ApprovedOutcome::Refused { .. }),
+                "{out:?}"
+            );
+            assert!(ran.is_empty(), "forbidden: executor never called");
+            let (out, ran) = approved("bash", &bash("git push origin main"));
+            assert!(
+                matches!(out, crate::ApprovedOutcome::Refused { .. }),
+                "{out:?}"
+            );
+            assert!(ran.is_empty(), "git-safety: executor never called");
+            let stored = bash("ls");
+            let (out, ran) = approved("bash", &stored);
+            assert_eq!(
+                out,
+                crate::ApprovedOutcome::Ran {
+                    ok: true,
+                    output: "ran bash".into()
+                }
+            );
+            assert_eq!(
+                ran,
+                vec![format!("bash {stored}")],
+                "ask: runs once, input as stored"
+            );
+            let (out, ran) = approved("read_file", r#"{"path":"a"}"#);
+            assert!(matches!(out, crate::ApprovedOutcome::Ran { ok: true, .. }));
+            assert_eq!(ran.len(), 1, "allow: runs once");
+            let (out, _) = approved("broken", "{}");
+            assert_eq!(
+                out,
+                crate::ApprovedOutcome::Ran {
+                    ok: false,
+                    output: "tool failed".into()
+                }
+            );
+        }
+
+        /// chela#999 PR-5 A2: through the outermost `ProposePolicy` of an always-unattended
+        /// session, an approve runs only under its one-shot pass (once, no new row);
+        /// without it the call is refused as a new proposal and nothing runs.
+        #[test]
+        fn approved_tool_through_the_propose_wrapper() {
+            struct Always;
+            impl chela_policy::Attendance for Always {
+                fn unattended(&self) -> bool {
+                    true
+                }
+            }
+            #[derive(Default)]
+            struct Rows(Mutex<usize>);
+            impl chela_policy::ProposalSink for Rows {
+                fn record(&self, _: &str, _: &str, _: &str, _: &str) -> Result<i64, String> {
+                    let mut n = self.0.lock().expect("lock");
+                    *n += 1;
+                    Ok(*n as i64)
+                }
+            }
+            let rows = Arc::new(Rows::default());
+            let pass = Arc::new(chela_policy::ApprovalPass::default());
+            let ran = Rc::new(RefCell::new(Vec::new()));
+            let policy: Box<dyn PolicyEngine> = Box::new(chela_policy::ProposePolicy::new(
+                engine(),
+                Arc::new(Always),
+                rows.clone(),
+                pass.clone(),
+            ));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                ToolsThenText {
+                    tools: Vec::new(),
+                    calls: 0,
+                },
+                CountingExec(ran.clone()),
+                policy,
+                vec!["system".to_string()],
+            );
+            let stored = bash("ls");
+            let refused = runtime.run_approved_tool("bash", &stored);
+            assert!(
+                matches!(&refused, crate::ApprovedOutcome::Refused { policy_id, .. } if policy_id == "propose"),
+                "{refused:?}"
+            );
+            assert!(ran.borrow().is_empty());
+            assert_eq!(*rows.0.lock().expect("lock"), 1);
+            pass.grant(1, "bash", &stored);
+            let out = runtime.run_approved_tool("bash", &stored);
+            assert!(
+                matches!(out, crate::ApprovedOutcome::Ran { ok: true, .. }),
+                "{out:?}"
+            );
+            assert_eq!(ran.borrow().len(), 1);
+            assert_eq!(
+                *rows.0.lock().expect("lock"),
+                1,
+                "the approved call stores nothing"
+            );
+        }
+
+        /// chela#999 PR-5: `run_approved_tool("bash", …)` decides exactly as
+        /// `run_user_shell` does for the same command (same refusal, same allow).
+        #[test]
+        fn approved_bash_matches_user_shell() {
+            for command in ["ls", "git push origin main", "cat secret.env"] {
+                let ran = Rc::new(RefCell::new(Vec::new()));
+                let mut runtime = ConversationRuntime::new(
+                    Session::new(),
+                    ToolsThenText {
+                        tools: Vec::new(),
+                        calls: 0,
+                    },
+                    CountingExec(ran),
+                    engine(),
+                    vec!["system".to_string()],
+                );
+                let shell = match runtime.run_user_shell(command) {
+                    crate::UserShellOutcome::Blocked { policy_id, reason } => {
+                        Some((policy_id, reason))
+                    }
+                    _ => None,
+                };
+                let approved = match runtime.run_approved_tool("bash", &bash(command)) {
+                    crate::ApprovedOutcome::Refused { policy_id, reason } => {
+                        Some((policy_id, reason))
+                    }
+                    crate::ApprovedOutcome::Ran { .. } => None,
+                };
+                assert_eq!(shell, approved, "{command}");
             }
         }
 

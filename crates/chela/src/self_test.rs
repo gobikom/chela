@@ -235,6 +235,11 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
         session_dir: None,
         detach: false,
         approval_channel: false,
+        approval_parent_tools: None,
+        proactive: false,
+        proactive_limits: chela_tools::budget::Limits::default(),
+        proactive_raise_limits: false,
+        unattended_idle_min: None,
         include_partial_messages: false,
     }) {
         Ok(b) => b,

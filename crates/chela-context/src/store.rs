@@ -44,6 +44,8 @@ pub enum StoreError {
     Sql(rusqlite::Error),
     Session(SessionError),
     OwnershipLost,
+    /// A model `set_goal` tried to replace a goal the operator (or a parent session) set.
+    GoalProtected,
 }
 
 impl Display for StoreError {
@@ -52,6 +54,7 @@ impl Display for StoreError {
             Self::Io(e) => write!(f, "{e}"),
             Self::Sql(e) => write!(f, "{e}"),
             Self::Session(e) => write!(f, "{e}"),
+            Self::GoalProtected => write!(f, "the session goal was set by the operator or a parent session; set_goal cannot replace it — ask the operator to change it with /goal"),
             Self::OwnershipLost => write!(f, "session ownership was taken by another chela process (heartbeat lapsed >120s) — this session's persistence is now read-only"),
         }
     }
@@ -103,6 +106,18 @@ pub struct ResumedState {
     pub spend: Option<Spend>,
 }
 
+/// Outcome of [`SessionStore::select_for_resume`].
+pub enum Selected {
+    /// The latest session for the cwd was claimed.
+    Resumed(SessionStore),
+    /// The latest session was busy but proven goal-free (and, when asked, proactive-free); a
+    /// new session row replaced it in the same transaction.
+    Fresh(SessionStore),
+    /// A fresh replacement is not allowed; the text names the session and the reason. An
+    /// empty text means "no resumable session" for the `resume_latest` wrapper.
+    Refused(String),
+}
+
 pub struct SessionStore {
     db: Connection,
     db_path: PathBuf,
@@ -147,33 +162,92 @@ impl SessionStore {
         Ok(store)
     }
 
+    /// The session `--resume`/`--continue` would take for `cwd`, if it is free. A wrapper over
+    /// the single-transaction select that never inserts a fresh row.
     pub fn resume_latest(path: &Path, cwd: &str) -> Result<Option<Self>> {
+        match Self::select_inner(path, cwd, "", false, false)? {
+            Selected::Resumed(store) => Ok(Some(store)),
+            Selected::Refused(_) => Ok(None),
+            Selected::Fresh(_) => unreachable!("resume_latest passes allow_fresh=false"),
+        }
+    }
+
+    /// SESSION-SELECT-PROOF: in ONE write transaction, select the latest session for `cwd`
+    /// (`updated_at DESC, id DESC`), try to claim it, and — when the claim is refused — prove
+    /// that same row has no goal (and, with `need_no_proactive`, no `proactive_state` row)
+    /// before inserting a fresh session row. Any goal, proactive row or error refuses.
+    pub fn select_for_resume(
+        path: &Path,
+        cwd: &str,
+        model: &str,
+        need_no_proactive: bool,
+    ) -> Result<Selected> {
+        Self::select_inner(path, cwd, model, need_no_proactive, true)
+    }
+
+    fn select_inner(
+        path: &Path,
+        cwd: &str,
+        model: &str,
+        need_no_proactive: bool,
+        allow_fresh: bool,
+    ) -> Result<Selected> {
         #[cfg(unix)]
         let _umask_guard = UmaskGuard::restrictive();
         ensure_private_parent(path)?;
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         init_db(&db)?;
-        let row: Option<String> = db
-            .query_row(
-                "SELECT id FROM sessions WHERE cwd = ?1 ORDER BY updated_at DESC LIMIT 1",
-                [cwd],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(id) = row else {
-            return Ok(None);
-        };
         let owner_token = make_token();
-        db.execute(
-            "UPDATE sessions SET status='active', owner_token=?1, heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?2 AND (owner_token IS NULL OR heartbeat_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds'))",
-            params![owner_token, id],
-        )?;
-        if db.changes() != 1 {
-            return Ok(None);
-        }
+        let (id, resumed) = {
+            let tx = write_transaction(&mut db)?;
+            let row: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM sessions WHERE cwd = ?1 ORDER BY updated_at DESC, id DESC LIMIT 1",
+                    [cwd],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = &row {
+                tx.execute(
+                    "UPDATE sessions SET status='active', owner_token=?1, heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?2 AND (owner_token IS NULL OR heartbeat_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds'))",
+                    params![owner_token, id],
+                )?;
+                if tx.changes() == 1 {
+                    tx.commit()?;
+                    (id.clone(), true)
+                } else {
+                    if !allow_fresh {
+                        return Ok(Selected::Refused(String::new()));
+                    }
+                    if let Some(reason) = fresh_refusal(&tx, id, need_no_proactive)? {
+                        return Ok(Selected::Refused(reason));
+                    }
+                    let fresh = insert_fresh_row(&tx, model, cwd, &owner_token)?;
+                    tx.commit()?;
+                    (fresh, false)
+                }
+            } else {
+                if !allow_fresh {
+                    return Ok(Selected::Refused(String::new()));
+                }
+                let fresh = insert_fresh_row(&tx, model, cwd, &owner_token)?;
+                tx.commit()?;
+                (fresh, false)
+            }
+        };
         let mut store = Self::from_existing(db, path.to_path_buf(), id, owner_token);
         store.start_heartbeat();
-        Ok(Some(store))
+        Ok(if resumed {
+            Selected::Resumed(store)
+        } else {
+            Selected::Fresh(store)
+        })
+    }
+
+    /// Why a fresh session may NOT replace THIS (already claimed) session, or `None` when it
+    /// may: it has a goal, or `need_no_proactive` and it has a `proactive_state` row.
+    pub fn fresh_guard(&self, need_no_proactive: bool) -> Result<Option<String>> {
+        fresh_refusal(&self.db, &self.session_id, need_no_proactive)
     }
 
     pub fn list(path: &Path, cwd: Option<&str>) -> Result<Vec<SessionSummary>> {
@@ -290,6 +364,107 @@ impl SessionStore {
         Ok(updated)
     }
 
+    /// chela#888 P3a: the durable goal of this session, if any.
+    pub fn load_goal(&self) -> Result<Option<GoalRow>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT goal, status, base_commit, set_by FROM goals WHERE session_id=?1",
+                [&self.session_id],
+                |r| {
+                    Ok(GoalRow {
+                        goal: r.get(0)?,
+                        status: r.get(1)?,
+                        base_commit: r.get(2)?,
+                        set_by: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// chela#888 P3a: upsert the durable goal. `set_by` is `operator`, `model` or `continued`.
+    /// Nothing is committed when this process no longer owns the session.
+    pub fn set_goal(&mut self, goal: &str, set_by: &str) -> Result<()> {
+        let tx = write_transaction(&mut self.db)?;
+        // GOAL-OPERATOR-AUTHORITY: a model write only replaces a goal the model itself set,
+        // decided in the same statement as the write so a second process cannot race it.
+        // chela#999 PR-4 (G13): and never one that is done or blocked — the upsert reopens.
+        let guard = if set_by == "model" {
+            " WHERE goals.set_by='model' AND goals.status='active'"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "INSERT INTO goals (session_id, goal, set_by) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(session_id) DO UPDATE SET goal=excluded.goal, set_by=excluded.set_by, \
+             status='active', base_commit=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'){guard}"
+        );
+        tx.execute(&sql, params![self.session_id, goal, set_by])?;
+        if tx.changes() == 0 {
+            return Err(StoreError::GoalProtected);
+        }
+        tx.execute(
+            "UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2",
+            params![self.session_id, self.owner_token],
+        )?;
+        if tx.changes() != 1 {
+            return Err(StoreError::OwnershipLost);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// chela#999 PR-4: write `goals.status` (`active`, `done`, `blocked: <why>`). Returns
+    /// whether a goal row exists.
+    pub fn set_goal_status(&mut self, status: &str) -> Result<bool> {
+        self.update_goal(
+            "UPDATE goals SET status=?2, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
+             WHERE session_id=?1",
+            status,
+        )
+    }
+
+    /// chela#999 PR-4: record the goal's base commit once, while it is active and unset.
+    pub fn set_goal_base(&mut self, sha: &str) -> Result<bool> {
+        self.update_goal(
+            "UPDATE goals SET base_commit=?2 WHERE session_id=?1 AND base_commit IS NULL \
+             AND status='active'",
+            sha,
+        )
+    }
+
+    fn update_goal(&mut self, sql: &str, value: &str) -> Result<bool> {
+        let tx = write_transaction(&mut self.db)?;
+        tx.execute(sql, params![self.session_id, value])?;
+        let changed = tx.changes() == 1;
+        tx.execute(
+            "UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2",
+            params![self.session_id, self.owner_token],
+        )?;
+        if tx.changes() != 1 {
+            return Err(StoreError::OwnershipLost);
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// chela#888 P3a: delete the durable goal. Returns whether a row existed.
+    pub fn clear_goal(&mut self) -> Result<bool> {
+        let tx = write_transaction(&mut self.db)?;
+        tx.execute("DELETE FROM goals WHERE session_id=?1", [&self.session_id])?;
+        let deleted = tx.changes() == 1;
+        tx.execute(
+            "UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2",
+            params![self.session_id, self.owner_token],
+        )?;
+        if tx.changes() != 1 {
+            return Err(StoreError::OwnershipLost);
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
     pub fn load_session(&self) -> Result<Session> {
         let mut stmt = self
             .db
@@ -379,6 +554,29 @@ impl SessionStore {
     }
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// chela#999 PR-3: a second connection for the `--proactive` budget (own handle, as the
+    /// heartbeat thread has), bound to this session id and owner token.
+    pub fn proactive_ledger(&self) -> Result<ProactiveLedger> {
+        let db = Connection::open(&self.db_path)?;
+        db.pragma_update(None, "busy_timeout", 5000)?;
+        Ok(ProactiveLedger {
+            db,
+            session_id: self.session_id.clone(),
+            owner_token: self.owner_token.clone(),
+        })
+    }
+
+    /// chela#999 PR-5: a second connection for this session's proposals (as the ledger).
+    pub fn proposal_book(&self) -> Result<ProposalBook> {
+        let db = Connection::open(&self.db_path)?;
+        db.pragma_update(None, "busy_timeout", 5000)?;
+        Ok(ProposalBook {
+            db,
+            session_id: self.session_id.clone(),
+            owner_token: self.owner_token.clone(),
+        })
     }
 
     /// Mark a session as migrated: record the handoff summary and optional WIP commit SHA.
@@ -474,12 +672,28 @@ impl SessionStore {
             }
         });
 
+        // GOAL-LOAD-FAILCLOSED: a read error is reported, never treated as "no goal".
+        let (goal, goal_error): (Option<String>, Option<String>) = match self
+            .db
+            .query_row(
+                "SELECT goal FROM goals WHERE session_id=?1",
+                [session_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            Ok(g) => (g, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+
         Ok(ContinueContext {
             parent_id: session_id.to_string(),
             handoff_summary,
             task_state,
             handoff_commit_sha,
             chain_depth,
+            goal,
+            goal_error,
         })
     }
 
@@ -637,6 +851,281 @@ pub fn claim_retry(db: &rusqlite::Connection, dedupe_id: &str, max_retries: u32)
     Ok(updated > 0)
 }
 
+/// chela#999 PR-3: the `--proactive` budget as stored: plain numbers, no budget types.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredProactive {
+    pub wakes: u32,
+    pub spawns: u32,
+    pub forks: u32,
+    pub usd: f64,
+    pub tokens: u64,
+    pub cost_unknown: bool,
+    pub usd_unknown: bool,
+    pub tokens_unknown: bool,
+    pub closed: Option<String>,
+    pub max_wakes: u32,
+    pub max_spawns: u32,
+    pub max_forks: u32,
+    pub max_usd: Option<f64>,
+    pub max_tokens: Option<u64>,
+}
+
+/// chela#999 PR-3: write-through store of one session's budget (PROACTIVE-DURABLE). Every
+/// write is guarded by the session's `owner_token` and can only raise a counter or narrow
+/// a limit; `reopen` is the one path that widens limits (`--proactive-raise-limits`).
+pub struct ProactiveLedger {
+    db: Connection,
+    session_id: String,
+    owner_token: String,
+}
+
+fn corrupt(what: &str) -> StoreError {
+    StoreError::Io(std::io::Error::other(format!(
+        "stored proactive state unreadable: {what}"
+    )))
+}
+
+impl ProactiveLedger {
+    /// The stored row, or `None` for a session that was never proactive.
+    ///
+    /// # Errors
+    /// A wrong type, a negative counter or a non-finite money figure is an error, never a default.
+    pub fn load(&self) -> Result<Option<StoredProactive>> {
+        type Raw = (
+            [i64; 7],
+            [i64; 3],
+            f64,
+            Option<String>,
+            Option<f64>,
+            Option<i64>,
+        );
+        let raw: Option<Raw> = self
+            .db
+            .query_row(
+                "SELECT wakes, spawns, forks, tokens, max_wakes, max_spawns, max_forks, cost_unknown, usd_unknown, tokens_unknown, usd, closed, max_usd, max_tokens FROM proactive_state WHERE session_id=?1",
+                params![self.session_id],
+                |r| {
+                    Ok((
+                        [r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?],
+                        [r.get(7)?, r.get(8)?, r.get(9)?],
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((n, flags, usd, closed, max_usd, max_tokens)) = raw else {
+            return Ok(None);
+        };
+        let count = |v: i64| u32::try_from(v).map_err(|_| corrupt("counter out of range"));
+        let good = |v: f64| v.is_finite() && v >= 0.0;
+        if !good(usd)
+            || max_usd.is_some_and(|v| !good(v))
+            || flags.iter().any(|f| !(0..=1).contains(f))
+        {
+            return Err(corrupt("money or flag out of range"));
+        }
+        Ok(Some(StoredProactive {
+            wakes: count(n[0])?,
+            spawns: count(n[1])?,
+            forks: count(n[2])?,
+            usd,
+            tokens: u64::try_from(n[3]).map_err(|_| corrupt("tokens"))?,
+            cost_unknown: flags[0] == 1,
+            usd_unknown: flags[1] == 1,
+            tokens_unknown: flags[2] == 1,
+            closed,
+            max_wakes: count(n[4])?,
+            max_spawns: count(n[5])?,
+            max_forks: count(n[6])?,
+            max_usd,
+            max_tokens: max_tokens
+                .map(|v| u64::try_from(v).map_err(|_| corrupt("max_tokens")))
+                .transpose()?,
+        }))
+    }
+
+    fn bind(s: &StoredProactive) -> Result<(i64, Option<i64>)> {
+        let tokens = i64::try_from(s.tokens).map_err(|_| corrupt("tokens overflow"))?;
+        let cap = s
+            .max_tokens
+            .map(|v| i64::try_from(v).map_err(|_| corrupt("max_tokens overflow")))
+            .transpose()?;
+        Ok((tokens, cap))
+    }
+
+    /// Write the state. A counter never goes down, `closed` is never cleared and a limit
+    /// never widens, whatever `s` holds (the rule is in SQL, not in the caller).
+    ///
+    /// # Errors
+    /// `OwnershipLost` when another process holds the session; any SQL or I/O error.
+    pub fn save(&self, s: &StoredProactive) -> Result<()> {
+        let (tokens, cap) = Self::bind(s)?;
+        let n = self.db.execute(
+            "INSERT INTO proactive_state (session_id, wakes, spawns, forks, usd, tokens, cost_unknown, usd_unknown, tokens_unknown, closed, max_wakes, max_spawns, max_forks, max_usd, max_tokens, updated_at)
+             SELECT ?1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND owner_token=?2)
+             ON CONFLICT(session_id) DO UPDATE SET
+               wakes=MAX(proactive_state.wakes, excluded.wakes),
+               spawns=MAX(proactive_state.spawns, excluded.spawns),
+               forks=MAX(proactive_state.forks, excluded.forks),
+               usd=MAX(proactive_state.usd, excluded.usd),
+               tokens=MAX(proactive_state.tokens, excluded.tokens),
+               cost_unknown=MAX(proactive_state.cost_unknown, excluded.cost_unknown),
+               usd_unknown=MAX(proactive_state.usd_unknown, excluded.usd_unknown),
+               tokens_unknown=MAX(proactive_state.tokens_unknown, excluded.tokens_unknown),
+               closed=COALESCE(proactive_state.closed, excluded.closed),
+               max_wakes=MIN(proactive_state.max_wakes, excluded.max_wakes),
+               max_spawns=MIN(proactive_state.max_spawns, excluded.max_spawns),
+               max_forks=MIN(proactive_state.max_forks, excluded.max_forks),
+               max_usd=COALESCE(MIN(proactive_state.max_usd, excluded.max_usd), proactive_state.max_usd, excluded.max_usd),
+               max_tokens=COALESCE(MIN(proactive_state.max_tokens, excluded.max_tokens), proactive_state.max_tokens, excluded.max_tokens),
+               updated_at=excluded.updated_at",
+            params![
+                self.session_id, self.owner_token, s.wakes, s.spawns, s.forks, s.usd, tokens,
+                s.cost_unknown, s.usd_unknown, s.tokens_unknown, s.closed, s.max_wakes,
+                s.max_spawns, s.max_forks, s.max_usd, cap
+            ],
+        )?;
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(StoreError::OwnershipLost)
+        }
+    }
+
+    /// The raise path only (`--proactive-raise-limits`): set the limits and `closed` exactly
+    /// as given. Counters are not touched.
+    ///
+    /// # Errors
+    /// `OwnershipLost` when another process holds the session or the row is missing.
+    pub fn reopen(&self, s: &StoredProactive) -> Result<()> {
+        let (_, cap) = Self::bind(s)?;
+        let n = self.db.execute(
+            "UPDATE proactive_state SET closed=?3, max_wakes=?4, max_spawns=?5, max_forks=?6, max_usd=?7, max_tokens=?8, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE session_id=?1 AND EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND owner_token=?2)",
+            params![self.session_id, self.owner_token, s.closed, s.max_wakes, s.max_spawns, s.max_forks, s.max_usd, cap],
+        )?;
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(StoreError::OwnershipLost)
+        }
+    }
+}
+
+/// chela#999 PR-5: one stored proposal (an action an unattended session did not run).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalRow {
+    pub id: i64,
+    pub tool: String,
+    pub input: String,
+    pub reason: String,
+    pub risk: String,
+    pub status: String,
+    pub created_at: String,
+    pub outcome: Option<String>,
+}
+
+/// chela#999 PR-5: the proposals of one session. Writes are guarded by its owner token;
+/// a status moves only by compare-and-set, so an id is decided at most once.
+pub struct ProposalBook {
+    db: Connection,
+    session_id: String,
+    owner_token: String,
+}
+
+impl ProposalBook {
+    /// Store an `open` proposal and return its id.
+    ///
+    /// # Errors
+    /// `OwnershipLost` when another process holds the session; any SQL or I/O error.
+    pub fn insert(&self, tool: &str, input: &str, reason: &str, risk: &str) -> Result<i64> {
+        let n = self.db.execute(
+            "INSERT INTO proposals (session_id, tool, input, reason, risk, status, created_at)
+             SELECT ?1, ?3, ?4, ?5, ?6, 'open', strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND owner_token=?2)",
+            params![self.session_id, self.owner_token, tool, input, reason, risk],
+        )?;
+        if n == 1 {
+            Ok(self.db.last_insert_rowid())
+        } else {
+            Err(StoreError::OwnershipLost)
+        }
+    }
+
+    /// Every proposal of this session, oldest first.
+    ///
+    /// # Errors
+    /// Any SQL or I/O error.
+    pub fn list(&self) -> Result<Vec<ProposalRow>> {
+        let mut stmt = self.db.prepare(
+            "SELECT id, tool, input, reason, risk, status, created_at, outcome FROM proposals WHERE session_id=?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![self.session_id], proposal_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?)
+    }
+
+    /// One proposal of this session; `None` for an unknown id or another session's.
+    ///
+    /// # Errors
+    /// Any SQL or I/O error.
+    pub fn get(&self, id: i64) -> Result<Option<ProposalRow>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id, tool, input, reason, risk, status, created_at, outcome FROM proposals WHERE id=?1 AND session_id=?2",
+                params![id, self.session_id],
+                proposal_row,
+            )
+            .optional()?)
+    }
+
+    /// Move `id` from `from` to `to` (compare-and-set). `false` when the row is not in
+    /// `from` (or not this session's): nothing changed.
+    ///
+    /// # Errors
+    /// `OwnershipLost` when another process holds the session; any SQL or I/O error.
+    pub fn transition(&self, id: i64, from: &str, to: &str, outcome: Option<&str>) -> Result<bool> {
+        let n = self.db.execute(
+            "UPDATE proposals SET status=?4, outcome=COALESCE(?5, outcome), decided_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE id=?1 AND session_id=?2 AND status=?3
+               AND EXISTS (SELECT 1 FROM sessions WHERE id=?2 AND owner_token=?6)",
+            params![id, self.session_id, from, to, outcome, self.owner_token],
+        )?;
+        if n == 1 {
+            Ok(true)
+        } else if self.owned()? {
+            Ok(false)
+        } else {
+            Err(StoreError::OwnershipLost)
+        }
+    }
+
+    fn owned(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND owner_token=?2)",
+            params![self.session_id, self.owner_token],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+fn proposal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalRow> {
+    Ok(ProposalRow {
+        id: r.get(0)?,
+        tool: r.get(1)?,
+        input: r.get(2)?,
+        reason: r.get(3)?,
+        risk: r.get(4)?,
+        status: r.get(5)?,
+        created_at: r.get(6)?,
+        outcome: r.get(7)?,
+    })
+}
+
 /// Context loaded from a prior session for `--continue`.
 #[derive(Debug, Clone)]
 pub struct ContinueContext {
@@ -645,6 +1134,34 @@ pub struct ContinueContext {
     pub task_state: Option<crate::session::TaskState>,
     pub handoff_commit_sha: Option<String>,
     pub chain_depth: u32,
+    /// chela#888 P3a: the prior session's durable goal text, copied into the child session.
+    pub goal: Option<String>,
+    /// chela#888 P3a v2: the goal row could not be read; `goal` is None and the caller must
+    /// not start the child session.
+    pub goal_error: Option<String>,
+}
+
+impl ContinueContext {
+    /// For a continuation path that cannot carry a goal: `Err` when the parent has one or its
+    /// goal could not be read (SESSION-SELECT-FAILCLOSED), else the context unchanged.
+    pub fn require_no_goal(self) -> Result<Self> {
+        let why = match (&self.goal_error, &self.goal) {
+            (Some(e), _) => format!("parent goal could not be read: {e}"),
+            (None, Some(_)) => "this continuation path cannot carry the parent goal".to_string(),
+            (None, None) => return Ok(self),
+        };
+        Err(StoreError::Io(std::io::Error::other(why)))
+    }
+}
+
+/// chela#888 P3a: one row of the `goals` table. chela#999 PR-4: `status` is `active`, `done`
+/// or `blocked: <why>` (the wake gate reads it); `base_commit` is HEAD before the goal's turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalRow {
+    pub goal: String,
+    pub status: String,
+    pub base_commit: Option<String>,
+    pub set_by: String,
 }
 
 impl Drop for SessionStore {
@@ -808,6 +1325,47 @@ CREATE TABLE IF NOT EXISTS orchestrate_tasks (
     )?;
     // chela#489: retry tracking for orchestrate tasks.
     ensure_column(db, "orchestrate_tasks", "retries", "INTEGER DEFAULT 0")?;
+    // chela#888 P3a: durable session goal (own block; PR-2/PR-3 edit near init_db)
+    db.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS goals (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+    goal TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    base_commit TEXT,
+    set_by TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+    "#,
+    )?;
+    // chela#999 PR-3: the `--proactive` budget, one row per session (own block).
+    db.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS proactive_state (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+    wakes INTEGER NOT NULL, spawns INTEGER NOT NULL, forks INTEGER NOT NULL,
+    usd REAL NOT NULL, tokens INTEGER NOT NULL,
+    cost_unknown INTEGER NOT NULL, usd_unknown INTEGER NOT NULL, tokens_unknown INTEGER NOT NULL,
+    closed TEXT,
+    max_wakes INTEGER NOT NULL, max_spawns INTEGER NOT NULL, max_forks INTEGER NOT NULL,
+    max_usd REAL, max_tokens INTEGER,
+    updated_at TEXT NOT NULL
+);
+    "#,
+    )?;
+    // chela#999 PR-5: actions an unattended session proposed instead of running (own block).
+    db.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    tool TEXT NOT NULL, input TEXT NOT NULL, reason TEXT NOT NULL, risk TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('open','approved','rejected','refused','executed','failed')),
+    created_at TEXT NOT NULL, decided_at TEXT, outcome TEXT
+);
+    "#,
+    )?;
     // chela#412 Phase 2: continuation columns
     ensure_column(db, "sessions", "parent", "TEXT")?;
     ensure_column(db, "sessions", "chain_depth", "INTEGER DEFAULT 0")?;
@@ -849,6 +1407,41 @@ fn sync_messages_in_tx(
 /// error-path save) was lost that way.
 fn write_transaction(db: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
     Ok(db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
+}
+
+fn fresh_refusal(db: &Connection, id: &str, need_no_proactive: bool) -> Result<Option<String>> {
+    let has_goal: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goals WHERE session_id = ?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    if has_goal {
+        return Ok(Some(format!(
+            "session {id} has a goal and a fresh session would drop it; retry when that session is free, or start without --resume/--continue"
+        )));
+    }
+    if need_no_proactive {
+        let has_proactive: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM proactive_state WHERE session_id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if has_proactive {
+            return Ok(Some(format!(
+                "session {id} has proactive budget state and a fresh session would reset it; retry when that session is free, or start without --resume/--continue"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn insert_fresh_row(db: &Connection, model: &str, cwd: &str, owner_token: &str) -> Result<String> {
+    let id = make_token();
+    db.execute(
+        "INSERT INTO sessions (id, created_at, updated_at, model, cwd, status, owner_token, heartbeat_at) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?2, ?3, 'active', ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+        params![id, model, cwd, owner_token],
+    )?;
+    Ok(id)
 }
 
 fn make_token() -> String {
@@ -963,6 +1556,11 @@ mod tests {
         let cwd = "/tmp/chela-store-resume-fresh-owner";
         let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
         assert!(SessionStore::resume_latest(&path, cwd).unwrap().is_none());
+        assert_eq!(
+            count_sessions(&path),
+            1,
+            "resume_latest never inserts a row"
+        );
         drop(store);
     }
 
@@ -1274,6 +1872,500 @@ mod tests {
         assert!(matches!(err, Err(StoreError::OwnershipLost)));
     }
 
+    // ---- chela#888 P3a: durable goal ----
+
+    #[test]
+    fn goal_roundtrip_upsert_and_clear() {
+        let path = temp_db("goal-rt");
+        let mut store = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-rt").unwrap();
+        assert_eq!(store.load_goal().unwrap(), None);
+        store.set_goal("ship it", "operator").unwrap();
+        let row = store.load_goal().unwrap().unwrap();
+        assert_eq!(row.goal, "ship it");
+        assert_eq!(row.status, "active");
+        assert_eq!(row.base_commit, None);
+        assert_eq!(row.set_by, "operator");
+        // upsert: second set replaces, still one row
+        store.set_goal("ship it better", "operator").unwrap();
+        let row = store.load_goal().unwrap().unwrap();
+        assert_eq!(
+            (row.goal.as_str(), row.set_by.as_str()),
+            ("ship it better", "operator")
+        );
+        let n: i64 = store
+            .db
+            .query_row("SELECT COUNT(*) FROM goals", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        // clear
+        assert!(store.clear_goal().unwrap());
+        assert!(!store.clear_goal().unwrap());
+        assert_eq!(store.load_goal().unwrap(), None);
+    }
+
+    #[test]
+    fn goal_write_with_foreign_owner_is_refused_and_row_unchanged() {
+        let path = temp_db("goal-owner");
+        let mut store = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-owner").unwrap();
+        store.set_goal("mine", "model").unwrap();
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute(
+                "UPDATE sessions SET owner_token='stolen' WHERE id=?1",
+                params![store.session_id()],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.set_goal("theirs", "model"),
+            Err(StoreError::OwnershipLost)
+        ));
+        assert!(matches!(store.clear_goal(), Err(StoreError::OwnershipLost)));
+        assert_eq!(store.load_goal().unwrap().unwrap().goal, "mine");
+    }
+
+    #[test]
+    fn goals_table_is_created_on_an_older_db_and_reopen_is_a_noop() {
+        let path = temp_db("goal-migrate");
+        let cwd = "/tmp/chela-goal-migrate";
+        let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        store.db.execute_batch("DROP TABLE goals").unwrap();
+        drop(store);
+        let mut second = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        second.set_goal("g", "operator").unwrap();
+        let cols: Vec<String> = second
+            .db
+            .prepare("SELECT name FROM pragma_table_info('goals') ORDER BY cid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            cols,
+            [
+                "session_id",
+                "goal",
+                "status",
+                "base_commit",
+                "set_by",
+                "created_at",
+                "updated_at"
+            ]
+        );
+        drop(second);
+        let third = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        assert_eq!(
+            third.load_goal().unwrap(),
+            None,
+            "a new session has its own (empty) goal"
+        );
+    }
+
+    #[test]
+    fn goals_are_isolated_between_sessions() {
+        let path = temp_db("goal-iso");
+        let mut a = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-iso-a").unwrap();
+        let mut b = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-iso-b").unwrap();
+        a.set_goal("goal a", "operator").unwrap();
+        assert_eq!(b.load_goal().unwrap(), None);
+        b.set_goal("goal b", "operator").unwrap();
+        assert_eq!(a.load_goal().unwrap().unwrap().goal, "goal a");
+        assert!(b.clear_goal().unwrap());
+        assert_eq!(a.load_goal().unwrap().unwrap().goal, "goal a");
+    }
+
+    #[test]
+    fn load_for_continue_carries_the_goal() {
+        let path = temp_db("goal-continue");
+        let cwd = "/tmp/chela-goal-continue";
+        let mut parent = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let bare =
+            SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-continue-bare").unwrap();
+        assert_eq!(
+            parent.load_for_continue(parent.session_id()).unwrap().goal,
+            None
+        );
+        parent.set_goal("carry me", "operator").unwrap();
+        let ctx = parent.load_for_continue(parent.session_id()).unwrap();
+        assert_eq!(ctx.goal.as_deref(), Some("carry me"));
+        assert_eq!(
+            bare.load_for_continue(bare.session_id()).unwrap().goal,
+            None
+        );
+    }
+
+    // ---- chela#999 PR-4a: SESSION-SELECT-PROOF ----
+
+    /// Two live-owned-by-this-process rows for `cwd` with identical `updated_at`.
+    fn tied_pair(name: &str, cwd: &str) -> (PathBuf, SessionStore, SessionStore) {
+        let path = temp_db(name);
+        let a = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let b = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        assert!(b.session_id() > a.session_id(), "tiebreak needs b > a");
+        let db = Connection::open(&path).unwrap();
+        db.execute("UPDATE sessions SET updated_at='2030-01-01T00:00:00Z'", [])
+            .unwrap();
+        (path, a, b)
+    }
+
+    fn free_owner(path: &Path, id: &str) {
+        Connection::open(path)
+            .unwrap()
+            .execute("UPDATE sessions SET owner_token=NULL WHERE id=?1", [id])
+            .unwrap();
+    }
+
+    fn add_proactive_row(path: &Path, id: &str, closed: Option<&str>) {
+        Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT INTO proactive_state (session_id, wakes, spawns, forks, usd, tokens, cost_unknown, usd_unknown, tokens_unknown, closed, max_wakes, max_spawns, max_forks, updated_at) VALUES (?1,0,0,0,0,0,0,0,0,?2,1,1,1,'2030-01-01T00:00:00Z')",
+                params![id, closed],
+            )
+            .unwrap();
+    }
+
+    fn count_sessions(path: &Path) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// chela#999 PR-5 T-resume: a resumed session lists its open proposals with the same
+    /// ids; another session sees none of them and cannot decide them.
+    #[test]
+    fn proposals_survive_resume_and_stay_in_their_session() {
+        let (path, cwd) = (temp_db("prop-resume"), "/tmp/prop-resume");
+        let (id, pid) = {
+            let s = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+            let book = s.proposal_book().unwrap();
+            let pid = book
+                .insert("bash", r#"{"command":"ls"}"#, "asks", "tier.bash")
+                .unwrap();
+            (s.session_id().to_string(), pid)
+        };
+        let Selected::Resumed(s) = SessionStore::select_for_resume(&path, cwd, "m", false).unwrap()
+        else {
+            panic!("expected Resumed");
+        };
+        assert_eq!(s.session_id(), id);
+        let rows = s.proposal_book().unwrap().list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].id, rows[0].status.as_str()), (pid, "open"));
+        assert_eq!(rows[0].input, r#"{"command":"ls"}"#);
+        let other = SessionStore::open_or_create(&path, "m", "/tmp/prop-other").unwrap();
+        let other = other.proposal_book().unwrap();
+        assert!(other.list().unwrap().is_empty());
+        assert_eq!(other.get(pid).unwrap(), None);
+        assert!(!other.transition(pid, "open", "rejected", None).unwrap());
+        assert_eq!(
+            s.proposal_book().unwrap().get(pid).unwrap().unwrap().status,
+            "open"
+        );
+    }
+
+    /// chela#999 PR-5: a status moves once (CAS); a second approve changes nothing, and a
+    /// book whose session was taken over cannot write.
+    #[test]
+    fn proposal_transition_is_compare_and_set() {
+        let path = temp_db("prop-cas");
+        let s = SessionStore::open_or_create(&path, "m", "/tmp/prop-cas").unwrap();
+        let book = s.proposal_book().unwrap();
+        let pid = book.insert("bash", "{}", "asks", "tier.bash").unwrap();
+        assert!(book.transition(pid, "open", "approved", None).unwrap());
+        assert!(!book.transition(pid, "open", "approved", None).unwrap());
+        assert!(book
+            .transition(pid, "approved", "executed", Some("ok"))
+            .unwrap());
+        let row = book.get(pid).unwrap().unwrap();
+        assert_eq!(
+            (row.status.as_str(), row.outcome.as_deref()),
+            ("executed", Some("ok"))
+        );
+        assert!(book.get(pid + 1).unwrap().is_none());
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE sessions SET owner_token='thief'", [])
+            .unwrap();
+        assert!(matches!(
+            book.insert("bash", "{}", "asks", "tier.bash"),
+            Err(StoreError::OwnershipLost)
+        ));
+        assert!(matches!(
+            book.transition(pid, "executed", "failed", None),
+            Err(StoreError::OwnershipLost)
+        ));
+    }
+
+    #[test]
+    fn select_b1_no_row_is_fresh() {
+        let path = temp_db("sel-b1");
+        match SessionStore::select_for_resume(&path, "/tmp/sel-b1", "m", false).unwrap() {
+            Selected::Fresh(s) => assert_eq!(count_sessions(&path), 1, "{}", s.session_id()),
+            _ => panic!("expected Fresh"),
+        }
+    }
+
+    #[test]
+    fn select_b2_free_row_is_claimed() {
+        let (path, cwd) = (temp_db("sel-b2"), "/tmp/sel-b2");
+        let id = {
+            let s = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+            s.session_id().to_string()
+        };
+        match SessionStore::select_for_resume(&path, cwd, "m", true).unwrap() {
+            Selected::Resumed(s) => assert_eq!(s.session_id(), id),
+            _ => panic!("expected Resumed"),
+        }
+        assert_eq!(count_sessions(&path), 1);
+    }
+
+    #[test]
+    fn select_b3_busy_clean_row_is_fresh_in_the_same_tx_and_old_row_untouched() {
+        let (path, cwd) = (temp_db("sel-b3"), "/tmp/sel-b3");
+        let busy = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        match SessionStore::select_for_resume(&path, cwd, "m", true).unwrap() {
+            Selected::Fresh(s) => {
+                assert_ne!(s.session_id(), busy.session_id());
+                assert_eq!(count_sessions(&path), 2);
+            }
+            _ => panic!("expected Fresh"),
+        }
+        let owner: Option<String> = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT owner_token FROM sessions WHERE id=?1",
+                [busy.session_id()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(owner.is_some(), "the busy row keeps its owner");
+    }
+
+    #[test]
+    fn select_b4_busy_row_with_goal_is_refused() {
+        let (path, cwd) = (temp_db("sel-b4"), "/tmp/sel-b4");
+        let mut busy = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        busy.set_goal("g", "operator").unwrap();
+        match SessionStore::select_for_resume(&path, cwd, "m", false).unwrap() {
+            Selected::Refused(m) => assert!(m.contains(busy.session_id()), "{m}"),
+            _ => panic!("expected Refused"),
+        }
+        assert_eq!(count_sessions(&path), 1, "a refusal inserts nothing");
+    }
+
+    #[test]
+    fn select_b5_tied_updated_at_proof_is_about_the_higher_id() {
+        // `_a` stays alive: it owns the lower-id row for the whole test
+        let (path, _a, mut b) = tied_pair("sel-b5", "/tmp/sel-b5");
+        b.set_goal("g", "operator").unwrap();
+        // set_goal bumps b's updated_at; re-tie both rows
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE sessions SET updated_at='2030-01-01T00:00:00Z'", [])
+            .unwrap();
+        match SessionStore::select_for_resume(&path, "/tmp/sel-b5", "m", false).unwrap() {
+            Selected::Refused(m) => assert!(m.contains(b.session_id()), "{m}"),
+            _ => panic!("expected Refused for the higher id"),
+        }
+    }
+
+    #[test]
+    fn select_b6_tied_updated_at_claims_the_higher_id() {
+        let (path, a, b) = tied_pair("sel-b6", "/tmp/sel-b6");
+        let (a_id, b_id) = (a.session_id().to_string(), b.session_id().to_string());
+        drop(b);
+        free_owner(&path, &b_id);
+        drop(a);
+        // a is now free too; make only b free by re-owning a
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET owner_token='x', heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?1",
+                [&a_id],
+            )
+            .unwrap();
+        match SessionStore::select_for_resume(&path, "/tmp/sel-b6", "m", false).unwrap() {
+            Selected::Resumed(s) => assert_eq!(s.session_id(), b_id),
+            _ => panic!("expected Resumed"),
+        }
+    }
+
+    #[test]
+    fn select_b7_b8_proactive_row_blocks_fresh_only_under_proactive() {
+        for closed in [None, Some("done")] {
+            let (path, cwd) = (temp_db("sel-b7"), "/tmp/sel-b7");
+            let busy = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+            add_proactive_row(&path, busy.session_id(), closed);
+            match SessionStore::select_for_resume(&path, cwd, "m", true).unwrap() {
+                Selected::Refused(m) => assert!(m.contains(busy.session_id()), "{m}"),
+                _ => panic!("B7: expected Refused (closed={closed:?})"),
+            }
+            assert_eq!(count_sessions(&path), 1);
+            // B8: a non-proactive run spends no budget
+            assert!(matches!(
+                SessionStore::select_for_resume(&path, cwd, "m", false).unwrap(),
+                Selected::Fresh(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn select_b9_fresh_guard_checks_the_claimed_row() {
+        let (path, cwd) = (temp_db("sel-b9"), "/tmp/sel-b9");
+        let mut s = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        assert_eq!(s.fresh_guard(true).unwrap(), None);
+        add_proactive_row(&path, s.session_id(), None);
+        assert!(s.fresh_guard(true).unwrap().is_some());
+        assert_eq!(s.fresh_guard(false).unwrap(), None);
+        s.set_goal("g", "operator").unwrap();
+        assert!(s.fresh_guard(false).unwrap().is_some());
+    }
+
+    #[test]
+    fn select_b10_store_error_is_an_error() {
+        let path = temp_db("sel-b10");
+        std::fs::write(path.with_file_name("f"), b"x").unwrap();
+        assert!(
+            SessionStore::select_for_resume(&path.with_file_name("f/s.db"), "/c", "m", false)
+                .is_err()
+        );
+    }
+
+    // ---- chela#999 PR-4a: GOAL-OPERATOR-AUTHORITY ----
+
+    #[test]
+    fn goal_b11_b12_model_sets_and_replaces_its_own_goal() {
+        let path = temp_db("goal-b11");
+        let mut s = SessionStore::open_or_create(&path, "m", "/tmp/goal-b11").unwrap();
+        s.set_goal("first", "model").unwrap();
+        assert_eq!(s.load_goal().unwrap().unwrap().set_by, "model");
+        s.set_goal("second", "model").unwrap();
+        assert_eq!(s.load_goal().unwrap().unwrap().goal, "second");
+    }
+
+    #[test]
+    fn goal_b13_model_cannot_replace_operator_or_continued_goal() {
+        for by in ["operator", "continued"] {
+            let path = temp_db("goal-b13");
+            let mut s = SessionStore::open_or_create(&path, "m", "/tmp/goal-b13").unwrap();
+            s.set_goal("mine", by).unwrap();
+            assert!(matches!(
+                s.set_goal("theirs", "model"),
+                Err(StoreError::GoalProtected)
+            ));
+            let row = s.load_goal().unwrap().unwrap();
+            assert_eq!((row.goal.as_str(), row.set_by.as_str()), ("mine", by));
+        }
+    }
+
+    #[test]
+    fn goal_b14_operator_replaces_model_goal_and_clear_works() {
+        let path = temp_db("goal-b14");
+        let mut s = SessionStore::open_or_create(&path, "m", "/tmp/goal-b14").unwrap();
+        s.set_goal("m", "model").unwrap();
+        s.set_goal("op", "operator").unwrap();
+        assert_eq!(s.load_goal().unwrap().unwrap().set_by, "operator");
+        assert!(s.clear_goal().unwrap());
+    }
+
+    #[test]
+    fn require_no_goal_arms() {
+        let c = |goal: Option<&str>, e: Option<&str>| ContinueContext {
+            parent_id: "p".into(),
+            handoff_summary: None,
+            task_state: None,
+            handoff_commit_sha: None,
+            chain_depth: 0,
+            goal: goal.map(Into::into),
+            goal_error: e.map(Into::into),
+        };
+        assert!(c(None, None).require_no_goal().is_ok());
+        assert!(c(Some("g"), None).require_no_goal().is_err());
+        assert!(c(None, Some("x")).require_no_goal().is_err());
+    }
+
+    fn raw_status(path: &Path) -> (String, Option<String>) {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row("SELECT status, base_commit FROM goals", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+    }
+
+    /// chela#999 PR-4 (G3, AC2): a status write commits at once and needs a goal row.
+    #[test]
+    fn goal_status_write_persists_and_needs_a_row() {
+        let path = temp_db("goal-status");
+        let mut store = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-status").unwrap();
+        assert!(!store.set_goal_status("done").unwrap(), "no row");
+        store.set_goal("g", "model").unwrap();
+        assert!(store.set_goal_status("blocked: ci red").unwrap());
+        assert_eq!(raw_status(&path).0, "blocked: ci red");
+        assert_eq!(
+            store.load_goal().unwrap().unwrap().status,
+            "blocked: ci red"
+        );
+    }
+
+    /// chela#999 PR-4 (G13, store layer): the model upsert never reopens a done or blocked
+    /// goal; the operator's does (G12).
+    #[test]
+    fn store_model_set_goal_does_not_reopen_done() {
+        let path = temp_db("goal-g13");
+        let mut store = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-g13").unwrap();
+        store.set_goal("mine", "model").unwrap();
+        for status in ["done", "blocked: stuck"] {
+            store.set_goal_status(status).unwrap();
+            assert!(matches!(
+                store.set_goal("reopen", "model"),
+                Err(StoreError::GoalProtected)
+            ));
+            let row = store.load_goal().unwrap().unwrap();
+            assert_eq!((row.goal.as_str(), row.status.as_str()), ("mine", status));
+        }
+        store.set_goal("operator reopens", "operator").unwrap();
+        assert_eq!(store.load_goal().unwrap().unwrap().status, "active");
+    }
+
+    /// chela#999 PR-4 (Decision 6): the base is written once, only while active and unset.
+    #[test]
+    fn set_goal_base_only_when_null_and_active() {
+        let path = temp_db("goal-base");
+        let mut store = SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-base").unwrap();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        assert!(!store.set_goal_base(&a).unwrap(), "no row");
+        store.set_goal("g", "operator").unwrap();
+        assert!(store.set_goal_base(&a).unwrap());
+        assert!(!store.set_goal_base(&b).unwrap(), "already set");
+        assert_eq!(raw_status(&path).1.as_deref(), Some(a.as_str()));
+        store.set_goal("g2", "operator").unwrap();
+        store.set_goal_status("done").unwrap();
+        assert!(!store.set_goal_base(&b).unwrap(), "not active");
+        assert_eq!(raw_status(&path).1, None);
+    }
+
+    // GOAL-LOAD-FAILCLOSED (B6/B7): a goal read error is reported distinctly, not as "no goal".
+    #[test]
+    fn load_for_continue_reports_a_goal_read_error() {
+        let path = temp_db("goal-continue-err");
+        let mut parent =
+            SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-continue-err").unwrap();
+        parent.set_goal("carry me", "operator").unwrap();
+        let ctx = parent.load_for_continue(parent.session_id()).unwrap();
+        assert_eq!(ctx.goal.as_deref(), Some("carry me"));
+        assert_eq!(ctx.goal_error, None);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DROP TABLE goals", [])
+            .unwrap();
+        let ctx = parent.load_for_continue(parent.session_id()).unwrap();
+        assert_eq!(ctx.goal, None);
+        assert!(ctx.goal_error.is_some());
+    }
+
     #[test]
     fn claim_retry_atomic_increment() {
         let path = temp_db("claim-retry");
@@ -1320,5 +2412,137 @@ mod tests {
             .unwrap()
             .any(|name| name.as_deref() == Ok("retries"));
         assert!(has_col, "retries column must exist after schema init");
+    }
+
+    fn row(wakes: u32, closed: Option<&str>) -> StoredProactive {
+        StoredProactive {
+            wakes,
+            spawns: 1,
+            forks: 0,
+            usd: 0.5,
+            tokens: 10,
+            cost_unknown: false,
+            usd_unknown: false,
+            tokens_unknown: false,
+            closed: closed.map(str::to_string),
+            max_wakes: 5,
+            max_spawns: 5,
+            max_forks: 5,
+            max_usd: Some(2.0),
+            max_tokens: None,
+        }
+    }
+
+    fn proactive_store(name: &str) -> (PathBuf, SessionStore, ProactiveLedger) {
+        let path = temp_db(name);
+        let store = SessionStore::open_or_create(&path, "m", "/tmp/chela-proactive").unwrap();
+        let ledger = store.proactive_ledger().unwrap();
+        (path, store, ledger)
+    }
+
+    /// T-MISSING (B9): a session that never had a budget loads `None`.
+    #[test]
+    fn proactive_missing_row_loads_none() {
+        let (_p, _s, ledger) = proactive_store("pro-missing");
+        assert_eq!(ledger.load().unwrap(), None);
+    }
+
+    /// T-MONO-SQL: a lower counter, a wider limit or a cleared `closed` never changes the row.
+    #[test]
+    fn proactive_save_is_monotone_in_sql() {
+        let (_p, _s, ledger) = proactive_store("pro-mono");
+        ledger.save(&row(3, Some("max_wakes 3 reached"))).unwrap();
+        let mut lower = row(1, None);
+        lower.max_wakes = 99;
+        lower.max_usd = None;
+        lower.usd = 0.0;
+        ledger.save(&lower).unwrap();
+        let held = ledger.load().unwrap().unwrap();
+        assert_eq!(held.wakes, 3);
+        assert_eq!(held.usd, 0.5);
+        assert_eq!(held.closed.as_deref(), Some("max_wakes 3 reached"));
+        assert_eq!((held.max_wakes, held.max_usd), (5, Some(2.0)));
+        let mut narrower = row(3, None);
+        narrower.max_wakes = 2;
+        narrower.max_tokens = Some(7);
+        ledger.save(&narrower).unwrap();
+        let held = ledger.load().unwrap().unwrap();
+        assert_eq!((held.max_wakes, held.max_tokens), (2, Some(7)));
+    }
+
+    /// T-REOPEN: `reopen` sets the limits and `closed` exactly; counters keep their value.
+    #[test]
+    fn proactive_reopen_sets_limits_and_closed_only() {
+        let (_p, _s, ledger) = proactive_store("pro-reopen");
+        ledger.save(&row(3, Some("max_wakes 5 reached"))).unwrap();
+        let mut raised = row(0, None);
+        raised.max_wakes = 50;
+        raised.max_usd = None;
+        ledger.reopen(&raised).unwrap();
+        let held = ledger.load().unwrap().unwrap();
+        assert_eq!((held.wakes, held.closed), (3, None));
+        assert_eq!((held.max_wakes, held.max_usd), (50, None));
+    }
+
+    /// T-OWNER (B11): another owner's session is never written, by `save` or `reopen`.
+    #[test]
+    fn proactive_write_without_ownership_is_refused() {
+        let (path, store, ledger) = proactive_store("pro-owner");
+        ledger.save(&row(1, None)).unwrap();
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute(
+                "UPDATE sessions SET owner_token='stolen' WHERE id=?1",
+                params![store.session_id()],
+            )
+            .unwrap();
+        assert!(matches!(
+            ledger.save(&row(2, None)),
+            Err(StoreError::OwnershipLost)
+        ));
+        assert!(matches!(
+            ledger.reopen(&row(2, None)),
+            Err(StoreError::OwnershipLost)
+        ));
+        assert_eq!(ledger.load().unwrap().unwrap().wakes, 1);
+    }
+
+    /// T-CORRUPT (B8): a wrong type or a negative figure is an error, never a default.
+    #[test]
+    fn proactive_corrupt_row_is_an_error() {
+        for (name, set) in [
+            ("pro-corrupt-type", "wakes='x'"),
+            ("pro-corrupt-usd", "usd=-1"),
+            ("pro-corrupt-count", "spawns=-3"),
+        ] {
+            let (path, store, ledger) = proactive_store(name);
+            ledger.save(&row(1, None)).unwrap();
+            Connection::open(&path)
+                .unwrap()
+                .execute(
+                    &format!("UPDATE proactive_state SET {set} WHERE session_id=?1"),
+                    params![store.session_id()],
+                )
+                .unwrap();
+            assert!(ledger.load().is_err(), "{set}");
+        }
+    }
+
+    /// T-MIGRATE (B12): a database made before this table gains it on open.
+    #[test]
+    fn proactive_table_migrates_into_an_old_database() {
+        let path = temp_db("pro-migrate");
+        {
+            let store = SessionStore::open_or_create(&path, "m", "/tmp/chela-proactive").unwrap();
+            drop(store);
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch("DROP TABLE proactive_state;")
+                .unwrap();
+        }
+        let store = SessionStore::resume_latest(&path, "/tmp/chela-proactive")
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.proactive_ledger().unwrap().load().unwrap(), None);
     }
 }

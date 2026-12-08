@@ -316,6 +316,9 @@ impl Default for ToolOutputBudgets {
                 ("set_task_goal", 20_000),
                 ("update_task_ac", 20_000),
                 ("task_phase", 20_000),
+                // chela#888 P3a: goal tools return a short ack or the goal text (<= 2000 chars).
+                ("get_goal", 20_000),
+                ("set_goal", 20_000),
                 ("agent_status", 20_000),
                 // chela#610: monitor_check pages are pre-budgeted at 32K in the
                 // tool; the render ceiling covers the envelope + metadata lines.
@@ -766,6 +769,8 @@ mod tests {
         assert_eq!(budgets.for_tool("set_task_goal"), 20_000);
         assert_eq!(budgets.for_tool("update_task_ac"), 20_000);
         assert_eq!(budgets.for_tool("task_phase"), 20_000);
+        assert_eq!(budgets.for_tool("get_goal"), 20_000);
+        assert_eq!(budgets.for_tool("set_goal"), 20_000);
         assert_eq!(budgets.for_tool("done"), NO_TRUNCATION);
     }
 

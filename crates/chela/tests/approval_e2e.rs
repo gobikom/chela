@@ -195,10 +195,26 @@ fn mock_provider_with(first: String, bodies: Arc<Mutex<Vec<String>>>) -> String 
                 };
                 bodies.lock().expect("bodies").push(body.clone());
                 let results = body.matches(r#""type":"tool_result""#).count();
-                let reply = first
-                    .split('\u{1e}')
-                    .nth(results)
-                    .map_or_else(text_sse, str::to_string);
+                // chela#1202: `\u{1f}<parent first>\u{1f}<child first>` serves a parent (it
+                // offers the `agent` tool) and its spawned child (it does not) apart.
+                let reply = if let Some(roles) = first.strip_prefix('\u{1f}') {
+                    let (parent_first, child_first) = roles.split_once('\u{1f}').expect("roles");
+                    let mine = if body.contains(r#""name":"agent""#) {
+                        parent_first
+                    } else {
+                        child_first
+                    };
+                    if results == 0 {
+                        mine.to_string()
+                    } else {
+                        text_sse()
+                    }
+                } else {
+                    first
+                        .split('\u{1e}')
+                        .nth(results)
+                        .map_or_else(text_sse, str::to_string)
+                };
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
@@ -1894,6 +1910,114 @@ fn a_resent_prompt_ends_with_turn_end_duplicate_skipped_and_no_provider_call() {
             .iter()
             .any(|e| e["type"] == "turn_start" || e["type"] == "message"),
         "{events:#?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// chela#1202 B13b: a child's `--approval-parent-tools bash` makes its bash a refusal, with
+/// no human to ask: no `approval_request`, the command never runs, and the model is told
+/// no human is attached. The control run (same call, no flag) must run it, so the denial is
+/// the flag's doing and not a bash that never starts.
+#[cfg(target_os = "linux")]
+#[test]
+fn t1202_child_flag_denies_bash_e2e() {
+    let run = |tag: &str, flag: bool| {
+        let ws = ws_of(tag);
+        let mut args = vec!["--sandbox", "workspace-write", "--cwd", ws.as_str()];
+        if flag {
+            args.extend(["--approval-parent-tools", "bash"]);
+        }
+        let mut session = Session::start_full(
+            tag,
+            |_| bash_call_sse("echo ran >> ran.log"),
+            false,
+            &[],
+            &args,
+            "{}",
+        );
+        session.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
+        session.wait_for("turn_end", |e| e["type"] == "turn_end");
+        let bodies = session.bodies.lock().expect("bodies").clone();
+        let (events, _, root) = session.finish();
+        let ran = std::path::Path::new(&ws).join("ran.log").exists();
+        let _ = std::fs::remove_dir_all(root);
+        (events, bodies, ran)
+    };
+    let (events, bodies, ran) = run("k1202b", true);
+    assert!(
+        events.iter().all(|e| e["type"] != "approval_request"),
+        "a child has no human to ask: {events:#?}"
+    );
+    assert!(!ran, "the forced-approval bash ran in the child");
+    assert!(
+        bodies.iter().any(|b| b.contains("no human is attached")),
+        "the child's model was not told why: {bodies:#?}"
+    );
+    let (_, _, control_ran) = run("k1202c", false);
+    assert!(
+        control_ran,
+        "control: without the flag the same bash call must run"
+    );
+}
+
+/// chela#1202 B13: an ATTENDED parent spawns a child whose definition allows bash. The child
+/// cannot run it (the parent would have asked a human), the parent is never asked on the
+/// child's behalf, and the model in the child is told no human is attached.
+#[cfg(target_os = "linux")]
+#[test]
+fn t1202_attended_parent_child_cannot_run_bash_e2e() {
+    let ws = ws_of("k1202a");
+    let spawn = tool_call_sse(
+        "agent",
+        &json!({"subagent_type": "rev", "description": "run", "prompt": "run it"}),
+    );
+    let first = format!(
+        "\u{1f}{spawn}\u{1f}{}",
+        bash_call_sse("echo ran >> ran.log")
+    );
+    let mut session = Session::start_full(
+        "k1202a",
+        move |root| {
+            // The session setup wipes the root first, so write the definition from here
+            // (under both the process cwd and `--cwd`).
+            for base in [root.to_path_buf(), root.join("ws")] {
+                let agents = base.join(".claude/agents");
+                std::fs::create_dir_all(&agents).expect("agents dir");
+                std::fs::write(
+                    agents.join("rev.md"),
+                    "---\nname: rev\ndescription: runs shell\ntools: Bash\nmodel: sonnet\n---\nYou run commands.",
+                )
+                .expect("definition");
+            }
+            first.clone()
+        },
+        true,
+        &[],
+        &[
+            "--policy",
+            "allow-all",
+            "--sandbox",
+            "workspace-write",
+            "--cwd",
+            &ws,
+        ],
+        "{}",
+    );
+    session.send(json!({"type": "prompt", "id": "p1", "text": "delegate"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let bodies = session.bodies.lock().expect("bodies").clone();
+    let (events, _, root) = session.finish();
+    assert!(
+        events.iter().all(|e| e["type"] != "approval_request"),
+        "the child must not surface an approval to the parent's human: {events:#?}"
+    );
+    assert!(
+        !std::path::Path::new(&ws).join("ran.log").exists(),
+        "the child ran bash that its attended parent would have asked about"
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains("no human is attached")),
+        "the child's model was not told why: {bodies:#?}"
     );
     let _ = std::fs::remove_dir_all(root);
 }
