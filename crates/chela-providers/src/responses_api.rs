@@ -630,6 +630,8 @@ pub fn messages_to_responses_input(
                 ContentBlock::Text { text } => {
                     input.push(json!({ "role": role, "content": text }));
                 }
+                // DeepSeek/OpenCode only; the Responses API has no such field.
+                ContentBlock::Reasoning { .. } => {}
                 ContentBlock::ToolUse {
                     id,
                     name,
@@ -1487,6 +1489,25 @@ mod tests {
         assert_eq!(input[2]["type"], "function_call_output");
         assert_eq!(input[2]["call_id"], "call_abc");
         assert_eq!(input[2]["output"], "{\"temp\":72}");
+    }
+
+    /// DeepSeek reasoning has no Responses API form: it is skipped, never sent.
+    #[test]
+    fn reasoning_blocks_are_not_sent_to_the_responses_api() {
+        let messages = vec![message(
+            MessageRole::Assistant,
+            vec![
+                ContentBlock::Reasoning {
+                    text: "secret chain".into(),
+                },
+                ContentBlock::Text { text: "hi".into() },
+            ],
+        )];
+        let input = messages_to_responses_input(None, &messages, None);
+        assert_eq!(input.len(), 1);
+        assert!(!serde_json::to_string(&input)
+            .unwrap()
+            .contains("secret chain"));
     }
 
     #[test]

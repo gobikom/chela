@@ -26,6 +26,11 @@ pub enum ContentBlock {
     Text {
         text: String,
     },
+    /// DeepSeek/OpenCode `reasoning_content` of one assistant turn. Never shown or searched;
+    /// only echoed back to those providers, which reject a thinking tool loop without it.
+    Reasoning {
+        text: String,
+    },
     ToolUse {
         id: String,
         name: String,
@@ -488,6 +493,7 @@ impl ContentBlock {
     pub fn plain_text(&self) -> String {
         match self {
             Self::Text { text } => text.clone(),
+            Self::Reasoning { .. } => String::new(),
             Self::ToolUse { name, input, .. } => format!("{name} {input}"),
             Self::ToolResult {
                 tool_name, output, ..
@@ -501,6 +507,13 @@ impl ContentBlock {
         match self {
             Self::Text { text } => {
                 object.insert("type".to_string(), JsonValue::String("text".to_string()));
+                object.insert("text".to_string(), JsonValue::String(text.clone()));
+            }
+            Self::Reasoning { text } => {
+                object.insert(
+                    "type".to_string(),
+                    JsonValue::String("reasoning".to_string()),
+                );
                 object.insert("text".to_string(), JsonValue::String(text.clone()));
             }
             Self::ToolUse { id, name, input } => {
@@ -547,6 +560,9 @@ impl ContentBlock {
             .ok_or_else(|| SessionError::Format("missing block type".to_string()))?
         {
             "text" => Ok(Self::Text {
+                text: required_string(object, "text")?,
+            }),
+            "reasoning" => Ok(Self::Reasoning {
                 text: required_string(object, "text")?,
             }),
             "tool_use" => Ok(Self::ToolUse {
@@ -850,6 +866,44 @@ mod tests {
             vec![1, 2, 3]
         );
         assert_eq!(restored.next_id, 4);
+    }
+
+    /// DeepSeek reasoning survives save/load in place; a session without it serialises with
+    /// no `reasoning` key, so files written before the block existed load exactly as before.
+    #[test]
+    fn reasoning_block_round_trips_and_old_sessions_are_unchanged() {
+        let dir = std::env::temp_dir().join(format!("chela-reasoning-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let save_and_load = |name: &str, session: &Session| {
+            let path = dir.join(name);
+            session.save_to_path(&path).expect("save");
+            let text = fs::read_to_string(&path).expect("read");
+            (Session::load_from_path(&path).expect("load"), text)
+        };
+
+        let old = sample_session();
+        let (old_loaded, old_text) = save_and_load("old.json", &old);
+        assert!(!old_text.contains("reasoning"), "{old_text}");
+        assert_eq!(old_loaded, old);
+
+        let mut session = sample_session();
+        session.push(ConversationMessage::assistant(vec![
+            ContentBlock::Reasoning {
+                text: "weigh the options".to_string(),
+            },
+            ContentBlock::Text {
+                text: "done".to_string(),
+            },
+        ]));
+        let (loaded, text) = save_and_load("new.json", &session);
+        assert!(text.contains("\"reasoning\""));
+        assert_eq!(loaded, session);
+        assert!(matches!(
+            loaded.messages[3].blocks[0],
+            ContentBlock::Reasoning { .. }
+        ));
+        assert_eq!(loaded.messages[3].plain_text(), "done");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

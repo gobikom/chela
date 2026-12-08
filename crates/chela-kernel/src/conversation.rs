@@ -40,6 +40,8 @@ pub struct ApiRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssistantEvent {
     TextDelta(String),
+    /// DeepSeek/OpenCode `reasoning_content`. Kept on the message, never shown as text.
+    ReasoningDelta(String),
     ToolUse {
         id: String,
         name: String,
@@ -6426,7 +6428,8 @@ where
                     ContentBlock::ToolUse { id, name, input } => {
                         self.observer.on_tool_call(id, name, input);
                     }
-                    ContentBlock::ToolResult { .. } => {}
+                    // Reasoning is echoed to the provider only; no observer sees it.
+                    ContentBlock::Reasoning { .. } | ContentBlock::ToolResult { .. } => {}
                 }
             }
 
@@ -7797,6 +7800,7 @@ fn build_assistant_message(
     events: Vec<AssistantEvent>,
 ) -> Result<(ConversationMessage, Option<TokenUsage>, Option<TokenUsage>), RuntimeError> {
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut blocks = Vec::new();
     let mut finished = false;
     let mut usage = None;
@@ -7805,6 +7809,7 @@ fn build_assistant_message(
     for event in events {
         match event {
             AssistantEvent::TextDelta(delta) => text.push_str(&delta),
+            AssistantEvent::ReasoningDelta(delta) => reasoning.push_str(&delta),
             AssistantEvent::ToolUse { id, name, input } => {
                 flush_text_block(&mut text, &mut blocks);
                 blocks.push(ContentBlock::ToolUse { id, name, input });
@@ -7831,6 +7836,10 @@ fn build_assistant_message(
     }
     if blocks.is_empty() {
         return Err(RuntimeError::new("assistant stream produced no content"));
+    }
+    // One Reasoning block, first: the provider takes it as a field of the whole message.
+    if !reasoning.is_empty() {
+        blocks.insert(0, ContentBlock::Reasoning { text: reasoning });
     }
 
     Ok((
@@ -8108,6 +8117,137 @@ mod tests {
             (400, 100),
             "the reports cover every token the turn is priced from"
         );
+    }
+
+    /// DeepSeek reasoning: kept first on its assistant message, handed back on the next
+    /// request, and never shown by any observer callback or the final answer.
+    #[test]
+    fn reasoning_is_kept_first_echoed_in_the_next_request_and_never_shown() {
+        struct Thinking(u32);
+        impl ApiClient for Thinking {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.0 += 1;
+                if self.0 == 1 {
+                    return Ok(finished(vec![
+                        AssistantEvent::ReasoningDelta("SECRET-R".to_string()),
+                        AssistantEvent::ReasoningDelta("EASONING".to_string()),
+                        AssistantEvent::TextDelta("hmm".to_string()),
+                        AssistantEvent::ToolUse {
+                            id: "t1".to_string(),
+                            name: "noop".to_string(),
+                            input: "{}".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                let assistant = request
+                    .messages
+                    .iter()
+                    .find(|m| m.role == MessageRole::Assistant)
+                    .expect("first assistant turn is in the request");
+                assert_eq!(
+                    assistant.blocks[0],
+                    ContentBlock::Reasoning {
+                        text: "SECRET-REASONING".to_string()
+                    },
+                    "one Reasoning block, first"
+                );
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("done".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        #[derive(Default)]
+        struct Shown(Rc<RefCell<Vec<String>>>);
+        impl TurnObserver for Shown {
+            fn on_text_delta(&mut self, delta: &str) {
+                self.0.borrow_mut().push(delta.to_string());
+            }
+            fn on_assistant_text(&mut self, text: &str) {
+                self.0.borrow_mut().push(text.to_string());
+            }
+            fn on_tool_call(&mut self, id: &str, name: &str, input: &str) {
+                self.0.borrow_mut().push(format!("{id}{name}{input}"));
+            }
+            fn on_tool_result(&mut self, id: &str, output: &str, _: bool) {
+                self.0.borrow_mut().push(format!("{id}{output}"));
+            }
+        }
+        let shown = Shown::default();
+        let seen = Rc::clone(&shown.0);
+        let executor = StaticToolExecutor::new().register("noop", |_| Ok("ok".to_string()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Thinking(0),
+            executor,
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_observer(Box::new(shown));
+        let summary = runtime.run_turn("go").expect("turn succeeds");
+        assert!(!seen.borrow().is_empty(), "the observer saw the turn");
+        assert!(
+            !seen.borrow().concat().contains("REASONING"),
+            "no observer callback carries reasoning: {:?}",
+            seen.borrow()
+        );
+        assert_eq!(summary.last_assistant_text(100).as_deref(), Some("done"));
+        assert!(runtime
+            .session()
+            .messages
+            .iter()
+            .all(|m| !m.plain_text().contains("REASONING")));
+    }
+
+    #[test]
+    fn a_reasoning_only_stream_is_still_an_empty_response() {
+        // The provider client says why in-band (finish_reason included); the kernel hands the
+        // warning to the observer and still refuses the turn, with no retry added.
+        struct ReasoningOnly(u32);
+        impl ApiClient for ReasoningOnly {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.0 += 1;
+                Ok(finished(vec![
+                    AssistantEvent::ReasoningDelta("thinking".to_string()),
+                    AssistantEvent::ProviderWarning(
+                        "turn carried only 8 chars of reasoning and no text or tool call \
+                         (finish_reason=length)"
+                            .to_string(),
+                    ),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        #[derive(Default)]
+        struct Warned(Rc<RefCell<Vec<String>>>);
+        impl TurnObserver for Warned {
+            fn on_provider_warning(&mut self, message: &str) {
+                self.0.borrow_mut().push(message.to_string());
+            }
+        }
+        let warned = Warned::default();
+        let seen = Rc::clone(&warned.0);
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            ReasoningOnly(0),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_observer(Box::new(warned));
+        let error = runtime
+            .run_turn("go")
+            .expect_err("an empty turn is an error");
+        assert!(error.to_string().contains("no content"), "{error}");
+        assert_eq!(seen.borrow().len(), 1, "{:?}", seen.borrow());
+        assert!(seen.borrow()[0].contains("finish_reason=length"));
+        let error = super::build_assistant_message(vec![
+            AssistantEvent::ReasoningDelta("thinking".to_string()),
+            AssistantEvent::MessageStop,
+        ])
+        .expect_err("no text and no tool call is no content");
+        assert!(error.to_string().contains("no content"), "{error}");
     }
 
     #[test]

@@ -4069,30 +4069,32 @@ fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
             let content = message
                 .blocks
                 .iter()
-                .map(|block| match block {
-                    ContentBlock::Text { text } => InputContentBlock::Text {
+                .filter_map(|block| match block {
+                    // DeepSeek/OpenCode reasoning has no Anthropic wire form.
+                    ContentBlock::Reasoning { .. } => None,
+                    ContentBlock::Text { text } => Some(InputContentBlock::Text {
                         text: text.clone(),
                         cache_control: None,
-                    },
-                    ContentBlock::ToolUse { id, name, input } => InputContentBlock::ToolUse {
+                    }),
+                    ContentBlock::ToolUse { id, name, input } => Some(InputContentBlock::ToolUse {
                         id: id.clone(),
                         name: name.clone(),
                         input: serde_json::from_str(input)
                             .unwrap_or_else(|_| serde_json::json!({ "raw": input })),
-                    },
+                    }),
                     ContentBlock::ToolResult {
                         tool_use_id,
                         output,
                         is_error,
                         ..
-                    } => InputContentBlock::ToolResult {
+                    } => Some(InputContentBlock::ToolResult {
                         tool_use_id: tool_use_id.clone(),
                         content: vec![chela_providers::ToolResultContentBlock::Text {
                             text: output.clone(),
                         }],
                         is_error: *is_error,
                         cache_control: None,
-                    },
+                    }),
                 })
                 .collect::<Vec<_>>();
             (!content.is_empty()).then(|| InputMessage {
@@ -4556,16 +4558,10 @@ impl ApiClient for OpenAIRuntimeClient {
         }
 
         let openai_tools = chela_providers::openai::tools_to_openai(&tools);
-        let openai_messages = chela_providers::openai::messages_to_openai(
-            system.as_deref(),
-            &request.messages,
-            request.task_state.as_deref(),
-        );
-
         // chela#571: [1m] suffix is not valid on Zhipu API — strip before sending.
         let stripped = self.model.replace("[1m]", "");
-        // DeepSeek/OpenCode: routing prefix is not a wire id, and thinking stays off until the
-        // reasoning_content round-trip exists (a thinking tool loop 400s without it).
+        // DeepSeek/OpenCode: routing prefix is not a wire id. Thinking is on, so each assistant
+        // turn's reasoning is echoed back (`reasoning_content`) or a tool loop 400s.
         use chela_providers::ProviderKind as Kind;
         let kind = Kind::detect(&self.model);
         let wire_model = kind.wire_model(&stripped).to_string();
@@ -4576,7 +4572,13 @@ impl ApiClient for OpenAIRuntimeClient {
             Kind::OpenCode => wire_model.starts_with("deepseek-"),
             Kind::Anthropic | Kind::OpenAI | Kind::GLM | Kind::ChatGptCodex | Kind::Grok => false,
         }
-        .then(|| serde_json::json!({"type": "disabled"}));
+        .then(|| serde_json::json!({"type": "enabled"}));
+        let openai_messages = chela_providers::openai::messages_to_openai(
+            system.as_deref(),
+            &request.messages,
+            request.task_state.as_deref(),
+            thinking.is_some(),
+        );
         let chat_request = chela_providers::openai::OpenAIChatRequest {
             model: wire_model,
             messages: openai_messages,
@@ -7297,6 +7299,31 @@ mod tests {
             1,
             "AnthropicRuntimeClient must carry extra_tools even when a bridge is also configured (chela#814)"
         );
+    }
+
+    /// DeepSeek reasoning has no Anthropic wire form: dropped, and a message left empty by it
+    /// is omitted rather than sent with no content.
+    #[test]
+    fn anthropic_conversion_drops_reasoning_blocks() {
+        let messages = vec![
+            ConversationMessage::assistant(vec![
+                ContentBlock::Reasoning {
+                    text: "secret chain".to_string(),
+                },
+                ContentBlock::Text {
+                    text: "hi".to_string(),
+                },
+            ]),
+            ConversationMessage::assistant(vec![ContentBlock::Reasoning {
+                text: "only reasoning".to_string(),
+            }]),
+        ];
+        let converted = convert_messages(&messages);
+        assert_eq!(converted.len(), 1);
+        assert_eq!(converted[0].content.len(), 1);
+        assert!(!serde_json::to_string(&converted[0].content)
+            .unwrap()
+            .contains("secret chain"));
     }
 
     #[test]

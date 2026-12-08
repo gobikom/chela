@@ -298,7 +298,14 @@ impl OpenAIClient {
             .last()
             .is_some_and(|chunk| chunk.choices.is_empty() && chunk.usage.is_some());
         let serving = chunks.iter().find_map(|chunk| chunk.model.clone());
-        let result = tagged_events(chunks, &request.model);
+        let mut result = tagged_events(chunks, &request.model);
+        // Reasoning is kept only for requests that echo it (thinking on): any other provider
+        // would never send it back, so storing it would only bloat the session and estimate.
+        if request.thinking.is_none() {
+            result
+                .0
+                .retain(|e| !matches!(e, AssistantEvent::ReasoningDelta(_)));
+        }
         let guard = hold.filter(|_| terminal_usage);
         let usage = result.0.iter().find_map(|event| match event {
             AssistantEvent::Usage(usage) => Some(*usage),
@@ -364,6 +371,9 @@ impl OpenAIChatRequest {
             if let Some(content) = &mut msg.content {
                 redactor.redact_value(content, &["content", "text", "output"]);
             }
+            if let Some(reasoning) = &mut msg.reasoning_content {
+                *reasoning = redactor.redact(reasoning);
+            }
         }
     }
 }
@@ -373,7 +383,7 @@ pub struct StreamOptions {
     pub include_usage: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OpenAIMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -382,6 +392,9 @@ pub struct OpenAIMessage {
     pub tool_calls: Option<Vec<OpenAIToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// DeepSeek/OpenCode: the assistant turn's reasoning, which a thinking tool loop must echo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -435,6 +448,9 @@ pub struct OpenAIChoice {
 pub struct OpenAIDelta {
     #[serde(default)]
     pub content: Option<String>,
+    /// DeepSeek/OpenCode reasoning, a sibling of `content`.
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
     #[serde(default)]
     pub tool_calls: Option<Vec<OpenAIToolCallDelta>>,
 }
@@ -491,11 +507,14 @@ pub fn tools_to_openai(tools: &[ToolDefinition]) -> Vec<OpenAITool> {
         .collect()
 }
 
-/// Convert chela conversation messages to OpenAI format.
+/// Convert chela conversation messages to OpenAI format. `echo_reasoning` (DeepSeek/OpenCode
+/// thinking requests only) sends `reasoning_content` on EVERY assistant message (its reasoning,
+/// else `""`); every other request drops it, so OpenAI/GLM bodies carry no such key.
 pub fn messages_to_openai(
     system: Option<&str>,
     messages: &[chela_context::ConversationMessage],
     task_state: Option<&str>,
+    echo_reasoning: bool,
 ) -> Vec<OpenAIMessage> {
     let mut result = Vec::new();
 
@@ -503,8 +522,7 @@ pub fn messages_to_openai(
         result.push(OpenAIMessage {
             role: "system".to_string(),
             content: Some(Value::String(sys.to_string())),
-            tool_calls: None,
-            tool_call_id: None,
+            ..Default::default()
         });
     }
 
@@ -523,18 +541,25 @@ pub fn messages_to_openai(
                 result.push(OpenAIMessage {
                     role: "user".to_string(),
                     content: Some(Value::String(text)),
-                    tool_calls: None,
-                    tool_call_id: None,
+                    ..Default::default()
                 });
             }
             chela_context::MessageRole::Assistant => {
                 let mut text_parts = Vec::new();
                 let mut tool_calls = Vec::new();
+                // DeepSeek 400s unless EVERY assistant message of an echo request carries the
+                // key; `""` is accepted, so a turn with no reasoning sends an empty one.
+                let mut reasoning = echo_reasoning.then(String::new);
 
                 for block in &msg.blocks {
                     match block {
                         chela_context::ContentBlock::Text { text } => {
                             text_parts.push(text.as_str());
+                        }
+                        chela_context::ContentBlock::Reasoning { text } => {
+                            if let Some(joined) = reasoning.as_mut() {
+                                joined.push_str(text);
+                            }
                         }
                         chela_context::ContentBlock::ToolUse { id, name, input } => {
                             tool_calls.push(OpenAIToolCall {
@@ -546,7 +571,7 @@ pub fn messages_to_openai(
                                 },
                             });
                         }
-                        _ => {}
+                        chela_context::ContentBlock::ToolResult { .. } => {}
                     }
                 }
 
@@ -563,6 +588,7 @@ pub fn messages_to_openai(
                         Some(tool_calls)
                     },
                     tool_call_id: None,
+                    reasoning_content: reasoning,
                 });
             }
             chela_context::MessageRole::System => {}
@@ -577,8 +603,8 @@ pub fn messages_to_openai(
                         result.push(OpenAIMessage {
                             role: "tool".to_string(),
                             content: Some(Value::String(output.clone())),
-                            tool_calls: None,
                             tool_call_id: Some(tool_use_id.clone()),
+                            ..Default::default()
                         });
                     }
                 }
@@ -591,8 +617,7 @@ pub fn messages_to_openai(
         result.push(OpenAIMessage {
             role: "user".to_string(),
             content: Some(Value::String(chela_kernel::wrap_task_state(state))),
-            tool_calls: None,
-            tool_call_id: None,
+            ..Default::default()
         });
     }
     result
@@ -603,6 +628,7 @@ fn openai_chunks_to_events(chunks: Vec<OpenAIStreamChunk>) -> (Vec<AssistantEven
     let mut events = Vec::new();
     let mut pending_tools: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
     let mut saw_stop = false;
+    let mut finish: Option<String> = None;
     let mut usage: Option<TokenUsage> = None;
 
     for chunk in chunks {
@@ -627,6 +653,9 @@ fn openai_chunks_to_events(chunks: Vec<OpenAIStreamChunk>) -> (Vec<AssistantEven
         }
 
         for choice in chunk.choices {
+            if let Some(reasoning) = choice.delta.reasoning_content.filter(|r| !r.is_empty()) {
+                events.push(AssistantEvent::ReasoningDelta(reasoning));
+            }
             if let Some(content) = choice.delta.content {
                 if !content.is_empty() {
                     events.push(AssistantEvent::TextDelta(content));
@@ -655,12 +684,34 @@ fn openai_chunks_to_events(chunks: Vec<OpenAIStreamChunk>) -> (Vec<AssistantEven
 
             if choice.finish_reason.is_some() {
                 saw_stop = true;
+                finish = choice.finish_reason;
             }
         }
     }
 
     for (_, (id, name, input)) in pending_tools {
         events.push(AssistantEvent::ToolUse { id, name, input });
+    }
+
+    // Reasoning counts against `max_completion_tokens`, so a turn can end (often
+    // `finish_reason=length`) with reasoning and nothing else. The kernel reports that as an
+    // empty turn; say why here, in-band, only in that case.
+    let reasoning_chars: usize = events
+        .iter()
+        .map(|e| match e {
+            AssistantEvent::ReasoningDelta(r) => r.chars().count(),
+            _ => 0,
+        })
+        .sum();
+    let visible = events.iter().any(|e| {
+        matches!(e, AssistantEvent::ToolUse { .. })
+            || matches!(e, AssistantEvent::TextDelta(t) if !t.is_empty())
+    });
+    if reasoning_chars > 0 && !visible {
+        events.push(AssistantEvent::ProviderWarning(format!(
+            "turn carried only {reasoning_chars} chars of reasoning and no text or tool call (finish_reason={})",
+            finish.as_deref().unwrap_or("none")
+        )));
     }
 
     if let Some(usage) = usage {
@@ -934,9 +985,9 @@ mod plan_note_tests {
     #[test]
     fn openai_messages_task_state_last_and_prefix_stable() {
         let user = [ConversationMessage::user_text("go")];
-        let plain = messages_to_openai(Some("sys"), &user, None);
-        let first = messages_to_openai(Some("sys"), &user, Some("[ ] AC1"));
-        let second = messages_to_openai(Some("sys"), &user, Some("[x] AC1"));
+        let plain = messages_to_openai(Some("sys"), &user, None, false);
+        let first = messages_to_openai(Some("sys"), &user, Some("[ ] AC1"), false);
+        let second = messages_to_openai(Some("sys"), &user, Some("[x] AC1"), false);
         assert_eq!(
             serde_json::to_value(&first[..plain.len()]).unwrap(),
             serde_json::to_value(&plain).unwrap()
@@ -956,10 +1007,10 @@ mod plan_note_tests {
             .unwrap()
             .starts_with("[chela control plane:"));
         let tool = [ConversationMessage::tool_result("t1", "bash", "ok", false)];
-        let with_tool = messages_to_openai(None, &tool, Some("state"));
+        let with_tool = messages_to_openai(None, &tool, Some("state"), false);
         assert_eq!(with_tool[0].role, "tool");
         assert_eq!(with_tool[1].role, "user");
-        assert_eq!(messages_to_openai(None, &[], Some("state")).len(), 1);
+        assert_eq!(messages_to_openai(None, &[], Some("state"), false).len(), 1);
     }
 
     /// chela#651 P1d-2 B18 (OpenAI): a plan note after a tool batch reaches the
@@ -978,7 +1029,7 @@ mod plan_note_tests {
                 "[plan] plan-1-a: the user cancelled the plan; stop executing its steps.",
             ),
         ];
-        let out = messages_to_openai(None, &messages, None);
+        let out = messages_to_openai(None, &messages, None, false);
         let roles: Vec<&str> = out.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["assistant", "tool", "user"]);
         assert_eq!(
@@ -987,6 +1038,225 @@ mod plan_note_tests {
                 "[plan] plan-1-a: the user cancelled the plan; stop executing its steps.".into()
             ))
         );
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+    use chela_context::{ContentBlock, ConversationMessage};
+
+    const SSE: &str = concat!(
+        "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"reasoning_content\":\"think \"}}]}\n\n",
+        "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"reasoning_content\":\"hard\"}}]}\n\n",
+        "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+        "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"t\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    struct Collect<'a>(&'a mut Vec<String>);
+    impl chela_kernel::LiveSink for Collect<'_> {
+        fn delta(&mut self, text: &str) {
+            self.0.push(text.to_string());
+        }
+        fn discard(&mut self) {}
+    }
+
+    /// Serve `SSE` once; return what the client saw (events, live deltas).
+    fn stream(thinking: Option<Value>) -> (Vec<AssistantEvent>, Vec<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let _ = conn.read(&mut [0u8; 8192]);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n",
+                SSE.len()
+            );
+            let _ = conn.write_all(head.as_bytes());
+            let _ = conn.write_all(SSE.as_bytes());
+        });
+        let client =
+            OpenAIClient::new(Credential::new("key")).with_base_url(format!("http://{addr}"));
+        let request = OpenAIChatRequest {
+            model: "m".to_string(),
+            messages: vec![],
+            tools: None,
+            max_tokens: None,
+            max_completion_tokens: None,
+            stream: true,
+            stream_options: None,
+            thinking,
+        };
+        let mut deltas = Vec::new();
+        let (events, _) = tokio::runtime::Runtime::new()
+            .expect("rt")
+            .block_on(client.stream_chat_with(&request, &mut Collect(&mut deltas)))
+            .expect("stream");
+        server.join().expect("server");
+        (events, deltas)
+    }
+
+    /// T1 + T5 (sink): reasoning, then text, then a tool call are three kinds of event, and
+    /// only the text reaches the live sink.
+    #[test]
+    fn reasoning_content_is_its_own_event_and_never_a_text_delta() {
+        let (events, deltas) = stream(Some(serde_json::json!({"type": "enabled"})));
+        assert_eq!(
+            &events[..4],
+            [
+                AssistantEvent::ReasoningDelta("think ".into()),
+                AssistantEvent::ReasoningDelta("hard".into()),
+                AssistantEvent::TextDelta("Hi".into()),
+                AssistantEvent::ToolUse {
+                    id: "c1".into(),
+                    name: "t".into(),
+                    input: "{}".into()
+                },
+            ]
+        );
+        assert_eq!(deltas, ["Hi"], "reasoning must not reach the live sink");
+    }
+
+    /// A request that does not echo reasoning (no `thinking`) does not keep it either.
+    #[test]
+    fn reasoning_is_dropped_when_the_request_does_not_echo_it() {
+        let (events, deltas) = stream(None);
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, AssistantEvent::ReasoningDelta(_))));
+        assert_eq!(deltas, ["Hi"]);
+    }
+
+    fn history() -> Vec<ConversationMessage> {
+        vec![
+            ConversationMessage::user_text("go"),
+            ConversationMessage::assistant(vec![
+                ContentBlock::Reasoning {
+                    text: "secret chain".into(),
+                },
+                ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "bash".into(),
+                    input: "{}".into(),
+                },
+            ]),
+            ConversationMessage::tool_result("t1", "bash", "ok", false),
+        ]
+    }
+
+    /// T4: the echo is opt-in; every other request carries no `reasoning_content` key.
+    #[test]
+    fn reasoning_is_echoed_only_when_asked_and_only_on_the_assistant_message() {
+        let off = serde_json::to_string(&messages_to_openai(None, &history(), None, false))
+            .expect("json");
+        assert!(!off.contains("reasoning_content") && !off.contains("secret chain"));
+        let on = messages_to_openai(None, &history(), None, true);
+        let roles: Vec<(&str, Option<&str>)> = on
+            .iter()
+            .map(|m| (m.role.as_str(), m.reasoning_content.as_deref()))
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                ("user", None),
+                ("assistant", Some("secret chain")),
+                ("tool", None)
+            ]
+        );
+    }
+
+    /// A turn with no Reasoning block (another provider's turn after a `/model` switch, or a
+    /// turn that streamed none) still carries `reasoning_content: ""` on an echo request.
+    #[test]
+    fn an_assistant_turn_without_reasoning_echoes_an_empty_string() {
+        let mut messages = history();
+        messages[1].blocks.remove(0);
+        let on = serde_json::to_value(messages_to_openai(None, &messages, None, true)).unwrap();
+        assert_eq!(on[1]["role"], "assistant");
+        assert_eq!(on[1]["reasoning_content"], "");
+        assert!(
+            on[0].get("reasoning_content").is_none() && on[2].get("reasoning_content").is_none()
+        );
+        let off = serde_json::to_string(&messages_to_openai(None, &messages, None, false)).unwrap();
+        assert!(!off.contains("reasoning_content"));
+    }
+
+    #[test]
+    fn several_reasoning_blocks_are_joined_not_overwritten() {
+        let mut messages = history();
+        messages[1].blocks.insert(
+            1,
+            ContentBlock::Reasoning {
+                text: " and more".into(),
+            },
+        );
+        let on = messages_to_openai(None, &messages, None, true);
+        assert_eq!(
+            on[1].reasoning_content.as_deref(),
+            Some("secret chain and more")
+        );
+    }
+
+    fn chunks(json: &[&str]) -> Vec<OpenAIStreamChunk> {
+        json.iter()
+            .map(|j| serde_json::from_str(j).unwrap())
+            .collect()
+    }
+
+    /// A turn of reasoning and nothing else says why, naming the finish reason.
+    #[test]
+    fn a_reasoning_only_turn_warns_with_its_finish_reason() {
+        for reason in ["length", "stop"] {
+            let reasoning = r#"{"choices":[{"delta":{"reasoning_content":"abcde"}}]}"#;
+            let finish = format!(r#"{{"choices":[{{"delta":{{}},"finish_reason":"{reason}"}}]}}"#);
+            let (events, _) = openai_chunks_to_events(chunks(&[reasoning, &finish]));
+            assert!(
+                events.iter().any(|e| matches!(e, AssistantEvent::ProviderWarning(w)
+                    if w == &format!("turn carried only 5 chars of reasoning and no text or tool call (finish_reason={reason})"))),
+                "{events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reasoning_turn_with_text_or_a_tool_call_does_not_warn() {
+        let reasoning = r#"{"choices":[{"delta":{"reasoning_content":"abcde"}}]}"#;
+        let text = r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#;
+        let (events, _) = openai_chunks_to_events(chunks(&[reasoning, text]));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, AssistantEvent::ProviderWarning(_))));
+    }
+
+    #[test]
+    fn echoed_reasoning_is_redacted_like_content() {
+        let redactor = SecretRedactor::new(&std::collections::HashMap::from([(
+            "K".to_string(),
+            "sk-live-123".to_string(),
+        )]));
+        let mut request = OpenAIChatRequest {
+            model: "m".to_string(),
+            messages: vec![OpenAIMessage {
+                role: "assistant".to_string(),
+                reasoning_content: Some("the key is sk-live-123".to_string()),
+                ..Default::default()
+            }],
+            tools: None,
+            max_tokens: None,
+            max_completion_tokens: None,
+            stream: true,
+            stream_options: None,
+            thinking: None,
+        };
+        request.redact_secrets(&redactor);
+        assert!(!request.messages[0]
+            .reasoning_content
+            .as_deref()
+            .unwrap()
+            .contains("sk-live-123"));
     }
 }
 

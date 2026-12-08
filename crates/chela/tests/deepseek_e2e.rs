@@ -1,5 +1,6 @@
-//! DeepSeek / OpenCode (PR-1): `deepseek-*` and `opencode/<id>` run a full tool loop
-//! through the Chat Completions client against a loopback mock, with thinking disabled.
+//! DeepSeek / OpenCode: `deepseek-*` and `opencode/<id>` run a full tool loop through the
+//! Chat Completions client against a loopback mock, with thinking enabled and each turn's
+//! `reasoning_content` echoed back.
 //!
 //! The mock records every request (path, headers, JSON body) and answers the first with a
 //! `set_task_goal` tool call and the second with text. Keys are obvious fakes. No network.
@@ -150,6 +151,91 @@ fn mock_chat() -> (String, mpsc::Receiver<Vec<u8>>) {
     (format!("http://127.0.0.1:{port}/v1"), rx)
 }
 
+const REASONING_PREFIX: &str = "think-";
+
+/// A streamed reply that reasons (`think-<n>`) and then either calls `set_task_goal` (`id`
+/// given) or answers with text.
+fn thinking_reply(n: u32, tool_call_id: Option<&str>) -> String {
+    let reasoning = format!(
+        r#"data: {{"id":"r{n}","model":"mock","choices":[{{"index":0,"delta":{{"role":"assistant","reasoning_content":"{REASONING_PREFIX}{n}"}},"finish_reason":null}}]}}"#
+    );
+    let body = match tool_call_id {
+        Some(id) => format!(
+            r#"data: {{"id":"r{n}","model":"mock","choices":[{{"index":0,"delta":{{"tool_calls":[{{"index":0,"id":"{id}","type":"function","function":{{"name":"set_task_goal","arguments":"{{\"goal\":\"hi{n}\",\"acceptance_criteria\":[{{\"id\":\"ac1\",\"description\":\"say hi\"}}]}}"}}}}]}},"finish_reason":null}}]}}"#
+        ),
+        None => format!(
+            r#"data: {{"id":"r{n}","model":"mock","choices":[{{"index":0,"delta":{{"content":"{REPLY}"}},"finish_reason":null}}]}}"#
+        ),
+    };
+    let finish = if tool_call_id.is_some() {
+        "tool_calls"
+    } else {
+        "stop"
+    };
+    format!(
+        "{reasoning}\n\n{body}\n\n\
+         data: {{\"id\":\"r{n}\",\"model\":\"mock\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}\n\n\
+         data: {{\"id\":\"r{n}\",\"model\":\"mock\",\"choices\":[],\"usage\":{{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}}}\n\n\
+         data: [DONE]\n\n"
+    )
+}
+
+/// DeepSeek's real rule (live-probed), as a mock: a request that carries `tools` is refused with
+/// HTTP 400 when ANY assistant message lacks the `reasoning_content` key. `""` is accepted.
+fn violates_reasoning_rule(raw: &[u8]) -> bool {
+    let json = parse(raw).json;
+    let has_tools = json["tools"].as_array().is_some_and(|t| !t.is_empty());
+    has_tools
+        && json["messages"].as_array().is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["reasoning_content"].as_str().is_none())
+        })
+}
+
+/// Loopback mock for a three-request thinking tool loop (tool call, tool call, answer). With
+/// `enforce` it applies [`violates_reasoning_rule`] to every request.
+fn mock_thinking(enforce: bool) -> (String, mpsc::Receiver<Vec<u8>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let replies = [
+            thinking_reply(1, Some("call_1")),
+            thinking_reply(2, Some("call_2")),
+            thinking_reply(3, None),
+        ];
+        let mut served = 0usize;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let Some(raw) = read_request(&mut stream) else {
+                continue;
+            };
+            let refuse = enforce && violates_reasoning_rule(&raw);
+            let _ = tx.send(raw);
+            let (status, ctype, body) = if refuse {
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":{"message":"The reasoning_content in the thinking mode must be passed back to the API."}}"#.to_string(),
+                )
+            } else {
+                let body = replies[served.min(2)].clone();
+                served += 1;
+                ("200 OK", "text/event-stream", body)
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+        }
+    });
+    (format!("http://127.0.0.1:{port}/v1"), rx)
+}
+
 /// Loopback mock that answers every request with a fixed error status.
 fn mock_status(status: &'static str) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
@@ -219,9 +305,9 @@ fn run_loop(tag: &str, model: &str, key_env: &str, base_env: &str) -> Vec<Seen> 
     seen
 }
 
-/// T6 + T5 + T4 (DeepSeek): the loop completes; path, bearer, bare model, thinking off.
+/// T6 + T5 + T4 (DeepSeek): the loop completes; path, bearer, bare model, thinking on.
 #[test]
-fn deepseek_tool_loop_completes_with_thinking_disabled() {
+fn deepseek_tool_loop_completes_with_thinking_enabled() {
     let seen = run_loop(
         "ds",
         "deepseek-flash",
@@ -249,7 +335,7 @@ fn deepseek_tool_loop_completes_with_thinking_disabled() {
         assert_eq!(request.json["model"], "deepseek-flash");
         assert_eq!(
             request.json["thinking"],
-            serde_json::json!({"type": "disabled"})
+            serde_json::json!({"type": "enabled"})
         );
     }
     for request in &seen {
@@ -266,7 +352,7 @@ fn deepseek_tool_loop_completes_with_thinking_disabled() {
 
 /// T6 + T5 + T4 (OpenCode): the `opencode/` prefix is stripped from the wire model.
 #[test]
-fn opencode_tool_loop_strips_the_prefix_and_disables_thinking() {
+fn opencode_tool_loop_strips_the_prefix_and_enables_thinking() {
     let seen = run_loop(
         "oc",
         "opencode/deepseek-v4.1-flash-free",
@@ -285,7 +371,7 @@ fn opencode_tool_loop_strips_the_prefix_and_disables_thinking() {
         assert_eq!(request.json["model"], "deepseek-v4.1-flash-free");
         assert_eq!(
             request.json["thinking"],
-            serde_json::json!({"type": "disabled"})
+            serde_json::json!({"type": "enabled"})
         );
     }
     // OpenCode wants its own user agent and one stable session id per conversation.
@@ -347,6 +433,185 @@ fn glm_request_carries_no_thinking_key() {
             "{}",
             request.head
         );
+    }
+}
+
+/// Runs the thinking loop; returns (exit code, stdout, stderr, requests seen).
+fn run_thinking_loop(
+    tag: &str,
+    model: &str,
+    key_env: &str,
+    base_env: &str,
+    enforce: bool,
+) -> (Option<i32>, String, String, Vec<Seen>) {
+    let sandbox = Sandbox::new(tag);
+    let (base, requests) = mock_thinking(enforce);
+    let out = sandbox.run(model, &[(key_env, FAKE_KEY), (base_env, &base)]);
+    let seen = requests.try_iter().map(|raw| parse(&raw)).collect();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        seen,
+    )
+}
+
+fn assistant_reasoning(request: &Seen) -> Vec<Option<String>> {
+    request.json["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .map(|m| m["reasoning_content"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Thinking T3 + T5: a three-request tool loop against a mock that enforces DeepSeek's
+/// `reasoning_content` rule completes, each earlier turn's reasoning is echoed in order, and
+/// no reasoning reaches stdout or stderr. Without the echo the second request is a 400.
+#[test]
+fn thinking_tool_loop_echoes_reasoning_and_never_prints_it() {
+    for (tag, model, key_env, base_env) in [
+        (
+            "thds",
+            "deepseek-flash",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_BASE_URL",
+        ),
+        (
+            "thoc",
+            "opencode/deepseek-v4.1-flash",
+            "OPENCODE_API_KEY",
+            "OPENCODE_BASE_URL",
+        ),
+    ] {
+        let (code, stdout, stderr, seen) = run_thinking_loop(tag, model, key_env, base_env, true);
+        assert_eq!(
+            code,
+            Some(0),
+            "{model}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(stdout.contains(REPLY), "{model}: {stdout}");
+        assert!(
+            !stdout.contains(REASONING_PREFIX) && !stderr.contains(REASONING_PREFIX),
+            "{model}: reasoning leaked\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert_eq!(seen.len(), 3, "{model}: two tool calls, then the answer");
+        for request in &seen {
+            assert_eq!(
+                request.json["thinking"],
+                serde_json::json!({"type": "enabled"})
+            );
+        }
+        assert_eq!(assistant_reasoning(&seen[0]), Vec::<Option<String>>::new());
+        assert_eq!(assistant_reasoning(&seen[1]), [Some("think-1".to_string())]);
+        assert_eq!(
+            assistant_reasoning(&seen[2]),
+            [Some("think-1".to_string()), Some("think-2".to_string())]
+        );
+    }
+}
+
+/// The request body DeepSeek would see for `messages` on an echo request with tools.
+fn echo_request(messages: &[chela_context::ConversationMessage]) -> Vec<u8> {
+    let body = serde_json::json!({
+        "tools": [{"type": "function"}],
+        "messages": chela_providers::openai::messages_to_openai(None, messages, None, true),
+    });
+    format!("POST / HTTP/1.1\r\n\r\n{body}").into_bytes()
+}
+
+/// A history whose earlier tool-call turn has no Reasoning (a `/model` switch into DeepSeek)
+/// is still accepted: it goes out with `reasoning_content: ""`.
+#[test]
+fn a_turn_without_reasoning_passes_the_deepseek_rule_as_an_empty_string() {
+    use chela_context::{ContentBlock, ConversationMessage};
+    let messages = vec![
+        ConversationMessage::user_text("go"),
+        ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+            id: "t1".into(),
+            name: "bash".into(),
+            input: "{}".into(),
+        }]),
+        ConversationMessage::tool_result("t1", "bash", "ok", false),
+    ];
+    let raw = echo_request(&messages);
+    assert!(!violates_reasoning_rule(&raw));
+    assert_eq!(
+        parse_loose(&raw)["messages"][1]["reasoning_content"],
+        serde_json::json!("")
+    );
+}
+
+/// Echo invariant (not compaction itself; see the kernel's `summarising_drops_...` test): after
+/// messages are dropped and Reasoning blocks are gone, every assistant message still carries the
+/// key, so the request passes DeepSeek's rule.
+#[test]
+fn the_echo_gives_every_assistant_message_the_key_even_after_reasoning_is_gone() {
+    use chela_context::{ContentBlock, ConversationMessage};
+    let mut messages = Vec::new();
+    for i in 0..8 {
+        messages.push(ConversationMessage::user_text("x".repeat(4_000)));
+        messages.push(ConversationMessage::assistant(vec![
+            ContentBlock::Reasoning {
+                text: format!("think-{i}"),
+            },
+            ContentBlock::ToolUse {
+                id: format!("t{i}"),
+                name: "bash".into(),
+                input: "{}".into(),
+            },
+        ]));
+        messages.push(ConversationMessage::tool_result(
+            format!("t{i}"),
+            "bash",
+            "ok",
+            false,
+        ));
+    }
+    let mut kept = chela_context::compaction::compact(&messages, 3_000, 4);
+    let _ = chela_context::compaction::drop_unmatched_results(&mut kept);
+    assert!(kept.len() < messages.len());
+    assert!(!violates_reasoning_rule(&echo_request(&kept)));
+    for message in &mut kept {
+        message
+            .blocks
+            .retain(|b| !matches!(b, ContentBlock::Reasoning { .. }));
+    }
+    assert!(!violates_reasoning_rule(&echo_request(&kept)));
+}
+
+fn parse_loose(raw: &[u8]) -> serde_json::Value {
+    parse(raw).json
+}
+
+/// Thinking T4: a provider that streams `reasoning_content` but is not a thinking request
+/// (GLM, an OpenCode non-DeepSeek id) never gets it echoed, and never a `thinking` key.
+#[test]
+fn reasoning_is_never_echoed_to_other_chat_providers() {
+    for (tag, model, key_env, base_env) in [
+        ("isglm", "glm-5.2", "GLM_API_KEY", "GLM_BASE_URL"),
+        (
+            "isoc",
+            "opencode/gpt-5.5",
+            "OPENCODE_API_KEY",
+            "OPENCODE_BASE_URL",
+        ),
+    ] {
+        let (code, stdout, stderr, seen) = run_thinking_loop(tag, model, key_env, base_env, false);
+        assert_eq!(
+            code,
+            Some(0),
+            "{model}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(stdout.contains(REPLY) && !stdout.contains(REASONING_PREFIX));
+        assert_eq!(seen.len(), 3, "{model}");
+        for request in &seen {
+            let body = request.json.to_string();
+            assert!(!body.contains("reasoning_content"), "{model}: {body}");
+            assert!(!body.contains(REASONING_PREFIX), "{model}: {body}");
+            assert!(request.json.get("thinking").is_none(), "{model}: {body}");
+        }
     }
 }
 

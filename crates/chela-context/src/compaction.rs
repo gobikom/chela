@@ -40,7 +40,18 @@ pub const SUMMARY_PREFIX: &str = "[Conversation summary — earlier messages wer
 /// Estimated token cost of one message.
 #[must_use]
 pub fn estimate_message_tokens(message: &ConversationMessage) -> usize {
-    message.plain_text().chars().count() / CHARS_PER_TOKEN + 1
+    // Reasoning is not in `plain_text` (never shown or searched) but it is sent back on the wire.
+    let reasoning: usize = message
+        .blocks
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Reasoning { text } => text.chars().count(),
+            ContentBlock::Text { .. }
+            | ContentBlock::ToolUse { .. }
+            | ContentBlock::ToolResult { .. } => 0,
+        })
+        .sum();
+    (message.plain_text().chars().count() + reasoning) / CHARS_PER_TOKEN + 1
 }
 
 /// Estimated token cost of a message slice.
@@ -154,7 +165,9 @@ pub fn drop_unmatched_results(messages: &mut Vec<ConversationMessage>) -> usize 
                 }
                 matched
             }
-            _ => true,
+            ContentBlock::Text { .. }
+            | ContentBlock::Reasoning { .. }
+            | ContentBlock::ToolUse { .. } => true,
         });
     }
     messages.retain(|message| !message.blocks.is_empty());
@@ -225,7 +238,9 @@ fn truncate_oversized_message(message: &mut ConversationMessage, budget_tokens: 
     let notice = format!("{COMPACTION_TRUNCATION_NOTICE} the {budget_tokens} token budget]");
     for block in &mut message.blocks {
         match block {
-            ContentBlock::Text { text } => {
+            // Reasoning is echoed back verbatim, so an oversized one is cut like text (never
+            // dropped: its message stays in the request and must still carry it).
+            ContentBlock::Text { text } | ContentBlock::Reasoning { text } => {
                 if text.len() > target_chars {
                     *text = format!("{}{notice}", char_safe_head(text, target_chars));
                 }
@@ -287,6 +302,8 @@ pub fn render_for_summary(messages: &[ConversationMessage]) -> String {
             .iter()
             .map(|block| match block {
                 ContentBlock::Text { text } => text.clone(),
+                // Reasoning has no value once its turn is summarised.
+                ContentBlock::Reasoning { .. } => String::new(),
                 ContentBlock::ToolUse { name, input, .. } => {
                     format!("[Called tool: {name} with {input}]")
                 }
@@ -792,5 +809,43 @@ mod tests {
         let rebuilt = rebuild_session(&previous, vec![user("summary")]);
 
         assert_eq!(rebuilt.task_state, previous.task_state);
+    }
+    fn thinking_turn(reasoning: &str) -> ConversationMessage {
+        ConversationMessage::assistant(vec![
+            ContentBlock::Reasoning {
+                text: reasoning.to_string(),
+            },
+            ContentBlock::Text {
+                text: "ok".to_string(),
+            },
+        ])
+    }
+
+    /// Reasoning is sent back on the wire, so it counts toward the estimate, but it is
+    /// never part of `plain_text` (display, search) or of what a summariser is shown.
+    #[test]
+    fn reasoning_counts_toward_the_estimate_but_not_the_text_or_the_summary() {
+        let bare = thinking_turn("");
+        let thinking = thinking_turn(&"r".repeat(4_000));
+        assert_eq!(thinking.plain_text(), bare.plain_text());
+        assert!(
+            super::estimate_message_tokens(&thinking)
+                >= super::estimate_message_tokens(&bare) + 1_000
+        );
+        let rendered = super::render_for_summary(&[thinking]);
+        assert!(!rendered.contains("rrrr"), "{rendered}");
+        assert!(rendered.contains("ok"));
+    }
+
+    /// The oversized-message rescue keeps a Reasoning block (its message still goes out and
+    /// must still carry it) and only shortens it.
+    #[test]
+    fn the_rescue_shortens_reasoning_instead_of_dropping_it() {
+        let mut message = thinking_turn(&"r".repeat(50_000));
+        super::truncate_oversized_message(&mut message, 1);
+        let ContentBlock::Reasoning { text } = &message.blocks[0] else {
+            panic!("reasoning stays first: {:?}", message.blocks);
+        };
+        assert!(text.len() < 50_000 && text.contains(super::COMPACTION_TRUNCATION_NOTICE));
     }
 }

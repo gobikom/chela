@@ -93,7 +93,10 @@ pub fn snapshot_lines(messages: &[ConversationMessage]) -> Vec<String> {
                 ContentBlock::Text { text } if !text.trim().is_empty() => {
                     Some(serde_json::json!({"type": "text", "text": cap_text(text)}))
                 }
-                _ => None,
+                ContentBlock::Text { .. }
+                | ContentBlock::Reasoning { .. }
+                | ContentBlock::ToolUse { .. }
+                | ContentBlock::ToolResult { .. } => None,
             })
             .collect();
         if content.is_empty() {

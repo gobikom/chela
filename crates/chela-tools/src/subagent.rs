@@ -2523,7 +2523,7 @@ mod tests {
                     ContentBlock::ToolResult { tool_use_id, .. } => {
                         assert!(pending.remove(tool_use_id));
                     }
-                    ContentBlock::Text { .. } => {}
+                    ContentBlock::Text { .. } | ContentBlock::Reasoning { .. } => {}
                 }
             }
             assert!(

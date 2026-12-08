@@ -82,9 +82,11 @@ chela routes by model-name prefix (`crates/chela-providers/src/provider.rs`,
 | `deepseek-` | DeepSeek (OpenAI-compatible Chat Completions) | `DEEPSEEK_API_KEY` | `DEEPSEEK_BASE_URL` (`https://api.deepseek.com`) |
 | `opencode/` | OpenCode gateway (OpenAI-compatible; the prefix is stripped on the wire) | `OPENCODE_API_KEY` | `OPENCODE_BASE_URL` (`https://opencode.ai/inference/openai/v1`) |
 
-DeepSeek and OpenCode requests send `thinking: {"type": "disabled"}`: thinking mode needs the
-`reasoning_content` round-trip on tool loops, which is not implemented yet. Both are metered by
-the paid-send guard, including OpenCode `-free` models.
+DeepSeek models (and `opencode/deepseek-*`) run with `thinking: {"type": "enabled"}`: each
+assistant turn's `reasoning_content` is kept with the message and sent back on every later
+request, as DeepSeek requires on tool loops. Reasoning is never printed, and never sent to other
+providers. The reasoning effort is left at the API default. Both are metered by the paid-send
+guard, including OpenCode `-free` models.
 
 OpenCode defaults to the Zen endpoint. For an OpenCode Go subscription, point it at the Go
 endpoint: `OPENCODE_BASE_URL=https://opencode.ai/inference/go/v1 chela -p "say hello" --model opencode/deepseek-v4.1-flash`.

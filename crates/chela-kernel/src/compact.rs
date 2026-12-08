@@ -668,6 +668,8 @@ fn summarise<C: ApiClient>(
     for event in events {
         match event {
             AssistantEvent::TextDelta(delta) => text.push_str(&delta),
+            // The summariser's own reasoning is not part of the summary and is not kept.
+            AssistantEvent::ReasoningDelta(_) => {}
             AssistantEvent::Usage(value) => usage = Some(value),
             AssistantEvent::CostTail(value) => tail = Some(value),
             AssistantEvent::SubprocessCall { model, usage } => calls.push((model, usage)),
@@ -990,6 +992,108 @@ mod tests {
             session.push(ConversationMessage::user_text("x".repeat(text_len)));
         }
         session
+    }
+
+    /// DeepSeek reasoning and compaction: a summarised message's reasoning is neither sent to
+    /// the summariser nor kept, and a message that stays keeps its own.
+    #[test]
+    fn summarising_drops_the_reasoning_of_summarised_messages_only() {
+        let mut session = Session::new();
+        for _ in 0..10 {
+            session.push(ConversationMessage::user_text("x".repeat(4_000)));
+            session.push(ConversationMessage::assistant(vec![
+                ContentBlock::Reasoning {
+                    text: "OLD-REASONING".to_string(),
+                },
+                ContentBlock::Text {
+                    text: "y".repeat(4_000),
+                },
+            ]));
+        }
+        session.push(ConversationMessage::user_text("go"));
+        session.push(ConversationMessage::assistant(vec![
+            ContentBlock::Reasoning {
+                text: "KEPT-REASONING".to_string(),
+            },
+            ContentBlock::ToolUse {
+                id: "t1".to_string(),
+                name: "bash".to_string(),
+                input: "{}".to_string(),
+            },
+        ]));
+        session.push(ConversationMessage::tool_result("t1", "bash", "ok", false));
+        let mut client = ScriptedClient::text("they talked about x");
+        let result = compact_session(
+            &session,
+            CompactionConfig::default(),
+            8_000,
+            &mut client,
+            &CompactTrigger::Auto,
+        );
+        assert!(result.freed_room());
+        assert!(!client.seen[0].messages[0]
+            .plain_text()
+            .contains("REASONING"));
+        let kept: Vec<&ConversationMessage> = result
+            .compacted_session
+            .messages
+            .iter()
+            .filter(|m| session.messages.iter().any(|o| o.id == m.id))
+            .collect();
+        assert!(!kept.is_empty() && kept.len() < session.messages.len() - 1);
+        for message in &kept {
+            let original = session.messages.iter().find(|o| o.id == message.id);
+            assert_eq!(Some(*message), original, "a kept message is untouched");
+        }
+        let reasoning_in = |messages: &[ConversationMessage]| {
+            messages
+                .iter()
+                .flat_map(|m| &m.blocks)
+                .filter(|b| matches!(b, ContentBlock::Reasoning { .. }))
+                .count()
+        };
+        assert!(
+            reasoning_in(&result.compacted_session.messages) < reasoning_in(&session.messages),
+            "the summarised messages' reasoning is gone"
+        );
+        // The kept tool call still has its reasoning first, so the next request stays valid.
+        let call = result
+            .compacted_session
+            .messages
+            .iter()
+            .find(|m| {
+                m.blocks
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+            })
+            .expect("the tool call is in the preserved window");
+        assert!(matches!(call.blocks[0], ContentBlock::Reasoning { .. }));
+    }
+
+    /// The summariser's own reasoning is neither part of the summary nor kept anywhere.
+    #[test]
+    fn the_summarisers_own_reasoning_is_discarded() {
+        let session = session_with(20, 4_000);
+        let mut client = ScriptedClient::text("they talked about x");
+        if let Ok(outcome) = &mut client.response {
+            outcome
+                .events
+                .insert(0, AssistantEvent::ReasoningDelta("SECRET-R".to_string()));
+        }
+        let result = compact_session(
+            &session,
+            CompactionConfig::default(),
+            2_000,
+            &mut client,
+            &CompactTrigger::Auto,
+        );
+        assert_eq!(result.summary, "they talked about x");
+        assert!(result.compacted_session.messages.iter().all(|m| !m
+            .plain_text()
+            .contains("SECRET-R")
+            && m.blocks
+                .iter()
+                .all(|b| !matches!(b, ContentBlock::Reasoning { .. }))));
     }
 
     #[test]
