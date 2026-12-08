@@ -2136,6 +2136,35 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// chela#1280 M2: only a refusal that follows an earlier retryable failure carries a cause.
+    /// A first-attempt refusal has none, in the variant and in the `source()` chain.
+    #[test]
+    fn paid_first_attempt_refusal_has_no_source() {
+        use crate::ApiError;
+        use chela_context::paid_budget::{BudgetError, BudgetLedger};
+        let dir = temp_config_home();
+        std::fs::create_dir(&dir).unwrap();
+        let ledger = std::sync::Arc::new(BudgetLedger::new(dir.join("budget.db"), 1));
+        // Nothing listens here: a send attempt would fail with a connect error instead.
+        let mut client = AnthropicClient::new("fixture")
+            .with_base_url("http://127.0.0.1:1")
+            .with_retry_policy(2, Duration::ZERO, Duration::ZERO);
+        client.paid_guard = Some(crate::paid_send::PaidGuard::new(ledger));
+        let request = minimal_request().with_streaming();
+        let error = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(client.stream_message(&request))
+            .map(|_| ())
+            .expect_err("the cap refuses before any send");
+        assert!(
+            matches!(error, ApiError::PaidBudget(BudgetError::Exhausted, _, None)),
+            "{error:?}"
+        );
+        assert!(std::error::Error::source(&error).is_none());
+        assert!(!error.to_string().contains("previous attempt"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn anthropic_stream_settles_to_actual_cost() {
         use crate::StreamEvent;

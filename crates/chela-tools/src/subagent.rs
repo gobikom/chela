@@ -3420,6 +3420,32 @@ mod tests {
         assert!(error.contains("result.json unparseable at"), "{error}");
     }
 
+    /// chela#1280 M1 (Invariant 7b): the unparseable message is pinned in full and never
+    /// carries child content, which serde's own text would echo for a wrong-typed value.
+    #[test]
+    fn blocking_unparseable_result_message_is_exact_and_has_no_child_content() {
+        let f = Fixture::new(
+            "unparseable-exact",
+            "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
+             echo '\"CHILD-SECRET-9f3\"' > \"$R\"",
+        );
+        let error = f
+            .ctx()
+            .run_blocking("c", CALL)
+            .expect_err("unparseable")
+            .to_string();
+        let rest = error
+            .split_once("result.json unparseable at ")
+            .unwrap_or_else(|| panic!("{error}"))
+            .1;
+        assert!(
+            rest.ends_with("result.json: Data at line 1 column 18"),
+            "{error}"
+        );
+        assert!(!error.contains("CHILD-SECRET"), "{error}");
+        assert!(!error.contains("invalid type"), "{error}");
+    }
+
     #[test]
     fn general_purpose_runs_without_a_definition_file_and_never_gets_agent() {
         let f = Fixture::new("gp", &writes("done"));
@@ -3735,6 +3761,27 @@ mod tests {
         assert!(logs
             .iter()
             .any(|line| line == "[agents] subagent dispatch-panic worker panicked"));
+    }
+
+    /// chela#1281 M1: the join-panic arm's `cost_lost()` closes a capped budget as unknown.
+    #[test]
+    fn dispatch_all_panic_closes_a_capped_budget_as_cost_unknown() {
+        let f = Fixture::new("dispatch-panic-cost", &writes("x"));
+        let mut ctx = f.ctx();
+        ctx.on_note = Some(Arc::new(|_| panic!("fixture audit sink panicked")));
+        let budget = Arc::new(ProactiveBudget::new(Limits {
+            max_usd: Some(1.0),
+            ..Limits::default()
+        }));
+        ctx.budget = Some(Arc::clone(&budget));
+        assert!(budget.cost_closed().is_none());
+        let results = Arc::new(ctx).dispatch_all(&[call_for("dispatch-panic-cost", "")]);
+        let stop = results[0].as_ref().unwrap_err().credit_stop().unwrap();
+        assert_eq!(stop.kind(), "child_credit_status_unknown");
+        assert_eq!(
+            budget.cost_closed().as_deref(),
+            Some("cost unknown with a max_usd cap set")
+        );
     }
 
     #[test]

@@ -1724,6 +1724,42 @@ mod tests {
         assert_eq!(*client.send_guards.lock().unwrap(), [true, false]);
     }
 
+    /// chela#1277 M3: the guard is cleared on every way out of `try_active`, not only success.
+    /// `try_active` has no cancel branch of its own; its early returns are a retried error,
+    /// a non-retried `credits_exhausted`, and the wait-budget exit.
+    #[test]
+    fn try_active_clears_send_guard_on_error_and_early_exit_paths() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+
+        let cases = [
+            ("retried error", ScriptedClient::exhausted_429(), 100_000, 3),
+            (
+                "credits exhausted",
+                vec![Err(RuntimeError::credits_exhausted("p", "m", "d"))],
+                100_000,
+                1,
+            ),
+            (
+                "wait budget",
+                vec![Err(rate_limited_err("429", Some(Duration::from_secs(90))))],
+                30,
+                1,
+            ),
+        ];
+        for (label, script, budget, attempts) in cases {
+            let client = ScriptedClient::new("opus", script);
+            let ledger = BudgetLedger::new(std::env::temp_dir().join("unused-send-guard.db"), 1);
+            let guard = Arc::new(TaskGuard::new(ledger, None, None));
+            let mut fb = wrapper(vec![client.clone()], vec![1], RecordingSleeper::default())
+                .with_paid_budget(Some(guard))
+                .with_provider_call_budget(budget);
+            assert!(fb.stream(request()).is_err(), "{label}");
+            let mut expected = vec![true; attempts];
+            expected.push(false);
+            assert_eq!(*client.send_guards.lock().unwrap(), expected, "{label}");
+        }
+    }
+
     #[test]
     fn fallback_primary_3_retries() {
         // F15: a model-level error gets 3 attempts on the SAME model.

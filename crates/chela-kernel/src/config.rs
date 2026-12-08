@@ -2884,6 +2884,79 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Runs one host paid-budget mode case in a child test process and returns
+    /// (mode, stderr). The notice is an `eprintln!`, which the test harness swallows in-process.
+    fn host_mode_case(profile_mode: &str, host_toml: &str) -> (String, String) {
+        let name = "config::tests::host_mode_case_child";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("CHELA_TEST_HOST_MODE_PROFILE", profile_mode)
+            .env("CHELA_TEST_HOST_MODE_TOML", host_toml)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "child failed: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mode = stdout
+            .lines()
+            // Serial libtest prints `test <name> ... ` with no newline before the child's
+            // output, so the marker can sit mid-line; match it anywhere in the line.
+            .find_map(|line| line.split_once("HOST_MODE=").map(|(_, mode)| mode.trim()))
+            .unwrap_or_else(|| panic!("child printed no mode: {stdout}"))
+            .to_owned();
+        (mode, String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+
+    /// Child half of `host_mode_case`: a no-op unless the parent set the case env.
+    #[test]
+    fn host_mode_case_child() {
+        let (Ok(profile_mode), Ok(host_toml)) = (
+            std::env::var("CHELA_TEST_HOST_MODE_PROFILE"),
+            std::env::var("CHELA_TEST_HOST_MODE_TOML"),
+        ) else {
+            return;
+        };
+        let root = temp_home("host-mode-child");
+        std::fs::create_dir_all(root.join(".chela")).unwrap();
+        std::fs::create_dir_all(root.join("profile")).unwrap();
+        std::fs::write(root.join(".chela/config.toml"), host_toml).unwrap();
+        std::fs::write(
+            root.join("profile/config.json"),
+            json!({"paid_budget_mode": profile_mode}).to_string(),
+        )
+        .unwrap();
+        let config = with_env(&[], || {
+            ChelaConfig::load_from(ChelaConfig::defaults_in(root.join("profile")), root.clone())
+                .unwrap()
+        });
+        std::fs::remove_dir_all(root).unwrap();
+        println!("HOST_MODE={:?}", config.paid_budget().mode);
+    }
+
+    /// chela#1275: a profile `warn` never survives a host policy that sets a cap.
+    #[test]
+    fn host_cap_overrides_profile_warn_to_enforce_with_notice() {
+        let (mode, stderr) =
+            host_mode_case("warn", "[paid_budget]\npaid_budget_usd_per_period = 1.00\n");
+        assert_eq!(mode, "Enforce");
+        assert!(
+            stderr.contains("[chela] paid_budget_mode overridden by host policy"),
+            "{stderr}"
+        );
+    }
+
+    /// chela#1275: a host policy that sets `warn` explicitly is honoured.
+    #[test]
+    fn host_explicit_warn_is_honoured() {
+        let toml =
+            "[paid_budget]\npaid_budget_usd_per_period = 1.00\npaid_budget_mode = \"warn\"\n";
+        let (mode, stderr) = host_mode_case("enforce", toml);
+        assert_eq!(mode, "Warn");
+        assert!(stderr.contains("overridden by host policy"), "{stderr}");
+        let (mode, stderr) = host_mode_case("warn", toml);
+        assert_eq!(mode, "Warn");
+        assert!(!stderr.contains("overridden by host policy"), "{stderr}");
+    }
+
     #[test]
     #[cfg(unix)]
     fn host_policy_dangling_symlink_is_rejected() {
