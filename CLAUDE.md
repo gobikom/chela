@@ -27,6 +27,8 @@ A session opened in this repo is the **chela-dev executor** (L1):
 For any session that implements here without the goko runner (a Claude Code cloud
 session, another machine). Each item is a gate that was first caught by CI, a reviewer
 or the merger instead of by the executor, during chela#545 and after it:
+- Before every push: `tools/prepush-fast.sh` (fmt, LOC, vendor audit, clippy,
+  touched-crate tests). It is a fast subset; the next item still applies.
 - Merge or rebase onto current `origin/main`, then run `tools/local-gates.sh` before
   opening the PR. It runs every `run:` step of CI's `check` job, in order, read from
   `.github/workflows/ci.yml` (`--list` shows them). Off the goko runner the workflow's

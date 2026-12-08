@@ -26,6 +26,10 @@
 # loc-budget.toml. Evasion by import style is impossible because import style is no longer
 # consulted.
 #
+# One exception: on a pull_request whose merge diff touches no gate path, an allowlisted
+# script that this same job also runs as its own unconditional step is skipped here and
+# reported as `--` (see pr_scope). Push to main and any doubt run everything.
+#
 # Exit codes: 0 = clean, 1 = a gate degrades to a pass, 2 = this check could not run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -103,6 +107,8 @@ EXTERNAL_TOOLS="jq yq"
 #                                which checks CARGO_TARGET_DIR is unset — no module, no tool.
 #   test-ci-target-dir.sh        its self-test: bash + env/mktemp/grep, both arms and every
 #                                refusal against scratch dirs; no python, no network.
+#   test-prepush-fast.sh         bash + git only: --dry-run of tools/prepush-fast.sh in a
+#                                scratch repo. No python, no third-party module.
 #   test-plan-mode.sh            bash + cargo + python3 STANDARD LIBRARY only (http.server
 #                                mock provider, hmac/hashlib/base64/json frame signing,
 #                                subprocess). No third-party module, no jq/yq; a missing
@@ -128,6 +134,7 @@ ci/test-session-dir.sh
 scripts/ci-target-dir.sh
 ci/test-ci-target-dir.sh
 ci/test-plan-mode.sh
+ci/test-prepush-fast.sh
 scripts/repro-busy-paste.sh
 "
 # chela#876 PR-A: repro-busy-paste.sh is a repro TOOL, not a gate — it exits 0 by
@@ -361,6 +368,320 @@ rm -rf "$PROBE_TREE/.github"
 
 INVOKED_SCRIPTS=$(reverse_check "$REPO")
 
+# PR scoping. Allowlisted scripts re-run here under the shim only to confirm they need no
+# third-party module. On a PR whose diff touches no gate-bearing path, for a script that the
+# CI job running this harness also runs as its own unconditional step, that repeat tells us
+# nothing new (~6 of ~7.5 min).
+#
+# Invariant: every push to main, every run outside Actions, and every PR touching a
+# gate-bearing path (or whose diff cannot be computed) still runs EVERY script under the
+# shim. Any uncertainty is FULL. A skip is reported as `--` and counted apart from `allowed`;
+# it is never evidence that the script passed.
+#
+# Gate-bearing = where gate CODE lives: the scripts, the workflows that run them, the skills
+# and hooks they load, the vendored tree, the lockfile and budgets they read, and the cargo
+# build configuration (.cargo/, rust-toolchain*, clippy/rustfmt config). Data that
+# allowlisted scripts merely read (crates/, docs/, bench/, CLAUDE.md, README.md, the root
+# Cargo.toml) is deliberately outside it: which modules and tools a script needs is fixed by
+# its code, and the script's own CI step still checks that data on the real runner.
+# Accepted residual: if crate code driven by a cargo-running allowlisted script starts
+# shelling out to a new tool, that script's own step catches it on the real runner, not this
+# shim repeat.
+GATE_PATH_RE='^(scripts|ci|tools|\.github|\.githooks|\.claude|\.codex|\.cargo|vendor)/|^(Cargo\.lock|loc-budget\.toml|PATCHES\.md|\.?clippy\.toml|\.?rustfmt\.toml)$|^rust-toolchain'
+SCOPE_DIFF="$PROBE_TREE/scope-diff"
+SCOPE_ERR="$PROBE_TREE/scope-err"   # git stderr of the last fetch/diff, for the scope note
+
+# Prints `SCOPED` or `FULL <reason>`. Reads GITHUB_ACTIONS and GITHUB_EVENT_NAME, which the
+# runner sets and a PR cannot change.
+pr_scope() {
+  local repo=$1 parents sha path
+  : >"$SCOPE_ERR"
+  [ "${GITHUB_ACTIONS:-}" = true ] || { echo "FULL not-actions"; return; }
+  [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || { echo "FULL event=${GITHUB_EVENT_NAME:-unset}"; return; }
+  # Parents are read from the raw commit object: a shallow checkout (the Actions default)
+  # hides them from rev-list, which would make every real PR look like not-a-merge.
+  parents=$(git -C "$repo" cat-file commit HEAD 2>/dev/null \
+    | awk '/^$/ {exit} /^parent / {n++} END {print n+0}') || parents=""
+  [ "$parents" = 2 ] || { echo "FULL not-a-merge parents=${parents:-unknown}"; return; }
+  # A shallow checkout lacks HEAD^1: deepen by SHA. The outcome is judged only by the one
+  # check after this block, so every way it can fail (no SHA, no network, an origin without
+  # the parent) reaches the same FULL branch.
+  if ! git -C "$repo" cat-file -e 'HEAD^1^{commit}' 2>/dev/null; then
+    sha=$(git -C "$repo" rev-parse HEAD 2>/dev/null) \
+      && git -C "$repo" fetch --no-tags --quiet --depth=2 origin "$sha" >/dev/null 2>"$SCOPE_ERR" \
+      || true
+  fi
+  git -C "$repo" cat-file -e 'HEAD^1^{commit}' 2>/dev/null || { echo "FULL fetch"; return; }
+  # -z: no path is C-quoted (a quoted name starts with `"` and would match no prefix).
+  # --no-renames: a rename lists its source too, so moving a file OUT of a gate path counts.
+  git -C "$repo" -c core.quotePath=false diff -z --no-renames --name-only HEAD^1 HEAD \
+    >"$SCOPE_DIFF" 2>"$SCOPE_ERR" || { echo "FULL diff-failed"; return; }
+  [ -s "$SCOPE_DIFF" ] || { echo "FULL diff-empty"; return; }
+  while IFS= read -r -d '' path; do
+    case "$path" in *[[:cntrl:]]*) echo "FULL control-char-path"; return ;; esac
+    if [[ $path =~ $GATE_PATH_RE ]]; then echo "FULL gate-path $path"; return; fi
+  done <"$SCOPE_DIFF"
+  echo SCOPED
+}
+
+# own_step_scripts <root>: the scripts the CI job that runs THIS harness also runs as their
+# own step, so a skip here still leaves them a run in the same job on the same runner.
+# Counted only when the step has no `if:`, `continue-on-error`, `working-directory`, `shell`
+# or `env`, and its `run:` is one
+# command line that starts with the script (optionally after `bash`/`sh`), with no `|`, `;`
+# or `&`. A script a workflow merely mentions (`echo`, `shellcheck`), runs conditionally,
+# runs in another job or workflow, or runs behind `|| true` is not counted. Prints
+# `__OWNSTEP__ ok` then the paths, or one `__OWNSTEP__ <reason>` line and nothing else.
+own_step_scripts() { (cd "$1" && python3 - <<'PY'
+import glob
+import os
+import shlex
+import sys
+
+try:
+    import yaml
+except ImportError:
+    print("__OWNSTEP__ no-yaml")
+    sys.exit(0)
+
+HARNESS = "ci/test-gate-dependencies.sh"
+try:
+    jobs = []
+    for path in sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml")):
+        with open(path) as handle:
+            doc = yaml.safe_load(handle)
+        if not isinstance(doc, dict):
+            continue
+        for job in (doc.get("jobs") or {}).values():
+            if not isinstance(job, dict):
+                continue
+            steps = [s for s in (job.get("steps") or []) if isinstance(s, dict)]
+            if any(HARNESS in str(s.get("run") or "") for s in steps):
+                jobs.append(steps)
+    if len(jobs) != 1:
+        print(f"__OWNSTEP__ harness-jobs={len(jobs)}")
+        sys.exit(0)
+    found = set()
+    for step in jobs[0]:
+        run = step.get("run")
+        if not isinstance(run, str) or HARNESS in run:
+            continue
+        if any(k in step for k in ("if", "continue-on-error", "working-directory", "shell", "env")):
+            continue
+        lines = [l.strip() for l in run.splitlines() if l.strip() and not l.strip().startswith("#")]
+        if len(lines) != 1 or any(c in lines[0] for c in "|;&"):
+            continue
+        words = shlex.split(lines[0])
+        if words and words[0] in ("bash", "sh"):
+            words = words[1:]
+        if not words:
+            continue
+        script = words[0][2:] if words[0].startswith("./") else words[0]
+        if script.endswith(".sh") and os.path.isfile(script):
+            found.add(script)
+except Exception as error:  # any doubt: no skip set at all
+    print(f"__OWNSTEP__ error {type(error).__name__}")
+    sys.exit(0)
+print("__OWNSTEP__ ok")
+for script in sorted(found):
+    print(script)
+PY
+); }
+
+# skip_set <scope> <own-step listing>: the scripts that may be skipped. Empty unless the
+# scope is exactly SCOPED and the listing is a real `__OWNSTEP__ ok` listing (B6); only
+# ALLOWLISTED names in it are returned, so a non-allowlisted gate is never skipped whatever
+# the listing says (B7: a script with no own step is never in it).
+skip_set() {
+  local script
+  [ "$1" = SCOPED ] || return 0
+  [ "${2%%$'\n'*}" = "__OWNSTEP__ ok" ] || return 0
+  case "$2" in *$'\n'*) ;; *) return 0 ;; esac
+  while IFS= read -r script; do
+    [ -n "$script" ] && allowlisted "$script" && printf '%s\n' "$script"
+  done <<<"${2#*$'\n'}"
+  return 0
+}
+
+# Scope self-test: one fixture per boundary case, in a scratch repo (never the tree). Each
+# FULL branch of pr_scope must be reachable by a case that fails if the branch is removed.
+scope_g() { local d=$1; shift; git -C "$d" -c user.name=t -c user.email=t@t -c commit.gpgsign=false "$@"; }
+scope_repo() {  # $1 = dir, $2 = path the branch touches ("" = single-parent history)
+  local d=$1
+  mkdir -p "$d" && git -C "$d" init -q && git -C "$d" symbolic-ref HEAD refs/heads/main
+  : > "$d/base" && scope_g "$d" add base && scope_g "$d" commit -q -m base
+  if [ -z "$2" ]; then echo y > "$d/other" && scope_g "$d" add other && scope_g "$d" commit -q -m second; fi
+  if [ -n "$2" ]; then
+    scope_g "$d" checkout -q -b br
+    mkdir -p "$d/$(dirname "$2")" && echo x > "$d/$2" && scope_g "$d" add -- "$2" && scope_g "$d" commit -q -m branch
+    scope_g "$d" checkout -q main
+    echo y > "$d/other" && scope_g "$d" add other && scope_g "$d" commit -q -m main2
+    scope_g "$d" merge -q --no-ff -m merge br
+  fi
+}
+scope_case() {  # $1 = case id, $2 = dir, $3 = event ("" = unset), $4 = expected prefix, $5 = GITHUB_ACTIONS (default true)
+  local got
+  got=$(export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+        if [ -n "$3" ]; then export GITHUB_EVENT_NAME=$3; else unset GITHUB_EVENT_NAME; fi
+        if [ -n "${5-true}" ]; then export GITHUB_ACTIONS=${5-true}; else unset GITHUB_ACTIONS; fi
+        pr_scope "$2")
+  # One line only: a function that prints FULL and then keeps going and prints SCOPED has
+  # not failed closed, whatever its first word says.
+  case "$got" in
+    *$'\n'*) echo "GATE-DEPS FAILED: pr_scope case $1 printed more than one verdict:"
+             printf '    %s\n' "$got"; exit 2 ;;
+    "$4"*) echo "GATE-DEPS ok:   pr_scope case $1 -> $got" ;;
+    *) echo "GATE-DEPS FAILED: pr_scope case $1 expected $4 got ${got:-nothing}"
+       echo "  pr_scope must fail closed: any case it cannot prove SCOPED has to run every script."
+       exit 2 ;;
+  esac
+}
+SCOPE_ROOT="$PROBE_TREE/scope"
+scope_repo "$SCOPE_ROOT/crates" crates/x/src/lib.rs
+scope_repo "$SCOPE_ROOT/single" ""
+scope_case B1 "$SCOPE_ROOT/crates" push FULL
+scope_case B3 "$SCOPE_ROOT/crates" pull_request SCOPED
+# B2: every gate-path alternative gives FULL, and look-alikes outside them stay SCOPED, so a
+# dropped prefix or a widened anchor fails here (not only `ci/`).
+n=0
+for p in ci/a.sh scripts/a.sh tools/a.sh .github/workflows/a.yml .githooks/a .claude/a .codex/a \
+         vendor/a Cargo.lock loc-budget.toml PATCHES.md .cargo/config.toml rust-toolchain.toml \
+         clippy.toml .rustfmt.toml 'ci/a"b.sh' "scripts/$(printf '\303\251').sh"; do
+  n=$((n + 1)); scope_repo "$SCOPE_ROOT/gate$n" "$p"
+  scope_case "B2[$p]" "$SCOPE_ROOT/gate$n" pull_request "FULL gate-path $p"
+done
+for p in Cargo.toml docs/PATCHES.md crates/a/ci/x.sh ciX/a docs/Cargo.lock docs/rust-toolchain.toml \
+         crates/a/clippy.toml PATCHES.md.orig; do
+  n=$((n + 1)); scope_repo "$SCOPE_ROOT/gate$n" "$p"
+  scope_case "B3[$p]" "$SCOPE_ROOT/gate$n" pull_request SCOPED
+done
+# B2-rename: a gate file moved OUT of a gate path still counts (rename detection would list
+# only the destination).
+d="$SCOPE_ROOT/rename"; mkdir -p "$d/ci" && git -C "$d" init -q && git -C "$d" symbolic-ref HEAD refs/heads/main
+seq 1 50 > "$d/ci/moved.sh" && : > "$d/base" && scope_g "$d" add -A && scope_g "$d" commit -q -m base
+scope_g "$d" checkout -q -b br && mkdir -p "$d/docs" && scope_g "$d" mv ci/moved.sh docs/moved.sh \
+  && scope_g "$d" commit -q -m mv && scope_g "$d" checkout -q main && echo y > "$d/other" \
+  && scope_g "$d" add other && scope_g "$d" commit -q -m main2 && scope_g "$d" merge -q --no-ff -m merge br \
+  || { echo "GATE-DEPS FAILED: could not build the B2-rename fixture"; exit 2; }
+scope_case B2-rename "$d" pull_request "FULL gate-path ci/moved.sh"
+# B2-cntrl: a path with a control character fails closed whatever directory it is in.
+scope_repo "$SCOPE_ROOT/cntrl" "docs/a$(printf '\t')b"
+scope_case B2-cntrl "$SCOPE_ROOT/cntrl" pull_request "FULL control-char-path"
+# B4: HEAD is a 2-parent merge whose parents are absent (shallow) and origin is unreachable.
+(export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+ git clone -q --depth=1 "file://$SCOPE_ROOT/crates" "$SCOPE_ROOT/shallow" 2>/dev/null
+ git -C "$SCOPE_ROOT/shallow" remote set-url origin "$SCOPE_ROOT/does-not-exist") \
+  || { echo "GATE-DEPS FAILED: could not build the B4 shallow fixture"; exit 2; }
+scope_case B4 "$SCOPE_ROOT/shallow" pull_request "FULL fetch"
+scope_case B5 "$SCOPE_ROOT/crates" "" FULL
+scope_case B5-local "$SCOPE_ROOT/crates" pull_request "FULL not-actions" ""
+scope_case B9 "$SCOPE_ROOT/single" pull_request "FULL not-a-merge parents=1"
+# B9-octopus: three parents is not the merge GitHub makes either.
+d="$SCOPE_ROOT/octopus"; mkdir -p "$d" && git -C "$d" init -q && git -C "$d" symbolic-ref HEAD refs/heads/main
+: > "$d/base" && scope_g "$d" add base && scope_g "$d" commit -q -m base \
+  && scope_g "$d" checkout -q -b b1 && echo 1 > "$d/f1" && scope_g "$d" add f1 && scope_g "$d" commit -q -m b1 \
+  && scope_g "$d" checkout -q main && scope_g "$d" checkout -q -b b2 && echo 2 > "$d/f2" && scope_g "$d" add f2 \
+  && scope_g "$d" commit -q -m b2 && scope_g "$d" checkout -q main && scope_g "$d" merge -q --no-ff -m m b1 b2 \
+  || { echo "GATE-DEPS FAILED: could not build the B9-octopus fixture"; exit 2; }
+scope_case B9-octopus "$d" pull_request "FULL not-a-merge parents=3"
+# B10-empty: a merge whose tree equals parent 1 (`-s ours`) has an empty diff: nothing proved.
+d="$SCOPE_ROOT/empty"; scope_repo "$d" crates/x/src/lib.rs
+scope_g "$d" reset -q --hard HEAD^1 && scope_g "$d" merge -q --no-ff -s ours -m ours br \
+  || { echo "GATE-DEPS FAILED: could not build the B10-empty fixture"; exit 2; }
+scope_case B10-empty "$d" pull_request "FULL diff-empty"
+# B10-diff: the parent commit is present but its tree object is not, so the diff itself fails.
+d="$SCOPE_ROOT/difffail"; scope_repo "$d" crates/x/src/lib.rs
+t=$(git -C "$d" rev-parse 'HEAD^1^{tree}') && [ -f "$d/.git/objects/${t:0:2}/${t:2}" ] \
+  && chmod u+w "$d/.git/objects/${t:0:2}/${t:2}" && rm -f "$d/.git/objects/${t:0:2}/${t:2}" \
+  || { echo "GATE-DEPS FAILED: could not build the B10-diff fixture"; exit 2; }
+scope_case B10-diff "$d" pull_request "FULL diff-failed"
+# Happy path of a real Actions checkout: shallow, parents deepened by SHA from origin.
+(export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+ git clone -q --depth=1 "file://$SCOPE_ROOT/crates" "$SCOPE_ROOT/shallow-ok" 2>/dev/null) \
+  || { echo "GATE-DEPS FAILED: could not build the shallow-checkout fixture"; exit 2; }
+scope_case B3-shallow "$SCOPE_ROOT/shallow-ok" pull_request SCOPED
+
+# B6 / B7: the skip set is empty for any sentinel listing or non-SCOPED scope, and holds only
+# allowlisted names from a real own-step listing. ci/test-plan-mode.sh is allowlisted;
+# ci/not-allowlisted-probe.sh is not, and must never be skipped.
+SKIP_PROBE=$(printf '__OWNSTEP__ ok\nci/test-plan-mode.sh\nci/not-allowlisted-probe.sh')
+for bad in "__OWNSTEP__ no-yaml" "__OWNSTEP__ harness-jobs=0" "__OWNSTEP__ error"$'\n'"ci/test-plan-mode.sh" \
+           "__OWNSTEP__ ok" "__WORKFLOWS__ 2"$'\n'"ci/test-plan-mode.sh" ""; do
+  if [ -n "$(skip_set SCOPED "$bad")" ]; then
+    echo "GATE-DEPS FAILED: skip_set case B6 returned scripts for the listing '${bad%%$'\n'*}'."
+    echo "  With no valid own-step listing nothing may be skipped."
+    exit 2
+  fi
+done
+for scope in "FULL gate-path ci/x" "SCOPED " "FULL"; do
+  if [ -n "$(skip_set "$scope" "$SKIP_PROBE")" ]; then
+    echo "GATE-DEPS FAILED: skip_set returned scripts for the scope '$scope'"; exit 2
+  fi
+done
+if [ "$(skip_set SCOPED "$SKIP_PROBE")" != ci/test-plan-mode.sh ]; then
+  echo "GATE-DEPS FAILED: skip_set case B7 must return only allowlisted scripts from the"
+  echo "  listing; a non-allowlisted gate is never skipped."
+  exit 2
+fi
+# B8: own_step_scripts counts only an unconditional, single-command own step in the job that
+# runs this harness. Built in a scratch tree with its own workflow.
+OWN="$PROBE_TREE/own"
+mkdir -p "$OWN/.github/workflows" "$OWN/ci" "$OWN/scripts"
+for s in ci/test-gate-dependencies.sh scripts/ci-heavy.sh ci/a.sh ci/b.sh ci/c.sh ci/d.sh ci/e.sh \
+         ci/f.sh ci/g.sh ci/h.sh ci/i.sh ci/j.sh ci/k.sh ci/l.sh; do : > "$OWN/$s"; done
+cat > "$OWN/.github/workflows/ci.yml" <<'YML'
+on: [pull_request]
+jobs:
+  check:
+    if: github.event_name != 'x'
+    steps:
+      - run: bash scripts/ci-heavy.sh ci/test-gate-dependencies.sh
+      - run: ci/a.sh
+      - run: bash ./ci/b.sh --flag
+      - run: echo ci/c.sh
+      - if: always()
+        run: ci/d.sh
+      - continue-on-error: true
+        run: ci/e.sh
+      - working-directory: sub
+        run: ci/j.sh
+      - env:
+          MODE: x
+        run: ci/k.sh
+      - shell: sh
+        run: ci/l.sh
+      - run: ci/f.sh || true
+      - run: |
+          ci/g.sh
+          ci/h.sh
+  other:
+    steps:
+      - run: ci/i.sh
+YML
+OWN_GOT=$(own_step_scripts "$OWN")
+if [ "$OWN_GOT" != "$(printf '__OWNSTEP__ ok\nci/a.sh\nci/b.sh')" ]; then
+  echo "GATE-DEPS FAILED: own_step_scripts case B8 must list exactly ci/a.sh and ci/b.sh; got:"
+  printf '    %s\n' "$OWN_GOT"
+  exit 2
+fi
+printf 'on: [pull_request]\njobs:\n  x:\n    steps:\n      - run: ci/a.sh\n' > "$OWN/.github/workflows/ci.yml"
+case "$(own_step_scripts "$OWN")" in
+  "__OWNSTEP__ harness-jobs=0") ;;
+  *) echo "GATE-DEPS FAILED: own_step_scripts case B8 must refuse a tree where no job runs the harness"; exit 2 ;;
+esac
+echo "GATE-DEPS ok:   skip_set and own_step_scripts cases B6, B7, B8"
+
+SCOPE=$(pr_scope "$REPO")
+echo "GATE-DEPS scope: $SCOPE"
+case "$SCOPE" in
+  "FULL fetch"|"FULL diff-failed")
+    [ -s "$SCOPE_ERR" ] && echo "GATE-DEPS scope-note: $(head -n 1 "$SCOPE_ERR")" ;;
+esac
+OWN_STEP=$(own_step_scripts "$REPO")
+echo "GATE-DEPS own-step listing: ${OWN_STEP%%$'\n'*}"
+SKIP_SET=$(skip_set "$SCOPE" "$OWN_STEP")
+pr_skipped=0
+
 # chela#635. ci/update-loc-baselines.sh reports on DATA as well as code: with no argument it
 # exits 3 when the tree's [test_loc_baseline] pins have drifted from the real test LOC. Run
 # against the tree, that made this harness's verdict depend on the tree's baseline state —
@@ -430,6 +751,17 @@ for script in $ALL_SCRIPTS; do
   if not_testable "$script"; then
     echo "GATE-DEPS --:   $script not dependency-testable (requires arguments; no third-party module)"
     skipped=$((skipped + 1))
+    continue
+  fi
+
+  # PR-scoped skip. Only an ALLOWLISTED script that this same CI job also runs as its own
+  # unconditional step is
+  # ever skipped (SKIP_SET is empty unless SCOPE=SCOPED), so hard_failed, which counts
+  # non-allowlisted scripts only, can never be reduced by a skip. Not counted in `allowed`
+  # or `checked`: a skip is not a pass.
+  if allowlisted "$script" && grep -qxF "$script" <<<"$SKIP_SET"; then
+    echo "GATE-DEPS --:   $script skipped on this PR (allowlisted; no gate-path change; own unconditional step in this job)"
+    pr_skipped=$((pr_skipped + 1))
     continue
   fi
 
@@ -566,17 +898,23 @@ fi
 # was driven from — the incompleteness that a zero-check cannot see, because the count it
 # guards is not zero.
 ENUMERATED=$(printf '%s\n' "$ALL_SCRIPTS" | grep -c .)
-ACCOUNTED=$((checked + skipped + 1))
+ACCOUNTED=$((checked + skipped + pr_skipped + 1))
 if [ "$ACCOUNTED" -ne "$ENUMERATED" ]; then
   echo "GATE-DEPS FAILED: $ENUMERATED script(s) enumerated but $ACCOUNTED accounted for."
   echo "  Some enumerated script was neither run under the shim nor recorded as skipped,"
   echo "  so this run covered less than the set it was driven from."
   exit 2
 fi
+# A skip outside a SCOPED run means skip_set leaked: the accounting above balances either way.
+if [ "$pr_skipped" -ne 0 ] && [ "$SCOPE" != SCOPED ]; then
+  echo "GATE-DEPS FAILED: $pr_skipped script(s) skipped although the scope is '$SCOPE'."
+  exit 2
+fi
 
 # The summary names what was VERIFIED — every enumerated script reached, every workflow
 # parsed, every invoked script cross-checked — rather than what was attempted.
 echo "GATE-DEPS ok: $checked of $ENUMERATED enumerated gates checked under the shim" \
-     "($hard_failed hard-fail, $allowed allowlisted as dependency-free, $skipped not testable);" \
+     "($hard_failed hard-fail, $allowed allowlisted as dependency-free, $skipped not testable," \
+     "$pr_skipped PR-scoped skip(s) NOT counted as passes; scope: ${SCOPE%% *});" \
      "enumeration verified recursive and symlink-following with no escapes; $WORKFLOW_COUNT workflow(s) parsed, all readable;" \
      "$REVERSE_CHECKED workflow-invoked script(s) confirmed enumerated"

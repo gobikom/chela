@@ -141,6 +141,11 @@ jobs:
         run: ci/test-gates-wired.sh
       - name: PR-guard workflow shape self-test (Actions-cost batch)
         run: ci/test-guard-workflow.sh
+      # On a pull_request whose merge diff touches no gate-bearing path, the harness skips
+      # allowlisted scripts this job also runs as their own step (reported as `--`, never counted
+      # as passes). Push to main, runs outside Actions, any gate-path diff and any
+      # uncertainty (no merge parent, fetch/diff failure) run every script. See the
+      # Invariant in ci/test-gate-dependencies.sh (pr_scope).
       - name: gate-dependency self-test
         run: bash scripts/ci-heavy.sh ci/test-gate-dependencies.sh
       - name: claim-drift gate
@@ -321,6 +326,9 @@ jobs:
       # chela#708: both arms of the per-run cargo target dir, and every refusal.
       - name: ci-target-dir self-test (chela#708)
         run: ci/test-ci-target-dir.sh
+      # tools/prepush-fast.sh: which crates it tests for a branch diff (--dry-run, scratch repo).
+      - name: prepush-fast self-test
+        run: ci/test-prepush-fast.sh
 
   # Goodhart guard 3 (approved plan): the executor must not be able to edit the benchmark
   # that grades it. PR-only — a push to main has no meaningful base to diff against.
