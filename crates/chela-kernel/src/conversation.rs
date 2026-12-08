@@ -1503,6 +1503,11 @@ impl RuntimeError {
     /// Billing refused the request; resuming requires operator action.
     #[must_use]
     pub fn credits_exhausted(provider: &str, model: &str, detail: &str) -> Self {
+        // `opencode/<id>` models already carry the provider prefix; do not double it.
+        let model = model
+            .strip_prefix(provider)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or(model);
         Self::of_known_kind(
             format!("credits_exhausted: {provider}/{model} reports the account has no credit left ({detail}). Nothing was retried. Top up or re-enable billing for this account, then rerun (interactive: /retry)."),
             "credits_exhausted",
@@ -7888,6 +7893,15 @@ impl SkillPreparer for StaticToolExecutor {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn credits_exhausted_does_not_double_provider_prefix() {
+        let msg = |p, m| RuntimeError::credits_exhausted(p, m, "d").to_string();
+        assert!(msg("opencode", "opencode/deepseek-v4.1-flash")
+            .starts_with("credits_exhausted: opencode/deepseek-v4.1-flash reports"));
+        assert!(msg("anthropic", "claude-opus-5")
+            .starts_with("credits_exhausted: anthropic/claude-opus-5 reports"));
+    }
     use super::{
         apply_task_tool_call, done_reported_success, phase_recall_query, reported_success_field,
         ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, PreCompactOutcome,

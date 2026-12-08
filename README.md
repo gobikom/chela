@@ -79,11 +79,24 @@ chela routes by model-name prefix (`crates/chela-providers/src/provider.rs`,
 | `gpt-`, `o1-`, `o3-`, `o4-` | OpenAI | `OPENAI_API_KEY` | `OPENAI_BASE_URL` (`https://api.openai.com/v1`) |
 | `glm-` | GLM (z.ai, OpenAI-compatible) | `GLM_API_KEY` | `GLM_BASE_URL` (`https://open.bigmodel.cn/api/paas/v4`) |
 | `chatgpt-codex/` | ChatGPT Codex backend | file-based auth store | `CHATGPT_CODEX_BASE_URL` |
+| `deepseek-` | DeepSeek (OpenAI-compatible Chat Completions) | `DEEPSEEK_API_KEY` | `DEEPSEEK_BASE_URL` (`https://api.deepseek.com`) |
+| `opencode/` | OpenCode gateway (OpenAI-compatible; the prefix is stripped on the wire) | `OPENCODE_API_KEY` | `OPENCODE_BASE_URL` (`https://opencode.ai/inference/openai/v1`) |
+
+DeepSeek and OpenCode requests send `thinking: {"type": "disabled"}`: thinking mode needs the
+`reasoning_content` round-trip on tool loops, which is not implemented yet. Both are metered by
+the paid-send guard, including OpenCode `-free` models.
+
+OpenCode defaults to the Zen endpoint. For an OpenCode Go subscription, point it at the Go
+endpoint: `OPENCODE_BASE_URL=https://opencode.ai/inference/go/v1 chela -p "say hello" --model opencode/deepseek-v4.1-flash`.
+chela identifies itself to OpenCode with `User-Agent: chela/<version>` and a stable
+`x-opencode-session` id per conversation, as the Go docs require (other providers get neither).
 
 ```bash
 chela -p "say hello" --model glm-5.3                 # GLM 5.3 — current GLM example
 chela -p "say hello" --model agent/claude-opus-4-6   # Claude subscription
 chela -p "say hello" --model chatgpt-codex/gpt-5.5   # ChatGPT Codex backend
+chela -p "say hello" --model deepseek-flash            # DeepSeek V4.1 Flash (DeepSeek API)
+chela -p "say hello" --model opencode/deepseek-v4.1-flash  # V4.1 Flash via OpenCode
 chela -p "task" --model chatgpt-codex/gpt-6-astra    # GPT-6 Astra (also: gpt-5.6-sol, gpt-5.6-terra)
 chela --prompt-file task.txt --model glm-5.3         # task read from a file, kept out of argv
 ```

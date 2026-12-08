@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use chela_kernel::{AssistantEvent, TokenUsage};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -30,9 +32,34 @@ pub struct OpenAIClient {
     /// chela#1239: bounds `.send()` and a non-success error body. A success body stream is not cut.
     pub attempt_deadline: Option<Instant>,
     paid_guard: Option<crate::paid_send::PaidGuard>,
+    /// Provider label rendered in API errors (`"deepseek returned 503"`).
+    provider_label: &'static str,
+    /// Stable for this client's conversation; sent as `x-opencode-session` to OpenCode only.
+    session_id: String,
+}
+
+/// A process-unique id: wall-clock nanos, pid and a counter, hex (no RNG dependency).
+fn new_session_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "chela-{nanos:x}-{:x}-{:x}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 impl OpenAIClient {
+    /// Label API errors for `kind` (`openai`, `zai`, `deepseek`, `opencode`).
+    #[must_use]
+    pub fn with_provider_label(mut self, kind: crate::ProviderKind) -> Self {
+        self.provider_label = kind.label();
+        self
+    }
+
     pub fn set_send_guard(
         &mut self,
         kind: crate::ProviderKind,
@@ -61,7 +88,21 @@ impl OpenAIClient {
             redactor: None,
             attempt_deadline: None,
             paid_guard: None,
+            provider_label: "openai",
+            session_id: new_session_id(),
         }
+    }
+
+    /// The conversation id sent to OpenCode, so a rebuilt client (credential reload) can keep it.
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    #[must_use]
+    pub fn with_session_id(mut self, id: impl Into<String>) -> Self {
+        self.session_id = id.into();
+        self
     }
 
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
@@ -116,6 +157,17 @@ impl OpenAIClient {
             )?;
         auth_value.set_sensitive(true);
         headers.insert(AUTHORIZATION, auth_value);
+        // OpenCode routes on the session and wants the client to identify itself (its Go docs:
+        // own user agent, stable x-opencode-session per conversation). No other provider gets these.
+        if self.provider_label == crate::ProviderKind::OpenCode.label() {
+            headers.insert(
+                USER_AGENT,
+                HeaderValue::from_static(concat!("chela/", env!("CARGO_PKG_VERSION"))),
+            );
+            if let Ok(value) = HeaderValue::from_str(&self.session_id) {
+                headers.insert(HeaderName::from_static("x-opencode-session"), value);
+            }
+        }
 
         let effective_request;
         let req_ref = if let Some(ref redactor) = self.redactor {
@@ -175,7 +227,12 @@ impl OpenAIClient {
             let status = response.status();
             let retry_after = crate::error::retry_after_from_headers(response.headers());
             // chela#901: a decode failure is surfaced, never an empty body.
-            let body_text = crate::error::read_error_body_with_hold(response, hold.take()).await;
+            let body_text = crate::error::read_error_body_with_hold(
+                response,
+                hold.take(),
+                Some(self.provider_label),
+            )
+            .await;
             let code = crate::error::parse_error_code(&body_text);
             Err(ApiError::Api {
                 status,
@@ -183,7 +240,7 @@ impl OpenAIClient {
                 message: Some(body_text.clone()),
                 body: body_text,
                 retryable: status.is_server_error(),
-                provider: Some("openai".to_string()),
+                provider: Some(self.provider_label.to_string()),
                 rate_limit: Box::new(crate::error::RateLimitInfo { code, retry_after }),
             })
         })
@@ -293,6 +350,9 @@ pub struct OpenAIChatRequest {
     pub stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<StreamOptions>,
+    /// Provider-specific `thinking` body param (DeepSeek/OpenCode); `None` for OpenAI/GLM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<Value>,
 }
 
 impl OpenAIChatRequest {
@@ -630,6 +690,7 @@ mod paid_wire_tests {
             max_completion_tokens: None,
             stream: true,
             stream_options: None,
+            thinking: None,
         };
         let body = serde_json::to_vec(&req).unwrap();
         let cap = estimate_micros(&req.model, None, body.len() as u32 + 256, 64).unwrap();
@@ -980,6 +1041,7 @@ mod live_tests {
                 max_completion_tokens: None,
                 stream: true,
                 stream_options: None,
+                thinking: None,
             };
             let runtime = tokio::runtime::Runtime::new().expect("rt");
             let mut deltas = Vec::new();
@@ -1041,6 +1103,7 @@ mod live_tests {
             max_completion_tokens: None,
             stream: true,
             stream_options: None,
+            thinking: None,
         };
         let runtime = tokio::runtime::Runtime::new().expect("rt");
         let mut deltas = Vec::new();
@@ -1101,6 +1164,7 @@ mod error_body_deadline {
                 max_completion_tokens: None,
                 stream: true,
                 stream_options: None,
+                thinking: None,
             };
             let started = Instant::now();
             let result = runtime.block_on(client.stream_chat(&request));
@@ -1121,5 +1185,157 @@ mod error_body_deadline {
             elapsed < READ_TIMEOUT && elapsed < Duration::from_secs(2),
             "{elapsed:?}"
         );
+    }
+
+    /// One-shot loopback server: reads the request, answers `status` with `payload`.
+    fn serve_once(
+        status: &'static str,
+        payload: &'static str,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut buffer = [0u8; 8192];
+            let _ = conn.read(&mut buffer);
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = conn.write_all(head.as_bytes());
+            let _ = conn.write_all(payload.as_bytes());
+        });
+        (url, handle)
+    }
+
+    fn deepseek_request() -> OpenAIChatRequest {
+        OpenAIChatRequest {
+            model: "deepseek-flash".to_string(),
+            messages: vec![],
+            tools: None,
+            max_tokens: None,
+            max_completion_tokens: Some(64),
+            stream: true,
+            stream_options: None,
+            thinking: None,
+        }
+    }
+
+    fn labelled_error(kind: crate::ProviderKind, status: &'static str) -> ApiError {
+        let (url, server) = serve_once(status, "{}");
+        let client = OpenAIClient::new(Credential::new("key"))
+            .with_provider_label(kind)
+            .with_base_url(url);
+        let runtime = tokio::runtime::Runtime::new().expect("rt");
+        let error = runtime
+            .block_on(client.stream_chat(&deepseek_request()))
+            .expect_err("an error status");
+        server.join().expect("server");
+        error
+    }
+
+    /// A DeepSeek/OpenCode client labels its API errors, so the `deepseek returned ` and
+    /// `opencode returned ` status contexts are what production actually renders.
+    #[test]
+    fn api_errors_carry_the_provider_label() {
+        use crate::ProviderKind::{DeepSeek, OpenAI, OpenCode, GLM};
+        let rate_limited = labelled_error(DeepSeek, "429 Too Many Requests");
+        assert!(
+            rate_limited
+                .to_string()
+                .starts_with("deepseek returned 429"),
+            "{rate_limited}"
+        );
+        assert!(rate_limited.is_rate_limited());
+        let down = labelled_error(DeepSeek, "503 Service Unavailable");
+        assert!(
+            down.to_string().starts_with("deepseek returned 503"),
+            "{down}"
+        );
+        assert!(matches!(
+            down,
+            ApiError::Api {
+                retryable: true,
+                ..
+            }
+        ));
+        for (kind, label) in [(OpenCode, "opencode"), (GLM, "zai"), (OpenAI, "openai")] {
+            let error = labelled_error(kind, "503 Service Unavailable");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with(&format!("{label} returned 503")),
+                "{error}"
+            );
+        }
+        // An unlabelled client keeps the historical default.
+        let (url, server) = serve_once("503 Service Unavailable", "{}");
+        let client = OpenAIClient::new(Credential::new("key")).with_base_url(url);
+        let runtime = tokio::runtime::Runtime::new().expect("rt");
+        let error = runtime
+            .block_on(client.stream_chat(&deepseek_request()))
+            .unwrap_err();
+        server.join().expect("server");
+        assert!(
+            error.to_string().starts_with("openai returned 503"),
+            "{error}"
+        );
+    }
+
+    /// DeepSeek/OpenCode HTTP 402 is out-of-credit; the status plus the label is the signal.
+    #[test]
+    fn deepseek_and_opencode_402_is_credits_exhausted() {
+        use crate::ProviderKind::{DeepSeek, OpenAI, OpenCode};
+        assert!(labelled_error(DeepSeek, "402 Payment Required").is_credits_exhausted());
+        assert!(labelled_error(OpenCode, "402 Payment Required").is_credits_exhausted());
+        assert!(!labelled_error(OpenAI, "402 Payment Required").is_credits_exhausted());
+        assert!(!labelled_error(DeepSeek, "401 Unauthorized").is_credits_exhausted());
+    }
+
+    /// The c8a8c0b bug path: with a paid ledger, a `deepseek-flash` send is reserved and then
+    /// settled at actual usage, not refused for unknown pricing.
+    #[test]
+    fn paid_deepseek_send_is_reserved_and_settled() {
+        let request = deepseek_request();
+        let body = serde_json::to_vec(&request).unwrap();
+        let cap = chela_context::paid_budget::estimate_micros(
+            &request.model,
+            None,
+            body.len() as u32 + 256,
+            64,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("chela-deepseek-paid-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Cleanup(dir);
+        let ledger = std::sync::Arc::new(chela_context::paid_budget::BudgetLedger::new(
+            dir.0.join("ds.db"),
+            cap + 100,
+        ));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        // The ledger holds one reservation plus 100 micro-USD: the second send only fits if
+        // the first settled near its actual cost (2 in + 3 out is a few micro-USD), not at the
+        // reservation.
+        assert!(cap > 100, "{cap}");
+        for _ in 0..2 {
+            let (url, server) = serve_once(
+                "200 OK",
+                "data: {\"model\":\"deepseek-flash\",\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n",
+            );
+            let mut client = OpenAIClient::new(Credential::new("fixture")).with_base_url(url);
+            client.set_send_guard(crate::ProviderKind::DeepSeek, Some(ledger.clone()));
+            runtime
+                .block_on(client.stream_chat(&request))
+                .expect("a priced paid send is not refused");
+            server.join().unwrap();
+        }
     }
 }

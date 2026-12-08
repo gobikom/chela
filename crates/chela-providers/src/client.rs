@@ -1022,7 +1022,7 @@ async fn expect_success(
     // chela#882: headers must be read before `.text()` consumes `response`.
     let retry_after = crate::error::retry_after_from_headers(response.headers());
     // chela#901: a decode failure is surfaced, never an empty body.
-    let body = crate::error::read_error_body_with_hold(response, hold).await;
+    let body = crate::error::read_error_body_with_hold(response, hold, None).await;
     let parsed_error = serde_json::from_str::<AnthropicErrorEnvelope>(&body).ok();
     let retryable = is_retryable_status(status);
     let code = crate::error::parse_error_code(&body);

@@ -648,6 +648,7 @@ fn resolve_models(
         !name.contains('/')
             && !name.starts_with("claude-")
             && !name.starts_with("glm-")
+            && !name.starts_with("deepseek-")
             && !name
                 .strip_prefix("gpt-")
                 .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_digit()))
@@ -5251,7 +5252,10 @@ fn build_runtime_with_emitter(
                 }
             }
         }
-        chela_providers::ProviderKind::OpenAI | chela_providers::ProviderKind::GLM => {
+        chela_providers::ProviderKind::OpenAI
+        | chela_providers::ProviderKind::GLM
+        | chela_providers::ProviderKind::DeepSeek
+        | chela_providers::ProviderKind::OpenCode => {
             let api_key = match &auth {
                 chela_providers::AuthSource::ApiKey(key) => key.clone(),
                 _ => {

@@ -79,12 +79,14 @@ const GH_ENV_KEYS: &[&str] = &[
 ];
 
 /// Env vars scrubbed from every `bash` child, by exact name.
-const SCRUBBED_ENV_KEYS: [&str; 5] = [
+const SCRUBBED_ENV_KEYS: [&str; 7] = [
     "CLAUDE_CONFIG_HOME",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "TAVILY_API_KEY",
     "BRAVE_SEARCH_API_KEY",
     "HAL_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENCODE_API_KEY",
 ];
 
 /// Env var prefixes scrubbed from every `bash` child.
@@ -1828,6 +1830,8 @@ mod tests {
             "TAVILY_API_KEY",
             "BRAVE_SEARCH_API_KEY",
             "HAL_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENCODE_API_KEY",
         ]
         .iter()
         .map(|key| (*key, std::env::var(key).ok()))
@@ -1838,7 +1842,7 @@ mod tests {
 
         let real_home = std::env::var("HOME").unwrap_or_default();
         let output = execute_bash(input(
-            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
                 \"${ANTHROPIC_API_KEY-unset}\" \
                 \"${ANTHROPIC_AUTH_TOKEN-unset}\" \
                 \"${CHELA_HOME-unset}\" \
@@ -1847,6 +1851,8 @@ mod tests {
                 \"${TAVILY_API_KEY-unset}\" \
                 \"${BRAVE_SEARCH_API_KEY-unset}\" \
                 \"${HAL_API_KEY-unset}\" \
+                \"${DEEPSEEK_API_KEY-unset}\" \
+                \"${OPENCODE_API_KEY-unset}\" \
                 \"$HOME\"",
         ))
         .expect("bash command should execute");
@@ -1859,7 +1865,7 @@ mod tests {
         }
 
         let fields = output.stdout.split('|').collect::<Vec<_>>();
-        assert_eq!(fields.len(), 9, "unexpected output: {:?}", output.stdout);
+        assert_eq!(fields.len(), 11, "unexpected output: {:?}", output.stdout);
         for (index, name) in [
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
@@ -1869,6 +1875,8 @@ mod tests {
             "TAVILY_API_KEY",
             "BRAVE_SEARCH_API_KEY",
             "HAL_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENCODE_API_KEY",
         ]
         .iter()
         .enumerate()
@@ -1880,7 +1888,7 @@ mod tests {
             );
         }
 
-        let child_home = fields[8];
+        let child_home = fields[10];
         assert!(
             child_home.ends_with(".sandbox-home"),
             "HOME must be pinned into the workspace, got {child_home:?}"

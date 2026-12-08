@@ -1195,4 +1195,19 @@ mod tests {
             Err(BudgetError::UnknownPricing)
         ));
     }
+
+    #[test]
+    fn deepseek_and_opencode_estimates_are_priced() {
+        // 1M in at 0.30 plus 1M out at 1.20 (flash), in micro-USD.
+        assert_eq!(
+            estimate_micros("deepseek-flash", None, 1_000_000, 1_000_000).unwrap(),
+            1_500_000
+        );
+        assert!(estimate_micros("opencode/deepseek-v4-pro", None, 100, 10).unwrap() > 0);
+        // A zero price is valid: the free model reserves nothing.
+        assert_eq!(
+            estimate_micros("opencode/deepseek-v4.1-flash-free", None, 1000, 1000).unwrap(),
+            0
+        );
+    }
 }

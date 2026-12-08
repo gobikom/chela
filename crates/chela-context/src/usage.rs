@@ -108,10 +108,27 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
     if id.is_empty() {
         return None;
     }
+    // OpenCode proxies many vendors: only its DeepSeek rows are priced. Any other `opencode/`
+    // id is unpriced, so the budget guard fails closed instead of billing it at a vendor
+    // substring rate below (`opencode/gpt-5.5-pro` is not gpt-5, `opencode/glm-5.2` is not z.ai).
+    if normalized.starts_with("opencode/") && !id.starts_with("deepseek-") {
+        return None;
+    }
     let exact = match id {
         "glm-5.3-flash" => Some((0.15, 0.50, 0.03, 0.03)),
         "glm-5.3-flashx" => Some((0.37, 1.25, 0.075, 0.075)),
         "gpt-6.1-terra" => Some((1.0, 5.0, 1.25, 0.05)),
+        // api-docs.deepseek.com/quick_start/pricing and opencode.ai/docs/zen, read 2026-12-08;
+        // DeepSeek PEAK rates used as the conservative bound (off-peak is half); no cache-write
+        // charge, so cache write = input rate. `deepseek-v4-flash` is the legacy alias, billed as Flash.
+        "deepseek-flash" | "deepseek-v4-flash" => Some((0.30, 1.20, 0.30, 0.006)),
+        // One id for two vendors (`id` is taken after the last `/`): DeepSeek direct is
+        // 1.32 / 3.96 / cached 0.044, OpenCode 1.74 / 3.48 / cached 0.145. The per-component
+        // max bounds both, so the budget guard never under-reserves either route.
+        "deepseek-v4-pro" => Some((1.74, 3.96, 1.74, 0.145)),
+        // OpenCode list price, ignoring its temporary discount.
+        "deepseek-v4.1-flash" => Some((0.30, 1.20, 0.30, 0.0024)),
+        "deepseek-v4.1-flash-free" => Some((0.0, 0.0, 0.0, 0.0)),
         _ => None,
     };
     if let Some((input, output, write, read)) = exact {
@@ -1621,5 +1638,55 @@ mod tests {
                 "must not false-match: {msg:?}"
             );
         }
+    }
+
+    #[test]
+    fn deepseek_and_opencode_models_have_builtin_pricing() {
+        let rates = |model: &str| {
+            let (p, source) = pricing_for(model, None).unwrap_or_else(|| panic!("{model}"));
+            assert_eq!(source, PricingSource::Builtin);
+            (
+                p.input_cost_per_million,
+                p.output_cost_per_million,
+                p.cache_creation_cost_per_million,
+                p.cache_read_cost_per_million,
+            )
+        };
+        let flash = (0.30, 1.20, 0.30, 0.006);
+        assert_eq!(rates("deepseek-flash"), flash);
+        assert_eq!(rates("deepseek-v4-flash"), flash);
+        let pro = (1.74, 3.96, 1.74, 0.145);
+        assert_eq!(rates("deepseek-v4-pro"), pro);
+        assert_eq!(rates("opencode/deepseek-v4-pro"), pro);
+        assert_eq!(
+            rates("opencode/deepseek-v4.1-flash"),
+            (0.30, 1.20, 0.30, 0.0024)
+        );
+        assert_eq!(
+            rates("opencode/deepseek-v4.1-flash-free"),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        // The free model is priced at zero, not unpriced: cost shows $0, not n/a.
+        let usage = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 1000,
+            ..TokenUsage::default()
+        };
+        let (cost, _) = call_cost_usd(usage, "opencode/deepseek-v4.1-flash-free", None).unwrap();
+        assert_eq!(cost, 0.0);
+        let (cost, _) = call_cost_usd(usage, "deepseek-flash", None).unwrap();
+        assert!(cost > 0.0);
+        // Other OpenCode upstreams are unpriced (fail closed), never a vendor substring rate.
+        for id in [
+            "opencode/gpt-5.5-pro",
+            "opencode/glm-5.2",
+            "opencode/glm-5.3-flash",
+            "opencode/claude-opus-5",
+        ] {
+            assert!(pricing_for(id, None).is_none(), "{id}");
+        }
+        assert!(pricing_for("opencode/deepseek-v4.1-flash", None).is_some());
+        // A neighbouring unlisted id stays unpriced.
+        assert!(pricing_for("deepseek-v4-flash-preview", None).is_none());
     }
 }

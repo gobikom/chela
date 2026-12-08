@@ -149,7 +149,17 @@ pub enum ApiError {
     AttemptDeadline,
 }
 
-fn is_credit_refusal(status: reqwest::StatusCode, message: Option<&str>, body: &str) -> bool {
+fn is_credit_refusal(
+    status: reqwest::StatusCode,
+    message: Option<&str>,
+    body: &str,
+    provider: Option<&str>,
+) -> bool {
+    // DeepSeek documents HTTP 402 as "Insufficient Balance"; OpenCode proxies it. For those
+    // labels the status alone is the signal, so no body text is guessed at.
+    if status.as_u16() == 402 && matches!(provider, Some("deepseek" | "opencode")) {
+        return true;
+    }
     let matches = |text: &str| {
         text.to_ascii_lowercase()
             .contains("credit balance is too low")
@@ -179,8 +189,9 @@ impl ApiError {
                 status,
                 message,
                 body,
+                provider,
                 ..
-            } => is_credit_refusal(*status, message.as_deref(), body),
+            } => is_credit_refusal(*status, message.as_deref(), body, provider.as_deref()),
             Self::RetriesExhausted { last_error, .. } => last_error.is_credits_exhausted(),
             _ => false,
         }
@@ -475,19 +486,20 @@ pub fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<
 /// resulting `ApiError` carries the decode error instead of `""`. The status
 /// classification (429, 401, ...) is unaffected — it never read the body.
 pub async fn read_error_body(response: reqwest::Response) -> String {
-    read_error_body_with_hold(response, None).await
+    read_error_body_with_hold(response, None, None).await
 }
 
 pub(crate) async fn read_error_body_with_hold(
     response: reqwest::Response,
     hold: Option<crate::paid_send::Hold>,
+    provider: Option<&str>,
 ) -> String {
     let status = response.status();
     match response.text().await {
         Ok(body) => {
             if let Some(hold) = hold.filter(|_| {
                 matches!(status.as_u16(), 400 | 401 | 403 | 404 | 413 | 422 | 429)
-                    || is_credit_refusal(status, None, &body)
+                    || is_credit_refusal(status, None, &body, provider)
             }) {
                 hold.settle(chela_context::paid_budget::Settlement::KnownUnbilled);
             }
@@ -1335,5 +1347,27 @@ mod tests {
         let day = doy - (153 * mp + 2) / 5 + 1;
         let month = if mp < 10 { mp + 3 } else { mp - 9 };
         (if month <= 2 { y + 1 } else { y }, month, day)
+    }
+
+    fn api(status: u16, provider: &str) -> ApiError {
+        ApiError::Api {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            error_type: None,
+            message: Some("Insufficient Balance".to_string()),
+            body: "Insufficient Balance".to_string(),
+            retryable: false,
+            provider: Some(provider.to_string()),
+            rate_limit: Box::default(),
+        }
+    }
+
+    #[test]
+    fn credit_refusal_402_is_per_provider() {
+        assert!(api(402, "deepseek").is_credits_exhausted());
+        assert!(api(402, "opencode").is_credits_exhausted());
+        // Anthropic matching is unchanged: a 402 without its credit text is not one.
+        assert!(!api(402, "anthropic").is_credits_exhausted());
+        assert!(!api(402, "openai").is_credits_exhausted());
+        assert!(!api(500, "deepseek").is_credits_exhausted());
     }
 }

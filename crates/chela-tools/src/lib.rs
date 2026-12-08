@@ -4458,10 +4458,13 @@ impl OpenAIRuntimeClient {
         loop_config: LoopConfig,
         allowed_tools: BTreeSet<String>,
     ) -> Result<Self, String> {
+        let model = model.into();
+        // API errors are labelled for the model's provider (`deepseek returned 503`).
+        let client = client.with_provider_label(chela_providers::ProviderKind::detect(&model));
         Ok(Self {
             runtime: tokio::runtime::Runtime::new().map_err(|e| e.to_string())?,
             client,
-            model: model.into(),
+            model,
             loop_config,
             allowed_tools,
             extra_tools: Vec::new(),
@@ -4503,11 +4506,12 @@ impl ApiClient for OpenAIRuntimeClient {
                 // so the rebuild must carry the redactor forward or the first
                 // switch silently unredacts the session.
                 let redactor = self.client.redactor().cloned();
-                let client = chela_providers::openai::OpenAIClient::new(api_key).with_base_url(
-                    kind.resolve_base_url().map_err(|error| {
+                let client = chela_providers::openai::OpenAIClient::new(api_key)
+                    .with_provider_label(kind)
+                    .with_session_id(self.client.session_id())
+                    .with_base_url(kind.resolve_base_url().map_err(|error| {
                         RuntimeError::new(format!("credential reload: {error}"))
-                    })?,
-                );
+                    })?);
                 self.client = match redactor {
                     Some(redactor) => client.with_redactor(redactor),
                     None => client,
@@ -4559,7 +4563,20 @@ impl ApiClient for OpenAIRuntimeClient {
         );
 
         // chela#571: [1m] suffix is not valid on Zhipu API — strip before sending.
-        let wire_model = self.model.replace("[1m]", "");
+        let stripped = self.model.replace("[1m]", "");
+        // DeepSeek/OpenCode: routing prefix is not a wire id, and thinking stays off until the
+        // reasoning_content round-trip exists (a thinking tool loop 400s without it).
+        use chela_providers::ProviderKind as Kind;
+        let kind = Kind::detect(&self.model);
+        let wire_model = kind.wire_model(&stripped).to_string();
+        // Thinking is DeepSeek's switch: DeepSeek itself, or an OpenCode id that is a DeepSeek
+        // model. Other `opencode/*` upstreams get no `thinking` field.
+        let thinking = match kind {
+            Kind::DeepSeek => true,
+            Kind::OpenCode => wire_model.starts_with("deepseek-"),
+            Kind::Anthropic | Kind::OpenAI | Kind::GLM | Kind::ChatGptCodex | Kind::Grok => false,
+        }
+        .then(|| serde_json::json!({"type": "disabled"}));
         let chat_request = chela_providers::openai::OpenAIChatRequest {
             model: wire_model,
             messages: openai_messages,
@@ -4574,6 +4591,7 @@ impl ApiClient for OpenAIRuntimeClient {
             stream_options: Some(chela_providers::openai::StreamOptions {
                 include_usage: true,
             }),
+            thinking,
         };
 
         let streamed = block_on_counted(
@@ -9938,5 +9956,31 @@ mod agent_spec_tests {
         );
         assert!(spec.description.contains("Explore"), "{}", spec.description);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// DeepSeek/OpenCode HTTP 402 becomes `credits_exhausted` (compaction re-raises that kind).
+    #[test]
+    fn deepseek_402_maps_to_credits_exhausted() {
+        let error = |provider: &str| chela_providers::ApiError::Api {
+            status: reqwest::StatusCode::PAYMENT_REQUIRED,
+            error_type: None,
+            message: Some("Insufficient Balance".to_string()),
+            body: "Insufficient Balance".to_string(),
+            retryable: false,
+            provider: Some(provider.to_string()),
+            rate_limit: Box::default(),
+        };
+        assert!(
+            map_provider_error_for_model(error("deepseek"), "deepseek-flash")
+                .is_credits_exhausted()
+        );
+        assert!(
+            map_provider_error_for_model(error("opencode"), "opencode/deepseek-v4.1-flash")
+                .is_credits_exhausted()
+        );
+        assert!(
+            !map_provider_error_for_model(error("anthropic"), "claude-opus-5")
+                .is_credits_exhausted()
+        );
     }
 }

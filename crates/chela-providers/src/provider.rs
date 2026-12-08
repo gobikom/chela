@@ -16,9 +16,41 @@ pub enum ProviderKind {
     ChatGptCodex,
     /// `grok-sub/<model>` — xAI Grok subscription via cli-chat-proxy (chela#1240).
     Grok,
+    /// `deepseek-*` — DeepSeek API, OpenAI-compatible Chat Completions.
+    DeepSeek,
+    /// `opencode/<id>` — OpenCode gateway, OpenAI-compatible Chat Completions.
+    OpenCode,
 }
 
+/// Prefix that routes a model to [`ProviderKind::OpenCode`].
+pub const OPENCODE_PREFIX: &str = "opencode/";
+
 impl ProviderKind {
+    /// Canonical short name, as in error labels (`"zai returned 502"`) and
+    /// [`provider_name_for_model`](crate::provider_name_for_model).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::GLM => "zai",
+            Self::ChatGptCodex => "codex",
+            Self::Grok => "grok",
+            Self::OpenAI => "openai",
+            Self::DeepSeek => "deepseek",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    /// Model id as sent on the wire: OpenCode's `opencode/` routing prefix is stripped,
+    /// every other model is returned unchanged.
+    #[must_use]
+    pub fn wire_model(self, model: &str) -> &str {
+        match self {
+            Self::OpenCode => model.strip_prefix(OPENCODE_PREFIX).unwrap_or(model),
+            _ => model,
+        }
+    }
+
     /// Detect provider from model string prefix.
     ///
     /// Order matters — most specific first. Patterns follow thClaws conventions
@@ -29,7 +61,11 @@ impl ProviderKind {
         // intent and stays correct if the suffix convention ever changes.
         // `grok-sub/` is the same kind of explicit route: a bare `grok-4.7`
         // (no prefix) stays Anthropic.
-        if model.starts_with("grok-sub/") {
+        // `opencode/` is checked first for the same reason: `opencode/glm-5.2`
+        // must not fall through to the `glm-` route.
+        if model.starts_with(OPENCODE_PREFIX) {
+            Self::OpenCode
+        } else if model.starts_with("grok-sub/") {
             Self::Grok
         } else if model.starts_with("chatgpt-codex/") {
             Self::ChatGptCodex
@@ -41,6 +77,8 @@ impl ProviderKind {
             Self::OpenAI
         } else if model.starts_with("glm-") {
             Self::GLM
+        } else if model.starts_with("deepseek-") {
+            Self::DeepSeek
         } else {
             Self::Anthropic
         }
@@ -57,6 +95,8 @@ impl ProviderKind {
             Self::ChatGptCodex => "CHATGPT_CODEX_TOKEN",
             // Placeholder only — Grok auth is FILE-based (`login_grok`), not this env var.
             Self::Grok => "GROK_SUB_TOKEN",
+            Self::DeepSeek => "DEEPSEEK_API_KEY",
+            Self::OpenCode => "OPENCODE_API_KEY",
         }
     }
 
@@ -83,6 +123,8 @@ impl ProviderKind {
             Self::GLM => Some("GLM_BASE_URL"),
             Self::ChatGptCodex => Some("CHATGPT_CODEX_BASE_URL"),
             Self::Grok => Some("GROK_SUB_BASE_URL"),
+            Self::DeepSeek => Some("DEEPSEEK_BASE_URL"),
+            Self::OpenCode => Some("OPENCODE_BASE_URL"),
         }
     }
 
@@ -97,26 +139,31 @@ impl ProviderKind {
             // `api.openai.com/v1/responses` Responses API.
             Self::ChatGptCodex => "https://chatgpt.com/backend-api/codex/responses",
             Self::Grok => "https://cli-chat-proxy.grok.com/v1/responses",
+            Self::DeepSeek => "https://api.deepseek.com",
+            Self::OpenCode => "https://opencode.ai/inference/openai/v1",
         }
     }
 
     /// Resolve this provider's base URL: [`base_url_env`](Self::base_url_env)'s
     /// override if set, else [`default_base_url`](Self::default_base_url).
     ///
-    /// ChatGPT Codex and Grok run the override through [`crate::client::validate_base_url`]
+    /// ChatGPT Codex, Grok, DeepSeek and OpenCode run the override through [`crate::client::validate_base_url`]
     /// (https, or http on loopback, no userinfo). Empty or whitespace is the default.
     /// A non-unicode value is [`ApiError::InvalidBaseUrl`] and is never substituted.
     /// Other providers keep the previous env-or-default string, including an empty one.
     /// Anthropic's own client still uses `read_base_url`.
     ///
     /// # Errors
-    /// [`ApiError::InvalidBaseUrl`] for a refused Codex or Grok override. The error names
+    /// [`ApiError::InvalidBaseUrl`] for a refused Codex, Grok, DeepSeek or OpenCode override. The error names
     /// the variable and the check, and does not quote the value.
     pub fn resolve_base_url(self) -> Result<String, ApiError> {
         let Some(var) = self.base_url_env() else {
             return Ok(self.default_base_url().to_string());
         };
-        if !matches!(self, Self::ChatGptCodex | Self::Grok) {
+        if !matches!(
+            self,
+            Self::ChatGptCodex | Self::Grok | Self::DeepSeek | Self::OpenCode
+        ) {
             return Ok(std::env::var(var)
                 .ok()
                 .unwrap_or_else(|| self.default_base_url().to_string()));
@@ -179,7 +226,11 @@ pub fn is_paid_api(kind: ProviderKind, auth: &ProviderAuth, base_url: &str) -> b
     use crate::client::{is_oauth_access_token, DEFAULT_BASE_URL};
     matches!(
         kind,
-        ProviderKind::Anthropic | ProviderKind::OpenAI | ProviderKind::Grok
+        ProviderKind::Anthropic
+            | ProviderKind::OpenAI
+            | ProviderKind::Grok
+            | ProviderKind::DeepSeek
+            | ProviderKind::OpenCode
     ) && match auth {
         ProviderAuth::ApiKey(_) | ProviderAuth::ApiKeyAndBearer { .. } => true,
         ProviderAuth::BearerToken(token) => {
@@ -757,5 +808,108 @@ mod tests {
                 "user:",
             ],
         );
+    }
+
+    /// DeepSeek / OpenCode PR-1 T1: routing. `opencode/` wins over the inner model's prefix.
+    #[test]
+    fn detect_deepseek_and_opencode_models() {
+        for model in ["deepseek-flash", "deepseek-v4-pro", "deepseek-v4-flash"] {
+            assert_eq!(
+                ProviderKind::detect(model),
+                ProviderKind::DeepSeek,
+                "{model}"
+            );
+        }
+        for model in [
+            "opencode/deepseek-v4.1-flash",
+            "opencode/glm-5.2",
+            "opencode/gpt-5.5",
+        ] {
+            assert_eq!(
+                ProviderKind::detect(model),
+                ProviderKind::OpenCode,
+                "{model}"
+            );
+        }
+        assert_eq!(ProviderKind::detect("glm-5.2"), ProviderKind::GLM);
+        assert_eq!(ProviderKind::detect("gpt-5.5"), ProviderKind::OpenAI);
+        assert_eq!(
+            ProviderKind::detect("claude-opus-5"),
+            ProviderKind::Anthropic
+        );
+    }
+
+    /// T2: env names and defaults, and a hostile override is refused without quoting it.
+    #[test]
+    fn deepseek_and_opencode_env_and_base_url() {
+        let _lock = crate::test_env_lock();
+        let _clear = (
+            EnvRestore::clear("DEEPSEEK_BASE_URL"),
+            EnvRestore::clear("OPENCODE_BASE_URL"),
+        );
+        let (ds, oc) = (ProviderKind::DeepSeek, ProviderKind::OpenCode);
+        assert_eq!(ds.api_key_env(), "DEEPSEEK_API_KEY");
+        assert_eq!(oc.api_key_env(), "OPENCODE_API_KEY");
+        assert_eq!(ds.base_url_env(), Some("DEEPSEEK_BASE_URL"));
+        assert_eq!(oc.base_url_env(), Some("OPENCODE_BASE_URL"));
+        assert_eq!(ds.default_base_url(), "https://api.deepseek.com");
+        assert_eq!(
+            oc.default_base_url(),
+            "https://opencode.ai/inference/openai/v1"
+        );
+        assert_eq!(
+            ds.resolve_base_url().expect("default"),
+            "https://api.deepseek.com"
+        );
+        std::env::set_var("OPENCODE_BASE_URL", "http://127.0.0.1:9/v1");
+        assert_eq!(
+            oc.resolve_base_url().expect("loopback"),
+            "http://127.0.0.1:9/v1"
+        );
+
+        std::env::set_var("DEEPSEEK_BASE_URL", "http://evil.example");
+        let error = ds.resolve_base_url().expect_err("refused");
+        assert!(matches!(
+            error,
+            ApiError::InvalidBaseUrl("DEEPSEEK_BASE_URL", BaseUrlProblem::InsecureNonLoopback)
+        ));
+        not_quoted(&error, &["evil.example", "http://evil"]);
+        std::env::set_var("DEEPSEEK_BASE_URL", "https://user:pw@evil.example/");
+        let error = ds.resolve_base_url().expect_err("refused");
+        assert!(matches!(
+            error,
+            ApiError::InvalidBaseUrl("DEEPSEEK_BASE_URL", BaseUrlProblem::EmbeddedCredentials)
+        ));
+        not_quoted(&error, &["user:pw", "pw", "evil.example"]);
+        std::env::set_var("OPENCODE_BASE_URL", "http://evil.example");
+        let error = oc.resolve_base_url().expect_err("refused");
+        assert!(matches!(
+            error,
+            ApiError::InvalidBaseUrl("OPENCODE_BASE_URL", BaseUrlProblem::InsecureNonLoopback)
+        ));
+        not_quoted(&error, &["evil.example"]);
+    }
+
+    /// T3: both kinds are metered when they carry an API key, not without one.
+    #[test]
+    fn deepseek_and_opencode_are_paid_with_an_api_key() {
+        use crate::client::DEFAULT_BASE_URL;
+        let key = ProviderAuth::ApiKey(Credential::new("fixture"));
+        for kind in [ProviderKind::DeepSeek, ProviderKind::OpenCode] {
+            assert!(is_paid_api(kind, &key, DEFAULT_BASE_URL), "{kind:?}");
+            assert!(!is_paid_api(kind, &ProviderAuth::None, DEFAULT_BASE_URL));
+        }
+    }
+
+    /// T4: only the `opencode/` routing prefix is stripped from the wire model.
+    #[test]
+    fn wire_model_strips_only_the_opencode_prefix() {
+        let wire = |model: &str| ProviderKind::detect(model).wire_model(model).to_string();
+        assert_eq!(wire("opencode/deepseek-v4.1-flash"), "deepseek-v4.1-flash");
+        assert_eq!(wire("opencode/glm-5.2"), "glm-5.2");
+        assert_eq!(wire("deepseek-flash"), "deepseek-flash");
+        assert_eq!(wire("glm-5.2"), "glm-5.2");
+        assert_eq!(ProviderKind::DeepSeek.label(), "deepseek");
+        assert_eq!(ProviderKind::GLM.label(), "zai");
     }
 }

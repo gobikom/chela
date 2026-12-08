@@ -28,7 +28,7 @@
 //!
 //! Classification matches the strings chela's own providers render —
 //! `{provider} returned 502 …` (`ApiError::Api`, where `{provider}` is
-//! `"anthropic"`, `"zai"`, `"codex"`, `"grok"`, `"openai"`, or `"api"` for unlabeled
+//! `"anthropic"`, `"zai"`, `"codex"`, `"grok"`, `"openai"`, `"deepseek"`, `"opencode"`, or `"api"` for unlabeled
 //! errors — chela#486), `http error: error sending request …` (reqwest
 //! transport, the 2026-08-16 ZAI incident) — plus explicit `status:`/`http`
 //! contexts. Bare numbers never match (R4: a body containing "502" is not a
@@ -1170,6 +1170,8 @@ const STATUS_CONTEXTS: &[&str] = &[
     "codex returned ",
     "grok returned ",
     "openai returned ",
+    "deepseek returned ",
+    "opencode returned ",
 ];
 const PROVIDER_PHRASES: &[&str] = &[
     "bad gateway",
@@ -1282,13 +1284,7 @@ fn classify(error: &RuntimeError) -> Class {
 /// subscription). Used to merge `--model` into its `--provider` group.
 #[must_use]
 pub fn provider_name_for_model(model: &str) -> &'static str {
-    match ProviderKind::detect(model) {
-        ProviderKind::Anthropic => "anthropic",
-        ProviderKind::GLM => "zai",
-        ProviderKind::ChatGptCodex => "codex",
-        ProviderKind::Grok => "grok",
-        ProviderKind::OpenAI => "openai",
-    }
+    ProviderKind::detect(model).label()
 }
 
 /// Short Claude model aliases → current full ids (the one table to bump per model
@@ -3858,6 +3854,8 @@ mod tests {
     fn provider_name_for_model_covers_all_kinds() {
         assert_eq!(provider_name_for_model("claude-opus-4-6"), "anthropic");
         assert_eq!(provider_name_for_model("glm-5.2"), "zai");
+        assert_eq!(provider_name_for_model("deepseek-flash"), "deepseek");
+        assert_eq!(provider_name_for_model("opencode/glm-5.2"), "opencode");
         assert_eq!(provider_name_for_model("chatgpt-codex/gpt-5.5"), "codex");
         assert_eq!(provider_name_for_model("grok-sub/grok-4.7"), "grok");
         assert_eq!(provider_name_for_model("gpt-5.5"), "openai");
@@ -3991,7 +3989,16 @@ mod tests {
 
     #[test]
     fn provider_labeled_errors_classify_as_provider() {
-        for provider in ["zai", "anthropic", "codex", "grok", "openai", "api"] {
+        for provider in [
+            "zai",
+            "anthropic",
+            "codex",
+            "grok",
+            "openai",
+            "deepseek",
+            "opencode",
+            "api",
+        ] {
             for code in ["500", "502", "503", "504", "520", "522", "524", "529"] {
                 let msg = format!("{provider} returned {code} (error_type): message");
                 assert_eq!(
@@ -4005,7 +4012,16 @@ mod tests {
 
     #[test]
     fn provider_labeled_errors_classify_as_model() {
-        for provider in ["zai", "anthropic", "codex", "grok", "openai", "api"] {
+        for provider in [
+            "zai",
+            "anthropic",
+            "codex",
+            "grok",
+            "openai",
+            "deepseek",
+            "opencode",
+            "api",
+        ] {
             for code in ["429", "408"] {
                 let msg = format!("{provider} returned {code} Too Many Requests");
                 assert_eq!(

@@ -380,7 +380,8 @@
 # 12217 -> 12243 (chela#1265, loc_bump): warning validation, host policy diagnostics and shared HOME resolution. Measured with scripts/loc-gate.sh.
 # 12243 -> 12247 (chela#1265/#1269/#1275, loc_bump): measured at origin/main f6c5f31 and at this head with scripts/loc-gate.sh. No cap lowered.
 # 12247 -> 12984 (release 1.50.0 v5, chela#1281, loc_bump): measured 12247 at base, 12984 at head (+737). Release rationale: the spawn stack's kernel side (proactive wake and STOP routing, fan-out rounds, K3 child approval enforcement, fail-closed goal load before compaction; #1190, #1217 and the chela#999 rows above) merged onto main. Measured with scripts/loc-gate.sh at main 74afc67 (base) and at this head. No cap lowered.
-chela-kernel = 12984
+# 12984 -> 12989 (DeepSeek + OpenCode providers PR-1 credits_exhausted prefix fix, loc_bump): exact +5, a model that already starts with the provider is not prefixed again in the credits_exhausted message. Measured 12984 at the previous head 41ee5ab, 12989 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 12989
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -725,7 +726,10 @@ chela-kernel = 12984
 # 16929 -> 16950 (chela#1275, loc_bump): log child failures and fail closed on panics and cut fatal events. Measured with scripts/loc-gate.sh.
 # 16950 -> 17002 (chela#1265/#1269/#1275, loc_bump): measured at origin/main f6c5f31 and at this head with scripts/loc-gate.sh. No cap lowered. R1 fixes raised it from 16993 to 17002.
 # 17002 -> 18432 (release 1.50.0 v5, chela#1281, loc_bump): measured 17002 at base, 18432 at head (+1430). Release rationale: the subagent spawn machinery (SpawnGate admission, queue, fan-out rounds, background agents with structured credit stops, bounded child teardown; #1184, #1188, #1190, #1208, #1224 rows above) merged onto main. Measured with scripts/loc-gate.sh at main 74afc67 (base) and at this head. No cap lowered.
-chela-tools = 18432
+# 18432 -> 18445 (DeepSeek + OpenCode providers PR-1, loc_bump): exact +13, the request builder sets the wire model and thinking disabled for DeepSeek and OpenCode, and the fallback client constructs them through the OpenAI-compatible client. Measured 18432 at origin/main bf9438c, 18445 at this head via scripts/loc-gate.sh. No cap lowered.
+# 18445 -> 18454 (DeepSeek + OpenCode providers PR-1 review round 1, loc_bump): exact +9, thinking only for DeepSeek models, the provider label on the runtime client and its credential reload, and two scrubbed env keys. Measured 18445 at the previous head c8a8c0b, 18454 at this head via scripts/loc-gate.sh. No cap lowered.
+# 18454 -> 18455 (DeepSeek + OpenCode providers PR-1 OpenCode session routing, loc_bump): exact +1, a credential reload keeps the conversation's session id. Measured 18454 at the previous head f888a7d, 18455 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 18455
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -912,7 +916,10 @@ chela-tools = 18432
 # 11968 -> 12008 (chela#1242 E3, loc_bump): report reserve warnings with shadow call estimates and check billing error types. Measured 11968 at origin/main 0ebcbef, 12008 at this head via scripts/loc-gate.sh. No cap lowered.
 # 12008 -> 12014 (chela#1269, loc_bump): route settlement diagnostics through the structured warning sink. Measured with scripts/loc-gate.sh.
 # 12014 -> 12041 (chela#1265/#1269/#1275, loc_bump): measured at origin/main f6c5f31 and at this head with scripts/loc-gate.sh. No cap lowered. R1 fixes raised it from 12038 to 12041.
-chela-providers = 12041
+# 12041 -> 12078 (DeepSeek + OpenCode providers PR-1, loc_bump): exact +37, two ProviderKind variants with detect, key and base-url env, defaults, validated overrides, paid-guard metering, wire_model, the thinking request field and the fallback provider labels. Measured 12041 at origin/main bf9438c, 12078 at this head via scripts/loc-gate.sh. No cap lowered.
+# 12078 -> 12114 (DeepSeek + OpenCode providers PR-1 review round 1, loc_bump): exact +36, per-kind error labels on the OpenAI-compatible client, ProviderKind label and wire_model, and DeepSeek/OpenCode HTTP 402 as a credit refusal. Measured 12078 at the previous head c8a8c0b, 12114 at this head via scripts/loc-gate.sh. No cap lowered.
+# 12114 -> 12153 (DeepSeek + OpenCode providers PR-1 OpenCode session routing, loc_bump): exact +39, the OpenAI-compatible client sends a stable x-opencode-session id and a chela User-Agent to OpenCode only, as OpenCode's Go docs require. Measured 12114 at the previous head f888a7d, 12153 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-providers = 12153
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -992,7 +999,9 @@ chela-providers = 12041
 # 5326 -> 5328 (chela#1265, loc_bump): require callers to use reservation results. Measured with scripts/loc-gate.sh.
 # 5328 -> 5461 (chela#1265/#1269/#1275, loc_bump): measured 5328 at origin/main f6c5f31 and 5461 at this head with scripts/loc-gate.sh. No cap lowered. Interim figures, not measurements of this head: 5426 at the first implementation, 5431 after review round 1 fixes, and +30 for the merger fix (per-reservation settle nonce and the nonce-column migration).
 # 5461 -> 6088 (release 1.50.0 v5, chela#1281, loc_bump): measured 5461 at base, 6088 at head (+627). Release rationale: the chela#999 spawn stack's durable goal, budget persistence, session-select proof, goal self-check and unattended proposals (#1073, #1079, #1080, #1093, #1113 rows above) merged onto main. Measured with scripts/loc-gate.sh at main 74afc67 (base) and at this head. No cap lowered.
-chela-context = 6088
+# 6088 -> 6099 (DeepSeek + OpenCode providers PR-1 pricing fix, loc_bump): exact +11, builtin pricing for the DeepSeek and OpenCode model ids so the paid-budget estimate is not refused as unknown pricing. Measured 6088 at the previous head 761cd78 (origin/main bf9438c), 6099 at this head via scripts/loc-gate.sh. No cap lowered.
+# 6099 -> 6105 (DeepSeek + OpenCode providers PR-1 review round 1, loc_bump): exact +6, OpenCode ids other than DeepSeek are unpriced so the budget guard fails closed. Measured 6099 at the previous head c8a8c0b, 6105 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-context = 6105
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1678,7 +1687,9 @@ chela-tui = 4500
 # 11765 -> 11799 (chela#1242 E2 R1): nonfatal interactive billing events, including manual compaction, and saved-state retry; measured with scripts/loc-gate.sh.
 # 11799 -> 11854 (chela#1242 E3, loc_bump): usage budget diagnostics, warning events and billing retry priority. Measured 11799 at origin/main 0ebcbef, 11854 at this head via scripts/loc-gate.sh. No cap lowered.
 # 11854 -> 16100 (release 1.50.0 v5, chela#1281, loc_bump): measured 11854 at base, 16100 at head (+4246). Release rationale: the CLI side of the spawn stack (proactive sessions, proposals, session modes, self-test, one-shot lifetime and finalization, spawn wiring, K3 --approval-parent-tools; the chela#999, #1183, #1208, #1217, #1224 rows above) merged onto main. Measured with scripts/loc-gate.sh at main 74afc67 (base) and at this head. No cap lowered.
-chela = 16100
+# 16100 -> 16103 (DeepSeek + OpenCode providers PR-1, loc_bump): exact +3, the primary client construction arm covers DeepSeek and OpenCode. Measured 16100 at origin/main bf9438c, 16103 at this head via scripts/loc-gate.sh. No cap lowered.
+# 16103 -> 16104 (DeepSeek + OpenCode providers PR-1 review round 1, loc_bump): exact +1, deepseek- is not an unresolvable alias. Measured 16103 at the previous head c8a8c0b, 16104 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 16104
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2027,8 +2038,13 @@ chela = 16100
 # 73803 -> 73858 (chela#1265, #1269, #1275 leftovers, loc_bump): exactly the chela-context +2, chela-kernel +26, chela-providers +6 and chela-tools +21 raises above. Measured 73803 at origin/main b6d5f19, 73858 at this head via scripts/loc-gate.sh. No cap lowered.
 # 73858 -> 74074 (chela#1265/#1269/#1275, loc_bump): measured 73858 at origin/main f6c5f31 and 74074 at this head with scripts/loc-gate.sh. No cap lowered. Interim figures, not measurements of this head: 74027 at the first implementation, 74044 after review round 1 fixes, and +30 for the merger fix (settle nonce).
 # 74074 -> 81555 (release 1.50.0 v5, chela#1281, loc_bump): measured 74074 at base and 81555 at head (+7481) with scripts/loc-gate.sh. It is exactly the five raises above (context +627, kernel +737, tools +1430, transport +293, chela +4246, summing to +7333) plus +148 in two crates that stay under their own caps (chela-policy 2227 -> 2365, chela-rpc 1025 -> 1035). The cap is set to the measured total, as on main; cb7cee4's 83643 was the sum of that commit's crate caps and is not used. No cap lowered against main.
+# 81555 -> 81608 (DeepSeek + OpenCode providers PR-1, loc_bump): exactly the chela-providers +37, chela-tools +13 and chela +3 raises above. Measured 81555 at origin/main bf9438c, 81608 at this head via scripts/loc-gate.sh. No cap lowered.
+# 81608 -> 81619 (DeepSeek + OpenCode providers PR-1 pricing fix, loc_bump): exactly the chela-context +11 raise above. Measured 81608 at the previous head 761cd78 (origin/main bf9438c), 81619 at this head via scripts/loc-gate.sh. No cap lowered.
+# 81619 -> 81671 (DeepSeek + OpenCode providers PR-1 review round 1, loc_bump): exactly the chela-context +6, chela-providers +36, chela-tools +9 and chela +1 raises above. Measured 81619 at the previous head c8a8c0b, 81671 at this head via scripts/loc-gate.sh. No cap lowered.
+# 81671 -> 81676 (DeepSeek + OpenCode providers PR-1 credits_exhausted prefix fix, loc_bump): exactly the chela-kernel +5 raise above. Measured 81671 at the previous head 41ee5ab, 81676 at this head via scripts/loc-gate.sh. No cap lowered.
+# 81676 -> 81716 (DeepSeek + OpenCode providers PR-1 OpenCode session routing, loc_bump): exactly the chela-providers +39 and chela-tools +1 raises above. Measured 81676 at the previous head f888a7d, 81716 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
-max = 81555
+max = 81716
 # 72071 -> 72286 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): the six raises above (210) plus 5 in an under-cap crate. Measured 72071 at origin/main, 72286 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71890 -> 72071 (chela batch C (#1197, #1234, #1259 Lows), loc_bump, 2026-12-05): the chela, chela-tools and chela-transport raises above. Measured 71890 at origin/main, 72071 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71818 -> 71890 (chela#1259 batch B: #1140, #1173 Low, loc_bump, 2026-12-05): the chela-tools and chela-transport raises above. Measured 71818 at origin/main, 71890 at this head via scripts/loc-gate.sh. No cap lowered.

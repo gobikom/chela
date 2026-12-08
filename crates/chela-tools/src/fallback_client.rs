@@ -234,7 +234,10 @@ pub fn build_bare_client(
                 }),
             )
         }
-        ProviderKind::OpenAI | ProviderKind::GLM => {
+        ProviderKind::OpenAI
+        | ProviderKind::GLM
+        | ProviderKind::DeepSeek
+        | ProviderKind::OpenCode => {
             let auth = resolve_fallback_auth(model, use_subscription_auth, config)?;
             let api_key = match &auth {
                 AuthSource::ApiKey(key) => key.clone(),
@@ -665,6 +668,33 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("{model} must be refused"));
             assert!(error.contains("agent/ models need their bridge"), "{error}");
+        }
+    }
+
+    /// DeepSeek and OpenCode candidates build through the OpenAI-compatible client, and a
+    /// missing key fails with the provider's own variable.
+    #[test]
+    fn build_bare_client_builds_deepseek_and_opencode() {
+        let _guard = crate::test_env_lock();
+        let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home");
+        let allowed = BTreeSet::new();
+        for (model, var) in [
+            ("deepseek-flash", "DEEPSEEK_API_KEY"),
+            ("opencode/deepseek-v4.1-flash", "OPENCODE_API_KEY"),
+        ] {
+            let previous = std::env::var_os(var);
+            std::env::set_var(var, "test-key");
+            let built = build_bare_client(model, &config, &allowed, false, &[], &test_redactor());
+            std::env::remove_var(var);
+            let error = build_bare_client(model, &config, &allowed, false, &[], &test_redactor())
+                .err()
+                .unwrap_or_else(|| panic!("{model} without a key must fail"));
+            if let Some(value) = previous {
+                std::env::set_var(var, value);
+            }
+            let client = built.unwrap_or_else(|error| panic!("{model}: {error}"));
+            assert!(client.has_redactor(), "{model}");
+            assert!(error.contains(var), "{model}: {error}");
         }
     }
 
