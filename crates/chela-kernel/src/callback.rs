@@ -106,13 +106,13 @@ pub enum CallbackWriteOutcome {
     Wrote,
     /// A valid reply.md already existed (model wrote it first); preserved.
     PreservedExisting,
-    /// No reply_path configured — tmux-only callback (no file written).
+    /// No reply_path configured; the tmux inject was delivered (no file written).
     TmuxOnly,
 }
 
 /// Send a delegation callback: durable reply file first (primary), tmux
-/// inject second (best-effort). Matches `ping_reply`'s contract (chela#302):
-/// the file is the authoritative record, tmux is convenience.
+/// inject second (best-effort beside a reply file; without one it is the only
+/// channel and its failure is an `Err`, chela#1223). Matches `ping_reply` (chela#302).
 ///
 /// `outcome` is `"DONE" | "BLOCKED" | "ESCALATE"`; `detail` is a short
 /// suffix (`"pr=<url> review=0-issues"` / `"phase=verifying"`).
@@ -130,8 +130,8 @@ pub fn send_delegation_callback(
 }
 
 /// `supported` is a parameter so a test can drive the unsupported-OS path on Linux
-/// (chela#1214). Off unix a tmux-only callback has no channel left, so it is an `Err`
-/// and never counts as sent; on unix the behaviour is unchanged.
+/// (chela#1214). A tmux-only callback whose inject fails, and a callback with no channel,
+/// are an `Err` on every OS and never count as sent (chela#1223).
 fn send_delegation_callback_if(
     supported: bool,
     delegation: &DelegationInfo,
@@ -142,6 +142,9 @@ fn send_delegation_callback_if(
         "[DELEGATE-{outcome}] task={} {detail}",
         delegation.task_id.as_deref().unwrap_or("unknown"),
     );
+    if delegation.reply_path.is_none() && delegation.caller_tmux.is_none() {
+        return Err("callback not delivered: no reply_path or caller_tmux configured".to_string());
+    }
 
     // 1. Durable reply file (PRIMARY — always written when a path exists).
     let write_outcome = if let Some(reply_path) = &delegation.reply_path {
@@ -151,9 +154,10 @@ fn send_delegation_callback_if(
         CallbackWriteOutcome::TmuxOnly
     };
 
-    // 2. tmux inject (SECONDARY — best-effort, never an error for the run,
-    //    but its failure is REPORTED on stderr so a stale session name is
-    //    diagnosable — review R1: silent discard hid every inject failure).
+    // 2. tmux inject (SECONDARY — best-effort when a reply file was written,
+    //    and its failure is REPORTED on stderr so a stale session name is
+    //    diagnosable — review R1; with no reply file it is the only channel,
+    //    so its failure is the callback's `Err` — chela#1223).
     //    chela#352 Finding 3: gate tmux on write outcome — skip inject when
     //    first-writer-wins preserved an existing reply, preventing channel
     //    divergence (tmux shows safety-net message, file has model's reply).
@@ -163,12 +167,9 @@ fn send_delegation_callback_if(
                 if write_outcome == CallbackWriteOutcome::Wrote {
                     eprintln!("[chela] tmux inject failed (reply file still written): {e}");
                 } else {
-                    eprintln!("[chela] tmux inject failed (no reply file configured): {e}");
-                    if !supported {
-                        return Err(format!(
-                            "callback not delivered: no reply file configured and {e}"
-                        ));
-                    }
+                    return Err(format!(
+                        "callback not delivered: no reply file configured and {e}"
+                    ));
                 }
             }
         }
@@ -294,12 +295,24 @@ fn write_reply_file(validated_dir: &Path, msg: &str) -> Result<CallbackWriteOutc
 thread_local! {
     /// tmux spawns attempted on this thread (pre-spawn gate test).
     static TMUX_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A fake tmux program for this thread's injects (chela#1223 M2 test seam).
+    static FAKE_TMUX: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Best-effort tmux paste. Mirrors `ping_reply`'s inject: session-exists
+/// The tmux program (a test may point this thread at a fake, `FAKE_TMUX`).
+fn tmux_command() -> std::process::Command {
+    #[cfg(test)]
+    if let Some(fake) = FAKE_TMUX.with(|f| f.borrow().clone()) {
+        return std::process::Command::new(fake);
+    }
+    std::process::Command::new("tmux")
+}
+
+/// tmux paste. Mirrors `ping_reply`'s inject: session-exists
 /// check, load-buffer + paste-buffer + separate Enter. A failure is returned as `Err`;
-/// `send_delegation_callback_if` reports it on stderr and carries on, because the reply
-/// file is the durable channel.
+/// `send_delegation_callback_if` reports it on stderr when a reply file was written, and
+/// otherwise returns it to the caller (chela#1223).
 ///
 /// chela#1178 T4: the pre-spawn gate (chela#1214). Where the OS cannot supervise the
 /// process tree no tmux process is spawned and the refusal is that same `Err`. `supported`
@@ -312,7 +325,7 @@ fn inject_tmux_message_if(supported: bool, target: &str, text: &str) -> Result<(
     }
     #[cfg(test)]
     TMUX_SPAWNS.with(|n| n.set(n.get() + 1));
-    let exists = std::process::Command::new("tmux")
+    let exists = tmux_command()
         .args(["has-session", "-t", target])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -322,7 +335,7 @@ fn inject_tmux_message_if(supported: bool, target: &str, text: &str) -> Result<(
     if !exists {
         return Err(format!("unknown session: {target}"));
     }
-    let load = std::process::Command::new("tmux")
+    let load = tmux_command()
         .args(["load-buffer", "-"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -340,7 +353,7 @@ fn inject_tmux_message_if(supported: bool, target: &str, text: &str) -> Result<(
         Ok(status) => return Err(format!("tmux load-buffer failed ({status})")),
         Err(_) => return Err("tmux unavailable".to_string()),
     }
-    let pasted = std::process::Command::new("tmux")
+    let pasted = tmux_command()
         .args(["paste-buffer", "-t", target])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -350,13 +363,18 @@ fn inject_tmux_message_if(supported: bool, target: &str, text: &str) -> Result<(
     if !pasted {
         return Err("tmux paste-buffer failed".to_string());
     }
-    // Separate Enter after a delay (chela#302 race findings).
+    // Separate Enter after a delay (chela#302 race findings). An unsubmitted paste was not
+    // delivered (chela#1223 M2), e.g. the pane went away during the delay.
     std::thread::sleep(std::time::Duration::from_millis(500));
-    let _ = std::process::Command::new("tmux")
+    let entered = tmux_command()
         .args(["send-keys", "-t", target, "Enter"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .status()
+        .is_ok_and(|status| status.success());
+    if !entered {
+        return Err("tmux send-keys Enter failed".to_string());
+    }
     Ok(())
 }
 
@@ -639,29 +657,177 @@ mod tests {
             .is_file());
     }
 
-    /// chela#1214: an unsupported OS refuses before any tmux spawn; the positive control
-    /// shows the same call spawns when supported, so zero is not a dead counter.
+    /// `TMUX_TMPDIR` -> a short private empty dir and `TMUX`/`TMUX_PANE` removed, so a real
+    /// `tmux has-session` can never reach an ambient server (chela#1025). Restored on drop;
+    /// serialised by `test_env_lock` at the call site.
+    struct PrivateTmux(
+        std::path::PathBuf,
+        [(&'static str, Option<std::ffi::OsString>); 3],
+    );
+
+    impl PrivateTmux {
+        fn new() -> Self {
+            // Short: <dir>/tmux-<uid>/default must fit sun_path (104 bytes on macOS).
+            let dir = std::env::temp_dir().join(format!("ccb-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("private TMUX_TMPDIR");
+            let saved = ["TMUX_TMPDIR", "TMUX", "TMUX_PANE"].map(|k| (k, std::env::var_os(k)));
+            std::env::set_var("TMUX_TMPDIR", &dir);
+            std::env::remove_var("TMUX");
+            std::env::remove_var("TMUX_PANE");
+            Self(dir, saved)
+        }
+    }
+
+    impl Drop for PrivateTmux {
+        fn drop(&mut self) {
+            for (key, value) in &self.1 {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// chela#1223 M1: a callback with neither a reply file nor a tmux target went nowhere,
+    /// so it is an `Err` on every OS and spawns no tmux process.
     #[test]
-    fn tmux_only_callback_is_not_sent_when_unsupported() {
+    fn callback_with_no_channel_is_not_sent() {
         let _env = crate::test_env_lock();
-        let home = TempHome::new("tmux-only-unsupported");
+        let home = TempHome::new("no-channel");
+        let mut deleg = delegation_with_reply("unused");
+        deleg.reply_path = None;
+        deleg.caller_tmux = None;
+        let before = TMUX_SPAWNS.with(std::cell::Cell::get);
+        for supported in [true, false] {
+            assert_eq!(
+                send_delegation_callback_if(supported, &deleg, "DONE", "x"),
+                Err("callback not delivered: no reply_path or caller_tmux configured".to_string())
+            );
+        }
+        assert_eq!(TMUX_SPAWNS.with(std::cell::Cell::get), before);
+        drop(home);
+    }
+
+    /// chela#1223 M2 (+ chela#1214): with no reply file, a failed tmux inject is an `Err` on
+    /// every OS. Unsupported refuses before any spawn; supported spawns and still fails.
+    #[test]
+    fn tmux_only_callback_failure_is_an_error_on_every_os() {
+        let _env = crate::test_env_lock();
+        let home = TempHome::new("tmux-only-fail");
+        let _tmux = PrivateTmux::new();
         let mut deleg = delegation_with_reply("unused");
         deleg.reply_path = None;
         deleg.caller_tmux = Some("chela-no-such-session".to_string());
         let before = TMUX_SPAWNS.with(std::cell::Cell::get);
-        let refused = send_delegation_callback_if(false, &deleg, "DONE", "x");
-        assert!(refused.is_err_and(|e| e.contains("not delivered")));
+        assert_eq!(
+            send_delegation_callback_if(false, &deleg, "DONE", "x"),
+            Err(
+                "callback not delivered: no reply file configured and tmux inject refused: \
+                 process-tree supervision is unsupported on this OS"
+                    .to_string()
+            )
+        );
         assert_eq!(TMUX_SPAWNS.with(std::cell::Cell::get), before);
-        // supported: the unchanged best-effort result, still `Ok(TmuxOnly)` (positive control)
-        let sent = send_delegation_callback_if(true, &deleg, "DONE", "x");
-        assert_eq!(sent, Ok(CallbackWriteOutcome::TmuxOnly));
+        assert_eq!(
+            send_delegation_callback_if(true, &deleg, "DONE", "x"),
+            Err(
+                "callback not delivered: no reply file configured and unknown session: \
+                 chela-no-such-session"
+                    .to_string()
+            )
+        );
         assert!(TMUX_SPAWNS.with(std::cell::Cell::get) > before);
         // a reply file keeps the callback durable even when tmux is refused
-        let with_file = delegation_with_reply("~/.task-state/ping-reply/psak/u1");
-        let mut with_file = with_file;
+        let mut with_file = delegation_with_reply("~/.task-state/ping-reply/psak/u1");
         with_file.caller_tmux = Some("chela-no-such-session".to_string());
         assert_eq!(
             send_delegation_callback_if(false, &with_file, "DONE", "x"),
+            Ok(CallbackWriteOutcome::Wrote)
+        );
+        drop(home);
+    }
+
+    /// chela#1223: `TmuxOnly` is returned only after a delivered inject — the positive
+    /// control, against a private tmux server (`PrivateTmux`), never an ambient one.
+    #[test]
+    fn tmux_only_callback_is_sent_when_the_inject_is_delivered() {
+        let _env = crate::test_env_lock();
+        let home = TempHome::new("tmux-only-ok");
+        let _tmux = PrivateTmux::new();
+        let tmux = |args: &[&str]| {
+            std::process::Command::new("tmux")
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        if !tmux(&["-V"]) {
+            eprintln!("skipped: tmux is not installed");
+            return;
+        }
+        assert!(
+            tmux(&["new-session", "-d", "-s", "chela-cb-ok"]),
+            "private tmux server"
+        );
+        let mut deleg = delegation_with_reply("unused");
+        deleg.reply_path = None;
+        deleg.caller_tmux = Some("chela-cb-ok".to_string());
+        let sent = send_delegation_callback_if(true, &deleg, "DONE", "x");
+        let _ = tmux(&["kill-server"]);
+        assert_eq!(sent, Ok(CallbackWriteOutcome::TmuxOnly));
+        drop(home);
+    }
+
+    /// Points this thread's tmux at a fake script for the guard's life (chela#1223 M2).
+    struct FakeTmux;
+    impl FakeTmux {
+        fn new(script: &std::path::Path) -> Self {
+            FAKE_TMUX.with(|f| *f.borrow_mut() = Some(script.to_path_buf()));
+            Self
+        }
+    }
+    impl Drop for FakeTmux {
+        fn drop(&mut self) {
+            FAKE_TMUX.with(|f| *f.borrow_mut() = None);
+        }
+    }
+
+    /// chela#1223 M2: when the final Enter fails (the pane went away during the delay), the
+    /// tmux-only callback was not delivered, so it is an `Err`, never `Ok(TmuxOnly)`. The fake
+    /// tmux accepts every step except `send-keys`.
+    #[cfg(unix)]
+    #[test]
+    fn tmux_only_callback_with_a_failed_enter_is_an_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _env = crate::test_env_lock();
+        let home = TempHome::new("tmux-enter-fail");
+        let script = home.path().join("fake-tmux");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncase \"$1\" in\n  send-keys) exit 1 ;;\n  load-buffer) cat >/dev/null ;;\nesac\nexit 0\n",
+        )
+        .expect("fake tmux");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let _fake = FakeTmux::new(&script);
+        let mut deleg = delegation_with_reply("unused");
+        deleg.reply_path = None;
+        deleg.caller_tmux = Some("chela-fake-pane".to_string());
+        assert_eq!(
+            send_delegation_callback_if(true, &deleg, "DONE", "x"),
+            Err(
+                "callback not delivered: no reply file configured and tmux send-keys Enter failed"
+                    .to_string()
+            )
+        );
+        // a reply file keeps the callback durable: the failed Enter is only reported
+        let mut with_file = delegation_with_reply("~/.task-state/ping-reply/psak/e1");
+        with_file.caller_tmux = Some("chela-fake-pane".to_string());
+        assert_eq!(
+            send_delegation_callback_if(true, &with_file, "DONE", "x"),
             Ok(CallbackWriteOutcome::Wrote)
         );
         drop(home);

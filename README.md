@@ -161,6 +161,11 @@ Likewise chela exits (policy block) instead of starting a fresh session when `--
 fresh session replaces the named one only when there is no such session or it has no goal. A goal-bearing
 session still owned by a live process counts: retry after up to 120 s, or start without
 `--resume`/`--continue`.
+Resuming a session that recorded a handoff commit (`--continue <id> --result`, or `--continue` /
+`--resume`, which resume the directory's latest session) also checks the git HEAD of the
+working directory: if HEAD cannot be read there (not a repository, git fails) or names another
+commit, chela exits (policy block) naming the commit and the directory. Run it from inside the
+repository at that commit, or start a fresh run without `--continue`.
 
 Auto-compaction triggers on the provider's real occupancy (above 80% of the window). It then
 sizes the summary with a local `chars/4` estimate, and that estimate under-reads dense

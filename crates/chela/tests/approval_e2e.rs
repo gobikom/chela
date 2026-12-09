@@ -631,6 +631,7 @@ fn only_a_signed_matching_answer_approves_and_the_call_runs_once() {
     let request = session.wait_for("approval_request", |e| e["type"] == "approval_request");
     assert_eq!(request["tier"], "require_approval");
     assert_eq!(request["tool"], "bash");
+    assert_eq!(request["session_scope"], "exact_action");
 
     // Forged: signed with a different key — no ack at all, only the aggregate.
     let other = parse_auth_init_line(

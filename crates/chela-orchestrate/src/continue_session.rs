@@ -31,6 +31,9 @@ pub enum ContinueError {
     /// The HEAD check cannot run on this OS (no supervised git), so the handoff commit
     /// cannot be verified. A refusal, never a silent skip (chela#1214).
     HeadUnverifiable { expected: String },
+    /// A handoff commit exists but the cwd's git HEAD could not be read (not a repo, git
+    /// failed, cwd unresolved). A refusal, never a silent skip (chela#1223).
+    HeadUnreadable { expected: String, cwd: String },
     /// Chain depth would exceed the configured maximum.
     DepthExceeded { current_depth: u32, max_depth: u32 },
     /// A store error occurred.
@@ -51,6 +54,12 @@ impl fmt::Display for ContinueError {
                 f,
                 "cannot verify the git HEAD against handoff commit {expected}: \
                  process-tree supervision is unsupported on this OS"
+            ),
+            Self::HeadUnreadable { expected, cwd } => write!(
+                f,
+                "cannot read the git HEAD in {cwd} to verify handoff commit {expected}: \
+                 run from inside the repository at that commit, or start a fresh run \
+                 without --continue"
             ),
             Self::DepthExceeded {
                 current_depth,
@@ -78,7 +87,7 @@ impl From<chela_context::StoreError> for ContinueError {
 ///
 /// Steps:
 /// 1. Load `ContinueContext` from the store.
-/// 2. If `handoff_commit_sha` is `Some`, verify the cwd's git HEAD matches.
+/// 2. If `handoff_commit_sha` is `Some`, `verify_handoff_head` (fails closed).
 /// 3. If `chain_depth + 1 >= max_chain_depth`, error.
 /// 4. Create a new session row linked to the parent.
 /// 5. Build a system-context string from the handoff summary + task state.
@@ -94,22 +103,11 @@ pub fn seed_from_prior(
 
     // Verify git HEAD matches the handoff commit SHA (when present).
     if let Some(ref expected_sha) = ctx.handoff_commit_sha {
-        require_head_check_supported(
+        verify_handoff_head(
             chela_policy::process_registry::process_tree_supervision_supported(),
             expected_sha,
+            std::path::Path::new(cwd),
         )?;
-        let cwd_path = std::path::Path::new(cwd);
-        let actual_head = git_head(true, cwd_path);
-
-        if !actual_head.is_empty()
-            && !actual_head.starts_with(expected_sha)
-            && !expected_sha.starts_with(&actual_head)
-        {
-            return Err(ContinueError::HeadMismatch {
-                expected: expected_sha.clone(),
-                actual: actual_head,
-            });
-        }
     }
 
     // Check chain depth.
@@ -172,9 +170,9 @@ pub fn seed_from_prior(
 
 /// chela#1178 T4 (chela#1214): the HEAD check needs a supervised git. Where the OS cannot
 /// supervise the process tree it is refused, visibly, because skipping it would resume a
-/// continuation against a different commit than the handoff recorded. Both continue entry
-/// points (`seed_from_prior` and the one-shot `--continue` path in the binary) call this
-/// before any git spawn. `supported` is a parameter so a test can drive the refusal on Linux.
+/// continuation against a different commit than the handoff recorded. `verify_handoff_head`
+/// calls this before any git spawn. `supported` is a parameter so a test can drive the
+/// refusal on Linux.
 pub fn require_head_check_supported(
     supported: bool,
     expected_sha: &str,
@@ -188,6 +186,29 @@ pub fn require_head_check_supported(
     }
 }
 
+/// chela#1223: the one HEAD check both continue entry points (`seed_from_prior` and the
+/// one-shot `--continue` path in the binary) run when a handoff SHA exists. Fails closed.
+pub fn verify_handoff_head(
+    supported: bool,
+    expected_sha: &str,
+    cwd: &std::path::Path,
+) -> Result<(), ContinueError> {
+    require_head_check_supported(supported, expected_sha)?;
+    let Some(actual) = git_head(supported, cwd) else {
+        return Err(ContinueError::HeadUnreadable {
+            expected: expected_sha.to_string(),
+            cwd: cwd.display().to_string(),
+        });
+    };
+    if actual.starts_with(expected_sha) || expected_sha.starts_with(&actual) {
+        return Ok(());
+    }
+    Err(ContinueError::HeadMismatch {
+        expected: expected_sha.to_string(),
+        actual,
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     /// git spawns attempted on this thread (pre-spawn gate test).
@@ -195,11 +216,11 @@ thread_local! {
 }
 
 /// chela#1178 T4: the pre-spawn gate (chela#1214), a second layer behind
-/// `require_head_check_supported`. Where the OS cannot supervise the process tree git is
-/// not spawned and the head is "unknown".
-fn git_head(supported: bool, cwd_path: &std::path::Path) -> String {
+/// `require_head_check_supported`; `verify_handoff_head` is the one caller. Where the OS
+/// cannot supervise the process tree git is not spawned. `None` = the head is unreadable.
+fn git_head(supported: bool, cwd_path: &std::path::Path) -> Option<String> {
     if !supported {
-        return String::new();
+        return None;
     }
     #[cfg(test)]
     GIT_SPAWNS.with(|n| n.set(n.get() + 1));
@@ -215,7 +236,7 @@ fn git_head(supported: bool, cwd_path: &std::path::Path) -> String {
                 .success()
                 .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
         })
-        .unwrap_or_default()
+        .filter(|head| !head.is_empty())
 }
 
 #[cfg(test)]
@@ -228,7 +249,7 @@ mod gate_tests {
     fn git_head_refuses_before_spawn_when_unsupported() {
         let cwd = std::env::current_dir().expect("cwd");
         let before = GIT_SPAWNS.with(std::cell::Cell::get);
-        assert_eq!(git_head(false, &cwd), "");
+        assert_eq!(git_head(false, &cwd), None);
         assert_eq!(GIT_SPAWNS.with(std::cell::Cell::get), before);
         let _ = git_head(true, &cwd);
         assert!(GIT_SPAWNS.with(std::cell::Cell::get) > before);
@@ -248,6 +269,99 @@ mod gate_tests {
             .to_string()
             .contains("unsupported on this OS"));
         assert!(require_head_check_supported(true, "abc123").is_ok());
+    }
+
+    /// A fresh scratch dir under the temp dir, removed on drop (every path, panic included).
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("chela-head-{label}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir(&dir).expect("fresh scratch dir");
+            Self(dir)
+        }
+        fn git(&self, args: &[&str]) -> String {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&self.0)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// chela#1223 M3: a handoff SHA with an unreadable head (not a repo) is refused, not skipped.
+    #[test]
+    fn verify_handoff_head_refuses_an_unreadable_head() {
+        let dir = Scratch::new("unreadable");
+        assert_eq!(chela_context::repo_top_level(&dir.0), None);
+        let err = verify_handoff_head(true, "abc123", &dir.0).unwrap_err();
+        let shown = dir.0.display().to_string();
+        assert!(matches!(
+            &err,
+            ContinueError::HeadUnreadable { expected, cwd } if expected == "abc123" && cwd == &shown
+        ));
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "cannot read the git HEAD in {shown} to verify handoff commit abc123: run from \
+                 inside the repository at that commit, or start a fresh run without --continue"
+            )
+        );
+    }
+
+    /// chela#1223 M3: a readable head matches by prefix and a different commit is refused.
+    #[test]
+    fn verify_handoff_head_matches_by_prefix_and_refuses_a_mismatch() {
+        let dir = Scratch::new("repo");
+        dir.git(&["init", "--quiet"]);
+        dir.git(&["config", "user.email", "t@example.com"]);
+        dir.git(&["config", "user.name", "t"]);
+        dir.git(&["commit", "--allow-empty", "--quiet", "-m", "init"]);
+        let sha = dir.git(&["rev-parse", "HEAD"]);
+        assert_eq!(sha.len(), 40);
+        let ok = verify_handoff_head(true, &sha[..12], &dir.0).map_err(|e| e.to_string());
+        assert_eq!(ok, Ok(()));
+        let longer = format!("{sha}ff");
+        let ok = verify_handoff_head(true, &longer, &dir.0).map_err(|e| e.to_string());
+        assert_eq!(ok, Ok(()));
+        let err = verify_handoff_head(true, "0000000", &dir.0).unwrap_err();
+        assert!(matches!(
+            &err,
+            ContinueError::HeadMismatch { expected, actual } if expected == "0000000" && actual == &sha
+        ));
+    }
+
+    /// chela#1214 via chela#1223: the shared check refuses before any git spawn when unsupported.
+    #[test]
+    fn verify_handoff_head_unsupported_spawns_no_git() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let before = GIT_SPAWNS.with(std::cell::Cell::get);
+        assert!(matches!(
+            verify_handoff_head(false, "abc123", &cwd),
+            Err(ContinueError::HeadUnverifiable { ref expected }) if expected == "abc123"
+        ));
+        assert_eq!(GIT_SPAWNS.with(std::cell::Cell::get), before);
     }
 }
 

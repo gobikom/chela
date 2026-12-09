@@ -216,6 +216,7 @@ impl ApprovalGate for SessionGate {
             action_display: None,
             reason_display,
             hidden_parts: (reason_hidden > 0).then_some(reason_hidden),
+            session_scope: "exact_action".to_string(),
         });
         let decision = match self.wait(&answers) {
             Ok(decision) => decision,
@@ -2242,6 +2243,7 @@ mod tests {
             assert_eq!(event["action"], r#"bash: {"command":"ls"}"#);
             assert_eq!(event["tier"], "require_approval");
             assert_eq!(event["rule"], "tier.approval-required");
+            assert_eq!(event["session_scope"], "exact_action");
             assert_eq!(event["action_hash"].as_str().map(str::len), Some(64));
         }
 

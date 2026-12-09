@@ -389,7 +389,8 @@
 # 13065 -> 13084 (B46 chela#1095 B46: goal_write_failed flag and "goal_status not saved" wake-check label, clean_why hides soft hyphen, annotation and tag characters, loc_bump): exact +19. Measured 13065 at origin/main 006bad8, 13084 at this head via scripts/loc-gate.sh. No MCP alternative: this is the consent view / goal path code that must change. No cap lowered.
 # 13084 -> 13090 (B47 chela#1275 7c, loc_bump): exact +6, close_credit_stopped_calls takes the prefetched batch results so a call that already ran keeps its own result text instead of "not started". Measured 13084 at origin/main 88d8765, 13090 at this head via scripts/loc-gate.sh. No MCP alternative: this is the turn loop's credit-stop path. No cap lowered.
 # 13090 -> 13096 (B48 chela#1263 item 3 round 2, loc_bump): exact +6, ToolError with_detail appends text to a tool error message and keeps its credit-stop kind. Measured 13090 at origin/main cc8fe512 (after B47), 13096 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 13096
+# 13096 -> 13135 (B50 chela#1223 #1192 K4, loc_bump): cap +39, code +40 (13095 -> 13135; the base had one line under its cap). Callback fail-closed (no channel, a failed tmux-only inject and a failed final Enter are Err on every OS; tmux_command test seam) and TurnObserver::on_kernel_note with the note kept out of the observed tool result. Measured 13095 at origin/main ab513a2, 13135 at this head via scripts/loc-gate.sh. No MCP alternative: this is the callback and observer path. No cap lowered.
+chela-kernel = 13135
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1091,7 +1092,8 @@ chela-hooks = 706
 # 1802 -> 1841 (chela#1178 T4 PR-1d1, loc_bump, 2026-12-01): exact +39, the continue-session git pre-spawn gate git_head with its test spawn counter (+13), and the R1 fix: require_head_check_supported, the HeadUnverifiable error and its test, so an unverifiable head is refused and not skipped (+26). Measured 1802 at origin/main e050eb3, 1841 at this head via scripts/loc-gate.sh. No cap lowered.
 # 1841 -> 1857 (chela#1178 T4 PR-1d2, loc_bump, 2026-12-01): exact +16, the wip_commit_if pre-spawn gate that spawns no git where the OS cannot supervise the process tree. Measured 1841 at origin/main c037ceb, 1857 at this head via scripts/loc-gate.sh. No cap lowered.
 # 1857 -> 1858 (chela#1240 PR-3, loc_bump, 2026-12-04): exact +1, the decision-spawn status is no longer a block scrutinee (clippy::block_scrutinee on rustc 1.99). Measured 1857 at origin/main, 1858 at this head via python3 scripts/loc-count.py. No cap lowered.
-chela-orchestrate = 1858
+# 1858 -> 1879 (B50 chela#1223, loc_bump): exact +21, verify_handoff_head and ContinueError::HeadUnreadable, the one fail-closed HEAD check every continuation runs. Measured 1858 at origin/main ab513a2, 1879 at this head via scripts/loc-gate.sh. No MCP alternative: this is the continuation path. No cap lowered.
+chela-orchestrate = 1879
 # NEW (chela#440): content-addressable blob store with SQLite metadata.
 # SHA256-keyed blobs, random ref_id, TTL, 2-step GC, degraded mode.
 # Approved: นุด 2026-09-09.
@@ -1215,7 +1217,8 @@ chela-policy = 2780
 # 5813 -> 5843 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): separator_forms keeps the spaced form and the separator-deleted form. Measured 5813 at origin/main, 5843 at this head via scripts/loc-gate.sh. No cap lowered.
 # 5843 -> 6136 (release 1.50.0 v5, chela#1281, loc_bump): measured 5843 at base, 6136 at head (+293). Release rationale: the spawn stack's strict lifetime sinks, outcome query, one-shot publication and SpawnGate transport (#1170, #1175, #1183, #1184 rows above) merged onto main. Measured with scripts/loc-gate.sh at main 74afc67 (base) and at this head. No cap lowered.
 # 6136 -> 6141 (B46 chela#1095 B46: goal_status exempt from tool batching (rustfmt-expanded matches!), loc_bump): exact +5. Measured 6136 at origin/main 006bad8, 6141 at this head via scripts/loc-gate.sh. No MCP alternative: this is the consent view / goal path code that must change. No cap lowered.
-chela-transport = 6141
+# 6141 -> 6144 (B50 chela#1192 K5, loc_bump): exact +3, approval_request session_scope. Measured 6141 at origin/main ab513a2, 6144 at this head via scripts/loc-gate.sh. No MCP alternative: this is the wire event. No cap lowered.
+chela-transport = 6144
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -1723,7 +1726,8 @@ chela-tui = 4500
 # 16104 -> 16149 (chela#1288 DeepSeek/OpenCode follow-ups F1, loc_bump): exact +45, the bin UsageLedger prices a call the kernel reports as flat (OpenCode Go) at 0 through StreamObserver/CompositeObserver::on_provider_call (orchestrator live test found task_end cost still per-token). Measured 16104 at origin/main bdd097e, 16149 at this head via scripts/loc-gate.sh (incl. a comment on the ledger add helper that keeps it out of a test-only gate). No cap lowered.
 # 16149 -> 16162 (chela#1191 #1180, B45 spawn gate, loc_bump): exact +13, with_spawn_policy installs the policy without a boundary and returns a notice (rustfmt-expanded), its call site prints it, and approve drops the redundant on_line(false). Measured 16149 at origin/main 882e950, 16162 at this head via scripts/loc-gate.sh. No cap lowered.
 # 16162 -> 16498 (B46 chela#1109 #1095 B46: consent-view renderer (render, render_value, redacted_value), stuck_notice, record_failure_line/store_error_line, per-site note_line, diff_note, block_line, loc_bump): exact +336. Measured 16162 at origin/main 006bad8, 16498 at this head via scripts/loc-gate.sh. No MCP alternative: this is the consent view / goal path code that must change. No cap lowered.
-chela = 16498
+# 16498 -> 16533 (B50 chela#1223 #1192 K4, loc_bump): exact +35, handoff_head_check and resumed_handoff_head_check (the --continue <id> --result path and the --continue/--resume selection path refuse an unreadable or mismatched HEAD with head-check-failed), StreamObserver and CompositeObserver on_kernel_note, approval_request session_scope. Measured 16498 at origin/main ab513a2, 16533 at this head via scripts/loc-gate.sh. No MCP alternative: this is the CLI wiring. No cap lowered.
+chela = 16533
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2084,9 +2088,10 @@ chela = 16498
 # 82048 -> 82093 (B45 spawn gate, loc_bump): exactly the chela-kernel +2, chela-tools +30 and chela +13 raises above. Measured 82048 at origin/main 882e950, 82093 at this head via scripts/loc-gate.sh. No cap lowered.
 # 82093 -> 82522 (B46 chela#1109 #1095 #1059, loc_bump): exact +429, the sum of the bumped rows (chela +336, chela-context +51, chela-kernel +19, chela-tools +5, chela-transport +5); chela-policy +13 stays under its own cap. Measured 82093 at origin/main 006bad8, 82522 at this head via scripts/loc-gate.sh. No cap lowered.
 # 82522 -> 82564 (B47 chela#1275 #1269 #1265, loc_bump): exact +42, the sum of the bumped rows (chela-kernel +6, chela-context +36). Measured 82522 at origin/main 88d8765, 82564 at this head via scripts/loc-gate.sh. No cap lowered.
-[total]
 # 82693 -> 82732 (B49 chela#1288 leftovers, loc_bump): exact +39, the two bumped rows (chela-context +36, chela-hooks +2) plus chela-rpc +1 and chela-policy +1 under their own caps, minus chela-kernel -1 (PostCompact push reflow). Measured 82693 at origin/main ead12880, 82732 at this head via scripts/loc-gate.sh. No cap lowered.
-max = 82732
+[total]
+# 82732 -> 82831 (B50 chela#1223 #1192, loc_bump): exact +99, the code added under the bumped rows (chela-kernel +40, chela +35, chela-orchestrate +21, chela-transport +3); the chela-kernel cap rises +39 because the base had one line of slack. Measured 82732 at origin/main ab513a2, 82831 at this head via scripts/loc-gate.sh. No cap lowered.
+max = 82831
 # 82564 -> 82693 (B48 chela#1263, loc_bump): exact +129, the sum of the bumped rows (chela-providers +77, chela-tools +46, chela-kernel +6). Measured 82564 at origin/main cc8fe512 (after B47), 82693 at this head via scripts/loc-gate.sh. No cap lowered.
 # 72071 -> 72286 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): the six raises above (210) plus 5 in an under-cap crate. Measured 72071 at origin/main, 72286 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71890 -> 72071 (chela batch C (#1197, #1234, #1259 Lows), loc_bump, 2026-12-05): the chela, chela-tools and chela-transport raises above. Measured 71890 at origin/main, 72071 at this head via scripts/loc-gate.sh. No cap lowered.

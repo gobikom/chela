@@ -277,6 +277,9 @@ pub enum Event {
         /// How many parts the display copies hide; set with either display field.
         #[serde(skip_serializing_if = "Option::is_none")]
         hidden_parts: Option<u32>,
+        /// chela#1192 K5: what `allow_session` pre-answers. Always `"exact_action"`: the same
+        /// (rule, normalised action) only. Absent from an older producer.
+        session_scope: String,
     },
     /// chela#651 P1c (K3): the result of a `user_shell` frame `id`. Not in the
     /// model's context unless the client sends `share {id}`. `blocked` carries
@@ -4057,6 +4060,7 @@ mod usage_event_tests {
             action_display: display.then(|| "bash: [REDACTED:auth]".to_string()),
             reason_display: None,
             hidden_parts: display.then_some(1),
+            session_scope: "exact_action".into(),
         };
         let plain = serde_json::to_value(base(false)).unwrap();
         for key in ["action_display", "reason_display", "hidden_parts"] {
@@ -4067,5 +4071,38 @@ mod usage_event_tests {
         assert_eq!(shown["hidden_parts"], 1);
         assert!(shown.get("reason_display").is_none(), "{shown}");
         assert_eq!(shown["action"], "bash: {}", "raw action unchanged");
+    }
+
+    /// chela#1192 K5: every `approval_request` says what `allow_session` pre-answers, so a UI
+    /// can label it truthfully. Additive: the whole minimal frame is pinned.
+    #[test]
+    fn approval_request_carries_session_scope() {
+        let event = Event::ApprovalRequest {
+            id: "t1.0".into(),
+            tool: "bash".into(),
+            action: "bash: {}".into(),
+            action_hash: "h".into(),
+            tier: "require_approval".into(),
+            rule: "r".into(),
+            reason: "why".into(),
+            action_display: None,
+            reason_display: None,
+            hidden_parts: None,
+            session_scope: "exact_action".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            serde_json::json!({
+                "type": "approval_request",
+                "id": "t1.0",
+                "tool": "bash",
+                "action": "bash: {}",
+                "action_hash": "h",
+                "tier": "require_approval",
+                "rule": "r",
+                "reason": "why",
+                "session_scope": "exact_action",
+            })
+        );
     }
 }

@@ -2672,6 +2672,10 @@ pub trait TurnObserver {
             &crate::compact::provider_warning_stderr_line(message),
         );
     }
+    /// chela#1192 K4: an advisory kernel note (`goal_nudge`, `unplanned_edit_warning`). The
+    /// model's copy of the tool result carries it, the observed one does not. The kernel
+    /// already prints it on stderr, so the default is a no-op.
+    fn on_kernel_note(&mut self, _code: &str, _message: &str) {}
     /// chela#651 P1b: a tier `Ask` is about to be put to the human.
     fn on_approval_request(&mut self, _request: &ApprovalRequest) {}
     /// chela#286: every tool-call policy outcome (allow AND deny) for audit.
@@ -6908,8 +6912,8 @@ where
                 // chela#347 Tier 2 (AC4/AC5): annotate the tool result so the
                 // MODEL sees the nudge/warning, not just the operator's stderr.
                 // Both are advisory — a warning, never a block. Mutated in
-                // place before the observer/push below so session history and
-                // the model's next request both carry the annotation.
+                // place so session history, the model's next request and hooks
+                // carry it; the observer gets it stripped plus on_kernel_note (K4).
                 let mut result_message = result_message;
                 // chela#651 P1b: the transcript keeps the model's original call, so
                 // the result says what was evaluated instead.
@@ -6919,12 +6923,14 @@ where
                         &crate::approval::edited_call_note(&input),
                     );
                 }
-                if self.task_state.is_none() {
+                let kernel_note = if self.task_state.is_none() {
                     annotate_unplanned_tool_result(
                         &mut result_message,
                         tool_name_for_annotation.as_str(),
-                    );
-                }
+                    )
+                } else {
+                    None
+                };
                 // chela#287 AC9: auto-test hook after edit/write (informational, not blocking)
                 if (tool_name_for_annotation == "edit_file"
                     || tool_name_for_annotation == "write_file")
@@ -7013,7 +7019,21 @@ where
                             *is_error,
                         );
                     }
-                    self.observer.on_tool_result(tool_use_id, output, *is_error);
+                    // chela#1192 K4: the observed (wire) result is the tool's own output; the
+                    // kernel note goes out once on its own channel. Hooks keep the annotated text.
+                    let stripped = kernel_note
+                        .and_then(|(_, note)| output.strip_prefix(note))
+                        .and_then(|rest| rest.strip_prefix('\n'));
+                    debug_assert!(
+                        kernel_note.is_none() || stripped.is_some(),
+                        "note not at head"
+                    );
+                    let observed = stripped.unwrap_or(output);
+                    self.observer
+                        .on_tool_result(tool_use_id, observed, *is_error);
+                    if let Some((code, note)) = kernel_note {
+                        self.observer.on_kernel_note(code, note);
+                    }
                     // A FAILED `done` is not terminal: malformed input comes back as an
                     // error result, and the model must be able to see it and call again.
                     // Ending the turn on it would strand the task on a typo.
@@ -7289,6 +7309,12 @@ pub trait BridgeToolHandler {
 /// chela#504), not once per tool call — a batched multi-tool turn would
 /// otherwise repeat the same note in every result (review R1).
 const NUDGE_TURN_THRESHOLD: u32 = 3;
+/// chela#347 AC5 edit-before-plan warning (kernel note code `unplanned_edit_warning`).
+const UNPLANNED_EDIT_NOTE: &str = "[chela] Warning: implementing without a plan. Call \
+set_task_goal with goal and acceptance criteria before editing files, then task_phase to executing.";
+/// chela#347 AC4 turn-based nudge (kernel note code `goal_nudge`).
+const GOAL_NUDGE_NOTE: &str = "[chela] Several turns without a task goal. If this is multi-step \
+work, call set_task_goal to track it; if it is a simple question, continue and ignore this note.";
 
 /// chela#347 Tier 2 (AC4/AC5): annotate a tool result when no task state
 /// exists. Two flavours:
@@ -7300,38 +7326,39 @@ const NUDGE_TURN_THRESHOLD: u32 = 3;
 ///   so the model is told the harness expects a goal for work this long.
 ///
 /// Advisory only: the result (and the edit) still go through. The operator
-/// sees the same message on stderr.
-fn annotate_unplanned_tool_result(message: &mut ConversationMessage, tool_name: &str) {
+/// sees the same message on stderr. Returns `(code, note)` when it annotated (chela#1192 K4).
+fn annotate_unplanned_tool_result(
+    message: &mut ConversationMessage,
+    tool_name: &str,
+) -> Option<(&'static str, &'static str)> {
     let is_write_tool = matches!(tool_name, "edit_file" | "write_file");
     // AC4: silent for the first NUDGE_TURN_THRESHOLD turns, nudge from the
     // next one on — and only ONCE per task (latch resets in reset()).
     // Write tools warn immediately (AC5), also once per task (own latch).
     if is_write_tool {
         if WRITE_WARNED_THIS_TASK.with(|cell| cell.replace(true)) {
-            return;
+            return None;
         }
     } else {
         let nudge_already_sent = NUDGE_SENT_THIS_TURN.with(|cell| cell.get());
         if turn_number_of(message) <= NUDGE_TURN_THRESHOLD || nudge_already_sent {
-            return;
+            return None;
         }
     }
-    let note = if is_write_tool {
-        "[chela] Warning: implementing without a plan. Call set_task_goal with goal and \
-acceptance criteria before editing files, then task_phase to executing."
-            .to_string()
+    let (code, note) = if is_write_tool {
+        ("unplanned_edit_warning", UNPLANNED_EDIT_NOTE)
     } else {
-        "[chela] Several turns without a task goal. If this is multi-step work, call \
-set_task_goal to track it; if it is a simple question, continue and ignore this note."
-            .to_string()
+        ("goal_nudge", GOAL_NUDGE_NOTE)
     };
     eprintln!("{note}");
     if !is_write_tool {
         NUDGE_SENT_THIS_TURN.with(|cell| cell.set(true));
     }
-    if let Some(ContentBlock::ToolResult { output, .. }) = message.blocks.first_mut() {
-        output.insert_str(0, &format!("{note}\n"));
-    }
+    let Some(ContentBlock::ToolResult { output, .. }) = message.blocks.first_mut() else {
+        return None;
+    };
+    output.insert_str(0, &format!("{note}\n"));
+    Some((code, note))
 }
 
 thread_local! {
@@ -17600,6 +17627,94 @@ INSTRUCTIONS:
             } else {
                 panic!("expected ToolResult");
             }
+        }
+
+        /// Records what the observer (the wire) sees: tool results and kernel notes.
+        #[derive(Default)]
+        struct WireRecorder {
+            results: Rc<RefCell<Vec<(String, bool)>>>,
+            notes: Rc<RefCell<Vec<(String, String)>>>,
+        }
+        impl super::super::TurnObserver for WireRecorder {
+            fn on_tool_result(&mut self, _id: &str, output: &str, is_error: bool) {
+                self.results.borrow_mut().push((output.into(), is_error));
+            }
+            fn on_kernel_note(&mut self, code: &str, message: &str) {
+                self.notes.borrow_mut().push((code.into(), message.into()));
+            }
+        }
+
+        /// chela#1192 K4: the goal nudge reaches the model (session) but not the observed
+        /// tool output; the observer gets it once as a kernel note instead.
+        #[test]
+        fn kernel_note_is_not_tool_output_on_the_wire() {
+            use super::super::GOAL_NUDGE_NOTE;
+            let rec = WireRecorder::default();
+            let (results, notes) = (Rc::clone(&rec.results), Rc::clone(&rec.notes));
+            let exec = StaticToolExecutor::new().register("read_file", |_| Ok("data".to_string()));
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "read_file".to_string(),
+                },
+                exec,
+            )
+            .with_observer(Box::new(rec));
+            for turn in 1..=4 {
+                runtime
+                    .run_turn(format!("question {turn}"))
+                    .expect("turn ok");
+            }
+            assert_eq!(*results.borrow(), vec![("data".to_string(), false); 4]);
+            assert_eq!(
+                *notes.borrow(),
+                vec![("goal_nudge".to_string(), GOAL_NUDGE_NOTE.to_string())]
+            );
+            let last = runtime
+                .session()
+                .messages
+                .iter()
+                .flat_map(|m| m.blocks.iter())
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult { output, .. } => Some(output.clone()),
+                    _ => None,
+                })
+                .next_back();
+            assert_eq!(last, Some(format!("{GOAL_NUDGE_NOTE}\ndata")));
+        }
+
+        /// chela#1192 K4: the edit-without-plan warning on a FAILED edit (the reported case)
+        /// is a kernel note, not part of the observed error output.
+        #[test]
+        fn unplanned_edit_warning_is_a_kernel_note() {
+            use super::super::{ToolError, UNPLANNED_EDIT_NOTE};
+            let rec = WireRecorder::default();
+            let (results, notes) = (Rc::clone(&rec.results), Rc::clone(&rec.notes));
+            let exec = StaticToolExecutor::new()
+                .register("edit_file", |_| Err(ToolError::new("old_string not found")));
+            let mut runtime = delegation_runtime(
+                OneToolThenStop {
+                    tool_name: "edit_file".to_string(),
+                },
+                exec,
+            )
+            .with_observer(Box::new(rec));
+            runtime.run_turn("fix the bug").expect("turn ok");
+            assert_eq!(
+                *results.borrow(),
+                vec![(
+                    "old_string not found\n[chela] Tool failed — investigate the error above \
+                     before retrying with different parameters."
+                        .to_string(),
+                    true
+                )]
+            );
+            assert_eq!(
+                *notes.borrow(),
+                vec![(
+                    "unplanned_edit_warning".to_string(),
+                    UNPLANNED_EDIT_NOTE.to_string()
+                )]
+            );
         }
 
         #[test]

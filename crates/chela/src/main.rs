@@ -2769,6 +2769,15 @@ impl TurnObserver for StreamObserver {
     fn on_provider_warning(&mut self, message: &str) {
         self.warn_to(&mut std::io::stderr(), message);
     }
+    /// chela#1192 K4: a kernel advisory note is its own non-fatal `error` event, not tool output.
+    fn on_kernel_note(&mut self, code: &str, message: &str) {
+        let message = self.redactor.redact_for_display(message);
+        self.emitter.emit_lossy(&Event::Error {
+            code: code.to_string(),
+            fatal: false,
+            message,
+        });
+    }
     fn on_memory_error(&mut self, event: &chela_kernel::conversation::MemoryErrorEvent) {
         // chela#560 review round 1 (Important): memory failures were
         // structurally invisible — every concrete observer inherited the
@@ -2991,6 +3000,10 @@ impl TurnObserver for CompositeObserver {
     fn on_provider_warning(&mut self, message: &str) {
         self.a.on_provider_warning(message);
         call_b_safe!(self, on_provider_warning, message);
+    }
+    fn on_kernel_note(&mut self, code: &str, message: &str) {
+        self.a.on_kernel_note(code, message);
+        call_b_safe!(self, on_kernel_note, code, message);
     }
     fn on_turn_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff_secs: f64) {
         self.a.on_turn_retry(attempt, max, reason, backoff_secs);
@@ -5435,6 +5448,23 @@ fn build_runtime_with_emitter(
         options.proactive,
     )
     .map_err(|m| fail(&emitter, ExitCode::PolicyBlock, "session-select-failed", &m))?;
+    if let Some(store) = session_store.as_ref().filter(|_| resumed_session_store) {
+        if let Err(e) = resumed_handoff_head_check(store, std::env::current_dir()) {
+            let site = if options.resume {
+                "--resume"
+            } else {
+                "--continue"
+            };
+            let msg = format!("{site} (session {}): {e} — aborting", store.session_id());
+            eprintln!("[chela] ERROR: {msg}");
+            return Err(fail(
+                &emitter,
+                ExitCode::PolicyBlock,
+                "head-check-failed",
+                &msg,
+            ));
+        }
+    }
     if lifetime.is_some() && session_store.is_none() {
         return Err(fail(
             &emitter,
@@ -6184,46 +6214,18 @@ fn run_one_shot_with_lifetime(
                         return fail(&emitter, ExitCode::PolicyBlock, "goal-load-failed", &msg);
                     }
                     // HEAD check (AC-J): verify worktree matches the handoff SHA.
+                    // chela#1214: no git spawn where the OS cannot supervise it; the check is
+                    // refused, not skipped. chela#1223: an unreadable head (or cwd) is refused too.
                     if let Some(ref expected_sha) = ctx.handoff_commit_sha {
-                        // chela#1214: no git spawn where the OS cannot supervise it; the
-                        // check is refused, not skipped.
-                        if let Err(e) =
-                            chela_orchestrate::continue_session::require_head_check_supported(
-                                chela_policy::process_registry::process_tree_supervision_supported(
-                                ),
-                                expected_sha,
-                            )
-                        {
-                            eprintln!("[chela] ERROR: --continue {prior_id}: {e} — aborting");
-                            return ExitCode::PolicyBlock;
-                        }
-                        let cwd_str = std::env::current_dir()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let actual_head =
-                            chela_context::git_cmd::repo_top_level(std::path::Path::new(&cwd_str))
-                                .and_then(|top| {
-                                    chela_context::git_cmd::hardened_git(&top)
-                                        .args(["rev-parse", "HEAD"])
-                                        .current_dir(&cwd_str)
-                                        .output()
-                                        .ok()
-                                })
-                                .and_then(|o| {
-                                    o.status.success().then(|| {
-                                        String::from_utf8_lossy(&o.stdout).trim().to_string()
-                                    })
-                                });
-                        if let Some(ref actual) = actual_head {
-                            if !actual.starts_with(expected_sha)
-                                && !expected_sha.starts_with(actual)
-                            {
-                                eprintln!(
-                                    "[chela] ERROR: --continue {prior_id}: worktree HEAD {actual} \
-                                     != handoff SHA {expected_sha} — aborting"
-                                );
-                                return ExitCode::PolicyBlock;
-                            }
+                        if let Err(e) = handoff_head_check(expected_sha, std::env::current_dir()) {
+                            let msg = format!("--continue {prior_id}: {e} — aborting");
+                            eprintln!("[chela] ERROR: {msg}");
+                            return fail(
+                                &emitter,
+                                ExitCode::PolicyBlock,
+                                "head-check-failed",
+                                &msg,
+                            );
                         }
                     }
 
@@ -9328,6 +9330,40 @@ fn open_fresh_session_store(path: &Path, model: &str, cwd: &str) -> Option<Sessi
 /// Pick the session store (F0-F4). Returns `(store, resumed)`; `--resume` wins over `--continue`.
 /// SESSION-SELECT-PROOF: the store selects, claims or proves-and-replaces in ONE transaction;
 /// `proactive` also requires that the replaced session has no proactive budget row.
+/// chela#1223 M3: the one fail-closed HEAD check for every resume of a session that recorded a
+/// handoff commit (`--continue <id> --result`, and `--continue`/`--resume` selection).
+fn handoff_head_check(
+    expected_sha: &str,
+    cwd: std::io::Result<std::path::PathBuf>,
+) -> Result<(), String> {
+    match cwd {
+        Ok(cwd) => chela_orchestrate::continue_session::verify_handoff_head(
+            chela_policy::process_registry::process_tree_supervision_supported(),
+            expected_sha,
+            &cwd,
+        )
+        .map_err(|e| e.to_string()),
+        Err(e) => Err(format!(
+            "cannot resolve the working directory to verify handoff commit {expected_sha}: {e}"
+        )),
+    }
+}
+
+/// chela#1223 M3b: `--continue`/`--resume` selection resumes the cwd's latest session, which can
+/// be a migrated one; its handoff commit gets the same check. An unreadable row refuses too.
+fn resumed_handoff_head_check(
+    store: &SessionStore,
+    cwd: std::io::Result<std::path::PathBuf>,
+) -> Result<(), String> {
+    let ctx = store
+        .load_for_continue(store.session_id())
+        .map_err(|e| format!("cannot read the session's handoff commit: {e}"))?;
+    match ctx.handoff_commit_sha {
+        Some(sha) => handoff_head_check(&sha, cwd),
+        None => Ok(()),
+    }
+}
+
 fn select_session_store(
     persist: bool,
     resume: bool,
@@ -11560,6 +11596,70 @@ mod tests {
         (observer, recorder)
     }
 
+    /// chela#1192 K4: a kernel note is one non-fatal `error` event (redacted), never tool
+    /// output; through a `CompositeObserver` both halves get it (chela#627 wrapper trap).
+    #[test]
+    fn stream_observer_kernel_note_is_a_nonfatal_error() {
+        use chela_kernel::TurnObserver;
+        fn wire(recorder: &EventRecorder) -> Vec<(String, String, bool, String)> {
+            recorder
+                .events()
+                .map(|e| {
+                    (
+                        e["type"].as_str().unwrap_or_default().to_string(),
+                        e["code"].as_str().unwrap_or_default().to_string(),
+                        e["fatal"].as_bool().unwrap_or(true),
+                        e["message"].as_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect()
+        }
+        let known = format!("plain{}", "z".repeat(20));
+        let (mut on, recorder) = redacting_stream_observer(&[("K", &known)], None);
+        on.on_kernel_note("goal_nudge", &format!("note text {known}"));
+        assert_eq!(
+            wire(&recorder),
+            vec![(
+                "error".to_string(),
+                "goal_nudge".to_string(),
+                false,
+                "note text [REDACTED:K]".to_string()
+            )]
+        );
+
+        #[derive(Default)]
+        struct Notes(std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>);
+        impl TurnObserver for Notes {
+            fn on_kernel_note(&mut self, code: &str, message: &str) {
+                self.0.borrow_mut().push((code.into(), message.into()));
+            }
+        }
+        let (stream, recorder) = redacting_stream_observer(&[], None);
+        let notes = Notes::default();
+        let seen = std::rc::Rc::clone(&notes.0);
+        let mut composite = super::CompositeObserver {
+            a: Box::new(stream),
+            b: Box::new(notes),
+        };
+        composite.on_kernel_note("unplanned_edit_warning", "edit note");
+        assert_eq!(
+            wire(&recorder),
+            vec![(
+                "error".to_string(),
+                "unplanned_edit_warning".to_string(),
+                false,
+                "edit note".to_string()
+            )]
+        );
+        assert_eq!(
+            *seen.borrow(),
+            vec![(
+                "unplanned_edit_warning".to_string(),
+                "edit note".to_string()
+            )]
+        );
+    }
+
     /// chela#1192 K1: with `--include-partial-messages` the deltas go out as `message_delta`
     /// events, redacted, and add up to the final `message`; through a `CompositeObserver` the
     /// hooks still arrive (chela#627 wrapper trap); a failed stream drops what it buffered.
@@ -12539,6 +12639,73 @@ mod tests {
                 context_pct: None,
             });
         }
+    }
+
+    /// chela#1223 M3: the one-shot `--continue` path runs the shared fail-closed HEAD check,
+    /// not its own inline `rev-parse` (which skipped the check when the head was unreadable).
+    #[test]
+    fn continue_path_uses_the_shared_head_check() {
+        const SRC: &str = include_str!("main.rs");
+        let prod = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        let helper = concat!("continue_session::verify_handoff_head", "(");
+        let inline = concat!("\"rev-parse\", ", "\"HEAD\"");
+        assert_eq!(prod.matches(helper).count(), 1);
+        assert_eq!(prod.matches(inline).count(), 0);
+        // the refusal is a stream-json `error` too, like the sibling goal-load refusal; the
+        // `--continue`/`--resume` selection route (chela#1223 M3b) refuses the same way
+        assert_eq!(
+            prod.matches(concat!("\"head-check", "-failed\"")).count(),
+            2
+        );
+        // both routes share one cwd-resolving check; the selection route runs it on resume
+        // " handoff_head_check(": the definition, the `--result` call, and the resumed check's call
+        assert_eq!(prod.matches(concat!(" handoff_head", "_check(")).count(), 3);
+        assert_eq!(
+            prod.matches(concat!("resumed_handoff", "_head_check("))
+                .count(),
+            2
+        );
+    }
+
+    /// chela#1223 M3b: `--continue`/`--resume` selection can resume a migrated session, so a
+    /// recorded handoff commit gets the same fail-closed check (exact diagnostics).
+    #[test]
+    fn a_resumed_session_with_a_handoff_commit_gets_the_head_check() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("chela-resume-head-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).expect("fresh dir");
+        let cwd = dir.display().to_string();
+        let store =
+            chela_context::store::SessionStore::open_or_create(&dir.join("s.db"), "m", &cwd)
+                .expect("store");
+        assert_eq!(
+            super::resumed_handoff_head_check(&store, Ok(dir.clone())),
+            Ok(())
+        );
+        store
+            .mark_migrated(store.session_id(), "summary", Some("abc123"))
+            .expect("migrated");
+        assert_eq!(chela_context::repo_top_level(&dir), None);
+        assert_eq!(
+            super::resumed_handoff_head_check(&store, Ok(dir.clone())),
+            Err(format!(
+                "cannot read the git HEAD in {cwd} to verify handoff commit abc123: run from \
+                 inside the repository at that commit, or start a fresh run without --continue"
+            ))
+        );
+        assert_eq!(
+            super::resumed_handoff_head_check(&store, Err(std::io::Error::other("gone"))),
+            Err(
+                "cannot resolve the working directory to verify handoff commit abc123: gone"
+                    .to_string()
+            )
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// chela#366: all four production call sites must create the heartbeat

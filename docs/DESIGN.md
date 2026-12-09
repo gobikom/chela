@@ -250,10 +250,12 @@ resume(session_id) -> session                           # reattach from SQLite s
   `tool_call {id, name, input}`, `tool_result {id, output, is_error}`,
   `policy_block {policy_id, reason}`, `approval_request {action, tier}`, `message
   {text}`, `compact {before, after}`, `heartbeat {ts, context_pct}`, `turn_end
-  {stop_reason, cost_usd, context_exhausted, usage}`, `error {code, fatal}`,
+  {stop_reason, cost_usd, context_exhausted, usage}`, `error {code, fatal, message}`,
   `provider_usage {iteration, model, side_call, input_tokens, output_tokens,
   cache_creation_input_tokens, cache_read_input_tokens, usage_missing}`, `task_start {model}`,
-  `task_end {cost_usd, usage}`, `process_end {total_cost_usd, usage}`.
+  `task_end {cost_usd, usage}`, `process_end {total_cost_usd, usage}`. Non-fatal `error`
+  events (`fatal: false`) are diagnostics: e.g. `bash_unavailable`, `provider_warning`,
+  `memory_*`, and the kernel notes `goal_nudge` / `unplanned_edit_warning` (chela#1192 K4).
   - **(chela#758) Usage.** One `provider_usage` line per provider response, with the
     provider's own counts, or none and `usage_missing: true` when it sent no usage block.
     `usage` on `turn_end`/`task_end`/`process_end` sums those lines (`calls`,
@@ -464,7 +466,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     `kernel.yama.ptrace_scope` ≥ 1), `unknown_request`, `action_mismatch` and `invalid_transition` (below);
     **interactive approval** (P1b, `--approval-channel` only): when the tier rule's
     `require_approval` is the only thing between a tool call and running it, the kernel emits
-    `approval_request {id, tool, action, action_hash, tier, rule, reason, action_display?, reason_display?, hidden_parts?}` (the optional `*_display` fields are masked copies for the operator-visible prompt, with `hidden_parts` counting what they hide; `action` and `action_hash` stay as hashed; one channel for the direct tool loop, skill bash steps and the `agent/` bridge) and waits (bounded:
+    `approval_request {id, tool, action, action_hash, tier, rule, reason, session_scope, action_display?, reason_display?, hidden_parts?}` (the optional `*_display` fields are masked copies for the operator-visible prompt, with `hidden_parts` counting what they hide; `action` and `action_hash` stay as hashed; one channel for the direct tool loop, skill bash steps and the `agent/` bridge) and waits (bounded:
     600 s, `CHELA_APPROVAL_TIMEOUT_SECS`; expiry is a deny with reason `timeout`; an interrupt
     or a session dir nobody has attached to is a deny too). The answer is the frame
     `approval_answer {request_id, action_hash, decision: allow|allow_session|edit|deny,
@@ -474,7 +476,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     precedes every event the decision causes (chela#726; an answer accepted as the wait times
     out is still honoured, waiting at most 10 s more for its delivery), `edit` (command tools
     only) is a new action that goes through the whole policy chain again, and `allow_session`
-    pre-answers the same (rule, normalised action) for the rest of the session. A deny from any
+    pre-answers the same (rule, normalised action) for the rest of the session. `session_scope`
+    (chela#1192 K5) is always `"exact_action"`: an `allow_session` grant covers that same
+    (rule, normalised action) only, so a UI must not label it "always allow <tool>". The field
+    is additive; a producer before it omits it and has the same semantics. A deny from any
     other layer (forbidden, git-safety, secret, phase, hook, headless) is never asked, and no
     other mode ever waits. **Default tier (chela#1192):** with `--approval-channel`, when the
     operator's `tool_tiers` names no command tool (`bash`, `monitor_start`), those tools default
@@ -488,6 +493,13 @@ resume(session_id) -> session                           # reattach from SQLite s
     inside the 300 s dedup window makes no provider call: its `input_ack` (accepted) is
     followed directly by `turn_end {stop_reason: "duplicate_skipped"}`, with no `turn_start`
     and no `message`; `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);
+    **kernel notes** (chela#1192 K4): the advisory notes the kernel adds to a tool result for the
+    model (several turns without a task goal; an edit without a plan) are not part of
+    `tool_result.output`. Each is emitted once as `error {code: "goal_nudge" |
+    "unplanned_edit_warning", fatal: false, message}` right after the `tool_result` it
+    annotates. Additive and back-compatible: the `tool_result` and `error` shapes are unchanged;
+    the output just no longer carries that leading note line. PostToolUse hooks still see it,
+    and the kernel still prints it on stderr;
     **live text previews** (chela#1192 K1, opt-in `--include-partial-messages`, with
     `--interactive`; Codex/Responses, Anthropic and OpenAI-chat providers): the stream adds
     `message_delta {text}` events ahead of the `message` they preview. Each delta is display-redacted
