@@ -495,6 +495,7 @@ fn report_watchdog_outcome(
             code: "delivery_watchdog_panicked".to_string(),
             fatal: false,
             message,
+            class: None,
         });
     }
     token.cancel();

@@ -408,6 +408,14 @@ fn assert_one_shot_credits_exhausted(model: &str, provider: &str) {
         .collect();
     assert_eq!(fatal.len(), 1, "{evs:?}");
     assert_eq!(fatal[0]["code"], "credits_exhausted");
+    // chela#1299: the one-shot turn failure names its kind.
+    assert_eq!(
+        (fatal[0]["kind"].clone(), fatal[0]["retryable"].clone()),
+        (
+            serde_json::json!("credits_exhausted"),
+            serde_json::json!(false)
+        )
+    );
     assert_eq!(
         of_type(&evs, "error")
             .iter()
@@ -454,6 +462,14 @@ fn interactive_credits_exhausted_returns_to_prompt_and_allows_manual_retry() {
         .collect();
     assert_eq!(errors.len(), 1, "{evs:?}");
     assert_eq!(errors[0]["fatal"], false);
+    // chela#1299: the REPL billing refusal carries its class.
+    assert_eq!(
+        (errors[0]["kind"].clone(), errors[0]["retryable"].clone()),
+        (
+            serde_json::json!("credits_exhausted"),
+            serde_json::json!(false)
+        )
+    );
     assert!(errors[0]["message"].as_str().unwrap().contains("/retry"));
     let _ = bodies.try_recv().expect("first request body");
     let second: serde_json::Value =
@@ -557,6 +573,16 @@ fn one_shot_retries_the_same_model_then_exits_3() {
         errors.iter().any(|e| e["code"] == "provider_auth"),
         "no provider_auth error event: {evs:?}"
     );
+    // chela#1299: the one-shot turn failure names its kind.
+    let classes: Vec<_> = errors
+        .iter()
+        .filter(|e| e["code"] == "provider_auth")
+        .map(|e| (e["kind"].clone(), e["retryable"].clone()))
+        .collect();
+    assert_eq!(
+        classes,
+        [(serde_json::json!("provider_auth"), serde_json::json!(false))]
+    );
 }
 
 #[test]
@@ -579,6 +605,11 @@ fn interactive_keeps_the_session_after_auth_failure() {
     assert_eq!(
         auth[0]["fatal"], false,
         "auth failure must be non-fatal: {evs:?}"
+    );
+    // chela#1299: the REPL auth failure carries its class.
+    assert_eq!(
+        (auth[0]["kind"].clone(), auth[0]["retryable"].clone()),
+        (serde_json::json!("provider_auth"), serde_json::json!(false))
     );
     let hint = auth[0]["message"].as_str().unwrap_or_default();
     assert!(

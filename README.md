@@ -362,9 +362,11 @@ explicitly named via `--mcp`; defaults to `true` (backward compatible).
 Prefer `url` when the backend already serves MCP over HTTP (e.g. behind
 nginx): it connects natively instead of spawning a stdio bridge child per
 session, which saves hundreds of MB of RAM across concurrent sessions.
-Stdio servers inherit chela's environment, provider and search API keys
-included; set a server's `env` to pass what it needs explicitly (scrubbing
-is tracked in chela#1300).
+Stdio servers inherit chela's environment except provider, search and Claude
+CLI credentials (`OPENAI_API_KEY`, `TAVILY_API_KEY`, `ANTHROPIC_*`,
+`CLAUDE_CODE_OAUTH_TOKEN`, …) and any upper-case `*_API_KEY`, `*_ACCESS_TOKEN`,
+`*_AUTH_TOKEN` or `*_SECRET_KEY` variable (chela#1300). A server that needs a key must list it in
+its own `env`, which is applied after the scrub.
 
 `chela mcp list` shows arguments, HTTP origins, token presence and environment key names.
 `chela mcp add NAME` takes `--command COMMAND` (with repeatable `--arg`) or `--url URL`,

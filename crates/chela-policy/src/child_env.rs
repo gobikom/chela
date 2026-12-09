@@ -16,8 +16,10 @@ pub const STARTUP_INJECTION_KEYS: [&str; 5] = ["BASH_ENV", "ENV", "SHELLOPTS", "
 
 /// Credential variables removed from a child by exact name: provider and tool API keys and
 /// the Claude CLI's own. One list for `bash` children, the verify command, the agent-sdk
-/// subprocess (chela#1288 F6) and hook children (B49). `ANTHROPIC_` is in
+/// subprocess (chela#1288 F6), hook children (B49) and MCP stdio children (chela#1300). `ANTHROPIC_` is in
 /// [`CREDENTIAL_ENV_PREFIXES`]; `CHELA_` stays with the callers that strip it (bash, agent-sdk).
+/// The [`CREDENTIAL_ENV_SUFFIXES`] families apply to MCP stdio children only: hooks, verify
+/// and bash keep them, since a user command may legitimately need its own `*_TOKEN`.
 pub const CREDENTIAL_ENV_KEYS: [&str; 9] = [
     "CLAUDE_CONFIG_HOME",
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -34,6 +36,31 @@ pub const CREDENTIAL_ENV_KEYS: [&str; 9] = [
 /// start leaking the day it is introduced. (`bash` also strips `CHELA_`, which is chela's own
 /// configuration rather than a credential; callers that want it add it themselves.)
 pub const CREDENTIAL_ENV_PREFIXES: [&str; 1] = ["ANTHROPIC_"];
+
+/// chela#1300: credential variable families removed by upper-case suffix, so a provider key
+/// missing from [`CREDENTIAL_ENV_KEYS`] (`ZAI_API_KEY`) does not reach an MCP stdio child.
+pub const CREDENTIAL_ENV_SUFFIXES: [&str; 4] =
+    ["_API_KEY", "_ACCESS_TOKEN", "_AUTH_TOKEN", "_SECRET_KEY"];
+
+/// The variables in `keys` that belong to a [`CREDENTIAL_ENV_SUFFIXES`] family.
+pub fn credential_family_keys(keys: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    keys.into_iter()
+        .filter(|key| {
+            let name = key.to_string_lossy();
+            CREDENTIAL_ENV_SUFFIXES
+                .iter()
+                .any(|suffix| name.len() > suffix.len() && name.ends_with(suffix))
+        })
+        .collect()
+}
+
+/// Remove every [`CREDENTIAL_ENV_SUFFIXES`] variable from `command`'s environment (MCP stdio
+/// children, on top of [`scrub_credentials_std`]).
+pub fn scrub_credential_families_std(command: &mut std::process::Command) {
+    for key in credential_family_keys(std::env::vars_os().map(|(key, _)| key)) {
+        command.env_remove(key);
+    }
+}
 
 /// Remove [`CREDENTIAL_ENV_KEYS`] and every [`CREDENTIAL_ENV_PREFIXES`] variable from
 /// `command`'s environment.
@@ -133,6 +160,39 @@ mod tests {
         for key in super::CREDENTIAL_ENV_KEYS {
             assert!(removed.iter().any(|r| r == key), "{key} not removed");
         }
+    }
+
+    /// chela#1300: any upper-case `_API_KEY`/`_ACCESS_TOKEN`/`_AUTH_TOKEN`/`_SECRET_KEY` name
+    /// is a credential family member; a lower-case name, the bare suffix and a longer suffix
+    /// are not.
+    #[test]
+    fn credential_family_keys_match_upper_case_suffixes() {
+        let keys = [
+            "ZAI_API_KEY",
+            "FOO_API_KEY",
+            "GH_ACCESS_TOKEN",
+            "X_AUTH_TOKEN",
+            "AWS_SECRET_KEY",
+            "zai_api_key",
+            "_API_KEY",
+            "FOO_API_KEYS",
+            "PATH",
+        ]
+        .map(std::ffi::OsString::from);
+        let found: Vec<String> = super::credential_family_keys(keys)
+            .into_iter()
+            .map(|key| key.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "ZAI_API_KEY",
+                "FOO_API_KEY",
+                "GH_ACCESS_TOKEN",
+                "X_AUTH_TOKEN",
+                "AWS_SECRET_KEY"
+            ]
+        );
     }
 
     #[test]

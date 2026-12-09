@@ -325,6 +325,7 @@ impl TextRenderer {
         self.stop_spinner();
         self.tool_count += 1;
         // chela#533 B13: remember the file a cat/grep call touched, for the NEXT result line.
+        // chela#1114: scrubbed to one safe line when stored; an all-invisible name is dropped.
         self.last_bash_filename = (name == "bash")
             .then(|| serde_json::from_str::<serde_json::Value>(input).ok())
             .flatten()
@@ -333,7 +334,9 @@ impl TextRenderer {
                     .and_then(|c| c.as_str())
                     .map(str::to_string)
             })
-            .and_then(|cmd| extract_cat_grep_filename(&cmd));
+            .and_then(|cmd| extract_cat_grep_filename(&cmd))
+            .map(|name| crate::scrub::scrub_one_line(&name))
+            .filter(|name| !name.chars().all(shows_nothing));
         // chela#517 B1: for bash calls, a `description` field (when the caller
         // provided one) says WHAT the call is for — far more readable than a
         // truncated command that looks identical to its 15 siblings. Fallback
@@ -1722,6 +1725,30 @@ fn sanitize_line(line: &str) -> String {
     line.chars()
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\r' || *c == '\t')
         .collect()
+}
+
+/// chela#1114: a character that shows nothing on its own — whitespace, a bidi or format
+/// character, ZWNJ/ZWJ (kept by [`sanitize_one_line`]) or another Unicode default-ignorable
+/// code point (variation selectors, Hangul fillers, Mongolian selectors), or the braille blank.
+fn shows_nothing(c: char) -> bool {
+    c.is_whitespace()
+        || is_bidi_or_invisible(c)
+        || matches!(
+            c,
+            '\u{200C}'
+                | '\u{200D}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{2800}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFF8}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
 }
 
 /// chela#877: [`sanitize_line`] folded onto one line — `\n`, `\r`, `\t` and the
@@ -3383,6 +3410,72 @@ second line",
             renderer.last_bash_filename.is_none(),
             "filename consumed by render_tool_result"
         );
+    }
+
+    /// chela#1114 item 2: the cat/grep filename is scrubbed before it is stored, so the
+    /// result line carries neither an escape, a bidi override nor a key-shaped name.
+    #[test]
+    fn cat_filename_is_scrubbed_before_display() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.record_lines();
+        renderer.render_turn_start(1);
+        renderer.render_tool_call(
+            "bash",
+            r#"{"command":"cat /tmp/\u001b[2Jsk-ant-abcdefghijklmnopqrstuvwx\u202e.txt"}"#,
+        );
+        assert_eq!(
+            renderer.last_bash_filename.as_deref(),
+            Some("[2J[REDACTED:api-key].txt")
+        );
+        renderer.render_tool_result("contents", false, Duration::from_secs_f64(0.1));
+        assert_eq!(
+            renderer.recorded_lines().last().map(String::as_str),
+            Some("│  └─ ✓ [2J[REDACTED:api-key].txt (8 chars) 0.1s")
+        );
+    }
+
+    /// chela#1114 item 2: a name made only of invisible characters is dropped, so the
+    /// result line falls back to its `(N chars)` form.
+    #[test]
+    fn invisible_only_filename_falls_back() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_turn_start(1);
+        renderer.record_lines();
+        renderer.render_tool_call("bash", r#"{"command":"cat \"\u200b\u202e\""}"#);
+        assert_eq!(renderer.last_bash_filename, None);
+        renderer.render_tool_result("contents", false, Duration::from_secs_f64(0.1));
+        assert_eq!(
+            renderer.recorded_lines().last().map(String::as_str),
+            Some("│  └─ ✓ (8 chars) 0.1s")
+        );
+    }
+
+    /// chela#1114 item 2 (tester): a cat/grep name made only of ZWJ or ZWNJ, which the
+    /// one-line scrub keeps for scripts and emoji, shows nothing, so it falls back too.
+    #[test]
+    fn joiner_only_filename_falls_back() {
+        let commands = [
+            r#"{"command":"cat \"\u200d\""}"#,
+            r#"{"command":"cat \"\u200c\""}"#,
+            r#"{"command":"grep foo \"\u200d\""}"#,
+            r#"{"command":"grep foo \"\u200c\""}"#,
+            r#"{"command":"cat \"\u2800\""}"#,
+            r#"{"command":"cat \"\ufff0\""}"#,
+            r#"{"command":"cat \"\udb40\udc00\""}"#,
+        ];
+        for command in commands {
+            let mut renderer = TextRenderer::with_settings(false, 120);
+            renderer.render_turn_start(1);
+            renderer.record_lines();
+            renderer.render_tool_call("bash", command);
+            assert_eq!(renderer.last_bash_filename, None, "{command}");
+            renderer.render_tool_result("contents", false, Duration::from_secs_f64(0.1));
+            assert_eq!(
+                renderer.recorded_lines().last().map(String::as_str),
+                Some("│  └─ ✓ (8 chars) 0.1s"),
+                "{command}"
+            );
+        }
     }
 
     /// chela#1140 (A1): the `├─ bash:` line drops ESC, BEL and bidi from a description

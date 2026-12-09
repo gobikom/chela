@@ -238,10 +238,14 @@ impl StdioIo {
         if let Some(cwd) = &config.cwd {
             cmd.current_dir(cwd);
         }
-        // chela#893: the shared hardening (startup-injection scrub, empty signal mask) runs
-        // first, so an operator's own `env` entry (applied below) still reaches the server.
-        // Provider keys are not scrubbed: a server inherits them (chela#1288, see chela#1300).
+        // chela#893: the shared hardening (startup-injection scrub, empty signal mask), then
+        // chela#1300: provider and search keys (`CREDENTIAL_ENV_KEYS`, `ANTHROPIC_*`, and the
+        // `*_API_KEY`/`*_ACCESS_TOKEN`/`*_AUTH_TOKEN`/`*_SECRET_KEY` families) are removed.
+        // Both run first, so an operator's own `env` entry (applied below) still reaches the
+        // server: a server that needs a key lists it in its `env`.
         chela_policy::child_env::harden_std(cmd.as_std_mut());
+        chela_policy::child_env::scrub_credentials_std(cmd.as_std_mut());
+        chela_policy::child_env::scrub_credential_families_std(cmd.as_std_mut());
         for (k, v) in &config.env {
             cmd.env(k, v);
         }
@@ -1784,6 +1788,35 @@ for line in sys.stdin:
         assert_eq!(sig_blocked(&probe), 0, "MCP child inherited a blocked mask");
     }
 
+    /// Held by every test here that sets or removes process environment variables, so one
+    /// test's planted keys never reach another test's MCP child.
+    #[cfg(target_os = "linux")]
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Sets `vars` in the process environment and removes them again on drop, even when
+    /// the test panics, so a failure never leaves planted keys behind for the next test.
+    #[cfg(target_os = "linux")]
+    struct PlantedEnv(Vec<&'static str>);
+
+    #[cfg(target_os = "linux")]
+    impl PlantedEnv {
+        fn set(vars: &[(&'static str, &str)]) -> Self {
+            for (key, value) in vars {
+                std::env::set_var(key, value);
+            }
+            Self(vars.iter().map(|(key, _)| *key).collect())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for PlantedEnv {
+        fn drop(&mut self) {
+            for key in &self.0 {
+                std::env::remove_var(key);
+            }
+        }
+    }
+
     /// chela#893 AC3 + A-3: inherited startup-injection variables are scrubbed from an MCP
     /// stdio child, while a `BASH_ENV` the operator set in the server's own `env` survives.
     #[cfg(target_os = "linux")]
@@ -1798,17 +1831,14 @@ for line in sys.stdin:
             "PS4",
         ];
         let env_out = {
-            // The only test in this crate that touches the environment.
-            for key in planted {
-                std::env::set_var(key, "inherited");
-            }
+            let _env = ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let vars: Vec<_> = planted.iter().map(|key| (*key, "inherited")).collect();
+            let _planted = PlantedEnv::set(&vars);
             let mut env = HashMap::new();
             env.insert("BASH_ENV".to_string(), "/operator/rc".to_string());
-            let out = spawn_mcp_probe("env", env);
-            for key in planted {
-                std::env::remove_var(key);
-            }
-            out
+            spawn_mcp_probe("env", env)
         };
         assert!(
             env_out.lines().any(|l| l == "BASH_ENV=/operator/rc"),
@@ -1817,6 +1847,49 @@ for line in sys.stdin:
         assert!(
             !env_out.contains("inherited"),
             "an inherited key reached MCP: {env_out}"
+        );
+    }
+
+    /// chela#1300: inherited provider and search keys (exact names, the `ANTHROPIC_*` prefix
+    /// and the `*_API_KEY`-style suffix families) never reach an MCP stdio child; a key the operator lists in the server's own
+    /// `env` arrives with exactly that value, and a non-credential variable is kept.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn credential_keys_scrubbed_mcp_operator_env_wins() {
+        let planted = [
+            ("TAVILY_API_KEY", "inherited-tavily"),
+            ("OPENAI_API_KEY", "inherited-openai"),
+            ("ANTHROPIC_B51_PROBE", "inherited-anthropic"),
+            ("ZAI_API_KEY", "inherited-zai"),
+            ("FOO_B51_API_KEY", "inherited-foo"),
+            ("CHELA_B51_PROBE", "kept"),
+        ];
+        let out = {
+            let _env = ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _planted = PlantedEnv::set(&planted);
+            let mut env = HashMap::new();
+            env.insert("OPENAI_API_KEY".to_string(), "operator-openai".to_string());
+            env.insert("FOO_B51_API_KEY".to_string(), "operator-foo".to_string());
+            spawn_mcp_probe("env", env)
+        };
+        let mut seen: Vec<&str> = out
+            .lines()
+            .filter(|l| {
+                planted
+                    .iter()
+                    .any(|(key, _)| l.starts_with(&format!("{key}=")))
+            })
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            [
+                "CHELA_B51_PROBE=kept",
+                "FOO_B51_API_KEY=operator-foo",
+                "OPENAI_API_KEY=operator-openai"
+            ]
         );
     }
 }

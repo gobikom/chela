@@ -255,12 +255,18 @@ resume(session_id) -> session                           # reattach from SQLite s
   `tool_call {id, name, input}`, `tool_result {id, output, is_error}`,
   `policy_block {policy_id, reason}`, `approval_request {action, tier}`, `message
   {text}`, `compact {before, after}`, `heartbeat {ts, context_pct}`, `turn_end
-  {stop_reason, cost_usd, context_exhausted, usage}`, `error {code, fatal, message}`,
+  {stop_reason, cost_usd, context_exhausted, usage}`, `error {code, fatal, message, kind?,
+  retryable?}`,
   `provider_usage {iteration, model, side_call, input_tokens, output_tokens,
   cache_creation_input_tokens, cache_read_input_tokens, usage_missing}`, `task_start {model}`,
   `task_end {cost_usd, usage}`, `process_end {total_cost_usd, usage}`. Non-fatal `error`
   events (`fatal: false`) are diagnostics: e.g. `bash_unavailable`, `provider_warning`,
   `memory_*`, and the kernel notes `goal_nudge` / `unplanned_edit_warning` (chela#1192 K4).
+  Every `error` event's `code` and `message` are credential-pattern redacted and made one
+  control/bidi-free line before any sink (chela#1295). A turn-failure `error` also carries
+  `kind` (the exit-outcome code: `turn_failed`, `provider_auth`, `policy_capability_denied`,
+  `context_exhausted`, a budget or credit code) and `retryable`; both are absent elsewhere
+  (chela#1299).
   - **(chela#758) Usage.** One `provider_usage` line per provider response, with the
     provider's own counts, or none and `usage_missing: true` when it sent no usage block.
     `usage` on `turn_end`/`task_end`/`process_end` sums those lines (`calls`,

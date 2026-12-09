@@ -978,6 +978,7 @@ fn run_framed_loop(
                                 "share: no shareable user_shell `{}`",
                                 field("shell_id")
                             ),
+                            class: None,
                         });
                     }
                     last_work = Instant::now();
@@ -1175,6 +1176,7 @@ fn finish_turn(
                 code: "turn_error".to_string(),
                 fatal: false,
                 message: error.to_string(),
+                class: Some(crate::turn_error_class(error)),
             });
             emitter.emit_lossy(&Event::TurnEnd {
                 stop_reason: "error".to_string(),
@@ -1760,6 +1762,19 @@ mod tests {
     /// turn's `turn_end` is never left hanging (chela#280, L2 round B).
     #[test]
     fn failed_turn_emits_error_then_turn_end() {
+        let events = framed_turn_failure(chela_kernel::RuntimeError::new("boom"));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "error");
+        assert_eq!(events[0]["code"], "turn_error");
+        // chela#1299: the framed (chela-app) error names the failure kind.
+        assert_eq!(events[0]["kind"], "turn_failed");
+        assert_eq!(events[0]["retryable"], false);
+        assert_eq!(events[1]["type"], "turn_end");
+        assert_eq!(events[1]["stop_reason"], "error");
+    }
+
+    /// What `finish_turn` writes for a failed turn, one JSON value per line.
+    fn framed_turn_failure(error: chela_kernel::RuntimeError) -> Vec<serde_json::Value> {
         #[derive(Clone, Default)]
         struct Capture(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Capture {
@@ -1773,22 +1788,41 @@ mod tests {
         }
         let sink = Capture::default();
         let emitter = StreamEmitter::new(Box::new(sink.clone()), "t");
-        finish_turn(
-            &emitter,
-            &Err(chela_kernel::RuntimeError::new("boom")),
-            (None, None),
-        );
-        let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-        let events: Vec<serde_json::Value> = out
-            .lines()
-            .map(|l| serde_json::from_str(l).expect("json line"))
-            .collect();
-        assert_eq!(events.len(), 2, "{out}");
-        assert_eq!(events[0]["type"], "error");
-        assert_eq!(events[0]["code"], "turn_error");
-        assert_eq!(events[1]["type"], "turn_end");
-        assert_eq!(events[1]["stop_reason"], "error");
+        finish_turn(&emitter, &Err(error), (None, None));
         assert!(!emitter.delivery_failed());
+        let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        out.lines()
+            .map(|l| serde_json::from_str(l).expect("json line"))
+            .collect()
+    }
+
+    /// chela#1299: a transient provider failure is marked retryable on the framed path.
+    #[test]
+    fn transient_framed_turn_error_is_retryable() {
+        let events = framed_turn_failure(chela_kernel::RuntimeError::transient("blip"));
+        assert_eq!(
+            (events[0]["kind"].clone(), events[0]["retryable"].clone()),
+            (serde_json::json!("turn_failed"), serde_json::json!(true))
+        );
+    }
+
+    /// chela#1299: an auth failure on the framed path names `provider_auth`, not retryable.
+    #[test]
+    fn auth_framed_turn_error_names_provider_auth() {
+        let events = framed_turn_failure(chela_kernel::RuntimeError::auth("401"));
+        assert_eq!(
+            (events[0]["kind"].clone(), events[0]["retryable"].clone()),
+            (serde_json::json!("provider_auth"), serde_json::json!(false))
+        );
+    }
+
+    /// chela#1295: the framed (chela-app) turn error passes the emitter's scrub end to end.
+    #[test]
+    fn framed_turn_error_message_is_scrubbed() {
+        let events = framed_turn_failure(chela_kernel::RuntimeError::new(
+            "401 sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv\u{202e}",
+        ));
+        assert_eq!(events[0]["message"], "401 [REDACTED:api-key]");
     }
 
     /// The post-turn path in framed stdout mode: a `turn_end` that cannot be

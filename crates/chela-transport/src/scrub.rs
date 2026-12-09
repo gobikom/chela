@@ -28,7 +28,7 @@ pub struct Span {
 /// heuristic is deliberately absent: it matches source code and fixtures far more than
 /// secrets. The GitHub/GitLab/Slack/AWS prefixes are distinctive enough to match mid-word,
 /// so a token glued to the surrounding text does not escape.
-const PATTERNS: [(&str, &str); 19] = [
+const PATTERNS: [(&str, &str); 20] = [
     // `_` in the run (B11 r2, N3): back-to-back tokens become one span.
     (r"gh[pousr]_[A-Za-z0-9_]{20,}", "github-token"),
     (r"github_pat_[A-Za-z0-9_]{20,}", "github-token"),
@@ -49,13 +49,14 @@ const PATTERNS: [(&str, &str); 19] = [
     // secret (it needs the secret key), and masking it would hide ordinary upper-case words.
     (r"(?:AKIA|ASIA)[A-Z0-9]{16}[A-Z0-9]?", "aws-key-id"),
     // An optional quote closes the name and opens the value (JSON, a Python dict,
-    // `name="v"`), and whitespace may precede the separator. A quote may be
+    // `name="v"`), and whitespace may precede the separator. A JSON-escaped fold (`\r\n\t`
+    // as text) may follow it (chela#1295). A quote may be
     // backslash-escaped (JSON inside a JSON string), so the value also ends at a backslash.
     // A QUOTED value (group `q`) ends at its closing quote; an unquoted one is bounded by
     // [`unquoted_header_len`] to a scheme word plus one token, so the mask never hides the
     // command text that follows it (B21 round 1).
     (
-        r#"(?i)\b(?:authorization|proxy-authorization|x-api-key|private-token)\\?["']?\s*(?:=>|[:=])\s*\\?(?P<q>["'])?(?P<s>[^\s"'\\][^"'\\\r\n]*)"#,
+        r#"(?i)\b(?:authorization|proxy-authorization|x-api-key|private-token)\\?["']?\s*(?:=>|[:=])(?:\s|\\[rnt])*\\?(?P<q>["'])?(?P<s>[^\s"'\\][^"'\\\r\n]*)"#,
         "auth-header",
     ),
     // `[ \t]+`, not `\s+`: a value on the next line is not this keyword's value. A quote
@@ -103,6 +104,17 @@ const PATTERNS: [(&str, &str); 19] = [
         r#"(?i)\btoken\\?["']?[ \t]*[:=][ \t]*\\?["']?(?P<s>[A-Za-z0-9._~+/=\-]{16,})"#,
         "auth",
     ),
+    // chela#1295 (defence in depth): an unambiguous credential name as a whole token, outside
+    // any header, written `name=value` with no blank around `=` (`password = 'x'` is code or
+    // SQL); a JSON-escaped `\n`/`\r`/`\t` counts as a boundary. `password`/`passwd` may carry
+    // a `-`/`_`/`.` prefix (`--password`, `db_password`); `signature`/`credential` only with
+    // one (`X-Amz-Signature`). Generic words (`response`, `nonce`, `token`) are masked only
+    // inside an auth header. [`pattern_spans`] masks the value: a quoted string at any escape
+    // depth, or a bare run that looks like a credential.
+    (
+        r"(?i)(?:(?:^|[^A-Za-z0-9_.+\-]|\\[nrt])(?:oauth_signature|oauth_token|client_secret|access_token|refresh_token)|(?:^|[^A-Za-z0-9+]|\\[nrt])(?:(?:[A-Za-z0-9]*[_.\-]+)?(?:password|passwd)|[A-Za-z0-9]*[_.\-]+(?:signature|credential)))=(?P<s>)",
+        "auth-param",
+    ),
 ];
 
 /// chela#1075: whether `label` is one of the labels [`pattern_spans`] emits.
@@ -119,6 +131,10 @@ const AWS_KEY_ID: usize = 7;
 const AUTH_HEADER: usize = 8;
 /// Index of the `bearer|basic|token` pattern in [`PATTERNS`].
 const AUTH_WORD: usize = 9;
+/// Index of the array/tuple auth-header pattern in [`PATTERNS`].
+const AUTH_TUPLE: usize = 17;
+/// Index of the auth-parameter pattern in [`PATTERNS`].
+const AUTH_PARAM: usize = 19;
 
 fn patterns() -> &'static [(Regex, &'static str)] {
     static COMPILED: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
@@ -164,10 +180,16 @@ fn token_value_is_key(value: &str) -> bool {
         .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
 }
 
-/// Length of an UNQUOTED auth-header value `s`: an optional scheme word (`Bearer`, `Basic`, …)
-/// and whitespace, then one token with no whitespace. Whatever follows is command text.
+/// Length of an auth-header value at the start of `s` (the rest of the text): an optional
+/// scheme word (`Bearer`, `Basic`, …) and whitespace, then one token with no whitespace, or
+/// a quoted one. chela#1295: a parameter list after a scheme (`Digest username="u", …`,
+/// `AWS4-HMAC-SHA256 Credential=…, Signature=…`, `oauth oauth_signature="…"`) runs through
+/// its last parameter, also when it starts on a folded line. Whatever follows is command text.
 fn unquoted_header_len(s: &str) -> usize {
-    const SCHEMES: [&str; 7] = [
+    const SCHEMES: [&str; 18] = [
+        "aws4-hmac-sha256",
+        "custom",
+        "signature",
         "bearer",
         "basic",
         "token",
@@ -175,21 +197,263 @@ fn unquoted_header_len(s: &str) -> usize {
         "bot",
         "apikey",
         "negotiate",
+        "ntlm",
+        "dpop",
+        "ssws",
+        "oauth",
+        "hoba",
+        "mutual",
+        "hawk",
+        "vapid",
     ];
     // A token ends at whitespace or a shell metacharacter: credential tokens never hold one,
     // and the text after it is command text that must stay visible.
-    let end = |s: &str| s.find(is_token_end).unwrap_or(s.len());
+    let end = |s: &str| {
+        s.find(|c| is_token_end(c) || "\"'\\".contains(c))
+            .unwrap_or(s.len())
+    };
     let first = end(s);
-    if !SCHEMES.iter().any(|w| s[..first].eq_ignore_ascii_case(w)) {
+    let word = &s[..first];
+    let skipped = gap(&s.as_bytes()[first..]);
+    let token = &s[first + skipped..];
+    // Only a recognised scheme opens a parameter list: `authorization: approved status=…`
+    // masks the one value word and keeps the rest, as before chela#1295.
+    let known = SCHEMES.iter().any(|w| word.eq_ignore_ascii_case(w))
+        || word
+            .get(..6)
+            .is_some_and(|w| w.eq_ignore_ascii_case("scram-"));
+    if !known {
         return first;
     }
-    let rest = &s[first..];
-    let token = rest.trim_start_matches([' ', '\t']);
-    let skipped = rest.len() - token.len();
-    match end(token) {
+    if skipped > 0 {
+        if let Some(n) = auth_params_len(token) {
+            return first + skipped + n.max(end(token));
+        }
+    }
+    // A quoted credential (`Bot "…"`, JSON `Bearer \"…\"`) runs to its closing quote.
+    match quoted_end(token.as_bytes(), 0).unwrap_or_else(|| end(token)) {
         0 => first,
         n => first + skipped + n,
     }
+}
+
+/// The blanks at the start of `b`, with at most one folded line (a line break that a blank
+/// follows). A JSON-escaped tab or line break (`\t`, `\r\n`, `\n` as text) counts too.
+fn gap(b: &[u8]) -> usize {
+    let blanks = |mut j: usize| loop {
+        match (b.get(j), b.get(j + 1)) {
+            (Some(b' ' | b'\t'), _) => j += 1,
+            (Some(b'\\'), Some(b't')) => j += 2,
+            _ => return j,
+        }
+    };
+    let j = blanks(0);
+    let lf = [&b"\r\n"[..], b"\n", br"\r\n", br"\n"]
+        .iter()
+        .find(|eol| b[j..].starts_with(eol))
+        .map_or(j, |eol| j + eol.len());
+    match blanks(lf) {
+        k if lf > j && k > lf => k,
+        _ => j,
+    }
+}
+
+/// chela#1295: the end of a quoted string that starts at `i`, or `None` when no quote
+/// starts there. The opening quote may follow `d` backslashes (JSON inside JSON: `\"`,
+/// `\\\"`); a quote closes the string when the `r` backslashes before it encode a plain
+/// quote at that depth (`r >= d` and `(r - d) % (2d + 2) == 0`), so `\\\"` inside a `\"…\"`
+/// string is a quoted pair. An unterminated string runs to the end of the line.
+fn quoted_end(b: &[u8], i: usize) -> Option<usize> {
+    let depth = b.get(i..)?.iter().take_while(|c| **c == b'\\').count();
+    let quote = *b.get(i + depth).filter(|c| matches!(c, b'"' | b'\''))?;
+    let (mut j, mut run) = (i + depth + 1, 0);
+    while let Some(&c) = b.get(j) {
+        match c {
+            b'\r' | b'\n' => return Some(j),
+            b'\\' => run += 1,
+            _ if c == quote && run >= depth && (run - depth) % (2 * depth + 2) == 0 => {
+                return Some(j + 1);
+            }
+            _ => run = 0,
+        }
+        j += 1;
+    }
+    Some(b.len())
+}
+
+/// The length of the backslash run at `j` when it stays inside a bare value, or `None`
+/// when it ends the value: a run before a quote, or a JSON-escaped line break or tab. The
+/// caller steps over the whole run, so a long run costs one scan.
+fn escape_run(b: &[u8], j: usize) -> Option<usize> {
+    let n = b[j..].iter().take_while(|c| **c == b'\\').count();
+    let ends = n == 1 && matches!(b.get(j + 1), Some(b'r' | b'n' | b't'))
+        || matches!(b.get(j + n), Some(b'"' | b'\''));
+    (!ends).then_some(n)
+}
+
+/// chela#1295: length of an auth-param list at the start of `s`. Items are `name=value`
+/// (`name*=` for an RFC 8187 extended value), blanks allowed around `=`. A value is a quoted
+/// string (see [`quoted_end`]), or a run up to whitespace, a comma or a quote. A shell
+/// metacharacter ends the run, and so does `;` unless another `, name=` follows before the
+/// next blank with no other metacharacter between (`SignedHeaders=host;range, …`), so command
+/// text after the list stays visible. Items are joined by runs of `,` and `;` (a folded line
+/// may follow), or by blanks when another `name=` comes next. `None` when `s` does not start
+/// with an item. Only called after a recognised scheme (see [`unquoted_header_len`]).
+fn auth_params_len(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let blanks = |j: usize| {
+        j + b.get(j..).map_or(0, |t| {
+            t.iter().take_while(|c| matches!(c, b' ' | b'\t')).count()
+        })
+    };
+    // The `=` of the `name=` (or `name*=`) that starts at `i`, if one does.
+    let name_eq = |i: usize| {
+        // A `'` only inside a name (`x'hint`): as its first byte it is a quote.
+        let name = b
+            .get(i..)
+            .filter(|t| t.first() != Some(&b'\''))
+            .map_or(0, |t| {
+                t.iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(c))
+                    .count()
+            });
+        let eq = blanks(i + name);
+        let extended = name > 0 && b[i + name - 1] == b'*';
+        (name > 0 && b.get(eq) == Some(&b'=')).then_some((eq, extended, eq > i + name))
+    };
+    let seps = |mut j: usize| loop {
+        match (b.get(j), b.get(j + 1)) {
+            (Some(b',' | b';' | b' ' | b'\t' | b'\r' | b'\n'), _) => j += 1,
+            (Some(b'\\'), Some(b'r' | b'n' | b't')) => j += 2,
+            _ => return j,
+        }
+    };
+    // From a `;` at `j`: the next whitespace or comma, and the next metacharacter before it.
+    // Cached, so a run of `;` (`a=;a=;…`) looks ahead once rather than once per `;`. A cached
+    // `(from, k, meta)` holds for any `j` in `[from, k]`: `k` is the first whitespace or comma
+    // at or after `from`, `meta` the first metacharacter at or after `from` (or `k`).
+    let ahead = std::cell::Cell::new(None::<(usize, usize, usize)>);
+    let look = |j: usize| {
+        let meta_from = |from: usize, k: usize| {
+            from + b[from..k]
+                .iter()
+                .take_while(|c| !b"|&<>()$`{}".contains(c))
+                .count()
+        };
+        let (k, meta) = match ahead.get() {
+            Some((from, k, meta)) if from <= j && j <= k => {
+                (k, if meta >= j { meta } else { meta_from(j, k) })
+            }
+            _ => {
+                let k = j + b[j..]
+                    .iter()
+                    .take_while(|c| !c.is_ascii_whitespace() && **c != b',')
+                    .count();
+                (k, meta_from(j, k))
+            }
+        };
+        ahead.set(Some((j, k, meta)));
+        (k, meta)
+    };
+    // The end of the unquoted value that starts at `j`.
+    let run = |mut j: usize, extended: bool| {
+        while let Some(&c) = b.get(j) {
+            if c == b'\\' {
+                match escape_run(b, j) {
+                    Some(n) => j += n,
+                    None => break,
+                }
+                continue;
+            }
+            let quote = matches!(c, b'"' | b'\'') && !(extended && c == b'\'');
+            if c.is_ascii_whitespace() || c == b',' || quote {
+                break;
+            }
+            if b";|&<>()$`".contains(&c) {
+                if c == b';' {
+                    let (k, meta) = look(j);
+                    if meta == k && b.get(k) == Some(&b',') && name_eq(seps(k)).is_some() {
+                        return k;
+                    }
+                }
+                break;
+            }
+            j += 1;
+        }
+        j
+    };
+    let (mut i, mut len) = (0, None);
+    while let Some((eq, extended, spaced)) = name_eq(i) {
+        let mut value = blanks(eq + 1);
+        // `YII= realm=…`, `Basic abc= failed`: after blanks, an unquoted value counts only in
+        // a list (a later item, `name = v`, or a `,`/`;` after it), and never a `name=`.
+        if value > eq + 1 && quoted_end(b, value).is_none() {
+            let list = len.is_some()
+                || spaced
+                || matches!(b.get(blanks(run(value, extended))), Some(b',' | b';'));
+            if !list || name_eq(value).is_some() {
+                value = eq + 1;
+            }
+        }
+        i = match quoted_end(b, value) {
+            // A stray quote (`a="b="c"`) closes early: the value runs on to a separator.
+            Some(close) if b.get(close).is_some_and(u8::is_ascii_alphanumeric) => {
+                close
+                    + b[close..]
+                        .iter()
+                        .take_while(|c| !c.is_ascii_whitespace() && !b",;".contains(c))
+                        .count()
+            }
+            Some(close) => close,
+            None => run(value, extended),
+        };
+        len = Some(i);
+        let sep = blanks(i);
+        i = match b.get(sep) {
+            Some(b',' | b';') => seps(sep),
+            _ if gap(&b[i..]) > 0 && name_eq(i + gap(&b[i..])).is_some() => i + gap(&b[i..]),
+            _ => break,
+        };
+    }
+    len
+}
+
+/// Whether an already-masked value starts at `at`.
+fn is_marker_at(text: &str, at: usize) -> bool {
+    text[at..].starts_with("[REDACTED:")
+}
+
+/// chela#1295: the end of a bare auth-parameter value starting at `i`. It runs to whitespace,
+/// `;`, `&`, a quote, a shell metacharacter or brace, or an escape (see [`escape_run`]); a
+/// `,` ends it only before whitespace, the end, or another `name=` (`password=ab,cd` is one
+/// value).
+fn bare_param_end(b: &[u8], i: usize) -> usize {
+    let mut j = i;
+    while let Some(&c) = b.get(j) {
+        let list_end = c == b',' && {
+            let name = b[j + 1..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || b"-_.".contains(c))
+                .count();
+            let eq = b[j + 1 + name..]
+                .iter()
+                .position(|c| !matches!(c, b' ' | b'\t'));
+            b.get(j + 1).is_none_or(u8::is_ascii_whitespace)
+                || name > 0 && eq.is_some_and(|k| b[j + 1 + name + k] == b'=')
+        };
+        if c == b'\\' {
+            match escape_run(b, j) {
+                Some(n) => j += n,
+                None => break,
+            }
+            continue;
+        }
+        if c.is_ascii_whitespace() || b";&\"'|<>()$`{}".contains(&c) || list_end {
+            break;
+        }
+        j += 1;
+    }
+    j
 }
 
 /// chela#1075: a bare status word after an auth-header name (`Authorization: required`,
@@ -220,22 +484,79 @@ fn is_token_end(c: char) -> bool {
 pub fn pattern_spans(text: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     for (i, (re, label)) in patterns().iter().enumerate() {
+        // Every auth-param match needs an `=`: skip the scan on text with none.
+        if i == AUTH_PARAM && !text.contains('=') {
+            continue;
+        }
+        let mut auth_end = 0;
         for caps in re.captures_iter(text) {
             let m = caps
                 .name("s")
                 .unwrap_or_else(|| caps.get(0).expect("group 0"));
             let mut range = m.range();
-            if i == AUTH_HEADER {
-                // An already-masked value is not a value; an unquoted one is bounded.
-                if m.as_str().starts_with("[REDACTED:") {
+            if i == AUTH_HEADER || i == AUTH_TUPLE {
+                // An already-masked value is not a value; an unquoted one is bounded. A match
+                // inside the value of an earlier one is masked already: skipping it keeps a
+                // long chained list from being rescanned once per match.
+                if i == AUTH_HEADER && m.as_str().starts_with("[REDACTED:") || range.end <= auth_end
+                {
                     continue;
                 }
-                if caps.name("q").is_none() {
-                    range.end = range.start + unquoted_header_len(m.as_str());
+                // chela#1295: a quoted value (the tuple form is always quoted) that holds a
+                // parameter list or a quoted token with quotes of its own
+                // (`'Digest username="u", …'`, JSON `"Digest username=\"u\", …"`) runs past the
+                // capture, which stops at the first inner quote.
+                let len = unquoted_header_len(&text[range.start..]);
+                if caps.name("q").is_some() || i == AUTH_TUPLE {
+                    range.end = range.end.max(range.start + len);
+                } else {
+                    range.end = range.start + len;
                     if range.end == range.start || is_benign_header_value(&text[range.clone()]) {
                         continue;
                     }
                 }
+                auth_end = range.end;
+            }
+            if i == AUTH_PARAM {
+                // `auth_end` is this pattern's own: a match inside an earlier value is skipped.
+                if range.start < auth_end || is_marker_at(text, range.start) {
+                    continue;
+                }
+                let b = text.as_bytes();
+                // `password == ""` is a comparison, not a value.
+                if b.get(range.start) == Some(&b'=') {
+                    continue;
+                }
+                let end = match quoted_end(b, range.start) {
+                    Some(end) => end,
+                    None => {
+                        // A bare value must look like a credential: 8+ characters, no printf
+                        // placeholder (`signature=%G?`; a `%2F` escape is fine), not a call
+                        // (`client.send(x)`: an identifier path before `(`).
+                        let end = bare_param_end(b, range.start);
+                        let value = &b[range.start..end];
+                        let placeholder = value.iter().enumerate().any(|(k, c)| {
+                            *c == b'%'
+                                && !value
+                                    .get(k + 1..k + 3)
+                                    .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+                        });
+                        let path = value
+                            .first()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                            && value
+                                .iter()
+                                .all(|c| c.is_ascii_alphanumeric() || b"_.".contains(c));
+                        if value.len() < 8 || placeholder || path && b.get(end) == Some(&b'(') {
+                            continue;
+                        }
+                        end
+                    }
+                };
+                if end == range.start {
+                    continue;
+                }
+                (range.end, auth_end) = (end, end);
             }
             if i == GLUED_SK && !glued_sk_is_key(text, &m) {
                 continue;
@@ -315,20 +636,85 @@ pub fn pattern_scrub(text: &str) -> String {
 /// scrubbed, then [`crate::text::sanitize_one_line`], then scrubbed again. The first pass
 /// sees the raw text (a multi-line key, a value holding a control character); the second
 /// sees what the terminal will show, so a secret re-joined by a stripped character is
-/// caught. The result is a fixed point of the scrub (B11 r2, N1).
+/// caught. The result is a fixed point of the scrub (B11 r2, N1): chela#1295, a mask can
+/// rejoin text into a new credential shape, so the second pass repeats until nothing changes
+/// (each pass only masks more; the cap is a backstop).
 #[must_use]
 pub fn scrub_one_line(text: &str) -> String {
-    pattern_scrub(&crate::text::sanitize_one_line(&pattern_scrub(text)))
+    let mut out = pattern_scrub(text);
+    for _ in 0..8 {
+        let next = pattern_scrub(&crate::text::sanitize_one_line(&out));
+        if next == out {
+            break;
+        }
+        out = next;
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // chela#1295 (tester round 3, F4): every adversarial shape scrubs in linear time: 256 KiB
+    // stays under a generous debug bound, and 4x the input costs well under 16x the time.
+    #[test]
+    fn adversarial_shapes_scrub_in_linear_time() {
+        use std::time::{Duration, Instant};
+        let shapes = [
+            ("Authorization: Custom ", "a=;"),
+            ("Authorization: Digest a=", "\\"),
+            ("", "authorization=A b=\"x\" "),
+            ("", "response=\""),
+            ("x password=", "a,"),
+            ("Authorization: Digest ", "a=\"x\", "),
+            ("", "Authorization: Bearer abc "),
+            ("", "[\"authorization\", \"x\"] "),
+            ("", "x password=hunter2222;"),
+        ];
+        let mut slow = Vec::new();
+        for (head, unit) in shapes {
+            let time = |bytes: usize| {
+                let text = format!("{head}{}", unit.repeat(bytes / unit.len()));
+                let start = Instant::now();
+                let _ = scrub_one_line(&text);
+                start.elapsed()
+            };
+            // The best of three runs, so one stalled sample under a loaded test run does not fail.
+            let best = |bytes: usize| (0..3).map(|_| time(bytes)).min().unwrap_or_default();
+            let (small, big) = (best(64 * 1024), best(256 * 1024));
+            if big > Duration::from_secs(2) || big > small * 10 + Duration::from_millis(100) {
+                slow.push((head, unit, small, big));
+            }
+        }
+        assert_eq!(slow, Vec::new());
+    }
+
+    // chela#1295: inputs where one scrub left a shape a second scrub would mask (found by a
+    // fixed-point fuzz) now reach the fixed point in one call.
+    #[test]
+    fn scrub_one_line_reaches_its_fixed_point() {
+        let inputs = [
+            "=\u{a0} [\"authorization\", \"x=$\u{a0}{\r(Authorization: \\(Authorization: \"éBearer \";",
+            "'Bearer ;,'Z'\\\\}[\"authorization\", \"😀\r\rx=\\r\\n\\t$=",
+            "[\"authorization\", \"x=Digest éaZ)éDigest *=Z;*\\r\\n\\tx=Bearer \"é",
+        ];
+        let unstable: Vec<&str> = inputs
+            .into_iter()
+            .filter(|raw| {
+                let once = scrub_one_line(raw);
+                scrub_one_line(&once) != once || !once.contains("[REDACTED:")
+            })
+            .collect();
+        assert_eq!(unstable, Vec::<&str>::new());
+    }
+
     #[test]
     fn credential_patterns_compile() {
         assert_eq!(patterns().len(), PATTERNS.len());
         assert!(PATTERNS[GLUED_SK].0.starts_with("sk-["));
+        let labels = [AUTH_HEADER, AUTH_WORD, AUTH_TUPLE, AUTH_PARAM].map(|i| PATTERNS[i].1);
+        assert_eq!(labels, ["auth-header", "auth", "auth-header", "auth-param"]);
     }
 
     /// chela#1012 addendum B: credentials in ordinary syntax — a glued `sk-` key, a glued

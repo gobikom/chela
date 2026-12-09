@@ -2776,6 +2776,7 @@ impl TurnObserver for StreamObserver {
             code: code.to_string(),
             fatal: false,
             message,
+            class: None,
         });
     }
     fn on_memory_error(&mut self, event: &chela_kernel::conversation::MemoryErrorEvent) {
@@ -2795,6 +2796,7 @@ impl TurnObserver for StreamObserver {
                 "memory server '{}': {} (tool: '{}')",
                 event.server, event.message, event.tool
             ),
+            class: None,
         });
     }
 }
@@ -3384,6 +3386,7 @@ fn provider_warning_fallback(emitter: &StreamEmitter, redacted: String) -> Vec<S
         code: "provider_warning".to_string(),
         fatal: false,
         message: redacted,
+        class: None,
     };
     match emitter.emit(&event) {
         Ok(()) => Vec::new(),
@@ -4072,6 +4075,7 @@ fn preset_confinement_active(
             code: "sandbox_confinement_downgraded".to_string(),
             fatal: false,
             message: format!("operator sandbox preset '{}': {reason}", preset.as_str()),
+            class: None,
         }),
     )
 }
@@ -4090,6 +4094,7 @@ fn sandbox_startup_warning(
             preset.as_str(),
             status.fallback_reason.as_deref().unwrap_or("unavailable")
         ),
+        class: None,
     })
 }
 
@@ -4875,6 +4880,7 @@ fn build_runtime_with_emitter(
                     code: "mcp_init_failed".to_string(),
                     fatal: false,
                     message: format!("MCP failed to initialize: {e}"),
+                    class: None,
                 });
                 (None, Vec::new())
             }
@@ -4974,6 +4980,7 @@ fn build_runtime_with_emitter(
             code: "bash_unavailable".to_string(),
             fatal: false,
             message,
+            class: None,
         });
     }
     if let Some(message) = chela_policy::allow_all_waiver_message(
@@ -4985,6 +4992,7 @@ fn build_runtime_with_emitter(
             code: "policy_waived".to_string(),
             fatal: false,
             message,
+            class: None,
         });
     }
 
@@ -5417,6 +5425,7 @@ fn build_runtime_with_emitter(
                         code: code.into(),
                         message: line.into(),
                         fatal: false,
+                        class: None,
                     });
                 }),
         )
@@ -5658,6 +5667,7 @@ fn build_runtime_with_emitter(
                         code: "memory_mcp_init_failed".to_string(),
                         fatal: false,
                         message: format!("Memory MCP failed to initialize: {e}"),
+                        class: None,
                     });
                 }
             }
@@ -6419,6 +6429,7 @@ fn run_one_shot_with_lifetime(
                             exit_outcome_for_turn_error(&error).1,
                             &detail,
                             (usage, cost_usd),
+                            Some(turn_error_class(&error)),
                         );
                         (terminal, Some(detail), false)
                     }
@@ -6786,6 +6797,7 @@ fn run_one_shot_with_lifetime(
                 error_code,
                 &error.to_string(),
                 usage_ledger.end_turn(),
+                Some(turn_error_class(&error)),
             );
             let (task_usage, task_cost) = usage_ledger.end_task();
             let worker_cost = cost_summary(task_usage.as_ref(), task_cost);
@@ -6938,6 +6950,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             code: error_code.to_string(),
             fatal: true,
             message,
+            class: None,
         });
         ExitCode::Internal
     };
@@ -6959,6 +6972,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             code: "interrupt_token_unavailable".to_string(),
             fatal: false,
             message: message.to_string(),
+            class: None,
         });
     }
     let turn_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7057,6 +7071,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             code: "delivery_watchdog_spawn_failed".to_string(),
             fatal: false,
             message,
+            class: None,
         });
     }
 
@@ -7247,6 +7262,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             code: "signal_thread_dead".to_string(),
             fatal: true,
             message: message.to_string(),
+            class: None,
         });
         render_end(text_renderer);
     };
@@ -7394,6 +7410,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         "stdin",
                         &e.to_string(),
                         (None, None),
+                        None,
                     );
                     render_end(&text_renderer);
                     break;
@@ -7468,6 +7485,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                             code: "retry_failed".to_string(),
                             fatal: false,
                             message: "no failed task with saved state to restore".to_string(),
+                            class: None,
                         });
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
@@ -7485,6 +7503,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                             code: "retry_failed".to_string(),
                             fatal: false,
                             message: "last task was not a failure — nothing to retry".to_string(),
+                            class: None,
                         });
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
@@ -7503,6 +7522,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                             fatal: false,
                             message: "no retryable failed task found — nothing to retry"
                                 .to_string(),
+                            class: None,
                         });
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
@@ -7586,6 +7606,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                             &emitter,
                             text_renderer.as_ref(),
                             &error.to_string(),
+                            None,
                         );
                         if delivery_failed_any(&emitter, text_renderer.as_ref()) {
                             final_code = ExitCode::Internal;
@@ -8084,6 +8105,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                             "{error} (retryable — your context is preserved; \
                              re-send your message to try again)"
                         ),
+                        class: Some(turn_error_class(&error)),
                     });
                     let (turn_usage, cost) = usage_ledger.end_turn();
                     add_error_turn_cost(&text_renderer, cost, turn_usage.as_ref());
@@ -8129,6 +8151,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         code: error_code.to_string(),
                         fatal: false,
                         message: hint,
+                        class: Some(turn_error_class(&error)),
                     });
                     // TurnEnd closes the turn pair the kernel already opened
                     // with on_turn_start (chela#280) — same shape as the
@@ -8192,6 +8215,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         &emitter,
                         text_renderer.as_ref(),
                         &error_message,
+                        Some(turn_error_class(&error)),
                     );
                     emit_failed_turn_end(&emitter, turn_spend);
                     code
@@ -8204,6 +8228,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         error_code,
                         &error_message,
                         turn_spend,
+                        Some(turn_error_class(&error)),
                     )
                 };
                 let (task_usage, task_cost) = usage_ledger.end_task();
@@ -8926,6 +8951,16 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
     }
 }
 
+/// chela#1299: the structured class a turn-failure `error` event carries — the exit-outcome
+/// code, and whether re-sending unchanged may succeed (transient or rate limited; a context
+/// overflow needs `/clear` first).
+fn turn_error_class(error: &chela_kernel::RuntimeError) -> chela_transport::ErrorClass {
+    chela_transport::ErrorClass {
+        kind: exit_outcome_for_turn_error(error).1.to_string(),
+        retryable: error.is_transient() || error.is_rate_limited(),
+    }
+}
+
 /// The recovery advice for a failed turn, keyed on the exit code the REPL
 /// will use (chela#525). Extracted so the /clear arm is pinnable by test —
 /// deleting it would fall through to the "re-send" catch-all chela#512 closed.
@@ -9144,6 +9179,8 @@ fn stderr_error_line(error_code: &str, message: &str) -> String {
 
 /// Format-aware error handler: in text mode, renders errors to stdout via `TextRenderer`;
 /// in stream-json mode, emits structured error events via `StreamEmitter` (chela#226).
+/// chela#1299: `class` is the turn-failure class, `None` for a non-turn error.
+#[allow(clippy::too_many_arguments)]
 fn fail_aware(
     emitter: &StreamEmitter,
     text_renderer: Option<&Arc<Mutex<TextRenderer>>>,
@@ -9152,6 +9189,7 @@ fn fail_aware(
     error_code: &str,
     message: &str,
     turn: TurnSpend,
+    class: Option<chela_transport::ErrorClass>,
 ) -> ExitCode {
     if output_format == OutputFormat::Text {
         if let Some(renderer) = text_renderer {
@@ -9163,7 +9201,7 @@ fn fail_aware(
     }
     // Delivery outranks the reported outcome — same check as run_one_shot / run_interactive.
     let failed_before = delivery_failed_any(emitter, text_renderer);
-    let base = fail_turn(emitter, code, error_code, message, turn);
+    let base = fail_turn(emitter, code, error_code, message, turn, class);
     if failed_before || emitter.delivery_failed() {
         ExitCode::Internal
     } else {
@@ -9247,6 +9285,7 @@ where
                 code: "panic".to_string(),
                 fatal: true,
                 message,
+                class: None,
             });
             // chela#367: close the turn before closing the task/process — same
             // convention as fail(); context_exhausted is false for the same reason.
@@ -9419,6 +9458,7 @@ fn report_interactive_billing_error(
     emitter: &StreamEmitter,
     renderer: Option<&Arc<Mutex<TextRenderer>>>,
     message: &str,
+    class: Option<chela_transport::ErrorClass>,
 ) {
     if let Some(renderer) = renderer {
         lock_renderer(renderer).render_error("credits_exhausted", message, true);
@@ -9427,12 +9467,13 @@ fn report_interactive_billing_error(
         code: "credits_exhausted".to_string(),
         fatal: false,
         message: message.to_string(),
+        class,
     });
 }
 
 /// Emit a terminal `error` event, then a `turn_end`, and return the code.
 fn fail(emitter: &StreamEmitter, code: ExitCode, error_code: &str, message: &str) -> ExitCode {
-    fail_turn(emitter, code, error_code, message, (None, None))
+    fail_turn(emitter, code, error_code, message, (None, None), None)
 }
 
 /// `fail` for a turn that may have made provider calls: its `turn_end` carries their spend.
@@ -9442,11 +9483,13 @@ fn fail_turn(
     error_code: &str,
     message: &str,
     turn: TurnSpend,
+    class: Option<chela_transport::ErrorClass>,
 ) -> ExitCode {
     emitter.emit_lossy(&Event::Error {
         code: error_code.to_string(),
         fatal: true,
         message: message.to_string(),
+        class,
     });
     emit_failed_turn_end(emitter, turn);
     // Delivery failure outranks an outcome the caller could not receive.
@@ -11655,6 +11698,27 @@ mod tests {
         );
     }
 
+    /// chela#1295 (B50 site): a kernel note goes through the emitter's scrub, so it is one
+    /// control/bidi-free line and carries no `class`.
+    #[test]
+    fn kernel_note_is_flattened_to_one_scrubbed_line() {
+        let (mut on, recorder) = redacting_stream_observer(&[], None);
+        chela_kernel::TurnObserver::on_kernel_note(
+            &mut on,
+            "goal_nudge",
+            "line one\n\u{1b}[2Jline two\u{202e} sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv",
+        );
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            (events[0]["message"].clone(), events[0].get("kind").cloned()),
+            (
+                serde_json::json!("line one [2Jline two [REDACTED:api-key]"),
+                None
+            )
+        );
+    }
+
     /// chela#1192 K1: with `--include-partial-messages` the deltas go out as `message_delta`
     /// events, redacted, and add up to the final `message`; through a `CompositeObserver` the
     /// hooks still arrive (chela#627 wrapper trap); a failed stream drops what it buffered.
@@ -13056,6 +13120,39 @@ truncated-stream gap"
         let (code, error_code) = exit_outcome_for_turn_error(&error);
         assert_eq!(code, ExitCode::TaskFailed);
         assert_eq!(error_code, "turn_failed");
+    }
+
+    /// chela#1299: `kind` is the exit-outcome code; `retryable` is transient or rate limited.
+    #[test]
+    fn turn_error_class_reads_exit_outcome_and_transience() {
+        let class = |kind: &str, retryable| chela_transport::ErrorClass {
+            kind: kind.to_string(),
+            retryable,
+        };
+        let cases = [
+            (RuntimeError::new("x"), class("turn_failed", false)),
+            (RuntimeError::transient("x"), class("turn_failed", true)),
+            (RuntimeError::auth("x"), class("provider_auth", false)),
+            (
+                RuntimeError::policy_blocked("p", "r"),
+                class("policy_capability_denied", false),
+            ),
+            (
+                RuntimeError::rate_limited("x", None),
+                class("turn_failed", true),
+            ),
+            (
+                RuntimeError::credits_exhausted("p", "p/m", "d"),
+                class("credits_exhausted", false),
+            ),
+            (
+                RuntimeError::context_exhausted_after_compaction(RuntimeError::transient("x")),
+                class("context_exhausted", false),
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(super::turn_error_class(&error), expected, "{error}");
+        }
     }
 
     #[test]
@@ -15671,6 +15768,7 @@ truncated-stream gap"
                         code,
                         fatal: false,
                         message,
+                        ..
                     }),
                 ) => {
                     assert_eq!(
@@ -15708,6 +15806,7 @@ truncated-stream gap"
                 code,
                 fatal,
                 message,
+                ..
             }) = sandbox_startup_warning(Some(preset), &status)
             else {
                 panic!("expected warning for {preset:?}")
@@ -16128,6 +16227,58 @@ truncated-stream gap"
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// The first line a fresh emitter over a `Capture` wrote, after `emit` ran.
+    fn first_wire_line(emit: impl FnOnce(&chela_transport::StreamEmitter)) -> serde_json::Value {
+        let capture = Capture::default();
+        let emitter = chela_transport::StreamEmitter::new(Box::new(capture.clone()), "t");
+        emit(&emitter);
+        let out = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        serde_json::from_str(out.lines().next().expect("a line")).expect("json")
+    }
+
+    /// chela#1299: `fail_turn` puts the class on its fatal `error`; `fail` (startup) does not.
+    #[test]
+    fn fail_turn_carries_the_class() {
+        let v = first_wire_line(|emitter| {
+            let class = chela_transport::ErrorClass {
+                kind: "turn_failed".to_string(),
+                retryable: false,
+            };
+            let code = ExitCode::TaskFailed;
+            super::fail_turn(
+                emitter,
+                code,
+                "turn_failed",
+                "boom",
+                (None, None),
+                Some(class),
+            );
+        });
+        assert_eq!(
+            (
+                v["code"].clone(),
+                v["fatal"].clone(),
+                v["kind"].clone(),
+                v["retryable"].clone()
+            ),
+            (
+                serde_json::json!("turn_failed"),
+                serde_json::json!(true),
+                serde_json::json!("turn_failed"),
+                serde_json::json!(false)
+            )
+        );
+        let v = first_wire_line(|emitter| {
+            super::fail(emitter, ExitCode::Internal, "usage", "bad flag");
+        });
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["agent", "code", "fatal", "message", "seq", "ts", "type"]
+        );
     }
 
     /// T22 (chela#1012 review item 7): the session wiring with `-v` drives
