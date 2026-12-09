@@ -3559,7 +3559,9 @@ where
         self.run_approved(tool, input, None)
     }
 
-    /// Replay an approved proposal with its stable call ID.
+    /// Replay an approved proposal with its stable call ID. Precondition: the caller refuses
+    /// an input that would run in the background (its completion wakes the model and enters
+    /// its history); the input is dispatched as stored and never appended to the session.
     pub fn run_approved_call(&mut self, call_id: &str, tool: &str, input: &str) -> ApprovedOutcome {
         self.run_approved(tool, input, Some(call_id))
     }
@@ -20005,6 +20007,66 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             );
             let ran = ran.borrow().clone();
             (outcome, ran)
+        }
+
+        /// chela#1180: `run_approved_call` hands the exact id, tool and input to `execute_call`,
+        /// keeps the session history empty, and a refused call never reaches the executor.
+        #[test]
+        fn run_approved_call_forwards_the_id_and_never_enters_history() {
+            struct CallExec(Rc<RefCell<Vec<(String, String, String)>>>);
+            impl ToolExecutor for CallExec {
+                fn execute(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
+                    panic!("a replay uses execute_call")
+                }
+                fn execute_call(
+                    &mut self,
+                    id: &str,
+                    tool: &str,
+                    input: &str,
+                ) -> Result<String, ToolError> {
+                    self.0
+                        .borrow_mut()
+                        .push((id.into(), tool.into(), input.into()));
+                    Ok("done".into())
+                }
+            }
+            impl SkillPreparer for CallExec {
+                fn prepare_skill(&self, _: &str) -> Result<SkillExecution, ToolError> {
+                    Err(ToolError::new("no skills in this test"))
+                }
+            }
+            let ran = Rc::new(RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                ToolsThenText {
+                    tools: Vec::new(),
+                    calls: 0,
+                },
+                CallExec(ran.clone()),
+                engine(),
+                vec!["system".to_string()],
+            );
+            let input = r#"{"prompt":"p","run_in_background":false}"#;
+            let out = runtime.run_approved_call("proposal-7", "agent", input);
+            assert_eq!(
+                out,
+                crate::ApprovedOutcome::Ran {
+                    ok: true,
+                    output: "done".into()
+                }
+            );
+            assert_eq!(
+                *ran.borrow(),
+                [("proposal-7".into(), "agent".into(), input.into())]
+            );
+            assert!(runtime.session().messages.is_empty(), "never in history");
+            let out = runtime.run_approved_call("proposal-8", "rm_all", "{}");
+            assert!(
+                matches!(out, crate::ApprovedOutcome::Refused { .. }),
+                "{out:?}"
+            );
+            assert_eq!(ran.borrow().len(), 1, "a refused call never dispatches");
+            assert!(runtime.session().messages.is_empty());
         }
 
         /// chela#999 PR-5 T-approve-deny / T-approve-ask / T-approve-allow: an approved

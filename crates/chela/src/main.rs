@@ -4186,15 +4186,25 @@ fn subagent_system_prompt(
 }
 
 /// chela#999 PR-12: with the `agent` tool on, the spawn table goes right before the dynamic
-/// boundary (cache-stable); with it off the sections are returned unchanged.
-fn with_spawn_policy(mut sections: Vec<String>, agent: bool) -> Vec<String> {
-    if let Some(at) = sections
-        .iter()
-        .position(|s| agent && s == chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
-    {
-        sections.insert(at, chela_kernel::SPAWN_POLICY.to_string());
+/// boundary (cache-stable), or at the end when there is none, with a notice to print
+/// (chela#1191); with it off the sections are returned unchanged.
+fn with_spawn_policy(
+    mut sections: Vec<String>,
+    agent: bool,
+) -> (Vec<String>, Option<&'static str>) {
+    if !agent {
+        return (sections, None);
     }
-    sections
+    let boundary = sections
+        .iter()
+        .position(|s| s == chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY);
+    sections.insert(
+        boundary.unwrap_or(sections.len()),
+        chela_kernel::SPAWN_POLICY.to_string(),
+    );
+    let notice =
+        "[agents] system prompt has no dynamic boundary; the spawn policy is appended at the end";
+    (sections, boundary.is_none().then_some(notice))
 }
 
 fn subagent_event_sink(
@@ -4768,7 +4778,11 @@ fn build_runtime_with_emitter(
     } else {
         chela_tools::agent_tool_spec(&agent_registry)
     };
-    system_prompt = with_spawn_policy(system_prompt, agent_spec.is_some());
+    let (sections, notice) = with_spawn_policy(system_prompt, agent_spec.is_some());
+    system_prompt = sections;
+    if let Some(notice) = notice {
+        eprintln!("{notice}");
+    }
     for (path, why) in agent_registry.errors() {
         eprintln!("[agents] {} did not load: {why}", path.display());
     }
@@ -11193,16 +11207,26 @@ mod tests {
     #[test]
     fn t37_prompt_agent_off_identical() {
         let base = prompt_sections();
-        let off = super::with_spawn_policy(base.clone(), false);
+        let (off, notice) = super::with_spawn_policy(base.clone(), false);
+        assert_eq!(notice, None);
         assert_eq!(off.concat().as_bytes(), base.concat().as_bytes());
         assert_eq!(off, base);
         assert!(!off.iter().any(|s| s == chela_kernel::SPAWN_POLICY));
     }
 
+    /// chela#1191: no boundary: the policy is still installed (at the end) and the notice says so.
     #[test]
-    fn t37_prompt_without_boundary_stays_unchanged() {
-        let sections = vec!["static instructions".into(), "dynamic content".into()];
-        assert_eq!(super::with_spawn_policy(sections.clone(), true), sections);
+    fn t37_prompt_without_boundary_appends_policy_and_says_so() {
+        let sections: Vec<String> = vec!["static instructions".into(), "dynamic content".into()];
+        let (on, notice) = super::with_spawn_policy(sections.clone(), true);
+        assert_eq!(on[..2], sections[..]);
+        assert_eq!(on.len(), 3);
+        assert_eq!(on[2], chela_kernel::SPAWN_POLICY);
+        assert!(
+            notice.is_some_and(|n| n.starts_with("[agents] ") && n.contains("no dynamic boundary"))
+        );
+        let (off, notice) = super::with_spawn_policy(sections.clone(), false);
+        assert_eq!((off, notice), (sections, None));
     }
 
     /// T37: with it on, the table sits right before the boundary and nothing after moved.
@@ -11213,7 +11237,8 @@ mod tests {
             .iter()
             .position(|s| s == chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
             .unwrap();
-        let on = super::with_spawn_policy(base.clone(), true);
+        let (on, notice) = super::with_spawn_policy(base.clone(), true);
+        assert_eq!(notice, None);
         assert_eq!(on[..at], base[..at]);
         assert_eq!(on[at], chela_kernel::SPAWN_POLICY);
         assert_eq!(on[at + 1..], base[at..]);

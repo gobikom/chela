@@ -760,7 +760,9 @@ impl SubagentContext {
 
     fn note(&self, note: SubagentNote) {
         if let Some(sink) = &self.on_note {
-            let _ = sink(note);
+            if let Err(error) = sink(note) {
+                agents_log(format!("[agents] subagent note not delivered: {error}"));
+            }
         }
     }
 
@@ -950,15 +952,28 @@ impl SubagentContext {
         if result.is_err() {
             decision.downgraded_to = Down::Refused;
         }
+        let charged = charge.is_some();
         let delivered = self.decision(id, decision);
         if let Some(reason) = exhausted {
             self.note(SubagentNote::BudgetExhausted { reason });
         }
-        delivered?;
+        // A persisted charge is a fact whether or not the decision reached the sink.
         if let Some(note) = charge {
             self.note(note);
         }
-        result
+        match (result, delivered) {
+            (Ok(Some(pid)), Err(error)) => {
+                agents_log(format!(
+                    "[agents] spawn decision for {id} not delivered, proposal #{pid} stands: {error}"
+                ));
+                Ok(Some(pid))
+            }
+            (Ok(None), Err(error)) if charged => Err(ToolError::new(format!(
+                "{error}; spawn budget charge applied, no subagent started"
+            ))),
+            (_, Err(error)) => Err(error),
+            (result, Ok(())) => result,
+        }
     }
 
     fn foreground(&self, id: &str, input: AgentInput, approved: bool) -> Result<String, ToolError> {
@@ -1026,6 +1041,15 @@ impl SubagentContext {
     /// chela#999 b2: one attempt per item, in index order, through the background path.
     /// Members start only after the loop, so the round knows its size before any can end.
     fn fan_out(self: &Arc<Self>, call_id: &str, parsed: &AgentInput) -> Result<String, ToolError> {
+        self.fan_out_with(call_id, parsed, Self::start_background)
+    }
+
+    fn fan_out_with(
+        self: &Arc<Self>,
+        call_id: &str,
+        parsed: &AgentInput,
+        start: impl Fn(&Arc<Self>, &str, AgentInput, Reservation) -> Result<(), ToolError>,
+    ) -> Result<String, ToolError> {
         let items = parsed.items.as_deref().unwrap_or_default();
         let n = items.len();
         let (mut outcomes, mut starts) = (Vec::with_capacity(n), Vec::new());
@@ -1077,11 +1101,15 @@ impl SubagentContext {
             members: starts.len(),
             state: Mutex::new((0, outcomes)),
         });
-        for (i, id, input, mut slot) in starts {
+        // Attached before the first start: a panic below still ends every member.
+        for (i, _, _, slot) in &mut starts {
+            slot.round = Some((Arc::clone(&round), *i));
+        }
+        for (i, id, input, slot) in starts {
             let status = if slot.started { "running" } else { "queued" };
-            slot.round = Some((Arc::clone(&round), i));
-            if self.start_background(&id, input, slot).is_ok() {
-                spawned.push(json!({"agent_id": id, "status": status}));
+            match start(self, &id, input, slot) {
+                Ok(()) => spawned.push(json!({"agent_id": id, "status": status})),
+                Err(error) => refused.push(json!({"index": i, "reason": error.to_string()})),
             }
         }
         Ok(json!({"round_id": round_id, "spawned": spawned, "refused": refused, "proposed": proposed}).to_string())
@@ -1329,12 +1357,15 @@ impl SubagentContext {
         })
         .map_err(|e| {
             end("error", None, None);
-            // A retry that stopped because shutdown began says so, not "spawn interrupted".
-            // Only that stop: a real spawn error keeps its cause.
-            if e.kind() == std::io::ErrorKind::Interrupted
-                && chela_providers::process_group::shutting_down()
-            {
-                return self.shutdown_error();
+            // A retry that stopped because shutdown or a hard STOP began says so, not
+            // "spawn interrupted". Only those stops: a real spawn error keeps its cause.
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                if chela_providers::process_group::shutting_down() {
+                    return self.shutdown_error();
+                }
+                if let Some((_, error)) = self.launch_refusal() {
+                    return error;
+                }
             }
             ToolError::new(format!("cannot start {}: {e}", self.chela_bin.display()))
         })?;
@@ -4587,20 +4618,104 @@ mod tests {
         }
     }
 
+    /// A sink whose Decision delivery fails; every other note is recorded.
+    fn failing_decision_sink(ctx: &mut Arc<SubagentContext>) -> Arc<Mutex<Vec<SubagentNote>>> {
+        let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        Arc::get_mut(ctx).unwrap().on_note = Some(Arc::new(move |note| {
+            if matches!(note, SubagentNote::Decision { .. }) {
+                let error = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+                return Err(ToolError::new(format!(
+                    "spawn decision delivery failed: {error}"
+                )));
+            }
+            sink.lock().unwrap().push(note);
+            Ok(())
+        }));
+        seen
+    }
+
     #[test]
     fn t_c2_decision_write_fail_blocks() {
         let f = Fixture::new("gate-broken-pipe", "exit 99");
         let (mut ctx, budget, _) = budgeted(&f, with_spawns(1));
-        Arc::get_mut(&mut ctx).unwrap().on_note = Some(Arc::new(|note| {
-            assert!(matches!(note, SubagentNote::Decision { .. }), "{note:?}");
-            let error = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
-            Err(ToolError::new(format!(
-                "spawn decision delivery failed: {error}"
-            )))
-        }));
+        let seen = failing_decision_sink(&mut ctx);
         let error = ctx.dispatch("broken-pipe", &write_call(true)).unwrap_err();
-        assert!(error.to_string().contains("spawn decision delivery failed"));
+        let text = error.to_string();
+        assert!(text.contains("spawn decision delivery failed"), "{text}");
+        assert!(
+            text.contains("spawn budget charge applied, no subagent started"),
+            "{text}"
+        );
+        // chela#1246: the persisted charge reaches the ledger even when the Decision is lost.
+        let seen = seen.lock().unwrap();
+        assert!(
+            matches!(seen.as_slice(), [SubagentNote::BudgetCharge { .. }]),
+            "{seen:?}"
+        );
         assert_eq!(budget.spent().spawns, 1);
+        no_slots(&ctx);
+    }
+
+    #[test]
+    fn t_c2b_delivery_failure_without_budget_claims_no_charge() {
+        let f = Fixture::new("gate-broken-pipe-nb", "exit 99");
+        let mut ctx = Arc::new(f.ctx());
+        let seen = failing_decision_sink(&mut ctx);
+        let error = ctx.dispatch("broken-pipe", &write_call(true)).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("spawn decision delivery failed"), "{text}");
+        assert!(!text.contains("charge applied"), "{text}");
+        assert!(seen.lock().unwrap().is_empty());
+        no_slots(&ctx);
+    }
+
+    /// chela#1246: a stored proposal is never reported as a failed operation.
+    #[test]
+    fn t_1246_proposal_stands_when_decision_delivery_fails() {
+        for bg in [false, true] {
+            let f = Fixture::new("gate-proposal-lost-note", "exit 99");
+            let (mut ctx, budget, _) = budgeted(&f, with_spawns(1));
+            let probe = proposal_probe(&mut ctx, true);
+            failing_decision_sink(&mut ctx);
+            let id = format!("plost-{bg}");
+            assert_eq!(
+                ctx.dispatch(&id, &write_call(bg)),
+                Ok(proposal_notice(7)),
+                "bg={bg}"
+            );
+            assert_eq!(probe.rows.lock().unwrap().len(), 1);
+            assert_eq!(budget.spent().spawns, 0);
+            // Per-iteration id: TEST_LOG is process-global and append-only.
+            let lines: Vec<String> = test_logs()
+                .into_iter()
+                .filter(|l| l.contains(&format!("spawn decision for {id} ")))
+                .collect();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].starts_with(&format!(
+                    "[agents] spawn decision for {id} not delivered, proposal #7 stands"
+                )),
+                "{lines:?}"
+            );
+            no_slots(&ctx);
+        }
+    }
+
+    /// chela#1246: fan-out members reach the same arm through `gate_admitted`.
+    #[test]
+    fn t_1246_fanout_proposals_stand_when_decision_delivery_fails() {
+        let f = Fixture::new("tfanprop-lost", &writes("done"));
+        let (mut ctx, budget, _) = budgeted(&f, with_spawns(3));
+        let probe = proposal_probe(&mut ctx, true);
+        failing_decision_sink(&mut ctx);
+        limits(&mut ctx, 2, 0);
+        let out = fan(&ctx, "pl", &fan_call(2).replace("\"rev\"", "\"fork\""));
+        assert_eq!(out["proposed"].as_array().unwrap().len(), 2, "{out}");
+        assert!(out["refused"].as_array().unwrap().is_empty(), "{out}");
+        assert!(out["spawned"].as_array().unwrap().is_empty(), "{out}");
+        assert_eq!(probe.rows.lock().unwrap().len(), 2);
+        assert_eq!(budget.spent().spawns, 0);
         no_slots(&ctx);
     }
 
@@ -4629,6 +4744,78 @@ mod tests {
         ));
         assert_eq!(budget.spent().spawns, 1);
         no_slots(&ctx);
+    }
+
+    /// chela#1212: a hard STOP or an interrupt that lands during the Start note is reported
+    /// as that, not as "spawn interrupted".
+    #[test]
+    fn t_halt_during_start_note_reports_the_stop_not_spawn_interrupted() {
+        for halt in [true, false] {
+            let f = Fixture::new("halt-start", "exit 0");
+            let mut ctx = f.ctx();
+            let bg = Arc::clone(&ctx.background);
+            let cancel = CancellationToken::new();
+            ctx.cancel = Some(cancel.clone());
+            let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
+            let sink = Arc::clone(&seen);
+            ctx.on_note = Some(Arc::new(move |note| {
+                if matches!(note, SubagentNote::Start { .. }) {
+                    if halt {
+                        bg.set_halted(true);
+                    } else {
+                        cancel.cancel();
+                    }
+                }
+                sink.lock().unwrap().push(note);
+                Ok(())
+            }));
+            let error = ctx.run_blocking("h", CALL).unwrap_err().to_string();
+            let want = if halt {
+                "hard STOP file"
+            } else {
+                "interrupted"
+            };
+            assert!(error.contains(want), "halt={halt}: {error}");
+            assert!(!error.contains("spawn interrupted"), "{error}");
+            let ends: Vec<&'static str> = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|n| match n {
+                    SubagentNote::End {
+                        call_id, status, ..
+                    } if call_id == "h" => Some(*status),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ends, ["error"], "exactly one End for h");
+            assert!(
+                std::fs::metadata(f.dir.join("argv")).is_err(),
+                "no child ran"
+            );
+        }
+    }
+
+    #[test]
+    fn t_note_sink_failure_is_logged() {
+        let f = Fixture::new("note-lost", "exit 0");
+        let mut ctx = f.ctx();
+        ctx.on_note = Some(Arc::new(|note| {
+            if matches!(note, SubagentNote::Start { .. }) {
+                return Err(ToolError::new("lost note for nsl"));
+            }
+            Ok(())
+        }));
+        let _ = ctx.run_blocking("nsl", CALL);
+        // Unique message: TEST_LOG is process-global and append-only.
+        let logs: Vec<String> = test_logs()
+            .into_iter()
+            .filter(|l| l.contains("lost note for nsl"))
+            .collect();
+        assert_eq!(
+            logs,
+            ["[agents] subagent note not delivered: lost note for nsl"]
+        );
     }
 
     #[test]
@@ -5121,6 +5308,90 @@ mod tests {
         assert!(text.contains("### Item 1 (failed#0): error"));
         assert_eq!(text.matches(&os_error().to_string()).count(), 1, "{text}");
         assert_eq!(count_notes(&seen, false), 0);
+    }
+
+    /// chela#1234: a member whose thread cannot start is listed as refused in the reply.
+    #[test]
+    fn t_fanout_start_failure_is_refused_in_the_reply() {
+        let f = Fixture::new("tsf", &fan_script(""));
+        let (mut ctx, _, _) = budgeted(&f, with_spawns(5));
+        limits(&mut ctx, 8, 4);
+        let parsed = parse_input(&fan_call(3)).unwrap();
+        let out = ctx
+            .fan_out_with("sf", &parsed, |ctx, id, input, slot| {
+                if id == "sf#1" {
+                    ctx.start_background_with(id, input, slot, |_| {
+                        Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+                    })
+                } else {
+                    ctx.start_background(id, input, slot)
+                }
+            })
+            .unwrap();
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let ids: Vec<&str> = out["spawned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["agent_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["sf#0", "sf#2"], "{out}");
+        let refused = out["refused"].as_array().unwrap();
+        assert_eq!(refused.len(), 1, "{out}");
+        let reason = refused[0]["reason"].as_str().unwrap();
+        assert_eq!(refused[0]["index"], 1);
+        assert!(
+            reason.contains("cannot start a background thread"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(&std::io::Error::from_raw_os_error(libc::EAGAIN).to_string()),
+            "{reason}"
+        );
+        let text = one_notice(
+            &ctx,
+            "Fan-out round sf (rev) finished: spawned=3 ok=2 failed=1",
+        );
+        assert!(text.contains("### Item 2 (sf#1): error"), "{text}");
+    }
+
+    /// chela#1191: a panic in the start loop still ends the round with one notice.
+    #[test]
+    fn t_fanout_panic_in_start_loop_still_gives_one_notice() {
+        let f = Fixture::new("tpf", &fan_script(""));
+        let (mut ctx, _, _) = budgeted(&f, with_spawns(5));
+        limits(&mut ctx, 8, 4);
+        let parsed = parse_input(&fan_call(3)).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.fan_out_with("pf", &parsed, |ctx, id, input, slot| {
+                if id == "pf#1" {
+                    panic!("start loop");
+                }
+                ctx.start_background(id, input, slot)
+            })
+        }));
+        assert!(result.is_err());
+        // Bounded wait: without the fix the round never completes and nothing arrives.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut done = Vec::new();
+        while done.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            done = ctx.background.take();
+        }
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(
+            done[0].starts_with("Fan-out round pf (rev) finished:"),
+            "{done:?}"
+        );
+        assert!(done[0].contains("ok=1"), "{done:?}");
+        assert_eq!(done[0].matches("never reported").count(), 2, "{done:?}");
+        for (n, id) in [(2, "pf#1"), (3, "pf#2")] {
+            let head = format!("### Item {n} ({id}): error\nthe subagent never reported");
+            assert!(done[0].contains(&head), "{id}: {done:?}");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(ctx.background.take().is_empty(), "one notice per round");
+        no_slots(&ctx);
     }
 
     /// T-STOPMID: STOP after item 0 started: it is killed, the queued items are refused.

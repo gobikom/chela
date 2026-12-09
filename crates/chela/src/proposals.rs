@@ -311,7 +311,6 @@ fn approve(
         }
         u.pass.grant(id, &row.tool, &row.input);
         let _clear = Clear(u);
-        u.on_line(false);
         if row.tool == chela_tools::agent_defs::AGENT_TOOL {
             u.replay.grant(format!("proposal-{id}"), &row.input);
         }
@@ -570,6 +569,8 @@ mod tests {
             never,
             redact,
         );
+        // The REPL touches the clock for every line before dispatching a command.
+        u.on_line(false);
         let result = command(
             proposals_arg(&format!("/proposals approve {id}")).unwrap(),
             &u,

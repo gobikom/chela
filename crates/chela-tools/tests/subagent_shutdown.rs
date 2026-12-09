@@ -278,6 +278,11 @@ fn t_sync_shutdown_refuses_queued_start() {
         .find(|n| n.contains("toolu_b"))
         .expect("notice");
     assert!(queued_notice.contains(REFUSAL), "{queued_notice}");
+    // Only the slot wait's own check adds this prefix; the gate refuses with the same text.
+    assert!(
+        queued_notice.contains("cancelled while queued"),
+        "{queued_notice}"
+    );
     assert_eq!(f.starts(), 1, "the queued call started");
     assert_eq!(f.charges(), ["toolu_a"], "the refused call was charged");
     assert!(!ctx.background.outstanding(), "a slot leaked");
@@ -316,9 +321,12 @@ fn t_sync_shutdown_refuses_fanout_slot() {
 
 /// T-SYNC-5: shutdown has already begun when the call arrives → refused at the gate with
 /// nothing spent: one decision, no budget charge, no Start, no End, no child, nothing held.
-/// Deleting the gate's shutdown checks makes the charge appear (the late refusal in
-/// `run_parsed` comes after it), which is the mutation this test must catch. T-SYNC-1..4
-/// begin shutdown after the gate and carry no budget, so none of them can see it.
+/// Deleting both of the gate's shutdown checks (the one at its top and the one before the
+/// charge) makes the charge appear (the late refusal in `run_parsed` comes after it), which
+/// is the mutation this test must catch. It does not isolate either check: the inner one
+/// alone would still refuse before the charge, and the top check's distinct effect (no
+/// proposal stored after shutdown) is not probed here. T-SYNC-1..4 begin shutdown after the
+/// gate and carry no budget, so none of them can see it.
 #[test]
 fn t_sync_shutdown_before_the_call_spends_nothing() {
     let _turn = Turn::take();
