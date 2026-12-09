@@ -2881,6 +2881,9 @@ pub struct ConversationRuntime<C, T> {
     one_shot_goal_base: Option<String>,
     /// chela#999 PR-4: `Some(answered)` while a wake turn's self-check is open.
     wake_check: Option<bool>,
+    /// chela#1095: a `goal_status` terminal answer could not be written; `end_wake_check`
+    /// then blocks with its own label instead of "no goal_status answer".
+    goal_write_failed: bool,
     /// chela#347: the delegation this run was launched by, if the first user
     /// input carried a delegation prefix. Drives the exit callback safety
     /// net (AC3) — read by the binary after the turn ends.
@@ -3133,6 +3136,7 @@ where
             goal_check: false,
             one_shot_goal_base: None,
             wake_check: None,
+            goal_write_failed: false,
             delegation_info: None,
             current_ping: None,
             current_task_bookmark: None,
@@ -3270,17 +3274,24 @@ where
     /// chela#999 PR-4: a wake turn starts; it must answer `goal_status`.
     pub fn begin_wake_check(&mut self) {
         self.wake_check = Some(false);
+        self.goal_write_failed = false;
     }
 
     /// chela#999 PR-4 (G7): a wake turn ended with no answer while active → `blocked: no
-    /// goal_status answer`, or `blocked: wake turn failed` when the turn was interrupted or
-    /// errored. `Ok(true)`: blocked and saved; `Ok(false)`: nothing to do; `Err`: blocked in
+    /// goal_status answer`, `blocked: wake turn failed` when the turn was interrupted or
+    /// errored, or `blocked: goal_status not saved` when its answer could not be written. `Ok(true)`: blocked and saved; `Ok(false)`: nothing to do; `Err`: blocked in
     /// memory only, the store write failed (fail closed, the gate reads memory too).
     pub fn end_wake_check(&mut self, failed: bool) -> Result<bool, String> {
-        if self.wake_check.take() != Some(false) || self.goal_state() != Some(&GoalState::Active) {
+        // An answered check (even a successful `continue`) must not hide a terminal answer
+        // that could not be written: that still blocks, under its own label.
+        let open = self.wake_check.take();
+        let unsaved = open == Some(true) && self.goal_write_failed;
+        if (open != Some(false) && !unsaved) || self.goal_state() != Some(&GoalState::Active) {
             return Ok(false);
         }
-        let why = if failed {
+        let why = if self.goal_write_failed {
+            "goal_status not saved"
+        } else if failed {
             "wake turn failed"
         } else {
             "no goal_status answer"
@@ -3359,9 +3370,14 @@ where
                 if let (Some(base), Some(store)) =
                     (&self.one_shot_goal_base, self.session_store.as_mut())
                 {
-                    store.set_goal_base(base).map_err(|e| e.to_string())?;
+                    store.set_goal_base(base).map_err(|e| {
+                        self.goal_write_failed = true;
+                        e.to_string()
+                    })?;
                 }
-                self.store_goal_state(&state)?;
+                self.store_goal_state(&state).inspect_err(|_| {
+                    self.goal_write_failed = true;
+                })?;
                 let reply = format!("Goal status: {}.", state.as_stored());
                 self.goal_state = Some(state);
                 reply
@@ -20159,7 +20175,8 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 "{refused:?}"
             );
             assert!(ran.borrow().is_empty());
-            assert_eq!(*rows.0.lock().expect("lock"), 1);
+            // chela#1109 M7: the approval path denies without writing a new open row
+            assert_eq!(*rows.0.lock().expect("lock"), 0);
             pass.grant(1, "bash", &stored);
             let out = runtime.run_approved_tool("bash", &stored);
             assert!(
@@ -20169,8 +20186,8 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             assert_eq!(ran.borrow().len(), 1);
             assert_eq!(
                 *rows.0.lock().expect("lock"),
-                1,
-                "the approved call stores nothing"
+                0,
+                "neither the refused nor the approved call stores anything"
             );
         }
 

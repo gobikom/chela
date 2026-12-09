@@ -15,7 +15,6 @@ use chela_context::store::{ProposalBook, ProposalRow};
 use chela_context::SessionStore;
 use chela_kernel::ApprovedOutcome;
 use chela_policy::{ApprovalPass, Attendance, PolicyEngine, ProposalSink, ProposePolicy};
-use chela_transport::text::sanitize_one_line;
 
 /// The longest outcome kept in the row and printed.
 const OUTCOME_MAX_CHARS: usize = 4000;
@@ -79,10 +78,54 @@ impl ProposalSink for StoreSink {
                 .map_err(|e| e.to_string())
         })
         .map_err(|e| {
-            elog!("[proactive] proposal not stored: {e}");
+            elog!("{}", record_failure_line(tool, rule_id, input, &e));
             "see the operator log".to_string()
         })
     }
+}
+
+/// chela#1109 M4: the operator-log line for a proposal that could not be stored; the hash is
+/// the one `/proposals show` binds an approval to.
+fn record_failure_line(tool: &str, rule: &str, input: &str, error: &str) -> String {
+    format!(
+        "[proactive] proposal not stored (tool={}, rule={}, input_hash={:016x}): {error}",
+        render(tool),
+        render(rule),
+        input_hash(input)
+    )
+}
+
+const PROPOSALS_PREFIX: &str = "[proposals] ";
+
+/// chela#1109 M5: the line for a store error in operation `op` (logged and printed).
+fn store_error_line(op: &str, error: &str) -> String {
+    format!("{PROPOSALS_PREFIX}{op} failed: {error}")
+}
+
+/// Logs [`store_error_line`] and returns it without the `[proposals] ` prefix `command` adds.
+fn store_err(op: &str, error: impl std::fmt::Display) -> String {
+    let line = store_error_line(op, &error.to_string());
+    elog!("{line}");
+    line[PROPOSALS_PREFIX.len()..].to_string()
+}
+
+/// chela#1109 M6: one line per row stuck in `approved`, in id order; `None` without one.
+fn stuck_notice(rows: &[ProposalRow]) -> Option<String> {
+    let mut ids: Vec<i64> = rows
+        .iter()
+        .filter(|r| r.status == "approved")
+        .map(|r| r.id)
+        .collect();
+    ids.sort_unstable();
+    let lines: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            format!(
+                "[proactive] proposal #{id} is stuck in approved (the tool may have run); close it with /proposals reject {id}"
+            )
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// The unattended switch of one session: its idle clock, its proposal store, the one-shot
@@ -184,6 +227,14 @@ impl Unattended {
     pub(crate) fn attach(&self, store: Option<&SessionStore>) -> bool {
         match store.map(SessionStore::proposal_book) {
             Some(Ok(book)) => {
+                match book.list() {
+                    Ok(rows) => {
+                        if let Some(notice) = stuck_notice(&rows) {
+                            elog!("{notice}");
+                        }
+                    }
+                    Err(e) => elog!("{}", store_error_line("list", &e.to_string())),
+                }
                 *self.sink.book.lock().unwrap_or_else(PoisonError::into_inner) = Some(book);
                 return true;
             }
@@ -226,7 +277,7 @@ pub(crate) fn command(
         ("reject", Some(Ok(id)), None) => u.sink.with(|b| reject(b, id)),
         ("show" | "approve" | "reject", Some(Err(_)), None) => Err(format!(
             "invalid proposal id '{}'",
-            display(raw.unwrap_or_default())
+            render(raw.unwrap_or_default())
         )),
         _ => Err("usage: /proposals [list] | show <id> | approve <id> | reject <id>".to_string()),
     };
@@ -234,44 +285,174 @@ pub(crate) fn command(
 }
 
 fn list(book: &ProposalBook, redact: &impl Fn(&str) -> String) -> Result<String, String> {
-    let rows = book.list().map_err(|e| e.to_string())?;
+    let rows = book.list().map_err(|e| store_err("list", e))?;
     if rows.is_empty() {
         return Ok("[proposals] none in this session".to_string());
     }
     let line = |r: &ProposalRow| {
-        let input = redact(&r.input);
-        let note = if input.chars().count() > LIST_INPUT_CHARS {
-            format!(" (clipped: /proposals show {})", r.id)
+        let input = redacted_text(&r.input, redact);
+        let (shown, note) = match input.char_indices().nth(LIST_INPUT_CHARS) {
+            Some((at, _)) => (
+                format!("{}…", render(&input[..at])),
+                format!(" (clipped: /proposals show {})", r.id),
+            ),
+            None => (render(&input), String::new()),
+        };
+        let stuck = if r.status == "approved" {
+            format!(" (stuck? /proposals reject {})", r.id)
         } else {
             String::new()
         };
-        let input = display(&clip(&input, LIST_INPUT_CHARS));
-        let tool = display(&r.tool);
         format!(
-            "#{} {} {} {tool} {input}{note}",
-            r.id, r.status, r.created_at
+            "#{} {} {} {} {shown}{note}{stuck}",
+            r.id,
+            r.status,
+            r.created_at,
+            render(&r.tool)
         )
     };
     Ok(rows.iter().map(line).collect::<Vec<_>>().join("\n"))
 }
 
-/// The full redacted input, one sanitised line per top-level field; marks it shown.
+/// Compact JSON of `value` with every decoded string and key passed through `redact`, so a
+/// secret holding a quote or backslash is matched as typed, not as its JSON-escaped form.
+/// Members are written one by one, never collected into a map: two keys that redact alike
+/// both stay visible.
+fn redacted_json(value: &serde_json::Value, redact: &impl Fn(&str) -> String) -> String {
+    use serde_json::Value;
+    let string = |s: &str| serde_json::to_string(&redact(s)).unwrap_or_default();
+    match value {
+        Value::String(s) => string(s),
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(|v| redacted_json(v, redact)).collect();
+            format!("[{}]", items.join(","))
+        }
+        Value::Object(map) => {
+            let members: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{}:{}", string(k), redacted_json(v, redact)))
+                .collect();
+            format!("{{{}}}", members.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// `raw` JSON text with every string token redacted on its decoded value. A token the redactor
+/// leaves alone keeps its stored bytes (escapes and all); whitespace and duplicates stay.
+/// Accepted limitation: a token that does contain a secret is re-written from its decoded,
+/// redacted form, so the spelling of its non-secret characters (escapes) is normalised; that
+/// whole token is masked territory.
+fn redacted_raw_json(raw: &str, redact: &impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.char_indices();
+    while let Some((start, c)) = chars.next() {
+        if c != '"' {
+            out.push(c);
+            continue;
+        }
+        let mut end = raw.len();
+        let mut escaped = false;
+        for (i, d) in chars.by_ref() {
+            if escaped {
+                escaped = false;
+            } else if d == '\\' {
+                escaped = true;
+            } else if d == '"' {
+                end = i + 1;
+                break;
+            }
+        }
+        let token = &raw[start..end];
+        match serde_json::from_str::<String>(token) {
+            Ok(decoded) => {
+                let redacted = redact(&decoded);
+                if redacted == decoded {
+                    out.push_str(token);
+                } else {
+                    out.push_str(&serde_json::to_string(&redacted).unwrap_or_default());
+                }
+            }
+            Err(_) => out.push_str(token),
+        }
+    }
+    out
+}
+
+/// The redacted compact text of a stored input: JSON is redacted decoded; anything else as is.
+fn redacted_text(input: &str, redact: &impl Fn(&str) -> String) -> String {
+    match serde_json::from_str::<serde_json::Value>(input) {
+        Ok(value) => redact(&redacted_json(&value, redact)),
+        Err(_) => redact(input),
+    }
+}
+
+/// One field value for the consent view and the char count of its redacted JSON text. A string
+/// is shown quoted, with `"` and `\` escaped; any other type as its (escaped) JSON text.
+fn render_value(value: &serde_json::Value, redact: &impl Fn(&str) -> String) -> (String, usize) {
+    match value {
+        serde_json::Value::String(s) => {
+            let decoded = redact(s);
+            let json_chars = serde_json::to_string(&decoded).map_or(0, |j| j.chars().count());
+            (format!("\"{}\"", render_with(&decoded, true)), json_chars)
+        }
+        other => {
+            let text = redact(&redacted_json(other, redact));
+            (render(&text), text.chars().count())
+        }
+    }
+}
+
+/// The full redacted input, one escaped line per top-level field with its char count; marks
+/// it shown.
 fn show(u: &Unattended, id: i64, redact: &impl Fn(&str) -> String) -> Result<String, String> {
     let row = u.sink.with(|b| get(b, id))?;
-    let fields = match serde_json::from_str::<serde_json::Value>(&row.input) {
-        Ok(serde_json::Value::Object(map)) => map
-            .iter()
-            .map(|(k, v)| format!("  {}: {}", display(k), display(&redact(&v.to_string()))))
-            .collect(),
-        _ => vec![format!("  {}", display(&redact(&row.input)))],
-    };
+    let (count, fields): (Option<usize>, Vec<String>) =
+        match serde_json::from_str::<serde_json::Value>(&row.input) {
+            Ok(serde_json::Value::Object(map)) => (
+                Some(map.len()),
+                map.iter()
+                    .map(|(k, v)| {
+                        let (text, chars) = render_value(v, redact);
+                        format!("  {}: {text} ({chars} chars)", render(&redact(k)))
+                    })
+                    .collect(),
+            ),
+            _ => {
+                let text = redacted_text(&row.input, redact);
+                (
+                    None,
+                    vec![format!(
+                        "  {} ({} chars)",
+                        render(&text),
+                        text.chars().count()
+                    )],
+                )
+            }
+        };
     u.shown
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(id, input_hash(&row.input));
-    let head = format!("#{id} {} {}", row.status, display(&row.tool));
+    // The lines above come from the parsed value, so two stored texts that parse alike (extra
+    // whitespace, a duplicate key, another number spelling) would print alike. A model-made
+    // row is always canonical; any valid JSON that is not gets its whole stored text as one
+    // escaped `raw:` line (redacted first), so the view is lossless over the stored bytes.
+    // Text that is not JSON is already shown whole above.
+    let reserialised = serde_json::from_str::<serde_json::Value>(&row.input)
+        .ok()
+        .map(|v| v.to_string());
+    let raw = reserialised
+        .filter(|canonical| *canonical != row.input)
+        .map(|_| {
+            let text = redact(&redacted_raw_json(&row.input, redact));
+            format!("  raw: {} ({} chars)", render(&text), text.chars().count())
+        });
+    let n = count.map_or_else(String::new, |n| format!(" ({n} fields)"));
+    let head = format!("#{id} {} {}{n}", row.status, render(&row.tool));
     Ok(std::iter::once(head)
         .chain(fields)
+        .chain(raw)
         .collect::<Vec<_>>()
         .join("\n"))
 }
@@ -331,40 +512,39 @@ fn approve(
         }
     };
     let (to, text) = match outcome {
-        ApprovedOutcome::Refused { policy_id, reason } => (
-            "refused",
-            display(&redact(&format!("{policy_id}: {reason}"))),
-        ),
+        ApprovedOutcome::Refused { policy_id, reason } => {
+            ("refused", redact(&format!("{policy_id}: {reason}")))
+        }
         ApprovedOutcome::Ran { ok, output } => (
             if ok { "executed" } else { "failed" },
-            clip(&redact(&output), OUTCOME_MAX_CHARS)
-                .lines()
-                .map(display)
-                .collect::<Vec<_>>()
-                .join("\n"),
+            clip_marked(&redact(&output), OUTCOME_MAX_CHARS),
         ),
     };
+    // The stored outcome keeps the clipped output byte for byte; the printed copy escapes
+    // control characters visibly (nothing dropped) and is prefixed, so an output line cannot pass for a `[proposals]` line.
+    let printed = printable_output(&text);
     let saved = u.sink.with(|b| {
         b.transition(id, "approved", to, Some(&text))
             .map_err(|e| e.to_string())
     });
     if saved == Ok(true) {
-        return Ok(format!("[proposals] #{id} {to}\n{text}"));
+        return Ok(format!("[proposals] #{id} {to}{printed}"));
     }
     let why = saved
         .err()
         .unwrap_or_else(|| "its status had changed".to_string());
     elog!("[proposals] #{id} {to}, but its status was not saved: {why}");
     Ok(format!(
-        "[proposals] #{id} {to}, but its status was not saved ({why}); close it with /proposals reject {id}\n{text}"
+        "[proposals] #{id} {to}, but its status was not saved ({why}); close it with /proposals reject {id}{printed}"
     ))
 }
 
-/// `open→rejected`, or closes a row stuck in `approved` as `failed`.
+/// `open→rejected`, or closes a row stuck in `approved` as `failed`. The tool may have run
+/// (that is how a row gets stuck), so the label says so.
 fn reject(book: &ProposalBook, id: i64) -> Result<String, String> {
     let move_to = |from, to, note| {
         book.transition(id, from, to, note)
-            .map_err(|e| e.to_string())
+            .map_err(|e| store_err(&format!("move #{id} {from}->{to}"), e))
     };
     if move_to("open", "rejected", None)? {
         return Ok(format!("[proposals] #{id} rejected"));
@@ -372,10 +552,10 @@ fn reject(book: &ProposalBook, id: i64) -> Result<String, String> {
     if move_to(
         "approved",
         "failed",
-        Some("closed by the operator; its result was not saved"),
+        Some("closed by the operator; the tool may have run, and its result was not saved"),
     )? {
         return Ok(format!(
-            "[proposals] #{id} closed as failed (its result was not saved)"
+            "[proposals] #{id} closed as failed (the tool may have run; its result was not saved)"
         ));
     }
     Err(format!("proposal #{id} is {}", get(book, id)?.status))
@@ -383,7 +563,7 @@ fn reject(book: &ProposalBook, id: i64) -> Result<String, String> {
 
 fn get(book: &ProposalBook, id: i64) -> Result<ProposalRow, String> {
     book.get(id)
-        .map_err(|e| format!("proposal #{id} could not be read: {e}"))?
+        .map_err(|e| store_err(&format!("get #{id}"), e))?
         .ok_or_else(|| format!("no proposal #{id} in this session"))
 }
 
@@ -408,25 +588,82 @@ fn input_hash(input: &str) -> u64 {
     h.finish()
 }
 
-/// One terminal-safe line: control characters folded, Unicode format characters (bidi
-/// overrides, zero-width, tag characters) dropped.
-fn display(text: &str) -> String {
-    sanitize_one_line(text)
-        .chars()
-        .filter(|&c| !is_format(c))
-        .collect()
+/// chela#1109: the injective consent-view rendering. Printable ASCII is raw; a backslash is
+/// `\\` (so `\u{..}` text is always a real escape); a space is raw only between two ASCII
+/// graphic characters; every other character, controls and all non-ASCII, is `\u{hex}`.
+/// Nothing is dropped or folded, so two different inputs never print the same (before
+/// redaction: two inputs that differ only in a redacted secret print alike by design).
+fn render(text: &str) -> String {
+    render_with(text, false)
 }
 
+/// [`render`], optionally also escaping `"` (as `\"`) for a quoted string value.
+fn render_with(text: &str, escape_quote: bool) -> String {
+    use std::fmt::Write as _;
+    let chars: Vec<char> = text.chars().collect();
+    let graphic = |at: Option<usize>| {
+        at.and_then(|i| chars.get(i))
+            .is_some_and(char::is_ascii_graphic)
+    };
+    let mut out = String::with_capacity(text.len());
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' if escape_quote => out.push_str("\\\""),
+            ' ' if graphic(i.checked_sub(1)) && graphic(Some(i + 1)) => out.push(' '),
+            c if c.is_ascii_graphic() => out.push(c),
+            c => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+        }
+    }
+    out
+}
+
+/// The printed copy of an executed tool's output (not the consent view): one `  | ` line per
+/// output line. Nothing is dropped: a tab is `\t`, a CR `\r`, a backslash `\\`, any other
+/// control, bidi, zero-width or tag character `\u{hex}`, and a final line feed shows as `\n`
+/// at the end of the last line. Empty output prints no line.
+fn printable_output(text: &str) -> String {
+    use std::fmt::Write as _;
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let ends_with_lf = text.ends_with('\n');
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    for line in body.split('\n') {
+        out.push_str("\n  | ");
+        for c in line.chars() {
+            match c {
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '\\' => out.push_str("\\\\"),
+                c if c.is_control() || is_format(c) => {
+                    let _ = write!(out, "\\u{{{:x}}}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+    }
+    if ends_with_lf {
+        out.push_str("\\n");
+    }
+    out
+}
+
+/// The shared invisible and format predicate (`chela_transport::text`: bidi, zero-width,
+/// invisible operators, soft hyphen, combining grapheme joiner, BOM, tags, ...) plus the
+/// joiners and Arabic number signs that predicate keeps for text rendering.
 fn is_format(c: char) -> bool {
-    matches!(c as u32,
-        0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x180E | 0x200B..=0x200F
-        | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB
-        | 0xE0001 | 0xE0020..=0xE007F)
+    chela_transport::text::is_bidi_or_invisible(c)
+        || matches!(c as u32, 0x600..=0x605 | 0x6DD | 0x200C | 0x200D | 0xE0000)
 }
 
-fn clip(text: &str, max: usize) -> String {
+/// The first `max` chars; a longer text gets `\n[clipped at <max> chars]` after them.
+fn clip_marked(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
-        Some((at, _)) => format!("{}…", &text[..at]),
+        Some((at, _)) => format!("{}\n[clipped at {max} chars]", &text[..at]),
         None => text.to_string(),
     }
 }
@@ -681,7 +918,10 @@ mod tests {
             ok: false,
             output: "exit 1".into(),
         };
-        assert!(command(&format!("approve {id}"), &u, fail, redact).contains("failed"));
+        assert_eq!(
+            command(&format!("approve {id}"), &u, fail, redact),
+            format!("[proposals] #{id} failed\n  | exit 1")
+        );
         assert_eq!(row(&s, id).status, "failed");
         let id = u.sink.record("bash", "{}", "r", "x").unwrap();
         command(&format!("show {id}"), &u, never, redact);
@@ -690,9 +930,9 @@ mod tests {
             reason: "push hunter2 to main".into(),
         };
         let out = command(&format!("approve {id}"), &u, refuse, redact);
-        assert!(
-            out.contains("refused") && out.contains("git-safety: push [REDACTED]"),
-            "{out}"
+        assert_eq!(
+            out,
+            format!("[proposals] #{id} refused\n  | git-safety: push [REDACTED] to main")
         );
         assert_eq!(row(&s, id).status, "refused");
     }
@@ -757,15 +997,30 @@ mod tests {
             out.contains(&format!("close it with /proposals reject {id}")),
             "{out}"
         );
-        assert!(out.ends_with("the output"), "{out}");
+        assert!(out.ends_with("  | the output"), "{out}");
         assert_eq!(row(&s, id).status, "approved");
         rusqlite::Connection::open(&path)
             .unwrap()
             .execute_batch("DROP TRIGGER fault")
             .unwrap();
+        let flagged = command("list", &u, never, redact);
+        assert!(
+            flagged.ends_with(&format!(" (stuck? /proposals reject {id})")),
+            "{flagged}"
+        );
         let closed = command(&format!("reject {id}"), &u, never, redact);
-        assert!(closed.contains("closed as failed"), "{closed}");
-        assert_eq!(row(&s, id).status, "failed");
+        assert_eq!(
+            closed,
+            format!(
+                "[proposals] #{id} closed as failed (the tool may have run; its result was not saved)"
+            )
+        );
+        let closed_row = row(&s, id);
+        assert_eq!(closed_row.status, "failed");
+        assert_eq!(
+            closed_row.outcome.as_deref(),
+            Some("closed by the operator; the tool may have run, and its result was not saved")
+        );
     }
 
     /// Invariant + A2, integration: a wake turn proposes through the real wrapper and
@@ -789,7 +1044,13 @@ mod tests {
         let runs = RefCell::new(0);
         let run = |_: i64, tool: &str, stored: &str| {
             let wake = policy.check("bash", &input, None);
-            assert!(format!("{wake:?}").contains("proposal #2"), "{wake:?}");
+            assert_eq!(
+                wake,
+                chela_policy::PolicyDecision::Deny {
+                    policy_id: "propose".into(),
+                    reason: "proposed, not executed (proposal #2)".into()
+                }
+            );
             let approval =
                 chela_kernel::evaluate_with_approval(policy.as_ref(), tool, stored, None);
             assert!(
@@ -809,10 +1070,15 @@ mod tests {
         assert_eq!(states, vec![(1, "executed"), (2, "open")]);
         let after =
             chela_kernel::evaluate_with_approval(policy.as_ref(), "bash", &input.to_string(), None);
-        assert!(
-            format!("{after:?}").contains("proposal #3"),
-            "the pass is one-shot: {after:?}"
+        assert_eq!(
+            after,
+            chela_policy::Approval::Decided(chela_policy::PolicyDecision::Deny {
+                policy_id: "propose".into(),
+                reason: "no approval pass for this call; it was not recorded".into()
+            }),
+            "the pass is one-shot and the approval path stores nothing"
         );
+        assert_eq!(s.proposal_book().unwrap().list().unwrap().len(), 2);
     }
 
     /// T12f: reject is a CAS too; unknown ids, bad ids and another session's ids change nothing.
@@ -851,7 +1117,7 @@ mod tests {
         assert_eq!(row(&other, other_id).status, "open");
         assert_eq!(
             command("approve x\u{1b}", &u, never, redact),
-            "[proposals] invalid proposal id 'x'"
+            "[proposals] invalid proposal id 'x\\u{1b}'"
         );
         assert!(command("approve 1 2", &u, never, redact).contains("usage"));
         let listed = command("list", &u, never, redact);
@@ -862,7 +1128,7 @@ mod tests {
     /// `list` clips long inputs and says how to see them in full; format characters such
     /// as bidi overrides never reach the terminal.
     #[test]
-    fn list_marks_clipped_rows_and_strips_format_characters() {
+    fn list_marks_clipped_rows_and_escapes_format_characters() {
         let s = store_at(&db("list"), "/tmp/prop-list");
         let u = attached(&s);
         let long = format!("{{\"command\":\"echo {}\u{202e}\"}}", "a".repeat(300));
@@ -878,6 +1144,10 @@ mod tests {
         );
         assert!(!listed.contains(&format!("(clipped: /proposals show {short})")));
         assert!(!listed.contains('\u{202e}') && !listed.contains('\u{2066}'));
+        assert!(
+            listed.contains("ls\\u{2066}\"}"),
+            "the short row shows the escaped character: {listed}"
+        );
         let shown = command(&format!("show {id}"), &u, never, redact);
         assert!(
             shown.contains(&"a".repeat(300)) && !shown.contains('\u{202e}'),
@@ -920,6 +1190,464 @@ mod tests {
             .clock
             .unattended());
         assert!(Unattended::always_unattended().clock.unattended());
+    }
+
+    /// Stores `input` as proposal #1 and returns what `/proposals show 1` prints.
+    fn shown(input: &str) -> String {
+        shown_with(input, redact)
+    }
+
+    fn shown_with(input: &str, redactor: impl Fn(&str) -> String) -> String {
+        let s = store_at(&db("render"), "/tmp/prop-render");
+        let u = attached(&s);
+        u.sink.record("bash", input, "r", "x").unwrap();
+        command("show 1", &u, never, redactor)
+    }
+
+    fn cmd(input: &str) -> String {
+        format!(r#"{{"command":"{input}"}}"#)
+    }
+
+    /// chela#1109 (AC-1109-1): exact consent-view text, literals not computed by `render`.
+    #[test]
+    fn render_exact_lines() {
+        let head = "#1 open bash (1 fields)\n";
+        assert_eq!(
+            shown(&cmd("ls -la")),
+            format!("{head}  command: \"ls -la\" (8 chars)")
+        );
+        assert_eq!(
+            shown(&cmd("ls -la          ")),
+            format!(
+                "{head}  command: \"ls -la{}\" (18 chars)",
+                "\\u{20}".repeat(10)
+            )
+        );
+        assert_eq!(
+            shown(&cmd("ls\u{3164}")),
+            format!("{head}  command: \"ls\\u{{3164}}\" (5 chars)")
+        );
+        for (glyph, escaped) in [
+            ("\u{2800}", "\\u{2800}"),
+            ("\u{3000}", "\\u{3000}"),
+            ("\u{fe0f}", "\\u{fe0f}"),
+            ("\u{0301}", "\\u{301}"),
+            ("\u{200b}", "\\u{200b}"),
+            ("\u{202e}", "\\u{202e}"),
+            ("\u{0085}", "\\u{85}"),
+            ("\u{007f}", "\\u{7f}"),
+        ] {
+            // U+0085 and U+007F are not escaped by JSON, so they reach the renderer as is
+            assert_eq!(
+                shown(&cmd(&format!("ls{glyph}"))),
+                format!("{head}  command: \"ls{escaped}\" (5 chars)"),
+                "{escaped}"
+            );
+        }
+        assert_eq!(shown("plain text"), "#1 open bash\n  plain text (10 chars)");
+        assert_eq!(
+            shown(r#"{"command":""}"#),
+            format!("{head}  command: \"\" (2 chars)")
+        );
+        assert_eq!(
+            shown(r#"{"a":1,"b":[1,"x y"]}"#),
+            "#1 open bash (2 fields)\n  a: 1 (1 chars)\n  b: [1,\"x y\"] (9 chars)"
+        );
+    }
+
+    /// chela#1109 (AC-1109-1): a decoy and each attack print differently, and the attack's
+    /// hidden part is visible as an escape.
+    #[test]
+    fn render_is_injective_over_attack_shapes() {
+        let decoy = shown(&cmd("ls -la"));
+        let attacks = [
+            (
+                cmd("ls -la          "),
+                "\\u{20}\\u{20}\\u{20}\\u{20}\\u{20}\\u{20}\\u{20}\\u{20}\\u{20}\\u{20}\"",
+            ),
+            (cmd("ls -la\u{3164}"), "ls -la\\u{3164}\""),
+            (cmd("ls -la\u{200b}"), "ls -la\\u{200b}\""),
+            (cmd("ls -la\u{0085}"), "ls -la\\u{85}\""),
+        ];
+        for (attack, escape) in attacks {
+            let out = shown(&attack);
+            assert_ne!(out, decoy, "{attack}");
+            assert!(out.contains(escape), "{out}");
+        }
+        let out = shown(r#"{"command":"rm -rf x","zz":"command: \"ls -la\""}"#);
+        assert_ne!(out, decoy);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert_eq!(lines[0], "#1 open bash (2 fields)");
+        assert_eq!(lines[1], "  command: \"rm -rf x\" (10 chars)");
+        assert_eq!(lines[2], "  zz: \"command: \\\"ls -la\\\"\" (21 chars)");
+    }
+
+    #[test]
+    fn render_literal_backslash_differs_from_escape() {
+        let typed = shown(&format!(r#"{{"command":"a{}u{{3164}}"}}"#, r"\\"));
+        let glyph = shown(&cmd("a\u{3164}"));
+        assert_ne!(typed, glyph);
+        assert_eq!(
+            typed,
+            "#1 open bash (1 fields)\n  command: \"a\\\\u{3164}\" (12 chars)"
+        );
+        assert_eq!(
+            glyph,
+            "#1 open bash (1 fields)\n  command: \"a\\u{3164}\" (4 chars)"
+        );
+    }
+
+    /// chela#1109 (AC-1109-2): the redactor sees the decoded value, not its JSON-escaped text.
+    #[test]
+    fn show_redacts_decoded_value_not_json_text() {
+        let redactor = |t: &str| t.replace("p\"w", "[REDACTED]");
+        let input = r#"{"command":"echo p\"w"}"#;
+        assert_eq!(
+            shown_with(input, redactor),
+            "#1 open bash (1 fields)\n  command: \"echo [REDACTED]\" (17 chars)"
+        );
+        let s = store_at(&db("redact-list"), "/tmp/prop-redact-list");
+        let u = attached(&s);
+        u.sink.record("bash", input, "r", "x").unwrap();
+        let listed = command("list", &u, never, redactor);
+        assert!(listed.contains("echo [REDACTED]"), "{listed}");
+        assert!(
+            !listed.contains("p\\\"w") && !listed.contains("p\"w"),
+            "{listed}"
+        );
+    }
+
+    /// chela#1109 (AC-1109-4): a stuck `approved` row is flagged in `list` and on resume.
+    #[test]
+    fn list_flags_a_stuck_approved_row() {
+        let path = db("stuck-list");
+        let s = store_at(&path, "/tmp/prop-stuck-list");
+        let u = attached(&s);
+        let id = u.sink.record("bash", "{}", "r", "x").unwrap();
+        let open = u.sink.record("bash", "{}", "r", "x").unwrap();
+        s.proposal_book()
+            .unwrap()
+            .transition(id, "open", "approved", None)
+            .unwrap();
+        let listed = command("list", &u, never, redact);
+        let lines: Vec<&str> = listed.lines().collect();
+        assert_eq!(lines.len(), 2, "{listed}");
+        assert!(
+            lines[0].starts_with(&format!("#{id} approved "))
+                && lines[0].ends_with(&format!(" {{}} (stuck? /proposals reject {id})")),
+            "{listed}"
+        );
+        assert!(
+            lines[1].starts_with(&format!("#{open} open ")) && lines[1].ends_with(" {}"),
+            "{listed}"
+        );
+    }
+
+    #[test]
+    fn stuck_notice_names_every_approved_row() {
+        let row = |id: i64, status: &str| ProposalRow {
+            id,
+            tool: "bash".into(),
+            input: "{}".into(),
+            reason: String::new(),
+            risk: String::new(),
+            status: status.into(),
+            created_at: String::new(),
+            outcome: None,
+        };
+        let rows = [
+            row(5, "approved"),
+            row(2, "open"),
+            row(3, "approved"),
+            row(4, "executed"),
+        ];
+        assert_eq!(
+            stuck_notice(&rows),
+            Some(
+                "[proactive] proposal #3 is stuck in approved (the tool may have run); close it with /proposals reject 3\n[proactive] proposal #5 is stuck in approved (the tool may have run); close it with /proposals reject 5"
+                    .to_string()
+            )
+        );
+        assert_eq!(stuck_notice(&rows[1..2]), None);
+        assert_eq!(stuck_notice(&[]), None);
+    }
+
+    /// chela#1109 (AC-1109-6): a clipped outcome says so, stored and printed; exactly the
+    /// limit is untouched.
+    #[test]
+    fn approve_marks_a_clipped_outcome() {
+        for (len, clipped) in [(4000usize, false), (4001, true)] {
+            let s = store_at(&db("clip"), "/tmp/prop-clip");
+            let u = attached(&s);
+            let id = u.sink.record("bash", "{}", "r", "x").unwrap();
+            command(&format!("show {id}"), &u, never, redact);
+            let out = "a".repeat(len);
+            let printed = command(&format!("approve {id}"), &u, ran(&out), redact);
+            let stored = row(&s, id).outcome.unwrap();
+            if clipped {
+                assert_eq!(
+                    stored,
+                    format!("{}\n[clipped at 4000 chars]", "a".repeat(4000))
+                );
+                assert!(
+                    printed.ends_with("\n  | [clipped at 4000 chars]"),
+                    "{printed}"
+                );
+            } else {
+                assert_eq!(stored, out);
+                assert!(printed.ends_with(&format!("  | {out}")), "{printed}");
+                assert!(!printed.contains("clipped"));
+            }
+        }
+    }
+
+    /// chela#1109 (AC-1109-7): output lines are prefixed so none can pass for a status line.
+    #[test]
+    fn approve_prefixes_output_lines() {
+        let s = store_at(&db("prefix"), "/tmp/prop-prefix");
+        let u = attached(&s);
+        let id = u.sink.record("bash", "{}", "r", "x").unwrap();
+        command(&format!("show {id}"), &u, never, redact);
+        let printed = command(
+            &format!("approve {id}"),
+            &u,
+            ran("a\n[proposals] #9 executed\nb"),
+            redact,
+        );
+        assert_eq!(
+            printed,
+            "[proposals] #1 executed\n  | a\n  | [proposals] #9 executed\n  | b"
+        );
+        assert_eq!(
+            row(&s, id).outcome.as_deref(),
+            Some("a\n[proposals] #9 executed\nb")
+        );
+    }
+
+    #[test]
+    fn record_failure_line_names_tool_rule_and_hash() {
+        let input = r#"{"command":"ls"}"#;
+        assert_eq!(
+            record_failure_line("ba\u{3164}sh", "tier.bash", input, "disk full"),
+            format!(
+                "[proactive] proposal not stored (tool=ba\\u{{3164}}sh, rule=tier.bash, input_hash={:016x}): disk full",
+                input_hash(input)
+            )
+        );
+    }
+
+    #[test]
+    fn store_error_line_names_the_operation() {
+        assert_eq!(
+            store_error_line("list", "boom"),
+            "[proposals] list failed: boom"
+        );
+        assert_eq!(
+            store_error_line("get #7", "boom"),
+            "[proposals] get #7 failed: boom"
+        );
+        assert_eq!(
+            store_error_line("move #7 open->rejected", "boom"),
+            "[proposals] move #7 open->rejected failed: boom"
+        );
+    }
+
+    /// Leading, interior, trailing and lone spaces, newline, ESC and tab, and a hostile key.
+    #[test]
+    fn render_escapes_spaces_controls_and_hostile_keys() {
+        let head = "#1 open bash (1 fields)\n";
+        for (input, shown_text, chars) in [
+            (" ls", "\\u{20}ls", 5),
+            ("a  b", "a\\u{20}\\u{20}b", 6),
+            ("ls ", "ls\\u{20}", 5),
+            (" ", "\\u{20}", 3),
+        ] {
+            assert_eq!(
+                shown(&cmd(input)),
+                format!("{head}  command: \"{shown_text}\" ({chars} chars)")
+            );
+        }
+        assert_eq!(
+            shown(r#"{"command":"ls\nrm"}"#),
+            format!("{head}  command: \"ls\\u{{a}}rm\" (8 chars)")
+        );
+        assert_eq!(
+            shown(r#"{"command":"a\u001bb\tc"}"#),
+            format!("{head}  command: \"a\\u{{1b}}b\\u{{9}}c\" (13 chars)")
+        );
+        assert_eq!(
+            shown(r#"{"a\n  command: \"ls -la\"":1}"#),
+            format!("{head}  a\\u{{a}}\\u{{20}}\\u{{20}}command: \"ls -la\": 1 (1 chars)")
+        );
+    }
+
+    /// Keys, arrays and nested objects are redacted decoded too, in `show` and in `list`.
+    #[test]
+    fn nested_and_key_redaction_matches_decoded_secrets() {
+        let redactor = |t: &str| t.replace("p\"w", "[REDACTED]");
+        let input = r#"{"args":["p\"w"],"p\"w":{"k":"p\"w"}}"#;
+        assert_eq!(
+            shown_with(input, redactor),
+            "#1 open bash (2 fields)\n  args: [\"[REDACTED]\"] (14 chars)\n  [REDACTED]: {\"k\":\"[REDACTED]\"} (18 chars)"
+        );
+        let s = store_at(&db("redact-nested"), "/tmp/prop-redact-nested");
+        let u = attached(&s);
+        u.sink.record("bash", input, "r", "x").unwrap();
+        let listed = command("list", &u, never, redactor);
+        assert!(
+            !listed.contains("p\\\"w") && !listed.contains("p\"w"),
+            "{listed}"
+        );
+        assert!(listed.contains("[REDACTED]"), "{listed}");
+    }
+
+    /// A store error is logged and printed under the operation that failed.
+    #[test]
+    fn a_failing_store_names_the_operation() {
+        let path = db("op-fault");
+        let s = store_at(&path, "/tmp/prop-op-fault");
+        let u = attached(&s);
+        let id = u.sink.record("bash", "{}", "r", "x").unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fault BEFORE UPDATE ON proposals
+                 BEGIN SELECT RAISE(ABORT, 'injected fault'); END;",
+            )
+            .unwrap();
+        let out = command(&format!("reject {id}"), &u, never, redact);
+        assert!(
+            out.starts_with(&format!("[proposals] move #{id} open->rejected failed: ")),
+            "{out}"
+        );
+        assert!(out.contains("injected fault"), "{out}");
+        assert_eq!(row(&s, id).status, "open");
+    }
+
+    /// Two stored texts that parse alike but differ in bytes do not share a view: the whole
+    /// stored text follows as an escaped `raw:` line.
+    #[test]
+    fn show_distinguishes_stored_texts_that_parse_alike() {
+        assert_eq!(
+            shown(r#"{"command":"x"}"#),
+            "#1 open bash (1 fields)\n  command: \"x\" (3 chars)"
+        );
+        assert_eq!(
+            shown(r#"{ "command": "x" }"#),
+            "#1 open bash (1 fields)\n  command: \"x\" (3 chars)\n  raw: { \"command\": \"x\" } (18 chars)"
+        );
+        // duplicate keys: the parsed view keeps the last, the raw line keeps both members
+        assert_eq!(
+            shown(r#"{"a":1,"a":2}"#),
+            "#1 open bash (1 fields)\n  a: 2 (1 chars)\n  raw: {\"a\":1,\"a\":2} (13 chars)"
+        );
+        assert_eq!(
+            shown(r#"{"a":2}"#),
+            "#1 open bash (1 fields)\n  a: 2 (1 chars)"
+        );
+        // arrays and scalars that differ only in whitespace
+        let views: Vec<String> = ["[1]", "[ 1]", "[1 ]", "[ 1 ]", "1", " 1"]
+            .iter()
+            .map(|t| shown(t))
+            .collect();
+        assert_eq!(views[0], "#1 open bash\n  [1] (3 chars)");
+        assert_eq!(
+            views[1],
+            "#1 open bash\n  [1] (3 chars)\n  raw: [ 1] (4 chars)"
+        );
+        assert_eq!(
+            views[2],
+            "#1 open bash\n  [1] (3 chars)\n  raw: [1 ] (4 chars)"
+        );
+        assert_eq!(
+            views[3],
+            "#1 open bash\n  [1] (3 chars)\n  raw: [ 1 ] (5 chars)"
+        );
+        assert_eq!(views[4], "#1 open bash\n  1 (1 chars)");
+        assert_eq!(
+            views[5],
+            "#1 open bash\n  1 (1 chars)\n  raw: \\u{20}1 (2 chars)"
+        );
+        for i in 0..views.len() {
+            for j in i + 1..views.len() {
+                assert_ne!(views[i], views[j], "{i} vs {j}");
+            }
+        }
+    }
+
+    /// The raw line is redacted too: a secret with a quote, written as a JSON escape, is masked.
+    #[test]
+    fn raw_line_redacts_decoded_string_tokens() {
+        let redactor = |t: &str| t.replace("p\"w", "[REDACTED]");
+        assert_eq!(
+            shown_with(r#"{ "command": "echo p\"w" }"#, redactor),
+            "#1 open bash (1 fields)\n  command: \"echo [REDACTED]\" (17 chars)\n  raw: { \"command\": \"echo [REDACTED]\" } (32 chars)"
+        );
+    }
+
+    /// Redacted keys that collide are all still shown, including inside a nested object.
+    #[test]
+    fn redacted_nested_keys_keep_every_member() {
+        let redactor = |t: &str| t.replace("p\"w", "[REDACTED]");
+        let input = r#"{"args":{"[REDACTED]":2,"p\"w":1}}"#;
+        assert_eq!(
+            shown_with(input, redactor),
+            "#1 open bash (1 fields)\n  args: {\"[REDACTED]\":2,\"[REDACTED]\":1} (31 chars)"
+        );
+        let s = store_at(&db("redact-dup"), "/tmp/prop-redact-dup");
+        let u = attached(&s);
+        u.sink.record("bash", input, "r", "x").unwrap();
+        let listed = command("list", &u, never, redactor);
+        assert!(
+            listed.contains(r#"{"args":{"[REDACTED]":2,"[REDACTED]":1}}"#),
+            "{listed}"
+        );
+    }
+
+    /// Clipping keeps the retained bytes (LF, TAB) exactly in the store, and the printed copy
+    /// shows them as escapes instead of dropping them.
+    #[test]
+    fn clip_keeps_retained_bytes_at_the_boundary() {
+        let a = "a".repeat(3999);
+        let cases = [
+            (
+                format!("{a}\n"),
+                format!("{a}\n"),
+                format!("[proposals] #1 executed\n  | {a}\\n"),
+            ),
+            (
+                format!("{a}\tb"),
+                format!("{a}\t\n[clipped at 4000 chars]"),
+                format!("[proposals] #1 executed\n  | {a}\\t\n  | [clipped at 4000 chars]"),
+            ),
+        ];
+        for (out, stored_want, printed_want) in cases {
+            let s = store_at(&db("clip-bytes"), "/tmp/prop-clip-bytes");
+            let u = attached(&s);
+            let id = u.sink.record("bash", "{}", "r", "x").unwrap();
+            command(&format!("show {id}"), &u, never, redact);
+            let printed = command(&format!("approve {id}"), &u, ran(&out), redact);
+            assert_eq!(row(&s, id).outcome.unwrap(), stored_want);
+            assert_eq!(printed, printed_want);
+        }
+    }
+
+    /// The printed output never carries a raw control sequence, and nothing is dropped.
+    #[test]
+    fn printed_output_escapes_controls_without_dropping() {
+        assert_eq!(printable_output(""), "");
+        assert_eq!(
+            printable_output("a\tb\r\x1b[31m\\ \u{202e}\u{200d}\nz\n"),
+            "\n  | a\\tb\\r\\u{1b}[31m\\\\ \\u{202e}\\u{200d}\n  | z\\n"
+        );
+        assert_eq!(printable_output("\n"), "\n  | \\n");
+        assert_eq!(printable_output("a\u{34f}b"), "\n  | a\\u{34f}b");
+        assert_eq!(
+            printable_output("a\u{2064}b\u{e0041}"),
+            "\n  | a\\u{2064}b\\u{e0041}"
+        );
+        assert_eq!(printable_output("ไทย"), "\n  | ไทย");
     }
 
     #[test]

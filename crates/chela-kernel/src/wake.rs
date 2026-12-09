@@ -83,13 +83,16 @@ pub fn parse_goal_state(text: &str) -> Option<GoalState> {
     }
 }
 
-/// One line: control, bidi, zero-width and line/paragraph separator characters become
-/// spaces, trimmed, cut to [`WHY_MAX`]; `None` if empty.
+/// One line: control, bidi, zero-width, soft-hyphen, annotation, tag and line/paragraph
+/// separator characters become spaces, trimmed, cut to [`WHY_MAX`]; `None` if empty.
 #[must_use]
 pub fn clean_why(why: &str) -> Option<String> {
     let hidden = |c: char| {
         c.is_control()
             || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+            // chela#1095: also the Arabic letter mark, soft hyphen, Mongolian vowel separator,
+            // interlinear annotation marks and the tag block.
+            || matches!(c, '\u{061C}' | '\u{00AD}' | '\u{180E}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}')
     };
     let line: String = why
         .chars()
@@ -367,6 +370,37 @@ mod tests {
         ] {
             assert_eq!(parse_goal_state(bad), None, "{bad:?}");
         }
+    }
+
+    /// chela#1095 (AC-1095-6): format and tag characters are hidden, so a stored `blocked:` why
+    /// cannot carry them; neighbours of the ranges are kept.
+    #[test]
+    fn clean_why_hides_format_and_tag_characters() {
+        for c in [
+            '\u{061C}',
+            '\u{00AD}',
+            '\u{180E}',
+            '\u{FFF9}',
+            '\u{FFFA}',
+            '\u{FFFB}',
+            '\u{E0000}',
+            '\u{E0041}',
+            '\u{E007F}',
+        ] {
+            assert_eq!(
+                clean_why(&format!("a{c}b")),
+                Some("a b".to_string()),
+                "{c:?}"
+            );
+        }
+        for c in ['\u{E0080}', '\u{FFF8}'] {
+            assert_eq!(
+                clean_why(&format!("a{c}b")),
+                Some(format!("a{c}b")),
+                "{c:?}"
+            );
+        }
+        assert_eq!(parse_goal_state("blocked: a\u{ad}b"), None);
     }
 
     /// chela#999 PR-4 (G5): one line, trimmed, at most 200 characters, never empty.

@@ -58,15 +58,19 @@ pub const PROPOSE_POLICY_ID: &str = "propose";
 
 /// Wraps the complete chain (hooks included, so a hook deny creates no proposal).
 /// Attended, both methods forward unchanged. Unattended, both evaluate the inner
-/// `check_with_approval`: an `Ask` is stored through the sink and denied, and a
-/// decided result is returned as it is. The one exception is a matching [`ApprovalPass`]
-/// on the approval path, which is evaluated as attended once.
+/// `check_with_approval`: on the model path (`check`) an `Ask` is stored through the sink
+/// and denied; on the approval path it is denied without a row (chela#1109). A decided
+/// result is returned as it is. The one exception is a matching [`ApprovalPass`] on the
+/// approval path, which is evaluated as attended once.
 pub struct ProposePolicy {
     inner: Box<dyn PolicyEngine>,
     attendance: Arc<dyn Attendance>,
     sink: Arc<dyn ProposalSink>,
     pass: Arc<ApprovalPass>,
 }
+
+/// chela#1109: the reason an approval-path call without a matching pass is denied.
+const NO_PASS_REASON: &str = "no approval pass for this call; it was not recorded";
 
 impl ProposePolicy {
     #[must_use]
@@ -132,7 +136,17 @@ impl PolicyEngine for ProposePolicy {
         ctx: Option<&PolicyContext>,
     ) -> Approval {
         if self.attendance.unattended() && !self.pass.take(tool_name, &input.to_string()) {
-            Approval::Decided(self.propose(tool_name, input, ctx))
+            // chela#1109 M7: this is the operator's approval path, not the model's. A call
+            // that would need approval and has no matching pass is denied without a new
+            // open row (the model path, `check`, is the one that proposes); every decided
+            // result (allow, forbidden, git safety) stays the inner engine's.
+            match self.inner.check_with_approval(tool_name, input, ctx) {
+                Approval::Ask { .. } => Approval::Decided(PolicyDecision::Deny {
+                    policy_id: PROPOSE_POLICY_ID.to_string(),
+                    reason: NO_PASS_REASON.to_string(),
+                }),
+                decided => decided,
+            }
         } else {
             self.inner.check_with_approval(tool_name, input, ctx)
         }
@@ -204,6 +218,13 @@ mod tests {
         sink.rows.lock().unwrap().len()
     }
 
+    fn no_pass() -> PolicyDecision {
+        PolicyDecision::Deny {
+            policy_id: "propose".into(),
+            reason: "no approval pass for this call; it was not recorded".into(),
+        }
+    }
+
     fn proposed(id: i64) -> PolicyDecision {
         PolicyDecision::Deny {
             policy_id: "propose".into(),
@@ -246,8 +267,8 @@ mod tests {
     fn unattended_never_asks() {
         let (policy, _, sink) = wrapped(true, false);
         let got = policy.check_with_approval("bash", &json!({"command": "ls"}), None);
-        assert_eq!(got, Approval::Decided(proposed(1)));
-        assert_eq!(rows(&sink), 1);
+        assert_eq!(got, Approval::Decided(no_pass()));
+        assert_eq!(rows(&sink), 0);
     }
 
     /// T12c: a failed store write denies (fail closed) and names the error.
@@ -260,9 +281,10 @@ mod tests {
         };
         let input = json!({"command": "ls"});
         assert_eq!(policy.check("bash", &input, None), expect);
+        // the approval path no longer stores, so a failing sink is not reached
         assert_eq!(
             policy.check_with_approval("bash", &input, None),
-            Approval::Decided(expect)
+            Approval::Decided(no_pass())
         );
     }
 
@@ -354,7 +376,7 @@ mod tests {
         );
         assert_eq!(
             policy.check_with_approval("bash", &other, None),
-            Approval::Decided(proposed(2))
+            Approval::Decided(no_pass())
         );
         assert_eq!(
             policy.check_with_approval("sh", &stored, None),
@@ -365,17 +387,59 @@ mod tests {
             policy.check_with_approval("bash", &stored, None),
             Approval::Ask { .. }
         ));
-        assert_eq!(rows(&sink), 2, "the approved call stores nothing");
+        assert_eq!(
+            rows(&sink),
+            1,
+            "only the wake turn stored; the approval path never does"
+        );
         assert_eq!(
             policy.check_with_approval("bash", &stored, None),
-            Approval::Decided(proposed(3)),
+            Approval::Decided(no_pass()),
             "one shot"
         );
         pass.grant(8, "bash", &stored.to_string());
         pass.clear();
         assert_eq!(
             policy.check_with_approval("bash", &stored, None),
-            Approval::Decided(proposed(4))
+            Approval::Decided(no_pass())
         );
+        assert_eq!(rows(&sink), 1);
+    }
+
+    /// chela#1109 M7 (AC-1109-5): a pass for input A does not make input B record a row.
+    #[test]
+    fn approval_path_pass_mismatch_records_nothing() {
+        let flag = Arc::new(Flag(AtomicBool::new(true)));
+        let sink = Arc::new(Sink::default());
+        let pass = Arc::new(ApprovalPass::default());
+        let policy = ProposePolicy::new(chain(), flag, sink.clone(), pass.clone());
+        let a = json!({"command": "ls"});
+        let b = json!({"command": "ls -la"});
+        pass.grant(7, "bash", &a.to_string());
+        assert_eq!(
+            policy.check_with_approval("bash", &b, None),
+            Approval::Decided(no_pass())
+        );
+        assert_eq!(rows(&sink), 0);
+    }
+
+    #[test]
+    fn approval_path_without_pass_records_nothing() {
+        let (policy, _, sink) = wrapped(true, false);
+        assert_eq!(
+            policy.check_with_approval("bash", &json!({"command": "ls"}), None),
+            Approval::Decided(no_pass())
+        );
+        assert_eq!(rows(&sink), 0);
+    }
+
+    #[test]
+    fn model_path_still_records_one_row() {
+        let (policy, _, sink) = wrapped(true, false);
+        assert_eq!(
+            policy.check("bash", &json!({"command": "ls"}), None),
+            proposed(1)
+        );
+        assert_eq!(rows(&sink), 1);
     }
 }

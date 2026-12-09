@@ -40,13 +40,60 @@ pub const EMPTY_TREE_SHA256: &str =
 /// Walk up to the dir holding `.git` (git's own discovery); `None` outside a repository.
 #[must_use]
 pub fn repo_top_level(cwd: &Path) -> Option<PathBuf> {
-    let mut dir = std::fs::canonicalize(cwd).ok()?;
-    while !dir.join(".git").exists() {
+    try_repo_top_level(cwd).ok().flatten()
+}
+
+/// chela#1095: [`repo_top_level`] that reports a working directory it cannot resolve (removed,
+/// symlink loop, EACCES on a `.git` probe) as `Err` instead of reading it as "not a repo".
+/// `Ok(None)` only when the walk reached the filesystem root without a `.git`.
+fn try_repo_top_level(cwd: &Path) -> Result<Option<PathBuf>, String> {
+    let unresolved = |e: std::io::Error| {
+        format!(
+            "cannot resolve the working directory {}: {e}",
+            cwd.display()
+        )
+    };
+    let mut dir = std::fs::canonicalize(cwd).map_err(unresolved)?;
+    while !dir.join(".git").try_exists().map_err(unresolved)? {
         if !dir.pop() {
-            return None;
+            return Ok(None);
         }
     }
-    Some(dir)
+    Ok(Some(dir))
+}
+
+/// Format and invisible characters that must not ride in a one-line tail: soft hyphen, Arabic
+/// marks, Mongolian vowel separator, zero-width and bidi characters (ZWNJ and ZWJ too),
+/// invisible operators, BOM, annotation marks and every tag character.
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c as u32,
+            0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x180E | 0x200B..=0x200F
+            | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0xE0000..=0xE007F)
+}
+
+/// chela#1095: the stderr of a failed git call as one sanitised line, cut to 200 chars (`…`
+/// only when cut); empty when git printed nothing.
+fn git_error_tail(stderr: &[u8]) -> String {
+    let line: String = chela_transport::text::sanitize_one_line(&String::from_utf8_lossy(stderr))
+        .chars()
+        .filter(|&c| !is_hidden(c))
+        .collect();
+    let line = line.trim();
+    match line.char_indices().nth(200) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_string(),
+    }
+}
+
+/// `: <tail>` suffix for a failure message; nothing when `stderr` is empty.
+fn error_suffix(stderr: &[u8]) -> String {
+    let tail = git_error_tail(stderr);
+    if tail.is_empty() {
+        tail
+    } else {
+        format!(": {tail}")
+    }
 }
 
 fn git_version() -> Option<(u32, u32)> {
@@ -176,9 +223,9 @@ fn is_object_id(text: &str) -> bool {
 
 /// chela#999 PR-4: `HEAD` of the repository holding `cwd`. `Ok(None)` outside a repo or on
 /// git < 2.40 (expected: no base); `Err` when git ran and failed (no commit yet, spawn error,
-/// odd output) — the caller logs it.
+/// odd output) or the working directory cannot be resolved — the caller logs it.
 pub fn head_commit(cwd: &Path) -> Result<Option<String>, String> {
-    let Some(top) = repo_top_level(cwd).filter(|_| attr_source_supported()) else {
+    let Some(top) = try_repo_top_level(cwd)?.filter(|_| attr_source_supported()) else {
         return Ok(None);
     };
     let out = hardened_git(&top)
@@ -188,7 +235,11 @@ pub fn head_commit(cwd: &Path) -> Result<Option<String>, String> {
         .map_err(|e| format!("git rev-parse HEAD: {e}"))?;
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || !is_object_id(&sha) {
-        return Err(format!("git rev-parse HEAD failed ({})", out.status));
+        return Err(format!(
+            "git rev-parse HEAD failed ({}){}",
+            out.status,
+            error_suffix(&out.stderr)
+        ));
     }
     Ok(Some(sha))
 }
@@ -201,7 +252,7 @@ pub fn diff_lines_since(cwd: &Path, base: &str) -> Result<Option<(u64, usize)>, 
     if !is_object_id(base) {
         return Err("the stored base commit is not an object id".to_string());
     }
-    let Some(top) = repo_top_level(cwd).filter(|_| attr_source_supported()) else {
+    let Some(top) = try_repo_top_level(cwd)?.filter(|_| attr_source_supported()) else {
         return Ok(None);
     };
     let out = hardened_git_diff(&top)
@@ -210,7 +261,11 @@ pub fn diff_lines_since(cwd: &Path, base: &str) -> Result<Option<(u64, usize)>, 
         .output()
         .map_err(|e| format!("git diff --numstat: {e}"))?;
     if !out.status.success() {
-        return Err(format!("git diff --numstat {base} failed ({})", out.status));
+        return Err(format!(
+            "git diff --numstat {base} failed ({}){}",
+            out.status,
+            error_suffix(&out.stderr)
+        ));
     }
     Ok(Some(sum_numstat(&String::from_utf8_lossy(&out.stdout))))
 }
@@ -238,8 +293,9 @@ fn sum_numstat(text: &str) -> (u64, usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        attr_source_supported, diff_lines_since, hardened_git, hardened_git_diff,
-        hardened_git_unprobed, head_commit, parse_git_version, repo_top_level, sum_numstat,
+        attr_source_supported, diff_lines_since, error_suffix, git_error_tail, hardened_git,
+        hardened_git_diff, hardened_git_unprobed, head_commit, parse_git_version, repo_top_level,
+        sum_numstat, try_repo_top_level,
     };
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -346,6 +402,122 @@ mod tests {
             "base gone"
         );
         assert!(!repo.path().join("x").exists(), "no option injection");
+    }
+
+    /// chela#1095 (AC-1095-2): a working directory that does not resolve is an `Err`, not
+    /// "not a repo" — for both entry points, with no git 2.40 skip.
+    #[test]
+    fn head_commit_gone_cwd_is_err() {
+        let repo = Repo::new("gone-cwd");
+        let gone = repo.path().join("removed");
+        std::fs::create_dir(&gone).expect("mkdir");
+        std::fs::remove_dir(&gone).expect("rmdir");
+        let want = format!("cannot resolve the working directory {}:", gone.display());
+        let err = head_commit(&gone).expect_err("gone cwd");
+        assert!(err.starts_with(&want), "{err}");
+        let err = diff_lines_since(&gone, &"a".repeat(40)).expect_err("gone cwd");
+        assert!(err.starts_with(&want), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn head_commit_symlink_loop_is_err() {
+        let repo = Repo::new("loop-cwd");
+        let looped = repo.path().join("l");
+        std::os::unix::fs::symlink("l", &looped).expect("symlink");
+        let want = format!("cannot resolve the working directory {}:", looped.display());
+        let err = head_commit(&looped).expect_err("symlink loop");
+        assert!(err.starts_with(&want), "{err}");
+        let err = diff_lines_since(&looped, &"a".repeat(40)).expect_err("symlink loop");
+        assert!(err.starts_with(&want), "{err}");
+    }
+
+    #[test]
+    fn try_repo_top_level_ok_none_without_git() {
+        assert_eq!(try_repo_top_level(Path::new("/")), Ok(None));
+    }
+
+    #[test]
+    fn try_repo_top_level_finds_git() {
+        let repo = Repo::new("top-level");
+        let sub = repo.path().join("sub");
+        std::fs::create_dir(&sub).expect("mkdir");
+        let top = std::fs::canonicalize(repo.path()).expect("canonical");
+        assert_eq!(try_repo_top_level(&sub), Ok(Some(top)));
+    }
+
+    #[test]
+    fn git_error_tail_one_line() {
+        assert_eq!(git_error_tail(b"fatal: bad\nobject\n"), "fatal: bad object");
+    }
+
+    #[test]
+    fn git_error_tail_bounds() {
+        let cut = git_error_tail("x".repeat(300).as_bytes());
+        assert_eq!(cut, format!("{}…", "x".repeat(200)));
+        assert_eq!(git_error_tail("x".repeat(200).as_bytes()), "x".repeat(200));
+    }
+
+    #[test]
+    fn git_error_tail_drops_hidden() {
+        assert_eq!(git_error_tail("a\u{202e}b".as_bytes()), "ab");
+    }
+
+    #[test]
+    fn git_error_tail_drops_joiners_and_tags() {
+        assert_eq!(git_error_tail("a\u{200d}b".as_bytes()), "ab", "ZWJ");
+        assert_eq!(git_error_tail("a\u{200c}b".as_bytes()), "ab", "ZWNJ");
+        assert_eq!(
+            git_error_tail("a\u{e0041}b".as_bytes()),
+            "ab",
+            "tag character"
+        );
+        assert_eq!(
+            git_error_tail("\u{1F3F4}\u{e0067}\u{e0062}\u{e007f}".as_bytes()),
+            "\u{1F3F4}",
+            "subdivision-flag tags"
+        );
+    }
+
+    #[test]
+    fn git_error_tail_empty() {
+        assert_eq!(git_error_tail(b""), "");
+        assert_eq!(error_suffix(b""), "");
+        assert_eq!(error_suffix(b"boom\n"), ": boom");
+    }
+
+    #[test]
+    fn head_commit_without_a_commit_includes_stderr() {
+        if !attr_source_supported() {
+            eprintln!("skipped: git < 2.40");
+            return;
+        }
+        let repo = Repo::new("head-stderr");
+        repo.git(&["update-ref", "-d", "HEAD"]);
+        let err = head_commit(repo.path()).expect_err("no commit");
+        assert!(err.starts_with("git rev-parse HEAD failed ("), "{err}");
+        let (_, tail) = err
+            .split_once("): ")
+            .expect("stderr suffix after the status");
+        assert!(!tail.is_empty(), "{err}");
+    }
+
+    /// chela#1095 (AC-1095-5): git's own complaint rides along on the error. Git's wording
+    /// varies by version, so only the shape is pinned.
+    #[test]
+    fn diff_lines_since_with_a_gone_base_includes_stderr() {
+        if !attr_source_supported() {
+            eprintln!("skipped: git < 2.40");
+            return;
+        }
+        let repo = Repo::new("gone-base");
+        let err = diff_lines_since(repo.path(), &"0".repeat(40)).expect_err("base gone");
+        let prefix = format!("git diff --numstat {} failed (", "0".repeat(40));
+        assert!(err.starts_with(&prefix), "{err}");
+        let (_, tail) = err
+            .split_once("): ")
+            .expect("stderr suffix after the status");
+        assert!(!tail.is_empty(), "{err}");
     }
 
     /// Amendment R1-fix: one malformed numstat line is skipped; the others still count.

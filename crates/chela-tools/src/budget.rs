@@ -484,7 +484,12 @@ impl ProactiveBudget {
         );
         let tokens = l.max_tokens.map_or_else(
             || "tokens no cap".to_string(),
-            |m| format!("tokens {}/{m}", s.tokens),
+            |m| {
+                format!(
+                    "tokens {}/{m} (input+output, cached input not counted)",
+                    s.tokens
+                )
+            },
         );
         let head = reason.map_or_else(
             || "budget:".to_string(),
@@ -701,6 +706,20 @@ mod tests {
         assert!(b.status().contains("forks 0/20"));
         b.add_cost(None, Some(0));
         assert!(b.status().ends_with("spend is understated"));
+    }
+
+    /// chela#1059 (AC-1059-1): the token count states what it counts.
+    #[test]
+    fn status_labels_the_token_count() {
+        let b = ProactiveBudget::new(Limits {
+            max_wakes: 2,
+            max_tokens: Some(100),
+            ..Limits::default()
+        });
+        assert_eq!(
+            b.status(),
+            "budget: wakes 0/2 · spawns 0/20 · forks 0/20 · usd 0.00 · tokens 0/100 (input+output, cached input not counted)"
+        );
     }
 
     #[test]

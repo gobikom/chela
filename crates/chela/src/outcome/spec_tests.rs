@@ -112,7 +112,9 @@ fn spec_step(mut s: State, op: Op) -> (State, Reply) {
             let winner = [8, 9, 6]
                 .into_iter()
                 .find_map(|code| events.iter().find(|t| t.0 & 15 == code).copied());
-            return spec_step(s, Observe(winner.unwrap()));
+            // no cancellation member: the implementation gives every member priority 0 and the
+            // first one wins (chela#1168, outcome.rs T1e)
+            return spec_step(s, Observe(winner.unwrap_or(events[0])));
         }
         (Observe(t), OPEN, false) => {
             s.phase = LATCHED;
@@ -186,10 +188,15 @@ fn rows_match_spec_over_reachable_space() {
     const SINGLETONS: [[T; 1]; 3] = batches();
     const PAIRS: [[T; 2]; 9] = batches();
     const TRIPLES: [[T; 3]; 27] = batches();
+    const QUADS: [[T; 4]; 81] = batches();
+    const QUINTS: [[T; 5]; 243] = batches();
     ops.push(ObserveMany(&[]));
     ops.extend(SINGLETONS.iter().map(|batch| ObserveMany(batch)));
     ops.extend(PAIRS.iter().map(|batch| ObserveMany(batch)));
     ops.extend(TRIPLES.iter().map(|batch| ObserveMany(batch)));
+    // chela#1168: accepted batches longer than the checkpoint's 1 to 2 events
+    ops.extend(QUADS.iter().map(|batch| ObserveMany(batch)));
+    ops.extend(QUINTS.iter().map(|batch| ObserveMany(batch)));
     let seed = Outcome::default().word();
     assert_eq!(seed, 0, "default must be the literal Open word");
     let mut visited = HashSet::from([seed]);
@@ -233,6 +240,69 @@ fn rows_match_spec_over_reachable_space() {
         visited.len(),
         ops.len()
     );
+}
+
+/// chela#1168 (AC-1168-2): a batch with members outside STOP, WALL and BUDGET latches by the
+/// spec "STOP, then WALL, then BUDGET; with none of those, the first member".
+#[test]
+fn non_cancellation_batches_match_spec() {
+    let cases: [(&[T], T); 6] = [
+        (&[DELIVERY_FAILED], DELIVERY_FAILED),
+        (&[WRITE_FAILED, DELIVERY_FAILED], WRITE_FAILED),
+        (&[DELIVERY_FAILED, STOP], STOP),
+        (&[STOP, WRITE_FAILED], STOP),
+        (&[T::TASK_FAILED, WALL, BUDGET], WALL),
+        (&[BUDGET, DELIVERY_FAILED, STOP, WALL], STOP),
+    ];
+    for (batch, winner) in cases {
+        let op = Op::ObserveMany(batch);
+        let (expected_state, expected_reply) = spec_step(State::decode(0), op);
+        let outcome = Outcome::default();
+        let reply = outcome.apply(op);
+        assert_eq!(
+            (outcome.word(), reply),
+            (expected_state.encode(), expected_reply),
+            "{batch:?}"
+        );
+        assert_eq!(reply, Reply::Ok, "{batch:?}");
+        assert_eq!(outcome.latched(), Some(winner), "{batch:?}");
+        assert_eq!(
+            outcome.word(),
+            LATCHED | (u64::from(winner.0) << 3),
+            "{batch:?}: latched, no owner, no pending"
+        );
+    }
+}
+
+/// chela#1168 (AC-1168-3): DONE inside a longer batch breaks the contract wherever it sits.
+#[cfg(debug_assertions)]
+#[test]
+fn observe_many_with_done_at_any_position_violates_contract() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    static BATCHES: [[T; 4]; 4] = [
+        [DONE, WALL, BUDGET, STOP],
+        [STOP, DONE, BUDGET, STOP],
+        [STOP, WALL, DONE, STOP],
+        [STOP, WALL, BUDGET, DONE],
+    ];
+    let mut panics = 0;
+    for (position, batch) in BATCHES.iter().enumerate() {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _ = Outcome::default().apply(Op::ObserveMany(batch));
+        }));
+        let payload = result.expect_err("DONE in a batch must panic in a debug build");
+        let text = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(ToString::to_string))
+            .unwrap_or_default();
+        assert!(
+            text.contains("DONE is only an Admit candidate"),
+            "position {position}: {text}"
+        );
+        panics += 1;
+    }
+    assert_eq!(panics, 4);
 }
 
 #[test]

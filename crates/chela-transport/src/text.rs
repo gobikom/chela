@@ -363,7 +363,12 @@ impl TextRenderer {
         // incremental AC progress the user expects to see.
         let batch_exempt = matches!(
             name,
-            "set_task_goal" | "update_task_ac" | "task_phase" | "get_goal" | "set_goal"
+            "set_task_goal"
+                | "update_task_ac"
+                | "task_phase"
+                | "get_goal"
+                | "set_goal"
+                | "goal_status"
         );
         if !batch_exempt {
             if self.batch_run_name.as_deref() == Some(name) {
@@ -1841,7 +1846,7 @@ fn emoji_tag_len(rest: &[char]) -> Option<usize> {
 /// characters — plus the combining grapheme joiner (U+034F), minus ZWNJ/ZWJ. The Arabic
 /// number signs (U+0600-0605, U+06DD) are Cf but visible and meaningful (they enclose the
 /// digits after them), so they stay (chela#1075, N8).
-fn is_bidi_or_invisible(c: char) -> bool {
+pub fn is_bidi_or_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
@@ -3491,6 +3496,19 @@ second line",
             !renderer.batch_suppressing,
             "task-state tools never enter batch mode"
         );
+    }
+
+    /// chela#1095 (AC-1095-7): each `goal_status` answer is a state transition too.
+    #[test]
+    fn goal_status_exempt_from_batching() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.render_turn_start(1);
+        for _ in 0..8 {
+            renderer.render_tool_call("goal_status", r#"{"status":"continue"}"#);
+            renderer.render_tool_result("ok", false, Duration::from_millis(10));
+        }
+        assert_eq!(renderer.tool_count, 8, "every call counted");
+        assert!(!renderer.batch_suppressing, "goal_status never batches");
     }
 
     #[test]

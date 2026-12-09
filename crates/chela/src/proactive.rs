@@ -5,6 +5,7 @@
 //! (Invariant PROACTIVE-BOUNDED), and (chela#999 PR-4) only while the session goal
 //! is active (Invariant GOAL-GATED-WAKE). Without the flag nothing here runs.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -574,38 +575,89 @@ pub(crate) fn held_changed(reason: Option<&str>, reported: &mut Option<String>) 
 }
 
 /// Amendment R1-fix: an error off the gate path is logged once per change of text at its
-/// call site, then degrades only the optional extra (base commit, diff note).
-fn goal_note(problem: Option<String>) {
-    static LAST: Mutex<Option<String>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    if *last != problem {
-        if let Some(message) = &problem {
-            elog!("chela: [proactive] {message}");
+/// call site, then degrades only the optional extra (base commit, diff note). chela#1095:
+/// "its call site" is the `site` key, and a success at that site (`None`) re-arms it.
+fn note_line(
+    last: &mut BTreeMap<&'static str, String>,
+    site: &'static str,
+    problem: Option<String>,
+) -> Option<String> {
+    let Some(message) = problem else {
+        last.remove(site);
+        return None;
+    };
+    if last.get(site) == Some(&message) {
+        return None;
+    }
+    let line = format!("chela: [proactive] {message}");
+    last.insert(site, message);
+    Some(line)
+}
+
+fn goal_note(site: &'static str, problem: Option<String>) {
+    static NOTES: Mutex<BTreeMap<&'static str, String>> = Mutex::new(BTreeMap::new());
+    let mut notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(line) = note_line(&mut notes, site, problem) {
+        elog!("{line}");
+    }
+}
+
+/// chela#1095: the note for a `diff_lines_since` result at `goal_done`; `None` when it is clean.
+fn diff_note(result: &Result<Option<(u64, usize)>, String>) -> Option<String> {
+    match result {
+        Ok(Some((_, 0))) => None,
+        Ok(Some((_, skipped))) => {
+            Some(format!("goal_done diff: {skipped} numstat line(s) skipped"))
         }
-        *last = problem;
+        Ok(None) => Some(
+            "goal_done diff unknown: not a git repository here, or git is older than 2.40"
+                .to_string(),
+        ),
+        Err(e) => Some(format!("goal_done diff unknown: {e}")),
+    }
+}
+
+/// chela#1095: the log line for a wake turn that ended with the goal blocked, naming the
+/// real reason (`no goal_status answer`, `wake turn failed`, `goal_status not saved`).
+fn block_line(state: Option<&GoalState>) -> Option<String> {
+    match state {
+        Some(GoalState::Blocked(why)) => Some(format!(
+            "chela: [proactive] wake turn blocked the goal: {why}"
+        )),
+        _ => None,
     }
 }
 
 /// HEAD of the session cwd for the goal base; a git failure is logged, then `None`.
 pub(crate) fn head_for_goal(cwd: Option<&Path>) -> Option<String> {
     match chela_context::head_commit(cwd?) {
-        Ok(head) => head,
+        Ok(head) => {
+            goal_note("head", None);
+            head
+        }
         Err(e) => {
-            goal_note(Some(format!("goal base commit unknown: {e}")));
+            goal_note("head", Some(format!("goal base commit unknown: {e}")));
             None
         }
     }
 }
 
-fn load_goal_row<C, T>(runtime: &ConversationRuntime<C, T>, doing: &str) -> Option<GoalRow>
+fn load_goal_row<C, T>(
+    runtime: &ConversationRuntime<C, T>,
+    site: &'static str,
+    doing: &str,
+) -> Option<GoalRow>
 where
     C: chela_kernel::ApiClient,
     T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
 {
     match runtime.session_store()?.load_goal() {
-        Ok(row) => row,
+        Ok(row) => {
+            goal_note(site, None);
+            row
+        }
         Err(e) => {
-            goal_note(Some(format!("{doing}: goal not readable: {e}")));
+            goal_note(site, Some(format!("{doing}: goal not readable: {e}")));
             None
         }
     }
@@ -618,11 +670,12 @@ where
     T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
 {
     let Some(head) = head else { return };
-    let unset = load_goal_row(runtime, "goal base commit not saved")
+    let unset = load_goal_row(runtime, "load-base", "goal base commit not saved")
         .is_some_and(|row| row.base_commit.is_none() && row.status == "active");
     if unset {
-        if let Err(e) = runtime.sync_goal_base(head) {
-            goal_note(Some(format!("goal base commit not saved: {e}")));
+        match runtime.sync_goal_base(head) {
+            Ok(_) => goal_note("base", None),
+            Err(e) => goal_note("base", Some(format!("goal base commit not saved: {e}"))),
         }
     }
 }
@@ -657,40 +710,32 @@ where
     C: chela_kernel::ApiClient,
     T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
 {
-    match runtime.end_wake_check(failed) {
-        Ok(true) => elog!(
-            "chela: [proactive] wake turn {}: goal blocked",
-            if failed {
-                "failed"
-            } else {
-                "gave no goal_status answer"
-            }
-        ),
-        Ok(false) => {}
-        Err(e) => elog!("chela: [proactive] goal blocked in memory only: {e}"),
+    let ended = runtime.end_wake_check(failed);
+    if matches!(ended, Ok(true) | Err(_)) {
+        if let Some(line) = block_line(runtime.goal_state()) {
+            elog!("{line}");
+        }
+    }
+    if let Err(e) = ended {
+        elog!("chela: [proactive] goal blocked in memory only: {e}");
     }
     sync_goal_base(runtime, head_before);
     if was_done || runtime.goal_state() != Some(&GoalState::Done) {
         return None;
     }
-    let base = load_goal_row(runtime, "goal_done diff unknown").and_then(|row| row.base_commit);
+    let base = load_goal_row(runtime, "load-diff", "goal_done diff unknown")
+        .and_then(|row| row.base_commit);
     let diff = match (base, cwd) {
-        (Some(base), Some(cwd)) => match chela_context::diff_lines_since(cwd, &base) {
-            Ok(Some((lines, skipped))) => {
-                if skipped > 0 {
-                    goal_note(Some(format!(
-                        "goal_done diff: {skipped} numstat line(s) skipped"
-                    )));
-                }
-                Some(lines)
-            }
-            Ok(None) => None,
-            Err(e) => {
-                goal_note(Some(format!("goal_done diff unknown: {e}")));
-                None
-            }
-        },
-        _ => None,
+        (Some(base), Some(cwd)) => {
+            let result = chela_context::diff_lines_since(cwd, &base);
+            goal_note("diff", diff_note(&result));
+            result.ok().flatten().map(|(lines, _)| lines)
+        }
+        _ => {
+            // no base or no cwd: nothing was attempted, so a note from an earlier goal re-arms
+            goal_note("diff", None);
+            None
+        }
     };
     Some(Event::GoalDone { diff_lines: diff })
 }
@@ -1872,6 +1917,169 @@ mod tests {
             after_turn(&mut rt, None, was_done, false, Some(&repo)),
             Some(Event::GoalDone { diff_lines: None })
         );
+    }
+
+    /// chela#1095 (AC-1095-1): a note re-arms after a success at its own site; sites are
+    /// independent.
+    #[test]
+    fn note_line_rearms_after_success_per_site() {
+        let mut map = BTreeMap::new();
+        let x = || Some("x".to_string());
+        let got = [
+            note_line(&mut map, "head", x()),
+            note_line(&mut map, "head", x()),
+            note_line(&mut map, "head", None),
+            note_line(&mut map, "head", x()),
+            note_line(&mut map, "base", x()),
+        ];
+        let line = || Some("chela: [proactive] x".to_string());
+        assert_eq!(got, [line(), None, None, line(), line()]);
+    }
+
+    /// chela#1095 (AC-1095-3): the exact text of every `goal_done` diff note.
+    #[test]
+    fn diff_note_texts() {
+        assert_eq!(diff_note(&Ok(Some((5, 0)))), None);
+        assert_eq!(
+            diff_note(&Ok(Some((5, 2)))),
+            Some("goal_done diff: 2 numstat line(s) skipped".to_string())
+        );
+        assert_eq!(
+            diff_note(&Ok(None)),
+            Some(
+                "goal_done diff unknown: not a git repository here, or git is older than 2.40"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            diff_note(&Err("boom".to_string())),
+            Some("goal_done diff unknown: boom".to_string())
+        );
+    }
+
+    /// chela#1095 (AC-1095-4): a `goal_status` answer that cannot be written blocks the goal
+    /// under its own label, not as "no goal_status answer".
+    #[test]
+    fn goal_status_write_failure_blocks_with_its_own_label() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut rt = goal_runtime(dir.path());
+        rusqlite::Connection::open(dir.path().join("sessions.db"))
+            .expect("db")
+            .execute_batch(
+                "CREATE TRIGGER f BEFORE UPDATE ON goals
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .expect("trigger");
+        assert!(!before_turn(&mut rt, true));
+        let (msg, err) = rt.handle_goal_tool("goal_status", r#"{"status":"done"}"#);
+        assert!(err && msg.contains("injected"), "{msg}");
+        assert_eq!(after_turn(&mut rt, None, false, false, None), None);
+        assert_eq!(
+            rt.goal_state(),
+            Some(&GoalState::Blocked("goal_status not saved".to_string()))
+        );
+        assert_eq!(
+            goal_gate(rt.session_store(), rt.goal_state(), true),
+            Err("goal is blocked: goal_status not saved".to_string())
+        );
+        assert_eq!(
+            block_line(rt.goal_state()),
+            Some(
+                "chela: [proactive] wake turn blocked the goal: goal_status not saved".to_string()
+            )
+        );
+    }
+
+    fn fail_goal_writes(dir: &Path) {
+        rusqlite::Connection::open(dir.join("sessions.db"))
+            .expect("db")
+            .execute_batch(
+                "CREATE TRIGGER f BEFORE UPDATE ON goals
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .expect("trigger");
+    }
+
+    #[test]
+    fn block_line_names_only_blocked_goals() {
+        assert_eq!(block_line(None), None);
+        assert_eq!(block_line(Some(&GoalState::Active)), None);
+        assert_eq!(block_line(Some(&GoalState::Done)), None);
+        assert_eq!(
+            block_line(Some(&GoalState::Blocked("x".to_string()))),
+            Some("chela: [proactive] wake turn blocked the goal: x".to_string())
+        );
+    }
+
+    /// The unsaved-answer label wins over "the turn also failed".
+    #[test]
+    fn goal_status_write_failure_label_wins_over_a_failed_turn() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut rt = goal_runtime(dir.path());
+        fail_goal_writes(dir.path());
+        assert!(!before_turn(&mut rt, true));
+        let (_, err) = rt.handle_goal_tool("goal_status", r#"{"status":"done"}"#);
+        assert!(err);
+        assert_eq!(after_turn(&mut rt, None, false, true, None), None);
+        assert_eq!(
+            rt.goal_state(),
+            Some(&GoalState::Blocked("goal_status not saved".to_string()))
+        );
+    }
+
+    /// A failed write in one wake turn does not mislabel a later turn that gave no answer.
+    #[test]
+    fn goal_write_failure_flag_resets_with_the_next_wake_turn() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut rt = goal_runtime(dir.path());
+        fail_goal_writes(dir.path());
+        assert!(!before_turn(&mut rt, true));
+        let (_, err) = rt.handle_goal_tool("goal_status", r#"{"status":"done"}"#);
+        assert!(err);
+        rusqlite::Connection::open(dir.path().join("sessions.db"))
+            .expect("db")
+            .execute_batch("DROP TRIGGER f")
+            .expect("drop");
+        assert!(!before_turn(&mut rt, true), "a fresh check opens");
+        assert_eq!(after_turn(&mut rt, None, false, false, None), None);
+        assert_eq!(
+            rt.goal_state(),
+            Some(&GoalState::Blocked("no goal_status answer".to_string()))
+        );
+    }
+
+    /// A successful `continue` earlier in the turn must not hide a later `done` that was not saved.
+    #[test]
+    fn a_continue_answer_does_not_mask_an_unsaved_done() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut rt = goal_runtime(dir.path());
+        assert!(!before_turn(&mut rt, true));
+        let (msg, err) = rt.handle_goal_tool("goal_status", r#"{"status":"continue"}"#);
+        assert!(!err, "{msg}");
+        fail_goal_writes(dir.path());
+        let (msg, err) = rt.handle_goal_tool("goal_status", r#"{"status":"done"}"#);
+        assert!(err && msg.contains("injected"), "{msg}");
+        assert_eq!(after_turn(&mut rt, None, false, false, None), None);
+        assert_eq!(
+            rt.goal_state(),
+            Some(&GoalState::Blocked("goal_status not saved".to_string()))
+        );
+        assert_eq!(
+            goal_gate(rt.session_store(), rt.goal_state(), true),
+            Err("goal is blocked: goal_status not saved".to_string())
+        );
+    }
+
+    /// A `continue` alone still ends the check cleanly: the goal stays active.
+    #[test]
+    fn a_continue_answer_alone_leaves_the_goal_active() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut rt = goal_runtime(dir.path());
+        assert!(!before_turn(&mut rt, true));
+        let (_, err) = rt.handle_goal_tool("goal_status", r#"{"status":"continue"}"#);
+        assert!(!err);
+        assert_eq!(after_turn(&mut rt, None, false, false, None), None);
+        assert_eq!(rt.goal_state(), Some(&GoalState::Active));
     }
 
     /// G7 (amendment R1-fix): a wake turn opens the check; a failed wake turn blocks as failed.
