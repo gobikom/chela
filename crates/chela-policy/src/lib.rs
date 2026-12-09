@@ -24,7 +24,7 @@ pub mod process_registry {
     //! and `chela-rpc` spawn children too and cannot depend on `chela-providers`.
     //! `chela_providers::process_group` re-exports it and adds the interrupt teardown.
 
-    use std::io;
+    use std::io::{self, Write as _};
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -50,7 +50,7 @@ pub mod process_registry {
         LIVE.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// True once [`kill_all`] has run: the process is exiting and spawns must be refused.
+    /// True once [`kill_all`] or [`terminate_all`] has run: the process is exiting and spawns must be refused.
     /// A pre-spawn check of this is an optimisation; [`TrackedGroup::new`] closes the race.
     #[must_use]
     pub fn shutting_down() -> bool {
@@ -90,7 +90,7 @@ pub mod process_registry {
         io::Error::other("refused: chela is shutting down, no new process group may start")
     }
 
-    /// Test support: a test that called [`kill_all`] clears the flag again, so later spawns
+    /// Test support: a test that called [`kill_all`] or [`terminate_all`] clears the flag again, so later spawns
     /// in the same test binary are not refused. Never called by production code, and not
     /// compiled into it: only this crate's tests or a dependent's `test-support` dev-feature
     /// (chela#1126).
@@ -123,8 +123,8 @@ pub mod process_registry {
         /// Registers the group `leader_pid` leads.
         ///
         /// # Errors
-        /// Shutdown has begun ([`kill_all`] ran): the group is NOT registered, it is
-        /// SIGKILLed here — the signal the sweep it raced would have sent — and the caller
+        /// Shutdown has begun ([`kill_all`] or [`terminate_all`] ran): the group is NOT
+        /// registered, it is SIGKILLed here, and the caller
         /// must reap the leader and report a refused spawn.
         pub fn new(leader_pid: u32) -> io::Result<Self> {
             Self::register(leader_pid).map_err(|(error, _killed)| error)
@@ -162,15 +162,14 @@ pub mod process_registry {
             let mut registry = live();
             if registry.shutting_down {
                 let killed = crate::windows_job::kill_pid(leader_pid);
-                let error = if killed {
-                    shutdown_refusal()
-                } else {
-                    io::Error::other(format!(
-                        "{}; TerminateProcess of the refused child failed, it may still exist",
+                let error = match &killed {
+                    Ok(()) => shutdown_refusal(),
+                    Err(why) => io::Error::other(format!(
+                        "{}; {why}, the refused child may still exist",
                         shutdown_refusal()
-                    ))
+                    )),
                 };
-                return Err((error, killed));
+                return Err((error, killed.is_ok()));
             }
             match crate::windows_job::confine(leader_pid) {
                 Ok(job) => {
@@ -230,12 +229,13 @@ pub mod process_registry {
     /// `None` when the SIGKILL landed or the group was already gone (ESRCH); otherwise the
     /// reason the group may still be running.
     #[cfg(unix)]
-    fn kill_failure(delivered: bool, errno: i32) -> Option<String> {
+    #[must_use]
+    pub fn kill_failure(delivered: bool, errno: i32) -> Option<String> {
         if delivered || errno == libc::ESRCH {
             return None;
         }
         Some(format!(
-            "SIGKILL of the refused group failed (errno {errno}); it may still be running"
+            "SIGKILL of the group failed (errno {errno}); it may still be running"
         ))
     }
 
@@ -329,8 +329,18 @@ pub mod process_registry {
 
     /// SIGKILL every live tracked group — the last act before the process exits, so no
     /// tree outlives it. Marks the shutdown in the same critical section: every later
-    /// registration is refused (chela#1010).
+    /// registration is refused (chela#1010). Failures are written after the registry lock
+    /// is released, and a failed write never panics.
     pub fn kill_all() {
+        let mut stderr = io::stderr();
+        for failure in kill_all_failures() {
+            let _ = writeln!(stderr, "[chela] exit sweep, {failure}");
+        }
+    }
+
+    /// [`kill_all`]'s sweep; returns its failure lines and prints nothing.
+    fn kill_all_failures() -> Vec<String> {
+        let mut failures = Vec::new();
         let mut registry = live();
         registry.shutting_down = true;
         // Other non-unix OSes: `register` never tracks a group, so there is nothing to sweep.
@@ -339,15 +349,161 @@ pub mod process_registry {
         #[cfg(windows)]
         for (pgid, job) in &registry.jobs {
             if !crate::windows_job::terminate_job(*job) {
-                eprintln!("[chela] exit sweep, job {pgid}: TerminateJobObject failed");
+                failures.push(format!("job {pgid}: TerminateJobObject failed"));
             }
         }
         #[cfg(unix)]
         for pgid in &registry.groups {
             if let Some(why) = kill_failure(signal(*pgid, libc::SIGKILL), last_errno()) {
-                eprintln!("[chela] exit sweep, group {pgid}: {why}");
+                failures.push(format!("group {pgid}: {why}"));
             }
         }
+        failures
+    }
+
+    /// What a TERM→KILL sweep did (chela#1156).
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub struct Sweep {
+        pub termed: Vec<i32>,
+        pub killed: Vec<i32>,
+        pub failures: Vec<String>,
+    }
+
+    /// SIGTERM each group in `pgids`, wait up to `grace` for them to go, then SIGKILL every
+    /// group still there (chela#1156). The ops are injected so the decision is testable:
+    /// `send` returns the errno of an undelivered signal, `gone` says whether a group has no
+    /// member left, `clock`/`pause` drive the bounded wait. ESRCH counts as gone, never as a
+    /// failure; any other errno is reported, and a failed SIGTERM still gets the SIGKILL.
+    /// A pgid of 1 or less is never signalled (`kill(-1)` / `kill(0)`), in every build.
+    #[cfg(unix)]
+    pub fn term_then_kill(
+        pgids: &[i32],
+        grace: Duration,
+        send: &mut dyn FnMut(i32, libc::c_int) -> Result<(), i32>,
+        gone: &mut dyn FnMut(i32) -> bool,
+        clock: &mut dyn FnMut() -> Instant,
+        pause: &mut dyn FnMut(),
+    ) -> Sweep {
+        let mut sweep = Sweep::default();
+        let mut live = Vec::new();
+        for &pgid in pgids {
+            if pgid <= 1 {
+                sweep
+                    .failures
+                    .push(format!("group {pgid}: not signalled (not a child group)"));
+                continue;
+            }
+            match send(pgid, libc::SIGTERM) {
+                Ok(()) => {
+                    sweep.termed.push(pgid);
+                    live.push(pgid);
+                }
+                Err(libc::ESRCH) => {}
+                Err(errno) => {
+                    sweep
+                        .failures
+                        .push(format!("group {pgid}: SIGTERM failed (errno {errno})"));
+                    live.push(pgid);
+                }
+            }
+        }
+        let deadline = clock() + grace;
+        loop {
+            live.retain(|pgid| !gone(*pgid));
+            if live.is_empty() || clock() >= deadline {
+                break;
+            }
+            pause();
+        }
+        for pgid in live {
+            match send(pgid, libc::SIGKILL) {
+                Ok(()) => sweep.killed.push(pgid),
+                Err(errno) => {
+                    if let Some(why) = kill_failure(false, errno) {
+                        sweep.failures.push(format!("group {pgid}: {why}"));
+                    }
+                }
+            }
+        }
+        sweep
+    }
+
+    /// The forced-exit sweep (chela#1156): marks the shutdown (later registrations are
+    /// refused, as with [`kill_all`]), then SIGTERM → wait up to `grace` → SIGKILL every
+    /// tracked group. Never holds the registry lock across the wait. Off unix: [`kill_all`].
+    /// Call only as the last act before exit: it reaps exited group leaders. Returns the
+    /// failures and prints nothing: at a forced exit stderr may be closed or full, so the
+    /// caller decides how to report them without blocking or panicking.
+    #[must_use]
+    pub fn terminate_all(grace: Duration) -> Vec<String> {
+        #[cfg(unix)]
+        {
+            let pgids = {
+                let mut registry = live();
+                registry.shutting_down = true;
+                registry.groups.clone()
+            };
+            let sweep = term_then_kill(
+                &pgids,
+                grace,
+                &mut |pgid, sig| {
+                    if signal(pgid, sig) {
+                        Ok(())
+                    } else {
+                        Err(last_errno())
+                    }
+                },
+                &mut |pgid| {
+                    reap_leader_nohang(pgid);
+                    !signal(pgid, 0)
+                },
+                &mut Instant::now,
+                &mut || std::thread::sleep(Duration::from_millis(20)),
+            );
+            sweep.failures
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = grace;
+            kill_all_failures()
+        }
+    }
+
+    /// Reaps the group leader `pgid` if it has exited (a zombie leader keeps `kill(-pgid, 0)`
+    /// succeeding). Only for the forced-exit sweep: it can steal a wait status from the
+    /// thread that owns the child, harmless only because `_exit` follows.
+    #[cfg(unix)]
+    fn reap_leader_nohang(pgid: i32) {
+        let mut status = 0;
+        // SAFETY: non-blocking waitpid on a child pid; the result is deliberately ignored.
+        unsafe {
+            libc::waitpid(pgid, &mut status, libc::WNOHANG);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    type SeamHook = Box<dyn Fn(&'static str) + Send>;
+    #[cfg(any(test, feature = "test-support"))]
+    static SEAM: Mutex<Option<SeamHook>> = Mutex::new(None);
+
+    /// Test support: installs (or clears) the hook [`seam`] runs. A hook must not call
+    /// [`seam`] itself (it would deadlock); it may call [`kill_all`].
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_seam_for_tests(hook: Option<SeamHook>) {
+        *SEAM.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    /// A named point on a spawn path (chela#1212), so a test can act exactly there; does
+    /// nothing in a production build.
+    #[inline]
+    pub fn seam(point: &'static str) {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(hook) = SEAM.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            hook(point);
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = point;
     }
 
     // chela#1178 T4: these tests spawn `sleep` in process groups and use libc.
@@ -390,10 +546,364 @@ pub mod process_registry {
         /// chela#1062: only a SIGKILL that failed for a reason other than "gone" is reported.
         #[test]
         fn kill_failure_reports_everything_but_delivery_and_esrch() {
-            assert!(kill_failure(true, 0).is_none());
-            assert!(kill_failure(false, libc::ESRCH).is_none());
-            let why = kill_failure(false, libc::EPERM).expect("EPERM is a failure");
-            assert!(why.contains(&libc::EPERM.to_string()), "{why}");
+            assert_eq!(kill_failure(true, 0), None);
+            assert_eq!(kill_failure(false, libc::ESRCH), None);
+            assert_eq!(
+                kill_failure(false, libc::EPERM),
+                Some(format!(
+                    "SIGKILL of the group failed (errno {}); it may still be running",
+                    libc::EPERM
+                ))
+            );
+        }
+
+        /// Fake ops for `term_then_kill` (chela#1156): a clock advanced 100 ms per pause, the
+        /// signals sent, and which groups count as gone.
+        struct Fake {
+            calls: Vec<(i32, i32)>,
+            now: Instant,
+            pauses: u32,
+        }
+
+        impl Fake {
+            fn new() -> Self {
+                Self {
+                    calls: Vec::new(),
+                    now: Instant::now(),
+                    pauses: 0,
+                }
+            }
+        }
+
+        /// Runs `term_then_kill` on `pgids` with fakes: `reply(pgid, sig)` is what the send
+        /// returns, `gone(pgid, calls)` whether the group is gone after those calls.
+        fn sweep_with(
+            pgids: &[i32],
+            grace: Duration,
+            reply: impl Fn(i32, i32) -> Result<(), i32>,
+            gone: impl Fn(i32, &[(i32, i32)]) -> bool,
+        ) -> (Sweep, Fake) {
+            let fake = std::cell::RefCell::new(Fake::new());
+            let sweep = term_then_kill(
+                pgids,
+                grace,
+                &mut |p, s| {
+                    fake.borrow_mut().calls.push((p, s));
+                    reply(p, s)
+                },
+                &mut |p| gone(p, &fake.borrow().calls),
+                &mut || fake.borrow().now,
+                &mut || {
+                    let mut f = fake.borrow_mut();
+                    f.now += Duration::from_millis(100);
+                    f.pauses += 1;
+                },
+            );
+            (sweep, fake.into_inner())
+        }
+
+        /// B10: a group that ignores SIGTERM gets SIGKILL after the grace; one that left does not.
+        #[test]
+        fn term_then_kill_kills_a_survivor() {
+            let (sweep, fake) = sweep_with(
+                &[10, 20],
+                Duration::from_millis(300),
+                |_, _| Ok(()),
+                |p, calls| p == 10 && calls.contains(&(10, libc::SIGTERM)),
+            );
+            assert_eq!(
+                fake.calls,
+                [
+                    (10, libc::SIGTERM),
+                    (20, libc::SIGTERM),
+                    (20, libc::SIGKILL)
+                ]
+            );
+            assert_eq!(
+                sweep,
+                Sweep {
+                    termed: vec![10, 20],
+                    killed: vec![20],
+                    failures: vec![]
+                }
+            );
+            assert_eq!(fake.pauses, 3);
+        }
+
+        /// B12: every group exits on SIGTERM, so no SIGKILL is sent.
+        #[test]
+        fn term_then_kill_no_kill_when_all_exit() {
+            let (sweep, fake) = sweep_with(
+                &[10, 20],
+                Duration::from_millis(300),
+                |_, _| Ok(()),
+                |_, _| true,
+            );
+            assert_eq!(fake.calls, [(10, libc::SIGTERM), (20, libc::SIGTERM)]);
+            assert_eq!(
+                sweep,
+                Sweep {
+                    termed: vec![10, 20],
+                    killed: vec![],
+                    failures: vec![]
+                }
+            );
+            assert_eq!(fake.pauses, 0);
+        }
+
+        /// B13: a SIGTERM that fails (EPERM) is reported, and SIGKILL is still tried.
+        #[test]
+        fn term_then_kill_reports_term_failure() {
+            let (sweep, fake) = sweep_with(
+                &[10],
+                Duration::from_millis(300),
+                |_, s| {
+                    if s == libc::SIGTERM {
+                        Err(libc::EPERM)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, _| false,
+            );
+            assert_eq!(fake.calls, [(10, libc::SIGTERM), (10, libc::SIGKILL)]);
+            assert_eq!(
+                sweep,
+                Sweep {
+                    termed: vec![],
+                    killed: vec![10],
+                    failures: vec![format!("group 10: SIGTERM failed (errno {})", libc::EPERM)]
+                }
+            );
+        }
+
+        /// A failed SIGKILL reuses `kill_failure`'s text.
+        #[test]
+        fn term_then_kill_reports_kill_failure() {
+            let (sweep, _) = sweep_with(
+                &[10],
+                Duration::ZERO,
+                |_, s| {
+                    if s == libc::SIGKILL {
+                        Err(libc::EPERM)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, _| false,
+            );
+            assert_eq!(
+                sweep,
+                Sweep {
+                    termed: vec![10],
+                    killed: vec![],
+                    failures: vec![format!(
+                        "group 10: SIGKILL of the group failed (errno {}); it may still be running",
+                        libc::EPERM
+                    )]
+                }
+            );
+        }
+
+        /// B14: SIGTERM ESRCH means the group is already gone: no failure, no SIGKILL.
+        #[test]
+        fn term_then_kill_esrch_is_gone() {
+            let (sweep, fake) = sweep_with(
+                &[10],
+                Duration::from_millis(300),
+                |_, _| Err(libc::ESRCH),
+                |_, _| false,
+            );
+            assert_eq!(fake.calls, [(10, libc::SIGTERM)]);
+            assert_eq!(sweep, Sweep::default());
+        }
+
+        /// A zero grace sends SIGKILL without pausing.
+        #[test]
+        fn term_then_kill_zero_grace_kills_at_once() {
+            let (sweep, fake) = sweep_with(&[10], Duration::ZERO, |_, _| Ok(()), |_, _| false);
+            assert_eq!(fake.pauses, 0);
+            assert_eq!(fake.calls, [(10, libc::SIGTERM), (10, libc::SIGKILL)]);
+            assert_eq!(sweep.killed, vec![10]);
+        }
+
+        /// A pgid of 1 or less is never signalled, in release builds too.
+        #[test]
+        fn term_then_kill_never_signals_pgid_one_or_less() {
+            let (sweep, fake) =
+                sweep_with(&[0, 1, -5, 10], Duration::ZERO, |_, _| Ok(()), |_, _| false);
+            assert_eq!(fake.calls, [(10, libc::SIGTERM), (10, libc::SIGKILL)]);
+            assert_eq!(
+                sweep.failures,
+                [
+                    "group 0: not signalled (not a child group)",
+                    "group 1: not signalled (not a child group)",
+                    "group -5: not signalled (not a child group)",
+                ]
+            );
+            assert_eq!(sweep.killed, vec![10]);
+        }
+
+        /// A fresh ready-file path under the temp dir (no file yet).
+        fn ready_path() -> std::path::PathBuf {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::env::temp_dir().join(format!("chela-policy-ready-{}-{n}", std::process::id()))
+        }
+
+        /// Spawns `sh -c <script>` in its own group, and waits (bounded) until `ready` holds
+        /// a pid the script wrote.
+        // The child is returned to the caller, which reaps it; the lint cannot see that.
+        #[allow(clippy::zombie_processes)]
+        fn spawn_ready(script: &str, ready: &std::path::Path) -> (std::process::Child, i32) {
+            use std::os::unix::process::CommandExt as _;
+            let mut child = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .env("READY", ready)
+                .process_group(0)
+                .spawn()
+                .expect("spawn");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(pid) = std::fs::read_to_string(ready)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                {
+                    return (child, pid);
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the script never became ready");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// `kill(pid, 0)` under a bound: the errno once `pid` no longer exists.
+        fn pid_gone_errno(pid: i32, bound: Duration) -> Option<i32> {
+            let start = Instant::now();
+            loop {
+                // SAFETY: probe only (signal 0), on a pid this test created.
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    return Some(last_errno());
+                }
+                if start.elapsed() >= bound {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Reaps `child` within `bound` (polling, never blocking past it).
+        fn reap_within(
+            child: &mut std::process::Child,
+            bound: Duration,
+        ) -> std::process::ExitStatus {
+            let start = Instant::now();
+            loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    return status;
+                }
+                assert!(start.elapsed() < bound, "the leader was not reaped");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// B10/B11 (chela#1156): a TERM-ignoring tree, grandchild included, is SIGKILLed.
+        #[test]
+        fn terminate_all_kills_a_term_ignoring_tree() {
+            let _serial = serial();
+            let _reset = ShutdownReset;
+            let ready = ready_path();
+            let (mut child, grandchild) = spawn_ready(
+                r#"trap "" TERM; sleep 30 & echo $! > "$READY.tmp"; mv "$READY.tmp" "$READY"; wait"#,
+                &ready,
+            );
+            let pgid = child.id() as i32;
+            let group = TrackedGroup::new(child.id()).expect("registered");
+            let _failures = terminate_all(Duration::from_millis(300));
+            assert!(shutting_down());
+            // The leader is this test's child: reap it, as the process exit that follows the
+            // real sweep would (Linux counts a zombie leader in kill(-pgid, 0)). Its status is
+            // SIGKILL, or 0 when macOS kills `sleep` first and `wait` returns before sh's own
+            // SIGKILL lands; either way the tree, which would otherwise run 30 s, is gone.
+            reap_within(&mut child, Duration::from_secs(5));
+            assert!(
+                group_gone_within(pgid, Duration::from_secs(5)),
+                "group {pgid} survived"
+            );
+            assert_eq!(
+                pid_gone_errno(grandchild, Duration::from_secs(5)),
+                Some(libc::ESRCH)
+            );
+            drop(group);
+            let _ = std::fs::remove_file(ready);
+        }
+
+        /// B12 (chela#1156): a tree that exits on SIGTERM ends well inside the grace.
+        #[test]
+        fn terminate_all_lets_a_term_respecting_tree_exit() {
+            let _serial = serial();
+            let _reset = ShutdownReset;
+            let ready = ready_path();
+            let (mut child, _) = spawn_ready(
+                r#"echo $$ > "$READY.tmp"; mv "$READY.tmp" "$READY"; exec sleep 30"#,
+                &ready,
+            );
+            let pgid = child.id() as i32;
+            let group = TrackedGroup::new(child.id()).expect("registered");
+            let start = Instant::now();
+            let _failures = terminate_all(Duration::from_secs(5));
+            let elapsed = start.elapsed();
+            assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+            assert!(shutting_down());
+            assert!(
+                group_gone_within(pgid, Duration::from_secs(5)),
+                "group {pgid} survived"
+            );
+            drop(group);
+            let _ = child.wait();
+            let _ = std::fs::remove_file(ready);
+        }
+
+        /// B17: a registration after the sweep began is refused and that group is killed.
+        #[test]
+        fn terminate_all_refuses_later_registration() {
+            use std::os::unix::process::CommandExt as _;
+            let _serial = serial();
+            let _reset = ShutdownReset;
+            let _failures = terminate_all(Duration::from_millis(10));
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .expect("spawn");
+            let pgid = child.id() as i32;
+            assert!(TrackedGroup::new(child.id()).is_err());
+            assert!(!is_tracked_for_tests(pgid));
+            let status = child.wait().expect("reap");
+            assert_eq!(
+                std::os::unix::process::ExitStatusExt::signal(&status),
+                Some(libc::SIGKILL)
+            );
+        }
+
+        /// chela#1212: an installed seam hook sees each point; cleared, nothing runs.
+        #[test]
+        fn seam_runs_the_installed_hook_only() {
+            let _serial = serial();
+            let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let log = std::sync::Arc::clone(&seen);
+            set_seam_for_tests(Some(Box::new(move |point| {
+                log.lock().unwrap().push(point);
+            })));
+            seam("a");
+            seam("b");
+            set_seam_for_tests(None);
+            seam("c");
+            assert_eq!(*seen.lock().unwrap(), ["a", "b"]);
         }
 
         /// chela#1062 review I1: a refusal whose SIGKILL did not land must not block on a

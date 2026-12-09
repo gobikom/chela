@@ -13,7 +13,7 @@
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -173,12 +173,46 @@ fn drain(ctx: &SubagentContext) -> Vec<String> {
     out
 }
 
-fn hold_open_for_write(bin: &Path) -> std::fs::File {
-    // exec of a file open for writing fails with ETXTBSY, which is what the retry loop is for.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(bin)
-        .expect("hold")
+/// Installs a seam hook (chela#1212) that logs every point and runs `kill_all` at the first
+/// `at`; cleared again on drop, panic included. Declare it after the `Turn`, so it drops first.
+struct SeamGuard(Arc<Mutex<Vec<&'static str>>>);
+
+impl SeamGuard {
+    fn kill_at(at: &'static str) -> Self {
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let seen = Arc::clone(&log);
+        chela_policy::process_registry::set_seam_for_tests(Some(Box::new(move |point| {
+            let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            let first = !seen.contains(&point);
+            seen.push(point);
+            drop(seen);
+            if point == at && first {
+                chela_providers::process_group::kill_all();
+            }
+        })));
+        Self(log)
+    }
+
+    fn log(&self) -> Vec<&'static str> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for SeamGuard {
+    fn drop(&mut self) {
+        chela_policy::process_registry::set_seam_for_tests(None);
+    }
+}
+
+/// The error a refused start carries: the same text on the retry path and the tracking path.
+fn refusal_text(f: &Fixture) -> String {
+    format!(
+        "cannot start {}: refused: {REFUSAL}",
+        f.dir.join("fake-chela").display()
+    )
 }
 
 /// T-SYNC-1: shutdown begins after the gate decided and before the launch → no spawn, one
@@ -203,46 +237,54 @@ fn t_sync_shutdown_refuses_direct_start() {
     assert_eq!(f.decisions("toolu_1"), 1, "the gate's one decision stands");
 }
 
-/// T-SYNC-2: shutdown begins between the retry attempts → the retry stops, no spawn, the
-/// reservation is released, and the failure names the refusal. This covers the shutdown
-/// clause of the retry's cancel closure (the attendance clause is not part of the invariant).
+/// T-SYNC-2: shutdown begins inside the spawn retry, after the pre-spawn check and before
+/// the retry's cancel closure runs → the retry stops, no spawn, the reservation is released,
+/// and the failure names the refusal. This covers the shutdown clause of the retry's cancel
+/// closure (the attendance clause is not part of the invariant).
 ///
-/// The script stays open for write until the call has ended, so no attempt can ever succeed.
-/// With the shutdown clause deleted the loop runs out its five ETXTBSY tries and the error is
-/// the real "Text file busy", not the refusal: that is the mutation this test must catch.
-/// The window is the loop's own: the kill lands about 60 ms in, the loop gives up after about
-/// 250 ms. The thread is joined, so a failure cannot leak a late `kill_all` into the next test.
+/// Deterministic (chela#1212): the seam hook runs `kill_all` at the first spawn attempt, so
+/// there is no timing window. With the shutdown clause deleted from the cancel closure the
+/// spawn proceeds and the log gains `subagent-spawned`: that is the mutation this catches.
 #[test]
 fn t_sync_shutdown_stops_attendance_retry() {
     let _turn = Turn::take();
     let f = Fixture::new("retry", "exit 0");
-    let firing = Arc::new(Mutex::new(None));
-    let slot = Arc::clone(&firing);
-    let ctx = f.ctx(Background::default(), None, move |note| {
-        if matches!(note, SubagentNote::Start { .. }) {
-            // The first attempt fails ETXTBSY at once, then the loop sleeps 50 ms per try.
-            let thread = std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(60));
-                chela_providers::process_group::kill_all();
-            });
-            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread);
-        }
-    });
-    let writer = hold_open_for_write(&f.dir.join("fake-chela"));
+    let seam = SeamGuard::kill_at("subagent-spawn-attempt");
+    let ctx = f.ctx(Background::default(), None, |_| {});
     let started = ctx.dispatch("toolu_1", BG_CALL).expect("accepted");
     assert!(started.contains("running"), "{started}");
     let notices = drain(&ctx);
-    let thread = firing.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some(thread) = thread {
-        thread.join().expect("the kill thread");
-    }
-    drop(writer);
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(notices[0].contains(REFUSAL), "{notices:?}");
-    assert!(!notices[0].contains("Text file busy"), "{notices:?}");
-    assert_eq!(f.starts(), 0, "the retry spawned again");
+    assert_eq!(seam.log(), ["subagent-spawn-attempt"]);
+    assert_eq!(
+        notices,
+        [format!(
+            "Background agent toolu_1 (rev) finished: error\n{}",
+            refusal_text(&f)
+        )]
+    );
+    assert_eq!(f.starts(), 0, "the retry spawned");
     assert_eq!(f.ends(), 1);
     assert!(!ctx.background.outstanding(), "a reservation leaked");
+}
+
+/// T-SYNC-6: shutdown begins after the spawn and before `TrackedGroup::new` → the
+/// registration refuses and kills the group, the call fails with the shutdown text (the same
+/// text as `shutdown_error()`), and there is exactly one End.
+#[test]
+fn t_sync_shutdown_refuses_tracking_race() {
+    let _turn = Turn::take();
+    let f = Fixture::new("track", "sleep 30");
+    let seam = SeamGuard::kill_at("subagent-spawned");
+    let ctx = f.ctx(Background::default(), None, |_| {});
+    let error = ctx
+        .run_blocking("toolu_1", CALL)
+        .expect_err("refused")
+        .to_string();
+    assert_eq!(error, refusal_text(&f));
+    assert_eq!(seam.log(), ["subagent-spawn-attempt", "subagent-spawned"]);
+    assert_eq!(f.ends(), 1, "exactly one End(error)");
+    assert_eq!(f.starts_noted(), 1);
+    assert_eq!(f.decisions("toolu_1"), 1);
 }
 
 /// T-SYNC-3: a queued background call reaches the slot wait after shutdown → refused, the

@@ -14,7 +14,7 @@
 use std::collections::BTreeSet;
 use std::io::Read;
 #[cfg(unix)]
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -55,8 +55,8 @@ const FATAL_LOOKBACK_CHUNK: u64 = 8 * 1024;
 const FULL_TEXT_CAP: usize = 256 * 1024;
 const POLL: Duration = Duration::from_millis(25);
 
-/// chela#1048: the one refusal text for a call made while a hard STOP file holds.
-const HARD_STOP_MSG: &str = "proactive_hard_stop: a hard STOP file is present; background agents are stopped until it is removed";
+/// chela#1041: the refusal while a (latched) hard STOP holds; removing the file does not lift it.
+const HARD_STOP_MSG: &str = "proactive_hard_stop: a hard STOP is in force; background agents stay stopped until the operator runs /proactive resume with no hard STOP file present, or restarts chela";
 /// Bound on reaping a killed leader. An unbounded `wait` hangs the turn when SIGKILL misses.
 const REAP_GRACE: Duration = Duration::from_millis(500);
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1369,11 +1369,13 @@ impl SubagentContext {
             }
             ToolError::new(format!("cannot start {}: {e}", self.chela_bin.display()))
         })?;
+        chela_policy::process_registry::seam("subagent-spawned");
         let pid = child.id();
         // Tracked from the spawn on, not from the wait (chela#1008): a one-shot exit's
         // sweep must not miss a child that is already running.
         // chela#1010: refused once shutdown has begun — the registration killed the
-        // group; reap the leader and fail the call.
+        // group; reap the leader and fail the call. The refusal text is
+        // `shutdown_refusal()`, so the message equals `shutdown_error()`'s (chela#1212).
         let group = TrackedGroup::new(pid).map_err(|refused| {
             let note = kill_and_reap(&mut child);
             end("error", None, None);
@@ -1452,7 +1454,7 @@ impl SubagentContext {
                 Wait::Exited(exit) => (
                     "error",
                     exit.code().map_or_else(
-                        || format!("killed by signal {}", exit_signal(&exit)),
+                        || format!("killed by signal {}", crate::bash::exit_signal(&exit)),
                         |code| format!("exited {code}"),
                     ),
                 ),
@@ -1826,19 +1828,6 @@ fn die_with_group() -> ! {
     }
 }
 
-/// The signal that ended a process; off unix a status always has a code, so 0.
-fn exit_signal(exit: &std::process::ExitStatus) -> i32 {
-    #[cfg(unix)]
-    {
-        exit.signal().unwrap_or(0)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = exit;
-        0
-    }
-}
-
 /// `try_wait` without a real [`Child`], so a test can prove the reap deadline.
 trait PollWait {
     fn poll_exit(&mut self) -> std::io::Result<bool>;
@@ -1969,6 +1958,7 @@ fn spawn_with_retry(cmd: &mut Command, cancelled: impl Fn() -> bool) -> std::io:
     #[cfg(test)]
     SUBAGENT_SPAWNS.with(|n| n.set(n.get() + 1));
     loop {
+        chela_policy::process_registry::seam("subagent-spawn-attempt");
         if cancelled() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
@@ -5778,5 +5768,15 @@ mod tests {
         );
         assert!(text.contains("### Item 1 (one#0): ok"), "{text}");
         assert_eq!(decisions(&seen, "one#0").len(), 1);
+    }
+
+    /// chela#1041: the refusal names the real remedy; removing the file no longer is one.
+    #[test]
+    fn hard_stop_msg_names_the_remedy() {
+        assert_eq!(
+            HARD_STOP_MSG,
+            "proactive_hard_stop: a hard STOP is in force; background agents stay stopped until \
+             the operator runs /proactive resume with no hard STOP file present, or restarts chela"
+        );
     }
 }

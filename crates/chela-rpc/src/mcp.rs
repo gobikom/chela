@@ -248,7 +248,8 @@ impl StdioIo {
 
         // chela#1126: the group is registered below with `chela_policy::process_registry`
         // (the tracker `chela_providers::process_group` re-exports), so a forced exit
-        // SIGKILLs the whole tree and not only the leader `kill_on_drop` reaches.
+        // signals the whole tree (TERM then KILL on the one-shot path) and not only the
+        // leader `kill_on_drop` reaches.
         #[cfg(unix)]
         cmd.process_group(0);
 
@@ -831,17 +832,61 @@ async fn read_sse_response(
     }
 }
 
+/// How long a dropped stdio client waits after SIGTERM before SIGKILL (chela#1156).
+#[cfg(unix)]
+const DROP_GRACE: Duration = Duration::from_secs(2);
+
 impl Drop for McpClient {
+    /// chela#1156 (Q5): SIGTERM the server's whole group, wait up to [`DROP_GRACE`], then
+    /// SIGKILL what is left, so a TERM-ignoring grandchild does not outlive the client. The
+    /// group unregisters when `io` drops, so the exit sweep cannot do this later. Blocks the
+    /// calling thread (it may be a runtime worker) up to 2 s while any group member
+    /// survives SIGTERM.
     fn drop(&mut self) {
         #[cfg(unix)]
         {
+            use chela_policy::process_registry::{signal, term_then_kill};
+            use std::io::Write as _;
             if let Transport::Stdio(io) = &mut self.transport {
-                if let Some(pid) = io.child.id() {
-                    let pid = pid as i32;
-                    if pid > 0 {
-                        unsafe {
-                            libc::killpg(pid, libc::SIGTERM);
-                        }
+                if let Some(pid) = io.child.id().map(|p| p as i32).filter(|p| *p > 1) {
+                    let child = &mut io.child;
+                    // stderr writes here never panic (a drop may run while unwinding).
+                    let name = &self.name;
+                    let note = |line: String| {
+                        let _ = writeln!(std::io::stderr(), "[mcp:{name}] {line}");
+                    };
+                    // Reap an already-exited leader before the first signal, so a server that
+                    // exited on its own gets ESRCH (gone), not a spurious EPERM failure line.
+                    let mut wait_failed = false;
+                    if let Err(error) = child.try_wait() {
+                        note(format!("try_wait before the drop sweep: {error}"));
+                        wait_failed = true;
+                    }
+                    let sweep = term_then_kill(
+                        &[pid],
+                        DROP_GRACE,
+                        &mut |p, s| {
+                            if signal(p, s) {
+                                Ok(())
+                            } else {
+                                Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+                            }
+                        },
+                        // Reap the leader first: a zombie keeps kill(-pgid, 0) succeeding.
+                        // A failed reap is said once, not on every 20 ms poll.
+                        &mut |p| {
+                            if let Err(error) = child.try_wait() {
+                                if !std::mem::replace(&mut wait_failed, true) {
+                                    note(format!("try_wait during the drop sweep: {error}"));
+                                }
+                            }
+                            !signal(p, 0)
+                        },
+                        &mut std::time::Instant::now,
+                        &mut || std::thread::sleep(Duration::from_millis(20)),
+                    );
+                    for failure in sweep.failures {
+                        note(failure);
                     }
                 }
             }

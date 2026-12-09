@@ -70,13 +70,16 @@ fn open_process(pid: u32) -> Option<Owned> {
     (!handle.is_null()).then_some(Owned(handle))
 }
 
-/// Ends `pid`; false when it could not be opened or terminated.
-pub fn kill_pid(pid: u32) -> bool {
-    match open_process(pid) {
-        // SAFETY: a live process handle with PROCESS_TERMINATE.
-        Some(process) => unsafe { TerminateProcess(process.0, 1) != 0 },
-        None => false,
+/// Ends `pid`; the error names the failing call and its Win32 error code (chela#1234).
+pub fn kill_pid(pid: u32) -> Result<(), String> {
+    let process =
+        open_process(pid).ok_or_else(|| format!("OpenProcess failed (error {})", last_error()))?;
+    // SAFETY: a live process handle with PROCESS_TERMINATE.
+    if unsafe { TerminateProcess(process.0, 1) } == 0 {
+        // Read before `process` drops: CloseHandle may overwrite the last error.
+        return Err(format!("TerminateProcess failed (error {})", last_error()));
     }
+    Ok(())
 }
 
 /// The one thread of the suspended child `pid`, or why there is not exactly one.
@@ -254,6 +257,16 @@ mod tests {
 
     fn running(child: &mut Child) -> bool {
         matches!(child.try_wait(), Ok(None))
+    }
+
+    /// chela#1234: the error names the failing call and its Win32 code. PID 0 is the System
+    /// Idle Process, which OpenProcess refuses with ERROR_INVALID_PARAMETER (87).
+    #[test]
+    fn kill_pid_reports_the_win32_error() {
+        assert_eq!(
+            kill_pid(0),
+            Err("OpenProcess failed (error 87)".to_string())
+        );
     }
 
     #[test]

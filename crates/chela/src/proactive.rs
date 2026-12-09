@@ -38,6 +38,8 @@ pub(crate) struct Proactive {
     pub(crate) budget: Option<Arc<ProactiveBudget>>,
     /// chela#999 PR-4: the goal gate holds wakes; the wake thread sends no nudge (G19).
     pub(crate) goal_held: Arc<AtomicBool>,
+    /// chela#1041: the hard STOP latch, shared with the REPL's `/proactive resume`.
+    pub(crate) halt: Arc<HaltLatch>,
 }
 
 /// The hub idle Ctrl-C clears (the signal thread starts before the hub).
@@ -109,7 +111,7 @@ fn parse_stop(text: &str) -> (Stop, bool) {
     }
 }
 
-/// A `hard` STOP is in force on the polling thread (written by [`enforce`]); lets
+/// A `hard` STOP is in force (written by `setup`, [`enforce`] and `HaltControl::resume`); lets
 /// the shared read log say what a read problem does to it.
 static HELD_HARD: AtomicBool = AtomicBool::new(false);
 
@@ -118,8 +120,17 @@ fn problem_message(problem: &str, held_hard: bool) -> String {
     if held_hard {
         format!("{problem}; keeping the hard STOP")
     } else {
-        format!("{problem}; holding wakes (soft STOP)")
+        // chela#1074: say that a `hard` in an unreadable file is not enforced.
+        format!(
+            "{problem}; read as soft (wakes held, agents keep running): \
+             a `hard` in this file is NOT enforced"
+        )
     }
+}
+
+/// chela#1074: the one-shot log line for a STOP read problem; a one-shot exits as STOPPED.
+fn one_shot_problem_message(problem: &str) -> String {
+    format!("{problem}; treated as STOP")
 }
 
 /// The log line for unrecognised STOP content; never echoes the content.
@@ -207,10 +218,10 @@ pub(crate) fn probe_one_shot_stop(home: &Path, session: Option<&str>, observe: &
             }
             Err(error) => {
                 observe();
-                log_once(Some(problem_message(
-                    &format!("cannot read {}: {error}", path.display()),
-                    false,
-                )));
+                log_once(Some(one_shot_problem_message(&format!(
+                    "cannot read {}: {error}",
+                    path.display()
+                ))));
             }
         }
         return;
@@ -224,7 +235,8 @@ pub(crate) struct Unarmed {
     pub(crate) background: Option<Arc<Background>>,
     pub(crate) home: PathBuf,
     pub(crate) session: Option<String>,
-    start_hard: bool,
+    /// chela#1041: the hard STOP latch (raised at start by a `hard` STOP file).
+    pub(crate) halt: Arc<HaltLatch>,
 }
 
 pub(crate) enum Setup {
@@ -250,6 +262,7 @@ pub(crate) fn setup(
         bg.set_halted(start_hard);
     }
     HELD_HARD.store(start_hard, Ordering::SeqCst);
+    let halt = Arc::new(HaltLatch::new(start_hard));
     if let Some(path) = path {
         elog!(
             "[proactive] STOP file present ({}): not armed",
@@ -259,7 +272,7 @@ pub(crate) fn setup(
             background,
             home,
             session,
-            start_hard,
+            halt,
         });
     }
     hub.arm();
@@ -280,39 +293,141 @@ pub(crate) fn setup(
         nudged: Arc::new(AtomicBool::new(false)),
         budget,
         goal_held: Arc::new(AtomicBool::new(false)),
+        halt,
     })
 }
 
-/// chela#1048: the effective halt level. Raising to Hard is immediate; a read
-/// error never lowers it; lowering takes two consecutive clean non-Hard polls
-/// (a truncate-then-write of `echo hard > STOP` reads empty for one poll).
-struct HaltLatch {
-    hard: bool,
-    clean_low: u8,
+/// chela#1041: the hard STOP latch. Raised by any poll that reads `hard`; lowered ONLY by
+/// [`HaltLatch::resume`] (the operator's `/proactive resume`). Removing or lowering the file,
+/// or a read error, never lowers it (Invariant HARD-STOP-LATCH).
+pub(crate) struct HaltLatch(AtomicBool);
+
+/// What `/proactive resume` found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Resume {
+    Released,
+    NotHeld,
+    FileHard(PathBuf),
+    Unreadable,
 }
 
 impl HaltLatch {
     fn new(hard: bool) -> Self {
-        Self { hard, clean_low: 0 }
+        Self(AtomicBool::new(hard))
     }
 
-    /// One poll; returns the latched level.
-    fn step(&mut self, read: Stop, unreadable: bool) -> bool {
+    /// The one place a STOP reading meets the latch (chela#1041): every path that reads
+    /// the files (the polling thread's `enforce` and the REPL's `Proactive::stop_state`)
+    /// calls this, so a `hard` seen by either is latched. Returns the latched level; only
+    /// raises.
+    fn observe(&self, read: Stop) -> bool {
         if read == Stop::Hard {
-            self.hard = true;
-            self.clean_low = 0;
-        } else if self.hard {
-            if unreadable {
-                self.clean_low = 0;
-            } else {
-                self.clean_low += 1;
-                if self.clean_low >= 2 {
-                    self.hard = false;
-                    self.clean_low = 0;
-                }
+            self.0.store(true, Ordering::SeqCst);
+        }
+        self.hard()
+    }
+
+    pub(crate) fn hard(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// The operator's release: refused while a file still says `hard` or cannot be read,
+    /// whether or not a latch is held (Q1). A file that says `hard` is refused (and latched)
+    /// even before a poll has seen it; an unreadable one is refused without latching.
+    fn resume(&self, read: Stop, path: Option<PathBuf>, unreadable: bool) -> Resume {
+        if read == Stop::Hard {
+            self.0.store(true, Ordering::SeqCst);
+            Resume::FileHard(path.unwrap_or_default())
+        } else if unreadable {
+            Resume::Unreadable
+        } else if !self.hard() {
+            Resume::NotHeld
+        } else {
+            self.0.store(false, Ordering::SeqCst);
+            Resume::Released
+        }
+    }
+}
+
+/// The reply to `/proactive resume`.
+fn resume_line(resume: &Resume) -> String {
+    match resume {
+        Resume::Released => "[proactive] hard STOP released by /proactive resume".to_string(),
+        Resume::NotHeld => "[proactive] no hard STOP is in force".to_string(),
+        Resume::FileHard(path) => format!(
+            "[proactive] {} still says `hard`: remove or change it, then /proactive resume",
+            path.display()
+        ),
+        Resume::Unreadable => "[proactive] a STOP file cannot be read: resume refused \
+                               (fix the file, then /proactive resume)"
+            .to_string(),
+    }
+}
+
+/// What the REPL needs to run `/proactive resume`, armed or not.
+pub(crate) struct HaltControl {
+    halt: Arc<HaltLatch>,
+    background: Option<Arc<Background>>,
+    home: PathBuf,
+    session: Option<String>,
+}
+
+impl HaltControl {
+    /// `/proactive resume`: lowers the latch when no STOP file says `hard` or is unreadable.
+    pub(crate) fn resume(&self) -> String {
+        let (read, path, unreadable) = stop_state(&self.home, self.session.as_deref());
+        let resume = self.halt.resume(read, path, unreadable);
+        if matches!(resume, Resume::FileHard(_)) {
+            // The latch just rose (maybe before any poll saw the file): halt now.
+            if let Some(bg) = &self.background {
+                bg.set_halted(true);
             }
         }
-        self.hard
+        if resume == Resume::Released {
+            if let Some(bg) = &self.background {
+                bg.set_halted(false);
+            }
+            HELD_HARD.store(false, Ordering::SeqCst);
+            elog!("proactive: hard STOP released by /proactive resume");
+        }
+        resume_line(&resume)
+    }
+}
+
+impl Proactive {
+    pub(crate) fn control(&self) -> HaltControl {
+        HaltControl {
+            halt: Arc::clone(&self.halt),
+            background: self.background.clone(),
+            home: self.home.clone(),
+            session: self.session.clone(),
+        }
+    }
+
+    /// The effective STOP level (chela#1041, Q2): a `hard` read here raises the latch (the
+    /// REPL may see the file between two polls); a latched hard STOP is `Hard` even after
+    /// the file is gone or lowered, with no path (the REPL then says it is latched).
+    pub(crate) fn stop_state(&self) -> (Stop, Option<PathBuf>, bool) {
+        let (stop, path, unreadable) = stop_state(&self.home, self.session.as_deref());
+        if self.halt.observe(stop) && stop != Stop::Hard {
+            return (Stop::Hard, None, unreadable);
+        }
+        (stop, path, unreadable)
+    }
+}
+
+impl Setup {
+    pub(crate) fn control(&self) -> HaltControl {
+        let (halt, background, home, session) = match self {
+            Self::Armed(p) => return p.control(),
+            Self::Unarmed(u) => (&u.halt, &u.background, &u.home, &u.session),
+        };
+        HaltControl {
+            halt: Arc::clone(halt),
+            background: background.clone(),
+            home: home.clone(),
+            session: session.clone(),
+        }
     }
 }
 
@@ -322,7 +437,6 @@ struct StopSeen {
     /// Mid-turn, `hard` already cancelled the token in this Hard period
     /// (limits that `token.cancel()` to once per period; written nowhere else).
     cancelled: bool,
-    latch: HaltLatch,
 }
 
 /// chela#1048: the halt step shared by the wake thread and the halt-only
@@ -331,23 +445,16 @@ struct StopSeen {
 /// period. Returns the latched level.
 fn enforce(
     read: Stop,
-    unreadable: bool,
     background: Option<&Background>,
     turn_running: bool,
     token: &CancellationToken,
     seen: &mut StopSeen,
+    latch: &HaltLatch,
 ) -> bool {
-    let hard = seen.latch.step(read, unreadable);
-    if HELD_HARD.swap(hard, Ordering::SeqCst) != hard {
-        // one line per engage/release, armed or not (no file content)
-        elog!(
-            "proactive: hard STOP {}",
-            if hard {
-                "engaged; background agents stopped"
-            } else {
-                "released"
-            }
-        );
+    let hard = latch.observe(read);
+    if HELD_HARD.swap(hard, Ordering::SeqCst) != hard && hard {
+        // one line per engage, armed or not (no file content); release is `/proactive resume`
+        elog!("proactive: hard STOP engaged; background agents stopped");
     }
     if let Some(bg) = background {
         bg.set_halted(hard);
@@ -376,16 +483,18 @@ fn wake_tick(
     seen: &mut StopSeen,
     now: Instant,
 ) -> Result<(), ()> {
-    let (stop, _, unreadable) = stop_state(&proactive.home, proactive.session.as_deref());
+    let (stop, _, _) = stop_state(&proactive.home, proactive.session.as_deref());
     let running = turn_running.load(Ordering::SeqCst);
-    enforce(
+    let hard = enforce(
         stop,
-        unreadable,
         proactive.background.as_deref(),
         running,
         token,
         seen,
+        &proactive.halt,
     );
+    // chela#1041 (Q2): a latched hard STOP holds wakes after the file is gone or lowered.
+    let level = if hard { Stop::Hard } else { stop };
     // B2: a completion mid-turn goes through the existing notices path.
     if running {
         return Ok(());
@@ -402,7 +511,7 @@ fn wake_tick(
     if !changed && proactive.goal_held.load(Ordering::SeqCst) {
         return Ok(());
     }
-    if !changed && (stop != Stop::None || !proactive.hub.ready(now)) {
+    if !changed && (level != Stop::None || !proactive.hub.ready(now)) {
         return Ok(());
     }
     if !proactive.nudged.swap(true, Ordering::SeqCst) {
@@ -426,6 +535,7 @@ pub(crate) fn spawn_wake_thread(
         nudged: Arc::clone(&proactive.nudged),
         budget: proactive.budget.clone(),
         goal_held: Arc::clone(&proactive.goal_held),
+        halt: Arc::clone(&proactive.halt),
     };
     std::thread::Builder::new()
         .name("chela-wake".to_string())
@@ -433,7 +543,6 @@ pub(crate) fn spawn_wake_thread(
             let mut seen = StopSeen {
                 level: Stop::None,
                 cancelled: false,
-                latch: HaltLatch::new(false),
             };
             loop {
                 if wake_tick(
@@ -469,7 +578,6 @@ pub(crate) fn spawn_halt_thread(
             let mut seen = StopSeen {
                 level: Stop::None,
                 cancelled: false,
-                latch: HaltLatch::new(unarmed.start_hard),
             };
             loop {
                 halt_tick(&unarmed, &turn_running, &token, &mut seen);
@@ -486,14 +594,14 @@ fn halt_tick(
     token: &CancellationToken,
     seen: &mut StopSeen,
 ) {
-    let (stop, _, unreadable) = stop_state(&unarmed.home, unarmed.session.as_deref());
+    let (stop, _, _) = stop_state(&unarmed.home, unarmed.session.as_deref());
     enforce(
         stop,
-        unreadable,
         unarmed.background.as_deref(),
         turn_running.load(Ordering::SeqCst),
         token,
         seen,
+        &unarmed.halt,
     );
 }
 
@@ -812,7 +920,9 @@ pub(crate) fn stop_event(stop: Stop, path: Option<&Path>, token: &CancellationTo
 
 /// The REPL reports a STOP level once per change: true when `stop` differs
 /// from the level last reported (a second Hard period reports again).
-pub(crate) fn stop_changed(stop: Stop, reported: &mut Stop) -> bool {
+/// chela#1041: the key is `(level, file present)`, so a hard STOP that became latched (file
+/// removed or lowered) is reported once more, with the latched text.
+pub(crate) fn stop_changed<T: PartialEq + Copy>(stop: T, reported: &mut T) -> bool {
     std::mem::replace(reported, stop) != stop
 }
 
@@ -835,7 +945,7 @@ pub(crate) fn announce(event: &WakeEvent) -> String {
     format!("[wake] {}", parts.join("; "))
 }
 
-/// `/proactive off|pause <dur>|status`.
+/// `/proactive off|pause <dur>|status` (`resume` is [`repl_command`]'s).
 pub(crate) fn command(
     arg: &str,
     hub: &WakeHub,
@@ -859,8 +969,47 @@ pub(crate) fn command(
             }
             None => "[proactive] pause takes 90, 90s, 5m or 1h (max 24h)".to_string(),
         },
-        _ => "usage: /proactive off | pause <dur> | status".to_string(),
+        _ => "usage: /proactive off | pause <dur> | status | resume".to_string(),
     }
+}
+
+/// The reply to a `/proactive <arg>` line, or `None` when it is not a command here (no
+/// `--proactive`: the line goes to the model as before).
+/// `resume` works armed or not (Q3); an unarmed session answers other words itself.
+pub(crate) fn repl_command(
+    arg: &str,
+    armed: Option<&Proactive>,
+    halt: Option<&HaltControl>,
+    now: Instant,
+) -> Option<String> {
+    let resume = arg.split_whitespace().eq(["resume"]);
+    match (armed, halt) {
+        (_, Some(h)) if resume => Some(h.resume()),
+        (Some(p), _) => Some(command(arg, &p.hub, now, p.budget.as_deref())),
+        (None, Some(_)) => Some(
+            "[proactive] not armed (a STOP file was present at start); only /proactive resume \
+             applies"
+                .to_string(),
+        ),
+        (None, None) => None,
+    }
+}
+
+/// The REPL's line for a reported STOP level; `path` is empty when only the latch holds.
+pub(crate) fn latched_line(hard: bool, path: &str) -> String {
+    if hard && path.is_empty() {
+        return "[proactive] hard STOP still in force (no STOP file says hard now): wakes held; \
+                /proactive resume releases it"
+            .to_string();
+    }
+    format!(
+        "[proactive] STOP file present ({path}): wakes held{}",
+        if hard {
+            "; cancelling running agents"
+        } else {
+            ""
+        }
+    )
 }
 
 /// What the REPL reads next: one input unit, EOF, a read error, or a wake nudge. Lives here, not
@@ -894,6 +1043,7 @@ mod tests {
             nudged: Arc::new(AtomicBool::new(false)),
             budget: None,
             goal_held: Arc::new(AtomicBool::new(false)),
+            halt: Arc::new(HaltLatch::new(false)),
         }
     }
 
@@ -903,7 +1053,6 @@ mod tests {
         StopSeen {
             level: Stop::None,
             cancelled: false,
-            latch: HaltLatch::new(false),
         }
     }
 
@@ -1193,8 +1342,11 @@ mod tests {
         assert!(!token.is_cancelled(), "once per Hard period");
         assert!(rx.try_recv().is_err(), "no nudge mid-turn");
         std::fs::remove_file(stop).expect("rm");
-        // chela#1048: the level is released after two clean polls.
-        wake_tick(&p, &running, &tx, &token, &mut seen, now).expect("tick");
+        // chela#1041: only `/proactive resume` ends the Hard period.
+        assert_eq!(
+            p.control().resume(),
+            "[proactive] hard STOP released by /proactive resume"
+        );
         wake_tick(&p, &running, &tx, &token, &mut seen, now).expect("tick");
         write_stop(home.path(), "STOP", "hard");
         wake_tick(&p, &running, &tx, &token, &mut seen, now).expect("tick");
@@ -1253,9 +1405,10 @@ mod tests {
         assert!(bg.halted(), "T-H4: the level holds after a reset");
     }
 
-    /// T-H5 (B5): `hard` → soft, then removed, lifts the halt.
+    /// chela#1041 (B1, B2): neither `soft` nor removal lifts a hard STOP; only
+    /// `/proactive resume` does.
     #[test]
-    fn hard_stop_lifts_when_the_level_drops() {
+    fn hard_stop_survives_removal_and_soft_rewrite() {
         let home = tempfile::tempdir().expect("tmp");
         let (p, bg) = halting(home.path());
         let (tx, _rx) = mpsc::channel();
@@ -1268,14 +1421,261 @@ mod tests {
         let path = write_stop(home.path(), "STOP", "hard");
         wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
         assert!(bg.halted());
-        std::fs::write(&path, "").expect("write");
-        wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
-        assert!(bg.halted(), "one clean poll keeps the hard stop (#1048)");
-        wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
-        assert!(!bg.halted(), "two clean soft polls release");
+        std::fs::write(&path, "soft").expect("write");
+        for _ in 0..3 {
+            wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
+            assert!(bg.halted(), "a soft rewrite never lifts a hard STOP");
+        }
         std::fs::remove_file(&path).expect("rm");
+        for _ in 0..3 {
+            wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
+            assert!(bg.halted(), "removal never lifts a hard STOP");
+        }
+        assert_eq!(
+            p.control().resume(),
+            "[proactive] hard STOP released by /proactive resume"
+        );
+        assert!(!bg.halted());
         wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
-        assert!(!bg.halted(), "removed");
+        assert!(!bg.halted(), "the release holds on the next poll");
+    }
+
+    /// B5: resume is refused while a STOP file still says `hard`.
+    #[test]
+    fn resume_refused_while_file_is_hard() {
+        let home = tempfile::tempdir().expect("tmp");
+        let (p, bg) = halting(home.path());
+        let (tx, _rx) = mpsc::channel();
+        let path = write_stop(home.path(), "STOP-a", "hard");
+        let (idle, token) = (AtomicBool::new(false), CancellationToken::new());
+        wake_tick(&p, &idle, &tx, &token, &mut idle_seen(), Instant::now()).expect("tick");
+        assert_eq!(
+            p.control().resume(),
+            format!(
+                "[proactive] {} still says `hard`: remove or change it, then /proactive resume",
+                path.display()
+            )
+        );
+        assert!(bg.halted());
+        assert!(p.halt.hard());
+    }
+
+    /// B6: resume is refused while a STOP file cannot be read.
+    #[test]
+    fn resume_refused_while_unreadable() {
+        let home = tempfile::tempdir().expect("tmp");
+        let (p, bg) = halting(home.path());
+        let (tx, _rx) = mpsc::channel();
+        let path = write_stop(home.path(), "STOP", "hard");
+        let (idle, token) = (AtomicBool::new(false), CancellationToken::new());
+        wake_tick(&p, &idle, &tx, &token, &mut idle_seen(), Instant::now()).expect("tick");
+        std::fs::remove_file(&path).expect("rm");
+        std::fs::create_dir_all(&path).expect("dir");
+        assert_eq!(
+            p.control().resume(),
+            "[proactive] a STOP file cannot be read: resume refused (fix the file, then /proactive resume)"
+        );
+        assert!(bg.halted());
+        assert!(p.halt.hard());
+    }
+
+    /// Q1: an unreadable STOP file (a directory) with no latch held is refused too, and
+    /// nothing is raised or released.
+    #[test]
+    fn resume_refused_while_unreadable_without_a_latch() {
+        let home = tempfile::tempdir().expect("tmp");
+        let (p, bg) = halting(home.path());
+        std::fs::create_dir_all(home.path().join("proactive/STOP")).expect("dir");
+        assert_eq!(
+            p.control().resume(),
+            "[proactive] a STOP file cannot be read: resume refused (fix the file, then /proactive resume)"
+        );
+        assert!(!p.halt.hard());
+        assert!(!bg.halted());
+        let latch = HaltLatch::new(false);
+        assert_eq!(latch.resume(Stop::Soft, None, true), Resume::Unreadable);
+        assert!(!latch.hard());
+    }
+
+    /// B7: resume with no hard STOP in force changes nothing.
+    #[test]
+    fn resume_without_hard_is_a_no_op() {
+        let home = tempfile::tempdir().expect("tmp");
+        let (p, bg) = halting(home.path());
+        assert_eq!(p.control().resume(), "[proactive] no hard STOP is in force");
+        assert!(!bg.halted());
+    }
+
+    /// chela#1041 (tester repro): the REPL reads `hard` between two polls and the file is
+    /// gone before the next poll; the latch must already hold, and only resume releases it.
+    #[test]
+    fn repl_read_hard_latches_without_a_poll() {
+        let home = tempfile::tempdir().expect("tmp");
+        let (p, bg) = halting(home.path());
+        let path = write_stop(home.path(), "STOP", "hard");
+        assert_eq!(p.stop_state(), (Stop::Hard, Some(path.clone()), false));
+        std::fs::remove_file(&path).expect("rm");
+        assert_eq!(p.stop_state(), (Stop::Hard, None, false));
+        assert!(p.halt.hard());
+        let (tx, _rx) = mpsc::channel();
+        let (idle, token) = (AtomicBool::new(false), CancellationToken::new());
+        wake_tick(&p, &idle, &tx, &token, &mut idle_seen(), Instant::now()).expect("tick");
+        assert!(bg.halted(), "the next poll enforces the latched halt");
+        assert_eq!(
+            p.control().resume(),
+            "[proactive] hard STOP released by /proactive resume"
+        );
+        assert_eq!(p.stop_state(), (Stop::None, None, false));
+        assert!(!bg.halted());
+    }
+
+    /// Both STOP-reading paths meet the latch through `HaltLatch::observe` only.
+    #[test]
+    fn every_stop_read_goes_through_observe() {
+        let src = include_str!("proactive.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(prod.matches("let hard = latch.observe(read);").count(), 1);
+        assert_eq!(
+            prod.matches("if self.halt.observe(stop) && stop != Stop::Hard {")
+                .count(),
+            1
+        );
+        assert_eq!(prod.matches(".observe(").count(), 2);
+        assert_eq!(
+            prod.matches("self.0.store(true").count(),
+            2,
+            "observe and resume's FileHard"
+        );
+    }
+
+    /// A file that says `hard` before any poll saw it: resume is refused and the latch rises.
+    #[test]
+    fn resume_refuses_an_unpolled_hard_file() {
+        let latch = HaltLatch::new(false);
+        assert_eq!(
+            latch.resume(Stop::Hard, Some(PathBuf::from("/h/STOP")), false),
+            Resume::FileHard(PathBuf::from("/h/STOP"))
+        );
+        assert!(latch.hard());
+        // Through the REPL control: background agents halt at once, before any poll.
+        let home = tempfile::tempdir().expect("tmp");
+        let (p, bg) = halting(home.path());
+        let path = write_stop(home.path(), "STOP", "hard");
+        assert_eq!(
+            p.control().resume(),
+            format!(
+                "[proactive] {} still says `hard`: remove or change it, then /proactive resume",
+                path.display()
+            )
+        );
+        assert!(p.halt.hard());
+        assert!(bg.halted());
+    }
+
+    /// B8: resume after the file is removed releases the halt.
+    #[test]
+    fn resume_releases_after_removal() {
+        let latch = HaltLatch::new(true);
+        assert_eq!(latch.resume(Stop::None, None, false), Resume::Released);
+        assert!(!latch.hard());
+        assert_eq!(latch.resume(Stop::None, None, false), Resume::NotHeld);
+        let latch = HaltLatch::new(true);
+        assert_eq!(
+            latch.resume(Stop::Soft, Some(PathBuf::from("/h/STOP")), false),
+            Resume::Released
+        );
+    }
+
+    /// B9: a latched hard STOP with its file gone still holds wakes.
+    #[test]
+    fn latched_hard_holds_wakes() {
+        let home = tempfile::tempdir().expect("tmp");
+        let (p, _bg) = halting(home.path());
+        p.hub.offer(WakeSource::BackgroundDone);
+        let (tx, rx) = mpsc::channel();
+        let (idle, token, now) = (
+            AtomicBool::new(false),
+            CancellationToken::new(),
+            Instant::now(),
+        );
+        let mut seen = idle_seen();
+        let path = write_stop(home.path(), "STOP", "hard");
+        wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
+        std::fs::remove_file(&path).expect("rm");
+        for _ in 0..3 {
+            wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
+        }
+        assert_eq!(p.stop_state(), (Stop::Hard, None, false));
+        assert!(matches!(
+            next_after_wake(&rx, &p.hub, now, p.stop_state().0, &ACTIVE),
+            AfterWake::Stopped
+        ));
+        assert!(p.hub.ready(now), "the wake stays pending");
+        // wake_tick itself gates on the latched level: a consumed nudge is not re-sent.
+        while rx.try_recv().is_ok() {}
+        p.nudged.store(false, Ordering::SeqCst);
+        wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
+        assert!(
+            rx.try_recv().is_err(),
+            "a latched hard STOP sends no wake nudge"
+        );
+    }
+
+    /// `/proactive` routing: resume armed or not, "not armed" for other words in an unarmed
+    /// session, nothing at all without `--proactive`.
+    #[test]
+    fn repl_command_routes() {
+        let home = tempfile::tempdir().expect("tmp");
+        let (p, _bg) = halting(home.path());
+        let control = p.control();
+        let now = Instant::now();
+        assert_eq!(
+            repl_command("resume", None, Some(&control), now),
+            Some("[proactive] no hard STOP is in force".to_string())
+        );
+        assert_eq!(
+            repl_command("resume", Some(&p), Some(&control), now),
+            Some("[proactive] no hard STOP is in force".to_string())
+        );
+        assert_eq!(
+            repl_command("status", None, Some(&control), now),
+            Some(
+                "[proactive] not armed (a STOP file was present at start); only /proactive resume applies"
+                    .to_string()
+            )
+        );
+        assert_eq!(repl_command("x", None, None, now), None);
+        assert_eq!(repl_command("resume", None, None, now), None);
+        assert_eq!(
+            repl_command("x", Some(&p), Some(&control), now),
+            Some("usage: /proactive off | pause <dur> | status | resume".to_string())
+        );
+    }
+
+    /// The REPL's STOP lines: a file present, or a latched hard STOP with no file.
+    #[test]
+    fn latched_line_texts() {
+        assert_eq!(
+            latched_line(true, ""),
+            "[proactive] hard STOP still in force (no STOP file says hard now): wakes held; /proactive resume releases it"
+        );
+        assert_eq!(
+            latched_line(true, "/h/STOP"),
+            "[proactive] STOP file present (/h/STOP): wakes held; cancelling running agents"
+        );
+        assert_eq!(
+            latched_line(false, "/h/STOP"),
+            "[proactive] STOP file present (/h/STOP): wakes held"
+        );
+    }
+
+    /// The latched transition is reported once more, keyed on (level, file present).
+    #[test]
+    fn latched_transition_is_reported_once() {
+        let mut reported = (Stop::None, false);
+        assert!(stop_changed((Stop::Hard, true), &mut reported));
+        assert!(stop_changed((Stop::Hard, false), &mut reported));
+        assert!(!stop_changed((Stop::Hard, false), &mut reported));
     }
 
     /// The REPL reports each STOP level change once; a second Hard period
@@ -1404,11 +1804,20 @@ mod tests {
     fn problem_message_says_the_outcome() {
         assert_eq!(
             problem_message("cannot read x: e", false),
-            "cannot read x: e; holding wakes (soft STOP)"
+            "cannot read x: e; read as soft (wakes held, agents keep running): a `hard` in this file is NOT enforced"
         );
         assert_eq!(
             problem_message("cannot read x: e", true),
             "cannot read x: e; keeping the hard STOP"
+        );
+    }
+
+    /// chela#1074: a one-shot treats an unreadable STOP as STOP, and says so.
+    #[test]
+    fn one_shot_problem_message_says_stop() {
+        assert_eq!(
+            one_shot_problem_message("cannot read x: e"),
+            "cannot read x: e; treated as STOP"
         );
     }
 
@@ -1428,53 +1837,35 @@ mod tests {
         assert_eq!(stop_state(home.path(), Some("a")).0, Stop::Hard);
     }
 
-    /// K4, K5: a read error keeps Hard, however many polls it lasts.
+    /// K4, K5: a read error (polled as Soft) keeps Hard, however many polls it lasts.
     #[test]
     fn halt_latch_error_keeps_hard() {
-        let mut latch = HaltLatch::new(false);
-        assert!(latch.step(Stop::Hard, false));
+        let latch = HaltLatch::new(false);
+        assert!(latch.observe(Stop::Hard));
         for _ in 0..10 {
-            assert!(latch.step(Stop::Soft, true));
+            assert!(latch.observe(Stop::Soft));
         }
     }
 
-    /// K6: one clean empty poll (truncate-then-write) keeps Hard.
+    /// chela#1041: no poll ever lowers the latch, whatever it reads.
     #[test]
-    fn halt_latch_one_clean_low_keeps_hard() {
-        let mut latch = HaltLatch::new(false);
-        assert!(latch.step(Stop::Hard, false));
-        assert!(latch.step(Stop::Soft, false));
-        assert!(latch.step(Stop::Hard, false));
-        assert!(latch.step(Stop::None, false));
-        assert!(latch.step(Stop::Hard, false));
+    fn halt_latch_never_releases_on_its_own() {
+        let latch = HaltLatch::new(false);
+        assert!(latch.observe(Stop::Hard));
+        for read in [Stop::None, Stop::Soft].repeat(10) {
+            assert!(latch.observe(read));
+        }
+        assert!(
+            HaltLatch::new(true).observe(Stop::None),
+            "a start-up hard holds"
+        );
     }
 
-    /// K7: two clean non-Hard polls release.
-    #[test]
-    fn halt_latch_two_clean_low_releases() {
-        let mut latch = HaltLatch::new(false);
-        assert!(latch.step(Stop::Hard, false));
-        assert!(latch.step(Stop::Soft, false));
-        assert!(!latch.step(Stop::None, false));
-        assert!(latch.step(Stop::Hard, false), "raising is immediate");
-    }
-
-    /// K8: an error resets the clean count.
-    #[test]
-    fn halt_latch_error_resets_count() {
-        let mut latch = HaltLatch::new(false);
-        assert!(latch.step(Stop::Hard, false));
-        assert!(latch.step(Stop::Soft, false));
-        assert!(latch.step(Stop::Soft, true));
-        assert!(latch.step(Stop::Soft, false));
-        assert!(!latch.step(Stop::Soft, false));
-    }
-
-    /// K9: an error with no earlier Hard is Soft.
+    /// K9: a read error (polled as Soft) with no earlier Hard does not raise the latch.
     #[test]
     fn halt_latch_error_without_hard_is_soft() {
-        let mut latch = HaltLatch::new(false);
-        assert!(!latch.step(Stop::Soft, true));
+        let latch = HaltLatch::new(false);
+        assert!(!latch.observe(Stop::Soft));
     }
 
     /// A STOP path replaced by a directory while Hard never unhalts.
@@ -1518,8 +1909,8 @@ mod tests {
         assert!(!hub.armed());
     }
 
-    /// K2: an unarmed session enforces a Hard written later, cancels the
-    /// mid-turn token once per period and releases after two clean polls.
+    /// K2: an unarmed session enforces a Hard written later and cancels the mid-turn
+    /// token once per period.
     #[test]
     fn unarmed_session_enforces_hard() {
         let home = tempfile::tempdir().expect("tmp");
@@ -1528,52 +1919,51 @@ mod tests {
             background: Some(Arc::clone(&bg)),
             home: home.path().to_path_buf(),
             session: Some("a".to_string()),
-            start_hard: false,
+            halt: Arc::new(HaltLatch::new(false)),
         };
         let token = CancellationToken::new();
         let running = AtomicBool::new(true);
         let mut seen = idle_seen();
         halt_tick(&unarmed, &running, &token, &mut seen);
         assert!(!bg.halted() && !token.is_cancelled());
-        let path = write_stop(home.path(), "STOP-a", "hard");
+        write_stop(home.path(), "STOP-a", "hard");
         halt_tick(&unarmed, &running, &token, &mut seen);
         assert!(bg.halted() && token.is_cancelled());
         assert!(seen.cancelled);
-        // K3: removing the file releases after two clean polls.
-        std::fs::remove_file(&path).expect("rm");
-        halt_tick(&unarmed, &running, &token, &mut seen);
-        assert!(bg.halted());
-        halt_tick(&unarmed, &running, &token, &mut seen);
-        assert!(!bg.halted() && !seen.cancelled);
     }
 
-    /// K3: the hub stays unarmed when the STOP file is removed.
+    /// B4 (chela#1041): a hard STOP at start survives the file's removal in an unarmed
+    /// session; `/proactive resume` releases it and the hub stays unarmed.
     #[test]
-    fn unarmed_release_keeps_hub_unarmed() {
+    fn unarmed_session_hard_survives_removal() {
         let home = tempfile::tempdir().expect("tmp");
         let path = write_stop(home.path(), "STOP", "hard");
         let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
         let bg = Arc::new(Background::with_limits(1, 4));
-        let Setup::Unarmed(unarmed) = setup(
+        let setup = setup(
             Arc::clone(&hub),
             home.path().to_path_buf(),
             "a",
             Some(Arc::clone(&bg)),
             None,
-        ) else {
+        );
+        let control = setup.control();
+        let Setup::Unarmed(unarmed) = setup else {
             panic!("expected unarmed");
         };
         std::fs::remove_file(&path).expect("rm");
         let (token, running) = (CancellationToken::new(), AtomicBool::new(false));
-        let mut seen = StopSeen {
-            level: Stop::None,
-            cancelled: false,
-            latch: HaltLatch::new(unarmed.start_hard),
-        };
-        for _ in 0..2 {
+        let mut seen = idle_seen();
+        for _ in 0..3 {
             halt_tick(&unarmed, &running, &token, &mut seen);
+            assert!(bg.halted(), "removal never lifts a hard STOP");
         }
-        assert!(!bg.halted());
+        assert_eq!(
+            control.resume(),
+            "[proactive] hard STOP released by /proactive resume"
+        );
+        halt_tick(&unarmed, &running, &token, &mut seen);
+        assert!(!bg.halted() && !seen.cancelled);
         assert!(!hub.armed());
     }
 

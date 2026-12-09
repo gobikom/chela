@@ -378,7 +378,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
     match parsed {
         Ok(Cli::Help) => {
             // Append only to explicit help so legacy parse-error stderr stays byte-identical.
-            print!("{USAGE}\nPROACTIVE ONE-SHOT:\n    -p <task> --proactive --proactive-max-wall <duration>\n    Use -p - to read stdin. STOP exits 8; the wall limit exits 9.\n    The deadline covers the parent only; forced exit may leave MCP children running.\n");
+            print!("{USAGE}\nPROACTIVE ONE-SHOT:\n    -p <task> --proactive --proactive-max-wall <duration>\n    Use -p - to read stdin. STOP exits 8; the wall limit exits 9.\n");
             ProcessExitCode::SUCCESS
         }
         Ok(Cli::Version) => {
@@ -7124,9 +7124,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     };
     let mut held_reported: Option<String> = None;
     // chela#999 PR-1: --proactive arms the hub unless a STOP file is present.
-    let (proactive, unarmed) = match wake_hub
-        .map(|hub| proactive::setup(hub, config.home().clone(), &agent_id, background, budget))
-    {
+    let setup = wake_hub
+        .map(|hub| proactive::setup(hub, config.home().clone(), &agent_id, background, budget));
+    // chela#1041: `/proactive resume` lifts a latched hard STOP, armed or not.
+    let halt_control = setup.as_ref().map(proactive::Setup::control);
+    let (proactive, unarmed) = match setup {
         Some(proactive::Setup::Armed(p)) => (Some(p), None),
         Some(proactive::Setup::Unarmed(u)) => (None, Some(u)),
         None => (None, None),
@@ -7156,7 +7158,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
         }
     }
-    let mut stop_reported = chela_kernel::wake::Stop::None;
+    let mut stop_reported = (chela_kernel::wake::Stop::None, false);
     let mut line = String::new();
     // chela#839 (B3): a pending steer runs ahead of queued plain lines.
     let mut pending_prompt: Option<String> = None;
@@ -7309,20 +7311,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // chela#999 PR-1 v2: one STOP read per recv, reported before any
                 // input is consumed (enforcement is the wake thread's halt flag).
                 let stop = proactive.as_ref().map(|p| {
-                    let (stop, path, _) = proactive::stop_state(&p.home, p.session.as_deref());
-                    if proactive::stop_changed(stop, &mut stop_reported)
+                    // chela#1041: the effective level (a latched hard STOP has no path).
+                    let (stop, path, _) = p.stop_state();
+                    if proactive::stop_changed((stop, path.is_some()), &mut stop_reported)
                         && stop != chela_kernel::wake::Stop::None
                     {
                         let event = proactive::stop_event(stop, path.as_deref(), &interrupt_token);
                         if let Event::ProactiveStop { hard, path } = &event {
-                            eprintln!(
-                                "[proactive] STOP file present ({path}): wakes held{}",
-                                if *hard {
-                                    "; cancelling running agents"
-                                } else {
-                                    ""
-                                }
-                            );
+                            eprintln!("{}", proactive::latched_line(*hard, path));
                         }
                         emitter.emit_lossy(&event);
                     }
@@ -7608,18 +7604,17 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         };
 
         let trimmed = prompt.trim();
-        // chela#999 PR-1: `/proactive` exists only in a --proactive session.
-        if let Some(p) = proactive.as_ref() {
-            if let Some(arg) = proactive_arg(trimmed) {
-                eprintln!(
-                    "{}",
-                    proactive::command(arg, &p.hub, std::time::Instant::now(), p.budget.as_deref())
-                );
-                if let Some(ref renderer) = text_renderer {
-                    lock_renderer(renderer).render_prompt_block();
-                }
-                continue;
+        // chela#999 PR-1: `/proactive` exists only in a --proactive session (chela#1041:
+        // armed or not, for `resume`).
+        if let Some(reply) = proactive_arg(trimmed).and_then(|arg| {
+            let now = std::time::Instant::now();
+            proactive::repl_command(arg, proactive.as_ref(), halt_control.as_ref(), now)
+        }) {
+            eprintln!("{reply}");
+            if let Some(ref renderer) = text_renderer {
+                lock_renderer(renderer).render_prompt_block();
             }
+            continue;
         }
         // chela#999 PR-5: `/proposals` exists only in an --unattended session.
         if let (Some(u), Some(arg)) = (&unattended, proposals::proposals_arg(trimmed)) {
@@ -12706,6 +12701,22 @@ mod tests {
         );
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1041/#1156 (B52): the REPL routes `/proactive` through `repl_command` (resume
+    /// works armed or not), reports the EFFECTIVE STOP level with `latched_line`, and the
+    /// help no longer claims the forced exit leaves MCP children running.
+    #[test]
+    fn proactive_resume_wiring_and_help() {
+        const SRC: &str = include_str!("main.rs");
+        let prod = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        assert_eq!(prod.matches("forced exit may leave").count(), 0);
+        assert_eq!(prod.matches("proactive::repl_command(").count(), 1);
+        assert_eq!(prod.matches("proactive::command(").count(), 0);
+        assert_eq!(prod.matches("proactive::latched_line(").count(), 1);
+        assert_eq!(prod.matches("p.stop_state()").count(), 1);
+        assert_eq!(prod.matches("proactive::stop_state(").count(), 0);
+        assert_eq!(prod.matches("proactive::Setup::control").count(), 1);
     }
 
     /// chela#366: all four production call sites must create the heartbeat

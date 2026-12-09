@@ -209,8 +209,13 @@ A proactive one-shot requires `--proactive-max-wall <duration>` and accepts
 input, startup, the turn and finalization. Cooperative exit records `process_end`.
 If the process is still blocked 35 seconds after the deadline, it exits 9 with
 only a best-effort stderr diagnostic. Uninterruptible kernel waits are outside
-this bound. It applies to the parent only; forced exit may leave stdio MCP
-children running (chela#1156).
+this bound. Before that exit, every tracked child process group (stdio MCP
+servers, bash and agent trees) gets SIGTERM, then SIGKILL after up to 2 seconds
+(chela#1156), so the exit can land up to about 2 seconds after the 35-second
+mark. Only tracked groups are swept: a child that left its group (`setsid`) or a
+`kill -9` of chela itself is not covered. A dropped stdio MCP client does the
+same TERM then KILL to its server's group, blocking the dropping thread up to
+2 seconds while a member survives SIGTERM.
 Once armed, the one-shot body, including building its output emitter, runs inside
 one panic boundary. A panic that unwinds out of it before finalization claims the
 terminal resolves to exit 10 (`task_error`), or to an outcome latched earlier. The

@@ -934,16 +934,19 @@ fn kill_process_group(child: &mut tokio::process::Child) -> bool {
     #[allow(unused_mut)]
     let mut tree_ended = true;
     if let Some(pid) = child.id() {
-        // Negative pid = the whole process group, which `process_group(0)` made equal to
-        // the child's own pid.
+        // The whole group (`process_group(0)` made pgid == pid); ESRCH (already exited)
+        // still counts as ended, any other failure does not (chela#1234).
         #[cfg(unix)]
         {
-            let group = -(pid as i32);
-            // SAFETY: `kill(2)` with a group id and SIGKILL. Failure is expected and ignored
-            // when the group has already exited.
-            unsafe {
-                libc::kill(group, libc::SIGKILL);
-            }
+            tree_ended = kill_group_ended(
+                pid as i32,
+                chela_policy::process_registry::signal,
+                || io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                || {
+                    std::thread::sleep(Duration::from_millis(5));
+                    drop(child.try_wait());
+                },
+            );
         }
         // Windows: the whole job, not just the leader (chela#1178 T4 PR-3).
         #[cfg(windows)]
@@ -959,6 +962,35 @@ fn kill_process_group(child: &mut tokio::process::Child) -> bool {
     let _ = child.start_kill();
     tree_ended
 }
+
+/// SIGKILL `pgid`'s group (chela#1234): true when it landed or the group was already gone
+/// (ESRCH). macOS says EPERM while every member is a dying or zombie process, so EPERM
+/// retries up to [`EPERM_RETRIES`] times, each after `reap` (pause, reap the leader); any
+/// other errno, or EPERM throughout, means the tree may still be running.
+#[cfg(unix)]
+fn kill_group_ended(
+    pgid: i32,
+    mut send: impl FnMut(i32, libc::c_int) -> bool,
+    mut errno: impl FnMut() -> i32,
+    mut reap: impl FnMut(),
+) -> bool {
+    let mut tries = 0;
+    loop {
+        if send(pgid, libc::SIGKILL) {
+            return true;
+        }
+        let error = errno();
+        if error != libc::EPERM || tries == EPERM_RETRIES {
+            return chela_policy::process_registry::kill_failure(false, error).is_none();
+        }
+        tries += 1;
+        reap();
+    }
+}
+
+/// Bound on the EPERM retries of [`kill_group_ended`] (about 100 ms with a 5 ms pause).
+#[cfg(unix)]
+const EPERM_RETRIES: u32 = 20;
 
 fn pipe_missing(stream: &str) -> io::Error {
     io::Error::other(format!("child {stream} pipe was not captured"))
@@ -976,8 +1008,8 @@ fn trim_to_cap(stdout: &mut Vec<u8>, stderr: &mut Vec<u8>) {
     stdout.truncate(stdout.len() - from_stdout);
 }
 
-/// The signal that ended a process; off unix a status always has a code, so 0.
-fn exit_signal(status: &ExitStatus) -> i32 {
+/// The signal that ended a process (0 off unix); the one definition (chela#1216).
+pub(crate) fn exit_signal(status: &ExitStatus) -> i32 {
     #[cfg(unix)]
     {
         std::os::unix::process::ExitStatusExt::signal(status).unwrap_or(0)
@@ -3243,5 +3275,84 @@ mod tests {
             !status.filesystem_active,
             "a refused launcher must not report filesystem confinement active"
         );
+    }
+
+    /// chela#1216: `exit_signal` is defined once, here (the needle is built so this test's
+    /// own text does not count).
+    #[test]
+    fn exit_signal_is_defined_once() {
+        let needle = concat!("fn ", "exit_signal(");
+        assert_eq!(include_str!("subagent.rs").matches(needle).count(), 0);
+        assert_eq!(include_str!("bash.rs").matches(needle).count(), 1);
+    }
+
+    /// chela#1234: a delivered SIGKILL ends the tree; the call is (pgid, SIGKILL).
+    #[cfg(unix)]
+    #[test]
+    fn kill_group_ended_delivered() {
+        use super::kill_group_ended;
+        let mut sent = Vec::new();
+        let ended = kill_group_ended(
+            42,
+            |pgid, sig| {
+                sent.push((pgid, sig));
+                true
+            },
+            || unreachable!("errno is read only after a failed send"),
+            || unreachable!("no reap after a delivered kill"),
+        );
+        assert!(ended);
+        assert_eq!(sent, [(42, libc::SIGKILL)]);
+    }
+
+    /// chela#1234: ESRCH means the group was already gone, so the tree ended.
+    #[cfg(unix)]
+    #[test]
+    fn kill_group_ended_esrch() {
+        use super::kill_group_ended;
+        assert!(kill_group_ended(42, |_, _| false, || libc::ESRCH, || {}));
+    }
+
+    /// chela#1234: EPERM is not "ended": the tree may still be running.
+    #[cfg(unix)]
+    #[test]
+    fn kill_group_ended_eperm() {
+        use super::kill_group_ended;
+        let mut reaps = 0;
+        assert!(!kill_group_ended(
+            42,
+            |_, _| false,
+            || libc::EPERM,
+            || reaps += 1
+        ));
+        assert_eq!(reaps, 20, "bounded: one reap per retry");
+    }
+
+    /// chela#1234: EINVAL is not "ended" either.
+    #[cfg(unix)]
+    #[test]
+    fn kill_group_ended_einval() {
+        use super::kill_group_ended;
+        assert!(!kill_group_ended(42, |_, _| false, || libc::EINVAL, || {}));
+    }
+
+    /// macOS answers `kill(-pgid)` with EPERM when every member is a zombie: after reaping
+    /// the leader the retry's ESRCH says the tree ended.
+    #[cfg(unix)]
+    #[test]
+    fn kill_group_ended_eperm_of_a_zombie_group_retries_after_reap() {
+        use super::kill_group_ended;
+        use std::cell::RefCell;
+        let errnos = RefCell::new(vec![libc::ESRCH, libc::EPERM]);
+        let mut reaps = 0;
+        let ended = kill_group_ended(
+            42,
+            |_, _| false,
+            || errnos.borrow_mut().pop().expect("one errno per send"),
+            || reaps += 1,
+        );
+        assert!(ended);
+        assert_eq!(reaps, 1);
+        assert_eq!(*errnos.borrow(), Vec::<i32>::new());
     }
 }

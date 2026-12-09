@@ -745,7 +745,8 @@ chela-kernel = 13135
 # 18499 -> 18504 (B46 chela#1059 B46: status() labels the token count (rustfmt-expanded format arguments), loc_bump): exact +5. Measured 18499 at origin/main 006bad8, 18504 at this head via scripts/loc-gate.sh. No MCP alternative: this is the consent view / goal path code that must change. No cap lowered.
 # 18504 -> 18533 (B48 chela#1263 item 3, loc_bump): exact +29, the fatal reader parses aligned lines before the cut-line lookback, and a lookback error keeps a readable aligned fatal, warns, and marks the credit status unknown. Measured 18504 at origin/main 88d8765, 18533 at this head via scripts/loc-gate.sh. No cap lowered.
 # 18533 -> 18550 (B48 chela#1263 item 3 round 2, loc_bump): exact +17, child_exit_stop (with a ChildFatal alias for the reader verdict) appends the readable child fatal message to the fail-closed unknown-credit stop so the parent keeps the diagnostic. Measured 18533 at the previous head 108e79f, 18550 at this head (rebased on origin/main e5c03381) via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 18550
+# 18550 -> 18571 (B52 chela#1041 #1212 #1234 #1216, loc_bump): exact +21, kill_group_ended checks the bash tree kill errno (ESRCH ok) with a bounded EPERM retry (macOS answers EPERM while every group member is dying or a zombie), two spawn seams, HARD_STOP_MSG text, minus the duplicate exit_signal. Measured 18550 at origin/main 6edd23ac, 18571 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 18571
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1727,7 +1728,8 @@ chela-tui = 4500
 # 16149 -> 16162 (chela#1191 #1180, B45 spawn gate, loc_bump): exact +13, with_spawn_policy installs the policy without a boundary and returns a notice (rustfmt-expanded), its call site prints it, and approve drops the redundant on_line(false). Measured 16149 at origin/main 882e950, 16162 at this head via scripts/loc-gate.sh. No cap lowered.
 # 16162 -> 16498 (B46 chela#1109 #1095 B46: consent-view renderer (render, render_value, redacted_value), stuck_notice, record_failure_line/store_error_line, per-site note_line, diff_note, block_line, loc_bump): exact +336. Measured 16162 at origin/main 006bad8, 16498 at this head via scripts/loc-gate.sh. No MCP alternative: this is the consent view / goal path code that must change. No cap lowered.
 # 16498 -> 16533 (B50 chela#1223 #1192 K4, loc_bump): exact +35, handoff_head_check and resumed_handoff_head_check (the --continue <id> --result path and the --continue/--resume selection path refuse an unreadable or mismatched HEAD with head-check-failed), StreamObserver and CompositeObserver on_kernel_note, approval_request session_scope. Measured 16498 at origin/main ab513a2, 16533 at this head via scripts/loc-gate.sh. No MCP alternative: this is the CLI wiring. No cap lowered.
-chela = 16533
+# 16533 -> 16738 (B52 chela#1041 #1156 #1212 #1074, loc_bump): exact +205, hard-STOP latch + /proactive resume (HaltLatch::observe shared by the poll and the REPL read, Resume/HaltControl/repl_command/latched_line, effective Proactive::stop_state), stage_two forced-exit sweep (named forced_sweep; its failure lines and observe notes are written off the watchdog thread with a bounded wait) + observe_note, unreadable-STOP wording. Measured 16533 at origin/main 6edd23ac (after B50), 16738 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 16738
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2090,8 +2092,9 @@ chela = 16533
 # 82522 -> 82564 (B47 chela#1275 #1269 #1265, loc_bump): exact +42, the sum of the bumped rows (chela-kernel +6, chela-context +36). Measured 82522 at origin/main 88d8765, 82564 at this head via scripts/loc-gate.sh. No cap lowered.
 # 82693 -> 82732 (B49 chela#1288 leftovers, loc_bump): exact +39, the two bumped rows (chela-context +36, chela-hooks +2) plus chela-rpc +1 and chela-policy +1 under their own caps, minus chela-kernel -1 (PostCompact push reflow). Measured 82693 at origin/main ead12880, 82732 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
+# 82831 -> 83252 (B52 chela#1041 #1156 #1212 #1234 #1216 #1074, loc_bump): exact +421, the bumped rows (chela +205, chela-tools +21) plus chela-policy +151 and chela-rpc +44 under their own caps. Measured 82831 at origin/main 6edd23ac (after B50), 83252 at this head via scripts/loc-gate.sh. No cap lowered.
+max = 83252
 # 82732 -> 82831 (B50 chela#1223 #1192, loc_bump): exact +99, the code added under the bumped rows (chela-kernel +40, chela +35, chela-orchestrate +21, chela-transport +3); the chela-kernel cap rises +39 because the base had one line of slack. Measured 82732 at origin/main ab513a2, 82831 at this head via scripts/loc-gate.sh. No cap lowered.
-max = 82831
 # 82564 -> 82693 (B48 chela#1263, loc_bump): exact +129, the sum of the bumped rows (chela-providers +77, chela-tools +46, chela-kernel +6). Measured 82564 at origin/main cc8fe512 (after B47), 82693 at this head via scripts/loc-gate.sh. No cap lowered.
 # 72071 -> 72286 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): the six raises above (210) plus 5 in an under-cap crate. Measured 72071 at origin/main, 72286 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71890 -> 72071 (chela batch C (#1197, #1234, #1259 Lows), loc_bump, 2026-12-05): the chela, chela-tools and chela-transport raises above. Measured 71890 at origin/main, 72071 at this head via scripts/loc-gate.sh. No cap lowered.

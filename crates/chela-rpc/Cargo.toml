@@ -18,3 +18,5 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# chela#1156: tests/mcp_sweep.rs resets the process-wide shutdown flag after a sweep.
+chela-policy = { workspace = true, features = ["test-support"] }

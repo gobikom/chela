@@ -259,7 +259,7 @@ mod tests {
         assert!(!group_alive(&group), "the TERM-ignoring member survived");
     }
 
-    /// chela#1008: `kill_all`, the one-shot exit sweep, SIGKILLs every tracked group,
+    /// chela#1008: `kill_all`, the SIGKILL-only exit sweep, SIGKILLs every tracked group,
     /// a TERM-ignoring member included.
     #[test]
     fn kill_all_kills_every_tracked_group() {
