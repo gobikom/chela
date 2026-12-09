@@ -334,6 +334,15 @@ impl Spend {
             .saturating_sub(self.unpriced_calls)
     }
 
+    /// Adds one call on a flat-subscription endpoint (OpenCode Go): priced, at 0. A call that
+    /// carried no usage block is still counted as missing, as in [`Self::add`].
+    pub fn add_flat(&mut self, usage: Option<TokenUsage>) {
+        self.calls = self.calls.saturating_add(1);
+        if usage.is_none() {
+            self.usage_missing_calls = self.usage_missing_calls.saturating_add(1);
+        }
+    }
+
     #[must_use]
     pub fn known_usd(&self) -> Option<f64> {
         (self.calls == 0 || self.priced_calls() > 0).then_some(self.usd)
@@ -900,6 +909,23 @@ mod tests {
             pricing_for_model("claude-opus-5.5").map(|p| p.input_cost_per_million),
             Some(4.0)
         );
+    }
+
+    /// chela#1288 F1: a flat-subscription call is priced at 0, not unknown, and a call with
+    /// no usage block is still usage-missing.
+    #[test]
+    fn spend_add_flat_is_free_but_still_counted() {
+        let usage = TokenUsage {
+            input_tokens: 1_000_000,
+            ..TokenUsage::default()
+        };
+        let mut spend = Spend::default();
+        spend.add_flat(Some(usage));
+        assert_eq!(spend.known_usd(), Some(0.0));
+        assert_eq!((spend.calls, spend.unpriced_calls), (1, 0));
+        spend.add_flat(None);
+        assert_eq!((spend.calls, spend.usage_missing_calls), (2, 1));
+        assert_eq!(spend.known_usd(), Some(0.0));
     }
 
     /// chela#884: a spend is unknown (`None`), never $0, when calls were made and none was

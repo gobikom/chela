@@ -1087,6 +1087,12 @@ impl ApiClient for FallbackApiClient {
             .echoes_reasoning()
     }
 
+    fn flat_rate(&self) -> bool {
+        self.groups[self.active_group].models[self.active_model]
+            .client
+            .flat_rate()
+    }
+
     // chela#748: delegate to the active candidate so a `/model` switch (which
     // builds the new candidate via build_bare_client with these same tools —
     // see fallback_client.rs) is reflected here too.
@@ -1733,6 +1739,28 @@ mod tests {
         assert!(!fb.echoes_reasoning());
         fb.switch_model(0, 0).expect("switch back");
         assert!(fb.echoes_reasoning());
+    }
+
+    /// chela#1288 F1: `flat_rate` follows the ACTIVE candidate too (Go vs Zen after `/model`),
+    /// or a dropped override silently reports Go calls at a per-token price.
+    #[test]
+    fn flat_rate_follows_the_active_candidate() {
+        struct Flat(bool);
+        impl ApiClient for Flat {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                unreachable!("not streamed in this test")
+            }
+            fn flat_rate(&self) -> bool {
+                self.0
+            }
+        }
+        let mut fb = FallbackApiClient::new("a".into(), Box::new(Flat(true)), "m0".into())
+            .add_model(Box::new(Flat(false)), "m1".into());
+        assert!(fb.flat_rate());
+        fb.switch_model(0, 1).expect("switch to the second model");
+        assert!(!fb.flat_rate());
+        fb.switch_model(0, 0).expect("switch back");
+        assert!(fb.flat_rate());
     }
 
     #[test]
@@ -3005,6 +3033,7 @@ mod tests {
                     .map(|i| FailedCall {
                         model: None,
                         usage: usage.filter(|_| i == 0),
+                        flat: false,
                     })
                     .collect()
             }

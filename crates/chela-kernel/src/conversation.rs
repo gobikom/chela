@@ -88,6 +88,9 @@ pub struct FailedCall {
     /// The model it was sent to; `None` = the client's `active_model()`.
     pub model: Option<String>,
     pub usage: Option<TokenUsage>,
+    /// chela#1288: the client that sent it was on a flat-subscription endpoint (OpenCode Go),
+    /// so the call costs 0. Set by that client, never inferred from the model name.
+    pub flat: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +247,12 @@ pub trait ApiClient {
         false
     }
 
+    /// Whether the live endpoint is a flat subscription (OpenCode Go), so its calls report
+    /// cost 0 rather than a per-token estimate from the model id. Default `false`.
+    fn flat_rate(&self) -> bool {
+        false
+    }
+
     /// chela#518: locate a switchable candidate by name, as
     /// `(provider_group_index, model_index)`. `None` when the client has no
     /// such model (or does not support switching at all).
@@ -374,6 +383,10 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn echoes_reasoning(&self) -> bool {
         (**self).echoes_reasoning()
+    }
+
+    fn flat_rate(&self) -> bool {
+        (**self).flat_rate()
     }
 
     // chela#904 review: forwarding is mandatory here too — a call through
@@ -595,6 +608,10 @@ mod box_dyn_api_client_forwarding_tests {
             true
         }
 
+        fn flat_rate(&self) -> bool {
+            true
+        }
+
         fn take_failed_calls(&mut self) -> Vec<super::FailedCall> {
             vec![FailedCall::default()]
         }
@@ -603,7 +620,7 @@ mod box_dyn_api_client_forwarding_tests {
     /// chela#904 review (round 2): generalizes the guard beyond the two
     /// methods already known to have been missed from `impl ApiClient for
     /// Box<dyn ApiClient>` — `concurrency_key` (chela#882/#904, this PR)
-    /// and `has_redactor` (chela#825, an earlier wrapper) — to cover all 18
+    /// and `has_redactor` (chela#825, an earlier wrapper) — to cover all 19
     /// default-bearing methods on the trait. A call through
     /// `Box<dyn ApiClient>` resolves to this impl before the inner
     /// client's own vtable entry, so any method this impl does not
@@ -758,6 +775,10 @@ mod box_dyn_api_client_forwarding_tests {
         assert!(
             boxed.echoes_reasoning(),
             "echoes_reasoning must forward to the boxed client, not fall back to false"
+        );
+        assert!(
+            boxed.flat_rate(),
+            "flat_rate must forward to the boxed client, not fall back to false"
         );
         assert_eq!(
             boxed.take_failed_calls().len(),
@@ -2099,6 +2120,9 @@ fn spawn_verify_command(
         .process_group(0);
     // chela#893: no inherited startup injection, and an empty signal mask.
     chela_policy::child_env::harden_std(&mut cmd);
+    // chela#1288 F6: the verify command is a repo-configured command, not a provider client:
+    // it gets no provider key, as a `bash` child does not.
+    chela_policy::child_env::scrub_credentials_std(&mut cmd);
     #[cfg(test)]
     VERIFY_SPAWNS.with(|n| n.set(n.get() + 1));
     let mut child = match cmd.spawn() {
@@ -2673,6 +2697,19 @@ pub trait TurnObserver {
         _side_call: bool,
         _usage: Option<&TokenUsage>,
     ) {
+    }
+    /// chela#1288 F1: [`Self::on_provider_usage`] plus whether the call ran on a flat-subscription
+    /// endpoint (cost 0). The kernel calls this one; the default drops `flat` and forwards, so an
+    /// observer that does not price calls needs no change.
+    fn on_provider_call(
+        &mut self,
+        iteration: Option<u32>,
+        model: Option<&str>,
+        side_call: bool,
+        usage: Option<&TokenUsage>,
+        _flat: bool,
+    ) {
+        self.on_provider_usage(iteration, model, side_call, usage);
     }
     fn on_compact(&mut self, _before_tokens: usize, _after_tokens: usize) {}
     /// chela#844 W3-2 round 2 (I2): a compaction outcome that emits no
@@ -5869,16 +5906,22 @@ where
     /// model it went to, with whatever usage the provider reported before failing.
     fn report_failed_calls(&mut self, iteration: Option<u32>, side_call: bool) {
         for call in self.api_client.take_failed_calls() {
+            let flat = call.flat;
             let model = call
                 .model
                 .or_else(|| self.api_client.active_model().map(str::to_string));
-            self.spend
-                .add(call.usage, model.as_deref(), self.model_table.as_deref());
-            self.observer.on_provider_usage(
+            if flat {
+                self.spend.add_flat(call.usage);
+            } else {
+                self.spend
+                    .add(call.usage, model.as_deref(), self.model_table.as_deref());
+            }
+            self.observer.on_provider_call(
                 iteration,
                 model.as_deref(),
                 side_call,
                 call.usage.as_ref(),
+                flat,
             );
         }
     }
@@ -5908,6 +5951,8 @@ where
         mut calls: Vec<(Option<String>, Option<TokenUsage>)>,
     ) {
         let active = self.api_client.active_model().map(str::to_string);
+        // Only the client's own call is flat; a subprocess turn's `calls` name their own models.
+        let flat = self.api_client.flat_rate() && calls.is_empty();
         if calls.is_empty() {
             calls.push((None, usage));
         }
@@ -5916,10 +5961,14 @@ where
             .map(|(model, usage)| (model, usage, side_call));
         for (model, usage, side) in calls.chain(tail.map(|tail| (None, Some(tail), true))) {
             let model = model.or_else(|| active.clone());
-            self.spend
-                .add(usage, model.as_deref(), self.model_table.as_deref());
+            if flat {
+                self.spend.add_flat(usage);
+            } else {
+                self.spend
+                    .add(usage, model.as_deref(), self.model_table.as_deref());
+            }
             self.observer
-                .on_provider_usage(iteration, model.as_deref(), side, usage.as_ref());
+                .on_provider_call(iteration, model.as_deref(), side, usage.as_ref(), flat);
         }
     }
 
@@ -10347,6 +10396,47 @@ mod tests {
         );
     }
 
+    /// chela#1288 F6: provider API keys never reach a verify / test_after_edit child, while an
+    /// ordinary variable still does (the scrub is by name, not a blanket `env_clear`).
+    #[test]
+    fn verify_child_gets_no_provider_keys() {
+        let _guard = crate::test_env_lock();
+        let mut planted: Vec<&str> = chela_policy::child_env::CREDENTIAL_ENV_KEYS.to_vec();
+        planted.extend(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]);
+        let control = "CHELA_F6_CONTROL";
+        let saved: Vec<_> = planted
+            .iter()
+            .chain([&control])
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
+        for key in &planted {
+            std::env::set_var(key, "fixture-secret");
+        }
+        std::env::set_var(control, "kept");
+        let result = super::run_verify_command("env", None);
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        for key in &planted {
+            assert!(
+                !result
+                    .stdout
+                    .lines()
+                    .any(|l| l.starts_with(&format!("{key}="))),
+                "{key} reached the verify command"
+            );
+        }
+        assert!(!result.stdout.contains("fixture-secret"));
+        assert!(
+            result.stdout.lines().any(|l| l == "CHELA_F6_CONTROL=kept"),
+            "an ordinary variable must still reach the child: {}",
+            result.stdout
+        );
+    }
+
     /// chela#651 P1a: an interrupt that lands before a turn starts is NOT
     /// erased by `run_turn` (only the supervisor re-arms the token): the turn
     /// ends `Interrupted` at the loop-top poll, before any provider call.
@@ -13678,14 +13768,26 @@ mod tests {
         failed: Vec<super::FailedCall>,
         summary_tail: bool,
         summary_calls: bool,
+        /// chela#1288: report as a flat-subscription endpoint (OpenCode Go).
+        flat: bool,
+        /// chela#1288: report as an echoing-reasoning client (DeepSeek thinking).
+        echo: bool,
     }
 
     impl ApiClient for SpendScript {
+        fn flat_rate(&self) -> bool {
+            self.flat
+        }
+        fn echoes_reasoning(&self) -> bool {
+            self.echo
+        }
+
         fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
             if self.fail {
                 self.failed.push(super::FailedCall {
                     model: None,
                     usage: self.fail_usage,
+                    flat: self.flat,
                 });
                 return Err(RuntimeError::new("overloaded_error after message_start"));
             }
@@ -13770,6 +13872,8 @@ mod tests {
             failed: Vec::new(),
             summary_tail: false,
             summary_calls: false,
+            flat: false,
+            echo: false,
         };
         ConversationRuntime::new(
             session,
@@ -13804,6 +13908,144 @@ mod tests {
                 .known_usd()
                 .is_some_and(|c| (c - 900.0 * (2.0 + 5.0) / 1e6).abs() < 1e-12),
             "Sonnet's rate then Opus's: {spend:?}"
+        );
+    }
+
+    /// chela#1288 F1: a flat-subscription endpoint (OpenCode Go) reports cost 0 for the same
+    /// calls a metered one prices, through both the answered and the failed-call paths. The
+    /// calls are still counted, and a usage-less call is still usage-missing, not hidden.
+    #[test]
+    fn flat_rate_client_reports_zero_cost_and_metered_stays_priced() {
+        let mut metered = spend_runtime(false, None);
+        metered.run_turn("go").expect("metered turn");
+        assert!(metered.spend().known_usd().is_some_and(|c| c > 0.0));
+
+        let mut flat = spend_runtime(false, None);
+        flat.api_client.flat = true;
+        flat.run_turn("go").expect("flat turn");
+        let spend = flat.spend();
+        assert_eq!(spend.known_usd(), Some(0.0), "{spend:?}");
+        assert_eq!(
+            spend.unpriced_calls, 0,
+            "free is priced, not unknown: {spend:?}"
+        );
+        assert_eq!(spend.calls, metered.spend().calls, "same calls counted");
+        assert_eq!(
+            spend.usage_missing_calls,
+            metered.spend().usage_missing_calls
+        );
+
+        let mut failing = spend_runtime(true, Some(MILLION_IN));
+        failing.api_client.flat = true;
+        assert!(failing.run_turn("go").is_err());
+        let spend = failing.spend();
+        assert_eq!(
+            (spend.calls, spend.known_usd()),
+            (1, Some(0.0)),
+            "{spend:?}"
+        );
+    }
+
+    /// chela#1288 F1 (review): a failed call is free iff the client that sent it said so. The
+    /// active client being flat does not zero a call tagged metered (a failover from Zen), and a
+    /// flat-tagged call stays free whatever model it names.
+    #[test]
+    fn failed_call_cost_follows_its_own_flat_tag() {
+        let opus = |flat| super::FailedCall {
+            model: Some("claude-opus-4-6".to_string()),
+            usage: Some(MILLION_IN),
+            flat,
+        };
+        for (flat_tag, active_flat) in [(false, true), (true, false)] {
+            let mut runtime = spend_runtime(false, None);
+            runtime.api_client.flat = active_flat;
+            runtime.api_client.failed.push(opus(flat_tag));
+            runtime.report_failed_calls(None, false);
+            let spend = runtime.spend();
+            assert_eq!(spend.calls, 1, "{spend:?}");
+            let cost = spend.known_usd();
+            if flat_tag {
+                assert_eq!(cost, Some(0.0), "{spend:?}");
+            } else {
+                assert!(
+                    cost.is_some_and(|c| c > 0.0),
+                    "metered call stays priced: {spend:?}"
+                );
+            }
+        }
+    }
+
+    /// chela#1288 F1 (orchestrator live test): the observer that prices the bin ledger is told
+    /// which calls are flat, for answered and for failed calls, so task_end agrees with `Spend`.
+    #[test]
+    fn observer_is_told_which_calls_are_flat() {
+        use std::{cell::RefCell, rc::Rc};
+        struct Flats(Rc<RefCell<Vec<bool>>>);
+        impl TurnObserver for Flats {
+            fn on_provider_call(
+                &mut self,
+                _: Option<u32>,
+                _: Option<&str>,
+                _: bool,
+                _: Option<&TokenUsage>,
+                flat: bool,
+            ) {
+                self.0.borrow_mut().push(flat);
+            }
+        }
+        for (flat, fail) in [(true, false), (false, false), (true, true), (false, true)] {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let mut runtime = spend_runtime(fail, Some(MILLION_IN));
+            runtime.api_client.flat = flat;
+            runtime = runtime.with_observer(Box::new(Flats(seen.clone())));
+            let _ = runtime.run_turn("go");
+            let seen = seen.borrow();
+            assert!(
+                !seen.is_empty(),
+                "calls are reported (flat={flat}, fail={fail})"
+            );
+            assert!(
+                seen.iter().all(|f| *f == flat),
+                "{seen:?} flat={flat} fail={fail}"
+            );
+        }
+    }
+
+    /// chela#1288 F4: the runtime's own `session_estimate` / `session_exhausted` count the
+    /// current loop's reasoning only when the live client echoes it.
+    #[test]
+    fn session_estimate_and_exhausted_follow_echoes_reasoning() {
+        let mut runtime = spend_runtime(false, None);
+        // Window 20_000 -> compaction target 12_000 tokens; 80_000 chars of reasoning is 20_000.
+        runtime = runtime.with_context_window(20_000);
+        runtime.session = Session::new();
+        runtime.session.push(ConversationMessage::user_text("go"));
+        runtime.session.push(ConversationMessage::assistant(vec![
+            ContentBlock::Reasoning {
+                text: "r".repeat(80_000),
+            },
+            ContentBlock::ToolUse {
+                id: "t1".to_string(),
+                name: "noop".to_string(),
+                input: "{}".to_string(),
+            },
+        ]));
+        runtime
+            .session
+            .push(ConversationMessage::tool_result("t1", "noop", "ok", false));
+
+        let plain = runtime.session_estimate();
+        assert!(
+            !runtime.session_exhausted(),
+            "reasoning is not sent: {plain}"
+        );
+
+        runtime.api_client.echo = true;
+        let echoed = runtime.session_estimate();
+        assert!(echoed >= plain + 19_000, "{echoed} vs {plain}");
+        assert!(
+            runtime.session_exhausted(),
+            "echoed reasoning fills the target: {echoed}"
         );
     }
 

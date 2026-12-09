@@ -14,6 +14,40 @@ use std::io;
 /// Startup-injection variables removed by exact name.
 pub const STARTUP_INJECTION_KEYS: [&str; 5] = ["BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PS4"];
 
+/// Credential variables removed from a child by exact name: provider and tool API keys and
+/// the Claude CLI's own. One list for `bash` children, the verify command and the agent-sdk
+/// subprocess (chela#1288 F6). Prefix families (`ANTHROPIC_`, `CHELA_`) stay with each caller.
+pub const CREDENTIAL_ENV_KEYS: [&str; 9] = [
+    "CLAUDE_CONFIG_HOME",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "TAVILY_API_KEY",
+    "BRAVE_SEARCH_API_KEY",
+    "HAL_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENCODE_API_KEY",
+    "OPENAI_API_KEY",
+    "GLM_API_KEY",
+];
+
+/// Credential variable families removed by prefix: a future `ANTHROPIC_*` secret must not
+/// start leaking the day it is introduced. (`bash` also strips `CHELA_`, which is chela's own
+/// configuration rather than a credential; callers that want it add it themselves.)
+pub const CREDENTIAL_ENV_PREFIXES: [&str; 1] = ["ANTHROPIC_"];
+
+/// Remove [`CREDENTIAL_ENV_KEYS`] and every [`CREDENTIAL_ENV_PREFIXES`] variable from
+/// `command`'s environment.
+pub fn scrub_credentials_std(command: &mut std::process::Command) {
+    for key in CREDENTIAL_ENV_KEYS {
+        command.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if CREDENTIAL_ENV_PREFIXES.iter().any(|p| name.starts_with(p)) {
+            command.env_remove(&key);
+        }
+    }
+}
+
 /// Exported bash functions arrive as `BASH_FUNC_<name>%%`.
 pub const STARTUP_INJECTION_PREFIX: &str = "BASH_FUNC_";
 
@@ -82,6 +116,23 @@ pub fn harden_std(command: &mut std::process::Command) {
 #[cfg(test)]
 mod tests {
     use super::startup_injection_keys;
+
+    /// Every exact key is removed whatever the ambient environment holds; prefix-matched
+    /// variables are removed on top of them (those depend on the environment, so they are
+    /// checked through a real child in the kernel's verify test).
+    #[test]
+    fn scrub_credentials_std_removes_every_listed_key() {
+        let mut command = std::process::Command::new("true");
+        super::scrub_credentials_std(&mut command);
+        let removed: Vec<String> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        for key in super::CREDENTIAL_ENV_KEYS {
+            assert!(removed.iter().any(|r| r == key), "{key} not removed");
+        }
+    }
 
     #[test]
     fn startup_injection_keys_matches_prefix_and_exact() {

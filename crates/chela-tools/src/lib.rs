@@ -3783,6 +3783,7 @@ impl ApiClient for AnthropicRuntimeClient {
             Some(usage) => self.failed_calls.push(FailedCall {
                 model: named.and_then(|n| chela_providers::serving_model(&api_model, &n)),
                 usage: usage.filter(|_| saw_delta),
+                flat: false,
             }),
             // An interrupt before the stream opened: the request was in flight.
             None if result.is_err() && issued => self.failed_calls.push(FailedCall::default()),
@@ -4481,10 +4482,23 @@ impl OpenAIRuntimeClient {
     }
 }
 
-impl ApiClient for OpenAIRuntimeClient {
-    fn echoes_reasoning(&self) -> bool {
+impl OpenAIRuntimeClient {
+    /// The one source for "this request runs with thinking on": `stream()` sends the
+    /// `thinking` field iff it holds, and the kernel counts echoed reasoning iff it holds.
+    fn thinking_enabled(&self) -> bool {
         let kind = chela_providers::ProviderKind::detect(&self.model);
         kind.echoes_reasoning(kind.wire_model(&self.model.replace("[1m]", "")))
+    }
+}
+
+impl ApiClient for OpenAIRuntimeClient {
+    fn echoes_reasoning(&self) -> bool {
+        self.thinking_enabled()
+    }
+
+    fn flat_rate(&self) -> bool {
+        self.client
+            .is_flat_rate(chela_providers::ProviderKind::detect(&self.model))
     }
 
     fn set_send_guard(
@@ -4500,7 +4514,13 @@ impl ApiClient for OpenAIRuntimeClient {
     }
 
     fn take_failed_calls(&mut self) -> Vec<FailedCall> {
-        std::mem::take(&mut self.failed_calls)
+        // The flag is this client's: a fallback wrapper then keeps it per candidate.
+        let flat = self.flat_rate();
+        let mut calls = std::mem::take(&mut self.failed_calls);
+        for call in &mut calls {
+            call.flat = flat;
+        }
+        calls
     }
 
     fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
@@ -4572,8 +4592,8 @@ impl ApiClient for OpenAIRuntimeClient {
         let wire_model = kind.wire_model(&stripped).to_string();
         // Thinking is DeepSeek's switch: DeepSeek itself, or an OpenCode id that is a DeepSeek
         // model. Other `opencode/*` upstreams get no `thinking` field.
-        let thinking = kind
-            .echoes_reasoning(&wire_model)
+        let thinking = self
+            .thinking_enabled()
             .then(|| serde_json::json!({"type": "enabled"}));
         let openai_messages = chela_providers::openai::messages_to_openai(
             system.as_deref(),
@@ -7301,6 +7321,68 @@ mod tests {
             1,
             "AnthropicRuntimeClient must carry extra_tools even when a bridge is also configured (chela#814)"
         );
+    }
+
+    /// chela#1288 F1: the runtime client is flat-rate only for an OpenCode model on the Go
+    /// endpoint, and tags the failed calls it hands out; `thinking_enabled` (the one source of
+    /// the `thinking` request field) follows the model, not the endpoint.
+    #[test]
+    fn runtime_client_flat_rate_is_opencode_on_go_only() {
+        let client = |model: &str, url: &str| {
+            super::OpenAIRuntimeClient::new_from_client(
+                chela_providers::openai::OpenAIClient::new(chela_providers::Credential::new(
+                    "test-key",
+                ))
+                .with_base_url(url),
+                model,
+                LoopConfig::default(),
+                BTreeSet::new(),
+            )
+            .expect("local client construction cannot fail")
+        };
+        let (go, zen) = (
+            "https://opencode.ai/inference/go/v1",
+            "https://opencode.ai/zen/v1",
+        );
+        assert!(chela_kernel::ApiClient::flat_rate(&client(
+            "opencode/glm-5.2",
+            go
+        )));
+        assert!(!chela_kernel::ApiClient::flat_rate(&client(
+            "opencode/glm-5.2",
+            zen
+        )));
+        assert!(!chela_kernel::ApiClient::flat_rate(&client(
+            "deepseek-flash",
+            go
+        )));
+
+        let mut flat = client("opencode/glm-5.2", go);
+        flat.failed_calls.push(chela_kernel::FailedCall::default());
+        let taken = chela_kernel::ApiClient::take_failed_calls(&mut flat);
+        assert!(taken.iter().all(|c| c.flat) && taken.len() == 1);
+        let mut metered = client("opencode/glm-5.2", zen);
+        metered
+            .failed_calls
+            .push(chela_kernel::FailedCall::default());
+        assert!(chela_kernel::ApiClient::take_failed_calls(&mut metered)
+            .iter()
+            .all(|c| !c.flat));
+
+        for (model, thinking) in [
+            ("deepseek-flash", true),
+            ("opencode/deepseek-v4.1-flash", true),
+            ("opencode/glm-5.2", false),
+            ("glm-5.2", false),
+        ] {
+            let c = client(model, go);
+            assert_eq!(c.thinking_enabled(), thinking, "{model}");
+            assert_eq!(
+                chela_kernel::ApiClient::echoes_reasoning(&c),
+                thinking,
+                "{model}"
+            );
+        }
     }
 
     /// L1: the local token estimate counts reasoning only for a client that echoes it:

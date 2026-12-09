@@ -214,6 +214,12 @@ pub fn grok_proxy_root() -> Result<String, ApiError> {
         .to_string())
 }
 
+/// Whether requests to `base_url` are covered by a flat subscription, so no per-token cost
+/// applies (OpenCode Go). The one rule behind both the paid guard and the reported cost.
+pub fn is_flat_rate(kind: ProviderKind, base_url: &str) -> bool {
+    kind == ProviderKind::OpenCode && is_opencode_go(base_url)
+}
+
 /// OpenCode Go is a flat subscription at `opencode.ai/inference/go/...`; Zen is pay per token.
 fn is_opencode_go(base_url: &str) -> bool {
     reqwest::Url::parse(base_url).is_ok_and(|u| {
@@ -246,7 +252,7 @@ pub enum ProviderAuth {
 /// (flat subscription): it is not metered per token.
 pub fn is_paid_api(kind: ProviderKind, auth: &ProviderAuth, base_url: &str) -> bool {
     use crate::client::{is_oauth_access_token, DEFAULT_BASE_URL};
-    if kind == ProviderKind::OpenCode && is_opencode_go(base_url) {
+    if is_flat_rate(kind, base_url) {
         return false;
     }
     matches!(
@@ -949,6 +955,13 @@ mod tests {
         // The Go path never un-meters another provider.
         let go = "https://opencode.ai/inference/go/v1";
         assert!(is_paid_api(ProviderKind::DeepSeek, &key, go));
+        // chela#1288 F1: the cost path reads the same rule.
+        assert!(is_flat_rate(ProviderKind::OpenCode, go));
+        assert!(!is_flat_rate(
+            ProviderKind::OpenCode,
+            "https://opencode.ai/zen/v1"
+        ));
+        assert!(!is_flat_rate(ProviderKind::DeepSeek, go));
     }
 
     #[test]

@@ -75,6 +75,12 @@ impl OpenAIClient {
             .map(PaidGuard::new);
     }
 
+    /// Whether this client's endpoint is a flat subscription (OpenCode Go): calls cost 0.
+    #[must_use]
+    pub fn is_flat_rate(&self, kind: crate::ProviderKind) -> bool {
+        crate::provider::is_flat_rate(kind, &self.base_url)
+    }
+
     pub fn new(api_key: Credential) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
@@ -1660,5 +1666,72 @@ mod error_body_deadline {
                 .expect("a priced paid send is not refused");
             server.join().unwrap();
         }
+    }
+}
+
+/// chela#1288 F3: `set_send_guard` installs the paid guard for a metered endpoint and none for
+/// OpenCode Go (flat subscription); a guard is never installed by a `None`.
+#[cfg(test)]
+mod send_guard_install {
+    use super::*;
+    use crate::ProviderKind;
+    use chela_context::paid_budget::{BudgetError, Reservation, SendGuard, Settlement};
+    use std::sync::Arc;
+
+    struct Refuse;
+    impl SendGuard for Refuse {
+        fn reserve(&self, _estimate_micros: i64) -> Result<Reservation, BudgetError> {
+            Err(BudgetError::Exhausted)
+        }
+        fn settle(&self, _: Reservation, _: Settlement) -> Result<bool, BudgetError> {
+            Ok(false)
+        }
+    }
+
+    fn installed(kind: ProviderKind, base_url: &str, guard: bool) -> bool {
+        let mut client = OpenAIClient::new(Credential::new("fixture")).with_base_url(base_url);
+        let guard: Option<Arc<dyn SendGuard>> = guard.then(|| Arc::new(Refuse) as _);
+        client.set_send_guard(kind, guard);
+        client.paid_guard.is_some()
+    }
+
+    #[test]
+    fn go_gets_no_guard_and_zen_keeps_one() {
+        let go = "https://opencode.ai/inference/go/v1";
+        let zen = "https://opencode.ai/zen/v1";
+        assert!(
+            !installed(ProviderKind::OpenCode, go, true),
+            "Go is a flat subscription"
+        );
+        assert!(
+            installed(ProviderKind::OpenCode, zen, true),
+            "Zen is metered"
+        );
+        assert!(
+            installed(ProviderKind::DeepSeek, go, true),
+            "Go's path never un-meters DeepSeek"
+        );
+        assert!(
+            !installed(ProviderKind::OpenCode, zen, false),
+            "no guard given, none installed"
+        );
+    }
+
+    #[test]
+    fn flat_rate_follows_the_endpoint_not_the_model() {
+        let flat = |kind, url: &str| {
+            OpenAIClient::new(Credential::new("fixture"))
+                .with_base_url(url)
+                .is_flat_rate(kind)
+        };
+        assert!(flat(
+            ProviderKind::OpenCode,
+            "https://opencode.ai/inference/go/v1"
+        ));
+        assert!(!flat(ProviderKind::OpenCode, "https://opencode.ai/zen/v1"));
+        assert!(!flat(
+            ProviderKind::DeepSeek,
+            "https://opencode.ai/inference/go/v1"
+        ));
     }
 }

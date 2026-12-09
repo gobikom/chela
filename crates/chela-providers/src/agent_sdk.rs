@@ -248,18 +248,17 @@ fn credential_env_keys_to_scrub() -> Vec<std::ffi::OsString> {
     // can inject arbitrary JS before argv parsing, defeating all isolation flags.
     // CLAUDE_ prefix: covers all CLAUDE_* vars; CLAUDE_CODE_ENTRYPOINT is set
     // after this loop (ordering trap — setting it before would remove it).
-    const EXACT: [&str; 4] = [
-        "CLAUDE_CONFIG_HOME",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "NODE_OPTIONS",
-        "NODE_EXTRA_CA_CERTS",
-    ];
+    // The shared credential list (provider API keys included, chela#1288 F6): `claude` signs
+    // in from its own credential store (`ANTHROPIC_*` is scrubbed below), so it needs none.
+    const EXTRA: [&str; 2] = ["NODE_OPTIONS", "NODE_EXTRA_CA_CERTS"];
     const PREFIXES: [&str; 3] = ["ANTHROPIC_", "CHELA_", "CLAUDE_"];
     std::env::vars_os()
         .map(|(key, _)| key)
         .filter(|key| {
             let name = key.to_string_lossy();
-            EXACT.contains(&name.as_ref()) || PREFIXES.iter().any(|pfx| name.starts_with(pfx))
+            chela_policy::child_env::CREDENTIAL_ENV_KEYS.contains(&name.as_ref())
+                || EXTRA.contains(&name.as_ref())
+                || PREFIXES.iter().any(|pfx| name.starts_with(pfx))
         })
         .collect()
 }
@@ -1136,6 +1135,7 @@ impl AgentSession {
         let calls = calls.into_iter().map(|call| chela_kernel::FailedCall {
             model: call.model,
             usage: call.usage,
+            flat: false,
         });
         let calls: Vec<_> = calls.collect();
         if calls.is_empty() {
@@ -2096,6 +2096,37 @@ impl AgentSession {
 
 #[cfg(test)]
 mod tests {
+    /// chela#1288 F6: the subprocess drops every key of the shared credential list, provider
+    /// API keys included, while `claude` keeps its own credential store. Env is process-global, so
+    /// the keys are set and restored inside one test.
+    #[test]
+    fn subprocess_scrub_covers_provider_keys_and_keeps_home() {
+        let _guard = crate::test_env_lock();
+        let keys = [
+            "DEEPSEEK_API_KEY",
+            "OPENCODE_API_KEY",
+            "OPENAI_API_KEY",
+            "GLM_API_KEY",
+        ];
+        let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        for key in keys {
+            std::env::set_var(key, "fixture");
+        }
+        let scrubbed: Vec<String> = super::credential_env_keys_to_scrub()
+            .into_iter()
+            .map(|k| k.to_string_lossy().into_owned())
+            .collect();
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        for key in keys {
+            assert!(scrubbed.iter().any(|s| s == key), "{key} not scrubbed");
+        }
+    }
+
     use serde_json::Value;
 
     /// chela#1178 T4: an unsupported OS refuses before the spawn; the unix positive

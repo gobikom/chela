@@ -2437,7 +2437,11 @@ struct LedgerState {
 impl LedgerState {
     /// chela#868: a call is priced at the model its event names. One naming no model is
     /// unpriced, as in the kernel's `Spend`: no model is invented for it.
-    fn price(&mut self, usage: chela_context::TokenUsage, model: Option<&str>) {
+    fn price(&mut self, usage: chela_context::TokenUsage, model: Option<&str>, flat: bool) {
+        // chela#1288 F1: a flat-subscription call is priced at 0, counted and not unpriced.
+        if flat {
+            return;
+        }
         match model.and_then(|m| call_cost_usd(usage, m, self.table.as_deref())) {
             Some(c) => {
                 self.turn_cost += c;
@@ -2471,7 +2475,15 @@ impl UsageLedger {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    // No test-only gate here: the source-scanning tests cut main.rs at the first one to find
+    // production code, so one (or its text) above them hides the call sites they count.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn add(&self, model: Option<&str>, usage: Option<&chela_context::TokenUsage>) {
+        self.add_call(model, usage, false);
+    }
+
+    /// `add`, with `flat` marking a call on a flat-subscription endpoint (cost 0).
+    fn add_call(&self, model: Option<&str>, usage: Option<&chela_context::TokenUsage>, flat: bool) {
         let tokens = usage.map(|u| {
             let (cw, cr) = (u.cache_creation_input_tokens, u.cache_read_input_tokens);
             [u.input_tokens, u.output_tokens, cw, cr]
@@ -2481,7 +2493,7 @@ impl UsageLedger {
         state.task.add(tokens);
         state.process.add(tokens);
         if let Some(usage) = usage {
-            state.price(*usage, model);
+            state.price(*usage, model, flat);
         }
         if let Some(budget) = &state.budget {
             // One report per provider call; a call with no usage has an unknown cost.
@@ -2489,7 +2501,11 @@ impl UsageLedger {
                 None => budget.add_cost(None, None),
                 Some(u) => {
                     let used = u64::from(u.input_tokens) + u64::from(u.output_tokens);
-                    let cost = model.and_then(|m| call_cost_usd(*u, m, state.table.as_deref()));
+                    let cost = if flat {
+                        Some(0.0)
+                    } else {
+                        model.and_then(|m| call_cost_usd(*u, m, state.table.as_deref()))
+                    };
                     budget.add_cost(cost, Some(used));
                 }
             }
@@ -2574,7 +2590,18 @@ impl TurnObserver for StreamObserver {
         side_call: bool,
         usage: Option<&chela_context::TokenUsage>,
     ) {
-        self.usage.add(model, usage);
+        self.on_provider_call(iteration, model, side_call, usage, false);
+    }
+
+    fn on_provider_call(
+        &mut self,
+        iteration: Option<u32>,
+        model: Option<&str>,
+        side_call: bool,
+        usage: Option<&chela_context::TokenUsage>,
+        flat: bool,
+    ) {
+        self.usage.add_call(model, usage, flat);
         self.emitter.emit_lossy(&Event::ProviderUsage {
             iteration,
             model: model.map(str::to_string),
@@ -2807,6 +2834,26 @@ impl TurnObserver for CompositeObserver {
     ) {
         self.a.on_provider_usage(iteration, model, side_call, usage);
         call_b_safe!(self, on_provider_usage, iteration, model, side_call, usage);
+    }
+    fn on_provider_call(
+        &mut self,
+        iteration: Option<u32>,
+        model: Option<&str>,
+        side_call: bool,
+        usage: Option<&chela_context::TokenUsage>,
+        flat: bool,
+    ) {
+        self.a
+            .on_provider_call(iteration, model, side_call, usage, flat);
+        call_b_safe!(
+            self,
+            on_provider_call,
+            iteration,
+            model,
+            side_call,
+            usage,
+            flat
+        );
     }
     fn on_assistant_text(&mut self, text: &str) {
         self.a.on_assistant_text(text);
@@ -10389,6 +10436,48 @@ mod tests {
             (None, Some(0.0)),
             "a task with no call cost $0"
         );
+    }
+
+    /// chela#1288 F1: the call the kernel reports as flat (OpenCode Go) is counted at cost 0 in
+    /// the ledger that feeds task_end / turn_end / process_end, through the observer the kernel
+    /// actually calls (`on_provider_call`, also for a failed call and through the composite);
+    /// the same model on a metered call stays priced, and a flat call is not "unpriced".
+    #[test]
+    fn flat_call_costs_zero_in_the_ledger_and_metered_stays_priced() {
+        use chela_kernel::TurnObserver;
+        let call = chela_context::TokenUsage {
+            input_tokens: 1_000_000,
+            ..Default::default()
+        };
+        let observer = || super::StreamObserver {
+            emitter: chela_transport::StreamEmitter::new(
+                Box::new(ClosedSink(std::io::ErrorKind::BrokenPipe)),
+                "test-agent",
+            ),
+            context_gauge: Default::default(),
+            usage: Default::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+            partial: None,
+            wire_emitted: false,
+        };
+        let model = Some("claude-sonnet-5-5");
+
+        let mut flat = observer();
+        flat.on_provider_call(Some(1), model, false, Some(&call), true);
+        flat.on_provider_call(None, model, true, None, true);
+        let (usage, cost) = flat.usage.end_task();
+        assert_eq!(cost, Some(0.0), "{usage:?}");
+        let usage = usage.expect("two calls counted");
+        assert_eq!((usage.unpriced_calls, usage.usage_missing_calls), (0, 1));
+        assert_eq!(flat.usage.process().1, Some(0.0));
+
+        let mut metered = observer();
+        metered.on_provider_call(Some(1), model, false, Some(&call), false);
+        assert!(metered.usage.end_task().1.is_some_and(|c| c > 1.0));
+        // The legacy entry point is metered.
+        let mut legacy = observer();
+        legacy.on_provider_usage(Some(1), model, false, Some(&call));
+        assert!(legacy.usage.end_task().1.is_some_and(|c| c > 1.0));
     }
 
     /// chela#868: each call is priced at the model its event names, not at the turn's

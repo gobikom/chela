@@ -78,18 +78,8 @@ const GH_ENV_KEYS: &[&str] = &[
     "XDG_CONFIG_HOME",
 ];
 
-/// Env vars scrubbed from every `bash` child, by exact name.
-const SCRUBBED_ENV_KEYS: [&str; 9] = [
-    "CLAUDE_CONFIG_HOME",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "TAVILY_API_KEY",
-    "BRAVE_SEARCH_API_KEY",
-    "HAL_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "OPENCODE_API_KEY",
-    "OPENAI_API_KEY",
-    "GLM_API_KEY",
-];
+/// Env vars scrubbed from every `bash` child, by exact name (shared list, chela#1288 F6).
+const SCRUBBED_ENV_KEYS: [&str; 9] = chela_policy::child_env::CREDENTIAL_ENV_KEYS;
 
 /// Env var prefixes scrubbed from every `bash` child.
 ///
