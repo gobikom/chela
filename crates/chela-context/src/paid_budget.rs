@@ -73,11 +73,26 @@ fn micros(amount: f64) -> Result<i64, BudgetError> {
     }
 }
 
-/// Floor the configured allowance: f64 can give 2_009_999 micro-USD for $2.01.
-/// Rounding up could exceed the cap; flooring costs at most one micro-USD at
-/// this boundary. In the opposite direction, [`actual_micros`] ceils spend.
+/// The configured allowance as the decimal the operator wrote, floored at six places
+/// ($2.01 is 2_010_000; a `* 1e6` through f64 gave 2_009_999). In the opposite direction,
+/// [`actual_micros`] ceils spend. Contract: the input is already an f64, so a cap is floored
+/// exactly when written with at most 15 significant digits; a longer literal is rounded by the
+/// f64 parse first (2.0099999999999999 is 2.01), which can land a micro above what was written.
 pub fn cap_micros(usd: f64) -> Result<i64, BudgetError> {
-    micros((usd * 1_000_000.0).floor())
+    if !usd.is_finite() || usd < 0.0 {
+        return Err(BudgetError::InvalidAmount);
+    }
+    // f64 Display is the shortest round-trip decimal and never uses an exponent.
+    let text = usd.abs().to_string();
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    let whole: i64 = whole.parse().map_err(|_| BudgetError::InvalidAmount)?;
+    let fraction: i64 = format!("{fraction:0<6}")[..6]
+        .parse()
+        .map_err(|_| BudgetError::InvalidAmount)?;
+    whole
+        .checked_mul(1_000_000)
+        .and_then(|whole| whole.checked_add(fraction))
+        .ok_or(BudgetError::InvalidAmount)
 }
 
 pub fn actual_micros(usd: f64) -> Result<i64, BudgetError> {
@@ -201,6 +216,8 @@ pub struct TaskGuard {
     ledger: BudgetLedger,
     pricing: Option<std::sync::Arc<ModelTable>>,
     cap: Option<i64>,
+    // Held across the ledger call on purpose: cap check, reservation and `spent` bump are
+    // one atomic step. Narrowing the lock lets two threads pass the check (over-admission).
     spent: std::sync::Mutex<i64>,
     warning: Option<BudgetWarning>,
 }
@@ -669,11 +686,65 @@ mod tests {
         }
     }
 
+    /// chela#1265 K4 B6: the guard estimate switches to the long-prompt tier at the same
+    /// threshold as settlement. Estimate = largest input-side rate x bound + max_output x output rate.
     #[test]
-    fn cap_floors_and_actual_ceils_at_the_boundary() {
-        assert_eq!(cap_micros(2.01).unwrap(), 2_009_999);
+    fn terra_estimate_switches_tier_at_272k() {
+        // 272_000 * 1.25 (cache write, the largest base rate) + 100 * 5.0.
+        assert_eq!(
+            estimate_micros("gpt-6.1-terra", None, 272_000, 100).unwrap(),
+            340_500
+        );
+        // 272_001 * 2.5 + 100 * 7.5, rounded up.
+        assert_eq!(
+            estimate_micros("gpt-6.1-terra", None, 272_001, 100).unwrap(),
+            680_753
+        );
+    }
+
+    #[test]
+    fn cap_is_the_written_decimal_and_actual_ceils() {
+        for (usd, expected) in [
+            (2.01, 2_010_000),
+            (0.1, 100_000),
+            (0.000_001, 1),
+            (0.000_000_9, 0),
+            (0.1 + 0.2, 300_000),
+            (1.0, 1_000_000),
+            (100.0, 100_000_000),
+            (0.05, 50_000),
+            (-0.0, 0),
+        ] {
+            assert_eq!(cap_micros(usd).unwrap(), expected, "{usd}");
+        }
+        for usd in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 1e30] {
+            assert!(
+                matches!(cap_micros(usd), Err(BudgetError::InvalidAmount)),
+                "{usd}"
+            );
+        }
+        // The 15-significant-digit contract: these round-trip exactly, so they floor exactly.
+        for (usd, expected) in [
+            (9_999_999.999_999, 9_999_999_999_999),
+            (123_456.789_012, 123_456_789_012),
+            (99_999_999.999_999_9, 99_999_999_999_999),
+        ] {
+            assert_eq!(cap_micros(usd).unwrap(), expected, "{usd}");
+        }
+        // Beyond 15 digits the f64 parse rounds first: documented limitation, pinned.
+        let long: f64 = "2.0099999999999999".parse().unwrap();
+        assert_eq!(cap_micros(long).unwrap(), 2_010_000);
+        assert_eq!(
+            cap_micros(10_000_000_000.000_001).unwrap(),
+            10_000_000_000_000_002
+        );
+        // Two profiles that wrote the same decimal compare equal, and print as written.
+        assert_eq!(cap_micros(2.01).unwrap(), cap_micros(2.010).unwrap());
+        assert_eq!(
+            format_usd(i128::from(cap_micros(2.01).unwrap())),
+            "$2.010000"
+        );
         assert!(actual_micros(2.01).unwrap() >= 2_010_000);
-        assert_eq!(cap_micros(1.0).unwrap(), 1_000_000);
     }
 
     #[cfg(unix)]
@@ -875,6 +946,82 @@ mod tests {
         assert!(matches!(guard.reserve(11), Err(BudgetError::TaskExhausted)));
         guard.reset();
         let _reservation = guard.reserve(30).unwrap();
+        guard.reset();
+        assert!(matches!(guard.reserve(1), Err(BudgetError::Exhausted)));
+    }
+
+    /// chela#1269: the lock held across the ledger call keeps the task cap atomic. Eight
+    /// threads race for a cap of three estimates: exactly three win, and settling them
+    /// unbilled, also concurrently, returns `spent` to zero.
+    #[test]
+    fn task_guard_concurrent_reserves_admit_exactly_cap_over_estimate() {
+        let db = Db::new();
+        let ledger = BudgetLedger::new(db.0.join("budget.db"), 10_000);
+        let guard = TaskGuard::new(ledger, None, Some(30));
+        let barrier = Barrier::new(8);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        guard.reserve(10)
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let (admitted, refused): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
+        assert_eq!(admitted.len(), 3);
+        assert_eq!(refused.len(), 5);
+        assert!(refused
+            .iter()
+            .all(|r| matches!(r, Err(BudgetError::TaskExhausted))));
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = admitted
+                .into_iter()
+                .map(|hold| {
+                    let guard = &guard;
+                    scope.spawn(move || {
+                        guard
+                            .settle(hold.unwrap(), Settlement::KnownUnbilled)
+                            .unwrap()
+                    })
+                })
+                .collect();
+            for thread in threads {
+                assert!(thread.join().unwrap());
+            }
+        });
+        assert!(guard.reserve(30).is_ok(), "spent is back to zero");
+    }
+
+    /// chela#1269: with no task cap the ledger cap alone binds, and the refused reserves
+    /// leave `spent` unchanged (a bump on refusal would later under-admit).
+    #[test]
+    fn task_guard_concurrent_reserves_respect_the_ledger_cap() {
+        let db = Db::new();
+        let ledger = BudgetLedger::new(db.0.join("budget.db"), 30);
+        let guard = TaskGuard::new(ledger, None, None);
+        let barrier = Barrier::new(8);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        guard.reserve(10)
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 3);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| matches!(r, Err(BudgetError::Exhausted)))
+                .count(),
+            5
+        );
         guard.reset();
         assert!(matches!(guard.reserve(1), Err(BudgetError::Exhausted)));
     }

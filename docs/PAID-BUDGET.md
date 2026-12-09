@@ -18,6 +18,12 @@ provider console as a last line of defence (L3).
 | `paid_budget_warn_percent` | `CHELA_PAID_BUDGET_WARN_PERCENT` | Non-empty array of integer percentages from 1 to 100, sorted and deduplicated; default `[50,80,95]`. Each threshold warns once per host period. |
 | `paid_budget_mode` | `CHELA_PAID_BUDGET_MODE` | `enforce` (default) or `warn` (shadow mode). Empty or unknown mode values are errors. |
 
+A cap is read as the decimal written, floored at six places ($2.01 is 2,010,000
+micro-USD); a negative, non-finite or overflowing value is an error. The value is parsed
+to a 64-bit float first, so a cap is floored exactly when written with at most 15
+significant digits; a longer literal is rounded by that parse (`2.0099999999999999`
+reads as `2.01`).
+
 The shared ledger is `$HOME/.chela/budget.db`, independent of `CHELA_HOME`.
 Put fleet policy in `$HOME/.chela/config.toml`, for example:
 
@@ -68,6 +74,8 @@ token ratio, not a dollar ratio.
   include `missing estimate input: …` and `ledger path refused: …` (naming the
   failing step and I/O error kind). When a retry follows an earlier refused or
   failed attempt, the message ends with `; previous attempt: …`.
+- After a credit stop, calls of the same batch that had already run keep their own
+  result text; only calls that never ran read "not started".
 - A background-agent panic, or a `dispatch_all` worker panic, stops the parent turn
   with `child_credit_status_unknown`. An unreadable child `result.json` is logged
   with its path and error kind.
@@ -82,6 +90,12 @@ then switch to `enforce`. To roll back the guard, unset
 
 The 2026-12-03 measurement recorded in [the #1242 discussion](https://github.com/gobikom/chela/issues/1242) put cache-read share at **93–99%**:
 volume, not cache misses, was the main driver. No paid benchmark was run for E3.
+
+gpt-6.1-terra prompts over 272,000 tokens are priced at 2x input and cache rates
+and 1.5x output for the whole request (vendor page, read 2026-12-09). The estimate
+uses the same tier once the request body exceeds 272,000 bytes, which is
+conservative: bytes are at least tokens, so a 272 KB to 1 MB request may reserve
+up to 2x its true tier.
 
 A credential reload rebuilds the Anthropic client and does not reinstall the
 paid-send guard, so a reload that changes the auth kind is not re-evaluated.

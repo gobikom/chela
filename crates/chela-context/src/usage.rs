@@ -240,6 +240,13 @@ fn opus_version(id: &str) -> Option<(u32, u32)> {
 /// its long-prompt rate (chela#788).
 const HAIKU_5_LONG_PROMPT_TOKENS: u64 = 100_000;
 
+/// chela#1265: builtin gpt-6.1-terra bills a prompt over this many tokens at 2x input and
+/// cache rates and 1.5x output for the whole request. Source, read 2026-12-09:
+/// https://developers.openai.com/api/docs/models/gpt-6.1-terra ("Prompts with more than 272K
+/// input tokens are priced at 2x input and cache rates and 1.5x output for the full request").
+/// 272_000, not 272 Ki: the lower bound errs toward the higher rate.
+const TERRA_LONG_PROMPT_TOKENS: u64 = 272_000;
+
 /// chela#788: one provider call's cost at `model`'s rates, and where the price came from;
 /// `None` for an unpriced model. Priced per call because Haiku 5's long-prompt tier applies to
 /// each request's own prompt size; a registry price is honoured flat, as declared.
@@ -279,6 +286,19 @@ pub(crate) fn call_pricing(
             cache_creation_cost_per_million: 0.625,
             cache_read_cost_per_million: 0.05,
         };
+    }
+    if source == PricingSource::Builtin
+        && prompt > TERRA_LONG_PROMPT_TOKENS
+        && model
+            .to_ascii_lowercase()
+            .rsplit('/')
+            .next()
+            .is_some_and(|id| id.trim_end_matches("[1m]") == "gpt-6.1-terra")
+    {
+        pricing.input_cost_per_million *= 2.0;
+        pricing.cache_creation_cost_per_million *= 2.0;
+        pricing.cache_read_cost_per_million *= 2.0;
+        pricing.output_cost_per_million *= 1.5;
     }
     Some((pricing, source))
 }
@@ -852,6 +872,65 @@ mod tests {
         let sonnet = call_cost_usd(prompt(200_000, 0), "claude-sonnet-5", None).unwrap();
         assert!((sonnet.0 - (0.4 + 10.0)).abs() < 1e-9, "{sonnet:?}");
         assert_eq!(call_cost_usd(prompt(1, 0), "no-such-model", None), None);
+    }
+
+    fn terra_usage(input: u32, cache_write: u32, cache_read: u32, output: u32) -> TokenUsage {
+        TokenUsage {
+            input_tokens: input,
+            output_tokens: output,
+            cache_creation_input_tokens: cache_write,
+            cache_read_input_tokens: cache_read,
+        }
+    }
+
+    /// chela#1265 K4: gpt-6.1-terra bills a prompt over 272K tokens at 2x input and cache rates
+    /// and 1.5x output for the whole request; at 272_000 the base 1.0 / 5.0 holds.
+    #[test]
+    fn terra_prices_prompts_over_272k_at_the_upper_tier() {
+        let cost = |u| call_cost_usd(u, "gpt-6.1-terra", None).map(|(c, _)| c);
+        let at = cost(terra_usage(272_000, 0, 0, 1_000)).expect("priced");
+        assert!((at - (0.272 + 0.005)).abs() < 1e-9, "{at}");
+        let over = cost(terra_usage(272_001, 0, 0, 1_000)).expect("priced");
+        assert!((over - (0.544_002 + 0.0075)).abs() < 1e-9, "{over}");
+    }
+
+    /// B3: cache read and write tokens count toward the prompt, and bill at the doubled cache rates.
+    #[test]
+    fn terra_cache_tokens_count_toward_the_long_prompt_tier() {
+        let cost = |u| call_cost_usd(u, "gpt-6.1-terra", None).map(|(c, _)| c);
+        let read = cost(terra_usage(1, 0, 272_000, 0)).expect("priced");
+        assert!((read - (0.000_002 + 0.0272)).abs() < 1e-9, "{read}");
+        let write = cost(terra_usage(1, 272_000, 0, 0)).expect("priced");
+        assert!((write - (0.000_002 + 0.68)).abs() < 1e-9, "{write}");
+        // A prompt of exactly 272_000 across the three kinds stays at the base rates.
+        let edge = cost(terra_usage(1, 0, 271_999, 0)).expect("priced");
+        assert!(
+            (edge - (0.000_001 + 271_999.0 * 0.05 / 1e6)).abs() < 1e-9,
+            "{edge}"
+        );
+    }
+
+    /// B4/B5: exact ids only; a registry price is honoured flat; failover to the same id is symmetric.
+    #[test]
+    fn terra_tier_applies_to_the_exact_builtin_id_only() {
+        let long = terra_usage(300_000, 0, 0, 0);
+        assert_eq!(call_cost_usd(long, "gpt-6.1-terra-pro", None), None);
+        assert_eq!(
+            call_cost_usd(long, "chatgpt-codex/gpt-6.1-terra", None),
+            None
+        );
+        let (base, source) = call_cost_usd(long, "gpt-6.1-terra", None).expect("priced");
+        assert_eq!(source, PricingSource::Builtin);
+        assert!((base - 0.6).abs() < 1e-9, "{base}");
+        let (alias, _) = call_cost_usd(long, "agent/GPT-6.1-Terra[1m]", None).expect("priced");
+        assert!((alias - base).abs() < 1e-12, "{alias}");
+        // Failover to the same id never prices the served model above the requested one.
+        assert!(alias <= base, "served {alias} vs requested {base}");
+        // A declared price is flat, as for Haiku 5.
+        let t = table(&[("gpt-6.1-terra", Some(3.0), None)]);
+        let (declared, source) = call_cost_usd(long, "gpt-6.1-terra", Some(&t)).expect("priced");
+        assert_eq!(source, PricingSource::Registry);
+        assert!((declared - 0.9).abs() < 1e-9, "{declared}");
     }
 
     /// chela#788 item 2: the Opus tier follows the parsed version, not a fixed list.

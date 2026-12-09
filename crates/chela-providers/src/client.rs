@@ -1170,13 +1170,17 @@ mod tests {
     }
 
     fn temp_config_home() -> std::path::PathBuf {
+        // The counter makes the name unique inside the process: two parallel tests can read
+        // the same clock nanosecond and then collide in `create_dir` (AlreadyExists).
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         std::env::temp_dir().join(format!(
-            "api-oauth-test-{}-{}",
+            "api-oauth-test-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .expect("time")
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ))
     }
 
@@ -2163,6 +2167,192 @@ mod tests {
         assert!(std::error::Error::source(&error).is_none());
         assert!(!error.to_string().contains("previous attempt"), "{error}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// chela#1275 5c / chela#1269: shared setup for the Anthropic transport-error tests: a
+    /// ledger whose cap is exactly one estimate, so a retained hold is visible as a full ledger.
+    struct ConnectFixture {
+        dir: std::path::PathBuf,
+        request: MessageRequest,
+        body: Vec<u8>,
+        cap: i64,
+        ledger: std::sync::Arc<chela_context::paid_budget::BudgetLedger>,
+        client: AnthropicClient,
+    }
+
+    impl ConnectFixture {
+        fn new(base_url: String, max_retries: u32) -> Self {
+            use chela_context::paid_budget::{estimate_micros, BudgetLedger};
+            let dir = temp_config_home();
+            std::fs::create_dir(&dir).unwrap();
+            let request = minimal_request().with_streaming();
+            let body = serde_json::to_vec(&request).unwrap();
+            let cap = estimate_micros(
+                &request.model,
+                None,
+                body.len() as u32 + 256,
+                request.max_tokens,
+            )
+            .unwrap();
+            let ledger = std::sync::Arc::new(BudgetLedger::new(dir.join("budget.db"), cap));
+            let mut client = AnthropicClient::new("fixture")
+                .with_base_url(base_url)
+                .with_retry_policy(max_retries, Duration::ZERO, Duration::ZERO);
+            client.paid_guard = Some(crate::paid_send::PaidGuard::new(ledger.clone()));
+            client.attempt_deadline = Some(std::time::Instant::now() + Duration::from_secs(3));
+            Self {
+                dir,
+                request,
+                body,
+                cap,
+                ledger,
+                client,
+            }
+        }
+
+        fn send(&self) -> crate::ApiError {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(self.client.stream_message(&self.request))
+                .map(|_| ())
+                .expect_err("the transport fails")
+        }
+
+        /// A server that reads one full request and closes without a status line.
+        fn drop_after_request(&self, listener: TcpListener) -> thread::JoinHandle<()> {
+            use std::io::{BufRead, BufReader};
+            let body = self.body.clone();
+            thread::spawn(move || {
+                // Bounded waits: a regression that never connects or sends a short body fails
+                // the test instead of hanging it.
+                listener.set_nonblocking(true).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < deadline, "no connection");
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("accept: {e}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let mut wire = vec![0; body.len()];
+                reader.read_exact(&mut wire).unwrap();
+                assert_eq!(wire, body);
+            })
+        }
+    }
+
+    impl Drop for ConnectFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Nothing listens on port 1 (privileged, never handed out as an ephemeral port), so connect
+    /// is refused. A bound-then-released port could be re-handed to a parallel test's listener.
+    fn refused_base_url() -> String {
+        "http://127.0.0.1:1".to_string()
+    }
+
+    /// chela#1275 5c: a refused connection never wrote the request, so the hold is refunded.
+    #[test]
+    fn anthropic_connect_refusal_refunds_the_reservation() {
+        use crate::ApiError;
+        use chela_context::paid_budget::SendGuard;
+        let fixture = ConnectFixture::new(refused_base_url(), 0);
+        match fixture.send() {
+            ApiError::RetriesExhausted {
+                attempts: 1,
+                last_error,
+                ..
+            } => assert!(
+                matches!(*last_error, ApiError::Http(ref e) if e.is_connect()),
+                "{last_error:?}"
+            ),
+            other => panic!("expected one refused attempt, got {other:?}"),
+        }
+        let _full_cap = fixture.ledger.reserve(fixture.cap).unwrap();
+    }
+
+    /// chela#1275 5c: every refused attempt of a retried send is refunded, so all attempts run.
+    #[test]
+    fn anthropic_connect_refusals_refund_every_retry() {
+        use crate::ApiError;
+        use chela_context::paid_budget::SendGuard;
+        let fixture = ConnectFixture::new(refused_base_url(), 2);
+        match fixture.send() {
+            ApiError::RetriesExhausted {
+                attempts: 3,
+                last_error,
+                ..
+            } => assert!(
+                matches!(*last_error, ApiError::Http(ref e) if e.is_connect()),
+                "{last_error:?}"
+            ),
+            other => panic!("expected three refused attempts, got {other:?}"),
+        }
+        let _full_cap = fixture.ledger.reserve(fixture.cap).unwrap();
+    }
+
+    /// chela#1269: a drop after the request was written is ambiguous and retains the estimate.
+    #[test]
+    fn anthropic_post_connect_drop_retains_the_reservation() {
+        use crate::ApiError;
+        use chela_context::paid_budget::{BudgetError, SendGuard};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fixture = ConnectFixture::new(format!("http://{}", listener.local_addr().unwrap()), 0);
+        let server = fixture.drop_after_request(listener);
+        match fixture.send() {
+            ApiError::RetriesExhausted {
+                attempts: 1,
+                last_error,
+                ..
+            } => assert!(
+                matches!(*last_error, ApiError::Http(ref e) if !e.is_connect()),
+                "{last_error:?}"
+            ),
+            other => panic!("expected one dropped attempt, got {other:?}"),
+        }
+        server.join().unwrap();
+        assert!(matches!(
+            fixture.ledger.reserve(1),
+            Err(BudgetError::Exhausted)
+        ));
+    }
+
+    /// chela#1269: the retry after a post-connect drop is refused by the retained hold, with the
+    /// drop as its cause, and never reaches the server.
+    #[test]
+    fn anthropic_retry_after_a_post_connect_drop_is_refused_with_the_drop_as_cause() {
+        use crate::ApiError;
+        use chela_context::paid_budget::BudgetError;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let probe = listener.try_clone().unwrap();
+        let fixture = ConnectFixture::new(format!("http://{}", listener.local_addr().unwrap()), 2);
+        let server = fixture.drop_after_request(listener);
+        let error = fixture.send();
+        server.join().unwrap();
+        probe.set_nonblocking(true).unwrap();
+        assert!(matches!(probe.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        match &error {
+            ApiError::PaidBudget(BudgetError::Exhausted, _, Some(cause)) => assert!(
+                matches!(**cause, ApiError::Http(ref e) if !e.is_connect()),
+                "{cause:?}"
+            ),
+            other => panic!("expected a refused retry with a cause, got {other:?}"),
+        }
+        assert!(error.to_string().contains("previous attempt"), "{error}");
     }
 
     #[test]

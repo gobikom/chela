@@ -386,7 +386,8 @@
 # 13024 -> 13063 (chela#1288 DeepSeek/OpenCode follow-ups F1/F5/F6, loc_bump): exact +39, ApiClient::flat_rate with its Box forwarding, and the spend paths (answered and failed calls) pricing a flat-subscription endpoint at 0 through Spend::add_flat, plus TurnObserver::on_provider_call carrying the flat flag to the bin ledger. Measured at origin/main bdd097e and at this head via scripts/loc-gate.sh. No cap lowered.
 # 13063 -> 13065 (chela#1180, B45 spawn gate, loc_bump): exact +2, the run_approved_call doc names the background precondition. Measured 13063 at origin/main 882e950, 13065 at this head via scripts/loc-gate.sh. No cap lowered.
 # 13065 -> 13084 (B46 chela#1095 B46: goal_write_failed flag and "goal_status not saved" wake-check label, clean_why hides soft hyphen, annotation and tag characters, loc_bump): exact +19. Measured 13065 at origin/main 006bad8, 13084 at this head via scripts/loc-gate.sh. No MCP alternative: this is the consent view / goal path code that must change. No cap lowered.
-chela-kernel = 13084
+# 13084 -> 13090 (B47 chela#1275 7c, loc_bump): exact +6, close_credit_stopped_calls takes the prefetched batch results so a call that already ran keeps its own result text instead of "not started". Measured 13084 at origin/main 88d8765, 13090 at this head via scripts/loc-gate.sh. No MCP alternative: this is the turn loop's credit-stop path. No cap lowered.
+chela-kernel = 13090
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1019,7 +1020,8 @@ chela-providers = 12253
 # 6138 -> 6165 (DeepSeek + OpenCode follow-ups, chela#1284/#1286 follow-ups, loc_bump): exact +27, the shared echoed_reasoning_start rule and the estimate counting reasoning only when the provider echoes it, for the current tool loop only. Measured 6138 at origin/main 8e8504a, 6165 at this head via scripts/loc-gate.sh. No cap lowered.
 # 6165 -> 6173 (chela#1288 DeepSeek/OpenCode follow-ups F1/F5/F6, loc_bump): exact +8, Spend::add_flat, a priced call at cost 0 that still counts and still flags a usage-less call. Measured at origin/main bdd097e and at this head via scripts/loc-gate.sh. No cap lowered.
 # 6173 -> 6224 (B46 chela#1095 B46: try_repo_top_level (fallible cwd resolution) and git_error_tail/error_suffix (git stderr on failure), loc_bump): exact +51. Measured 6173 at origin/main 006bad8, 6224 at this head via scripts/loc-gate.sh. No MCP alternative: this is the consent view / goal path code that must change. No cap lowered.
-chela-context = 6224
+# 6224 -> 6260 (B47 chela#1265 K3/K4 + chela#1269 K5, loc_bump): exact +36, the gpt-6.1-terra over-272K tier in call_pricing with its vendor-source comment (+17), cap_micros reading the decimal as written, with its 15-significant-digit contract doc (+17), and the TaskGuard lock comment (+2). Measured 6224 at origin/main 88d8765, 6258 at this head via scripts/loc-gate.sh. No MCP alternative: this is the budget gate's own pricing and cap arithmetic. No cap lowered.
+chela-context = 6260
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2070,9 +2072,10 @@ chela = 16498
 # 81818 -> 81900 (DeepSeek + OpenCode follow-ups, loc_bump): exactly the chela-kernel +21, chela-context +27, chela-providers +31 and chela-tools +3 raises above. Measured 81818 at origin/main 8e8504a, 81900 at this head via scripts/loc-gate.sh. No cap lowered.
 # 81900 -> 82048 (chela#1288 DeepSeek/OpenCode follow-ups F1/F5/F6, loc_bump): exactly the chela-kernel +39, chela-tools +8, chela-providers +17, chela-context +8 and chela +45 raises above, plus +31 in under-cap chela-policy (the shared CREDENTIAL_ENV_KEYS / CREDENTIAL_ENV_PREFIXES and scrub_credentials_std). Measured 81900 at origin/main bdd097e, 82048 at this head via scripts/loc-gate.sh. No cap lowered.
 # 82048 -> 82093 (B45 spawn gate, loc_bump): exactly the chela-kernel +2, chela-tools +30 and chela +13 raises above. Measured 82048 at origin/main 882e950, 82093 at this head via scripts/loc-gate.sh. No cap lowered.
-[total]
 # 82093 -> 82522 (B46 chela#1109 #1095 #1059, loc_bump): exact +429, the sum of the bumped rows (chela +336, chela-context +51, chela-kernel +19, chela-tools +5, chela-transport +5); chela-policy +13 stays under its own cap. Measured 82093 at origin/main 006bad8, 82522 at this head via scripts/loc-gate.sh. No cap lowered.
-max = 82522
+[total]
+# 82522 -> 82564 (B47 chela#1275 #1269 #1265, loc_bump): exact +42, the sum of the bumped rows (chela-kernel +6, chela-context +36). Measured 82522 at origin/main 88d8765, 82564 at this head via scripts/loc-gate.sh. No cap lowered.
+max = 82564
 # 72071 -> 72286 (chela batch D (#1261, #1239), loc_bump, 2026-12-06): the six raises above (210) plus 5 in an under-cap crate. Measured 72071 at origin/main, 72286 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71890 -> 72071 (chela batch C (#1197, #1234, #1259 Lows), loc_bump, 2026-12-05): the chela, chela-tools and chela-transport raises above. Measured 71890 at origin/main, 72071 at this head via scripts/loc-gate.sh. No cap lowered.
 # 71818 -> 71890 (chela#1259 batch B: #1140, #1173 Low, loc_bump, 2026-12-05): the chela-tools and chela-transport raises above. Measured 71818 at origin/main, 71890 at this head via scripts/loc-gate.sh. No cap lowered.

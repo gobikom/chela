@@ -6078,19 +6078,22 @@ where
         }
     }
 
+    /// chela#1275 7c: a call with a prefetched result ran and keeps its text; only a call that
+    /// never ran reads "not started". No PostToolUse, as for the stopped call: the turn aborts.
     fn close_credit_stopped_calls(
         &mut self,
         skipped: impl Iterator<Item = (String, String, String)>,
+        prefetched: &mut BTreeMap<String, Result<String, ToolError>>,
     ) {
         for (id, name, _) in skipped {
-            self.observer
-                .on_tool_result(&id, CREDIT_STOP_NOT_STARTED, true);
-            self.session.push(ConversationMessage::tool_result(
-                id,
-                name,
-                CREDIT_STOP_NOT_STARTED,
-                true,
-            ));
+            let (text, is_error) = match prefetched.remove(&id) {
+                Some(Ok(output)) => (output, false),
+                Some(Err(error)) => (error.to_string(), true),
+                None => (CREDIT_STOP_NOT_STARTED.to_owned(), true),
+            };
+            self.observer.on_tool_result(&id, &text, is_error);
+            self.session
+                .push(ConversationMessage::tool_result(id, name, text, is_error));
         }
     }
 
@@ -6632,7 +6635,7 @@ where
                 }
                 if let Some(stop) = self.tool_executor.take_credit_stop() {
                     let skipped = std::iter::once((tool_use_id, tool_name, input)).chain(pending);
-                    self.close_credit_stopped_calls(skipped);
+                    self.close_credit_stopped_calls(skipped, &mut prefetched);
                     return Err(stop);
                 }
                 if let Some(run) = batch_runs.remove(&tool_use_id) {
@@ -6804,7 +6807,10 @@ where
                                                         true,
                                                     ),
                                                 );
-                                                self.close_credit_stopped_calls(pending);
+                                                self.close_credit_stopped_calls(
+                                                    pending,
+                                                    &mut prefetched,
+                                                );
                                                 return Err(stop);
                                             }
                                             let mut text = error.to_string();
@@ -9927,6 +9933,329 @@ mod tests {
             ),
         ];
         assert_eq!(*seen.borrow(), expected);
+    }
+
+    /// chela#1275 7c: scripted batching executor for the credit-stop tests. `agent` batches,
+    /// `execute_batch` hands out the scripted results in call order, `execute` (any
+    /// non-batchable call) must never run, and `take_credit_stop` yields the stop once, on
+    /// the first poll after the batch ran, when `stop_after_batch` is set.
+    struct CreditBatcher {
+        scripted: Vec<Result<String, ToolError>>,
+        stop_after_batch: bool,
+        ran: bool,
+    }
+    impl ToolExecutor for CreditBatcher {
+        fn execute(&mut self, tool_name: &str, _: &str) -> Result<String, ToolError> {
+            panic!("{tool_name} must not run after the credit stop");
+        }
+        fn batches(&self, tool_name: &str) -> bool {
+            tool_name == "agent"
+        }
+        fn execute_batch(
+            &mut self,
+            calls: &[(String, String, String)],
+        ) -> Vec<Result<String, ToolError>> {
+            assert_eq!(calls.len(), self.scripted.len(), "one result per call");
+            self.ran = true;
+            std::mem::take(&mut self.scripted)
+        }
+        fn take_credit_stop(&mut self) -> Option<RuntimeError> {
+            if self.stop_after_batch && self.ran {
+                self.stop_after_batch = false;
+                return ToolError::child_credits_exhausted().credit_stop();
+            }
+            None
+        }
+    }
+    impl SkillPreparer for CreditBatcher {
+        fn prepare_skill(&self, _: &str) -> Result<SkillExecution, ToolError> {
+            unreachable!("no skill call")
+        }
+    }
+
+    /// Runs one turn whose assistant message carries `calls` (id, tool) under `policy` and
+    /// returns the stop plus what the observer saw. The observer is the place to look: a credit
+    /// stop rolls the session back, so the session itself cannot show a missing or duplicate
+    /// answer (the session half is pinned by `close_credit_stopped_calls_answers_the_session`).
+    fn run_credit_stopped_turn(
+        calls: &[(&str, &str)],
+        executor: CreditBatcher,
+        policy: Box<dyn PolicyEngine>,
+    ) -> (RuntimeError, Vec<(String, String, bool)>) {
+        struct Script {
+            calls: Vec<(String, String)>,
+            sends: usize,
+        }
+        impl ApiClient for Script {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.sends += 1;
+                assert_eq!(self.sends, 1, "no send after the credit stop");
+                let mut events: Vec<_> = self
+                    .calls
+                    .iter()
+                    .map(|(id, name)| AssistantEvent::ToolUse {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: format!(r#"{{"who":"{id}"}}"#),
+                    })
+                    .collect();
+                events.push(AssistantEvent::MessageStop);
+                Ok(finished(events))
+            }
+        }
+        #[derive(Default)]
+        struct Results(Rc<RefCell<Vec<(String, String, bool)>>>);
+        impl TurnObserver for Results {
+            fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
+                self.0
+                    .borrow_mut()
+                    .push((id.into(), output.into(), is_error));
+            }
+        }
+        let recorded = Results::default();
+        let seen = Rc::clone(&recorded.0);
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Script {
+                calls: calls
+                    .iter()
+                    .map(|(id, name)| ((*id).into(), (*name).into()))
+                    .collect(),
+                sends: 0,
+            },
+            executor,
+            policy,
+            vec![],
+        )
+        .with_observer(Box::new(recorded));
+        let stop = runtime.run_turn("go").expect_err("credit stop");
+        let observed = seen.borrow().clone();
+        (stop, observed)
+    }
+
+    fn allow_all() -> Box<dyn PolicyEngine> {
+        PermissionPolicy::allow_all().into()
+    }
+
+    /// chela#1275 7c, failing-call path: `a` is the stopped child; `b` and `c` already ran
+    /// in the same prefetched batch, so they keep their own result, not "not started".
+    #[test]
+    fn credit_stop_keeps_prefetched_batch_results() {
+        let (stop, observed) = run_credit_stopped_turn(
+            &[("a", "agent"), ("b", "agent"), ("c", "agent")],
+            CreditBatcher {
+                scripted: vec![
+                    Err(ToolError::child_credits_exhausted()),
+                    Ok("เสร็จ-b".into()),
+                    Err(ToolError::new("boom-c")),
+                ],
+                stop_after_batch: false,
+                ran: false,
+            },
+            allow_all(),
+        );
+        assert_eq!(stop.kind(), "credits_exhausted");
+        assert_eq!(
+            observed,
+            vec![
+                ("a".to_string(), stop.to_string(), true),
+                ("b".to_string(), "เสร็จ-b".to_string(), false),
+                ("c".to_string(), "boom-c".to_string(), true),
+            ]
+        );
+    }
+
+    /// chela#1275 7c, middle call is the stopped child: `a` ran fine, `c` failed ordinarily.
+    #[test]
+    fn credit_stop_in_the_middle_keeps_neighbouring_prefetched_results() {
+        let (stop, observed) = run_credit_stopped_turn(
+            &[("a", "agent"), ("b", "agent"), ("c", "agent")],
+            CreditBatcher {
+                scripted: vec![
+                    Ok("ran-a".into()),
+                    Err(ToolError::child_credits_exhausted()),
+                    Err(ToolError::new("boom-c")),
+                ],
+                stop_after_batch: false,
+                ran: false,
+            },
+            allow_all(),
+        );
+        assert_eq!(stop.kind(), "credits_exhausted");
+        assert_eq!(
+            observed,
+            vec![
+                ("a".to_string(), "ran-a".to_string(), false),
+                ("b".to_string(), stop.to_string(), true),
+                ("c".to_string(), "boom-c".to_string(), true),
+            ]
+        );
+    }
+
+    /// chela#1275 7c, between-calls path with a mixed batch: the prefetched `b` keeps its
+    /// result; the non-batchable `c` never ran and stays "not started".
+    #[test]
+    fn background_credit_stop_keeps_prefetched_results_and_marks_unrun_calls() {
+        let (stop, observed) = run_credit_stopped_turn(
+            &[("a", "agent"), ("b", "agent"), ("c", "read_file")],
+            CreditBatcher {
+                scripted: vec![Ok("ran-a".into()), Ok("ran-b".into())],
+                stop_after_batch: true,
+                ran: false,
+            },
+            allow_all(),
+        );
+        assert_eq!(stop.kind(), "credits_exhausted");
+        assert_eq!(
+            observed,
+            vec![
+                ("a".to_string(), "ran-a".to_string(), false),
+                ("b".to_string(), "ran-b".to_string(), false),
+                (
+                    "c".to_string(),
+                    "not started: a provider credit stop ended the turn".to_string(),
+                    true
+                ),
+            ]
+        );
+    }
+
+    /// chela#1275 7c: two prefetched children both stopped on credit. The first one ends the
+    /// turn; the second reads its own message as an error, not "not started".
+    #[test]
+    fn credit_stop_with_two_stopped_children_reports_both() {
+        let (stop, observed) = run_credit_stopped_turn(
+            &[("a", "agent"), ("b", "agent")],
+            CreditBatcher {
+                scripted: vec![
+                    Err(ToolError::child_credits_exhausted()),
+                    Err(ToolError::child_credits_exhausted()),
+                ],
+                stop_after_batch: false,
+                ran: false,
+            },
+            allow_all(),
+        );
+        assert_eq!(stop.kind(), "credits_exhausted");
+        assert_eq!(
+            observed,
+            vec![
+                ("a".to_string(), stop.to_string(), true),
+                ("b".to_string(), stop.to_string(), true),
+            ]
+        );
+    }
+
+    /// Denies the `agent` call whose input names `b` (a non-terminal denial).
+    struct DenyB;
+    impl PolicyEngine for DenyB {
+        fn check(
+            &self,
+            tool_name: &str,
+            input: &serde_json::Value,
+            _: Option<&PolicyContext>,
+        ) -> PolicyDecision {
+            if tool_name == "agent" && input["who"] == "b" {
+                PolicyDecision::Deny {
+                    policy_id: "deny-b-test".to_string(),
+                    reason: "no agent b".to_string(),
+                }
+            } else {
+                PolicyDecision::Allow
+            }
+        }
+        fn policy_id(&self) -> &'static str {
+            "deny-b-test"
+        }
+    }
+
+    /// chela#1275 7c: a call the policy denied never ran, so it stays "not started" even
+    /// though its neighbours in the same batch have a prefetched result.
+    #[test]
+    fn credit_stop_keeps_a_denied_call_not_started() {
+        let (stop, observed) = run_credit_stopped_turn(
+            &[("a", "agent"), ("b", "agent"), ("c", "agent")],
+            CreditBatcher {
+                scripted: vec![
+                    Err(ToolError::child_credits_exhausted()),
+                    Ok("ran-c".into()),
+                ],
+                stop_after_batch: false,
+                ran: false,
+            },
+            Box::new(DenyB),
+        );
+        assert_eq!(stop.kind(), "credits_exhausted");
+        assert_eq!(
+            observed,
+            vec![
+                ("a".to_string(), stop.to_string(), true),
+                (
+                    "b".to_string(),
+                    "not started: a provider credit stop ended the turn".to_string(),
+                    true
+                ),
+                ("c".to_string(), "ran-c".to_string(), false),
+            ]
+        );
+    }
+
+    /// chela#1275 7c: the session gets the same text the observer does, once per call.
+    #[test]
+    fn close_credit_stopped_calls_answers_the_session_with_the_same_text() {
+        struct NoSend;
+        impl ApiClient for NoSend {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                unreachable!("no send")
+            }
+        }
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            NoSend,
+            CreditBatcher {
+                scripted: vec![],
+                stop_after_batch: false,
+                ran: false,
+            },
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        let mut prefetched = std::collections::BTreeMap::new();
+        prefetched.insert("b".to_string(), Ok("ran-b".to_string()));
+        prefetched.insert("c".to_string(), Err(ToolError::new("boom-c")));
+        let skipped = ["b", "c", "d"].map(|id| (id.to_string(), "agent".to_string(), "{}".into()));
+        runtime.close_credit_stopped_calls(skipped.into_iter(), &mut prefetched);
+        let answered: Vec<(String, String, bool)> = runtime
+            .session
+            .messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    output,
+                    is_error,
+                    ..
+                } => Some((tool_use_id.clone(), output.clone(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            answered,
+            vec![
+                ("b".to_string(), "ran-b".to_string(), false),
+                ("c".to_string(), "boom-c".to_string(), true),
+                (
+                    "d".to_string(),
+                    "not started: a provider credit stop ended the turn".to_string(),
+                    true
+                ),
+            ]
+        );
+        assert!(
+            prefetched.is_empty(),
+            "every prefetched result was consumed"
+        );
     }
 
     /// chela#675 review: a tool error under an active interrupt carries no
