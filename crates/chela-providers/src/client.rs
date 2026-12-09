@@ -381,7 +381,8 @@ pub struct AnthropicClient {
     /// Label used in error messages to identify which provider returned the error (chela#486).
     provider_label: Option<String>,
     redactor: Option<chela_context::redactor::SecretRedactor>,
-    /// chela#1239: response headers must arrive by this instant. `None` means no deadline.
+    /// chela#1239: response headers must arrive by this instant, and for a non-success
+    /// response its error body too (chela#1263). `None` means no deadline.
     pub attempt_deadline: Option<std::time::Instant>,
     pub paid_guard: Option<crate::paid_send::PaidGuard>,
 }
@@ -569,7 +570,7 @@ impl AnthropicClient {
             .send()
             .await
             .map_err(ApiError::from)?;
-        let response = expect_success(response, None, None).await?.0;
+        let response = expect_success(response, None, None, None).await?.0;
         response
             .json::<OAuthTokenSet>()
             .await
@@ -590,7 +591,7 @@ impl AnthropicClient {
             .send()
             .await
             .map_err(ApiError::from)?;
-        let response = expect_success(response, None, None).await?.0;
+        let response = expect_success(response, None, None, None).await?.0;
         response
             .json::<OAuthTokenSet>()
             .await
@@ -601,10 +602,12 @@ impl AnthropicClient {
         &self,
         request: &MessageRequest,
     ) -> Result<(reqwest::Response, Option<crate::paid_send::Hold>), ApiError> {
-        // The deadline covers internal retries and their backoff, not the response body.
+        // The deadline covers internal retries, their backoff and an error body, not a success body.
+        let stalled = std::sync::Mutex::new(None);
         crate::error::bound_response_headers(
             self.attempt_deadline,
-            self.send_with_retry_inner(request),
+            &stalled,
+            self.send_with_retry_inner(request, &stalled),
         )
         .await
     }
@@ -612,6 +615,7 @@ impl AnthropicClient {
     async fn send_with_retry_inner(
         &self,
         request: &MessageRequest,
+        stalled: &std::sync::Mutex<Option<ApiError>>,
     ) -> Result<(reqwest::Response, Option<crate::paid_send::Hold>), ApiError> {
         let mut attempts = 0;
         let mut last_error = None;
@@ -620,7 +624,8 @@ impl AnthropicClient {
             attempts += 1;
             let result = match self.send_raw_request(request).await {
                 Ok((response, hold)) => {
-                    expect_success(response, self.provider_label.as_deref(), hold).await
+                    let label = self.provider_label.as_deref();
+                    expect_success(response, label, hold, Some(stalled)).await
                 }
                 Err(error) => Err(error),
             };
@@ -1013,6 +1018,7 @@ async fn expect_success(
     response: reqwest::Response,
     provider_label: Option<&str>,
     hold: Option<crate::paid_send::Hold>,
+    stalled: Option<&std::sync::Mutex<Option<ApiError>>>,
 ) -> Result<(reqwest::Response, Option<crate::paid_send::Hold>), ApiError> {
     let status = response.status();
     if status.is_success() {
@@ -1021,10 +1027,20 @@ async fn expect_success(
 
     // chela#882: headers must be read before `.text()` consumes `response`.
     let retry_after = crate::error::retry_after_from_headers(response.headers());
+    let retryable = is_retryable_status(status);
+    // chela#1263: the placeholder answers a deadline during the body read, and is cleared
+    // after it, so a fully read error never answers a later attempt's header timeout.
+    let set = |value| stalled.map(|slot| *slot.lock().expect("stalled") = value);
+    set(Some(crate::error::stalled_body_error(
+        status,
+        retry_after,
+        provider_label,
+        None,
+    )));
     // chela#901: a decode failure is surfaced, never an empty body.
     let body = crate::error::read_error_body_with_hold(response, hold, None).await;
+    set(None);
     let parsed_error = serde_json::from_str::<AnthropicErrorEnvelope>(&body).ok();
-    let retryable = is_retryable_status(status);
     let code = crate::error::parse_error_code(&body);
 
     Err(ApiError::Api {
@@ -1298,6 +1314,114 @@ mod tests {
         );
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         drop(stall);
+    }
+
+    /// chela#1263: run one `stream_message` against `port` with `deadline_ms`, bounded at 3 s.
+    fn stream_against(port: u16, deadline_ms: u64) -> super::ApiError {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            let mut client = super::AnthropicClient::new("test-key")
+                .with_base_url(format!("http://127.0.0.1:{port}"))
+                .with_retry_policy(1, Duration::from_millis(10), Duration::from_millis(10));
+            client.attempt_deadline = Some(Instant::now() + Duration::from_millis(deadline_ms));
+            let result = runtime.block_on(client.stream_message(&minimal_request()));
+            let _ = tx.send(result.map(|_| ()));
+        });
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("attempt deadline did not fire")
+            .expect_err("the request must fail")
+    }
+
+    /// chela#1263: a 429 whose body stalls keeps its status and `Retry-After`.
+    #[test]
+    fn stalled_429_error_body_keeps_status_and_retry_after_anthropic() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let head = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 7\r\n\
+                    content-length: 64\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        });
+        let error = stream_against(port, 300);
+        let super::ApiError::Api {
+            status,
+            body,
+            rate_limit,
+            ..
+        } = &error
+        else {
+            panic!("{error:?}")
+        };
+        assert_eq!(
+            (status.as_u16(), body.as_str(), rate_limit.retry_after),
+            (
+                429,
+                "<429 Too Many Requests error body not read before the attempt deadline>",
+                Some(Duration::from_secs(7))
+            )
+        );
+        assert_eq!(
+            error.to_string(),
+            "api returned 429 Too Many Requests: \
+             <429 Too Many Requests error body not read before the attempt deadline>"
+        );
+        assert!(
+            error.is_rate_limited() && !error.is_retryable(),
+            "{error:?}"
+        );
+    }
+
+    /// chela#1263: a fully read 503 on attempt 1 never answers attempt 2's header timeout.
+    #[test]
+    fn a_read_error_body_does_not_leak_into_a_later_header_timeout() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for index in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buffer = [0_u8; 8192];
+                let _ = stream.read(&mut buffer);
+                if index == 0 {
+                    let body = r#"{"error":{"type":"overloaded_error","message":"busy"}}"#;
+                    let head = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                    let _ = stream.flush();
+                } else {
+                    held.push(stream);
+                }
+            }
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        let error = stream_against(port, 1500);
+        assert_eq!(
+            error.to_string(),
+            "no response headers before the attempt deadline"
+        );
     }
 
     #[test]

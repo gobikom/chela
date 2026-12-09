@@ -485,8 +485,31 @@ pub fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<
 /// best-effort stderr warning, and a body text that names it, so the
 /// resulting `ApiError` carries the decode error instead of `""`. The status
 /// classification (429, 401, ...) is unaffected — it never read the body.
+///
+/// chela#1263: at most [`ERROR_BODY_CAP`] bytes are kept (see [`read_capped`]).
 pub async fn read_error_body(response: reqwest::Response) -> String {
     read_error_body_with_hold(response, None, None).await
+}
+
+/// The most error-body bytes kept; the rest is not read and the text is marked as cut.
+const ERROR_BODY_CAP: usize = 64 * 1024;
+
+/// Keep up to [`ERROR_BODY_CAP`] bytes, decoded as UTF-8 (lossy, so a character split at
+/// the cut becomes U+FFFD), marked when cut. Reading stops after the chunk that crosses the
+/// cap, so at most one chunk more is buffered.
+async fn read_capped(mut response: reqwest::Response) -> Result<String, reqwest::Error> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > ERROR_BODY_CAP {
+            bytes.truncate(ERROR_BODY_CAP);
+            let text = String::from_utf8_lossy(&bytes);
+            return Ok(format!(
+                "{text}…[error body truncated at {ERROR_BODY_CAP} bytes]"
+            ));
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub(crate) async fn read_error_body_with_hold(
@@ -495,7 +518,7 @@ pub(crate) async fn read_error_body_with_hold(
     provider: Option<&str>,
 ) -> String {
     let status = response.status();
-    match response.text().await {
+    match read_capped(response).await {
         Ok(body) => {
             if let Some(hold) = hold.filter(|_| {
                 matches!(status.as_u16(), 400 | 401 | 403 | 404 | 413 | 422 | 429)
@@ -636,20 +659,48 @@ impl Display for ApiError {
     }
 }
 
-/// Bound the headers future. `None` is unbounded. A timeout is [`ApiError::AttemptDeadline`].
+/// Bound the headers future. `None` is unbounded. A timeout is the error recorded in
+/// `stalled` (headers arrived, the error body did not), else [`ApiError::AttemptDeadline`].
+/// The client sets `stalled` only while it reads a non-success body and clears it after a
+/// full read, so a stale value never answers a later attempt's header timeout.
 pub(crate) async fn bound_response_headers<T>(
     deadline: Option<std::time::Instant>,
+    stalled: &std::sync::Mutex<Option<ApiError>>,
     fut: impl std::future::Future<Output = Result<T, ApiError>>,
 ) -> Result<T, ApiError> {
     let ran = if let Some(deadline) = deadline {
         match tokio::time::timeout_at(deadline.into(), fut).await {
             Ok(result) => result,
-            Err(_) => return Err(ApiError::AttemptDeadline),
+            Err(_) => {
+                let recorded = stalled.lock().ok().and_then(|mut slot| slot.take());
+                return Err(recorded.unwrap_or(ApiError::AttemptDeadline));
+            }
         }
     } else {
         fut.await
     };
     ran
+}
+
+/// chela#1263: the error a non-success response stands for when its body missed the
+/// attempt deadline: status, `Retry-After` and auth/rate-limit class kept, the body named
+/// as unread. Never `retryable`: like [`ApiError::AttemptDeadline`], the attempt used its
+/// whole deadline, and a transient mapping would open a new budget (chela#1239).
+pub(crate) fn stalled_body_error(
+    status: reqwest::StatusCode,
+    retry_after: Option<Duration>,
+    provider: Option<&str>,
+    code: Option<String>,
+) -> ApiError {
+    ApiError::Api {
+        status,
+        error_type: None,
+        message: None,
+        body: format!("<{status} error body not read before the attempt deadline>"),
+        retryable: false,
+        provider: provider.map(String::from),
+        rate_limit: Box::new(RateLimitInfo { code, retry_after }),
+    }
 }
 
 impl std::error::Error for ApiError {
@@ -925,6 +976,66 @@ mod tests {
         assert!(
             body.starts_with("<undecodable 429 Too Many Requests response body:"),
             "{body}"
+        );
+    }
+
+    /// chela#1263: one loopback 500 with `body` and a correct content-length, read by
+    /// `read_error_body`.
+    fn read_served_error_body(body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 1024];
+                let _ = stream.read(&mut buffer);
+                let head = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\ncontent-length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let text = runtime.block_on(async {
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client")
+                .get(format!("http://127.0.0.1:{port}/"))
+                .send()
+                .await
+                .expect("headers arrived");
+            super::read_error_body(response).await
+        });
+        server.join().expect("server");
+        text
+    }
+
+    #[test]
+    fn error_body_is_capped_at_64_kib() {
+        let body = read_served_error_body(vec![b'x'; 200_000]);
+        let want = format!(
+            "{}…[error body truncated at 65536 bytes]",
+            "x".repeat(65_536)
+        );
+        assert_eq!(body, want);
+    }
+
+    #[test]
+    fn error_body_under_the_cap_is_unchanged() {
+        assert_eq!(read_served_error_body(b"0123456789".to_vec()), "0123456789");
+    }
+
+    #[test]
+    fn error_body_exactly_at_the_cap_is_not_marked_truncated() {
+        assert_eq!(
+            read_served_error_body(vec![b'y'; 65_536]),
+            "y".repeat(65_536)
         );
     }
 

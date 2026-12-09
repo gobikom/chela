@@ -121,6 +121,8 @@ pub const DEFAULT_PROVIDER_CONCURRENCY: u32 = 3;
 /// floor would break that. The backoff path never needs this: its computed
 /// delay is already >= `rate_limit_backoff_min_secs` >= 1s.
 const RATE_LIMIT_MIN_WAIT: Duration = Duration::from_secs(1);
+/// The last-error text of a permit wait that ran out (chela#1262).
+const PERMIT_HELD: &str = "concurrency permit was still held at the attempt deadline";
 
 /// One key's counting-semaphore state: how many permits are currently held,
 /// and the condvar waiters block on until one frees up.
@@ -706,6 +708,8 @@ impl FallbackApiClient {
         // and by the time of every attempt that failed; a successful stream returns first.
         let budget = Duration::from_secs(self.provider_call_budget_secs);
         let (mut spent, mut calls) = (Duration::ZERO, 0u32);
+        // chela#1263 item 2: the last failed attempt, named if a permit wait then runs out.
+        let mut last_error: Option<String> = None;
         // chela#1192 K1: whether an attempt of THIS call handed text to the sink. Local to the
         // call, so no other call can see or change it.
         let mut live_handed_out = false;
@@ -771,9 +775,10 @@ impl FallbackApiClient {
                                 calls,
                                 spent.as_secs(),
                                 budget.as_secs(),
-                                &one_line(
-                                    &"concurrency permit was still held at the attempt deadline",
-                                ),
+                                &match &last_error {
+                                    Some(last) => format!("{last}; then {PERMIT_HELD}"),
+                                    None => PERMIT_HELD.to_string(),
+                                },
                             ));
                         }
                     }
@@ -799,6 +804,7 @@ impl FallbackApiClient {
                 Err(error) => error,
             };
             spent += self.clock.now().saturating_duration_since(attempt_started);
+            last_error = Some(one_line(&error));
             if matches!(
                 error.kind(),
                 "paid_budget_exhausted"
@@ -2314,11 +2320,57 @@ mod tests {
             "{elapsed:?}"
         );
         assert_eq!(client.attempts(), 0, "the call must not be attempted");
-        let message = error.to_string();
-        assert!(
-            message.contains("attempts=0") && message.contains("spent=1s"),
-            "{message}"
+        assert_eq!(
+            error.to_string(),
+            "provider_budget_exhausted: attempts=0 spent=1s budget=1s on zai/glm-5.3; \
+             last error: concurrency permit was still held at the attempt deadline"
         );
+    }
+
+    /// chela#1263 item 2: a permit wait that runs out after a failed attempt names that
+    /// attempt's error, then the permit. The sleeper takes the only permit on the retry wait.
+    #[test]
+    fn permit_wait_after_a_failed_attempt_keeps_the_last_error() {
+        struct GrabSleeper {
+            registry: Arc<ConcurrencyRegistry>,
+            held: Mutex<Option<ConcurrencyPermit>>,
+        }
+        impl Sleeper for GrabSleeper {
+            fn sleep(&self, _millis: u64) {
+                let mut held = self.held.lock().unwrap();
+                if held.is_none() {
+                    *held = Some(self.registry.acquire("k", 1, None).expect("permit"));
+                }
+            }
+        }
+        let registry = Arc::new(ConcurrencyRegistry::new());
+        let client = ScriptedClient::new(
+            "glm-5.3",
+            vec![
+                Err(rate_limited_err(
+                    "429 slow down",
+                    Some(Duration::from_secs(1)),
+                )),
+                Ok(ok_outcome()),
+            ],
+        )
+        .with_concurrency_key("k");
+        let (fb, _sleeper) = timed(2, FakeClock::new(), client.clone());
+        let mut fb = fb
+            .with_sleeper(Box::new(GrabSleeper {
+                registry: Arc::clone(&registry),
+                held: Mutex::new(None),
+            }))
+            .with_provider_concurrency(1)
+            .with_concurrency_registry(registry);
+        let error = fb.stream(request()).expect_err("must fail");
+        assert_eq!(
+            error.to_string(),
+            "provider_budget_exhausted: attempts=1 spent=2s budget=2s on zai/glm-5.3; \
+             last error: 429 slow down; then concurrency permit was still held at the attempt \
+             deadline"
+        );
+        assert_eq!(client.attempts(), 1);
     }
 
     /// chela#1239 M-d: time inside `reload_credentials` counts toward the next auth wait.
@@ -3153,6 +3205,98 @@ mod tests {
         assert_eq!(seen.len(), 4, "{seen:?}");
         assert_eq!(seen[..3], ["d:a", "discard", "sleep 200"], "{seen:?}");
         assert_eq!(seen[3], "d:b");
+    }
+
+    /// A client whose attempts are scripted `(text, error)`: `None` is a success.
+    struct FlakyErr(Vec<(&'static str, Option<RuntimeError>)>);
+    impl ApiClient for FlakyErr {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            self.stream_live(request, &mut NoLiveSink)
+        }
+        fn stream_live(
+            &mut self,
+            _request: ApiRequest,
+            sink: &mut dyn LiveSink,
+        ) -> Result<StreamOutcome, RuntimeError> {
+            let (text, error) = self.0.remove(0);
+            sink.delta(text);
+            match error {
+                Some(error) => Err(error),
+                None => Ok(StreamOutcome {
+                    events: Vec::new(),
+                    provider_finished: true,
+                }),
+            }
+        }
+    }
+
+    /// One `stream_live` over `script`; the sink and the sleeper write one ordered log.
+    fn live_retry_log(
+        script: Vec<(&'static str, Option<RuntimeError>)>,
+        auth_backoff: Vec<u64>,
+    ) -> Vec<String> {
+        struct Shared(Arc<Mutex<Vec<String>>>);
+        impl LiveSink for Shared {
+            fn delta(&mut self, text: &str) {
+                self.0.lock().unwrap().push(format!("d:{text}"));
+            }
+            fn discard(&mut self) {
+                self.0.lock().unwrap().push("discard".to_string());
+            }
+        }
+        struct LogSleeper(Arc<Mutex<Vec<String>>>);
+        impl Sleeper for LogSleeper {
+            fn sleep(&self, millis: u64) {
+                self.0.lock().unwrap().push(format!("sleep {millis}"));
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut fb = FallbackApiClient::new(
+            "zai".to_string(),
+            Box::new(FlakyErr(script)),
+            "glm-5.3".to_string(),
+        )
+        .with_sleeper(Box::new(LogSleeper(log.clone())))
+        .with_auth_backoff(auth_backoff);
+        let ok = fb.stream_live(request(), &mut Shared(log.clone())).is_ok();
+        assert!(ok, "the retry must succeed: {:?}", log.lock().unwrap());
+        let seen = log.lock().unwrap().clone();
+        seen
+    }
+
+    /// chela#1209 M3 / #1201 comment 2: the auth ladder discards before its wait.
+    #[test]
+    fn live_auth_retry_discards_before_the_wait() {
+        let seen = live_retry_log(
+            vec![
+                (
+                    "a",
+                    Some(RuntimeError::auth("zai returned 401 Unauthorized")),
+                ),
+                ("b", None),
+            ],
+            vec![1],
+        );
+        assert_eq!(seen, ["d:a", "discard", "sleep 1000", "d:b"]);
+    }
+
+    /// chela#1209 M3 / #1201 comment 2: a rate-limit retry discards before its wait.
+    #[test]
+    fn live_rate_limit_retry_discards_before_the_wait() {
+        let seen = live_retry_log(
+            vec![
+                (
+                    "a",
+                    Some(RuntimeError::rate_limited(
+                        "429 slow down",
+                        Some(Duration::from_secs(2)),
+                    )),
+                ),
+                ("b", None),
+            ],
+            vec![1],
+        );
+        assert_eq!(seen, ["d:a", "discard", "sleep 2000", "d:b"]);
     }
 
     fn flaky_budget(secs: u64, sleeper: RecordingSleeper) -> FallbackApiClient {

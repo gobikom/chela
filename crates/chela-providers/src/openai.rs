@@ -217,7 +217,8 @@ impl OpenAIClient {
         };
         let deadline = self.attempt_deadline;
         // A non-success body is inside the deadline. A success body stream stays outside it.
-        let response = crate::error::bound_response_headers(deadline, async {
+        let stalled = std::sync::Mutex::new(None);
+        let response = crate::error::bound_response_headers(deadline, &stalled, async {
             let response = match http.post(&url).headers(headers).body(body).send().await {
                 Ok(response) => response,
                 Err(error) => {
@@ -232,13 +233,13 @@ impl OpenAIClient {
             }
             let status = response.status();
             let retry_after = crate::error::retry_after_from_headers(response.headers());
+            let label = Some(self.provider_label);
+            let placeholder = crate::error::stalled_body_error(status, retry_after, label, None);
+            *stalled.lock().expect("stalled") = Some(placeholder);
             // chela#901: a decode failure is surfaced, never an empty body.
-            let body_text = crate::error::read_error_body_with_hold(
-                response,
-                hold.take(),
-                Some(self.provider_label),
-            )
-            .await;
+            let body_text =
+                crate::error::read_error_body_with_hold(response, hold.take(), label).await;
+            stalled.lock().expect("stalled").take();
             let code = crate::error::parse_error_code(&body_text);
             Err(ApiError::Api {
                 status,
@@ -1444,7 +1445,8 @@ mod live_tests {
     }
 }
 
-/// chela#1262: a 500 whose body never arrives is the attempt deadline, not `READ_TIMEOUT`.
+/// chela#1262: a 500 whose body never arrives ends at the attempt deadline, not `READ_TIMEOUT`.
+/// chela#1263: it keeps its status and class.
 #[cfg(test)]
 mod error_body_deadline {
     use super::*;
@@ -1453,15 +1455,17 @@ mod error_body_deadline {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    fn stall_after_500_headers() -> std::net::SocketAddr {
+    const STALLED_500_HEAD: &str = "HTTP/1.1 500 Internal Server Error\r\n\
+        content-type: text/plain\r\ncontent-length: 64\r\n\r\n";
+
+    /// Loopback server: reads the request, writes `head` (status line and headers), then stalls.
+    fn stall_after_headers(head: &'static str) -> std::net::SocketAddr {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let addr = listener.local_addr().expect("addr");
         std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buffer = [0_u8; 4096];
                 let _ = stream.read(&mut buffer);
-                let head = "HTTP/1.1 500 Internal Server Error\r\n\
-                    content-type: text/plain\r\ncontent-length: 64\r\n\r\n";
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.flush();
                 std::thread::sleep(Duration::from_secs(30));
@@ -1470,9 +1474,8 @@ mod error_body_deadline {
         addr
     }
 
-    #[test]
-    fn stalled_500_error_body_returns_attempt_deadline() {
-        let addr = stall_after_500_headers();
+    /// Run one `stream_chat` against `addr` with a 300 ms attempt deadline, bounded at 2 s.
+    fn stalled_stream_chat(addr: std::net::SocketAddr) -> (ApiError, Duration) {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Runtime::new().expect("runtime");
@@ -1497,23 +1500,56 @@ mod error_body_deadline {
             };
             let started = Instant::now();
             let result = runtime.block_on(client.stream_chat(&request));
-            let _ = tx.send((
-                result.map(|_| ()).map_err(|error| error.to_string()),
-                started.elapsed(),
-            ));
+            let _ = tx.send((result.map(|_| ()), started.elapsed()));
         });
         let (result, elapsed) = rx
             .recv_timeout(Duration::from_secs(2))
             .expect("attempt deadline did not fire");
-        let message = result.expect_err("a stalled error body must hit the deadline");
-        assert!(
-            message.contains("no response headers before the attempt deadline"),
-            "{message}"
+        (
+            result.expect_err("a stalled error body must hit the deadline"),
+            elapsed,
+        )
+    }
+
+    #[test]
+    fn stalled_500_error_body_keeps_its_status() {
+        let (error, elapsed) = stalled_stream_chat(stall_after_headers(STALLED_500_HEAD));
+        // chela#1239: the attempt used its whole deadline, so it is not retryable (no new budget).
+        assert!(!error.is_retryable(), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "openai returned 500 Internal Server Error: \
+             <500 Internal Server Error error body not read before the attempt deadline>"
         );
         assert!(
             elapsed < READ_TIMEOUT && elapsed < Duration::from_secs(2),
             "{elapsed:?}"
         );
+    }
+
+    #[test]
+    fn stalled_429_error_body_keeps_status_and_retry_after() {
+        let (error, _) = stalled_stream_chat(stall_after_headers(
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 7\r\ncontent-length: 64\r\n\r\n",
+        ));
+        let ApiError::Api {
+            status,
+            body,
+            rate_limit,
+            ..
+        } = &error
+        else {
+            panic!("{error:?}")
+        };
+        assert_eq!(
+            (status.as_u16(), body.as_str(), rate_limit.retry_after),
+            (
+                429,
+                "<429 Too Many Requests error body not read before the attempt deadline>",
+                Some(Duration::from_secs(7))
+            )
+        );
+        assert!(error.is_rate_limited());
     }
 
     /// One-shot loopback server: reads the request, answers `status` with `payload`.

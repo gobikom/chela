@@ -1309,6 +1309,13 @@ impl ToolError {
         )
     }
 
+    /// The same error with ` {detail}` appended to its message; a credit stop stays one.
+    #[must_use]
+    pub fn with_detail(mut self, detail: &str) -> Self {
+        self.message = format!("{} {detail}", self.message);
+        self
+    }
+
     fn child_credit_stop(kind: &'static str, message: &str) -> Self {
         Self {
             message: message.to_string(),

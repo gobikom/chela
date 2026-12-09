@@ -1490,8 +1490,7 @@ impl SubagentContext {
             let events = child_log
                 .as_deref()
                 .map(|path| fatal_error(Path::new(path)));
-            let event_reason = events.as_ref().and_then(|event| event.as_ref().ok()?.0);
-            if let Some(stop) = child_credit_stop(result_reason, event_reason, exited) {
+            if let Some(stop) = child_exit_stop(result_reason, events.as_ref(), exited) {
                 finish("error");
                 return Err(stop);
             }
@@ -1654,6 +1653,26 @@ impl SubagentContext {
             std::thread::sleep(POLL);
         }
     }
+}
+
+/// The credit stop for a failed child, from its result reason and its events log. An unknown
+/// credit status keeps the child's readable fatal message (capped by the reader), so the
+/// parent sees why the child failed (chela#1263 item 3).
+fn child_exit_stop(
+    result_reason: Option<&str>,
+    events: Option<&ChildFatal>,
+    exited: bool,
+) -> Option<ToolError> {
+    let (event_reason, message) = match events {
+        Some(Ok((reason, message))) => (*reason, message.as_deref()),
+        _ => (None, None),
+    };
+    let stop = child_credit_stop(result_reason, event_reason, exited)?;
+    let unknown = stop.credit_stop()?.kind() == "child_credit_status_unknown";
+    Some(match message {
+        Some(message) if unknown => stop.with_detail(&format!("Child fatal: {message}")),
+        _ => stop,
+    })
 }
 
 fn child_credit_stop(
@@ -2014,34 +2033,31 @@ fn credit_stop_code(value: &serde_json::Value) -> Option<&'static str> {
     }
 }
 
+/// A child's events-log verdict: its credit-stop reason and its readable fatal message.
+type ChildFatal = Result<(Option<&'static str>, Option<String>), String>;
+
 /// Also detect terminal credit-stop codes independently of the diagnostic message.
-fn fatal_error(path: &Path) -> Result<(Option<&'static str>, Option<String>), String> {
+fn fatal_error(path: &Path) -> ChildFatal {
+    fatal_error_with(path, read_cut_line)
+}
+
+/// Reads the cut line back from the file (`read_cut_line`); injectable so tests can fail it.
+type Lookback = fn(&Path, u64, &[u8]) -> std::io::Result<(Vec<u8>, bool)>;
+
+fn fatal_error_with(path: &Path, lookback: Lookback) -> ChildFatal {
     const CAP: usize = 512;
     let unreadable = |e| format!("[events log unreadable: {e}]");
     let (mut buf, seeked, len) = read_events_tail(path).map_err(unreadable)?;
-    // The event writer always terminates a line. A cut fatal is checked whether or
-    // not that newline (and later short lines) landed inside the window.
-    let cut = drop_unaligned_prefix(&mut buf, seeked)
-        .map(|fragment| read_cut_line(path, len, &fragment))
-        .transpose()
-        .map_err(unreadable)?;
-    let mut credit_stop = cut.as_ref().and_then(|(line, complete)| {
-        if !complete {
-            return contains_fatal_mark(line).then_some("child_credit_status_unknown");
-        }
-        credit_stop_code(&serde_json::from_slice(line).ok()?)
-    });
-    let cut_fatal = cut
-        .as_ref()
-        .is_some_and(|(line, _)| contains_fatal_mark(line));
+    // The cut line, if the window starts mid-line; resolved after the aligned lines.
+    let fragment = drop_unaligned_prefix(&mut buf, seeked);
     let text = String::from_utf8_lossy(&buf);
-    let mut message = None;
+    let (mut message, mut aligned_stop) = (None, None);
     for line in text.lines() {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        if credit_stop != Some("credits_exhausted") {
-            credit_stop = credit_stop_code(&value).or(credit_stop);
+        if aligned_stop != Some("credits_exhausted") {
+            aligned_stop = credit_stop_code(&value).or(aligned_stop);
         }
         if is_fatal_error(&value) {
             if let Some(msg) = value.get("message").and_then(|v| v.as_str()) {
@@ -2049,6 +2065,40 @@ fn fatal_error(path: &Path) -> Result<(Option<&'static str>, Option<String>), St
             }
         }
     }
+    // The event writer always terminates a line. A cut fatal is checked whether or
+    // not that newline (and later short lines) landed inside the window.
+    // chela#1263 item 3: the lookback runs after the aligned lines. Its error does not hide
+    // an aligned fatal message, but the unread cut line could be a credit stop: unknown.
+    let mut unread = false;
+    let cut = fragment
+        .map(|fragment| match lookback(path, len, &fragment) {
+            Err(e) if message.is_some() => {
+                eprintln!(
+                    "[chela] WARNING: events log cut line unreadable ({e}); credit status unknown"
+                );
+                unread = true;
+                Ok((fragment, false))
+            }
+            read => read.map_err(unreadable),
+        })
+        .transpose()?;
+    let cut_stop = cut.as_ref().and_then(|(line, complete)| {
+        if unread {
+            return Some("child_credit_status_unknown");
+        }
+        if !complete {
+            return contains_fatal_mark(line).then_some("child_credit_status_unknown");
+        }
+        credit_stop_code(&serde_json::from_slice(line).ok()?)
+    });
+    // A `credits_exhausted` from either source wins; otherwise the aligned code, then the cut.
+    let credit_stop = match cut_stop {
+        Some("credits_exhausted") => cut_stop,
+        _ => aligned_stop.or(cut_stop),
+    };
+    let cut_fatal = cut
+        .as_ref()
+        .is_some_and(|(line, _)| contains_fatal_mark(line));
     let capped = message.map(|text| {
         if text.len() <= CAP {
             text
@@ -3139,6 +3189,191 @@ mod tests {
             "{got}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1263 item 3: an events file whose tail window starts inside the `x` filler of the
+    /// line `head…tail` (`EVENTS_TAIL + 600` bytes), so `tail` is the cut fragment; then `last`.
+    fn write_cut_then(name: &str, head: &[u8], tail: &[u8], last: &[u8]) -> std::path::PathBuf {
+        let len = EVENTS_TAIL as usize + 600;
+        let mut body = head.to_vec();
+        body.extend(std::iter::repeat_n(b'x', len - head.len() - tail.len() - 1));
+        body.extend_from_slice(tail);
+        body.push(b'\n');
+        body.extend_from_slice(last);
+        body.push(b'\n');
+        let path = scratch(name).join("events.jsonl");
+        std::fs::write(&path, &body).expect("write");
+        path
+    }
+
+    fn failing_lookback(_: &Path, _: u64, _: &[u8]) -> std::io::Result<(Vec<u8>, bool)> {
+        Err(std::io::Error::other("lookback failed"))
+    }
+
+    const ALIGNED_FATAL: &[u8] = br#"{"type":"error","fatal":true,"message":"aligned boom"}"#;
+
+    #[test]
+    fn lookback_error_keeps_a_readable_aligned_fatal() {
+        let path = write_cut_then(
+            "lookback-aligned",
+            br#"{"type":"tool_result","output":""#,
+            br#""}"#,
+            ALIGNED_FATAL,
+        );
+        let got = fatal_error_with(&path, failing_lookback);
+        // The unread cut line could be a credit stop, so its credit status is unknown.
+        assert_eq!(
+            got,
+            Ok((
+                Some("child_credit_status_unknown"),
+                Some("aligned boom".to_string())
+            ))
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
+    /// A cut fatal whose type, fatal and code keys sit in the unread head (the in-window
+    /// fragment carries no mark) is still a credit fail-safe when the lookback fails.
+    #[test]
+    fn lookback_error_on_a_head_marked_cut_fatal_keeps_the_credit_fail_safe() {
+        let path = write_cut_then(
+            "lookback-head-fatal",
+            br#"{"type":"error","fatal":true,"code":"credits_exhausted","message":""#,
+            br#""}"#,
+            ALIGNED_FATAL,
+        );
+        let got = fatal_error_with(&path, failing_lookback);
+        assert_eq!(
+            got,
+            Ok((
+                Some("child_credit_status_unknown"),
+                Some("aligned boom".to_string())
+            ))
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
+    /// A readable cut line merges with the aligned lines: `credits_exhausted` from either
+    /// source wins, otherwise the aligned code, then the cut code.
+    #[test]
+    fn a_read_cut_line_merges_its_credit_code_with_the_aligned_lines() {
+        fn cut_exhausted(_: &Path, _: u64, _: &[u8]) -> std::io::Result<(Vec<u8>, bool)> {
+            let line = br#"{"type":"error","fatal":true,"code":"credits_exhausted"}"#;
+            Ok((line.to_vec(), true))
+        }
+        fn cut_unknown(_: &Path, _: u64, _: &[u8]) -> std::io::Result<(Vec<u8>, bool)> {
+            let line = br#"{"type":"error","fatal":true,"code":"child_credit_status_unknown"}"#;
+            Ok((line.to_vec(), true))
+        }
+        fn cut_plain(_: &Path, _: u64, _: &[u8]) -> std::io::Result<(Vec<u8>, bool)> {
+            Ok((br#"{"type":"tool_result","output":"x"}"#.to_vec(), true))
+        }
+        let unknown =
+            br#"{"type":"error","fatal":true,"code":"child_credit_status_unknown","message":"u"}"#;
+        let exhausted =
+            br#"{"type":"error","fatal":true,"code":"credits_exhausted","message":"e"}"#;
+        type Case<'a> = (&'a str, Lookback, &'a [u8], Option<&'a str>, &'a str);
+        let cases: [Case; 4] = [
+            (
+                "cut-wins",
+                cut_exhausted,
+                unknown,
+                Some("credits_exhausted"),
+                "u",
+            ),
+            (
+                "aligned-wins",
+                cut_unknown,
+                exhausted,
+                Some("credits_exhausted"),
+                "e",
+            ),
+            (
+                "aligned-over-cut",
+                cut_plain,
+                unknown,
+                Some("child_credit_status_unknown"),
+                "u",
+            ),
+            (
+                "cut-fallback",
+                cut_unknown,
+                ALIGNED_FATAL,
+                Some("child_credit_status_unknown"),
+                "aligned boom",
+            ),
+        ];
+        for (name, lookback, last, stop, message) in cases {
+            let path = write_cut_then(name, br#"{"type":"tool_result","output":""#, br#""}"#, last);
+            assert_eq!(
+                fatal_error_with(&path, lookback),
+                Ok((stop, Some(message.to_string()))),
+                "{name}"
+            );
+            let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+        }
+    }
+
+    /// The cut line carries the fatal marks but could not be read back: the credit status is
+    /// unknown (fail-safe), and the aligned message is still reported.
+    #[test]
+    fn lookback_error_on_a_cut_fatal_keeps_the_credit_fail_safe() {
+        let path = write_cut_then(
+            "lookback-cut-fatal",
+            br#"{"message":""#,
+            br#"","type":"error","fatal":true}"#,
+            ALIGNED_FATAL,
+        );
+        let got = fatal_error_with(&path, failing_lookback);
+        assert_eq!(
+            got,
+            Ok((
+                Some("child_credit_status_unknown"),
+                Some("aligned boom".to_string())
+            ))
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
+    /// chela#1263 item 3, caller level: a child that exits with no result reason, whose events
+    /// lookback fails after a readable aligned fatal, stops the parent (fail-closed) and the
+    /// stop carries the child's fatal message.
+    #[test]
+    fn an_unknown_credit_stop_carries_the_readable_fatal_message() {
+        let path = write_cut_then(
+            "exit-stop-aligned",
+            br#"{"type":"tool_result","output":""#,
+            br#""}"#,
+            ALIGNED_FATAL,
+        );
+        let events = fatal_error_with(&path, failing_lookback);
+        let stop = child_exit_stop(None, Some(&events), true).expect("fail-closed stop");
+        assert_eq!(
+            stop.credit_stop().map(|e| e.kind()),
+            Some("child_credit_status_unknown")
+        );
+        assert_eq!(
+            stop.to_string(),
+            "a subagent failed without readable credit status; stopping to avoid further paid \
+             calls. Child fatal: aligned boom"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
+    #[test]
+    fn lookback_error_without_an_aligned_fatal_is_unreadable() {
+        let path = write_cut_then(
+            "lookback-no-fatal",
+            br#"{"type":"tool_result","output":""#,
+            br#""}"#,
+            br#"{"type":"tool_result","output":"done"}"#,
+        );
+        let got = fatal_error_with(&path, failing_lookback);
+        assert_eq!(
+            got,
+            Err("[events log unreadable: lookback failed]".to_string())
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
     }
 
     /// chela#1261: `"fatal":true` inside a tool_result string is not a fatal error event.

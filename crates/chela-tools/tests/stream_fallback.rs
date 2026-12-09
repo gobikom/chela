@@ -62,7 +62,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use chela_kernel::{ApiClient, ApiRequest, AssistantEvent, ConversationMessage, LoopConfig};
+use chela_kernel::{
+    ApiClient, ApiRequest, AssistantEvent, ConversationMessage, LiveSink, LoopConfig,
+};
 use chela_providers::{AuthSource, Credential};
 use chela_tools::AnthropicRuntimeClient;
 
@@ -99,6 +101,28 @@ const COMPLETE_SSE: &str = concat!(
     "event: message_stop\n",
     r#"data: {"type":"message_stop"}"#,
     "\n\n",
+);
+
+/// chela#1209 M2: a text block that streams one delta, then the provider hangs up: no
+/// `content_block_stop` and no `message_stop`.
+const TRUNCATED_TEXT_SSE: &str = concat!(
+    "event: message_start\n",
+    r#"data: {"type":"message_start","message":{"id":"msg_cut","type":"message","role":"assistant","content":[],"model":"claude-opus-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":11,"output_tokens":1}}}"#,
+    "\n\n",
+    "event: content_block_start\n",
+    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+    "\n\n",
+    "event: content_block_delta\n",
+    r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}"#,
+    "\n\n",
+);
+
+/// The non-streaming retry's complete text message.
+const COMPLETE_TEXT_JSON: &str = concat!(
+    r#"{"id":"msg_text","type":"message","role":"assistant","#,
+    r#""content":[{"type":"text","text":"final"}],"#,
+    r#""model":"claude-opus-5","stop_reason":"end_turn","stop_sequence":null,"#,
+    r#""usage":{"input_tokens":11,"output_tokens":2}}"#,
 );
 
 /// A loopback server that replies with `responses[n]` to the nth request it receives.
@@ -409,4 +433,47 @@ fn a_stream_that_finishes_does_not_pay_for_a_second_request() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, "toolu_ok");
     assert_eq!(calls[0].1, r#"{"path": "greeting.txt"}"#);
+}
+
+/// Records one `stream_live` call's sink traffic in order.
+#[derive(Default)]
+struct Rec(Vec<String>);
+impl LiveSink for Rec {
+    fn delta(&mut self, text: &str) {
+        self.0.push(format!("d:{text}"));
+    }
+    fn discard(&mut self) {
+        self.0.push("discard".to_string());
+    }
+    fn boundary(&mut self) {
+        self.0.push("boundary".to_string());
+    }
+}
+
+/// chela#1209 M2: Anthropic `stream_live` hands the truncated stream's text to the sink, then
+/// abandons it exactly once before the non-streaming retry, whose text is what the call keeps.
+#[test]
+fn a_truncated_stream_abandons_its_live_text_once() {
+    let server = CannedServer::start(vec![
+        ("text/event-stream", TRUNCATED_TEXT_SSE),
+        ("application/json", COMPLETE_TEXT_JSON),
+    ]);
+    let mut client = runtime_client(&server);
+    let mut rec = Rec::default();
+
+    let outcome = client
+        .stream_live(one_turn_request(), &mut rec)
+        .expect("a truncated stream must be recovered");
+
+    assert_eq!(rec.0, ["d:partial", "discard"]);
+    assert_eq!(server.request_count(), 2);
+    let text: String = outcome
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            AssistantEvent::TextDelta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "final");
 }

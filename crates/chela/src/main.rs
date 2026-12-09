@@ -11673,17 +11673,26 @@ mod tests {
         on.partial = Some(chela_context::redactor::StreamingRedactor::new(
             on.redactor.clone(),
         ));
-        on.on_text_delta("block one\n");
+        on.on_text_delta("block one");
         on.on_text_block_end();
-        // No new text after the boundary: only the block-end path's `wire_emitted` can reset.
+        // Nothing emitted before the boundary; the block end releases the text, and only its
+        // `wire_emitted` lets the discard reset (chela#1209 M1).
         on.on_text_discard();
-        assert_eq!(kinds(&recorder), ["message_delta", "message_delta_reset"]);
+        let seen: Vec<(String, String)> = recorder
+            .events()
+            .map(|e| {
+                (
+                    e["type"].as_str().unwrap().to_string(),
+                    e["text"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
         assert_eq!(
-            kinds(&recorder)
-                .iter()
-                .filter(|k| *k == "message_delta_reset")
-                .count(),
-            1
+            seen,
+            [
+                ("message_delta".to_string(), "block one".to_string()),
+                ("message_delta_reset".to_string(), String::new()),
+            ]
         );
         // a delivered `message` supersedes the previews: a later discard sends nothing
         let (mut on, recorder) = redacting_stream_observer(&[], None);

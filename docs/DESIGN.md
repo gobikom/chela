@@ -507,8 +507,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     or the completed response fails validation; every `message_delta` since the last `message`
     or reset is void. The boundary is scoped to the provider call (`LiveSink::discard`), so a
     non-live call such as compaction cannot change another call's previews. A latched redactor
-    only stops the preview, it is a consistency check,
-    not a guard. Subprocess (`claude`
+    (a later chunk would rewrite an already released line) stops the preview without a
+    reset. No current pattern reaches it: a credential span that crosses a newline replaces
+    only text after it, and a known value is held back while it could still match; the
+    streaming property test asserts no corpus latches (#1201). Subprocess (`claude`
     CLI) paths stay non-live;
     **user requests** (P1c, `--approval-channel` only, queued as work and run between turns
     in arrival order): `user_shell {command}` runs a command the user typed through the

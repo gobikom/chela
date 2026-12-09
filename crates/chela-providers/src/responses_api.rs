@@ -311,7 +311,8 @@ impl ResponsesApiClient {
 
         let deadline = self.attempt_deadline;
         // A non-success body is inside the deadline. A success body stream stays outside it.
-        let response = crate::error::bound_response_headers(deadline, async {
+        let stalled = std::sync::Mutex::new(None);
+        let response = crate::error::bound_response_headers(deadline, &stalled, async {
             let response = self
                 .http
                 .post(&self.base_url)
@@ -325,18 +326,21 @@ impl ResponsesApiClient {
             }
             let status = response.status();
             let retry_after = crate::error::retry_after_from_headers(response.headers());
-            // chela#901: a decode failure is surfaced, never an empty body.
-            let body_text = crate::error::read_error_body(response).await;
-            let mut code = crate::error::parse_error_code(&body_text);
             // The Grok proxy's 401 is a plain string (`{"error":"..."}`) with no `code`,
             // so the Codex `token_expired` classifier would never fire. Every 401 is that
             // case: the access token is dead and a reload is the only useful next step.
             // A real `code` in the body, if the proxy ever sends one, is kept.
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                && matches!(self.flavor, ResponsesFlavor::Grok { .. })
-            {
-                code.get_or_insert_with(|| "token_expired".to_string());
-            }
+            let grok_401 = status == reqwest::StatusCode::UNAUTHORIZED
+                && matches!(self.flavor, ResponsesFlavor::Grok { .. });
+            let expired = grok_401.then(|| "token_expired".to_string());
+            let provider = Some(self.flavor.provider_name());
+            let placeholder =
+                crate::error::stalled_body_error(status, retry_after, provider, expired.clone());
+            *stalled.lock().expect("stalled") = Some(placeholder);
+            // chela#901: a decode failure is surfaced, never an empty body.
+            let body_text = crate::error::read_error_body(response).await;
+            stalled.lock().expect("stalled").take();
+            let code = crate::error::parse_error_code(&body_text).or(expired);
             Err(ApiError::Api {
                 status,
                 error_type: None,
@@ -2631,7 +2635,8 @@ mod tests {
     }
 }
 
-/// chela#1262: a 500 whose body never arrives is the attempt deadline, not `READ_TIMEOUT`.
+/// chela#1262: a 500 whose body never arrives ends at the attempt deadline, not `READ_TIMEOUT`.
+/// chela#1263: it keeps its status and class.
 #[cfg(test)]
 mod error_body_deadline {
     use super::*;
@@ -2640,15 +2645,14 @@ mod error_body_deadline {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    fn stall_after_500_headers() -> std::net::SocketAddr {
+    /// Loopback server: reads the request, writes `head` (status line and headers), then stalls.
+    fn stall_after_headers(head: &'static str) -> std::net::SocketAddr {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let addr = listener.local_addr().expect("addr");
         std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buffer = [0_u8; 4096];
                 let _ = stream.read(&mut buffer);
-                let head = "HTTP/1.1 500 Internal Server Error\r\n\
-                    content-type: text/plain\r\ncontent-length: 64\r\n\r\n";
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.flush();
                 std::thread::sleep(Duration::from_secs(30));
@@ -2657,14 +2661,18 @@ mod error_body_deadline {
         addr
     }
 
-    #[test]
-    fn stalled_500_error_body_returns_attempt_deadline() {
-        let addr = stall_after_500_headers();
+    /// Run one `stream` against `addr` with a 300 ms attempt deadline, bounded at 2 s.
+    fn stalled_stream(addr: std::net::SocketAddr, grok: bool) -> (ApiError, Duration) {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Runtime::new().expect("runtime");
             let mut client = ResponsesApiClient::new(Credential::new("token"), "acct".to_string())
                 .with_base_url(format!("http://{addr}"));
+            if grok {
+                client = client.with_flavor(ResponsesFlavor::Grok {
+                    version: "1.2.3".into(),
+                });
+            }
             client.http = reqwest::Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
                 .read_timeout(READ_TIMEOUT)
@@ -2673,29 +2681,64 @@ mod error_body_deadline {
                 .expect("http");
             client.attempt_deadline = Some(Instant::now() + Duration::from_millis(300));
             let request = ResponsesApiRequest {
-                model: "gpt-5.5".to_string(),
+                model: if grok { "grok-sub/grok-4.7" } else { "gpt-5.5" }.to_string(),
                 input: vec![],
                 tools: vec![],
                 prompt_cache_key: "k".to_string(),
             };
             let started = Instant::now();
             let result = runtime.block_on(client.stream(&request));
-            let _ = tx.send((
-                result.map(|_| ()).map_err(|error| error.to_string()),
-                started.elapsed(),
-            ));
+            let _ = tx.send((result.map(|_| ()), started.elapsed()));
         });
         let (result, elapsed) = rx
             .recv_timeout(Duration::from_secs(2))
             .expect("attempt deadline did not fire");
-        let message = result.expect_err("a stalled error body must hit the deadline");
-        assert!(
-            message.contains("no response headers before the attempt deadline"),
-            "{message}"
+        (
+            result.expect_err("a stalled error body must hit the deadline"),
+            elapsed,
+        )
+    }
+
+    #[test]
+    fn stalled_500_error_body_keeps_its_status() {
+        let (error, elapsed) = stalled_stream(
+            stall_after_headers(
+                "HTTP/1.1 500 Internal Server Error\r\n\
+                 content-type: text/plain\r\ncontent-length: 64\r\n\r\n",
+            ),
+            false,
         );
+        assert_eq!(
+            error.to_string(),
+            "codex returned 500 Internal Server Error: \
+             <500 Internal Server Error error body not read before the attempt deadline>"
+        );
+        assert!(!error.is_retryable(), "{error:?}");
         assert!(
             elapsed < READ_TIMEOUT && elapsed < Duration::from_secs(2),
             "{elapsed:?}"
         );
+    }
+
+    #[test]
+    fn stalled_grok_401_error_body_keeps_token_expired() {
+        let (error, _) = stalled_stream(
+            stall_after_headers(
+                "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\n\
+                 content-length: 64\r\n\r\n",
+            ),
+            true,
+        );
+        let ApiError::Api {
+            status, rate_limit, ..
+        } = &error
+        else {
+            panic!("{error:?}")
+        };
+        assert_eq!(
+            (status.as_u16(), rate_limit.code.as_deref()),
+            (401, Some("token_expired"))
+        );
+        assert!(error.is_auth_failure());
     }
 }

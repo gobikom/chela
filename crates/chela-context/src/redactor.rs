@@ -672,6 +672,7 @@ mod tests {
     #[test]
     fn streaming_redactor_prefix_property() {
         let a36 = "A".repeat(36);
+        let aws = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
         let body = "MHcCAQEEI".to_string() + &"b".repeat(40);
         let multiline = "multi-line-secret-1\nmulti-line-secret-2";
         let known = secrets(&[("API", "sk-live-0123456789SECRET"), ("ML", multiline)]);
@@ -683,6 +684,10 @@ mod tests {
             format!("curl -H \"Authorization: Bearer {a36}\" next\nmore text\n"),
             format!("token ghp_{a36} end\nplain\n"),
             "plain prose, no secrets at all\nsecond line\nthird".to_string(),
+            // chela#1201 item 2: credential spans split across a newline never latch.
+            format!("aws_secret_access_key=\n{aws}\nafter\n"),
+            format!("aws_secret_access_key=\n{aws}"),
+            format!("Authorization:\nBearer {a36}\n"),
         ];
         let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
         let mut next = move || {
@@ -710,21 +715,19 @@ mod tests {
                         want.starts_with(&out),
                         "corpus {n}: {out:?} not a prefix of {want:?}"
                     );
-                    for secret in ["SECRET", "secret-1", "secret-2", &a36, "MHcC"] {
+                    for secret in ["SECRET", "secret-1", "secret-2", &a36, "MHcC", "wJalrXUtnF"] {
                         assert!(!out.contains(secret), "corpus {n} leaked {secret}: {out:?}");
                     }
                     rest = &rest[cut..];
                 }
-                let latched = sr.latched();
+                assert!(!sr.latched(), "corpus {n}: latched");
                 if let Some(d) = sr.finish() {
                     out.push_str(&d);
                 }
-                if !latched {
-                    assert_eq!(
-                        out, want,
-                        "corpus {n}: final deltas differ from the message"
-                    );
-                }
+                assert_eq!(
+                    out, want,
+                    "corpus {n}: final deltas differ from the message"
+                );
             }
         }
     }

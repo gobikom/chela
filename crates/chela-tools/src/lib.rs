@@ -4944,28 +4944,18 @@ mod unfinished_warning_tests {
         assert_eq!(none.len(), 1);
     }
 
-    /// B1: a Grok warn-once line queued before `stream_live` leads that stream and is drained.
-    /// A Codex-only guard around `prepend_codex_auth_warnings` drops this Grok line.
-    #[test]
-    fn grok_warn_once_reaches_stream_live_and_the_queue_empties() {
+    /// Loopback server: answers `count` requests (each read to its content-length) with `sse`.
+    fn serve_sse(sse: &'static str, count: usize) -> (u16, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
-        let _lock = test_env_lock();
-        let _no_proxy = super::TestEnvVar::set("NO_PROXY", "*");
-        let _no_proxy_lower = super::TestEnvVar::set("no_proxy", "*");
-        let _stale = chela_providers::codex_auth::take_pending_warnings();
-        const SSE: &str = concat!(
-            "event: response.output_text.delta\ndata: {\"delta\":\"hi\"}\n\n",
-            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n",
-        );
         let response = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
-             content-length: {}\r\nconnection: close\r\n\r\n{SSE}",
-            SSE.len()
+             content-length: {}\r\nconnection: close\r\n\r\n{sse}",
+            sse.len()
         );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let server = std::thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..count {
                 let Ok((mut conn, _)) = listener.accept() else {
                     return;
                 };
@@ -4995,6 +4985,72 @@ mod unfinished_warning_tests {
                 let _ = conn.flush();
             }
         });
+        (port, server)
+    }
+
+    /// chela#1209 M3: `OpenAIRuntimeClient::stream_live` forwards each delta to the sink. A
+    /// fallback to `stream_chat` (the trait default) hands the sink nothing.
+    #[test]
+    fn openai_runtime_client_forwards_the_live_sink() {
+        let _lock = test_env_lock();
+        let _no_proxy = super::TestEnvVar::set("NO_PROXY", "*");
+        let _no_proxy_lower = super::TestEnvVar::set("no_proxy", "*");
+        const SSE: &str = concat!(
+            "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+            "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"lo\"},",
+            "\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        #[derive(Default)]
+        struct Rec(Vec<String>);
+        impl chela_kernel::LiveSink for Rec {
+            fn delta(&mut self, text: &str) {
+                self.0.push(format!("d:{text}"));
+            }
+            fn discard(&mut self) {
+                self.0.push("discard".to_string());
+            }
+            fn boundary(&mut self) {
+                self.0.push("boundary".to_string());
+            }
+        }
+        let (port, server) = serve_sse(SSE, 1);
+        let mut client = super::OpenAIRuntimeClient::new_from_client(
+            chela_providers::openai::OpenAIClient::new(chela_providers::Credential::new("k"))
+                .with_base_url(format!("http://127.0.0.1:{port}")),
+            "gpt-6",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("local client");
+        let mut sink = Rec::default();
+        client
+            .stream_live(
+                ApiRequest {
+                    system_prompt: vec!["provider test".to_string()],
+                    task_state: None,
+                    messages: vec![ConversationMessage::user_text("hello")],
+                },
+                &mut sink,
+            )
+            .expect("stream");
+        server.join().expect("server");
+        assert_eq!(sink.0, ["d:Hel", "d:lo"]);
+    }
+
+    /// B1: a Grok warn-once line queued before `stream_live` leads that stream and is drained.
+    /// A Codex-only guard around `prepend_codex_auth_warnings` drops this Grok line.
+    #[test]
+    fn grok_warn_once_reaches_stream_live_and_the_queue_empties() {
+        let _lock = test_env_lock();
+        let _no_proxy = super::TestEnvVar::set("NO_PROXY", "*");
+        let _no_proxy_lower = super::TestEnvVar::set("no_proxy", "*");
+        let _stale = chela_providers::codex_auth::take_pending_warnings();
+        const SSE: &str = concat!(
+            "event: response.output_text.delta\ndata: {\"delta\":\"hi\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+        );
+        let (port, server) = serve_sse(SSE, 2);
         let mut client = super::ChatGptCodexRuntimeClient::new_from_client(
             chela_providers::responses_api::ResponsesApiClient::new(
                 chela_providers::Credential::new("fake-grok-access"),
@@ -9137,11 +9193,16 @@ mod tests {
         assert!(error.is_retryable());
         let mapped = map_provider_error(error);
         assert!(!mapped.is_transient(), "{mapped}");
+        assert_eq!(
+            mapped.to_string(),
+            "api returned 408 Request Timeout: no response headers before the attempt deadline"
+        );
+        // chela#1263 item 7: `classify` matches `api returned 408` as MODEL before the
+        // `timeout` transport phrase. A drift in either crate goes red here.
+        assert!(chela_providers::fallback::is_retryable_error(&mapped));
         assert!(
-            mapped
-                .to_string()
-                .contains("api returned 408 Request Timeout: no response headers"),
-            "{mapped}"
+            !chela_providers::fallback::is_provider_error(&mapped),
+            "a 408 must be MODEL-class, not provider-wide"
         );
     }
 
@@ -9184,6 +9245,54 @@ mod tests {
         .expect("runtime");
         codex.set_attempt_deadline(Some(deadline));
         assert_eq!(codex.client.attempt_deadline, Some(deadline));
+    }
+
+    /// chela#1263 + chela#1239: a 500 whose error body misses the attempt deadline keeps its
+    /// status, and like the header deadline it is not transient (a transient error opens a new
+    /// budget in the kernel's retry).
+    #[test]
+    fn a_stalled_500_error_body_maps_with_its_status_and_not_transient() {
+        use chela_kernel::ApiClient;
+        use std::collections::BTreeSet;
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let _lock = crate::test_env_lock();
+        let _no_proxy = crate::TestEnvVar::set("NO_PROXY", "*");
+        let _no_proxy_lower = crate::TestEnvVar::set("no_proxy", "*");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut buffer = [0_u8; 8192];
+                let _ = conn.read(&mut buffer);
+                let head = "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 64\r\n\r\n";
+                let _ = conn.write_all(head.as_bytes());
+                let _ = conn.flush();
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        });
+        let mut client = crate::OpenAIRuntimeClient::new_from_client(
+            chela_providers::openai::OpenAIClient::new(chela_providers::Credential::new("k"))
+                .with_base_url(format!("http://127.0.0.1:{port}")),
+            "gpt-6",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("runtime");
+        client.set_attempt_deadline(Some(Instant::now() + Duration::from_millis(300)));
+        let error = client
+            .stream(chela_kernel::ApiRequest {
+                system_prompt: vec!["provider test".to_string()],
+                task_state: None,
+                messages: vec![chela_kernel::ConversationMessage::user_text("hello")],
+            })
+            .expect_err("a stalled error body must fail");
+        assert_eq!(
+            error.to_string(),
+            "openai returned 500 Internal Server Error: \
+             <500 Internal Server Error error body not read before the attempt deadline>"
+        );
+        assert!(!error.is_transient(), "{error}");
     }
 
     /// Auth outranks retryable: a 401 must never come back transient —
