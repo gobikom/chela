@@ -1081,6 +1081,12 @@ impl ApiClient for FallbackApiClient {
         Some(&self.groups[self.active_group].models[self.active_model].model_name)
     }
 
+    fn echoes_reasoning(&self) -> bool {
+        self.groups[self.active_group].models[self.active_model]
+            .client
+            .echoes_reasoning()
+    }
+
     // chela#748: delegate to the active candidate so a `/model` switch (which
     // builds the new candidate via build_bare_client with these same tools —
     // see fallback_client.rs) is reflected here too.
@@ -1705,6 +1711,28 @@ mod tests {
             task_state: None,
             messages: Vec::new(),
         }
+    }
+
+    /// `echoes_reasoning` must follow the ACTIVE candidate (a `/model` switch into or out of
+    /// DeepSeek), not fall back to the trait default `false`.
+    #[test]
+    fn echoes_reasoning_follows_the_active_candidate() {
+        struct Echo(bool);
+        impl ApiClient for Echo {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                unreachable!("not streamed in this test")
+            }
+            fn echoes_reasoning(&self) -> bool {
+                self.0
+            }
+        }
+        let mut fb = FallbackApiClient::new("a".into(), Box::new(Echo(true)), "m0".into())
+            .add_model(Box::new(Echo(false)), "m1".into());
+        assert!(fb.echoes_reasoning());
+        fb.switch_model(0, 1).expect("switch to the second model");
+        assert!(!fb.echoes_reasoning());
+        fb.switch_model(0, 0).expect("switch back");
+        assert!(fb.echoes_reasoning());
     }
 
     #[test]

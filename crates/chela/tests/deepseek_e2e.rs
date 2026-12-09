@@ -153,11 +153,13 @@ fn mock_chat() -> (String, mpsc::Receiver<Vec<u8>>) {
 
 const REASONING_PREFIX: &str = "think-";
 
-/// A streamed reply that reasons (`think-<n>`) and then either calls `set_task_goal` (`id`
+/// A streamed reply that reasons (`think-<n>`, streamed as two deltas that must be joined) and then either calls `set_task_goal` (`id`
 /// given) or answers with text.
 fn thinking_reply(n: u32, tool_call_id: Option<&str>) -> String {
     let reasoning = format!(
-        r#"data: {{"id":"r{n}","model":"mock","choices":[{{"index":0,"delta":{{"role":"assistant","reasoning_content":"{REASONING_PREFIX}{n}"}},"finish_reason":null}}]}}"#
+        r#"data: {{"id":"r{n}","model":"mock","choices":[{{"index":0,"delta":{{"role":"assistant","reasoning_content":"{REASONING_PREFIX}"}},"finish_reason":null}}]}}
+
+data: {{"id":"r{n}","model":"mock","choices":[{{"index":0,"delta":{{"reasoning_content":"{n}"}},"finish_reason":null}}]}}"#
     );
     let body = match tool_call_id {
         Some(id) => format!(
@@ -569,7 +571,7 @@ fn the_echo_gives_every_assistant_message_the_key_even_after_reasoning_is_gone()
             false,
         ));
     }
-    let mut kept = chela_context::compaction::compact(&messages, 3_000, 4);
+    let mut kept = chela_context::compaction::compact(&messages, 3_000, 4, true);
     let _ = chela_context::compaction::drop_unmatched_results(&mut kept);
     assert!(kept.len() < messages.len());
     assert!(!violates_reasoning_rule(&echo_request(&kept)));
@@ -660,4 +662,53 @@ fn http_402_surfaces_as_credits_exhausted() {
             "{model}: stdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
+}
+
+/// A saved session reloaded from disk and the request built from it.
+fn reload(session: &chela_context::Session, tag: &str) -> Vec<chela_context::ConversationMessage> {
+    let path = std::env::temp_dir().join(format!("chela-ds-{tag}-{}.json", std::process::id()));
+    session.save_to_path(&path).expect("save session");
+    let loaded = chela_context::Session::load_from_path(&path).expect("load session");
+    let _ = std::fs::remove_file(&path);
+    loaded.messages
+}
+
+/// M2: a session saved with a `Reasoning` block and reloaded echoes it as `reasoning_content`
+/// when the tool loop it belongs to is still open (the next request follows the tool result).
+/// Once a NEW user message follows, that loop is closed and the same block goes out as `""`;
+/// both bodies pass DeepSeek's rule, and the stored text never leaks into the closed one.
+#[test]
+fn a_reloaded_session_echoes_stored_reasoning_only_while_its_loop_is_open() {
+    use chela_context::{ContentBlock, ConversationMessage, Session};
+    let mut session = Session::new();
+    session.push(ConversationMessage::user_text("go"));
+    session.push(ConversationMessage::assistant(vec![
+        ContentBlock::Reasoning {
+            text: "stored-think".into(),
+        },
+        ContentBlock::ToolUse {
+            id: "t1".into(),
+            name: "bash".into(),
+            input: "{}".into(),
+        },
+    ]));
+    session.push(ConversationMessage::tool_result("t1", "bash", "ok", false));
+
+    let open = reload(&session, "m2-open");
+    let raw = echo_request(&open);
+    assert!(!violates_reasoning_rule(&raw));
+    assert_eq!(
+        parse_loose(&raw)["messages"][1]["reasoning_content"],
+        serde_json::json!("stored-think")
+    );
+
+    session.push(ConversationMessage::user_text("next question"));
+    let closed = reload(&session, "m2-closed");
+    let raw = echo_request(&closed);
+    assert!(!violates_reasoning_rule(&raw));
+    assert_eq!(
+        parse_loose(&raw)["messages"][1]["reasoning_content"],
+        serde_json::json!("")
+    );
+    assert!(!String::from_utf8_lossy(&raw).contains("stored-think"));
 }

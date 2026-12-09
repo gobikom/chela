@@ -562,6 +562,10 @@ impl ContentBlock {
             "text" => Ok(Self::Text {
                 text: required_string(object, "text")?,
             }),
+            // Downgrade (chela#1286 follow-up L3): a chela from before the Reasoning block has no
+            // `reasoning` arm, so it fails the whole session load with `unsupported block type:
+            // reasoning` (never skipped). Without a stored goal it then starts a fresh session
+            // and leaves the old one on disk; with one, `--resume` refuses (exit PolicyBlock).
             "reasoning" => Ok(Self::Reasoning {
                 text: required_string(object, "text")?,
             }),

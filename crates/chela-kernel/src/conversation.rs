@@ -238,6 +238,12 @@ pub trait ApiClient {
         None
     }
 
+    /// Whether the live model sends its reasoning back on later requests (DeepSeek thinking),
+    /// so the local token estimate counts it. Default `false`; an echoing client MUST override.
+    fn echoes_reasoning(&self) -> bool {
+        false
+    }
+
     /// chela#518: locate a switchable candidate by name, as
     /// `(provider_group_index, model_index)`. `None` when the client has no
     /// such model (or does not support switching at all).
@@ -364,6 +370,10 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn active_model(&self) -> Option<&str> {
         (**self).active_model()
+    }
+
+    fn echoes_reasoning(&self) -> bool {
+        (**self).echoes_reasoning()
     }
 
     // chela#904 review: forwarding is mandatory here too — a call through
@@ -581,6 +591,10 @@ mod box_dyn_api_client_forwarding_tests {
             true
         }
 
+        fn echoes_reasoning(&self) -> bool {
+            true
+        }
+
         fn take_failed_calls(&mut self) -> Vec<super::FailedCall> {
             vec![FailedCall::default()]
         }
@@ -589,7 +603,7 @@ mod box_dyn_api_client_forwarding_tests {
     /// chela#904 review (round 2): generalizes the guard beyond the two
     /// methods already known to have been missed from `impl ApiClient for
     /// Box<dyn ApiClient>` — `concurrency_key` (chela#882/#904, this PR)
-    /// and `has_redactor` (chela#825, an earlier wrapper) — to cover all 17
+    /// and `has_redactor` (chela#825, an earlier wrapper) — to cover all 18
     /// default-bearing methods on the trait. A call through
     /// `Box<dyn ApiClient>` resolves to this impl before the inner
     /// client's own vtable entry, so any method this impl does not
@@ -740,6 +754,10 @@ mod box_dyn_api_client_forwarding_tests {
             boxed.has_redactor(),
             "has_redactor must forward to the boxed client, not fall back to the \
              ApiClient trait default of false"
+        );
+        assert!(
+            boxed.echoes_reasoning(),
+            "echoes_reasoning must forward to the boxed client, not fall back to false"
         );
         assert_eq!(
             boxed.take_failed_calls().len(),
@@ -5011,6 +5029,19 @@ where
         Ok(())
     }
 
+    /// The session's local size estimate, counting reasoning only if the live model echoes it.
+    fn session_estimate(&self) -> usize {
+        crate::compact::estimate_session_tokens(&self.session, self.api_client.echoes_reasoning())
+    }
+
+    fn session_exhausted(&self) -> bool {
+        is_context_exhausted(
+            &self.session,
+            self.compaction_target_tokens(),
+            self.api_client.echoes_reasoning(),
+        )
+    }
+
     /// The estimated-token size a compacted session has to fit under, in this
     /// session's own `chars/4` estimate units — scaled by [`Self::estimate_ratio`] so
     /// that a provider reading >= 80% of the window on dense content also reads over
@@ -5203,7 +5234,7 @@ where
                          nothing — ending the turn rather than sending a request that cannot fit"
                     );
                 }
-                let tokens = crate::compact::estimate_session_tokens(&self.session);
+                let tokens = self.session_estimate();
                 return Ok(CompactSummary {
                     stop,
                     // Never read when `pre_compact_outcome` is `Blocked` (see
@@ -5212,7 +5243,7 @@ where
                     outcome: CompactionOutcome::Declined,
                     tokens_before: tokens,
                     tokens_after: tokens,
-                    exhausted: is_context_exhausted(&self.session, self.compaction_target_tokens()),
+                    exhausted: self.session_exhausted(),
                     interrupted: false,
                     rewrote_session: false,
                     pre_compact_outcome: outcome,
@@ -5468,12 +5499,12 @@ where
                 ),
             };
             self.emit_pre_compact_outcome(&trigger, &outcome);
-            let tokens = crate::compact::estimate_session_tokens(&self.session);
+            let tokens = self.session_estimate();
             return Ok(ManualCompactReport {
                 outcome: CompactionOutcome::Declined,
                 tokens_before: tokens,
                 tokens_after: tokens,
-                exhausted: is_context_exhausted(&self.session, self.compaction_target_tokens()),
+                exhausted: self.session_exhausted(),
                 interrupted: false,
                 rewrote_session: false,
                 pre_compact_outcome: outcome,
@@ -6160,7 +6191,7 @@ where
             // chela#844 W3-1: measured from the session the request above was just
             // built from (`self.session.messages.clone()`), not recomputed after the
             // response lands — by then the assistant message may already be pushed.
-            let request_estimate = crate::compact::estimate_session_tokens(&self.session);
+            let request_estimate = self.session_estimate();
             let iter_model_t0 = Instant::now();
             // A background child may finish while we build the request; check at send time.
             if let Some(stop) = self.tool_executor.take_credit_stop() {
@@ -7094,8 +7125,7 @@ where
             }
         }
 
-        let context_exhausted =
-            is_context_exhausted(&self.session, self.compaction_target_tokens());
+        let context_exhausted = self.session_exhausted();
 
         self.persist_session();
         Ok(TurnSummary {
@@ -11141,9 +11171,9 @@ mod tests {
         // ~685, which the session's own estimate DOES exceed -- so compaction
         // actually runs instead of declining every step.
         let mut runtime = runtime_at_occupancy(20, 200, 3_600).with_context_window(4_000);
-        let before = crate::compact::estimate_session_tokens(runtime.session());
+        let before = crate::compact::estimate_session_tokens(runtime.session(), false);
         let _ = runtime.run_turn("go").expect("a successful turn is Ok");
-        let after = crate::compact::estimate_session_tokens(runtime.session());
+        let after = crate::compact::estimate_session_tokens(runtime.session(), false);
         assert!(
             after < before,
             "calibrated compaction should have shrunk the session: before={before} after={after}"

@@ -29,8 +29,9 @@ pub use worker_result::ParentDirGuard;
 pub use worker_result::{truncate_at_char_boundary, WorkerResult, WorkerStatus};
 
 pub use compaction::{
-    compact, drop_unmatched_results, estimate_message_tokens, estimate_messages_tokens,
-    first_paired_index, rebuild_session, render_for_summary, SUMMARY_PREFIX,
+    compact, drop_unmatched_results, echoed_reasoning_start, estimate_message_tokens,
+    estimate_messages_tokens, first_paired_index, rebuild_session, render_for_summary,
+    SUMMARY_PREFIX,
 };
 pub use delegation::{extract_prefix_field, parse_delegation, DelegationInfo};
 pub use json::{JsonError, JsonValue};

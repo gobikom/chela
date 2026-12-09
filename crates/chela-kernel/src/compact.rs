@@ -257,10 +257,11 @@ impl CompactionResult {
 }
 
 /// Estimated size of `session`, for sizing compaction. NOT a compaction trigger:
-/// the trigger reads the provider's real token counts (chela#108).
+/// the trigger reads the provider's real token counts (chela#108). `echo_reasoning`: the
+/// live model sends reasoning back (see [`compaction::estimate_messages_tokens`]).
 #[must_use]
-pub fn estimate_session_tokens(session: &Session) -> usize {
-    compaction::estimate_messages_tokens(&session.messages)
+pub fn estimate_session_tokens(session: &Session, echo_reasoning: bool) -> usize {
+    compaction::estimate_messages_tokens(&session.messages, echo_reasoning)
 }
 
 /// **The** definition of "the context is exhausted" (chela#108).
@@ -285,8 +286,8 @@ pub fn estimate_session_tokens(session: &Session) -> usize {
 /// runtime built with `with_context_window(0)` reports `context_exhausted: true` on the
 /// wire for every non-empty session, on every turn, while the trigger never fires.
 #[must_use]
-pub fn is_context_exhausted(session: &Session, target_tokens: usize) -> bool {
-    target_tokens > 0 && estimate_session_tokens(session) > target_tokens
+pub fn is_context_exhausted(session: &Session, target_tokens: usize, echo_reasoning: bool) -> bool {
+    target_tokens > 0 && estimate_session_tokens(session, echo_reasoning) > target_tokens
 }
 
 /// Upper bound for [`observe_estimate_ratio`]'s result. One char per token is the
@@ -369,8 +370,9 @@ pub fn compact_session<C: ApiClient>(
     client: &mut C,
     trigger: &CompactTrigger,
 ) -> Result<CompactionResult, RuntimeError> {
-    let before = estimate_session_tokens(session);
-    let over_target = is_context_exhausted(session, target_tokens);
+    let echo = client.echoes_reasoning();
+    let before = estimate_session_tokens(session, echo);
+    let over_target = is_context_exhausted(session, target_tokens, echo);
 
     // ALREADY SMALL ENOUGH — for the AUTO triggers only (chela#844 W3-2: a
     // manual /compact bypasses this gate by design; the user can see a long
@@ -460,7 +462,7 @@ pub fn compact_session<C: ApiClient>(
     let (head, kept) = if !summarised {
         (
             ConversationMessage::user_text(FALLBACK_NOTICE),
-            compaction::compact(&session.messages, target_tokens, keep),
+            compaction::compact(&session.messages, target_tokens, keep, echo),
         )
     } else {
         (
@@ -485,12 +487,12 @@ pub fn compact_session<C: ApiClient>(
     // never drop. That is what is wanted: the head must survive and the preserved window
     // is policy. Stated because a floor equal to the length reads like a mistake.
     let floor = messages.len();
-    let before_rescue = compaction::estimate_messages_tokens(&messages);
-    let mut messages = compaction::compact(&messages, target_tokens, floor);
+    let before_rescue = compaction::estimate_messages_tokens(&messages, echo);
+    let mut messages = compaction::compact(&messages, target_tokens, floor, echo);
     // This pass can only truncate (floor == len), so any reduction here is content
     // mutilated in place rather than messages dropped. Worth its own line: the two are
     // different kinds of loss and the token delta alone cannot tell them apart.
-    let after_rescue = compaction::estimate_messages_tokens(&messages);
+    let after_rescue = compaction::estimate_messages_tokens(&messages, echo);
     if after_rescue < before_rescue {
         eprintln!(
             "[compact] truncated content in place to fit: {before_rescue} -> {after_rescue} \
@@ -515,14 +517,14 @@ pub fn compact_session<C: ApiClient>(
     }
 
     let compacted_session = compaction::rebuild_session(session, messages);
-    let after = estimate_session_tokens(&compacted_session);
+    let after = estimate_session_tokens(&compacted_session, echo);
     Ok(CompactionResult {
         // Tokens, not message count: the count is a net figure that reads 0 both when
         // nothing happened and when a message was dropped while the synthetic head was
         // added, and it says nothing about the rescue truncating in place.
         tokens_before: before,
         tokens_after: after,
-        context_exhausted: is_context_exhausted(&compacted_session, target_tokens),
+        context_exhausted: is_context_exhausted(&compacted_session, target_tokens, echo),
         // Every path that reaches this construction rebuilt the session — the
         // summary and fallback heads, `compaction::compact`'s drops and the
         // in-place rescue. `false` belongs to the `unchanged` early returns alone.
@@ -586,7 +588,8 @@ fn summarise<C: ApiClient>(
     // provider is likely to reject for length, at exactly the moment summarising is worth
     // most. Reduce to the target first: a summary of the recent-most part of the history
     // beats a 400 and a silent fallback.
-    let bounded = compaction::compact(messages, target_tokens, 1);
+    let echo = client.echoes_reasoning();
+    let bounded = compaction::compact(messages, target_tokens, 1, echo);
     // ...and SAY SO when that dropped something. A summary built from part of the history
     // is fine; one presented as covering all of it is a claim the model will act on. The
     // mechanical path already discloses its loss through FALLBACK_NOTICE; this is the same
@@ -596,14 +599,14 @@ fn summarise<C: ApiClient>(
     // moves the count. Comparing counts therefore labelled a summary built from truncated
     // history as complete, which is the same over-claim the PARTIAL clause exists to stop,
     // through the door the first version of this check left open.
-    let bounded_tokens = compaction::estimate_messages_tokens(&bounded);
-    let covered_everything = bounded_tokens == compaction::estimate_messages_tokens(messages);
+    let bounded_tokens = compaction::estimate_messages_tokens(&bounded, echo);
+    let covered_everything = bounded_tokens == compaction::estimate_messages_tokens(messages, echo);
     if !covered_everything {
         eprintln!(
             "[compact] history reduced from {} messages / {} est. tokens to {} / {} before \
              summarising — the summary covers only part of it",
             messages.len(),
-            compaction::estimate_messages_tokens(messages),
+            compaction::estimate_messages_tokens(messages, echo),
             bounded.len(),
             bounded_tokens
         );
@@ -992,6 +995,44 @@ mod tests {
             session.push(ConversationMessage::user_text("x".repeat(text_len)));
         }
         session
+    }
+
+    /// L1: the estimate behind `compact_session` counts the current loop's reasoning only for a
+    /// client that echoes it, so the same session is over target for one and not the other.
+    #[test]
+    fn compact_session_counts_reasoning_only_for_an_echoing_client() {
+        struct Echoing(ScriptedClient);
+        impl ApiClient for Echoing {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.0.stream(request)
+            }
+            fn echoes_reasoning(&self) -> bool {
+                true
+            }
+        }
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("go"));
+        session.push(ConversationMessage::assistant(vec![
+            ContentBlock::Reasoning {
+                text: "r".repeat(40_000),
+            },
+            ContentBlock::ToolUse {
+                id: "t1".to_string(),
+                name: "bash".to_string(),
+                input: "{}".to_string(),
+            },
+        ]));
+        session.push(ConversationMessage::tool_result("t1", "bash", "ok", false));
+        let target = 5_000;
+        let config = CompactionConfig::default();
+        let trigger = CompactTrigger::Auto;
+        let mut plain_client = ScriptedClient::text("s");
+        let plain = compact_session(&session, config, target, &mut plain_client, &trigger);
+        let mut echo_client = Echoing(ScriptedClient::text("s"));
+        let echoing = compact_session(&session, config, target, &mut echo_client, &trigger);
+        assert!(echoing.tokens_before >= plain.tokens_before + 9_000);
+        assert!(!plain.context_exhausted || echoing.context_exhausted);
+        assert!(echoing.tokens_before > 5_000 && plain.tokens_before < 5_000);
     }
 
     /// DeepSeek reasoning and compaction: a summarised message's reasoning is neither sent to
@@ -1517,7 +1558,7 @@ mod tests {
 
         assert_eq!(
             result.context_exhausted,
-            is_context_exhausted(&result.compacted_session, 1_000)
+            is_context_exhausted(&result.compacted_session, 1_000, false)
         );
     }
 
@@ -1713,8 +1754,8 @@ mod tests {
     #[test]
     fn a_zero_target_means_the_window_is_unknown_not_that_everything_is_exhausted() {
         let session = session_with(40, 4_000);
-        assert!(!is_context_exhausted(&session, 0));
-        assert!(is_context_exhausted(&session, 1));
+        assert!(!is_context_exhausted(&session, 0, false));
+        assert!(is_context_exhausted(&session, 1, false));
     }
 
     #[test]
@@ -1739,7 +1780,7 @@ mod tests {
     #[test]
     fn estimates_tokens_from_plain_text() {
         let session = session_with(1, 400);
-        assert_eq!(estimate_session_tokens(&session), 101);
+        assert_eq!(estimate_session_tokens(&session, false), 101);
     }
 
     // chela#844 W3-1 — estimate-ratio calibration.

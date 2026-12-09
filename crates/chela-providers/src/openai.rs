@@ -508,8 +508,9 @@ pub fn tools_to_openai(tools: &[ToolDefinition]) -> Vec<OpenAITool> {
 }
 
 /// Convert chela conversation messages to OpenAI format. `echo_reasoning` (DeepSeek/OpenCode
-/// thinking requests only) sends `reasoning_content` on EVERY assistant message (its reasoning,
-/// else `""`); every other request drops it, so OpenAI/GLM bodies carry no such key.
+/// thinking requests only) sends `reasoning_content` on EVERY assistant message: its reasoning
+/// for the current tool loop (after the last user message), else `""` (older turns, or none
+/// stored); every other request drops it, so OpenAI/GLM bodies carry no such key.
 pub fn messages_to_openai(
     system: Option<&str>,
     messages: &[chela_context::ConversationMessage],
@@ -517,6 +518,7 @@ pub fn messages_to_openai(
     echo_reasoning: bool,
 ) -> Vec<OpenAIMessage> {
     let mut result = Vec::new();
+    let loop_start = chela_context::echoed_reasoning_start(messages);
 
     if let Some(sys) = system {
         result.push(OpenAIMessage {
@@ -526,7 +528,7 @@ pub fn messages_to_openai(
         });
     }
 
-    for msg in messages {
+    for (index, msg) in messages.iter().enumerate() {
         match msg.role {
             chela_context::MessageRole::User => {
                 let text: String = msg
@@ -557,7 +559,8 @@ pub fn messages_to_openai(
                             text_parts.push(text.as_str());
                         }
                         chela_context::ContentBlock::Reasoning { text } => {
-                            if let Some(joined) = reasoning.as_mut() {
+                            if let Some(joined) = reasoning.as_mut().filter(|_| index >= loop_start)
+                            {
                                 joined.push_str(text);
                             }
                         }
@@ -1182,6 +1185,56 @@ mod reasoning_tests {
         );
         let off = serde_json::to_string(&messages_to_openai(None, &messages, None, false)).unwrap();
         assert!(!off.contains("reasoning_content"));
+    }
+
+    /// L2: only assistant turns after the last user message (the current tool loop) echo their
+    /// reasoning; every older one still carries the key, as `""`.
+    #[test]
+    fn only_the_current_tool_loop_echoes_its_reasoning() {
+        let turn = |reasoning: &str, id: &str| {
+            ConversationMessage::assistant(vec![
+                ContentBlock::Reasoning {
+                    text: reasoning.into(),
+                },
+                ContentBlock::ToolUse {
+                    id: id.into(),
+                    name: "bash".into(),
+                    input: "{}".into(),
+                },
+            ])
+        };
+        let messages = vec![
+            ConversationMessage::user_text("first"),
+            turn("old-1", "t1"),
+            ConversationMessage::tool_result("t1", "bash", "ok", false),
+            turn("old-2", "t2"),
+            ConversationMessage::tool_result("t2", "bash", "ok", false),
+            ConversationMessage::user_text("second"),
+            turn("cur-1", "t3"),
+            ConversationMessage::tool_result("t3", "bash", "ok", false),
+            turn("cur-2", "t4"),
+            ConversationMessage::tool_result("t4", "bash", "ok", false),
+        ];
+        let on = messages_to_openai(None, &messages, None, true);
+        let echoed: Vec<&str> = on
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .map(|m| {
+                m.reasoning_content
+                    .as_deref()
+                    .expect("every turn has the key")
+            })
+            .collect();
+        assert_eq!(echoed, ["", "", "cur-1", "cur-2"]);
+        let body = serde_json::to_string(&on).unwrap();
+        assert!(!body.contains("old-1") && !body.contains("old-2"), "{body}");
+        // No user message at all: nothing marks an older loop, so every turn echoes.
+        let echoed: Vec<_> = messages_to_openai(None, &messages[1..5], None, true)
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .map(|m| m.reasoning_content.clone().unwrap())
+            .collect();
+        assert_eq!(echoed, ["old-1", "old-2"]);
     }
 
     #[test]

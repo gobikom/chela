@@ -4482,6 +4482,11 @@ impl OpenAIRuntimeClient {
 }
 
 impl ApiClient for OpenAIRuntimeClient {
+    fn echoes_reasoning(&self) -> bool {
+        let kind = chela_providers::ProviderKind::detect(&self.model);
+        kind.echoes_reasoning(kind.wire_model(&self.model.replace("[1m]", "")))
+    }
+
     fn set_send_guard(
         &mut self,
         guard: Option<std::sync::Arc<dyn chela_context::paid_budget::SendGuard>>,
@@ -4567,12 +4572,9 @@ impl ApiClient for OpenAIRuntimeClient {
         let wire_model = kind.wire_model(&stripped).to_string();
         // Thinking is DeepSeek's switch: DeepSeek itself, or an OpenCode id that is a DeepSeek
         // model. Other `opencode/*` upstreams get no `thinking` field.
-        let thinking = match kind {
-            Kind::DeepSeek => true,
-            Kind::OpenCode => wire_model.starts_with("deepseek-"),
-            Kind::Anthropic | Kind::OpenAI | Kind::GLM | Kind::ChatGptCodex | Kind::Grok => false,
-        }
-        .then(|| serde_json::json!({"type": "enabled"}));
+        let thinking = kind
+            .echoes_reasoning(&wire_model)
+            .then(|| serde_json::json!({"type": "enabled"}));
         let openai_messages = chela_providers::openai::messages_to_openai(
             system.as_deref(),
             &request.messages,
@@ -7299,6 +7301,47 @@ mod tests {
             1,
             "AnthropicRuntimeClient must carry extra_tools even when a bridge is also configured (chela#814)"
         );
+    }
+
+    /// L1: the local token estimate counts reasoning only for a client that echoes it:
+    /// DeepSeek, or OpenCode with a `deepseek-` wire id. Other providers never send it back.
+    #[test]
+    fn reasoning_is_in_the_estimate_only_for_a_client_that_echoes_it() {
+        let client = |model: &str| {
+            super::OpenAIRuntimeClient::new_from_client(
+                chela_providers::openai::OpenAIClient::new(chela_providers::Credential::new(
+                    "test-key",
+                )),
+                model,
+                LoopConfig::default(),
+                BTreeSet::new(),
+            )
+            .expect("local client construction cannot fail")
+        };
+        let history = vec![
+            ConversationMessage::user_text("go"),
+            ConversationMessage::assistant(vec![
+                ContentBlock::Reasoning {
+                    text: "r".repeat(4_000),
+                },
+                ContentBlock::Text { text: "ok".into() },
+            ]),
+        ];
+        let estimate = |model: &str| {
+            chela_context::estimate_messages_tokens(
+                &history,
+                chela_kernel::ApiClient::echoes_reasoning(&client(model)),
+            )
+        };
+        let (off, on) = (estimate("glm-5.2"), estimate("deepseek-flash"));
+        assert!(
+            on >= off + 1_000,
+            "DeepSeek counts reasoning: {on} vs {off}"
+        );
+        assert_eq!(estimate("opencode/deepseek-v4.1-flash"), on);
+        for model in ["opencode/glm-5.2", "gpt-5", "glm-5.2"] {
+            assert_eq!(estimate(model), off, "{model} never echoes reasoning");
+        }
     }
 
     /// DeepSeek reasoning has no Anthropic wire form: dropped, and a message left empty by it

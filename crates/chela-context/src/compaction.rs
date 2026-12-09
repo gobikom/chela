@@ -37,27 +37,45 @@ const SUMMARY_RESULT_PREVIEW: usize = 500;
 /// something the user actually said.
 pub const SUMMARY_PREFIX: &str = "[Conversation summary — earlier messages were compacted]";
 
-/// Estimated token cost of one message.
+/// Index of the first message whose reasoning goes back on the wire: the one after the last
+/// user message (the current tool loop). Earlier turns send `""`. No user message: all echo.
 #[must_use]
-pub fn estimate_message_tokens(message: &ConversationMessage) -> usize {
-    // Reasoning is not in `plain_text` (never shown or searched) but it is sent back on the wire.
+pub fn echoed_reasoning_start(messages: &[ConversationMessage]) -> usize {
+    messages
+        .iter()
+        .rposition(|m| m.role == MessageRole::User)
+        .map_or(0, |i| i + 1)
+}
+
+/// Estimated token cost of one message; `count_reasoning` adds its `Reasoning` blocks, which
+/// are not in `plain_text` (never shown or searched) but are sent back by an echoing provider.
+#[must_use]
+pub fn estimate_message_tokens(message: &ConversationMessage, count_reasoning: bool) -> usize {
     let reasoning: usize = message
         .blocks
         .iter()
         .map(|block| match block {
-            ContentBlock::Reasoning { text } => text.chars().count(),
-            ContentBlock::Text { .. }
-            | ContentBlock::ToolUse { .. }
-            | ContentBlock::ToolResult { .. } => 0,
+            ContentBlock::Reasoning { text } if count_reasoning => text.chars().count(),
+            _ => 0,
         })
         .sum();
     (message.plain_text().chars().count() + reasoning) / CHARS_PER_TOKEN + 1
 }
 
-/// Estimated token cost of a message slice.
+/// Estimated token cost of a message slice. `echo_reasoning`: the active provider echoes
+/// reasoning, so the current loop's `Reasoning` blocks count (older turns send `""`).
 #[must_use]
-pub fn estimate_messages_tokens(messages: &[ConversationMessage]) -> usize {
-    messages.iter().map(estimate_message_tokens).sum()
+pub fn estimate_messages_tokens(messages: &[ConversationMessage], echo_reasoning: bool) -> usize {
+    let from = if echo_reasoning {
+        echoed_reasoning_start(messages)
+    } else {
+        messages.len()
+    };
+    messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| estimate_message_tokens(m, i >= from))
+        .sum()
 }
 
 /// Drop oldest messages until the estimate fits `budget_tokens`, keeping at least
@@ -70,6 +88,8 @@ pub fn estimate_messages_tokens(messages: &[ConversationMessage]) -> usize {
 /// [`drop_unmatched_results`] is what makes the invariant unconditional, and the kernel
 /// runs it after this.
 ///
+/// `echo_reasoning` is as for [`estimate_messages_tokens`].
+///
 /// `keep_recent` is chela's, not upstream's. thclaws' floor is one message; here
 /// the caller's preserved-recent window is the floor, because that window is what
 /// [`crate::session::Session`]-level policy promises to keep and what the
@@ -81,6 +101,7 @@ pub fn compact(
     messages: &[ConversationMessage],
     budget_tokens: usize,
     keep_recent: usize,
+    echo_reasoning: bool,
 ) -> Vec<ConversationMessage> {
     if messages.is_empty() {
         return Vec::new();
@@ -89,7 +110,9 @@ pub fn compact(
     let last_droppable = messages.len() - floor;
 
     let mut start = 0;
-    while start < last_droppable && estimate_messages_tokens(&messages[start..]) > budget_tokens {
+    while start < last_droppable
+        && estimate_messages_tokens(&messages[start..], echo_reasoning) > budget_tokens
+    {
         start += 1;
     }
     let mut result = messages[first_paired_index(messages, start)..].to_vec();
@@ -103,7 +126,7 @@ pub fn compact(
     // `RESCUE_MIN_CHARS` at minimum, and there may be several blocks in several
     // messages. Whether it fits is the caller's verdict to make, and the caller
     // reporting "still over" is how exhaustion becomes reachable at all.
-    if estimate_messages_tokens(&result) > budget_tokens {
+    if estimate_messages_tokens(&result, echo_reasoning) > budget_tokens {
         for message in &mut result {
             truncate_oversized_message(message, budget_tokens);
         }
@@ -427,10 +450,10 @@ mod tests {
     #[test]
     fn drops_oldest_until_it_fits() {
         let messages: Vec<_> = (0..10).map(|_| user(&"x".repeat(400))).collect();
-        let compacted = compact(&messages, 300, 2);
+        let compacted = compact(&messages, 300, 2, false);
 
         assert!(compacted.len() < messages.len());
-        assert!(estimate_messages_tokens(&compacted) <= 300);
+        assert!(estimate_messages_tokens(&compacted, false) <= 300);
         // The tail is what survives, and it survives unmodified.
         assert_eq!(compacted.last(), messages.last());
     }
@@ -496,7 +519,7 @@ mod tests {
 
         for keep_recent in 1..=6 {
             for budget in [0, 10, 1_000, 10_000, 100_000] {
-                let out = compact(&session.messages, budget, keep_recent);
+                let out = compact(&session.messages, budget, keep_recent, false);
                 assert!(
                     orphaned_results(&out).is_empty(),
                     "keep_recent={keep_recent} budget={budget} orphaned {:?}",
@@ -523,7 +546,7 @@ mod tests {
         session.push(user("b"));
         session.push(user("c"));
 
-        let out = compact(&session.messages, 0, 4);
+        let out = compact(&session.messages, 0, 4, false);
 
         assert!(orphaned_results(&out).is_empty(), "{out:?}");
         // Holding the pair together costs one message over the floor. That is the trade:
@@ -558,7 +581,7 @@ mod tests {
         ];
         assert_eq!(super::first_paired_index(&leading_orphan, 0), 0);
         // ...and when the floor holds the whole list, that orphan really does survive.
-        let cut = compact(&leading_orphan, 0, 2);
+        let cut = compact(&leading_orphan, 0, 2, false);
         assert!(
             !orphaned_results(&cut).is_empty(),
             "the documented limit no longer holds — narrow or widen the doc"
@@ -574,7 +597,7 @@ mod tests {
         // The floor is `keep_recent`, not one message: reduction stops there and the
         // caller is left to report that it did not work. See `compact`'s doc.
         let messages: Vec<_> = (0..10).map(|_| user(&"x".repeat(40_000))).collect();
-        let compacted = compact(&messages, 100, 4);
+        let compacted = compact(&messages, 100, 4, false);
 
         assert_eq!(compacted.len(), 4);
     }
@@ -582,7 +605,7 @@ mod tests {
     #[test]
     fn rescues_content_that_is_still_too_big_at_the_floor() {
         let messages = vec![user(&"x".repeat(100_000))];
-        let compacted = compact(&messages, 10, 1);
+        let compacted = compact(&messages, 10, 1, false);
 
         assert_eq!(compacted.len(), 1);
         let text = compacted[0].plain_text();
@@ -596,10 +619,10 @@ mod tests {
         // can stay over a small budget after the rescue. That is what makes the
         // caller's exhaustion verdict reachable rather than theoretical.
         let messages: Vec<_> = (0..4).map(|_| user(&"x".repeat(100_000))).collect();
-        let compacted = compact(&messages, 10, 4);
+        let compacted = compact(&messages, 10, 4, false);
 
         assert_eq!(compacted.len(), 4);
-        assert!(estimate_messages_tokens(&compacted) > 10);
+        assert!(estimate_messages_tokens(&compacted, false) > 10);
         assert!(compacted[0].plain_text().len() <= RESCUE_MIN_CHARS + 128);
     }
 
@@ -618,13 +641,13 @@ mod tests {
     fn truncation_of_multibyte_content_does_not_panic() {
         // `&s[..n]` on a non-boundary index panics; this is that case at scale.
         let messages = vec![user(&"→".repeat(50_000))];
-        let compacted = compact(&messages, 10, 1);
+        let compacted = compact(&messages, 10, 1, false);
         assert!(compacted[0].plain_text().contains("truncated by chela"));
     }
 
     #[test]
     fn empty_input_compacts_to_empty() {
-        assert!(compact(&[], 10, 4).is_empty());
+        assert!(compact(&[], 10, 4, false).is_empty());
     }
 
     #[test]
@@ -821,20 +844,61 @@ mod tests {
         ])
     }
 
-    /// Reasoning is sent back on the wire, so it counts toward the estimate, but it is
-    /// never part of `plain_text` (display, search) or of what a summariser is shown.
+    /// Reasoning is sent back on the wire by an echoing provider, so it counts toward the
+    /// estimate there (current loop only), but it is never part of `plain_text` (display,
+    /// search) or of what a summariser is shown.
     #[test]
     fn reasoning_counts_toward_the_estimate_but_not_the_text_or_the_summary() {
         let bare = thinking_turn("");
         let thinking = thinking_turn(&"r".repeat(4_000));
         assert_eq!(thinking.plain_text(), bare.plain_text());
         assert!(
-            super::estimate_message_tokens(&thinking)
-                >= super::estimate_message_tokens(&bare) + 1_000
+            super::estimate_message_tokens(&thinking, true)
+                >= super::estimate_message_tokens(&bare, true) + 1_000
         );
         let rendered = super::render_for_summary(&[thinking]);
         assert!(!rendered.contains("rrrr"), "{rendered}");
         assert!(rendered.contains("ok"));
+    }
+
+    /// L1: a provider that does not echo reasoning never sends it, so it must not count.
+    #[test]
+    fn reasoning_counts_only_when_the_provider_echoes_it() {
+        let history = vec![
+            user("q"),
+            thinking_turn(&"r".repeat(4_000)),
+            user("q2"),
+            thinking_turn(&"r".repeat(4_000)),
+        ];
+        let off = super::estimate_messages_tokens(&history, false);
+        let on = super::estimate_messages_tokens(&history, true);
+        assert!(
+            on >= off + 1_000,
+            "echo counts the current loop: {on} vs {off}"
+        );
+        assert!(
+            on < off + 2_000,
+            "an older loop's reasoning goes back as \"\": {on} vs {off}"
+        );
+        // No user message at all: nothing marks a loop boundary, every turn counts.
+        let loop_only = &history[1..2];
+        assert!(super::estimate_messages_tokens(loop_only, true) >= 1_000);
+        assert_eq!(super::echoed_reasoning_start(&history), 3);
+        assert_eq!(super::echoed_reasoning_start(loop_only), 0);
+    }
+
+    /// `compact` measures the budget the same way: with reasoning echoed an older message must
+    /// go to fit, without it the list already fits.
+    #[test]
+    fn compact_budgets_reasoning_only_when_echoed() {
+        let messages = vec![
+            user("q"),
+            ConversationMessage::assistant(vec![ContentBlock::Text { text: "a".into() }]),
+            user("go"),
+            thinking_turn(&"r".repeat(4_000)),
+        ];
+        assert_eq!(compact(&messages, 100, 1, false).len(), messages.len());
+        assert!(compact(&messages, 100, 1, true).len() < messages.len());
     }
 
     /// The oversized-message rescue keeps a Reasoning block (its message still goes out and

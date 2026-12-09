@@ -85,11 +85,18 @@ chela routes by model-name prefix (`crates/chela-providers/src/provider.rs`,
 DeepSeek models (and `opencode/deepseek-*`) run with `thinking: {"type": "enabled"}`: each
 assistant turn's `reasoning_content` is kept with the message and sent back on every later
 request, as DeepSeek requires on tool loops. Reasoning is never printed, and never sent to other
-providers. The reasoning effort is left at the API default. Both are metered by the paid-send
-guard, including OpenCode `-free` models.
+providers. Only the current tool loop (after the last user message) carries its stored
+reasoning; earlier assistant turns are sent with an empty `reasoning_content`, which DeepSeek
+accepts. The local token estimate counts reasoning only for these models. A session saved with
+reasoning cannot be loaded by a chela from before this feature (`unsupported block type:
+reasoning`): it starts a fresh session and leaves the old one on disk, or refuses `--resume`
+if the session holds a goal. The reasoning effort is left at the API default. Both are metered
+by the paid-send guard, including OpenCode `-free` models, except OpenCode Go (below).
 
 OpenCode defaults to the Zen endpoint. For an OpenCode Go subscription, point it at the Go
 endpoint: `OPENCODE_BASE_URL=https://opencode.ai/inference/go/v1 chela -p "say hello" --model opencode/deepseek-v4.1-flash`.
+Go is a flat subscription, so it is not metered by the paid-send guard (no per-token budget
+check); Zen stays metered.
 chela identifies itself to OpenCode with `User-Agent: chela/<version>` and a stable
 `x-opencode-session` id per conversation, as the Go docs require (other providers get neither).
 

@@ -84,6 +84,17 @@ impl ProviderKind {
         }
     }
 
+    /// Whether requests to `wire_model` run with thinking on, so reasoning is echoed back:
+    /// DeepSeek itself, or an OpenCode id that is a DeepSeek model (other upstreams get none).
+    #[must_use]
+    pub fn echoes_reasoning(self, wire_model: &str) -> bool {
+        match self {
+            Self::DeepSeek => true,
+            Self::OpenCode => wire_model.starts_with("deepseek-"),
+            Self::Anthropic | Self::OpenAI | Self::GLM | Self::ChatGptCodex | Self::Grok => false,
+        }
+    }
+
     /// Environment variable name for this provider's API key.
     pub fn api_key_env(self) -> &'static str {
         match self {
@@ -203,6 +214,16 @@ pub fn grok_proxy_root() -> Result<String, ApiError> {
         .to_string())
 }
 
+/// OpenCode Go is a flat subscription at `opencode.ai/inference/go/...`; Zen is pay per token.
+fn is_opencode_go(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str() == Some("opencode.ai")
+            && u.path_segments()
+                .is_some_and(|mut s| s.next() == Some("inference") && s.next() == Some("go"))
+    })
+}
+
 /// Auth source resolved for a specific provider.
 #[derive(Debug, Clone)]
 pub enum ProviderAuth {
@@ -221,9 +242,13 @@ pub enum ProviderAuth {
 }
 
 /// Gateway bearers may bill, including subscription credentials sent to a proxy.
-/// Only Anthropic OAuth on the default endpoint is known to be unmetered.
+/// Only Anthropic OAuth on the default endpoint is known to be unmetered, and OpenCode Go
+/// (flat subscription): it is not metered per token.
 pub fn is_paid_api(kind: ProviderKind, auth: &ProviderAuth, base_url: &str) -> bool {
     use crate::client::{is_oauth_access_token, DEFAULT_BASE_URL};
+    if kind == ProviderKind::OpenCode && is_opencode_go(base_url) {
+        return false;
+    }
     matches!(
         kind,
         ProviderKind::Anthropic
@@ -898,6 +923,42 @@ mod tests {
         for kind in [ProviderKind::DeepSeek, ProviderKind::OpenCode] {
             assert!(is_paid_api(kind, &key, DEFAULT_BASE_URL), "{kind:?}");
             assert!(!is_paid_api(kind, &ProviderAuth::None, DEFAULT_BASE_URL));
+        }
+    }
+
+    #[test]
+    fn opencode_go_is_a_subscription_and_zen_stays_paid() {
+        let key = ProviderAuth::ApiKey(Credential::new("fixture"));
+        for (url, paid) in [
+            ("https://opencode.ai/inference/openai/v1", true),
+            ("https://opencode.ai/zen/v1", true),
+            ("https://opencode.ai/inference/go/v1", false),
+            ("https://opencode.ai/inference/go", false),
+            // Not the Go path, or not OpenCode's host: stays metered.
+            ("https://opencode.ai/inference/gopher/v1", true),
+            ("https://evil.example/inference/go/v1", true),
+            ("http://opencode.ai/inference/go/v1", true),
+            ("not a url", true),
+        ] {
+            assert_eq!(
+                is_paid_api(ProviderKind::OpenCode, &key, url),
+                paid,
+                "{url}"
+            );
+        }
+        // The Go path never un-meters another provider.
+        let go = "https://opencode.ai/inference/go/v1";
+        assert!(is_paid_api(ProviderKind::DeepSeek, &key, go));
+    }
+
+    #[test]
+    fn echoes_reasoning_for_deepseek_and_opencode_deepseek_ids_only() {
+        use ProviderKind::{Anthropic, DeepSeek, OpenAI, OpenCode, GLM};
+        assert!(DeepSeek.echoes_reasoning("deepseek-flash"));
+        assert!(OpenCode.echoes_reasoning("deepseek-v4.1-flash"));
+        assert!(!OpenCode.echoes_reasoning("glm-5.2"));
+        for kind in [Anthropic, OpenAI, GLM] {
+            assert!(!kind.echoes_reasoning("deepseek-flash"), "{kind:?}");
         }
     }
 
