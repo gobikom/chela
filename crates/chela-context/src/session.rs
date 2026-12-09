@@ -21,6 +21,15 @@ pub enum MessageRole {
     Tool,
 }
 
+/// chela#1288 F2: who put a user-role message in the session. `Injected` = pushed by the
+/// kernel mid-turn (notices, steers, plan notes, PostCompact output); it never ends a tool loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MessageOrigin {
+    #[default]
+    Prompt,
+    Injected,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentBlock {
     Text {
@@ -52,6 +61,7 @@ pub struct ConversationMessage {
     pub role: MessageRole,
     pub blocks: Vec<ContentBlock>,
     pub usage: Option<TokenUsage>,
+    pub origin: MessageOrigin,
 }
 
 /// Status of one acceptance criterion in a [`TaskState`].
@@ -343,6 +353,16 @@ impl ConversationMessage {
             role: MessageRole::User,
             blocks: vec![ContentBlock::Text { text: text.into() }],
             usage: None,
+            origin: MessageOrigin::Prompt,
+        }
+    }
+
+    /// A kernel-injected user message (chela#1288 F2): same wire shape as `user_text`.
+    #[must_use]
+    pub fn injected_text(text: impl Into<String>) -> Self {
+        Self {
+            origin: MessageOrigin::Injected,
+            ..Self::user_text(text)
         }
     }
 
@@ -353,6 +373,7 @@ impl ConversationMessage {
             role: MessageRole::System,
             blocks: vec![ContentBlock::Text { text: text.into() }],
             usage: None,
+            origin: MessageOrigin::Prompt,
         }
     }
 
@@ -363,6 +384,7 @@ impl ConversationMessage {
             role: MessageRole::Assistant,
             blocks,
             usage: None,
+            origin: MessageOrigin::Prompt,
         }
     }
 
@@ -373,6 +395,7 @@ impl ConversationMessage {
             role: MessageRole::Assistant,
             blocks,
             usage,
+            origin: MessageOrigin::Prompt,
         }
     }
 
@@ -393,6 +416,7 @@ impl ConversationMessage {
                 is_error,
             }],
             usage: None,
+            origin: MessageOrigin::Prompt,
         }
     }
 
@@ -440,6 +464,13 @@ impl ConversationMessage {
         if let Some(usage) = self.usage {
             object.insert("usage".to_string(), usage_to_json(usage));
         }
+        // Only `Injected` is written, so a `Prompt` row is byte-identical to a pre-B49 one.
+        if self.origin == MessageOrigin::Injected {
+            object.insert(
+                "origin".to_string(),
+                JsonValue::String("injected".to_string()),
+            );
+        }
         JsonValue::Object(object)
     }
 
@@ -478,11 +509,17 @@ impl ConversationMessage {
             .map(ContentBlock::from_json)
             .collect::<Result<Vec<_>, _>>()?;
         let usage = object.get("usage").map(usage_from_json).transpose()?;
+        // Absent or unknown: `Prompt`. Never a load error (a strict read fails the whole session).
+        let origin = match object.get("origin").and_then(JsonValue::as_str) {
+            Some("injected") => MessageOrigin::Injected,
+            _ => MessageOrigin::Prompt,
+        };
         Ok(Self {
             id,
             role,
             blocks,
             usage,
+            origin,
         })
     }
 }
@@ -926,6 +963,7 @@ mod tests {
             1,
             vec![ConversationMessage {
                 id: 41,
+                origin: crate::session::MessageOrigin::Prompt,
                 role: MessageRole::User,
                 blocks: vec![ContentBlock::Text {
                     text: "hi".to_string(),
@@ -935,6 +973,58 @@ mod tests {
         );
 
         assert_eq!(session.next_id, 42);
+    }
+
+    /// chela#1288 F2: `Injected` is written as `"origin":"injected"`; a `Prompt` row has no
+    /// key (byte-identical to pre-B49 rows). A missing or unknown value loads as `Prompt`,
+    /// never as a load error.
+    #[test]
+    fn message_origin_round_trips_and_legacy_loads_as_prompt() {
+        use crate::json::JsonValue;
+        use crate::session::MessageOrigin;
+        let inj = ConversationMessage::injected_text("n");
+        assert_eq!(inj.origin, MessageOrigin::Injected);
+        let json = inj.to_json();
+        assert_eq!(
+            json.as_object().unwrap().get("origin"),
+            Some(&JsonValue::String("injected".to_string()))
+        );
+        let prompt = ConversationMessage::user_text("p");
+        assert_eq!(prompt.to_json().as_object().unwrap().get("origin"), None);
+        assert_eq!(
+            prompt.to_json().render(),
+            r#"{"blocks":[{"text":"p","type":"text"}],"content":"p","id":0,"role":"user"}"#
+        );
+        assert_eq!(ConversationMessage::from_json(&json).unwrap(), inj);
+        assert_eq!(
+            ConversationMessage::from_json(&prompt.to_json()).unwrap(),
+            prompt
+        );
+        let legacy =
+            JsonValue::parse(r#"{"id":1,"role":"user","blocks":[{"type":"text","text":"x"}]}"#)
+                .unwrap();
+        assert_eq!(
+            ConversationMessage::from_json(&legacy).unwrap().origin,
+            MessageOrigin::Prompt
+        );
+        let future = JsonValue::parse(
+            r#"{"id":1,"role":"user","origin":"future-kind","blocks":[{"type":"text","text":"x"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ConversationMessage::from_json(&future).unwrap().origin,
+            MessageOrigin::Prompt
+        );
+        let not_a_string = JsonValue::parse(
+            r#"{"id":1,"role":"user","origin":7,"blocks":[{"type":"text","text":"x"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ConversationMessage::from_json(&not_a_string)
+                .unwrap()
+                .origin,
+            MessageOrigin::Prompt
+        );
     }
 
     #[test]

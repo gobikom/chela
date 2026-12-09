@@ -5,10 +5,10 @@ use chela_context::redactor::SecretRedactor;
 
 const MAX_SOURCE_SIZE: u64 = 1_024 * 1_024; // 1 MiB
 
-/// Exact keys that must never be injected — matches bash.rs SCRUBBED_ENV_KEYS.
+/// Exact keys refused unless in `override_reserved`: the Claude CLI's own. Provider keys are not.
 const EXACT_RESERVED: &[&str] = &["CLAUDE_CONFIG_HOME", "CLAUDE_CODE_OAUTH_TOKEN"];
 
-/// Prefix patterns that must never be injected — matches bash.rs SCRUBBED_ENV_PREFIXES.
+/// Prefixes refused unless in `override_reserved`; same list as bash.rs SCRUBBED_ENV_PREFIXES.
 const PREFIX_RESERVED: &[&str] = &["ANTHROPIC_", "CHELA_"];
 
 /// Additional control keys dangerous to inject into child environments.
@@ -222,7 +222,7 @@ fn validate_key_and_insert(
             ));
         } else {
             return Err(format!(
-                "key `{key}` is reserved (matches env_keys_to_scrub predicate). \
+                "key `{key}` is reserved (a Claude CLI, ANTHROPIC_, CHELA_ or process-control name). \
                  Add to override_reserved to force."
             ));
         }
@@ -463,6 +463,60 @@ mod tests {
     fn non_reserved_key_allowed() {
         assert!(!is_reserved_key("GH_TOKEN"));
         assert!(!is_reserved_key("DATABASE_URL"));
+    }
+
+    /// chela#1288 (Q6): of the shared credential list only the Claude CLI's own keys are
+    /// reserved; provider keys stay injectable into `bash` on purpose (operator opt-in).
+    #[test]
+    fn provider_keys_stay_injectable_and_claude_keys_stay_reserved() {
+        let reserved: Vec<&str> = chela_policy::child_env::CREDENTIAL_ENV_KEYS
+            .iter()
+            .copied()
+            .filter(|k| is_reserved_key(k))
+            .collect();
+        assert_eq!(
+            reserved,
+            vec!["CLAUDE_CONFIG_HOME", "CLAUDE_CODE_OAUTH_TOKEN"]
+        );
+    }
+
+    /// chela#1288 (Q6): a reserved key is refused by default and injected, with a warning,
+    /// only when `override_reserved` lists it.
+    #[test]
+    fn claude_config_home_is_refused_unless_override_reserved_lists_it() {
+        let (mut env_vars, mut warnings) = (HashMap::new(), Vec::new());
+        let refused = validate_key_and_insert(
+            "CLAUDE_CONFIG_HOME",
+            "/tmp/b49-claude",
+            &[],
+            &mut env_vars,
+            &mut warnings,
+        );
+        assert_eq!(
+            refused,
+            Err(
+                "key `CLAUDE_CONFIG_HOME` is reserved (a Claude CLI, ANTHROPIC_, CHELA_ or \
+                 process-control name). Add to override_reserved to force."
+                    .to_string()
+            )
+        );
+        assert_eq!((env_vars.len(), warnings.len()), (0, 0));
+        let accepted = validate_key_and_insert(
+            "CLAUDE_CONFIG_HOME",
+            "/tmp/b49-claude",
+            &["CLAUDE_CONFIG_HOME".to_string()],
+            &mut env_vars,
+            &mut warnings,
+        );
+        assert_eq!(accepted, Ok(()));
+        assert_eq!(
+            env_vars.get("CLAUDE_CONFIG_HOME").map(String::as_str),
+            Some("/tmp/b49-claude")
+        );
+        assert_eq!(
+            warnings,
+            vec!["WARNING: injecting reserved key `CLAUDE_CONFIG_HOME` (override_reserved)"]
+        );
     }
 
     #[test]

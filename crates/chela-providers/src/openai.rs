@@ -516,7 +516,7 @@ pub fn tools_to_openai(tools: &[ToolDefinition]) -> Vec<OpenAITool> {
 
 /// Convert chela conversation messages to OpenAI format. `echo_reasoning` (DeepSeek/OpenCode
 /// thinking requests only) sends `reasoning_content` on EVERY assistant message: its reasoning
-/// for the current tool loop (after the last user message), else `""` (older turns, or none
+/// for the current tool loop (after the last user prompt), else `""` (older turns, or none
 /// stored); every other request drops it, so OpenAI/GLM bodies carry no such key.
 pub fn messages_to_openai(
     system: Option<&str>,
@@ -1194,7 +1194,7 @@ mod reasoning_tests {
         assert!(!off.contains("reasoning_content"));
     }
 
-    /// L2: only assistant turns after the last user message (the current tool loop) echo their
+    /// L2: only assistant turns after the last user prompt (the current tool loop) echo their
     /// reasoning; every older one still carries the key, as `""`.
     #[test]
     fn only_the_current_tool_loop_echoes_its_reasoning() {
@@ -1242,6 +1242,61 @@ mod reasoning_tests {
             .map(|m| m.reasoning_content.clone().unwrap())
             .collect();
         assert_eq!(echoed, ["old-1", "old-2"]);
+    }
+
+    /// chela#1288 F2: a user message the kernel injected mid-loop (here a plan note) goes out
+    /// as a normal user message but does not end the loop, so `cur-1` still echoes. The next
+    /// genuine prompt does end it.
+    #[test]
+    fn an_injected_user_message_keeps_the_tool_loop_open() {
+        let turn = |reasoning: &str, id: &str| {
+            ConversationMessage::assistant(vec![
+                ContentBlock::Reasoning {
+                    text: reasoning.into(),
+                },
+                ContentBlock::ToolUse {
+                    id: id.into(),
+                    name: "bash".into(),
+                    input: "{}".into(),
+                },
+            ])
+        };
+        let echoed_and_users = |messages: &[ConversationMessage]| {
+            let wire = messages_to_openai(None, messages, None, true);
+            let echoed: Vec<String> = wire
+                .iter()
+                .filter(|m| m.role == "assistant")
+                .map(|m| m.reasoning_content.clone().expect("every turn has the key"))
+                .collect();
+            let users: Vec<Option<Value>> = wire
+                .iter()
+                .filter(|m| m.role == "user")
+                .map(|m| m.content.clone())
+                .collect();
+            (echoed, users)
+        };
+        let mut messages = vec![
+            ConversationMessage::user_text("first"),
+            turn("cur-1", "t1"),
+            ConversationMessage::tool_result("t1", "bash", "ok", false),
+            ConversationMessage::injected_text("[plan] note"),
+            turn("cur-2", "t2"),
+            ConversationMessage::tool_result("t2", "bash", "ok", false),
+        ];
+        let (echoed, users) = echoed_and_users(&messages);
+        assert_eq!(echoed, ["cur-1", "cur-2"]);
+        assert_eq!(
+            users,
+            [
+                Some(Value::String("first".into())),
+                Some(Value::String("[plan] note".into()))
+            ]
+        );
+        messages.push(ConversationMessage::user_text("second"));
+        messages.push(turn("new-1", "t3"));
+        messages.push(ConversationMessage::tool_result("t3", "bash", "ok", false));
+        let (echoed, _) = echoed_and_users(&messages);
+        assert_eq!(echoed, ["", "", "new-1"]);
     }
 
     #[test]

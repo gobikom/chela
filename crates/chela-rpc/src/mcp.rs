@@ -240,6 +240,7 @@ impl StdioIo {
         }
         // chela#893: the shared hardening (startup-injection scrub, empty signal mask) runs
         // first, so an operator's own `env` entry (applied below) still reaches the server.
+        // Provider keys are not scrubbed: a server inherits them (chela#1288, see chela#1300).
         chela_policy::child_env::harden_std(cmd.as_std_mut());
         for (k, v) in &config.env {
             cmd.env(k, v);

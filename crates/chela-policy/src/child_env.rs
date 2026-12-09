@@ -15,8 +15,9 @@ use std::io;
 pub const STARTUP_INJECTION_KEYS: [&str; 5] = ["BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PS4"];
 
 /// Credential variables removed from a child by exact name: provider and tool API keys and
-/// the Claude CLI's own. One list for `bash` children, the verify command and the agent-sdk
-/// subprocess (chela#1288 F6). Prefix families (`ANTHROPIC_`, `CHELA_`) stay with each caller.
+/// the Claude CLI's own. One list for `bash` children, the verify command, the agent-sdk
+/// subprocess (chela#1288 F6) and hook children (B49). `ANTHROPIC_` is in
+/// [`CREDENTIAL_ENV_PREFIXES`]; `CHELA_` stays with the callers that strip it (bash, agent-sdk).
 pub const CREDENTIAL_ENV_KEYS: [&str; 9] = [
     "CLAUDE_CONFIG_HOME",
     "CLAUDE_CODE_OAUTH_TOKEN",

@@ -1550,6 +1550,36 @@ mod tests {
         assert_eq!(state.session.messages[0].plain_text(), "persist me");
     }
 
+    /// chela#1288 F2: an injected message keeps its origin through a real SQLite save and a
+    /// reopen; the prompt stays a prompt.
+    #[test]
+    fn injected_origin_survives_store_save_and_load() {
+        use crate::session::MessageOrigin;
+        let path = temp_db("origin");
+        let cwd = "/tmp/chela-store-origin";
+        {
+            let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+            let mut s = Session::new();
+            s.push(ConversationMessage::user_text("go"));
+            s.push(ConversationMessage::injected_text("note"));
+            store.save_turn(&s, 1, &Spend::default()).unwrap();
+        }
+        let store = SessionStore::resume_latest(&path, cwd).unwrap().unwrap();
+        let loaded = store.load_runtime_state().unwrap().session;
+        let got: Vec<(String, MessageOrigin)> = loaded
+            .messages
+            .iter()
+            .map(|m| (m.plain_text(), m.origin))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("go".to_string(), MessageOrigin::Prompt),
+                ("note".to_string(), MessageOrigin::Injected),
+            ]
+        );
+    }
+
     #[test]
     fn resume_latest_returns_none_when_owner_is_fresh() {
         let path = temp_db("resume-fresh-owner");

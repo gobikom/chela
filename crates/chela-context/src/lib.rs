@@ -42,7 +42,7 @@ pub use render::{
 };
 pub use session::{
     task_state_from_json, AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage,
-    MessageRole, Session, SessionError, TaskPhase, TaskState, UNASSIGNED_MESSAGE_ID,
+    MessageOrigin, MessageRole, Session, SessionError, TaskPhase, TaskState, UNASSIGNED_MESSAGE_ID,
 };
 pub use store::{
     ArchivedTaskRecord, ContinueContext, GoalRow, ResumedState, SearchResult, Selected,

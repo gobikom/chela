@@ -1145,6 +1145,7 @@ mod tests {
     fn message(role: MessageRole, blocks: Vec<ContentBlock>) -> ConversationMessage {
         ConversationMessage {
             id: 0,
+            origin: chela_context::MessageOrigin::Prompt,
             role,
             blocks,
             usage: None,

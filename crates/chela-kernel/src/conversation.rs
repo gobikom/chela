@@ -2127,8 +2127,8 @@ fn spawn_verify_command(
         .process_group(0);
     // chela#893: no inherited startup injection, and an empty signal mask.
     chela_policy::child_env::harden_std(&mut cmd);
-    // chela#1288 F6: the verify command is a repo-configured command, not a provider client:
-    // it gets no provider key, as a `bash` child does not.
+    // chela#1288 F6: a repo-configured command, not a provider client: no provider key, as for
+    // bash. GH_TOKEN/GITHUB_TOKEN stay: verify commands may run gh (unsandboxed bash keeps them).
     chela_policy::child_env::scrub_credentials_std(&mut cmd);
     #[cfg(test)]
     VERIFY_SPAWNS.with(|n| n.set(n.get() + 1));
@@ -5479,9 +5479,8 @@ where
                     Some(&format!("{} bytes", text.len())),
                     trigger.label(),
                 );
-                self.session.push(ConversationMessage::user_text(format!(
-                    "[PostCompact hook output]\n{text}"
-                )));
+                let note = format!("[PostCompact hook output]\n{text}");
+                self.session.push(ConversationMessage::injected_text(note));
             }
         }
         // Belt-and-suspenders with `rebuild_session`'s explicit copy: this is
@@ -6229,7 +6228,7 @@ where
             let notices = self.tool_executor.take_notices();
             if !notices.is_empty() {
                 self.session
-                    .push(ConversationMessage::user_text(notices.join("\n\n")));
+                    .push(ConversationMessage::injected_text(notices.join("\n\n")));
             }
             // chela#839: steers land at the same injection point — turn start
             // and every batch boundary, as ONE user message — after the
@@ -6239,7 +6238,7 @@ where
                 let items = inbox.take();
                 self.steers_taken_this_turn.extend(items.iter().cloned());
                 if let Some(text) = crate::steering::render(&items) {
-                    self.session.push(ConversationMessage::user_text(text));
+                    self.session.push(ConversationMessage::injected_text(text));
                 }
             }
             iterations += 1;
@@ -7143,7 +7142,7 @@ where
             // tool result, which OpenAI drops and Responses sends malformed).
             let notes = self.take_plan_notes();
             if let Some(text) = crate::plan::render_notes(&notes) {
-                self.session.push(ConversationMessage::user_text(text));
+                self.session.push(ConversationMessage::injected_text(text));
             }
 
             // #592: write timing record for this iteration.
@@ -10791,6 +10790,40 @@ mod tests {
         );
     }
 
+    /// chela#1288 (Q5): GH_TOKEN/GITHUB_TOKEN are not provider keys and still reach the verify
+    /// child, so a verify command can run `gh`. A decision, pinned here.
+    #[test]
+    fn verify_child_keeps_gh_token() {
+        let _guard = crate::test_env_lock();
+        let planted = [("GH_TOKEN", "gh-fixture"), ("GITHUB_TOKEN", "gh-fixture-2")];
+        let saved: Vec<_> = planted
+            .iter()
+            .map(|(k, _)| (*k, std::env::var_os(k)))
+            .collect();
+        for (key, value) in planted {
+            std::env::set_var(key, value);
+        }
+        let result = super::run_verify_command("env", None);
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let env: std::collections::BTreeMap<&str, &str> = result
+            .stdout
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .collect();
+        assert_eq!(
+            (
+                env.get("GH_TOKEN").copied(),
+                env.get("GITHUB_TOKEN").copied()
+            ),
+            (Some("gh-fixture"), Some("gh-fixture-2"))
+        );
+    }
+
     /// chela#651 P1a: an interrupt that lands before a turn starts is NOT
     /// erased by `run_turn` (only the supervisor re-arms the token): the turn
     /// ends `Interrupted` at the loop-top poll, before any provider call.
@@ -11284,6 +11317,7 @@ mod tests {
             1,
             vec![ConversationMessage {
                 id: 1,
+                origin: chela_context::MessageOrigin::Prompt,
                 role: MessageRole::Assistant,
                 blocks: vec![ContentBlock::Text {
                     text: "earlier".to_string(),
@@ -13025,6 +13059,8 @@ mod tests {
             .collect();
         assert_eq!(injected.len(), 1);
         assert!(injected[0].plain_text().ends_with("\n[truncated]"));
+        // chela#1288 F2: PostCompact output is kernel-injected; it never ends a tool loop.
+        assert_eq!(injected[0].origin, chela_context::MessageOrigin::Injected);
     }
 
     #[test]
@@ -13915,6 +13951,7 @@ mod tests {
             1,
             vec![ConversationMessage {
                 id: 1,
+                origin: chela_context::MessageOrigin::Prompt,
                 role: MessageRole::Assistant,
                 blocks: vec![ContentBlock::Text {
                     text: "earlier".to_string(),
@@ -19595,6 +19632,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             let summary = TurnSummary {
                 assistant_messages: vec![ConversationMessage {
                     id: 1,
+                    origin: chela_context::MessageOrigin::Prompt,
                     role: MessageRole::Assistant,
                     blocks: vec![ContentBlock::ToolUse {
                         id: "t1".to_string(),
@@ -19617,6 +19655,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             let summary = TurnSummary {
                 assistant_messages: vec![ConversationMessage {
                     id: 1,
+                    origin: chela_context::MessageOrigin::Prompt,
                     role: MessageRole::Assistant,
                     blocks: vec![ContentBlock::Text {
                         text: "hello".to_string(),
@@ -19956,6 +19995,19 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 m.blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { output, .. } if output.contains("[plan]")))
             });
             assert!(!in_tool, "a note is never inside a tool result");
+            // chela#1288 F2: the prompt is a prompt; the note is kernel-injected.
+            let origins: Vec<chela_context::MessageOrigin> = messages
+                .iter()
+                .filter(|m| m.role == MessageRole::User)
+                .map(|m| m.origin)
+                .collect();
+            assert_eq!(
+                origins,
+                vec![
+                    chela_context::MessageOrigin::Prompt,
+                    chela_context::MessageOrigin::Injected
+                ]
+            );
         }
 
         /// The texts of the user messages that carry plan notes.
@@ -21204,6 +21256,44 @@ mod subagent_batch_tests {
         );
     }
 
+    /// chela#1288 F2: the steer is stored as a kernel-injected user message; the prompt
+    /// that started the turn stays a prompt.
+    #[test]
+    fn steer_message_is_injected_and_the_prompt_is_not() {
+        let inbox = Arc::new(crate::steering::SteeringInbox::default());
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SteeredScript {
+                inbox: Arc::clone(&inbox),
+                steer_text: "fix X",
+                requests: Arc::new(Mutex::new(Vec::new())),
+            },
+            Batcher::default(),
+            Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        );
+        runtime.with_steering_inbox(Arc::clone(&inbox));
+        inbox.open();
+        runtime.run_turn("go").expect("turn");
+        let users: Vec<(String, chela_context::MessageOrigin)> = runtime
+            .session()
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .map(|m| (m.plain_text(), m.origin))
+            .collect();
+        assert_eq!(
+            users,
+            vec![
+                ("go".to_string(), chela_context::MessageOrigin::Prompt),
+                (
+                    format!("{}\nfix X", crate::steering::STEERING_PREFIX),
+                    chela_context::MessageOrigin::Injected
+                ),
+            ]
+        );
+    }
+
     /// chela#839 AC-3 (B4): STOP beats a pending steer — the loop-top
     /// interrupt check runs first, so the turn ends `Interrupted` and the
     /// steer is dropped back for the REPL's warning, never reaching the model.
@@ -21354,6 +21444,46 @@ mod subagent_batch_tests {
             .collect();
         assert_eq!(carriers.len(), 1, "one wake for the round: {carriers:?}");
         assert!(carriers[0].contains("a1") && carriers[0].contains("a2"));
+    }
+
+    /// chela#1288 F2: a background notice is stored as one kernel-injected user message.
+    #[test]
+    fn batch_notice_message_is_injected() {
+        let executor = Batcher::default();
+        executor.background.lock().expect("lock").extend([
+            "Background agent a1 (rev) finished: ok\none".to_string(),
+            "Background agent a2 (sec) finished: ok\ntwo".to_string(),
+        ]);
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Script {
+                calls: vec![],
+                requests: Arc::new(Mutex::new(Vec::new())),
+            },
+            executor,
+            Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        );
+        runtime.run_turn("go").expect("turn");
+        let users: Vec<(String, chela_context::MessageOrigin)> = runtime
+            .session()
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .map(|m| (m.plain_text(), m.origin))
+            .collect();
+        assert_eq!(
+            users,
+            vec![
+                ("go".to_string(), chela_context::MessageOrigin::Prompt),
+                (
+                    "Background agent a1 (rev) finished: ok\none\n\n\
+                     Background agent a2 (sec) finished: ok\ntwo"
+                        .to_string(),
+                    chela_context::MessageOrigin::Injected
+                ),
+            ]
+        );
     }
 
     /// A model that calls `done` while a background agent is out. What happens to the

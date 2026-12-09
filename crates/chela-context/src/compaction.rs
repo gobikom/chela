@@ -10,7 +10,7 @@
 //! summarising compactor lives there. Here it would be a crate cycle.
 
 use crate::session::{
-    ContentBlock, ConversationMessage, MessageRole, Session, UNASSIGNED_MESSAGE_ID,
+    ContentBlock, ConversationMessage, MessageOrigin, MessageRole, Session, UNASSIGNED_MESSAGE_ID,
 };
 
 /// Characters per token in the size estimate.
@@ -38,12 +38,13 @@ const SUMMARY_RESULT_PREVIEW: usize = 500;
 pub const SUMMARY_PREFIX: &str = "[Conversation summary — earlier messages were compacted]";
 
 /// Index of the first message whose reasoning goes back on the wire: the one after the last
-/// user message (the current tool loop). Earlier turns send `""`. No user message: all echo.
+/// user prompt (the current tool loop; `MessageOrigin::Injected` messages do not count, chela#1288
+/// F2; the compaction summary stays a prompt). Earlier turns send `""`. No user prompt: all echo.
 #[must_use]
 pub fn echoed_reasoning_start(messages: &[ConversationMessage]) -> usize {
     messages
         .iter()
-        .rposition(|m| m.role == MessageRole::User)
+        .rposition(|m| m.role == MessageRole::User && m.origin == MessageOrigin::Prompt)
         .map_or(0, |i| i + 1)
 }
 
@@ -748,6 +749,7 @@ mod tests {
         // result, and dropping the text with it would lose content for no reason.
         let mut messages = vec![ConversationMessage {
             id: 1,
+            origin: crate::session::MessageOrigin::Prompt,
             role: MessageRole::Assistant,
             blocks: vec![
                 ContentBlock::Text {
@@ -885,6 +887,47 @@ mod tests {
         assert!(super::estimate_messages_tokens(loop_only, true) >= 1_000);
         assert_eq!(super::echoed_reasoning_start(&history), 3);
         assert_eq!(super::echoed_reasoning_start(loop_only), 0);
+    }
+
+    /// chela#1288 F2: a kernel-injected user message (notice, steer, plan note, PostCompact
+    /// output) does not end the tool loop; only a genuine prompt does.
+    #[test]
+    fn injected_user_messages_do_not_move_the_echo_boundary() {
+        let inj = |t: &str| ConversationMessage::injected_text(t);
+        // thinking_turn(&r): (2 + 400) / 4 + 1 = 101 tokens echoed, 1 not.
+        let r = "r".repeat(400);
+        let h = vec![
+            user("q"),
+            thinking_turn(&r),
+            inj("notice"),
+            thinking_turn(&r),
+        ];
+        assert_eq!(super::echoed_reasoning_start(&h), 1);
+        let off = super::estimate_messages_tokens(&h, false);
+        let on = super::estimate_messages_tokens(&h, true);
+        assert_eq!(on - off, 200);
+        // B5/B6: a genuine prompt closes the loop, even right after a Tool message.
+        let mut h2 = h.clone();
+        h2.push(ConversationMessage::tool_result("t", "bash", "ok", false));
+        h2.push(user("next"));
+        h2.push(thinking_turn(&r));
+        assert_eq!(super::echoed_reasoning_start(&h2), 6);
+        // B7: an injected run right after the prompt.
+        let h3 = vec![user("q"), inj("n1"), inj("n2"), thinking_turn(&r)];
+        assert_eq!(super::echoed_reasoning_start(&h3), 1);
+        // B8: no prompt at all.
+        assert_eq!(
+            super::echoed_reasoning_start(&[inj("n"), thinking_turn(&r)]),
+            0
+        );
+        // B10: prompt text that looks like a note is still a prompt (no text sniffing).
+        let h4 = vec![
+            user("q"),
+            thinking_turn(&r),
+            user("[plan] typed by a human"),
+            thinking_turn(&r),
+        ];
+        assert_eq!(super::echoed_reasoning_start(&h4), 3);
     }
 
     /// `compact` measures the budget the same way: with reasoning echoed an older message must

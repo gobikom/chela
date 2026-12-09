@@ -602,6 +602,8 @@ fn run_hook_command(
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..]);
     chela_policy::child_env::harden_std(&mut cmd);
+    // chela#1288: a hook is an operator command fed model-controlled input; no provider key.
+    chela_policy::child_env::scrub_credentials_std(&mut cmd);
     cmd.env("CHELA_TOOL", tool_name);
     cmd.env("CHELA_EVENT", event);
     cmd.stdin(Stdio::piped());
@@ -1525,6 +1527,52 @@ mod tests {
         assert!(
             stdout.contains("CHELA_TOOL=bash"),
             "hook env still set: {stdout}"
+        );
+    }
+
+    /// chela#1288: a hook child inherits none of the provider keys (the shared
+    /// `CREDENTIAL_ENV_KEYS` list plus the `ANTHROPIC_` family) but keeps its own env.
+    #[test]
+    fn hook_child_gets_no_provider_keys() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut planted: Vec<&str> = chela_policy::child_env::CREDENTIAL_ENV_KEYS.to_vec();
+        planted.extend(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]);
+        let control = "B49_HOOK_CONTROL";
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = planted
+            .iter()
+            .chain(std::iter::once(&control))
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
+        for key in &planted {
+            std::env::set_var(key, "fixture-secret");
+        }
+        std::env::set_var(control, "kept");
+        let run = run_hook_command(&["env".into()], 5, "bash", "PreToolUse", "", 1 << 16);
+        for (key, value) in &saved {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        let stdout = run.expect("hook runs").stdout;
+        let env: std::collections::BTreeMap<String, String> = stdout
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let leaked: Vec<&str> = planted
+            .iter()
+            .copied()
+            .filter(|k| env.contains_key(*k))
+            .collect();
+        assert_eq!(leaked, Vec::<&str>::new());
+        assert_eq!(env.get(control).map(String::as_str), Some("kept"));
+        assert_eq!(env.get("CHELA_TOOL").map(String::as_str), Some("bash"));
+        assert_eq!(
+            env.get("CHELA_EVENT").map(String::as_str),
+            Some("PreToolUse")
         );
     }
 

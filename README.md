@@ -51,7 +51,8 @@ Set `sandbox.preset` in `config.json`, for example `{"sandbox":{"preset":"worksp
 The `--sandbox` flag overrides this setting. The available presets are `read-only`,
 `workspace-write`, and `danger-full-access`. Omitting the setting preserves the default behavior.
 Operator verify commands (`verify_commands` and `test_after_edit`) run outside the sandbox,
-even with a confining preset.
+even with a confining preset. They receive no provider API keys; `GH_TOKEN`/`GITHUB_TOKEN` are
+passed so a verify command can run `gh`.
 
 `--trusted-path` roots (and the default `~/.task-state`) are readable and editable by every
 file tool (`read_file`, `read_files`, `edit_file`, `grep_search`, `glob_search`,
@@ -85,9 +86,10 @@ chela routes by model-name prefix (`crates/chela-providers/src/provider.rs`,
 DeepSeek models (and `opencode/deepseek-*`) run with `thinking: {"type": "enabled"}`: each
 assistant turn's `reasoning_content` is kept with the message and sent back on every later
 request, as DeepSeek requires on tool loops. Reasoning is never printed, and never sent to other
-providers. Only the current tool loop (after the last user message) carries its stored
-reasoning; earlier assistant turns are sent with an empty `reasoning_content`, which DeepSeek
-accepts. The local token estimate counts reasoning only for these models. A session saved with
+providers. Only the current tool loop (after the last user prompt; notices, steers, plan notes
+and PostCompact output that chela injects mid-turn do not end it) carries its stored reasoning;
+earlier assistant turns are sent with an empty `reasoning_content`, which DeepSeek accepts.
+The local token estimate counts reasoning only for these models. A session saved with
 reasoning cannot be loaded by a chela from before this feature (`unsupported block type:
 reasoning`): it starts a fresh session and leaves the old one on disk, or refuses `--resume`
 if the session holds a goal. The reasoning effort is left at the API default. Both are metered
@@ -355,6 +357,9 @@ explicitly named via `--mcp`; defaults to `true` (backward compatible).
 Prefer `url` when the backend already serves MCP over HTTP (e.g. behind
 nginx): it connects natively instead of spawning a stdio bridge child per
 session, which saves hundreds of MB of RAM across concurrent sessions.
+Stdio servers inherit chela's environment, provider and search API keys
+included; set a server's `env` to pass what it needs explicitly (scrubbing
+is tracked in chela#1300).
 
 `chela mcp list` shows arguments, HTTP origins, token presence and environment key names.
 `chela mcp add NAME` takes `--command COMMAND` (with repeatable `--arg`) or `--url URL`,
@@ -428,7 +433,9 @@ array, optional `timeout_secs` (default 5, bounded to 30) and optional
 `fail_mode` (`closed` or `open`). Tool hooks receive `CHELA_TOOL` and
 `CHELA_EVENT`; `PreToolUse` receives the tool input on stdin and can deny on
 nonzero exit, while `PostToolUse` receives `{input, output, is_error}` and is
-advisory.
+advisory. No hook (tool or compaction) inherits provider API keys: the shared
+`CREDENTIAL_ENV_KEYS` list (including `CLAUDE_CONFIG_HOME`) and every `ANTHROPIC_*`
+variable are removed, as for `bash` (unlike `bash`, `CHELA_*` variables are kept).
 
 `PreCompact` hooks use `matcher: "manual" | "auto"` instead of `tool`/`match`;
 omit `matcher` to run for both. The stdin JSON contains exactly
