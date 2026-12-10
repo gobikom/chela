@@ -118,7 +118,10 @@ _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 # Only these exact wrappers execute the next command (possibly through another
 # wrapper). Still count the wrapper itself as an invoked script.
-_COMMAND_WRAPPERS = {"scripts/ci-heavy.sh"}
+# scripts/ci-selftest-scope.sh (batch BCI) runs the self-test that follows it, or skips it on a
+# PR that does not touch the paths it exercises; either way the step names it in command
+# position and push to main runs it.
+_COMMAND_WRAPPERS = {"scripts/ci-heavy.sh", "scripts/ci-selftest-scope.sh"}
 
 # `command` is transparent — `command scripts/x.sh` really does run the script — but
 # `command -v X` and `command -V X` ask only WHERE X is and never execute it. Without this,
@@ -205,6 +208,12 @@ _FIXTURES = [
      "ci/test-loc-gate.sh", False, "argument to a wrapped command is still data"),
     ("bash scripts/ci-heavy.sh bash -e ci/test-loc-gate.sh",
      "ci/test-loc-gate.sh", True, "wrapped interpreter with a flag"),
+    ("bash scripts/ci-selftest-scope.sh ci/test-loc-gate.sh",
+     "ci/test-loc-gate.sh", True, "PR-scope wrapper executes its self-test"),
+    ("bash scripts/ci-selftest-scope.sh bash scripts/ci-heavy.sh ci/test-loc-gate.sh",
+     "ci/test-loc-gate.sh", True, "PR-scope wrapper around the CI slot wrapper"),
+    ("bash scripts/ci-selftest-scope.sh echo ci/test-loc-gate.sh",
+     "ci/test-loc-gate.sh", False, "argument to a PR-scope-wrapped echo is still data"),
     ("if scripts/loc-gate.sh; then echo ok; fi", "scripts/loc-gate.sh", True,
      "as the condition of an if"),
     ("FOO=bar scripts/loc-gate.sh", "scripts/loc-gate.sh", True,

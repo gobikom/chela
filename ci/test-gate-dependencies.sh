@@ -113,6 +113,8 @@ EXTERNAL_TOOLS="jq yq"
 #                                mock provider, hmac/hashlib/base64/json frame signing,
 #                                subprocess). No third-party module, no jq/yq; a missing
 #                                cargo or python3 exits 2 (harness) (chela#651 P1d).
+#   test-ci-selftest-scope.sh    bash + git + coreutils/awk over scratch repos and ci.yml read
+#                                as text; no python, no jq/yq, no network (batch BCI).
 NO_DEPS_ALLOWLIST="
 scripts/loc-gate.sh
 scripts/vendor-audit.sh
@@ -136,6 +138,7 @@ ci/test-ci-target-dir.sh
 ci/test-plan-mode.sh
 ci/test-prepush-fast.sh
 scripts/repro-busy-paste.sh
+ci/test-ci-selftest-scope.sh
 "
 # chela#876 PR-A: repro-busy-paste.sh is a repro TOOL, not a gate — it exits 0 by
 # design when any prerequisite (CHELA_REPRO=1 opt-in, tmux, a built CHELA_BIN) is
@@ -152,8 +155,11 @@ scripts/repro-busy-paste.sh
 #   gate-rules-guard.sh       needs <base-ref> <head-ref>; pure bash + git (chela#417)
 #   bench-branch-check.sh     needs <files.tsv> <count> <branch>; pure bash + grep/tr (chela#647)
 #   ci-heavy.sh               needs a command; exercised by ci/test-local-gates.sh
+#   ci-selftest-scope.sh      needs a command (no-arg run is a usage error, exit 2); bash + git
+#                             + coreutils/awk; exercised by ci/test-ci-selftest-scope.sh (batch BCI)
 NOT_DEPENDENCY_TESTABLE="
 scripts/ci-heavy.sh
+scripts/ci-selftest-scope.sh
 scripts/bench-separation-gate.sh
 scripts/gate-rules-guard.sh
 scripts/bench-branch-check.sh
@@ -432,6 +438,11 @@ pr_scope() {
 # or `&`. A script a workflow merely mentions (`echo`, `shellcheck`), runs conditionally,
 # runs in another job or workflow, or runs behind `|| true` is not counted. Prints
 # `__OWNSTEP__ ok` then the paths, or one `__OWNSTEP__ <reason>` line and nothing else.
+# Batch BCI: a step behind scripts/ci-selftest-scope.sh resolves to that wrapper, so the
+# self-tests it wraps are not listed here and are never skipped by this harness. The wrapper
+# runs this harness on a PR when the diff matches GATE_PATH_RE (the two regexes are asserted
+# identical by ci/test-ci-selftest-scope.sh), so pr_scope is then FULL, or when it matches the
+# wrapper's .gitmodules/.gitattributes rule, where a SCOPED skip of own-step scripts stays safe.
 own_step_scripts() { (cd "$1" && python3 - <<'PY'
 import glob
 import os

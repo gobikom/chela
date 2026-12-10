@@ -4,8 +4,10 @@
 # `.github/workflows/` holds the CI pipeline; `ci/test-gates-wired.sh`,
 # `ci/test-gate-dependencies.sh`, `scripts/workflow-injection-gate.sh` and the workflow
 # ref-write gate (`scripts/workflow-ref-write-gate.sh` + its self-test, chela#713) are the meta-tests
-# that verify the pipeline's own wiring and integrity. An unlabelled PR can edit any of these
-# in the same diff they gate, silently weakening CI without visible acknowledgement. This guard
+# that verify the pipeline's own wiring and integrity. `scripts/ci-selftest-scope.sh` and its
+# self-test decide which gate self-tests a PR runs (batch BCI), so they are guarded too. An
+# unlabelled PR can edit any of these in the same diff they gate, silently weakening CI
+# without visible acknowledgement. This guard
 # fails any PR that touches those paths — or the guard itself (see GUARDED_FILES) — unless the
 # PR carries the `ci-change` label.
 #
@@ -50,6 +52,8 @@ GUARDED_FILES=(
   ci/test-ci-integrity-guard.sh
   ci/test-guard-workflow.sh
   .github/workflows/gate-rules-guard.yml
+  scripts/ci-selftest-scope.sh
+  ci/test-ci-selftest-scope.sh
 )
 is_guarded_file() {
   local g

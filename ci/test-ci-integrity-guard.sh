@@ -86,7 +86,8 @@ expect_ok "a base-branch CI change must not be attributed to the PR" base-moved
 
 # 7. Guarded meta-test files: unlabelled edits rejected.
 for own in ci/test-gates-wired.sh ci/test-gate-dependencies.sh scripts/workflow-injection-gate.sh \
-           scripts/workflow-ref-write-gate.sh ci/test-workflow-ref-write-gate.sh ci/test-guard-workflow.sh; do
+           scripts/workflow-ref-write-gate.sh ci/test-workflow-ref-write-gate.sh ci/test-guard-workflow.sh \
+           scripts/ci-selftest-scope.sh ci/test-ci-selftest-scope.sh; do
   commit_on "feat/meta-$(basename "$own" | tr -c 'A-Za-z0-9\n' '-')" "$own"
   expect_reject "an unlabelled edit to $own" "$own"
 done

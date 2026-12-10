@@ -1169,7 +1169,7 @@ for f in $DRIFT_STUBBED; do
   chmod +x "$DRIFTREPO/$f"
 done
 for f in ci/test-gate-dependencies.sh ci/update-loc-baselines.sh scripts/loc-gate.sh scripts/loc-count.py \
-         scripts/ci-heavy.sh; do
+         scripts/ci-heavy.sh scripts/ci-selftest-scope.sh; do
   cp -p "$f" "$DRIFTREPO/$f"
 done
 printf '#!/bin/sh\npython3 -c "import yaml"\n' > "$DRIFTREPO/ci/needs-yaml.sh"

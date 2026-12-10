@@ -4,6 +4,8 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
+  # Batch BCI: run the whole job, every gate self-test included, on demand for any ref.
+  workflow_dispatch:
 permissions:
   contents: read
 
@@ -93,8 +95,20 @@ jobs:
     # this repo enforces that. The `concurrency:` groups above (#916) dedupe runs of one ref
     # or SHA only; they do not stop two refs running on two runners at once.
     # Re-measure before changing this value; do not size it from a recent window.
+    # The samples above predate batch BCI (2026-12-10): PR jobs now skip the gate self-tests
+    # whose inputs they do not touch, so PR and main jobs differ in length; push to main and
+    # gate-path PRs still run the full job this timeout is sized for.
     # 90m keeps the 60m execution budget above plus three 10m slot waits.
     timeout-minutes: 90
+    # Batch BCI (gate change approved by the operator 2026-12-10: run gate self-tests on PRs
+    # only when gate files change). A step whose run: invokes scripts/ci-selftest-scope.sh
+    # is a self-test of CI tooling. On a pull_request it runs when the PR's merge diff
+    # touches a path that self-test exercises (or .github/, the filter, ci-heavy, the gate
+    # requirements, .gitmodules, .gitattributes) or on any doubt; otherwise the step prints
+    # a ::notice:: and exits 0. Push to main,
+    # workflow_dispatch and local runs (tools/local-gates.sh) run every one. Gates and
+    # product checks are never wrapped: the wrapper refuses them. Self-test:
+    # ci/test-ci-selftest-scope.sh.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # chela#708: one target dir per gate run's owner — per runner here, the checkout's own
@@ -127,14 +141,14 @@ jobs:
       - name: workflow injection gate
         run: scripts/workflow-injection-gate.sh
       - name: workflow injection self-test
-        run: ci/test-workflow-injection.sh
+        run: bash scripts/ci-selftest-scope.sh ci/test-workflow-injection.sh
       # chela#713: no workflow writes a git ref. One github-actions[bot] push (loc-baseline-sync,
       # #574, now removed) made a PR branch unrunnable for good under the runner's job-started
       # hook, which audits every actor on the ref. The hook stays strict; the pusher goes.
       - name: workflow ref-write gate (chela#713)
         run: scripts/workflow-ref-write-gate.sh
       - name: workflow ref-write self-test (chela#713)
-        run: ci/test-workflow-ref-write-gate.sh
+        run: bash scripts/ci-selftest-scope.sh ci/test-workflow-ref-write-gate.sh
       # Then the two meta-gates, which check that the gates below are wired at all and that
       # none of them degrades to a pass when a dependency goes missing.
       - name: gates-wired self-test
@@ -146,12 +160,19 @@ jobs:
       # as passes). Push to main, runs outside Actions, any gate-path diff and any
       # uncertainty (no merge parent, fetch/diff failure) run every script. See the
       # Invariant in ci/test-gate-dependencies.sh (pr_scope).
+      # Batch BCI: on a PR the wrapper runs this step when the merge diff matches the same
+      # GATE_PATH_RE or one of the wrapper's ALWAYS paths, or on any uncertainty, and
+      # otherwise skips the whole step. The harness's own SCOPED skip above can then fire only
+      # for a PR whose sole non-product change is .gitmodules/.gitattributes (ALWAYS but not
+      # GATE_PATH_RE), or if the two read the diff differently (one fetch failing and the other
+      # not); it skips only scripts that still run as their own step. Push to main runs it in
+      # full.
       - name: gate-dependency self-test
-        run: bash scripts/ci-heavy.sh ci/test-gate-dependencies.sh
+        run: bash scripts/ci-selftest-scope.sh bash scripts/ci-heavy.sh ci/test-gate-dependencies.sh
       - name: claim-drift gate
         run: scripts/claim-drift-gate.sh
       - name: claim-drift self-test
-        run: ci/test-claim-drift.sh
+        run: bash scripts/ci-selftest-scope.sh ci/test-claim-drift.sh
       # The vendored gate skill (.claude/skills/gate + .codex mirror) is the config that
       # constrains this repo's merges; a skill sync replaces it wholesale and nothing else here
       # executes it. Runs its tests, asserts the .codex rules mirror and canonical pointer
@@ -186,7 +207,7 @@ jobs:
       - name: LOC gate
         run: scripts/loc-gate.sh
       - name: LOC gate self-test
-        run: ci/test-loc-gate.sh
+        run: bash scripts/ci-selftest-scope.sh ci/test-loc-gate.sh
       # chela#876 PR-A: the busy-paste repro needs a built binary and provider
       # credentials, neither of which CI has — it self-skips (exit 0) when
       # CHELA_BIN is missing, so this step only proves the script stays
@@ -298,14 +319,14 @@ jobs:
         # the resolved value in is what makes the two steps agree by construction.
         env:
           EXPECTED_BLOBS_SHA256: ${{ vars.EXPECTED_BLOBS_SHA256 }}
-        run: ci/test-vendor-audit.sh
+        run: bash scripts/ci-selftest-scope.sh ci/test-vendor-audit.sh
       - name: vendor step-ordering red-proof (chela#84)
         # Falsifiable proof that the attack chela#84 describes — swapping BLOBS.sha between
         # the digest check and the audit via extra `run:` steps — succeeds against the
         # pre-fix two-step shape and fails against the actual merged "vendor verify" step
         # above (extracted from this file, not re-implemented, so it cannot silently drift
         # from what CI runs). See ci/test-vendor-ordering-redproof.sh.
-        run: ci/test-vendor-ordering-redproof.sh
+        run: bash scripts/ci-selftest-scope.sh ci/test-vendor-ordering-redproof.sh
       - name: auth negative test (AC4)
         run: ci/test-auth-negative.sh
       - name: worker result contract test (chela#412 P1)
@@ -322,13 +343,17 @@ jobs:
       # (chela#631). Its self-test pins that its step list is exactly this job's, and that a
       # failing, skipped or unresolvable step is never reported as verified.
       - name: local-gates self-test (chela#631)
-        run: ci/test-local-gates.sh
+        run: bash scripts/ci-selftest-scope.sh ci/test-local-gates.sh
       # chela#708: both arms of the per-run cargo target dir, and every refusal.
       - name: ci-target-dir self-test (chela#708)
-        run: ci/test-ci-target-dir.sh
+        run: bash scripts/ci-selftest-scope.sh ci/test-ci-target-dir.sh
       # tools/prepush-fast.sh: which crates it tests for a branch diff (--dry-run, scratch repo).
       - name: prepush-fast self-test
-        run: ci/test-prepush-fast.sh
+        run: bash scripts/ci-selftest-scope.sh ci/test-prepush-fast.sh
+      # Batch BCI: which self-tests a PR runs — decision table, every fail-safe branch, and
+      # the wiring of the steps above.
+      - name: ci-selftest-scope self-test (batch BCI)
+        run: bash scripts/ci-selftest-scope.sh ci/test-ci-selftest-scope.sh
 
   # Goodhart guard 3 (approved plan): the executor must not be able to edit the benchmark
   # that grades it. PR-only — a push to main has no meaningful base to diff against.
