@@ -626,13 +626,13 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             // of the raw text (an older producer). The raw values stay for the answer.
             let display_action = display_copy(&v, "action_display", &action);
             let display_reason = display_copy(&v, "reason_display", &reason);
-            // chela#1091: one source: the markers actually in the shown copies.
-            let hidden = display_action
-                .as_deref()
-                .map_or(0, crate::approval::count_markers)
-                + display_reason
-                    .as_deref()
-                    .map_or(0, crate::approval::count_markers);
+            // chela#1091: one source: the markers actually in the shown copies. chela#1148:
+            // a shown copy exists only when it differs from the raw text, so it hides at
+            // least one part even when it holds no complete marker (floor of 1).
+            let shown_parts =
+                |d: Option<&str>| d.map_or(0, |d| crate::approval::count_markers(d).max(1));
+            let hidden =
+                shown_parts(display_action.as_deref()) + shown_parts(display_reason.as_deref());
             lines.extend(approval_transcript_hidden(
                 &tool,
                 display_action.as_deref().unwrap_or(&action),
@@ -1143,7 +1143,33 @@ mod tests {
         assert!(!plain(&out).contains("hidden"), "{}", plain(&out));
     }
 
-    /// chela#1091 E9: the note counts the markers in the shown copies; the producer's own
+    /// chela#1148 §1: a shown copy that differs from the raw text but holds no complete
+    /// marker still hides at least one part, so it counts 1, not 0.
+    #[test]
+    fn hidden_count_floors_a_copy_without_a_complete_marker() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let out = line(
+            r#"{"type":"approval_request","id":"r1","tool":"bash","action":"curl SECRETVALUE x","action_hash":"h","tier":"t","rule":"r","reason":"x","action_display":"curl [REDACTED] x"}"#,
+            &mut live,
+        );
+        let appr = live.pending_approval.as_ref().expect("pending");
+        assert_eq!(appr.hidden_parts, 1);
+        assert!(plain(&out).contains("[1 part hidden]"), "{}", plain(&out));
+        // `a.b` is not a marker label (no `.`), so the reason copy has no complete marker
+        // either: 1 + 1.
+        let mut live = Live::default();
+        let out = line(
+            r#"{"type":"approval_request","id":"r1","tool":"bash","action":"curl SECRETVALUE x","action_hash":"h","tier":"t","rule":"r","reason":"saw x","action_display":"curl [REDACTED] x","reason_display":"saw [REDACTED:a.b]"}"#,
+            &mut live,
+        );
+        let appr = live.pending_approval.as_ref().expect("pending");
+        assert_eq!(appr.hidden_parts, 2);
+        assert!(plain(&out).contains("[2 parts hidden]"), "{}", plain(&out));
+    }
+
+    /// chela#1091 E9: the note counts the markers in the shown copies (floor 1 per copy,
+    /// chela#1148); the producer's own
     /// `hidden_parts` is not added on top.
     #[test]
     fn hidden_count_is_the_markers_shown_not_the_producers_field() {

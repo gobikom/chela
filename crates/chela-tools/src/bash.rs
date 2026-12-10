@@ -534,14 +534,22 @@ async fn run_capped_if(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Its own process group, so the deadline and the byte cap can kill the whole tree.
+    // Its own session and process group, so the deadline and the byte cap can kill the whole tree.
     // Killing just the direct child is not enough once the sandbox is on: `unshare
     // --fork --pid` makes the real command PID 1 of a new PID namespace, so killing the
     // `unshare` wrapper left `sleep infinity` running forever while the tool call
     // returned `timed_out: true` — the hang this issue exists to close, moved one
-    // process along.
+    // process along. chela#1307: a new SESSION (which also makes a new group, pgid ==
+    // pid), so the child has no controlling terminal. No separate `setpgid` first: a
+    // group leader cannot call `setsid`, and every spawn would fail with EPERM.
+    // KNOWN GAP (chela#1307, out of scope): a model-run shell can still call
+    // `tmux send-keys` into its own pane through the tmux socket; at the pty those bytes
+    // are identical to typing, so only confinement can close that route.
     #[cfg(unix)]
-    command.process_group(0);
+    // SAFETY: `detach_session` makes one async-signal-safe call.
+    unsafe {
+        command.pre_exec(detach_session);
+    }
     // chela#1178 T4 PR-3: created suspended, so `TrackedGroup::new` below puts it in the
     // kill-on-close job before it runs one instruction.
     #[cfg(windows)]
@@ -923,6 +931,19 @@ async fn capture_streams(
     })
 }
 
+/// chela#1307: a model-controlled child gets its own session and process group, with no
+/// controlling terminal, so it cannot open `/dev/tty` or push input with TIOCSTI. pgid ==
+/// pid as before, so [`kill_process_group`] is unchanged. Async-signal-safe (`pre_exec`).
+#[cfg(unix)]
+pub(crate) fn detach_session() -> io::Result<()> {
+    // SAFETY: setsid(2) is async-signal-safe and touches no Rust state.
+    if unsafe { libc::setsid() } == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// SIGKILL the child's process group, best effort.
 ///
 /// `Child::start_kill` signals one PID. With the sandbox on, that PID is the `unshare`
@@ -934,7 +955,7 @@ fn kill_process_group(child: &mut tokio::process::Child) -> bool {
     #[allow(unused_mut)]
     let mut tree_ended = true;
     if let Some(pid) = child.id() {
-        // The whole group (`process_group(0)` made pgid == pid); ESRCH (already exited)
+        // The whole group (the new session made pgid == pid); ESRCH (already exited)
         // still counts as ended, any other failure does not (chela#1234).
         #[cfg(unix)]
         {
@@ -1693,6 +1714,52 @@ mod tests {
         assert_eq!(output.stdout, "hello");
         assert!(!output.interrupted);
         assert!(output.sandbox_status.is_some());
+    }
+
+    /// chela#1307 C: `detach_session` gives the child a new session (no controlling tty)
+    /// and keeps pgid == pid, which the group kill relies on.
+    #[cfg(unix)]
+    #[test]
+    fn detach_session_gives_a_new_session_without_a_tty() {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = std::process::Command::new("sleep");
+        command.arg("5");
+        // SAFETY: `detach_session` makes one async-signal-safe call.
+        unsafe {
+            command.pre_exec(super::detach_session);
+        }
+        let mut child = command.spawn().expect("spawn sleep");
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: plain libc queries on a live child pid.
+        let (sid, pgid, own_sid) =
+            unsafe { (libc::getsid(pid), libc::getpgid(pid), libc::getsid(0)) };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(sid, pid, "the child leads its own session");
+        assert_ne!(sid, own_sid, "not the test's session");
+        assert_eq!(pgid, pid, "pgid == pid, so the group kill is unchanged");
+    }
+
+    /// chela#1307 C end to end: a `bash` tool child runs in its own session.
+    #[cfg(unix)]
+    #[test]
+    fn bash_child_runs_in_its_own_session() {
+        let has_python = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("pass")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_python {
+            eprintln!("SKIP: python3 not installed");
+            return;
+        }
+        // SAFETY: plain libc query.
+        let parent_sid = unsafe { libc::getsid(0) };
+        let output = execute_bash(input(&format!(
+            "python3 -c 'import os; print(os.getsid(0) == os.getpgid(0), os.getsid(0) != {parent_sid})'"
+        )))
+        .expect("bash runs");
+        assert_eq!(output.stdout, "True True\n", "stderr: {}", output.stderr);
     }
 
     // ------------------------------- chela#938: an ignored `dangerouslyDisableSandbox: false`
@@ -2547,7 +2614,7 @@ mod tests {
     /// the hang chela#31 item 3 exists to close, moved one process along.
     ///
     /// Perturbation that must turn this red: replace `kill_process_group` with
-    /// `let _ = child.start_kill();` and drop `.process_group(0)`.
+    /// `let _ = child.start_kill();` and drop the `pre_exec(detach_session)` call.
     #[test]
     fn a_timed_out_sandboxed_command_leaves_nothing_running() {
         if crate::sandbox::confinement_unsupported_reason().is_some() {

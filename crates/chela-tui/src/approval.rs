@@ -86,13 +86,25 @@ fn count_fragments(s: &str) -> usize {
     s.matches(MARK).count()
 }
 
-/// A raw span that cannot go back unseen: control characters or shell
-/// metacharacters could hide a command behind a marker, and the edit view no longer shows
-/// the raw text. Such a card is not editable (deny or allow still work).
+/// One token of the allowlist `[A-Za-z0-9._~+/=:@-]`, non-empty, no whitespace.
+fn is_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._~+/=:@-".contains(c))
+}
+
+/// chela#1148: a raw span may go back unseen only when it is one token, or
+/// `<bearer|basic|token> <token>` (an HTTP auth scheme, case-insensitive, one space).
+/// Anything else could hide an argument behind a marker, and the edit view no longer
+/// shows the raw text, so such a card is not editable (deny or allow still work).
 fn span_is_plain(span: &str) -> bool {
-    !span
-        .chars()
-        .any(|c| c.is_control() || "$`;|&()<>\"'\\".contains(c))
+    is_token(span)
+        || span.split_once(' ').is_some_and(|(scheme, tok)| {
+            ["bearer", "basic", "token"]
+                .iter()
+                .any(|s| scheme.eq_ignore_ascii_case(s))
+                && is_token(tok)
+        })
 }
 
 /// Splits `s` into literal segments and markers: `L0 M1 L1 .. Mk Lk` (`k + 1` literals).
@@ -402,6 +414,42 @@ mod tests {
             build_hidden_spans("curl -H ghp_AbC123 u", "curl -H [REDACTED:github-token] u")
                 .is_some()
         );
+    }
+
+    /// chela#1148 §2: only a single token (or `<bearer|basic|token> <token>`) is mapped;
+    /// whitespace and glob/brace/history characters could hide an argument behind a marker.
+    #[test]
+    fn spans_outside_the_token_allowlist_are_not_mapped() {
+        let shown = "curl -H [REDACTED:t] u";
+        for raw in [
+            "-rf /home",
+            "a#b",
+            "a*b",
+            "a?b",
+            "a{b}",
+            "a!b",
+            "a b",
+            "Bearer x y",
+            "Bearer a;b",
+            "Bearer  x",
+            "bearer\tx",
+            "Digest x",
+        ] {
+            let action = format!("curl -H {raw} u");
+            assert_eq!(build_hidden_spans(&action, shown), None, "{raw:?}");
+        }
+        let token = "a~b+c/d=e:f@g.h_i-j";
+        assert_eq!(
+            build_hidden_spans(&format!("curl -H {token} u"), shown),
+            Some(vec![("[REDACTED:t]".to_string(), token.to_string())])
+        );
+        for raw in ["Bearer ghp_AbC123", "basic dXNlcjpwYXNz", "TOKEN abc"] {
+            assert_eq!(
+                build_hidden_spans(&format!("curl -H {raw} u"), shown),
+                Some(vec![("[REDACTED:t]".to_string(), raw.to_string())]),
+                "{raw}"
+            );
+        }
     }
 
     /// Review R1 (#1116): the count uses the same scan as the map; a bare fragment is not

@@ -419,10 +419,11 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
         // the model's arguments.
         ToolSpec {
             name: "agent_send".to_string(),
-            description: "Send a message to another agent's tmux session. Auto-prefixes \\
-                          with ping protocol metadata so the target can ping_reply. Target \\
-                          resolves by exact live tmux session name or agent YAML id; \\
-                          prefix matches are refused. Self-send is refused.".to_string(),
+            description: "Send a message to another agent: a live tmux session on this \\
+                          machine (bare session name or agent YAML id). Auto-prefixes with \\
+                          ping protocol metadata so the target can ping_reply. Prefix \\
+                          matches and tmux address syntax are refused; never your own pane. \\
+                          Multi-line messages are sent as one line.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -963,7 +964,8 @@ fn run_ping_reply(
     // reason; absent tmux → skip. Neither is an error for the model to retry.
     let mut tmux_result = String::from("skipped: no tmux target in ping prefix");
     if let Some(target) = ping.tmux_target.as_deref() {
-        tmux_result = inject_into_tmux(target, &prefixed);
+        // chela#1307: one line in the pane (the file above keeps the original text).
+        tmux_result = inject_into_tmux(target, &agents::one_line(&prefixed));
     }
 
     render(
@@ -976,6 +978,67 @@ fn run_ping_reply(
     )
 }
 
+/// chela#1216: a tmux command that could not run keeps its `io::ErrorKind`.
+fn unavailable(error: &std::io::Error) -> String {
+    format!("tmux unavailable ({:?}) — file reply only", error.kind())
+}
+
+/// chela#1216: `Ok` when an Enter `send-keys` succeeded, else its exit status or io kind.
+fn enter_failure(enter: std::io::Result<std::process::ExitStatus>) -> Result<(), String> {
+    match enter {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(status.to_string()),
+        Err(error) => Err(format!("{:?}", error.kind())),
+    }
+}
+
+/// chela#1216: what a failed Enter after a good paste means, for both senders.
+const UNSUBMITTED: &str = "the text waits unsubmitted in the pane; do not resend";
+
+/// chela#1216: the Enter after a successful paste, reported as it went.
+fn enter_outcome(target: &str, enter: std::io::Result<std::process::ExitStatus>) -> String {
+    match enter_failure(enter) {
+        Ok(()) => format!("injected into {target}"),
+        Err(why) => format!("pasted into {target}, Enter failed ({why}) — {UNSUBMITTED}"),
+    }
+}
+
+/// chela#1216 (Q5): the codex second Enter, reported as it went.
+fn codex_note(enter: std::io::Result<std::process::ExitStatus>) -> String {
+    match enter_failure(enter) {
+        Ok(()) => String::from(" (codex double-enter sent)"),
+        Err(why) => format!(" (codex double-enter failed: {why})"),
+    }
+}
+
+/// Review round 2: `agent_send` pasted the text but the Enter failed — never reported
+/// as not delivered (a resend would paste it twice).
+fn pasted_not_submitted(why: &str) -> String {
+    format!("pasted, Enter failed ({why}) — {UNSUBMITTED}")
+}
+
+/// chela#316: creates this send's reply dir under `scope` and sweeps the scope.
+fn make_reply_dir(
+    scope: &std::path::Path,
+    reply_dir: &std::path::Path,
+    now_secs: u64,
+) -> std::io::Result<()> {
+    // Create first: the cap counts this send's dir too (the sweep spares dirs under 1 h).
+    std::fs::create_dir_all(reply_dir)?;
+    agents::sweep_reply_dirs(scope, now_secs);
+    Ok(())
+}
+
+/// One `send-keys -t <target> Enter`, its status as tmux reported it.
+fn send_enter(target: &str) -> std::io::Result<std::process::ExitStatus> {
+    agents::tmux_command().and_then(|mut c| {
+        c.args(["send-keys", "-t", target, "Enter"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+    })
+}
+
 /// chela#302: atomic tmux paste (load-buffer + paste-buffer + separate Enter),
 /// mirroring the workspace skill's sequence — a buffered newline would be
 /// literal text to a bracketed-paste TUI, not a submit (agent-devops#765).
@@ -984,8 +1047,16 @@ fn inject_into_tmux(target: &str, text: &str) -> String {
     if let Err(refusal) = agents::tmux_gate() {
         return format!("refused: {refusal} — file reply only");
     }
+    // The target comes from the other agent's ping prefix: the same bare-session rule as
+    // agent_send (chela#316), and exact `=` addressing, so it can name only one session.
+    if agents::check_target(target).is_err() || target.contains('.') {
+        return format!(
+            "refused: tmux target '{}' is not a bare session name — file reply only",
+            target.escape_debug()
+        );
+    }
     let probe = agents::tmux_command().and_then(|mut c| {
-        c.args(["has-session", "-t", target])
+        c.args(["has-session", "-t", &format!("={target}")])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -995,7 +1066,16 @@ fn inject_into_tmux(target: &str, text: &str) -> String {
         // A probe that ran and found no session.
         Ok(_) => return format!("unknown session: {target} — file reply only"),
         // A probe that could not run (spawn error) is a different fact.
-        Err(_) => return String::from("tmux unavailable — file reply only"),
+        Err(e) => return unavailable(&e),
+    }
+    // The pane is resolved ONCE: the pane checked below is the pane that gets the paste.
+    let Some(pane) = agents::pane_id(&format!("={target}:")) else {
+        return format!("cannot resolve the pane of {target} — file reply only");
+    };
+    // chela#1307: never into this process's own pane (by agent id, session or pane id).
+    let agent_id = std::env::var("CHELA_AGENT_ID").unwrap_or_else(|_| "chela".to_string());
+    if agents::SelfIds::current(&agent_id).owns(target, target, Some(&pane)) {
+        return "refused: own pane — file reply only".to_string();
     }
     let load = agents::tmux_command()
         .and_then(|mut c| {
@@ -1015,32 +1095,26 @@ fn inject_into_tmux(target: &str, text: &str) -> String {
     match load {
         Ok(status) if status.success() => {}
         Ok(status) => return format!("tmux load-buffer failed ({status}) — file reply only"),
-        Err(_) => return String::from("tmux unavailable — file reply only"),
+        Err(e) => return unavailable(&e),
     }
-    let pasted = agents::tmux_command()
-        .and_then(|mut c| {
-            c.args(["paste-buffer", "-t", target])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-        })
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if !pasted {
-        return "tmux paste-buffer failed — file reply only".to_string();
+    let pasted = agents::tmux_command().and_then(|mut c| {
+        // -p: a bracketed paste where the pane asked for one, so a TUI gets one paste
+        // event, never keystrokes that could answer an approval card.
+        c.args(["paste-buffer", "-p", "-t", &pane])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+    });
+    match pasted {
+        Ok(status) if status.success() => {}
+        Ok(status) => return format!("tmux paste-buffer failed ({status}) — file reply only"),
+        Err(e) => return unavailable(&e),
     }
     // The Enter is a SEPARATE keystroke after a delay, per the skill's race
     // findings; 500ms is the settled compromise between swallowed-Enter and
     // visible lag.
     std::thread::sleep(std::time::Duration::from_millis(500));
-    if let Ok(mut c) = agents::tmux_command() {
-        let _ = c
-            .args(["send-keys", "-t", target, "Enter"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-    format!("injected into {target}")
+    enter_outcome(target, send_enter(&pane))
 }
 
 /// chela#309: the model-visible input. `deny_unknown_fields` (S9) turns any
@@ -1060,14 +1134,20 @@ fn run_agent_send(
     let input: AgentSendInput =
         serde_json::from_value(input_value.clone()).map_err(|e| e.to_string())?;
     // S14: empty target/message are errors, not deliveries to an empty string.
-    let target = input.target.trim();
+    // chela#316: the target is NOT trimmed: check_target refuses whitespace anywhere,
+    // a whitespace-only target included; only "" gets the empty message.
+    let target = input.target.as_str();
     if target.is_empty() {
         return Err("target must not be empty".to_string());
     }
+    // chela#316 rule 1: no tmux address syntax, refused before any tmux command.
+    agents::check_target(target)?;
     if input.message.trim().is_empty() {
         return Err("message must not be empty".to_string());
     }
     let message = agents::truncate_chars(&input.message, agents::AGENT_SEND_MAX_CHARS);
+    // chela#1307 B: one line, so no part of it can reach a REPL as its own command line.
+    let message = agents::one_line(&message);
 
     let agent_id = std::env::var("CHELA_AGENT_ID").unwrap_or_else(|_| "chela".to_string());
 
@@ -1079,11 +1159,11 @@ fn run_agent_send(
     // "tmux unavailable" tells the model to check the server; "not found"
     // tells it the id is wrong. Collapsing them sends it debugging the wrong
     // one (review: environmental failure reported as agent-not-found).
-    if agents::tmux_list_sessions().is_none() {
-        return Err(
-            "tmux unavailable — no tmux server is running (or tmux is not installed); agent discovery needs it"
-                .to_string(),
-        );
+    // chela#1216: the io kind (or exit status) is kept, as ping_reply keeps it.
+    if let Err(why) = agents::tmux_list_sessions_why() {
+        return Err(format!(
+            "tmux unavailable ({why}) — no tmux server is running (or tmux is not installed); agent discovery needs it"
+        ));
     }
 
     // S2/S13: exact live-session resolution only.
@@ -1093,10 +1173,24 @@ fn run_agent_send(
         ));
     };
 
-    // S10: self-send refused. Both routes: by session (send to own pane) and
-    // by id (send to own agent id, which resolution would map back to self).
-    let self_sess = agents::self_session();
-    if Some(&session) == self_sess.as_ref() || target == agent_id || session == agent_id {
+    // chela#316: a YAML `tmux_session` with address syntax is refused the same way.
+    agents::check_target(&session)?;
+
+    // S10 / chela#1307 A: self-send refused by agent id, by session, or by pane id (the
+    // last works without `$TMUX`). A subagent child may reach its parent (D2 rule 2).
+    // The pane is resolved ONCE (`%N`): the pane checked here is the pane delivered to.
+    let Some(pane) = agents::pane_id(&format!("={session}:")) else {
+        return render(
+            &serde_json::json!({
+                "delivered": false,
+                "session": session,
+                "error": "cannot resolve target pane",
+            }),
+            max_chars,
+        );
+    };
+    let self_ids = agents::SelfIds::current(&agent_id);
+    if self_ids.owns(target, &session, Some(&pane)) {
         return render(
             &serde_json::json!({
                 "delivered": false,
@@ -1106,11 +1200,12 @@ fn run_agent_send(
         );
     }
 
-    // S7: has-session re-check immediately before delivery — the resolution
-    // above raced against a dying session, this is the last gate.
+    // S7: has-session re-check before delivery — the resolution above raced against a
+    // dying session. (Delivery goes to the pane id `%N` resolved above, which tmux
+    // refuses once that pane is gone.)
     let live = agents::tmux_command()
         .and_then(|mut c| {
-            c.args(["has-session", "-t", &session])
+            c.args(["has-session", "-t", &format!("={session}")])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
@@ -1128,17 +1223,6 @@ fn run_agent_send(
         );
     }
 
-    let Some(pane) = agents::pane_target(&session) else {
-        return render(
-            &serde_json::json!({
-                "delivered": false,
-                "session": session,
-                "error": "cannot resolve target pane",
-            }),
-            max_chars,
-        );
-    };
-
     // S5: reply dir under the agent's own scope. HOME is required — guessing a
     // fallback root for a reply path is worse than refusing the send.
     let reply_uuid = agents::send_uuid();
@@ -1146,12 +1230,20 @@ fn run_agent_send(
         std::env::var("HOME").map_err(|_| "HOME not set — cannot create reply dir".to_string())?;
     let reply_dir = format!("{home}/.task-state/ping-reply/{agent_id}/{reply_uuid}");
     let reply_root = format!("{home}/.task-state");
-    std::fs::create_dir_all(&reply_dir)
-        .map_err(|e| format!("create reply dir under {reply_root}: {e}"))?;
+    // chela#316 R2: best effort; a sweep failure never blocks the send.
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    make_reply_dir(
+        std::path::Path::new(&format!("{home}/.task-state/ping-reply/{agent_id}")),
+        std::path::Path::new(&reply_dir),
+        now_secs,
+    )
+    .map_err(|e| format!("create reply dir under {reply_root}: {e}"))?;
 
     // S4: prefix set by the tool. The model cannot forge the sender identity
     // because it is not an input field.
-    let self_label = self_sess.unwrap_or_else(|| agent_id.clone());
+    let self_label = self_ids.session.unwrap_or_else(|| agent_id.clone());
     let prefixed =
         format!("[Ping from {agent_id} | tmux:{self_label} | reply:{reply_dir}] {message}");
 
@@ -1173,6 +1265,23 @@ fn run_agent_send(
         }
     }
 
+    // The Enter is a SEPARATE keystroke after a delay (a buffered newline is literal text
+    // to a bracketed-paste TUI). A failure here is reported as pasted-not-submitted, and the
+    // reply dir stays: the text is in the pane, so a resend would paste it twice.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    if let Err(why) = enter_failure(send_enter(&pane)) {
+        return render(
+            &serde_json::json!({
+                "delivered": false,
+                "pasted": true,
+                "session": session,
+                "reply_dir": reply_dir,
+                "error": pasted_not_submitted(&why),
+            }),
+            max_chars,
+        );
+    }
+
     // S8: codex swallows a single Enter — send a second after a delay. Best
     // effort: the first Enter already landed, and a failure here has no
     // retry semantic worth failing the whole delivery over. A probe FAILURE
@@ -1180,17 +1289,10 @@ fn run_agent_send(
     // may be sitting unsubmitted in a codex pane, so say so instead of
     // reporting an unqualified success (review: silent skip on probe failure).
     let mut platform_note = String::new();
-    match agents::pane_command(&session) {
+    match agents::pane_current_command(&pane) {
         Some(cmd) if cmd.contains("codex") => {
             std::thread::sleep(std::time::Duration::from_millis(500));
-            if let Ok(mut c) = agents::tmux_command() {
-                let _ = c
-                    .args(["send-keys", "-t", &pane, "Enter"])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
-            platform_note = " (codex double-enter sent)".to_string();
+            platform_note = codex_note(send_enter(&pane));
         }
         Some(_) => {}
         None => {
@@ -5151,14 +5253,15 @@ impl Drop for TestEnvVar {
 /// chela#638: a private tmux server for one test, so tmux tests never touch an
 /// ambient or default socket (absent on cloud VMs; a matching ambient session
 /// would receive the test's input). `TMUX_TMPDIR` points at a fresh dir, `TMUX`
-/// and `TMUX_PANE` are unset, and a keep-alive session holds the server up for
-/// the test's life; Drop kills the server, waits (bounded) for its pid to exit,
-/// and restores all three variables. Hold `test_env_lock` across its whole life —
-/// the product code reaches tmux through the process environment.
+/// and `TMUX_PANE` (and `CHELA_PARENT_CALL_ID`) are unset, and a keep-alive
+/// session holds the server up for the test's life; Drop kills the server, waits
+/// (bounded) for its pid to exit, and restores all four variables. Hold
+/// `test_env_lock` across its whole life — the product code reaches tmux through
+/// the process environment.
 pub(crate) struct PrivateTmux {
     dir: std::path::PathBuf,
     pid: Option<u32>,
-    saved: [(&'static str, Option<std::ffi::OsString>); 3],
+    saved: [(&'static str, Option<std::ffi::OsString>); 4],
 }
 
 #[cfg(test)]
@@ -5201,10 +5304,14 @@ impl PrivateTmux {
         let dir = std::env::temp_dir().join(format!("ctmux-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("private TMUX_TMPDIR");
-        let saved = ["TMUX_TMPDIR", "TMUX", "TMUX_PANE"].map(|k| (k, std::env::var_os(k)));
+        // CHELA_PARENT_CALL_ID too: a test run from a subagent shell must not read as
+        // a child, which skips the own-session and own-pane refusals (D2 rule 2).
+        let saved = ["TMUX_TMPDIR", "TMUX", "TMUX_PANE", "CHELA_PARENT_CALL_ID"]
+            .map(|k| (k, std::env::var_os(k)));
         std::env::set_var("TMUX_TMPDIR", &dir);
         std::env::remove_var("TMUX");
         std::env::remove_var("TMUX_PANE");
+        std::env::remove_var("CHELA_PARENT_CALL_ID");
         Self {
             dir,
             pid: None,
@@ -8856,9 +8963,10 @@ mod tests {
             )
             .expect("self-send refusal is an outcome, not an Err")
             .text;
-            assert!(
-                outcome.contains("self-send refused"),
-                "session-route self-send must be refused: {outcome}"
+            assert_eq!(
+                parsed(&outcome),
+                json!({"delivered": false, "error": "self-send refused"}),
+                "session-route self-send must be refused"
             );
         }
 
@@ -8946,6 +9054,587 @@ mod tests {
             assert!(
                 outcome.contains("codex double-enter sent"),
                 "codex pane send must report the double-enter: {outcome}"
+            );
+        }
+
+        // ---- B53: chela#316 / #1307 / #1216 ----
+
+        fn scratch_home(label: &str) -> EnvRestoreGuard {
+            let scratch = temp_dir(label);
+            std::fs::create_dir_all(&scratch).expect("scratch HOME");
+            EnvRestoreGuard::new("HOME", scratch)
+        }
+
+        fn parsed(text: &str) -> serde_json::Value {
+            serde_json::from_str(text).unwrap_or_else(|e| panic!("json {e}: {text}"))
+        }
+
+        fn capture(session: &str) -> String {
+            let out = std::process::Command::new("tmux")
+                .args(["capture-pane", "-J", "-p", "-S", "-50", "-t"])
+                .arg(format!("={session}:"))
+                .output()
+                .expect("capture-pane");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+
+        /// chela#316 rule 1: address syntax is refused before any tmux command, with the
+        /// fixed error; a YAML `tmux_session` with address syntax is refused the same way.
+        #[test]
+        fn agent_send_refuses_address_syntax_before_tmux() {
+            let _lock = super::super::test_env_lock();
+            let no_server = super::super::PrivateTmux::no_server();
+            let launches = || super::super::agents::TMUX_LAUNCHES.with(std::cell::Cell::get);
+            let before = launches();
+            let error = run_agent_send(
+                &json!({"target": "h:s", "message": "m"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect_err("address syntax is an error");
+            assert_eq!(
+                error,
+                format!(
+                    "target 'h:s' refused — {}",
+                    super::super::agents::TARGET_SYNTAX_REFUSED
+                )
+            );
+            assert_eq!(launches(), before, "no tmux command ran");
+            drop(no_server);
+
+            let Some(_tmux) = private_tmux("yaml address syntax") else {
+                return;
+            };
+            let session = format!("{}@h", unique_send_session());
+            assert!(
+                create_send_session(&session),
+                "session on the private server"
+            );
+            let dir = temp_dir("yaml-at");
+            std::fs::create_dir_all(&dir).expect("agents dir");
+            std::fs::write(
+                dir.join("at.yaml"),
+                format!("id: at-agent\ntmux_session: {session}\n"),
+            )
+            .expect("yaml");
+            let error = run_agent_send(
+                &json!({"target": "at-agent", "message": "m"}),
+                chela_context::NO_TRUNCATION,
+                Some(&dir),
+            )
+            .expect_err("a YAML session with address syntax is an error");
+            assert_eq!(
+                error,
+                format!(
+                    "target '{session}' refused — {}",
+                    super::super::agents::TARGET_SYNTAX_REFUSED
+                )
+            );
+        }
+
+        /// chela#1307 A: `$TMUX` unset, `$TMUX_PANE` names the target's pane: refused.
+        #[test]
+        fn agent_send_self_pane_route_is_refused_without_tmux_env() {
+            let _lock = super::super::test_env_lock();
+            let Some(_tmux) = private_tmux("self-pane test") else {
+                return;
+            };
+            let name = unique_send_session();
+            assert!(create_send_session(&name), "session on the private server");
+            let pane = super::super::agents::pane_id(&format!("={name}:")).expect("pane id");
+            let _home = scratch_home("self-pane-home");
+            let _pane = super::super::TestEnvVar::set("TMUX_PANE", &pane);
+            let _id = super::super::TestEnvVar::set("CHELA_AGENT_ID", "pane-sender");
+            assert!(std::env::var_os("TMUX").is_none(), "no $TMUX");
+            let outcome = run_agent_send(
+                &json!({"target": name, "message": "self via pane"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect("refusal is an outcome")
+            .text;
+            assert_eq!(
+                parsed(&outcome),
+                json!({"delivered": false, "error": "self-send refused"})
+            );
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            assert!(!capture(&name).contains("[Ping from"), "nothing pasted");
+        }
+
+        /// D2 rule 2: a subagent child may reach the parent session it inherited.
+        #[test]
+        fn agent_send_child_reaches_parent_session() {
+            let _lock = super::super::test_env_lock();
+            let Some(tmux) = private_tmux("child-to-parent test") else {
+                return;
+            };
+            let name = unique_send_session();
+            assert!(create_send_session(&name), "session on the private server");
+            tmux.enter(&name);
+            let _home = scratch_home("child-home");
+            let _parent = super::super::TestEnvVar::set("CHELA_PARENT_CALL_ID", "toolu_1");
+            let _id = super::super::TestEnvVar::set("CHELA_AGENT_ID", "child-1");
+            let outcome = run_agent_send(
+                &json!({"target": name, "message": "to parent"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect("child send runs")
+            .text;
+            let v = parsed(&outcome);
+            assert_eq!(v["delivered"], true, "{outcome}");
+            assert_eq!(v["session"], name.as_str());
+        }
+
+        /// chela#1307 B + INJECT-NEVER-RELEASES: a smuggled CR never becomes its own line.
+        #[test]
+        fn agent_send_flattens_a_smuggled_second_line() {
+            let _lock = super::super::test_env_lock();
+            let Some(_tmux) = private_tmux("flatten test") else {
+                return;
+            };
+            let name = unique_send_session();
+            let ok = std::process::Command::new("tmux")
+                .args([
+                    "new-session",
+                    "-d",
+                    "-s",
+                    &name,
+                    "-x",
+                    "250",
+                    "-y",
+                    "30",
+                    "cat",
+                ])
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(ok, "cat session on the private server");
+            let _home = scratch_home("flatten-home");
+            let _id = super::super::TestEnvVar::set("CHELA_AGENT_ID", "flat-sender");
+            let outcome = run_agent_send(
+                &json!({"target": name, "message": "x\r/proactive resume"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect("send runs")
+            .text;
+            let v = parsed(&outcome);
+            assert_eq!(v["delivered"], true, "{outcome}");
+            let reply_dir = v["reply_dir"].as_str().expect("reply_dir").to_string();
+            let want =
+                format!("[Ping from flat-sender | tmux:flat-sender | reply:{reply_dir}] x /proactive resume");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut text = capture(&name);
+            while !text.lines().any(|l| l.trim_end() == want)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                text = capture(&name);
+            }
+            assert!(text.lines().any(|l| l.trim_end() == want), "{text}");
+            assert_eq!(
+                text.lines()
+                    .filter(|l| l.trim() == "/proactive resume")
+                    .count(),
+                0,
+                "{text}"
+            );
+        }
+
+        /// chela#1307 A for `ping_reply`: the inject into the own pane is refused; the
+        /// durable reply file is still written.
+        #[test]
+        fn ping_reply_into_own_pane_is_refused() {
+            let _lock = super::super::test_env_lock();
+            let Some(tmux) = private_tmux("ping_reply own pane") else {
+                return;
+            };
+            let name = unique_send_session();
+            assert!(create_send_session(&name), "session on the private server");
+            tmux.enter(&name);
+            let trusted = temp_dir("own-pane");
+            std::fs::create_dir_all(&trusted).expect("trusted root");
+            let workspace = temp_dir("own-pane-ws");
+            std::fs::create_dir_all(&workspace).expect("workspace");
+            let previous = std::env::current_dir().expect("cwd");
+            std::env::set_current_dir(&workspace).expect("enter workspace");
+            let _id = super::super::TestEnvVar::set("CHELA_AGENT_ID", "own-pane-agent");
+            let ctx =
+                super::super::file_ops::ConfinementContext::with_trusted(vec![trusted.clone()])
+                    .expect("ctx with trusted");
+            let ping = ping_ctx(&trusted.to_string_lossy(), Some(&name));
+            let outcome = run_ping_reply(
+                &json!({"message": "x\n/proactive resume"}),
+                ToolOutputBudgets::default().for_tool("ping_reply"),
+                Some(&ctx),
+                Some(&ping),
+            );
+            std::env::set_current_dir(previous).expect("restore cwd");
+            let v = parsed(&outcome.expect("ping_reply runs").text);
+            assert_eq!(v["tmux"], "refused: own pane — file reply only");
+            assert_eq!(v["status"], "replied");
+            let written = std::fs::read_to_string(trusted.join("reply.md")).expect("reply.md");
+            assert_eq!(
+                written, "[Reply from own-pane-agent | re: psak] x\n/proactive resume",
+                "the file keeps the original text"
+            );
+        }
+
+        /// chela#1307 B for `ping_reply`: the pane gets one line; the file keeps the text.
+        #[test]
+        fn ping_reply_injects_one_line() {
+            let _lock = super::super::test_env_lock();
+            let Some(_tmux) = private_tmux("ping_reply one line") else {
+                return;
+            };
+            let name = unique_send_session();
+            let ok = std::process::Command::new("tmux")
+                .args([
+                    "new-session",
+                    "-d",
+                    "-s",
+                    &name,
+                    "-x",
+                    "200",
+                    "-y",
+                    "30",
+                    "cat",
+                ])
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(ok, "cat session on the private server");
+            let trusted = temp_dir("one-line");
+            std::fs::create_dir_all(&trusted).expect("trusted root");
+            let workspace = temp_dir("one-line-ws");
+            std::fs::create_dir_all(&workspace).expect("workspace");
+            let previous = std::env::current_dir().expect("cwd");
+            std::env::set_current_dir(&workspace).expect("enter workspace");
+            let _id = super::super::TestEnvVar::set("CHELA_AGENT_ID", "flat-replier");
+            let ctx =
+                super::super::file_ops::ConfinementContext::with_trusted(vec![trusted.clone()])
+                    .expect("ctx with trusted");
+            let ping = ping_ctx(&trusted.to_string_lossy(), Some(&name));
+            let outcome = run_ping_reply(
+                &json!({"message": "x\n/proactive resume"}),
+                ToolOutputBudgets::default().for_tool("ping_reply"),
+                Some(&ctx),
+                Some(&ping),
+            );
+            std::env::set_current_dir(previous).expect("restore cwd");
+            let v = parsed(&outcome.expect("ping_reply runs").text);
+            assert_eq!(v["tmux"], format!("injected into {name}"));
+            let want = "[Reply from flat-replier | re: psak] x /proactive resume";
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut text = capture(&name);
+            while !text.lines().any(|l| l.trim_end() == want)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                text = capture(&name);
+            }
+            assert!(text.lines().any(|l| l.trim_end() == want), "{text}");
+            assert_eq!(
+                text.lines()
+                    .filter(|l| l.trim() == "/proactive resume")
+                    .count(),
+                0,
+                "{text}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(trusted.join("reply.md")).expect("reply.md"),
+                "[Reply from flat-replier | re: psak] x\n/proactive resume"
+            );
+        }
+
+        /// Round 1 review: the `ping_reply` target comes from the other agent's prefix; it
+        /// is held to the same bare-session rule as `agent_send`, before any tmux call.
+        #[test]
+        fn ping_reply_refuses_a_target_with_address_syntax() {
+            let _lock = super::super::test_env_lock();
+            let no_server = super::super::PrivateTmux::no_server();
+            let launches = || super::super::agents::TMUX_LAUNCHES.with(std::cell::Cell::get);
+            let before = launches();
+            for t in ["h:s", "s:0.1", "=s", "-Lsock", "a b", "s.1"] {
+                assert_eq!(
+                    super::super::inject_into_tmux(t, "x"),
+                    format!(
+                        "refused: tmux target '{}' is not a bare session name — file reply only",
+                        t.escape_debug()
+                    )
+                );
+            }
+            assert_eq!(launches(), before, "no tmux command ran");
+            drop(no_server);
+        }
+
+        /// chela#316 (tester round 3): the ping header's `tmux:` value keeps a tab
+        /// (only the format's space padding is trimmed), so the inject refuses it with
+        /// no tmux call; a normal `tmux: receiver` header still parses to `receiver`.
+        #[test]
+        fn ping_header_tab_in_tmux_field_is_refused() {
+            let _lock = super::super::test_env_lock();
+            let no_server = super::super::PrivateTmux::no_server();
+            let launches = || super::super::agents::TMUX_LAUNCHES.with(std::cell::Cell::get);
+            let before = launches();
+            let ping = chela_kernel::parse_ping_prefix(
+                "[Ping from receiver | tmux: receiver\t | reply:/tmp/r] hi",
+            )
+            .expect("ping parses");
+            assert_eq!(ping.tmux_target.as_deref(), Some("receiver\t"));
+            assert_eq!(
+                super::super::inject_into_tmux(ping.tmux_target.as_deref().unwrap_or(""), "x"),
+                "refused: tmux target 'receiver\\t' is not a bare session name — file reply only"
+            );
+            assert_eq!(launches(), before, "no tmux command ran");
+            let normal = chela_kernel::parse_ping_prefix(
+                "[Ping from receiver | tmux: receiver | reply:/tmp/r] hi",
+            )
+            .expect("ping parses");
+            assert_eq!(normal.tmux_target.as_deref(), Some("receiver"));
+            assert_eq!(normal.reply_path, "/tmp/r");
+            drop(no_server);
+        }
+
+        /// A pane that turned on bracketed paste (chela-tui does) gets every injection as
+        /// ONE paste, never as keystrokes that could answer an approval card.
+        #[test]
+        fn injections_arrive_as_a_bracketed_paste() {
+            let _lock = super::super::test_env_lock();
+            let Some(_tmux) = private_tmux("bracketed paste") else {
+                return;
+            };
+            let name = unique_send_session();
+            let ok = std::process::Command::new("tmux")
+                .args(["new-session", "-d", "-s", &name, "-x", "250", "-y", "30"])
+                .arg("printf '\\033[?2004h'; echo READY; exec cat -v")
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(ok, "bracketed-paste session on the private server");
+            // READY prints after the mode switch, so once it shows tmux has parsed it.
+            let ready = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !capture(&name).contains("READY") && std::time::Instant::now() < ready {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(capture(&name).contains("READY"), "pane never got ready");
+            let _home = scratch_home("bracketed-home");
+            let _id = super::super::TestEnvVar::set("CHELA_AGENT_ID", "bp-sender");
+            let outcome = run_agent_send(
+                &json!({"target": name, "message": "hi"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect("send runs")
+            .text;
+            assert_eq!(parsed(&outcome)["delivered"], true, "{outcome}");
+            assert_eq!(
+                super::super::inject_into_tmux(&name, "[Reply from bp | re: x] yo"),
+                format!("injected into {name}")
+            );
+            let want = [
+                "^[[200~[Ping from bp-sender",
+                "^[[200~[Reply from bp | re: x] yo^[[201~",
+            ];
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut text = capture(&name);
+            while !want.iter().all(|w| text.contains(w)) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                text = capture(&name);
+            }
+            for w in want {
+                assert!(text.contains(w), "{w}: {text}");
+            }
+        }
+
+        /// chela#316 R3: the `execute` dispatch arms reach `run_agent_send` /
+        /// `run_agent_list` with the executor's agents dir, and agent_send is not cached.
+        #[test]
+        fn agent_send_dispatch_arm_resolves_via_agents_dir_and_bypasses_cache() {
+            let _lock = super::super::test_env_lock();
+            let Some(_tmux) = private_tmux("dispatch arm test") else {
+                return;
+            };
+            let name = unique_send_session();
+            assert!(create_send_session(&name), "session on the private server");
+            let dir = temp_dir("dispatch-agents");
+            std::fs::create_dir_all(&dir).expect("agents dir");
+            std::fs::write(
+                dir.join("dispatch.yaml"),
+                format!("id: dispatch-agent\ntmux_session: {name}\n"),
+            )
+            .expect("yaml");
+            let home = scratch_home("dispatch-home");
+            let _id = super::super::TestEnvVar::set("CHELA_AGENT_ID", "dispatch-sender");
+            // chela#316 R2 wiring: a stale reply dir in the sender's scope is swept by a send.
+            let scope = home.scratch.join(".task-state/ping-reply/dispatch-sender");
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_secs();
+            let stale = scope.join(format!("{}-a-1", now - 90_000));
+            std::fs::create_dir_all(&stale).expect("stale reply dir");
+            let input = r#"{"target":"dispatch-agent","message":"one"}"#;
+            let mut ex = ChelaToolExecutor::new().with_agents_dir(dir.clone());
+            let v1 = parsed(&ex.execute("agent_send", input).expect("first send"));
+            let v2 = parsed(&ex.execute("agent_send", input).expect("second send"));
+            for v in [&v1, &v2] {
+                assert_eq!(v["delivered"], true, "{v}");
+                assert_eq!(v["session"], name.as_str());
+            }
+            assert_ne!(
+                v1["reply_dir"], v2["reply_dir"],
+                "a cache would repeat the first"
+            );
+            assert!(!stale.exists(), "the send swept the stale reply dir");
+            let list = parsed(&ex.execute("agent_list", "{}").expect("agent_list"));
+            let row = list["agents"]
+                .as_array()
+                .expect("agents array")
+                .iter()
+                .find(|a| a["session"] == name.as_str())
+                .expect("session listed");
+            assert_eq!(row["id"], "dispatch-agent");
+            let error = ChelaToolExecutor::new()
+                .execute("agent_send", input)
+                .expect_err("no agents dir: the id does not resolve");
+            assert_eq!(
+                error.to_string(),
+                "agent 'dispatch-agent' not found — no exact live tmux session match"
+            );
+        }
+
+        /// chela#316 (tester round 1): the address-syntax check runs on the RAW
+        /// target, so whitespace anywhere is refused, before any tmux command.
+        #[test]
+        fn agent_send_checks_the_raw_target() {
+            let _lock = super::super::test_env_lock();
+            let _no_server = super::super::PrivateTmux::no_server();
+            let launches = || super::super::agents::TMUX_LAUNCHES.with(std::cell::Cell::get);
+            let before = launches();
+            for (target, shown) in [
+                (" receiver\t", " receiver\\t"),
+                ("receiver ", "receiver "),
+                (" \t", " \\t"),
+            ] {
+                let error = run_agent_send(
+                    &json!({"target": target, "message": "m"}),
+                    chela_context::NO_TRUNCATION,
+                    None,
+                )
+                .expect_err("whitespace is refused");
+                assert_eq!(
+                    error,
+                    format!(
+                        "target '{shown}' refused — {}",
+                        super::super::agents::TARGET_SYNTAX_REFUSED
+                    )
+                );
+            }
+            // A truly empty target keeps its own message (tester round 2).
+            let error = run_agent_send(
+                &json!({"target": "", "message": "m"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect_err("empty is refused");
+            assert_eq!(error, "target must not be empty");
+            assert_eq!(launches(), before, "no tmux command ran");
+        }
+
+        /// chela#316 (tester round 1): the cap holds AFTER this send's dir exists:
+        /// 256 eligible dirs plus the new one leave 256, the oldest gone, the new kept.
+        #[test]
+        fn reply_cap_holds_after_the_new_dir() {
+            let scope = temp_dir("reply-cap-new");
+            let _ = std::fs::remove_dir_all(&scope);
+            let now = 10_000_000;
+            for i in 0..256 {
+                std::fs::create_dir_all(scope.join(format!("{}-ab-1", now - 7_200 + i)))
+                    .expect("old dir");
+            }
+            let new = scope.join(format!("{now}-cd-1"));
+            super::super::make_reply_dir(&scope, &new, now).expect("make");
+            let count = std::fs::read_dir(&scope).expect("scope").count();
+            assert_eq!(count, 256);
+            assert!(
+                !scope.join(format!("{}-ab-1", now - 7_200)).exists(),
+                "the oldest dir must be swept"
+            );
+            assert!(new.is_dir(), "the new dir must be kept");
+            let _ = std::fs::remove_dir_all(&scope);
+        }
+
+        /// chela#1216 (tester round 1): with tmux absent from PATH, agent_send keeps
+        /// the io kind, as ping_reply does.
+        #[test]
+        fn agent_send_tmux_unavailable_keeps_the_io_kind() {
+            let _lock = super::super::test_env_lock();
+            let _no_server = super::super::PrivateTmux::no_server();
+            let empty = temp_dir("no-tmux-path");
+            std::fs::create_dir_all(&empty).expect("empty PATH dir");
+            let _path = super::super::TestEnvVar::set("PATH", empty.to_str().expect("utf8"));
+            let error = run_agent_send(
+                &json!({"target": "receiver", "message": "m"}),
+                chela_context::NO_TRUNCATION,
+                None,
+            )
+            .expect_err("no tmux");
+            assert_eq!(
+                error,
+                "tmux unavailable (NotFound) — no tmux server is running (or tmux is not installed); agent discovery needs it"
+            );
+        }
+
+        /// chela#1216: the Enter status is reported as it went.
+        #[cfg(unix)]
+        #[test]
+        fn enter_outcome_reports_paste_and_enter_failure() {
+            use std::os::unix::process::ExitStatusExt as _;
+            let status = std::process::ExitStatus::from_raw;
+            let outcome = super::super::enter_outcome;
+            assert_eq!(outcome("s:0.0", Ok(status(0))), "injected into s:0.0");
+            assert_eq!(
+                outcome("s:0.0", Ok(status(256))),
+                "pasted into s:0.0, Enter failed (exit status: 1) — the text waits unsubmitted in the pane; do not resend"
+            );
+            assert_eq!(
+                outcome("s:0.0", Err(std::io::ErrorKind::NotFound.into())),
+                "pasted into s:0.0, Enter failed (NotFound) — the text waits unsubmitted in the pane; do not resend"
+            );
+        }
+
+        /// chela#1216 (Q5): the codex second Enter is checked with the same helper.
+        #[cfg(unix)]
+        #[test]
+        fn codex_note_reports_the_second_enter() {
+            use std::os::unix::process::ExitStatusExt as _;
+            let status = std::process::ExitStatus::from_raw;
+            let note = super::super::codex_note;
+            assert_eq!(note(Ok(status(0))), " (codex double-enter sent)");
+            assert_eq!(
+                note(Ok(status(256))),
+                " (codex double-enter failed: exit status: 1)"
+            );
+            assert_eq!(
+                note(Err(std::io::ErrorKind::Unsupported.into())),
+                " (codex double-enter failed: Unsupported)"
+            );
+        }
+
+        /// Review round 2: a failed Enter after a good paste says so and asks for no resend.
+        #[test]
+        fn pasted_not_submitted_says_do_not_resend() {
+            assert_eq!(
+                super::super::pasted_not_submitted("exit status: 1"),
+                "pasted, Enter failed (exit status: 1) — the text waits unsubmitted in the pane; do not resend"
+            );
+        }
+
+        /// chela#1216: `tmux unavailable` keeps the io kind.
+        #[test]
+        fn unavailable_keeps_the_io_kind() {
+            assert_eq!(
+                super::super::unavailable(&std::io::Error::from(std::io::ErrorKind::NotFound)),
+                "tmux unavailable (NotFound) — file reply only"
             );
         }
 

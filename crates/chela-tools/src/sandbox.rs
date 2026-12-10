@@ -247,11 +247,11 @@ remount_recursive_ro() {
 ///
 /// **Not `/dev/tty`.** An early version of this list included it, on the reasoning that it
 /// was "as needed" per the issue's own wording — but `/dev/tty` is not a fixed device, it is
-/// whatever the OPENING PROCESS's controlling terminal is, and this launcher never calls
-/// `setsid`: `Command::process_group(0)` (`bash.rs`) only detaches the process GROUP for
-/// signal delivery, not the SESSION, so the confined child inherits the harness's real
-/// controlling terminal if it has one. Binding the host's `/dev/tty` node into the sandbox
-/// would let the child open it and write escape sequences to the operator's terminal — the
+/// whatever the OPENING PROCESS's controlling terminal is. Since chela#1307 the `bash` and
+/// `monitor_start` launchers call `setsid` (`bash::detach_session`), so the confined child
+/// has no controlling terminal at all. The node stays out as defence in depth: a launcher
+/// that skipped `setsid` would hand the child the harness's real terminal, and binding
+/// the host's `/dev/tty` node would let it write escape sequences to that terminal — the
 /// exact `/dev/pts` class round 4 closed, one node over, and chela doesn't need it: the
 /// `bash` tool talks to its child over pipes, never a pty.
 const MINIMAL_DEV_HELPER: &str = r#"build_minimal_dev() {

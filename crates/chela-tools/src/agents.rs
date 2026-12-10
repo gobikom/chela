@@ -175,14 +175,15 @@ pub fn self_session() -> Option<String> {
 /// chela#309: the tmux target spec for a session's ACTIVE pane. `paste-buffer`
 /// and `send-keys` need a pane target; a bare session name would hit the
 /// session's CURRENT window, which can change between commands — this locks
-/// the delivery to the pane that was addressed at resolution time.
+/// the delivery to the pane that was addressed at resolution time. chela#316: the session
+/// is addressed as `=<session>:` so tmux cannot prefix- or fnmatch-widen it.
 pub fn pane_target(session: &str) -> Option<String> {
     let out = tmux_command()
         .ok()?
         .args([
             "display-message",
             "-t",
-            session,
+            &format!("={session}:"),
             "-p",
             "#{session_name}:#{window_index}.#{pane_index}",
         ])
@@ -200,30 +201,34 @@ pub fn pane_target(session: &str) -> Option<String> {
 }
 
 /// chela#309: the binary running in a session's active pane (lowercased), or
-/// `None` — the caller decides whether that is fatal. Also the codex
-/// double-Enter trigger: `codex` swallows a single Enter, so delivery sends a
-/// second one after a short delay when this returns a `codex` binary.
+/// `None` — the caller decides whether that is fatal. Delivery's codex
+/// double-Enter probe uses `pane_current_command` on the resolved `%N` instead.
 pub fn pane_command(session: &str) -> Option<String> {
     tmux_pane_command(session)
 }
 
 pub(crate) fn tmux_list_sessions() -> Option<Vec<String>> {
+    tmux_list_sessions_why().ok()
+}
+
+/// The live session names, or why not: the io kind (`NotFound` = no tmux binary)
+/// or tmux's exit status (no server).
+pub(crate) fn tmux_list_sessions_why() -> Result<Vec<String>, String> {
+    let kind = |e: std::io::Error| format!("{:?}", e.kind());
     let out = tmux_command()
-        .ok()?
+        .map_err(kind)?
         .args(["list-sessions", "-F", "#{session_name}"])
         .output()
-        .ok()?;
+        .map_err(kind)?;
     if !out.status.success() {
-        return None;
+        return Err(out.status.to_string());
     }
-    Some(
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect(),
-    )
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
 }
 
 #[cfg(test)]
@@ -238,12 +243,18 @@ fn tmux_has_session(name: &str) -> bool {
 }
 
 pub(crate) fn tmux_pane_command(session: &str) -> Option<String> {
+    pane_current_command(&format!("={session}:"))
+}
+
+/// The binary running in the pane a tmux target addresses (a `%N` pane id or `=s:`),
+/// lowercased, or `None`.
+pub(crate) fn pane_current_command(tmux_target: &str) -> Option<String> {
     let out = tmux_command()
         .ok()?
         .args([
             "display-message",
             "-t",
-            session,
+            tmux_target,
             "-p",
             "#{pane_current_command}",
         ])
@@ -262,8 +273,15 @@ pub(crate) fn tmux_pane_command(session: &str) -> Option<String> {
 /// the dangerous direction.
 pub(crate) fn tmux_is_idle(session: &str) -> bool {
     let Ok(out) = tmux_command().and_then(|mut c| {
-        c.args(["capture-pane", "-t", session, "-p", "-S", "-1"])
-            .output()
+        c.args([
+            "capture-pane",
+            "-t",
+            &format!("={session}:"),
+            "-p",
+            "-S",
+            "-1",
+        ])
+        .output()
     }) else {
         return false;
     };
@@ -315,7 +333,146 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> std::borrow::Cow<'
     std::borrow::Cow::Owned(text.chars().take(max_chars).collect())
 }
 
-/// chela#309: named-buffer tmux delivery, checked at every step.
+/// chela#316: the fixed reason an `agent_send` target with tmux address syntax is refused.
+pub(crate) const TARGET_SYNTAX_REFUSED: &str =
+    "agent_send reaches only tmux sessions on this machine's tmux server, by bare session name or agent id";
+
+/// chela#316: refuse tmux address syntax before any tmux call: `host:sess`, `sess:0.1`,
+/// `=exact`, `-L`/`-S` option smuggling, `user@host`, paths, whitespace, control chars.
+/// `.` stays allowed (agent ids may hold it; tmux session names cannot).
+pub(crate) fn check_target(target: &str) -> Result<(), String> {
+    // `$N` / `%N` would name a session or pane by id, even after an `=` prefix.
+    let bad = target.starts_with(['-', '='])
+        || target.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, ':' | '@' | '/' | '\\' | '$' | '%')
+        });
+    if bad {
+        // escape_debug: a control char in the error cannot reach a terminal.
+        Err(format!(
+            "target '{}' refused — {TARGET_SYNTAX_REFUSED}",
+            target.escape_debug()
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// chela#1307: every control character becomes a space, so an injected text is exactly
+/// one line and a smuggled `\r/proactive resume` can never arrive as its own line.
+pub(crate) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().any(char::is_control) {
+        let flat = text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        std::borrow::Cow::Owned(flat)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// chela#1307: who "self" is for `agent_send` and the `ping_reply` inject: from the
+/// process env (`CHELA_AGENT_ID` at the call sites, `TMUX_PANE`, `CHELA_PARENT_CALL_ID`)
+/// or a tmux query keyed on `$TMUX`, never from the model.
+pub(crate) struct SelfIds {
+    pub(crate) agent_id: String,
+    pub(crate) session: Option<String>,
+    pub(crate) pane: Option<String>,
+    /// A subagent child (`CHELA_PARENT_CALL_ID` set): the session and pane it inherited
+    /// are its parent's, which it may reach (D2 rule 2).
+    pub(crate) child: bool,
+}
+
+impl SelfIds {
+    pub(crate) fn current(agent_id: &str) -> Self {
+        let non_empty = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
+        Self {
+            agent_id: agent_id.to_string(),
+            session: self_session(),
+            pane: non_empty("TMUX_PANE"),
+            child: non_empty("CHELA_PARENT_CALL_ID").is_some(),
+        }
+    }
+
+    /// Whether `target` (as given), its resolved `session` or its active `pane` id is
+    /// this process's own.
+    pub(crate) fn owns(&self, target: &str, session: &str, pane: Option<&str>) -> bool {
+        target == self.agent_id
+            || session == self.agent_id
+            || (!self.child
+                && (self.session.as_deref() == Some(session)
+                    || (pane.is_some() && pane == self.pane.as_deref())))
+    }
+}
+
+/// chela#1307: the `#{pane_id}` (`%N`) of the pane a tmux target addresses, or `None`.
+pub(crate) fn pane_id(tmux_target: &str) -> Option<String> {
+    let out = tmux_command()
+        .ok()?
+        .args(["display-message", "-t", tmux_target, "-p", "#{pane_id}"])
+        .output()
+        .ok()?;
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !id.is_empty()).then_some(id)
+}
+
+/// chela#316: reply dirs older than this are removed on the next send. `await_reply` has
+/// no upper timeout, so a reply still pending after 24 h loses its dir.
+pub(crate) const REPLY_MAX_AGE_SECS: u64 = 86_400;
+/// chela#316: at most this many reply dirs are kept per agent scope ...
+pub(crate) const REPLY_KEEP: usize = 256;
+/// ... except that a dir younger than this is never removed to meet the cap.
+pub(crate) const REPLY_MIN_AGE_SECS: u64 = 3_600;
+
+/// chela#316: removes stale reply dirs under ONE agent's scope
+/// (`~/.task-state/ping-reply/<agent>`) and returns how many were removed. Only real
+/// directories named like [`send_uuid`] are candidates; files, symlinks and other names
+/// are never touched. Age comes from the name, not the mtime. Pass 1 removes dirs older
+/// than [`REPLY_MAX_AGE_SECS`]; pass 2 removes the oldest above [`REPLY_KEEP`] while they
+/// are at least [`REPLY_MIN_AGE_SECS`] old. Best effort: a failed removal is skipped.
+pub(crate) fn sweep_reply_dirs(scope: &Path, now_secs: u64) -> usize {
+    let Ok(entries) = std::fs::read_dir(scope) else {
+        return 0;
+    };
+    let mut dirs: Vec<(u64, std::ffi::OsString)> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| Some((reply_dir_secs(e.file_name().to_str()?)?, e.file_name())))
+        .collect();
+    let age = |secs: u64| now_secs.saturating_sub(secs);
+    let mut removed = 0;
+    let mut remove = |name: &std::ffi::OsString| {
+        removed += usize::from(std::fs::remove_dir_all(scope.join(name)).is_ok());
+    };
+    dirs.retain(|(secs, name)| {
+        let old = age(*secs) > REPLY_MAX_AGE_SECS;
+        if old {
+            remove(name);
+        }
+        !old
+    });
+    dirs.sort();
+    let excess = dirs.len().saturating_sub(REPLY_KEEP);
+    for (secs, name) in dirs.iter().take(excess) {
+        if age(*secs) < REPLY_MIN_AGE_SECS {
+            break;
+        }
+        remove(name);
+    }
+    removed
+}
+
+/// The `<secs>` of a [`send_uuid`]-shaped name (`<secs>-<hex>-<pid>`), else `None`.
+fn reply_dir_secs(name: &str) -> Option<u64> {
+    let mut parts = name.splitn(3, '-');
+    let (secs, hex, pid) = (parts.next()?, parts.next()?, parts.next()?);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let hex_ok = !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    (digits(secs) && hex_ok && digits(pid)).then(|| secs.parse().ok())?
+}
+
+/// chela#309: named-buffer tmux delivery (load + bracketed paste), checked at every step.
+/// The Enter is the caller's, so a failed Enter after a good paste is reported as such.
 ///
 /// The sequence mirrors `inject_into_tmux` (chela#302) with the R2 hardening:
 /// a NAMED per-send buffer (`chela-send-{uuid}` + `paste-buffer -d`) instead
@@ -362,7 +519,7 @@ pub(crate) fn tmux_deliver_named(target: &str, text: &str, uuid: &str) -> Result
 
     let paste = tmux_command()
         .map_err(|_| TMUX_REFUSED.to_string())?
-        .args(["paste-buffer", "-d", "-b", &buf, "-t", target])
+        .args(["paste-buffer", "-p", "-d", "-b", &buf, "-t", target])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -382,21 +539,6 @@ pub(crate) fn tmux_deliver_named(target: &str, text: &str, uuid: &str) -> Result
         ));
     }
 
-    // Separate Enter after a delay, per the skill's race findings: a buffered
-    // newline is literal text to a bracketed-paste TUI, not a submit.
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let enter = tmux_command()
-        .map_err(|_| TMUX_REFUSED.to_string())?
-        .args(["send-keys", "-t", target, "Enter"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|_| format!("tmux send-keys failed to run (target {target})"))?;
-    if !enter.success() {
-        return Err(format!(
-            "tmux send-keys Enter failed (target {target}) — session may have disappeared"
-        ));
-    }
     Ok(())
 }
 
@@ -690,6 +832,223 @@ mod tests {
 
         let missing = load_agent_yamls(&dir.join("does-not-exist"));
         assert!(missing.is_empty(), "missing dir is not an error");
+    }
+
+    /// chela#316 rule 1: tmux address syntax is refused with the fixed error.
+    #[test]
+    fn check_target_refuses_address_syntax() {
+        for t in [
+            "h:s", "s:0.1", "=s", "-Lsock", "a b", "a/b", "u@h", "a\u{7}b", "a\\b", "a\tb", "$1",
+            "%3", "x$y",
+        ] {
+            assert_eq!(
+                check_target(t),
+                Err(format!(
+                    "target '{}' refused — {TARGET_SYNTAX_REFUSED}",
+                    t.escape_debug()
+                )),
+                "{t:?}"
+            );
+        }
+        assert_eq!(
+            check_target("a\u{7}b").unwrap_err(),
+            format!("target 'a\\u{{7}}b' refused — {TARGET_SYNTAX_REFUSED}")
+        );
+        for t in ["dev-claude", "gg.v2", "chela_1"] {
+            assert_eq!(check_target(t), Ok(()), "{t}");
+        }
+    }
+
+    /// chela#1307 A + D2 rule 2: the self predicate, row by row.
+    #[test]
+    fn self_ids_owns_table() {
+        let parent = SelfIds {
+            agent_id: "me".into(),
+            session: Some("mine".into()),
+            pane: Some("%3".into()),
+            child: false,
+        };
+        let child = SelfIds {
+            child: true,
+            ..SelfIds {
+                agent_id: "kid".into(),
+                session: Some("mine".into()),
+                pane: Some("%3".into()),
+                child: false,
+            }
+        };
+        let no_pane = SelfIds {
+            agent_id: "me".into(),
+            session: None,
+            pane: None,
+            child: false,
+        };
+        let rows: [(&SelfIds, &str, &str, Option<&str>, bool); 9] = [
+            (&parent, "me", "other", None, true),
+            (&parent, "mine", "mine", None, true),
+            (&parent, "other", "other", Some("%3"), true),
+            (&parent, "other", "other", Some("%4"), false),
+            (&parent, "other", "other", None, false),
+            (&child, "mine", "mine", None, false),
+            (&child, "other", "other", Some("%3"), false),
+            (&child, "kid", "other", None, true),
+            (&no_pane, "other", "other", Some(""), false),
+        ];
+        for (i, (ids, target, session, pane, want)) in rows.into_iter().enumerate() {
+            assert_eq!(ids.owns(target, session, pane), want, "row {}", i + 1);
+        }
+    }
+
+    /// chela#1307 B: one line out, whatever control characters go in.
+    #[test]
+    fn one_line_flattens_every_control_char() {
+        assert_eq!(
+            one_line("a\r/proactive resume\n\x1b[201~b"),
+            "a /proactive resume  [201~b"
+        );
+        assert_eq!(one_line("x\u{0}y\u{7f}z\u{85}w"), "x y z w");
+        assert!(matches!(
+            one_line("plain ไทย"),
+            std::borrow::Cow::Borrowed("plain ไทย")
+        ));
+    }
+
+    fn reply_names(scope: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(scope)
+            .expect("scope")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// chela#316 R2: age pass, cap pass, and nothing foreign touched.
+    #[test]
+    fn sweep_reply_dirs_removes_old_and_caps() {
+        let scope = temp_dir("sweep");
+        let outside = temp_dir("sweep-outside");
+        let now: u64 = 2_000_000_000;
+        std::fs::create_dir(scope.join(format!("{}-a-1", now - 90_000))).expect("old");
+        for i in 0..300u64 {
+            std::fs::create_dir(scope.join(format!("{}-b-1", now - 7_200 - i))).expect("mid");
+        }
+        for i in 0..5u64 {
+            std::fs::create_dir(scope.join(format!("{}-c{i}-1", now - 10))).expect("fresh");
+        }
+        std::fs::write(scope.join("notes.txt"), "keep").expect("file");
+        std::fs::create_dir(scope.join("junk")).expect("junk");
+        std::fs::write(scope.join(format!("{}-f-1", now - 90_000)), "file").expect("file");
+        std::fs::create_dir(outside.join("inner")).expect("target");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, scope.join("9-a-1")).expect("symlink");
+
+        assert_eq!(sweep_reply_dirs(&scope, now), 1 + 49);
+
+        let names = reply_names(&scope);
+        assert!(
+            !names.contains(&format!("{}-a-1", now - 90_000)),
+            "old gone"
+        );
+        for i in 0..5u64 {
+            assert!(
+                names.contains(&format!("{}-c{i}-1", now - 10)),
+                "fresh kept"
+            );
+        }
+        // The 49 oldest of the 300 went (ages 7200+251 .. 7200+299).
+        assert!(names.contains(&format!("{}-b-1", now - 7_200 - 250)));
+        assert!(!names.contains(&format!("{}-b-1", now - 7_200 - 251)));
+        for keep in ["notes.txt", "junk", "9-a-1"] {
+            assert!(names.contains(&keep.to_string()), "{keep}");
+        }
+        assert!(names.contains(&format!("{}-f-1", now - 90_000)), "a file");
+        assert!(outside.join("inner").is_dir(), "symlink target untouched");
+        let matching = names
+            .iter()
+            .filter(|n| scope.join(n).is_dir() && n.ends_with("-1") && n.contains('-'))
+            .filter(|n| !n.starts_with("9-"))
+            .count();
+        assert_eq!(matching, REPLY_KEEP);
+        // A second sweep finds nothing to do; a missing scope is not an error.
+        assert_eq!(sweep_reply_dirs(&scope, now), 0);
+        assert_eq!(sweep_reply_dirs(&scope.join("missing"), now), 0);
+    }
+
+    /// The sweep's name grammar is the one `send_uuid` produces, so a format change there
+    /// cannot silently stop the sweep.
+    #[test]
+    fn reply_dir_secs_parses_send_uuid() {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let secs = reply_dir_secs(&send_uuid()).expect("send_uuid is sweepable");
+        assert!(secs == before || secs == before + 1, "{secs} vs {before}");
+    }
+
+    /// An empty `TMUX_PANE` / `CHELA_PARENT_CALL_ID` reads as unset.
+    #[test]
+    fn self_ids_current_treats_empty_env_as_unset() {
+        let _lock = crate::test_env_lock();
+        let _no_server = crate::PrivateTmux::no_server();
+        let _pane = crate::TestEnvVar::set("TMUX_PANE", "");
+        let _parent = crate::TestEnvVar::set("CHELA_PARENT_CALL_ID", "");
+        let ids = SelfIds::current("x");
+        assert_eq!(
+            (ids.agent_id.as_str(), ids.session, ids.pane, ids.child),
+            ("x", None, None, false)
+        );
+        let _pane = crate::TestEnvVar::set("TMUX_PANE", "%7");
+        let _parent = crate::TestEnvVar::set("CHELA_PARENT_CALL_ID", "toolu_1");
+        let ids = SelfIds::current("x");
+        assert_eq!((ids.pane.as_deref(), ids.child), (Some("%7"), true));
+    }
+
+    /// chela#316 R2: the cap never removes a dir younger than REPLY_MIN_AGE_SECS, and a
+    /// name from the future (clock behind) reads as age 0.
+    #[test]
+    fn sweep_reply_dirs_keeps_young_dirs_over_the_cap() {
+        let scope = temp_dir("sweep-young");
+        let now: u64 = 2_000_000_000;
+        for i in 0..300u64 {
+            std::fs::create_dir(scope.join(format!("{}-{i:x}-7", now - 60))).expect("dir");
+        }
+        std::fs::create_dir(scope.join(format!("{}-a-7", now + 500))).expect("future");
+        assert_eq!(sweep_reply_dirs(&scope, now), 0);
+        assert_eq!(reply_names(&scope).len(), 301);
+        // Malformed names are never candidates, however old they look.
+        for bad in ["1-a-", "1--1", "-a-1", "1-g-1", "1-a-1-2", "x-a-1", "1-a-x"] {
+            std::fs::create_dir(scope.join(bad)).expect("bad");
+        }
+        assert_eq!(sweep_reply_dirs(&scope, now), 0);
+        assert_eq!(reply_names(&scope).len(), 308);
+    }
+
+    /// Backstop for chela#1307 C (the spawn tests in bash.rs prove the behaviour): both
+    /// model-controlled spawns detach their session, and none keeps `process_group(0)`,
+    /// which would make the child a group leader and `setsid` fail with EPERM.
+    #[test]
+    fn model_children_detach_their_session() {
+        for (name, src, call) in [
+            (
+                "bash.rs",
+                include_str!("bash.rs"),
+                "pre_exec(detach_session)",
+            ),
+            (
+                "monitor.rs",
+                include_str!("monitor.rs"),
+                "command.pre_exec(crate::bash::detach_session)",
+            ),
+        ] {
+            let prod = src
+                .split("\n#[cfg(test)]\nmod tests {")
+                .next()
+                .unwrap_or(src);
+            assert_eq!(prod.matches("process_group(0)").count(), 0, "{name}");
+            assert_eq!(prod.matches(call).count(), 1, "{name}");
+        }
     }
 
     // ---- tmux-integration tests (skipped without a server) ----

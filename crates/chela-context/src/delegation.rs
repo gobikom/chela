@@ -62,17 +62,17 @@ const DELEGATION_PREFIXES: [&str; 4] = [
 
 /// Extract a `key:value` field from a `|`-separated header body.
 ///
-/// `body` is the raw text between a bracketed prefix's markers. Returns the
-/// trimmed value of the first matching non-empty field. Public so
+/// `body` is the raw text between a bracketed prefix's markers. Returns the first
+/// non-empty match, ' '-trimmed only (a tab stays for check_target, chela#316). Public so
 /// `chela_kernel::parse_ping_prefix` uses the same extraction rather than its
 /// own copy (R3 layering fix: one helper, two parsers, no drift).
 #[must_use]
 pub fn extract_prefix_field(body: &str, key: &str) -> Option<String> {
     let prefix = format!("{key}:");
     for field in body.split('|') {
-        let field = field.trim();
+        let field = field.trim_matches(' ');
         if let Some(value) = field.strip_prefix(&prefix) {
-            let value = value.trim();
+            let value = value.trim_matches(' ');
             if !value.is_empty() {
                 return Some(value.to_string());
             }
@@ -280,6 +280,16 @@ INSTRUCTIONS:
         assert_eq!(extract_prefix_field(body, "caller"), None);
         // Empty value → None, not Some("").
         assert_eq!(extract_prefix_field("a | tmux:  | b", "tmux"), None);
+        // chela#316 (tester round 3): only the format's ASCII-space padding is trimmed;
+        // a tab or control char stays in the value for check_target to refuse.
+        assert_eq!(
+            extract_prefix_field("a | tmux: receiver\t | b", "tmux").as_deref(),
+            Some("receiver\t")
+        );
+        assert_eq!(
+            extract_prefix_field("a |  tmux:  receiver  | b", "tmux").as_deref(),
+            Some("receiver")
+        );
     }
 
     #[test]

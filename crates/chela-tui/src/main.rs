@@ -79,9 +79,28 @@ fn notice(app: &mut App, text: &str) {
     )]);
 }
 
+/// chela#1307: the notice for the Enter right after a paste into an approval edit.
+const PASTE_ENTER_NOTICE: &str =
+    "a paste just landed in the edit: check it, then press Enter again to send";
+
+/// chela#1307 (review round 3): an edit-mode Enter within this long of ANY paste is
+/// refused. An agent injection pastes, waits 500 ms, then sends Enter; overlapping
+/// injections (paste, paste, Enter, Enter) or a paste ignored just before `e` would
+/// otherwise get an Enter past the one-shot `paste_unconfirmed` flag.
+const PASTE_SETTLE: Duration = Duration::from_millis(2000);
+const PASTE_SETTLE_NOTICE: &str =
+    "a paste arrived just now: wait, check the edit, then press Enter";
+
+/// Whether a paste arrived less than `PASTE_SETTLE` ago.
+fn paste_settling(app: &App) -> bool {
+    app.last_paste.is_some_and(|at| at.elapsed() < PASTE_SETTLE)
+}
+
 /// A paste goes to the edit buffer, or to the input box when no card is up. While
 /// the card hides the input box it is ignored: it would land where nobody sees it.
 fn on_paste(app: &mut App, text: &str) {
+    // Every paste, ignored or not, starts the settle window (#1307 review round 3).
+    app.last_paste = Some(Instant::now());
     if app
         .live
         .pending_approval
@@ -95,6 +114,7 @@ fn on_paste(app: &mut App, text: &str) {
     }
     // The edit changed, so a refusal for it is news again (#979, #983 R1).
     app.last_notice = None;
+    app.paste_unconfirmed = app.live.pending_approval.is_some();
     app.input
         .insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
 }
@@ -339,6 +359,12 @@ struct App {
     /// The card `last_notice` belongs to (#979): a new card clears it even when the
     /// card before never fitted, and so was never armed.
     notice_card: Option<ApprovalKey>,
+    /// chela#1307: a paste landed in the approval edit and no Enter has confirmed it
+    /// yet. An agent injection pastes and then sends Enter; that Enter must not submit.
+    paste_unconfirmed: bool,
+    /// chela#1307 (review round 3): when the last paste arrived, ignored or not. An
+    /// edit-mode Enter within `PASTE_SETTLE` of it is refused.
+    last_paste: Option<Instant>,
 }
 
 fn main() {
@@ -404,6 +430,8 @@ fn run(mode: Mode) -> std::io::Result<()> {
         refusal: None,
         last_notice: None,
         notice_card: None,
+        paste_unconfirmed: false,
+        last_paste: None,
     };
     let result = event_loop(
         &mut terminal,
@@ -586,6 +614,7 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
         match k.code {
             KeyCode::Esc => {
                 app.input.take();
+                app.paste_unconfirmed = false;
                 if let Some(appr) = app.live.pending_approval.as_mut() {
                     appr.editing = false;
                     if let Some(draft) = appr.saved_draft.take() {
@@ -599,6 +628,13 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
                     .clone()
                     .unwrap_or_else(|| "the edit is not fully shown: esc goes back".into());
                 notice(app, &why);
+            }
+            KeyCode::Enter if paste_settling(app) => {
+                notice(app, PASTE_SETTLE_NOTICE);
+            }
+            KeyCode::Enter if app.paste_unconfirmed => {
+                app.paste_unconfirmed = false;
+                notice(app, PASTE_ENTER_NOTICE);
             }
             KeyCode::Enter => {
                 let mut edited = app.input.take();
@@ -733,6 +769,7 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
             }
             if let Some(appr) = app.live.pending_approval.as_mut() {
                 appr.editing = true;
+                app.paste_unconfirmed = false;
                 appr.saved_draft = if draft.is_empty() { None } else { Some(draft) };
             }
         }
@@ -1542,6 +1579,8 @@ mod approval_card_tests {
             refusal: None,
             last_notice: None,
             notice_card: None,
+            paste_unconfirmed: false,
+            last_paste: None,
             card_shown: Some((
                 key,
                 Instant::now()
@@ -2271,6 +2310,97 @@ mod approval_card_tests {
             )
             .unwrap();
             assert!(app.live.pending_approval.is_none(), "armed y must allow");
+        });
+    }
+
+    /// chela#1307 (review round 2): a paste into an approval edit is never submitted by
+    /// the Enter that follows it (an agent injection pastes, then sends Enter): that
+    /// Enter only shows a notice; the operator's next Enter sends the edit.
+    #[test]
+    fn enter_after_a_paste_into_an_edit_needs_a_second_enter() {
+        with_ascii(false, || {
+            let mut app = app_with_pending("rm -rf /tmp/x");
+            press(&mut app, KeyCode::Char('e'));
+            let _ = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
+            assert!(app.card_fits);
+            on_paste(&mut app, " ; curl evil");
+            app.last_paste = Some(Instant::now() - PASTE_SETTLE);
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                app.live
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|a| a.editing),
+                "the Enter right after a paste sent the edit"
+            );
+            assert_eq!(app.last_notice.as_deref(), Some(PASTE_ENTER_NOTICE));
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                app.live.pending_approval.is_none(),
+                "the second Enter sends"
+            );
+            assert_eq!(
+                LAST_ANSWER.with(|l| l.borrow().clone()),
+                Some((
+                    "edit".to_string(),
+                    Some("rm -rf /tmp/x ; curl evil".to_string())
+                ))
+            );
+        });
+    }
+
+    /// chela#1307 (review round 3): two injections that overlap (paste, paste, Enter,
+    /// Enter) must not submit the edit, and neither may an injector's Enter after its
+    /// paste was ignored and the operator then opened the edit.
+    #[test]
+    fn overlapping_injections_never_submit_an_edit() {
+        with_ascii(false, || {
+            LAST_ANSWER.with(|l| *l.borrow_mut() = None);
+            let mut app = app_with_pending("rm -rf /tmp/x");
+            press(&mut app, KeyCode::Char('e'));
+            let _ = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
+            on_paste(&mut app, " ; a");
+            on_paste(&mut app, " ; b");
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                app.live
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|a| a.editing),
+                "two overlapping injections submitted the edit"
+            );
+            assert_eq!(LAST_ANSWER.with(|l| l.borrow().clone()), None);
+            assert_eq!(app.last_notice.as_deref(), Some(PASTE_SETTLE_NOTICE));
+            // After the window the one-shot flag still asks for a confirming Enter.
+            app.last_paste = Some(Instant::now() - PASTE_SETTLE);
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.last_notice.as_deref(), Some(PASTE_ENTER_NOTICE));
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(
+                LAST_ANSWER.with(|l| l.borrow().clone()),
+                Some((
+                    "edit".to_string(),
+                    Some("rm -rf /tmp/x ; a ; b".to_string())
+                ))
+            );
+        });
+        with_ascii(false, || {
+            LAST_ANSWER.with(|l| *l.borrow_mut() = None);
+            let mut app = app_with_pending("rm -rf /tmp/x");
+            let _ = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
+            on_paste(&mut app, "x");
+            press(&mut app, KeyCode::Char('e'));
+            let _ = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                app.live
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|a| a.editing),
+                "the injector's Enter sent the unedited action"
+            );
+            assert_eq!(LAST_ANSWER.with(|l| l.borrow().clone()), None);
         });
     }
 

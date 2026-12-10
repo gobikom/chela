@@ -779,8 +779,12 @@ impl MonitorSupervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // chela#1307: own session and group (pgid == pid), no controlling terminal.
         #[cfg(unix)]
-        command.process_group(0);
+        // SAFETY: `detach_session` makes one async-signal-safe call.
+        unsafe {
+            command.pre_exec(crate::bash::detach_session);
+        }
 
         #[cfg(test)]
         MONITOR_SPAWNS.with(|n| n.set(n.get() + 1));
