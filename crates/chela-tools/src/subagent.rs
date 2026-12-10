@@ -843,7 +843,7 @@ impl SubagentContext {
     /// A start that panicked may have spent what nobody saw: an unknown cost.
     fn cost_lost(&self) {
         if let Some(budget) = &self.budget {
-            budget.add_cost(None, None);
+            budget.add_cost_from(None, None, "a subagent panicked");
         }
     }
 
@@ -1427,19 +1427,32 @@ impl SubagentContext {
         *spent = cost;
         // chela#999 PR-2: every end after a start reports its cost once, here. No result, no
         // cost object, or a partial one is an unknown cost (fail closed under a cap).
+        // chela#1059 L3: a child that did not exit by itself may have left a forged report: its
+        // figure still counts (spend never goes down) and the cost is also unknown.
+        let exited_itself = matches!(&outcome, Wait::Exited(exit) if exit.code().is_some());
         let finish = |status: &'static str| {
             if let Some(budget) = &self.budget {
                 match result.as_ref().and_then(|r| r.cost.as_ref()) {
                     Some(c) => {
-                        budget
-                            .add_cost(c.usd, Some(c.input_tokens.saturating_add(c.output_tokens)));
-                        if c.usage_missing_calls > 0 {
-                            budget.add_cost(None, None);
+                        let tokens = c.input_tokens.saturating_add(c.output_tokens);
+                        let cause = if c.usage_missing_calls > 0 {
+                            "a child call reported no usage"
                         } else if c.unpriced_calls > 0 {
-                            budget.add_cost(None, Some(0));
+                            "a child call had no price"
+                        } else {
+                            "a child cost report had no USD figure"
+                        };
+                        budget.add_cost_from(c.usd, Some(tokens), cause);
+                        if c.usage_missing_calls > 0 {
+                            budget.add_cost_from(None, None, cause);
+                        } else if c.unpriced_calls > 0 {
+                            budget.add_cost_from(None, Some(0), cause);
                         }
                     }
-                    None => budget.add_cost(None, None),
+                    None => budget.add_cost_from(None, None, "a child left no cost report"),
+                }
+                if !exited_itself {
+                    budget.add_cost_from(None, None, "a child was stopped before it exited");
                 }
             }
             end(status, cost, child_log.clone());
@@ -4036,7 +4049,7 @@ mod tests {
         assert_eq!(stop.kind(), "child_credit_status_unknown");
         assert_eq!(
             budget.cost_closed().as_deref(),
-            Some("cost unknown with a max_usd cap set")
+            Some("cost unknown (a subagent panicked) with a max_usd cap set")
         );
     }
 
@@ -5153,18 +5166,32 @@ mod tests {
             max_usd: Some(100.0),
             ..Limits::default()
         };
-        for (tag, script) in [
+        for (tag, script, cause) in [
             (
                 "t7-unpriced",
                 writes("x").replace(r#"{"usd":0.5}"#, r#"{"usd":0.5,"unpriced_calls":1}"#),
+                "a child call had no price",
             ),
-            ("t7-killed", "exit 3".to_string()),
+            (
+                "t7-no-usage",
+                writes("x").replace(r#"{"usd":0.5}"#, r#"{"usd":0.5,"usage_missing_calls":1}"#),
+                "a child call reported no usage",
+            ),
+            (
+                "t7-killed",
+                "exit 3".to_string(),
+                "a child left no cost report",
+            ),
         ] {
             let f = Fixture::new(tag, &script);
             let (ctx, budget, _) = budgeted(&f, capped.clone());
             let _ = ctx.run_blocking("a", CALL);
             let reason = budget.exhausted().expect("closed");
-            assert!(reason.contains("cost unknown"), "{tag}: {reason}");
+            assert_eq!(
+                reason,
+                format!("cost unknown ({cause}) with a max_usd cap set"),
+                "{tag}"
+            );
             let error = ctx
                 .run_blocking("b", CALL)
                 .expect_err("refused")
@@ -5180,6 +5207,194 @@ mod tests {
             .expect_err("child fails")
             .to_string();
         assert!(!again.contains("proactive_budget_exhausted"), "{again}");
+    }
+
+    /// chela#1059 L3: a child that did not exit by itself (killed by a signal, or stopped by
+    /// the runner) may have left a forged cost: it is added and also marked unknown.
+    #[test]
+    fn a_killed_childs_cost_is_unknown() {
+        let capped = Limits {
+            max_usd: Some(100.0),
+            ..Limits::default()
+        };
+        let zero = writes("x").replace(r#"{"usd":0.5}"#, r#"{"usd":0.0}"#);
+        let f = Fixture::new("l3-killed", &format!("{zero}\nkill -9 $$"));
+        let (ctx, budget, _) = budgeted(&f, capped.clone());
+        let _ = ctx.run_blocking("a", CALL);
+        assert_eq!(
+            budget.exhausted().as_deref(),
+            Some("cost unknown (a child was stopped before it exited) with a max_usd cap set")
+        );
+        // Positive control: the same report from a child that exits 0 is trusted.
+        let f = Fixture::new("l3-exit0", &zero);
+        let (ctx, budget, _) = budgeted(&f, capped);
+        ctx.run_blocking("a", CALL).expect("ok");
+        assert_eq!(budget.exhausted(), None);
+        assert_eq!(budget.spent().usd, 0.0);
+    }
+
+    /// chela#1059 L3/L9: a child the runner stopped for a stall: its cost is unknown too.
+    #[test]
+    fn a_stalled_childs_cost_is_unknown() {
+        let f = Fixture::new("l3-stalled", &format!("{}\nsleep 30", writes("x")));
+        let budget = Arc::new(ProactiveBudget::new(Limits {
+            max_usd: Some(100.0),
+            ..Limits::default()
+        }));
+        let mut ctx = f.ctx();
+        ctx.stall = Duration::from_secs(1);
+        ctx.budget = Some(Arc::clone(&budget));
+        let error = ctx
+            .run_blocking("a", CALL)
+            .expect_err("stalled")
+            .to_string();
+        assert!(error.contains("stalled"), "{error}");
+        assert_eq!(
+            budget.exhausted().as_deref(),
+            Some("cost unknown (a child was stopped before it exited) with a max_usd cap set")
+        );
+        assert_eq!(budget.spent().usd, 0.5, "the reported figure still counts");
+    }
+
+    /// chela#1059 L5: a child whose calls were all unpriced reports `usd: null`; the close
+    /// reason still names that, not the generic report.
+    #[test]
+    fn an_unpriced_childs_null_usd_names_the_cause() {
+        let capped = Limits {
+            max_usd: Some(100.0),
+            ..Limits::default()
+        };
+        for (tag, cost, cause) in [
+            (
+                "l5-null-unpriced",
+                r#"{"usd":null,"unpriced_calls":1}"#,
+                "a child call had no price",
+            ),
+            (
+                "l5-null-nousage",
+                r#"{"usd":null,"usage_missing_calls":1}"#,
+                "a child call reported no usage",
+            ),
+            (
+                "l5-null-bare",
+                r#"{"usd":null}"#,
+                "a child cost report had no USD figure",
+            ),
+        ] {
+            let f = Fixture::new(tag, &writes("x").replace(r#"{"usd":0.5}"#, cost));
+            let (ctx, budget, _) = budgeted(&f, capped.clone());
+            let _ = ctx.run_blocking("a", CALL);
+            assert_eq!(
+                budget.exhausted(),
+                Some(format!("cost unknown ({cause}) with a max_usd cap set")),
+                "{tag}"
+            );
+        }
+    }
+
+    /// chela#1059 L3: every way the runner stops a child (cancel, hard STOP, caller cap) leaves
+    /// its reported cost counted and also unknown, like a kill or a stall.
+    #[test]
+    fn a_child_stopped_by_cancel_halt_or_cap_has_an_unknown_cost() {
+        let reason =
+            Some("cost unknown (a child was stopped before it exited) with a max_usd cap set");
+        let script = format!("{}\nsleep 30", writes("x"));
+        let capped = || {
+            Arc::new(ProactiveBudget::new(Limits {
+                max_usd: Some(100.0),
+                ..Limits::default()
+            }))
+        };
+        // Cancelled.
+        let f = Fixture::new("l3-cancel", &script);
+        let budget = capped();
+        let mut ctx = f.ctx();
+        ctx.budget = Some(Arc::clone(&budget));
+        let token = CancellationToken::new();
+        ctx.cancel = Some(token.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            token.cancel();
+        });
+        assert_eq!(
+            ctx.run_blocking("c", CALL).expect_err("cancel").to_string(),
+            "interrupted"
+        );
+        assert_eq!(
+            (budget.exhausted().as_deref(), budget.spent().usd),
+            (reason, 0.5)
+        );
+        // Halted (hard STOP).
+        let f = Fixture::new("l3-halt", &script);
+        let budget = capped();
+        let mut ctx = f.ctx();
+        ctx.budget = Some(Arc::clone(&budget));
+        let background = Arc::clone(&ctx.background);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            background.set_halted(true);
+        });
+        let error = ctx.run_blocking("h", CALL).expect_err("halt").to_string();
+        assert!(error.starts_with("proactive_hard_stop:"), "{error}");
+        assert_eq!(
+            (budget.exhausted().as_deref(), budget.spent().usd),
+            (reason, 0.5)
+        );
+        // Caller cap.
+        let f = Fixture::new("l3-cap", &script);
+        let budget = capped();
+        let mut ctx = f.ctx();
+        ctx.budget = Some(Arc::clone(&budget));
+        ctx.stall = Duration::from_secs(30);
+        ctx.caller_timeout_floor = Duration::from_secs(2);
+        let input = r#"{"subagent_type":"rev","description":"d","prompt":"p","timeout_secs":1}"#;
+        let error = ctx.run_blocking("t", input).expect_err("cap").to_string();
+        assert_eq!(error, "timed out after 2s (caller cap)");
+        assert_eq!(
+            (budget.exhausted().as_deref(), budget.spent().usd),
+            (reason, 0.5)
+        );
+    }
+
+    /// chela#1059 L9: a child call with no usage block closes a token cap.
+    #[test]
+    fn usage_missing_child_closes_a_token_cap() {
+        let script =
+            writes("x").replace(r#"{"usd":0.5}"#, r#"{"usd":0.5,"usage_missing_calls":1}"#);
+        let f = Fixture::new("l9-usage", &script);
+        let (ctx, budget, _) = budgeted(
+            &f,
+            Limits {
+                max_tokens: Some(1000),
+                ..Limits::default()
+            },
+        );
+        ctx.run_blocking("a", CALL).expect("ok");
+        assert_eq!(
+            budget.exhausted().as_deref(),
+            Some("cost unknown (a child call reported no usage) with a max_tokens cap set")
+        );
+    }
+
+    /// chela#1059 L9: an unpriced child call leaves a token-only cap open (its tokens are known).
+    #[test]
+    fn unpriced_child_keeps_a_token_only_cap_open() {
+        let script = writes("x").replace(
+            r#"{"usd":0.5}"#,
+            r#"{"usd":0.5,"input_tokens":3,"output_tokens":4,"unpriced_calls":1}"#,
+        );
+        let f = Fixture::new("l9-unpriced", &script);
+        let (ctx, budget, _) = budgeted(
+            &f,
+            Limits {
+                max_tokens: Some(1000),
+                ..Limits::default()
+            },
+        );
+        ctx.run_blocking("a", CALL).expect("ok");
+        assert_eq!(budget.exhausted(), None);
+        assert_eq!(budget.spent().tokens, 7);
+        assert!(budget.spent().usd_unknown);
     }
 
     /// T-MONO (runner part): a failed start, a PR-0 refusal, a hard STOP and a budget

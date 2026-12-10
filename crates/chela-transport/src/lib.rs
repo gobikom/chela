@@ -330,6 +330,8 @@ pub enum Event {
     /// chela#651 P1c 3b: something the client should know to explain a later
     /// outcome. `identity_record_failed`: what Edit/Write wrote to `path` could
     /// not be recorded (`errno`), so a user `read_file` of it will be refused.
+    /// chela#1074: `session_store_unavailable`: the session store at `path` could not be
+    /// opened, so the run is not persisted. `errno` is 0 when the failure is not an OS error.
     SessionNote {
         kind: String,
         path: String,
@@ -555,8 +557,8 @@ pub enum Event {
     },
     /// chela#999 PR-3: `--proactive-raise-limits` widened a stored budget on resume.
     BudgetRaised {
-        from: String,
-        to: String,
+        from: BudgetLimits,
+        to: BudgetLimits,
     },
     /// Emitted after turn completion, before runtime.reset() in interactive mode (chela#280).
     TaskEnd {
@@ -572,6 +574,18 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         usage: Option<UsageTotals>,
     },
+}
+
+/// chela#1074: the limits of a proactive budget on the wire; an absent cap is omitted.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct BudgetLimits {
+    pub max_wakes: u32,
+    pub max_spawns: u32,
+    pub max_forks: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
 }
 
 /// chela#758: summed `provider_usage` counts for one turn, task or process.
@@ -3636,15 +3650,26 @@ mod tests {
     }
 
     #[test]
-    fn budget_raised_serializes_from_and_to() {
+    fn budget_raised_serializes_limit_objects() {
+        let from = crate::BudgetLimits {
+            max_wakes: 2,
+            max_spawns: 20,
+            max_forks: 20,
+            max_usd: None,
+            max_tokens: None,
+        };
         let raised = Event::BudgetRaised {
-            from: "wakes 2".to_string(),
-            to: "wakes 9".to_string(),
+            from,
+            to: crate::BudgetLimits {
+                max_wakes: 9,
+                max_usd: Some(1.5),
+                ..from
+            },
         };
         let line = |e: &Event| serde_json::to_string(e).expect("json");
         assert_eq!(
             line(&raised),
-            r#"{"type":"budget_raised","from":"wakes 2","to":"wakes 9"}"#
+            r#"{"type":"budget_raised","from":{"max_wakes":2,"max_spawns":20,"max_forks":20},"to":{"max_wakes":9,"max_spawns":20,"max_forks":20,"max_usd":1.5}}"#
         );
         assert_eq!(raised.type_name(), "budget_raised");
     }

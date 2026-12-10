@@ -151,7 +151,9 @@ sent to the model, or `/goal <text>`). With `--proactive`, the `goal_status` too
 report `continue`, `done` or `blocked` (see `PROJECT.md`). The goal is stored in the session database, is shown to the model on every
 request outside the compactable history, and survives compaction, `--resume`, `--continue`
 and `--continue <id>` (copied into the new session). It outlives tasks and does not replace
-`set_task_goal`. It is capped at 2,000 characters (longer input is rejected, never truncated).
+`set_task_goal`. It is capped at 2,000 characters (longer input is rejected, never truncated),
+and control characters other than newline and tab, and invisible format characters (bidi,
+zero-width including the emoji joiner, soft hyphen, tag characters, line separators), are rejected.
 `/goal` is a REPL command only (not `-p`); the goal tools are not available on the
 agent-bridge path yet, where `/goal` still works and the goal still reaches the model.
 If the stored goal cannot be read when a session is resumed, chela refuses to run turns in that
@@ -284,7 +286,9 @@ the whole host — a host-wide cap is tracked separately (chela#911).
 ## Worker result (`--result`)
 
 When given `--result <path>`, a one-shot run writes a `WorkerResult` JSON file
-(schema 1) atomically at exit — on success, error, and startup-failure paths.
+(schema 1) atomically at exit — on success, error, and startup-failure paths, and when
+`--continue <id> --result` refuses to continue (`exit_reason` is the stream `error` code:
+`session-select-failed`, `head-check-failed` or `goal-load-failed`).
 A parent process reads `$?` first, then the file:
 
 ```bash

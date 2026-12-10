@@ -2522,7 +2522,7 @@ impl UsageLedger {
         if let Some(budget) = &state.budget {
             // One report per provider call; a call with no usage has an unknown cost.
             match usage {
-                None => budget.add_cost(None, None),
+                None => budget.add_cost_from(None, None, "a model call reported no usage"),
                 Some(u) => {
                     let used = u64::from(u.input_tokens) + u64::from(u.output_tokens);
                     let cost = if flat {
@@ -2530,7 +2530,7 @@ impl UsageLedger {
                     } else {
                         model.and_then(|m| call_cost_usd(*u, m, state.table.as_deref()))
                     };
-                    budget.add_cost(cost, Some(used));
+                    budget.add_cost_from(cost, Some(used), "a model call had no price");
                 }
             }
         }
@@ -4294,6 +4294,8 @@ fn subagent_event_sink(
                     .into(),
                 }
             }
+            // chela#1059 L10: like every budget line this is emitted lossily; a non-BrokenPipe
+            // failure marks delivery failed (exit Internal) and `proactive_state` stays the record.
             SubagentNote::BudgetCharge {
                 call_id,
                 kind,
@@ -5494,6 +5496,7 @@ fn build_runtime_with_emitter(
         &model_for_pricing,
         &cwd_str,
         options.proactive,
+        &emitter,
     )
     .map_err(|m| fail(&emitter, ExitCode::PolicyBlock, "session-select-failed", &m))?;
     if let Some(store) = session_store.as_ref().filter(|_| resumed_session_store) {
@@ -5557,8 +5560,12 @@ fn build_runtime_with_emitter(
                         }
                     }
                     eprintln!("[chela] WARNING: session load failed: {error} — starting fresh session (old session preserved on disk)");
-                    session_store =
-                        open_fresh_session_store(&store_path, &model_for_pricing, &cwd_str);
+                    session_store = open_fresh_session_store(
+                        &store_path,
+                        &model_for_pricing,
+                        &cwd_str,
+                        &emitter,
+                    );
                     (Session::new(), 0)
                 }
             }
@@ -5842,15 +5849,26 @@ fn log_proactive_restore(
     emitter: &chela_transport::StreamEmitter,
 ) {
     if let Some(problem) = &restore.problem {
-        elog!("[proactive] {problem}: no new wakes or agents this session");
+        elog!("[proactive] {problem}: no new wakes or agents this session; check the session database (chela --sessions), or, if this was a resume, start a new session without --resume/--continue");
+        // Marks the budget notified, so the first later refusal does not emit a second one. The
+        // event carries the full problem (the close reason is its short form), scrubbed, one line.
+        if budget
+            .and_then(chela_tools::budget::ProactiveBudget::note_exhausted)
+            .is_some()
+        {
+            let reason = chela_transport::scrub::scrub_one_line(problem);
+            emitter.emit_lossy(&chela_transport::Event::BudgetExhausted { reason });
+        }
     }
     for (name, stored) in &restore.clamped {
         elog!("[proactive] {name} kept at stored {stored} (use --proactive-raise-limits to raise)");
     }
     if let Some((from, to)) = &restore.raised {
-        let (from, to) = (format!("{from:?}"), format!("{to:?}"));
-        elog!("[proactive] limits raised: {from} -> {to}");
-        emitter.emit_lossy(&chela_transport::Event::BudgetRaised { from, to });
+        elog!("[proactive] limits raised: {from:?} -> {to:?}");
+        emitter.emit_lossy(&chela_transport::Event::BudgetRaised {
+            from: from.into(),
+            to: to.into(),
+        });
     }
     if restore.resumed {
         if let Some(budget) = budget {
@@ -5969,6 +5987,37 @@ fn write_result_or_fail(
         return Some(ExitCode::Internal);
     }
     None
+}
+
+/// chela#1074 M4: write the error `WorkerResult` of a run that stopped (the summary is capped by
+/// `new_capped`); `Some` with the exit code to return when the write failed.
+#[allow(clippy::too_many_arguments)]
+fn error_result(
+    rp: &ValidatedResult,
+    exit_reason: &str,
+    code: ExitCode,
+    summary: String,
+    session_id: Option<String>,
+    ctx_pct: u8,
+    cost: chela_context::worker_result::CostSummary,
+    start: std::time::Instant,
+    prompt: &str,
+) -> Option<ExitCode> {
+    use chela_context::worker_result::{NewResult, WorkerResult};
+    let r = WorkerResult::new_capped(NewResult {
+        status: chela_context::WorkerStatus::Error,
+        exit_reason,
+        exit_code: code.code(),
+        summary,
+        session_id,
+        pending: vec![],
+        ctx_pct,
+        cost,
+        duration_secs: start.elapsed().as_secs_f64(),
+        prompt,
+        cwd: &current_cwd_string(),
+    });
+    write_result_or_fail(&r, rp)
 }
 
 fn terminal_for_exit(code: ExitCode) -> Terminal {
@@ -6193,22 +6242,21 @@ fn run_one_shot_with_lifetime(
             // failed result write below cannot skip it.
             let code = chela_transport::startup_failed(code, output_format == OutputFormat::Text);
             if let Some(ref rp) = validated_result_path {
-                use chela_context::worker_result::{CostSummary, NewResult, WorkerResult};
-                let r = WorkerResult::new_capped(NewResult {
-                    status: chela_context::WorkerStatus::Error,
-                    exit_reason: "startup",
-                    exit_code: code.code(),
-                    summary: chela_transport::last_fatal_error()
-                        .unwrap_or_else(|| "startup stopped".into()),
-                    session_id: None,
-                    pending: vec![],
-                    ctx_pct: 0,
-                    cost: CostSummary::ZERO,
-                    duration_secs: process_start_for_result.elapsed().as_secs_f64(),
-                    prompt: &prompt_for_result,
-                    cwd: &current_cwd_string(),
-                });
-                if let Some(c) = write_result_or_fail(&r, rp) {
+                let summary =
+                    chela_transport::last_fatal_error().unwrap_or_else(|| "startup stopped".into());
+                let zero = chela_context::worker_result::CostSummary::ZERO;
+                let start = process_start_for_result;
+                if let Some(c) = error_result(
+                    rp,
+                    "startup",
+                    code,
+                    summary,
+                    None,
+                    0,
+                    zero,
+                    start,
+                    &prompt_for_result,
+                ) {
                     return c;
                 }
             }
@@ -6263,6 +6311,33 @@ fn run_one_shot_with_lifetime(
     // build_runtime already created a session row — seed_from_prior would
     // create a second, orphaned one.
     let mut chain_depth: u32 = 0;
+    // chela#1074 M4: every refusal on the `--continue <id> --result` path below writes the result file.
+    // Its `session_id` is null: the refused run did no work, and naming its empty session would
+    // invite a `--continue` that starts fresh without the goal the refusal protected.
+    let refuse = |code: ExitCode, error_code: &str, msg: &str| -> ExitCode {
+        let code = fail(&emitter, code, error_code, msg);
+        let (zero, start) = (
+            chela_context::worker_result::CostSummary::ZERO,
+            process_start_for_result,
+        );
+        validated_result_path
+            .as_ref()
+            .and_then(|rp| {
+                let m = msg.to_string();
+                error_result(
+                    rp,
+                    error_code,
+                    code,
+                    m,
+                    None,
+                    0,
+                    zero,
+                    start,
+                    &prompt_for_result,
+                )
+            })
+            .unwrap_or(code)
+    };
     if let Some(ref prior_id) = continue_session_id {
         if let Some(store) = runtime.session_store() {
             match store.load_for_continue(prior_id) {
@@ -6271,7 +6346,7 @@ fn run_one_shot_with_lifetime(
                         let msg = format!(
                             "--continue {prior_id}: the parent session goal could not be read: {e} — aborting"
                         );
-                        return fail(&emitter, ExitCode::PolicyBlock, "goal-load-failed", &msg);
+                        return refuse(ExitCode::PolicyBlock, "goal-load-failed", &msg);
                     }
                     // HEAD check (AC-J): verify worktree matches the handoff SHA.
                     // chela#1214: no git spawn where the OS cannot supervise it; the check is
@@ -6280,12 +6355,7 @@ fn run_one_shot_with_lifetime(
                         if let Err(e) = handoff_head_check(expected_sha, std::env::current_dir()) {
                             let msg = format!("--continue {prior_id}: {e} — aborting");
                             eprintln!("[chela] ERROR: {msg}");
-                            return fail(
-                                &emitter,
-                                ExitCode::PolicyBlock,
-                                "head-check-failed",
-                                &msg,
-                            );
+                            return refuse(ExitCode::PolicyBlock, "head-check-failed", &msg);
                         }
                     }
 
@@ -6295,12 +6365,7 @@ fn run_one_shot_with_lifetime(
                         if let Err(m) =
                             fresh_allowed("--continue <id>: chain depth", Ok(ctx.goal.is_some()))
                         {
-                            return fail(
-                                &emitter,
-                                ExitCode::PolicyBlock,
-                                "session-select-failed",
-                                &m,
-                            );
+                            return refuse(ExitCode::PolicyBlock, "session-select-failed", &m);
                         }
                         eprintln!(
                             "[chela] WARNING: chain depth {new_depth} exceeds max {} — running fresh",
@@ -6341,12 +6406,7 @@ fn run_one_shot_with_lifetime(
                                 let msg = format!(
                                     "--continue {prior_id}: goal not carried over: {e} — aborting"
                                 );
-                                return fail(
-                                    &emitter,
-                                    ExitCode::PolicyBlock,
-                                    "goal-load-failed",
-                                    &msg,
-                                );
+                                return refuse(ExitCode::PolicyBlock, "goal-load-failed", &msg);
                             }
                         }
                         eprintln!(
@@ -6357,7 +6417,7 @@ fn run_one_shot_with_lifetime(
                 Err(e) => {
                     let proof = missing_session_proof(&e);
                     if let Err(m) = fresh_allowed("--continue <id>", proof) {
-                        return fail(&emitter, ExitCode::PolicyBlock, "session-select-failed", &m);
+                        return refuse(ExitCode::PolicyBlock, "session-select-failed", &m);
                     }
                     eprintln!(
                         "[chela] WARNING: could not load session {prior_id}: {e} — running fresh"
@@ -6365,7 +6425,7 @@ fn run_one_shot_with_lifetime(
                 }
             }
         } else if let Err(m) = fresh_allowed("--continue <id>", Err("no session store".into())) {
-            return fail(&emitter, ExitCode::PolicyBlock, "session-select-failed", &m);
+            return refuse(ExitCode::PolicyBlock, "session-select-failed", &m);
         }
     }
 
@@ -6874,26 +6934,20 @@ fn run_one_shot_with_lifetime(
                 returned
             };
             if let Some(ref rp) = validated_result_path {
-                use chela_context::worker_result::{
-                    truncate_at_char_boundary, NewResult, WorkerResult, SUMMARY_MAX,
-                };
+                use chela_context::worker_result::{truncate_at_char_boundary, SUMMARY_MAX};
                 let es = error.to_string();
                 let (t, _) = truncate_at_char_boundary(&es, SUMMARY_MAX);
-                let cwd_now = current_cwd_string();
-                let r = WorkerResult::new_capped(NewResult {
-                    status: chela_context::WorkerStatus::Error,
-                    exit_reason: error_code,
-                    exit_code: returned.code(),
-                    summary: t.to_string(),
-                    session_id: runtime.session_store_id().map(str::to_string),
-                    pending: vec![],
-                    ctx_pct: context_gauge.load(std::sync::atomic::Ordering::Relaxed),
-                    cost: worker_cost,
-                    duration_secs: process_start_for_result.elapsed().as_secs_f64(),
-                    prompt: &prompt_for_result,
-                    cwd: &cwd_now,
-                });
-                if let Some(c) = write_result_or_fail(&r, rp) {
+                if let Some(c) = error_result(
+                    rp,
+                    error_code,
+                    returned,
+                    t.to_string(),
+                    runtime.session_store_id().map(str::to_string),
+                    context_gauge.load(std::sync::atomic::Ordering::Relaxed),
+                    worker_cost,
+                    process_start_for_result,
+                    &prompt_for_result,
+                ) {
                     return c;
                 }
             }
@@ -8527,11 +8581,20 @@ fn classify_line(raw: &str) -> LineAction {
         // (`/compacting`, `/compactx`, mid-sentence) falls through to Send.
         let arg = arg.trim();
         LineAction::Compact((!arg.is_empty()).then(|| arg.to_string()))
-    } else if trimmed == "/goal" {
+    } else if trimmed == "/goal" || trimmed.starts_with("/goal ") {
         // chela#888 P3a: every near-miss (`/goals`, `/goalx`, mid-sentence) falls through to Send.
-        LineAction::Goal(None)
-    } else if let Some(arg) = trimmed.strip_prefix("/goal ") {
-        let arg = arg.trim();
+        // chela#1074: only plain spaces are trimmed, so a separator or control after (or before)
+        // `/goal` reaches the goal validator, which refuses it; it is never a bare `/goal`.
+        let plain =
+            |c: char| c.is_whitespace() && !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}');
+        let ascii = |c: char| c.is_ascii_whitespace() || c == '\u{000B}';
+        let line = raw.trim_matches(ascii);
+        let (lead, rest) = line.split_at(line.find("/goal").unwrap_or(0));
+        let arg = if lead.chars().all(plain) {
+            rest["/goal".len()..].trim_matches(|c: char| ascii(c) || plain(c))
+        } else {
+            line
+        };
         LineAction::Goal((!arg.is_empty()).then(|| arg.to_string()))
     } else {
         LineAction::Send(trimmed.to_string())
@@ -9387,7 +9450,7 @@ fn fresh_allowed(site: &str, named_goal: Result<bool, String>) -> Result<(), Str
     match named_goal {
         Ok(false) => Ok(()),
         Ok(true) => Err(format!(
-            "{site}: the named session has a goal and a fresh session would drop it; retry when that session is free, or start without --resume/--continue"
+            "{site}: the named session has a goal and a fresh session would drop it; continue that session's goal, or start without --resume/--continue"
         )),
         Err(e) => Err(format!(
             "{site}: cannot prove that the named session has no goal ({e}); repair the session database or start without --resume/--continue"
@@ -9403,11 +9466,26 @@ fn missing_session_proof(e: &chela_context::StoreError) -> Result<bool, String> 
     }
 }
 
-fn open_fresh_session_store(path: &Path, model: &str, cwd: &str) -> Option<SessionStore> {
+fn open_fresh_session_store(
+    path: &Path,
+    model: &str,
+    cwd: &str,
+    emitter: &StreamEmitter,
+) -> Option<SessionStore> {
     SessionStore::open_or_create(path, model, cwd)
         .map(Some)
         .unwrap_or_else(|error| {
             eprintln!("[chela] WARNING: session persistence unavailable: {error}");
+            // chela#1074 M5: a stream consumer can mark the run unpersisted without scraping stderr.
+            let errno = match &error {
+                chela_context::StoreError::Io(e) => e.raw_os_error().unwrap_or(0),
+                _ => 0,
+            };
+            emitter.emit_lossy(&Event::SessionNote {
+                kind: "session_store_unavailable".to_string(),
+                path: path.display().to_string(),
+                errno,
+            });
             None
         })
 }
@@ -9449,6 +9527,7 @@ fn resumed_handoff_head_check(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_session_store(
     persist: bool,
     resume: bool,
@@ -9457,11 +9536,12 @@ fn select_session_store(
     model: &str,
     cwd: &str,
     proactive: bool,
+    emitter: &StreamEmitter,
 ) -> Result<(Option<SessionStore>, bool), String> {
     if !persist || !(resume || continue_latest) {
         return Ok((
             persist
-                .then(|| open_fresh_session_store(path, model, cwd))
+                .then(|| open_fresh_session_store(path, model, cwd, emitter))
                 .flatten(),
             false,
         ));
@@ -9480,10 +9560,6 @@ fn select_session_store(
     }
 }
 
-/// Emit a terminal `error` event, then a `turn_end`, and return the code.
-///
-/// Both are emitted so a consumer keying on `turn_end` still sees the turn close — an error
-/// that ends the stream without one is indistinguishable from a crash.
 /// GOAL-LOAD-FAILCLOSED host side: a runtime whose stored goal could not be loaded is never
 /// served (no turn, no REPL, no session loop) — the process exits `PolicyBlock` with the reason.
 fn refuse_unloaded_goal(
@@ -9523,6 +9599,9 @@ fn report_interactive_billing_error(
 }
 
 /// Emit a terminal `error` event, then a `turn_end`, and return the code.
+///
+/// Both are emitted so a consumer keying on `turn_end` still sees the turn close — an error
+/// that ends the stream without one is indistinguishable from a crash.
 fn fail(emitter: &StreamEmitter, code: ExitCode, error_code: &str, message: &str) -> ExitCode {
     fail_turn(emitter, code, error_code, message, (None, None), None)
 }
@@ -10805,7 +10884,7 @@ mod tests {
         PolicyChoice, TurnEnd, PROMPT_LOG_LIMIT,
     };
     use super::{call_cost_usd, UsageLedger};
-    use super::{fresh_allowed, missing_session_proof, select_session_store};
+    use super::{error_result, fresh_allowed, missing_session_proof, select_session_store};
     use chela_context::SessionStore;
     use chela_kernel::{RuntimeError, TaskOutcome, TaskState, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
@@ -14995,6 +15074,23 @@ truncated-stream gap"
     #[test]
     fn classify_line_goal() {
         assert_eq!(classify_line("/goal"), LineAction::Goal(None));
+        // chela#1074 (tester r1): `/goal` keeps a separator at either edge of its text, so the
+        // goal validator sees it and refuses it; only ASCII whitespace is trimmed.
+        for (line, arg) in [
+            ("/goal \u{2028}x", "\u{2028}x"),
+            ("/goal x\u{2029}", "x\u{2029}"),
+            ("/goal \u{200D}x  ", "\u{200D}x"),
+            ("\u{2028}/goal x", "\u{2028}/goal x"),
+            // An ordinary Unicode space before `/goal` (NBSP, CJK input) is dropped, as before.
+            ("\u{00A0}/goal x", "x"),
+            ("\u{3000}/goal clear", "clear"),
+        ] {
+            assert_eq!(
+                classify_line(line),
+                LineAction::Goal(Some(arg.to_string())),
+                "{line:?}"
+            );
+        }
         assert_eq!(classify_line("/goal\n"), LineAction::Goal(None));
         assert_eq!(classify_line("/goal  "), LineAction::Goal(None));
         assert_eq!(
@@ -15070,6 +15166,38 @@ truncated-stream gap"
             "[chela] goal cleared"
         );
         assert_eq!(runtime.goal(), None);
+        // chela#1074 (tester r2): `/goal ` followed only by a separator or NEL is not a bare
+        // `/goal`; the line reaches the validator and is refused with its exact message.
+        for line in [
+            "/goal \u{2028}",
+            "/goal \u{2029}",
+            "/goal \u{0085}",
+            "/goal\u{2028}",
+        ] {
+            let LineAction::Goal(arg) = classify_line(line) else {
+                panic!("{line:?} is not a /goal line");
+            };
+            assert_eq!(
+                handle_goal_command(arg.as_deref(), &mut runtime),
+                "[chela] /goal: goal must not contain control or invisible characters",
+                "{line:?}"
+            );
+        }
+        // Plain Unicode spaces are still spaces: around the text, and as the whole argument.
+        for (line, arg) in [
+            ("/goal \u{00A0}", None),
+            ("/goal \u{3000}", None),
+            ("/goal clear\u{00A0}", Some("clear")),
+            ("\u{3000}/goal clear", Some("clear")),
+            ("\u{00A0}/goal x", Some("x")),
+        ] {
+            assert_eq!(
+                classify_line(line),
+                LineAction::Goal(arg.map(str::to_string)),
+                "{line:?}"
+            );
+        }
+        assert_eq!(runtime.goal(), None, "nothing was set");
     }
 
     // chela#888 P3a (B8, AC7): a write that cannot persist is reported and changes nothing.
@@ -15130,8 +15258,7 @@ truncated-stream gap"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // chela#888 P3a review R1: an unreadable stored goal is reported and never overwritten;
-    // control characters are refused; a multi-line goal cannot forge a `[chela]` line.
+    /// cwd used by the session-select tests.
     const SC: &str = "/tmp/chela-select-cwd";
 
     /// A sessions.db path in a unique dir; `bad` makes its parent a regular file (opens fail).
@@ -15142,12 +15269,35 @@ truncated-stream gap"
         std::fs::write(d.join("f"), b"x").unwrap();
         d.join(if bad { "f/s.db" } else { "s.db" })
     }
+    fn quiet() -> chela_transport::StreamEmitter {
+        chela_transport::StreamEmitter::log_only(None, "test")
+    }
+    /// chela#1074 M5: a store that cannot be opened is a `session_note`, not only a stderr line.
+    #[test]
+    fn fresh_store_failure_emits_a_session_note() {
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let emitter =
+            chela_transport::StreamEmitter::new(Box::new(WriteInto(recorder.clone())), "test");
+        let p = db("m5", true);
+        let got = select_session_store(true, false, false, &p, "m", SC, false, &emitter)
+            .map(|(s, r)| (s.is_some(), r));
+        assert_eq!(got, Ok((false, false)));
+        let notes: Vec<serde_json::Value> = recorder
+            .events()
+            .filter(|e| e["type"] == "session_note")
+            .collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0]["kind"], "session_store_unavailable");
+        assert_eq!(notes[0]["path"], p.display().to_string());
+        assert_eq!(notes[0]["errno"], libc::EEXIST);
+    }
     fn sel(p: &std::path::Path, resume: bool) -> Result<(bool, bool), String> {
-        select_session_store(true, resume, !resume, p, "m", SC, false)
+        select_session_store(true, resume, !resume, p, "m", SC, false, &quiet())
             .map(|(s, r)| (s.is_some(), r))
     }
     fn sel_p(p: &std::path::Path) -> Result<(bool, bool), String> {
-        select_session_store(true, true, false, p, "m", SC, true).map(|(s, r)| (s.is_some(), r))
+        select_session_store(true, true, false, p, "m", SC, true, &quiet())
+            .map(|(s, r)| (s.is_some(), r))
     }
     fn proactive_row(p: &std::path::Path, id: &str, closed: Option<&str>) {
         rusqlite::Connection::open(p)
@@ -15176,9 +15326,10 @@ truncated-stream gap"
     #[test]
     fn fresh_allowed_verdict_arms() {
         assert!(fresh_allowed("s", Ok(false)).is_ok());
-        assert!(fresh_allowed("s", Ok(true))
-            .unwrap_err()
-            .contains("has a goal"));
+        assert_eq!(
+            fresh_allowed("s", Ok(true)),
+            Err("s: the named session has a goal and a fresh session would drop it; continue that session's goal, or start without --resume/--continue".to_string())
+        );
         assert!(fresh_allowed("s", Err("boom".into()))
             .unwrap_err()
             .contains("boom"));
@@ -15186,14 +15337,18 @@ truncated-stream gap"
     #[test]
     fn select_plain_start_is_fresh() {
         let p = db("plain", false);
-        assert!(select_session_store(true, false, false, &p, "m", SC, false)
-            .unwrap()
-            .0
-            .is_some());
-        assert!(select_session_store(false, true, false, &p, "m", SC, false)
-            .unwrap()
-            .0
-            .is_none());
+        assert!(
+            select_session_store(true, false, false, &p, "m", SC, false, &quiet())
+                .unwrap()
+                .0
+                .is_some()
+        );
+        assert!(
+            select_session_store(false, true, false, &p, "m", SC, false, &quiet())
+                .unwrap()
+                .0
+                .is_none()
+        );
     }
     #[test]
     fn select_resume_without_session_is_fresh() {
@@ -15281,6 +15436,8 @@ truncated-stream gap"
         assert!(fresh_allowed("--continue <id>", Err("no session store".into())).is_err());
     }
 
+    // chela#888 P3a review R1: an unreadable stored goal is reported and never overwritten;
+    // control characters are refused; a multi-line goal cannot forge a `[chela]` line.
     #[test]
     fn goal_load_failure_is_reported_and_blocks_overwrite() {
         struct NoApi;
@@ -16923,6 +17080,76 @@ truncated-stream gap"
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// chela#1074 M4: the shared error writer: status, reason, code and summary (capped).
+    #[test]
+    fn error_result_writes_status_error_with_reason() {
+        let dir = std::env::temp_dir().join(format!("chela-1074-m4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("r.json");
+        let home = dir.join("home");
+        let rp = validate_result_path(&path, Some(&home)).expect("valid path");
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+        };
+        let zero = chela_context::worker_result::CostSummary::ZERO;
+        let start = std::time::Instant::now();
+        let msg = "--continue x: refused";
+        let wrote = error_result(
+            &rp,
+            "session-select-failed",
+            ExitCode::PolicyBlock,
+            msg.into(),
+            Some("sid".into()),
+            0,
+            zero.clone(),
+            start,
+            "p",
+        );
+        assert_eq!(wrote, None);
+        let v = read();
+        assert_eq!(v["status"], "error");
+        assert_eq!(v["exit_reason"], "session-select-failed");
+        assert_eq!(v["exit_code"], 2);
+        assert_eq!(v["summary"], msg);
+        assert_eq!(v["session_id"], "sid");
+        assert_eq!(v["truncated"], false);
+        let long = "é".repeat(600);
+        assert_eq!(
+            error_result(
+                &rp,
+                "head-check-failed",
+                ExitCode::PolicyBlock,
+                long,
+                None,
+                0,
+                zero,
+                start,
+                "p"
+            ),
+            None
+        );
+        let v = read();
+        assert_eq!(v["summary"].as_str().unwrap().chars().count(), 500);
+        assert_eq!(v["truncated"], true);
+        // A write that fails turns the refusal's code into Internal (the caller returns it).
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            error_result(
+                &rp,
+                "head-check-failed",
+                ExitCode::PolicyBlock,
+                "x".into(),
+                None,
+                0,
+                chela_context::worker_result::CostSummary::ZERO,
+                start,
+                "p"
+            ),
+            Some(ExitCode::Internal)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn worker_result_validate_result_path_rejects_inside_chela_home() {
         let home = std::env::temp_dir().join(format!("chela-412-home-{}", std::process::id()));
@@ -17680,6 +17907,110 @@ truncated-stream gap"
             .expect("restore");
         assert_eq!(r.problem.as_deref(), Some("proactive state unavailable: x"));
         assert!(b.charge(chela_tools::budget::Kind::Wake).is_err());
+    }
+
+    /// chela#1074 (#1077 R1): a restore problem reaches the stream as one `budget_exhausted`;
+    /// the first later refusal is not flagged `first`, so it is not emitted twice.
+    #[test]
+    fn restore_problem_emits_budget_exhausted_once() {
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let emitter =
+            chela_transport::StreamEmitter::new(Box::new(WriteInto(recorder.clone())), "test");
+        let b = pr3_budget();
+        let r = super::attach_proactive_ledger(&b, Some(Err("x".to_string())), true, false)
+            .expect("restore");
+        super::log_proactive_restore(&r, Some(&b), &emitter);
+        let exhausted: Vec<serde_json::Value> = recorder
+            .events()
+            .filter(|e| e["type"] == "budget_exhausted")
+            .collect();
+        assert_eq!(exhausted.len(), 1, "{exhausted:?}");
+        assert_eq!(exhausted[0]["reason"], "proactive state unavailable: x");
+        let err = b
+            .charge(chela_tools::budget::Kind::Wake)
+            .expect_err("closed");
+        assert_eq!(
+            (err.reason.as_str(), err.first),
+            ("proactive state unavailable: x", false)
+        );
+    }
+
+    /// chela#1074 (tester r2): the restore event carries the full problem (scrubbed, one line),
+    /// not only the short close reason.
+    #[test]
+    fn restore_problem_event_carries_the_full_detail() {
+        let (path, store) = pr3_store("r-detail");
+        let first = pr3_budget();
+        first.attach_ledger(store.proactive_ledger().expect("l"), false);
+        rusqlite::Connection::open(&path)
+            .expect("db")
+            .execute("UPDATE proactive_state SET wakes='bad'", [])
+            .expect("corrupt");
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let emitter =
+            chela_transport::StreamEmitter::new(Box::new(WriteInto(recorder.clone())), "test");
+        let b = pr3_budget();
+        let r = super::attach_proactive_ledger(
+            &b,
+            Some(Ok(store.proactive_ledger().expect("l"))),
+            true,
+            false,
+        )
+        .expect("restore");
+        super::log_proactive_restore(&r, Some(&b), &emitter);
+        let reasons: Vec<String> = recorder
+            .events()
+            .filter(|e| e["type"] == "budget_exhausted")
+            .map(|e| e["reason"].as_str().expect("reason").to_string())
+            .collect();
+        assert_eq!(
+            reasons,
+            ["stored proactive state unreadable: Invalid column type Text at index: 0, name: wakes"]
+        );
+        // A multi-line problem is one line on the wire.
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let emitter =
+            chela_transport::StreamEmitter::new(Box::new(WriteInto(recorder.clone())), "test");
+        let b = pr3_budget();
+        let r = super::attach_proactive_ledger(&b, Some(Err("a\nb".to_string())), true, false)
+            .expect("restore");
+        super::log_proactive_restore(&r, Some(&b), &emitter);
+        let reason: Vec<String> = recorder
+            .events()
+            .filter(|e| e["type"] == "budget_exhausted")
+            .map(|e| e["reason"].as_str().expect("reason").to_string())
+            .collect();
+        assert_eq!(reason.len(), 1);
+        assert!(
+            !reason[0].contains('\n') && reason[0].starts_with("proactive state unavailable: a"),
+            "{reason:?}"
+        );
+    }
+
+    /// chela#1059 L5: the parent's own model calls name what made their cost unknown.
+    #[test]
+    fn parent_call_cost_unknown_names_its_trigger() {
+        let usage = chela_context::TokenUsage {
+            input_tokens: 3,
+            ..Default::default()
+        };
+        for (usage, cause) in [
+            (None, "a model call reported no usage"),
+            (Some(usage), "a model call had no price"),
+        ] {
+            let b = std::sync::Arc::new(chela_tools::budget::ProactiveBudget::new(
+                chela_tools::budget::Limits {
+                    max_usd: Some(1.0),
+                    ..chela_tools::budget::Limits::default()
+                },
+            ));
+            let ledger = super::UsageLedger::with_table(None, Some(b.clone()));
+            ledger.add(Some("no-such-model"), usage.as_ref());
+            assert_eq!(
+                b.exhausted(),
+                Some(format!("cost unknown ({cause}) with a max_usd cap set"))
+            );
+        }
     }
 
     /// T-R2 (B-d): a failed add_cost write is reported once and shows in status.

@@ -7522,19 +7522,47 @@ fn extract_goal_from_instruction(instruction: &str, delegation: &DelegationInfo)
 /// chela#888 P3a: longest durable goal, in `char`s. Longer input is an error, never truncated.
 pub const MAX_GOAL_CHARS: usize = 2000;
 
+/// chela#1074 L5 (GOAL-TEXT): every format (Cf) character and the line and paragraph
+/// separators U+2028-2029, as inclusive ranges (Unicode 16 general category Cf).
+const GOAL_REFUSED: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061C}', '\u{061C}'),
+    ('\u{06DD}', '\u{06DD}'),
+    ('\u{070F}', '\u{070F}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08E2}', '\u{08E2}'),
+    ('\u{180E}', '\u{180E}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{2028}', '\u{202E}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{2066}', '\u{206F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0001}', '\u{E0001}'),
+    ('\u{E0020}', '\u{E007F}'),
+];
+
 /// chela#888 P3a (B11): trim; reject empty, over-long, or NUL-bearing text.
 fn validate_goal(text: &str) -> Result<String, String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Err("goal must not be empty".to_string());
-    }
-    // NUL, ESC/CSI and other control characters, and bidi overrides, are refused; only newline
-    // and tab survive (the text is printed by `/goal` and embedded in every request tail).
+    // ASCII whitespace (and VT) only: `trim` would drop U+2028/U+2029/U+0085 at the edges unchecked.
+    let text = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{000B}');
+    // NUL, ESC/CSI and other control characters, format characters (bidi overrides, zero-width
+    // marks, tags) and line separators are refused; only newline and tab survive (the text is
+    // printed by `/goal` and embedded, `> `-quoted, in every request tail).
     if text.chars().any(|c| {
         (c.is_control() && c != '\n' && c != '\t')
-            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+            || GOAL_REFUSED.iter().any(|&(a, b)| (a..=b).contains(&c))
     }) {
         return Err("goal must not contain control or invisible characters".to_string());
+    }
+    if text.trim().is_empty() {
+        return Err("goal must not be empty".to_string());
     }
     let chars = text.chars().count();
     if chars > MAX_GOAL_CHARS {
@@ -16861,6 +16889,97 @@ for line in sys.stdin:
     mod goal_tests {
         use std::cell::RefCell;
         use std::rc::Rc;
+
+        /// chela#1074 L5 (GOAL-TEXT): every Cf block and the line/paragraph separators are
+        /// refused at both ends of each range; newline, tab, Thai and a plain emoji pass. A ZWJ
+        /// emoji sequence is refused too (U+200D is Cf; orchestrator Q6 = A).
+        #[test]
+        fn validate_goal_rejects_format_and_separator_chars() {
+            use super::super::validate_goal;
+            let ranges: [(u32, u32); 21] = [
+                (0x00AD, 0x00AD),
+                (0x0600, 0x0605),
+                (0x061C, 0x061C),
+                (0x06DD, 0x06DD),
+                (0x070F, 0x070F),
+                (0x0890, 0x0891),
+                (0x08E2, 0x08E2),
+                (0x180E, 0x180E),
+                (0x200B, 0x200F),
+                (0x2028, 0x202E),
+                (0x2060, 0x2064),
+                (0x2066, 0x206F),
+                (0xFEFF, 0xFEFF),
+                (0xFFF9, 0xFFFB),
+                (0x110BD, 0x110BD),
+                (0x110CD, 0x110CD),
+                (0x13430, 0x1343F),
+                (0x1BCA0, 0x1BCA3),
+                (0x1D173, 0x1D17A),
+                (0xE0001, 0xE0001),
+                (0xE0020, 0xE007F),
+            ];
+            for (a, b) in ranges {
+                for c in [a, b].map(|u| char::from_u32(u).expect("char")) {
+                    assert_eq!(
+                        validate_goal(&format!("a{c}b")),
+                        Err("goal must not contain control or invisible characters".to_string()),
+                        "U+{:04X}",
+                        c as u32
+                    );
+                }
+            }
+            // The code point just outside each range is not refused (no range is too wide).
+            for u in [
+                0x00AC, 0x00AE, 0x05FF, 0x0606, 0x061B, 0x061D, 0x06DC, 0x06DE, 0x070E, 0x0710,
+                0x088F, 0x0892, 0x08E1, 0x08E3, 0x180D, 0x180F, 0x200A, 0x2010, 0x2027, 0x202F,
+                0x205F, 0x2065, 0x2070, 0xFEFE, 0xFFF8, 0xFFFC, 0x110BC, 0x110BE, 0x110CC, 0x110CE,
+                0x1342F, 0x13440, 0x1BC9F, 0x1BCA4, 0x1D172, 0x1D17B, 0xE0000, 0xE0002, 0xE001F,
+                0xE0080,
+            ] {
+                let c = char::from_u32(u).expect("char");
+                assert_eq!(
+                    validate_goal(&format!("a{c}b")),
+                    Ok(format!("a{c}b")),
+                    "U+{u:04X}"
+                );
+            }
+            assert_eq!(validate_goal("ไทย\n\tok"), Ok("ไทย\n\tok".to_string()));
+            // chela#1074 (tester r1): a refused character at either edge is refused too; only ASCII
+            // whitespace is trimmed (U+2028/U+2029/U+0085 are Unicode whitespace that `trim` drops).
+            for raw in [
+                "\u{2028}goal",
+                "goal\u{2029}",
+                "\u{200D}goal",
+                "\u{0085}goal",
+                " \u{2028} goal",
+            ] {
+                assert_eq!(
+                    validate_goal(raw),
+                    Err("goal must not contain control or invisible characters".to_string()),
+                    "{raw:?}"
+                );
+            }
+            assert_eq!(validate_goal(" \t goal \r\n"), Ok("goal".to_string()));
+            assert_eq!(
+                validate_goal("\u{000B}goal\u{000B}"),
+                Ok("goal".to_string())
+            );
+            // Unicode spaces alone are still an empty goal; a lone separator is still refused.
+            for raw in ["\u{3000}", " \u{00A0} "] {
+                assert_eq!(
+                    validate_goal(raw),
+                    Err("goal must not be empty".to_string()),
+                    "{raw:?}"
+                );
+            }
+            assert_eq!(
+                validate_goal("\u{2028}"),
+                Err("goal must not contain control or invisible characters".to_string())
+            );
+            assert_eq!(validate_goal("🚀 ship"), Ok("🚀 ship".to_string()));
+            assert!(validate_goal("👩\u{200D}💻").is_err());
+        }
 
         use super::super::{
             apply_task_tool_call, ApiClient, ApiRequest, AssistantEvent, ConversationRuntime,

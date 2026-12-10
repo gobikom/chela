@@ -34,3 +34,5 @@ walkdir = { workspace = true }
 # chela#999 sync: tests/subagent_shutdown.rs sets and clears the process-wide shutdown flag
 # through the same hook chela-providers' tests use (its own test binary, tests take turns).
 chela-policy = { workspace = true, features = ["test-support"] }
+# chela#1074: a second connection holds the ledger's write lock (already in the graph).
+rusqlite = { workspace = true }

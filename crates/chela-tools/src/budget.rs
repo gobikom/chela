@@ -4,12 +4,13 @@
 //! the parent's own model spend) and the subagent runner (spawns, child cost). A wake or
 //! a child start is charged BEFORE it starts, check and increment under one lock. Once a
 //! limit is reached the budget is closed for good: every later charge is refused, running
-//! children finish, and exactly one refusal is flagged `first` so the session logs exactly
-//! one `budget_exhausted` event. Spent counters never decrease. With a USD or token cap
+//! children finish, and the close is reported once (the one refusal flagged `first`, or the
+//! turn-end or restore check through `note_exhausted`) as one `budget_exhausted` event. Spent counters never decrease. With a USD or token cap
 //! set, a cost that cannot be known closes the budget (fail closed).
 
 use chela_context::store::{ProactiveLedger, StoredProactive};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
 /// Defaults when the operator sets nothing. No USD cap and no token cap by default.
 pub const DEFAULT_MAX_WAKES: u32 = 50;
@@ -42,6 +43,18 @@ impl Default for Limits {
             max_forks: DEFAULT_MAX_FORKS,
             max_usd: None,
             max_tokens: None,
+        }
+    }
+}
+
+impl From<&Limits> for chela_transport::BudgetLimits {
+    fn from(l: &Limits) -> Self {
+        Self {
+            max_wakes: l.max_wakes,
+            max_spawns: l.max_spawns,
+            max_forks: l.max_forks,
+            max_usd: l.max_usd,
+            max_tokens: l.max_tokens,
         }
     }
 }
@@ -92,6 +105,8 @@ struct State {
     /// First failed ledger write (sticky): the spend on disk may be behind memory.
     unsaved: Option<String>,
     unsaved_noted: bool,
+    /// What first made the USD and the token figure unknown (memory only), for the close reason.
+    unknown_cause: [Option<&'static str>; 2],
 }
 
 impl State {
@@ -187,38 +202,98 @@ fn wider<T: PartialOrd + Copy>(stored: Option<T>, requested: Option<T>) -> bool 
     }
 }
 
+/// chela#1074 (D2): what readers see, published by every lock holder on release. Readers never
+/// take the state lock, so a ledger write held up by another connection does not stall them.
+#[derive(Clone, Default)]
+struct View {
+    limits: Limits,
+    spent: Spent,
+    closed: Option<String>,
+    cap: Option<String>,
+    unsaved: Option<String>,
+}
+
 pub struct ProactiveBudget {
     state: Mutex<State>,
+    view: RwLock<View>,
+}
+
+/// The state lock; dropping it publishes the state as it is (also during an unwind).
+struct Guard<'a> {
+    g: MutexGuard<'a, State>,
+    view: &'a RwLock<View>,
+}
+
+impl Deref for Guard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.g
+    }
+}
+
+impl DerefMut for Guard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.g
+    }
+}
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        let s = &*self.g;
+        let v = View {
+            limits: s.limits.clone(),
+            spent: s.spent.clone(),
+            closed: s.closed.clone(),
+            cap: ProactiveBudget::cap_reason(s),
+            unsaved: s.unsaved.clone(),
+        };
+        *self.view.write().unwrap_or_else(PoisonError::into_inner) = v;
+    }
 }
 
 impl ProactiveBudget {
     /// A budget with no ledger: memory only (a session without a store).
     #[must_use]
     pub fn new(limits: Limits) -> Self {
-        Self {
+        let b = Self {
             state: Mutex::new(State {
                 limits,
                 ..State::default()
             }),
-        }
+            view: RwLock::default(),
+        };
+        drop(b.lock());
+        b
     }
 
     /// The limits now in force (a restored session may have narrower ones than requested).
     #[must_use]
     pub fn limits(&self) -> Limits {
-        self.lock().limits.clone()
+        self.view().limits.clone()
     }
 
     /// A lock a panicked holder leaves usable (the steering.rs pattern).
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> Guard<'_> {
+        Guard {
+            g: self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            view: &self.view,
+        }
+    }
+
+    fn view(&self) -> RwLockReadGuard<'_, View> {
+        self.view.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Rule 2: a USD or token cap reached, or a cost unknown while one is set.
-    fn cap_reason(limits: &Limits, spent: &Spent) -> Option<String> {
+    fn cap_reason(state: &State) -> Option<String> {
+        let (limits, spent) = (&state.limits, &state.spent);
+        let cause = |i: usize| state.unknown_cause[i].unwrap_or("a cost report before this resume");
         if let Some(max) = limits.max_usd {
             if spent.usd_unknown {
-                return Some("cost unknown with a max_usd cap set".to_string());
+                return Some(format!(
+                    "cost unknown ({}) with a max_usd cap set",
+                    cause(0)
+                ));
             }
             if spent.usd >= max {
                 return Some(format!("max_usd {max} reached"));
@@ -226,7 +301,10 @@ impl ProactiveBudget {
         }
         if let Some(max) = limits.max_tokens {
             if spent.tokens_unknown {
-                return Some("cost unknown with a max_tokens cap set".to_string());
+                return Some(format!(
+                    "cost unknown ({}) with a max_tokens cap set",
+                    cause(1)
+                ));
             }
             if spent.tokens >= max {
                 return Some(format!("max_tokens {max} reached"));
@@ -257,7 +335,7 @@ impl ProactiveBudget {
             && !s.tokens_unknown
             && state.closed.is_none();
         if state.ledger.is_some() || !pristine {
-            let problem = "proactive ledger attached late".to_string();
+            let problem = "proactive ledger attached late (internal ordering error: restart the session and report it)".to_string();
             state.close_with(problem.clone());
             return Restore {
                 problem: Some(problem),
@@ -285,22 +363,28 @@ impl ProactiveBudget {
             Some(row) => {
                 restore.resumed = true;
                 let held = limits_of(&row);
-                let any_wider = requested.max_wakes > held.max_wakes
-                    || requested.max_spawns > held.max_spawns
-                    || requested.max_forks > held.max_forks
-                    || wider(held.max_usd, requested.max_usd)
-                    || wider(held.max_tokens, requested.max_tokens);
+                // A stored USD or token cap whose flag is not given again is kept, not removed.
+                let raised_to = Limits {
+                    max_usd: requested.max_usd.or(held.max_usd),
+                    max_tokens: requested.max_tokens.or(held.max_tokens),
+                    ..requested.clone()
+                };
+                let any_wider = raised_to.max_wakes > held.max_wakes
+                    || raised_to.max_spawns > held.max_spawns
+                    || raised_to.max_forks > held.max_forks
+                    || wider(held.max_usd, raised_to.max_usd)
+                    || wider(held.max_tokens, raised_to.max_tokens);
                 state.spent = spent_of(&row);
                 state.closed = row.closed.clone();
                 if raise && any_wider {
-                    state.limits = requested.clone();
-                    state.closed = Self::cap_reason(&state.limits, &state.spent);
+                    state.limits = raised_to.clone();
+                    state.closed = Self::cap_reason(&state);
                     let stored = state.stored();
                     let result = ledger
                         .reopen(&stored)
                         .map_err(|e| format!("proactive state write failed: {e}"));
                     if result.is_ok() {
-                        restore.raised = Some((held, requested));
+                        restore.raised = Some((held, raised_to));
                     }
                     state.ledger = Some(ledger);
                     result
@@ -354,7 +438,7 @@ impl ProactiveBudget {
         state
             .closed
             .clone()
-            .or_else(|| Self::cap_reason(&state.limits, &state.spent))
+            .or_else(|| Self::cap_reason(state))
             .or_else(|| {
                 let (used, max, name) = match kind {
                     Kind::Wake => (state.spent.wakes, state.limits.max_wakes, "max_wakes"),
@@ -408,12 +492,18 @@ impl ProactiveBudget {
     /// cost unknown. Never subtracts. A cost already incurred is kept in memory even when it
     /// cannot be written; the budget then closes.
     pub fn add_cost(&self, usd: Option<f64>, tokens: Option<u64>) {
+        self.add_cost_from(usd, tokens, "a cost report");
+    }
+
+    /// `add_cost`, naming what reported it: the first unknown figure's `cause` is in the close reason.
+    pub fn add_cost_from(&self, usd: Option<f64>, tokens: Option<u64>, cause: &'static str) {
         let mut state = self.lock();
         match usd.filter(|v| v.is_finite() && *v >= 0.0) {
             Some(v) => state.spent.usd += v,
             None => {
                 state.spent.usd_unknown = true;
                 state.spent.cost_unknown = true;
+                state.unknown_cause[0].get_or_insert(cause);
             }
         }
         match tokens {
@@ -421,6 +511,7 @@ impl ProactiveBudget {
             None => {
                 state.spent.tokens_unknown = true;
                 state.spent.cost_unknown = true;
+                state.unknown_cause[1].get_or_insert(cause);
             }
         }
         if let Err(reason) = state.persist(&state.spent.clone(), &state.closed.clone()) {
@@ -435,8 +526,7 @@ impl ProactiveBudget {
     /// so a start already charged is not stopped because a later call used the count up.
     #[must_use]
     pub fn cost_closed(&self) -> Option<String> {
-        let state = self.lock();
-        Self::cap_reason(&state.limits, &state.spent)
+        Self::cap_reason(&self.lock())
     }
 
     /// The close reason, if the budget is closed or a cap was passed by `add_cost`.
@@ -444,40 +534,41 @@ impl ProactiveBudget {
     pub fn exhausted(&self) -> Option<String> {
         let mut state = self.lock();
         if state.closed.is_none() {
-            if let Some(reason) = Self::cap_reason(&state.limits, &state.spent) {
+            if let Some(reason) = Self::cap_reason(&state) {
                 state.close_with(reason);
             }
         }
         state.closed.clone()
     }
 
-    /// True once, the first time the budget is found exhausted and nobody was told yet.
-    /// The turn-end path asks this instead of keeping a flag of its own.
+    /// The close reason once, the first time the budget is found exhausted and nobody was
+    /// told yet. The turn-end path asks this instead of keeping a flag of its own.
     #[must_use]
-    pub fn note_exhausted(&self) -> bool {
+    pub fn note_exhausted(&self) -> Option<String> {
         let mut state = self.lock();
         if state.closed.is_none() {
-            if let Some(reason) = Self::cap_reason(&state.limits, &state.spent) {
+            if let Some(reason) = Self::cap_reason(&state) {
                 state.close_with(reason);
             }
         }
-        let first = state.closed.is_some() && !state.notified;
-        if first {
-            state.notified = true;
+        if state.notified {
+            return None;
         }
-        first
+        state.notified = state.closed.is_some();
+        state.closed.clone()
     }
 
     #[must_use]
     pub fn spent(&self) -> Spent {
-        self.lock().spent.clone()
+        self.view().spent.clone()
     }
 
-    /// The one-line state, for the start-up line and `/proactive status`.
+    /// The one-line state, for the start-up line and `/proactive status`. One snapshot read:
+    /// it never waits for a ledger write and never closes anything.
     #[must_use]
     pub fn status(&self) -> String {
-        let reason = self.exhausted();
-        let (s, l) = (self.spent(), self.limits());
+        let v = self.view().clone();
+        let (s, l, reason) = (&v.spent, &v.limits, v.closed.clone().or(v.cap.clone()));
         let usd = l.max_usd.map_or_else(
             || format!("usd {:.2}", s.usd),
             |m| format!("usd {:.2}/{m:.2}", s.usd),
@@ -500,8 +591,7 @@ impl ProactiveBudget {
         } else {
             ""
         };
-        let unsaved = self
-            .lock()
+        let unsaved = v
             .unsaved
             .as_ref()
             .map_or_else(String::new, |r| format!(" · spend not saved ({r})"));
@@ -526,7 +616,13 @@ impl ProactiveBudget {
     /// The tool error the model sees on a refused start.
     #[must_use]
     pub fn limit_error(reason: &str) -> String {
-        format!("proactive_budget_exhausted: {reason}; no new agent can start in this session")
+        // Raising limits is the remedy only for a reached limit, not for a write failure or an unknown cost.
+        let hint = if reason.starts_with("max_") {
+            ": they can resume with --proactive-raise-limits and higher --proactive-max-* limits"
+        } else {
+            "."
+        };
+        format!("proactive_budget_exhausted: {reason}; no new agent can start in this session. Tell the operator{hint}")
     }
 }
 
@@ -542,6 +638,26 @@ mod tests {
             max_forks: forks,
             ..Limits::default()
         }
+    }
+
+    /// chela#1074: `budget_raised` carries the limits as wire fields, not Debug text.
+    #[test]
+    fn limits_convert_to_wire_fields() {
+        use chela_transport::BudgetLimits;
+        let l = Limits {
+            max_usd: Some(0.5),
+            ..limits(1, 2, 3)
+        };
+        assert_eq!(
+            BudgetLimits::from(&l),
+            BudgetLimits {
+                max_wakes: 1,
+                max_spawns: 2,
+                max_forks: 3,
+                max_usd: Some(0.5),
+                max_tokens: None,
+            }
+        );
     }
 
     #[test]
@@ -601,7 +717,7 @@ mod tests {
             hs.into_iter().map(|h| h.join().expect("join")).sum()
         });
         assert_eq!(firsts, 1);
-        assert!(!b.note_exhausted(), "already told by the refusal");
+        assert_eq!(b.note_exhausted(), None, "already told by the refusal");
     }
 
     /// T-MONO (unit part): spent never decreases, whatever is added.
@@ -644,10 +760,11 @@ mod tests {
             ..Limits::default()
         });
         assert!(capped.charge(Kind::Spawn).is_ok());
-        capped.add_cost(None, None);
+        capped.add_cost_from(None, None, "a test call");
+        capped.add_cost_from(None, None, "a later call");
         assert_eq!(
             capped.exhausted().as_deref(),
-            Some("cost unknown with a max_usd cap set")
+            Some("cost unknown (a test call) with a max_usd cap set")
         );
         let refused = capped.charge(Kind::Spawn).expect_err("closed");
         assert!(refused.reason.contains("cost unknown") && refused.first);
@@ -658,12 +775,11 @@ mod tests {
         });
         tokens.add_cost(None, Some(3));
         assert!(tokens.exhausted().is_none(), "tokens known, USD unpriced");
-        tokens.add_cost(Some(0.1), None);
-        assert!(tokens
-            .charge(Kind::Wake)
-            .expect_err("unknown")
-            .reason
-            .contains("max_tokens"));
+        tokens.add_cost_from(Some(0.1), None, "a token-less call");
+        assert_eq!(
+            tokens.charge(Kind::Wake).expect_err("unknown").reason,
+            "cost unknown (a token-less call) with a max_tokens cap set"
+        );
         let usd = ProactiveBudget::new(Limits {
             max_usd: Some(5.0),
             ..Limits::default()
@@ -686,8 +802,8 @@ mod tests {
         assert!(b.exhausted().is_none());
         b.add_cost(Some(0.25), Some(10));
         assert_eq!(b.exhausted().as_deref(), Some("max_usd 0.1 reached"));
-        assert!(b.note_exhausted());
-        assert!(!b.note_exhausted(), "once");
+        assert_eq!(b.note_exhausted().as_deref(), Some("max_usd 0.1 reached"));
+        assert_eq!(b.note_exhausted(), None, "once");
         assert!(!b.charge(Kind::Wake).expect_err("closed").first);
     }
 
@@ -741,7 +857,16 @@ mod tests {
             .starts_with("budget exhausted (max_wakes 2 reached) · wakes 2/2"));
         assert_eq!(
             ProactiveBudget::limit_error("max_spawns 20 reached"),
-            "proactive_budget_exhausted: max_spawns 20 reached; no new agent can start in this session"
+            "proactive_budget_exhausted: max_spawns 20 reached; no new agent can start in this session. Tell the operator: they can resume with --proactive-raise-limits and higher --proactive-max-* limits"
+        );
+        // Only a reached limit names the raise; raising limits is not the remedy for other closes.
+        assert_eq!(
+            ProactiveBudget::limit_error("proactive state write failed: disk I/O error"),
+            "proactive_budget_exhausted: proactive state write failed: disk I/O error; no new agent can start in this session. Tell the operator."
+        );
+        assert_eq!(
+            ProactiveBudget::limit_error("cost unknown (a child call had no price) with a max_usd cap set"),
+            "proactive_budget_exhausted: cost unknown (a child call had no price) with a max_usd cap set; no new agent can start in this session. Tell the operator."
         );
     }
 
@@ -896,6 +1021,144 @@ mod tests {
         assert_eq!(wide.exhausted().as_deref(), Some("max_usd 0.55 reached"));
     }
 
+    /// chela#1074 (#1077 R1): a raise keeps a stored USD or token cap whose flag is not repeated.
+    #[test]
+    fn raise_keeps_a_stored_cap_not_given_again() {
+        let (_p, store, b) = attached(
+            "raise-keeps-cap",
+            Limits {
+                max_usd: Some(0.5),
+                ..limits(1, 5, 5)
+            },
+        );
+        b.charge(Kind::Wake).expect("wake");
+        let again = ProactiveBudget::new(limits(3, 5, 5));
+        let restore = again.attach_ledger(store.proactive_ledger().expect("ledger"), true);
+        assert_eq!(again.limits().max_usd, Some(0.5));
+        assert_eq!(again.limits().max_wakes, 3);
+        let (from, to) = restore.raised.expect("raised");
+        assert_eq!((from.max_usd, to.max_usd), (Some(0.5), Some(0.5)));
+        assert_eq!(stored(&store).max_usd, Some(0.5));
+        assert_eq!(stored(&store).max_wakes, 3);
+        // Leaving out only the cap is not a raise: nothing is widened.
+        let same = ProactiveBudget::new(limits(3, 5, 5));
+        let r = same.attach_ledger(store.proactive_ledger().expect("ledger"), true);
+        assert_eq!(r.raised, None);
+        assert_eq!(same.limits().max_usd, Some(0.5));
+    }
+
+    /// chela#1074 (D2, B1): a reader does not wait for a ledger write held up by another
+    /// connection; it sees the last committed state.
+    #[test]
+    fn status_does_not_wait_for_a_ledger_write() {
+        use std::time::{Duration, Instant};
+        let (path, _store, b) = attached("reader-snapshot", limits(5, 5, 5));
+        let b = Arc::new(b);
+        let lock = rusqlite::Connection::open(&path).expect("second connection");
+        lock.execute_batch("BEGIN EXCLUSIVE")
+            .expect("hold the write lock");
+        let writer = {
+            let b = Arc::clone(&b);
+            std::thread::spawn(move || b.charge(Kind::Wake).is_ok())
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let t = Instant::now();
+        let s = b.status();
+        let waited = t.elapsed();
+        let (spent, limits) = (b.spent(), b.limits());
+        lock.execute_batch("COMMIT").expect("release");
+        let wrote = writer.join().expect("join");
+        assert!(waited < Duration::from_millis(500), "{waited:?}");
+        assert!(wrote, "the held write completes");
+        assert!(s.starts_with("budget: wakes 0/5 ·"), "{s}");
+        assert_eq!((spent.wakes, limits.max_wakes), (0, 5));
+        assert_eq!(b.spent().wakes, 1);
+    }
+
+    /// chela#1074 (D2, B5): every mutation publishes the state it committed.
+    #[test]
+    fn snapshot_matches_state_after_every_mutation() {
+        let (_p, store, b) = attached("snapshot", limits(2, 5, 5));
+        let spent = |w, s, usd, tokens| Spent {
+            wakes: w,
+            spawns: s,
+            usd,
+            tokens,
+            ..Spent::default()
+        };
+        assert_eq!(
+            (b.spent(), b.limits()),
+            (spent(0, 0, 0.0, 0), limits(2, 5, 5))
+        );
+        b.charge(Kind::Wake).expect("wake");
+        assert_eq!(b.spent(), spent(1, 0, 0.0, 0));
+        b.charge(Kind::Spawn).expect("spawn");
+        b.add_cost(Some(0.25), Some(9));
+        assert_eq!(b.spent(), spent(1, 1, 0.25, 9));
+        assert_eq!(b.note_exhausted(), None);
+        b.close("operator");
+        assert!(
+            b.status()
+                .starts_with("budget exhausted (operator) · wakes 1/2"),
+            "{}",
+            b.status()
+        );
+        // A restore publishes the stored row and limits.
+        let again = ProactiveBudget::new(limits(9, 9, 9));
+        again.attach_ledger(store.proactive_ledger().expect("ledger"), false);
+        assert_eq!(
+            (again.spent(), again.limits()),
+            (spent(1, 1, 0.25, 9), limits(2, 5, 5))
+        );
+        assert!(again.status().starts_with("budget exhausted (operator) ·"));
+    }
+
+    /// chela#1074 (D2, B5): a panic while the state lock is held still publishes the state as
+    /// it is, and the budget stays usable (poison recovered).
+    #[test]
+    fn a_panic_under_the_lock_still_publishes_and_the_budget_stays_usable() {
+        let b = ProactiveBudget::new(limits(5, 5, 5));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut g = b.lock();
+            g.spent.wakes = 3;
+            panic!("holder panicked");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(b.spent().wakes, 3);
+        assert!(
+            b.status().starts_with("budget: wakes 3/5 ·"),
+            "{}",
+            b.status()
+        );
+        assert_eq!(b.charge(Kind::Wake).expect("usable").wakes, 4);
+        assert_eq!(b.spent().wakes, 4);
+    }
+
+    /// chela#1074 (D2, B4): `status` shows a passed cap but is a pure read: it writes nothing.
+    #[test]
+    fn status_shows_a_passed_cap_without_closing_it() {
+        let (_p, store, b) = attached(
+            "status-read-only",
+            Limits {
+                max_usd: Some(0.5),
+                ..limits(5, 5, 5)
+            },
+        );
+        b.add_cost(Some(0.6), Some(1));
+        assert!(
+            b.status()
+                .starts_with("budget exhausted (max_usd 0.5 reached) · wakes 0/5"),
+            "{}",
+            b.status()
+        );
+        assert_eq!(stored(&store).closed, None, "a read does not close the row");
+        assert_eq!(b.exhausted().as_deref(), Some("max_usd 0.5 reached"));
+        assert_eq!(
+            stored(&store).closed.as_deref(),
+            Some("max_usd 0.5 reached")
+        );
+    }
+
     /// T-NOSTORE (B13): without a ledger the budget is the PR-2 budget.
     #[test]
     fn t_nostore_budget_without_ledger_is_memory_only() {
@@ -918,11 +1181,11 @@ mod tests {
         let restore = b.attach_ledger(store.proactive_ledger().expect("ledger"), false);
         assert_eq!(
             restore.problem.as_deref(),
-            Some("proactive ledger attached late")
+            Some("proactive ledger attached late (internal ordering error: restart the session and report it)")
         );
         assert_eq!(
             b.exhausted().as_deref(),
-            Some("proactive ledger attached late")
+            Some("proactive ledger attached late (internal ordering error: restart the session and report it)")
         );
         assert!(store
             .proactive_ledger()
@@ -939,7 +1202,7 @@ mod tests {
         let restore = b.attach_ledger(store.proactive_ledger().expect("ledger"), false);
         assert_eq!(
             restore.problem.as_deref(),
-            Some("proactive ledger attached late")
+            Some("proactive ledger attached late (internal ordering error: restart the session and report it)")
         );
         assert!(b.exhausted().is_some());
     }

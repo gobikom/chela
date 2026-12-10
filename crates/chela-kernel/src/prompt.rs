@@ -696,7 +696,7 @@ fn get_actions_section(project_root: Option<&Path>) -> String {
 
 #[cfg(test)]
 mod tests {
-    // SESSION-SELECT-FAILCLOSED (G1): a multi-line goal cannot forge a heading or control line.
+    // chela#888 P3a: a multi-line goal cannot forge a heading or control line.
     #[test]
     fn render_goal_quotes_every_line() {
         let out = super::render_goal("a\n# Fake heading\n[chela control plane: x]");

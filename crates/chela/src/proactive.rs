@@ -851,6 +851,9 @@ where
 /// chela#999 PR-2: the budget closed. Prints the one line, stops further wakes (a
 /// disarmed hub with no pending timers) and returns the event to emit. Running agents
 /// are not cancelled.
+/// chela#1059 L10: the event goes out through `emit_lossy`. A write failure other than a
+/// broken pipe loses this stream line but marks delivery failed (the process then exits
+/// Internal); the elog line below and the `proactive_state` row are the durable record.
 pub(crate) fn on_budget_exhausted(reason: &str, hub: Option<&WakeHub>) -> Event {
     elog!("[proactive] budget exhausted ({reason}): no new wakes or agents this session");
     if let Some(hub) = hub {
@@ -864,6 +867,8 @@ pub(crate) fn on_budget_exhausted(reason: &str, hub: Option<&WakeHub>) -> Event 
 
 /// chela#999 PR-2: charge one wake before its turn. `.0` is true when the turn may run;
 /// `.1` is the event to emit (a charge, or the first exhaustion). No budget: free.
+/// chela#1074: a refusal whose close was already reported (at restore) emits nothing but still
+/// disarms the hub.
 pub(crate) fn charge_wake(
     budget: Option<&ProactiveBudget>,
     hub: &WakeHub,
@@ -881,12 +886,14 @@ pub(crate) fn charge_wake(
                 max: budget.limits().max_wakes,
             }),
         ),
-        Err(refusal) => (
-            false,
-            refusal
-                .first
-                .then(|| on_budget_exhausted(&refusal.reason, Some(hub))),
-        ),
+        Err(refusal) if refusal.first => {
+            (false, Some(on_budget_exhausted(&refusal.reason, Some(hub))))
+        }
+        // chela#1074: a close already reported (at restore) still stops further wakes.
+        Err(_) => {
+            hub.disarm();
+            (false, None)
+        }
     }
 }
 
@@ -902,7 +909,7 @@ pub(crate) fn budget_closed_event(
     }
     budget
         .note_exhausted()
-        .then(|| on_budget_exhausted(&budget.exhausted().unwrap_or_default(), Some(hub)))
+        .map(|reason| on_budget_exhausted(&reason, Some(hub)))
 }
 
 /// A STOP file held a wake: `hard` also cancels the session token, which
@@ -1094,6 +1101,37 @@ mod tests {
         assert!(!go && ev.is_none(), "the exhaustion is reported once");
         assert!(budget_closed_event(Some(&budget), &hub).is_none());
         assert!(charge_wake(None, &hub).0);
+    }
+
+    /// chela#1074: a budget closed and already reported at restore (no `first` refusal is
+    /// left) still disarms the hub that `setup` armed afterwards, on the first wake it refuses.
+    #[test]
+    fn a_wake_refused_after_a_restore_close_disarms_the_hub() {
+        let hub = WakeHub::new(MIN_WAKE_GAP);
+        let budget = ProactiveBudget::new(chela_tools::budget::Limits::default());
+        budget.close("stored proactive state unreadable");
+        assert_eq!(
+            budget.note_exhausted().as_deref(),
+            Some("stored proactive state unreadable")
+        );
+        hub.arm();
+        let (go, ev) = charge_wake(Some(&budget), &hub);
+        assert_eq!((go, ev.is_none(), hub.armed()), (false, true, false));
+    }
+
+    /// chela#1059 L10: the once-only budget audit line is also on stderr, not only on the
+    /// (lossy) stream.
+    #[test]
+    fn budget_exhausted_is_also_logged() {
+        let src = include_str!("proactive.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let start = prod.find("pub(crate) fn on_budget_exhausted(").expect("fn");
+        let body = &prod[start..start + prod[start..].find("\n}\n").expect("fn end")];
+        assert_eq!(
+            body.matches(r#"elog!("[proactive] budget exhausted ({reason}): no new wakes or agents this session");"#)
+                .count(),
+            1
+        );
     }
 
     /// A cost-closed budget is found at the turn end once.

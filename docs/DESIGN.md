@@ -270,7 +270,12 @@ resume(session_id) -> session                           # reattach from SQLite s
   retryable?}`,
   `provider_usage {iteration, model, side_call, input_tokens, output_tokens,
   cache_creation_input_tokens, cache_read_input_tokens, usage_missing}`, `task_start {model}`,
-  `task_end {cost_usd, usage}`, `process_end {total_cost_usd, usage}`. Non-fatal `error`
+  `task_end {cost_usd, usage}`, `process_end {total_cost_usd, usage}`,
+  `budget_raised {from, to}` (`--proactive-raise-limits`; each a limit object
+  `{max_wakes, max_spawns, max_forks, max_usd?, max_tokens?}` with an absent cap omitted,
+  chela#1074), `session_note {kind, path, errno}` (kinds include `identity_record_failed`, and
+  `session_store_unavailable` when the session store at `path` cannot be opened; `errno` is
+  the OS error, 0 when the failure is not an OS error; chela#1074). Non-fatal `error`
   events (`fatal: false`) are diagnostics: e.g. `bash_unavailable`, `provider_warning`,
   `memory_*`, and the kernel notes `goal_nudge` / `unplanned_edit_warning` (chela#1192 K4).
   Every `error` event's `code` and `message` are credential-pattern redacted and made one
