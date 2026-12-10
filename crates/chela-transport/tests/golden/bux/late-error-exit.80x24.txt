@@ -1,0 +1,18 @@
+├─ bash: command="ls d1"
+├─ bash: command="ls d2"
+│  └─ ✓ (0 chars) 0.1s
+├─ bash: +3 more calls
+
+Reading the files.
+
+
+│  └─ ✓ (0 chars) 0.1s
+├─ bash: a collapsed call failed ✗ exit 2 "boom"
+├─ bash: command="ls e6"
+├─ bash: command="ls e7"
+│  └─ ✓ (0 chars) 0.1s
+│  └─ ✓ (0 chars) 0.1s
+├─ bash: +3 more calls (0.0KB, 0.3s, 1 error) ✗ "exit 2: boom"
+
+Done.
+

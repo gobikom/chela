@@ -1,11 +1,139 @@
+use chela_transport::main_compat;
 pub use chela_transport::scrub::pattern_scrub;
 use chela_transport::scrub::{is_pattern_label, pattern_spans, replace_spans, Span};
+use chela_transport::text::{joined_keeps, sanitize_one_line, separator_forms, Preview};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 const REDACTION_MARKER_PREFIX: &str = "[REDACTED:";
 const REDACTION_MARKER_SUFFIX: &str = "]";
 const INCOMPLETE_GUARD_NOTICE: &str = "[output truncated — potential secret boundary]";
+/// chela#1142: rows a tool-result preview shows.
+pub const PREVIEW_LINES: usize = 3;
+/// chela#1142: a larger source is not previewed (`Preview::Unavailable`), bounding the
+/// display redaction's CPU per call.
+pub const PREVIEW_SOURCE_MAX: usize = 1 << 20;
+
+/// BUX-3 #1114 item 1: `text` with one level of JSON string escapes decoded, plus `at[i]`,
+/// the raw byte offset of view byte `i` (`at[view.len()] == text.len()`). `None` when
+/// `text` holds no `\`. A malformed escape or a lone surrogate is copied literally.
+fn json_unescaped(text: &str) -> Option<(String, Vec<usize>)> {
+    fn hex4(raw: &str, at: usize) -> Option<u32> {
+        let digits = raw.get(at + 2..at + 6)?;
+        let ok = raw[at..].starts_with("\\u") && digits.chars().all(|c| c.is_ascii_hexdigit());
+        ok.then(|| u32::from_str_radix(digits, 16).ok()).flatten()
+    }
+    if !text.contains('\\') {
+        return None;
+    }
+    let mut view = String::with_capacity(text.len());
+    let mut at = Vec::with_capacity(text.len() + 1);
+    let mut push = |view: &mut String, c: char, raw_at: usize| {
+        view.push(c);
+        at.extend(std::iter::repeat_n(raw_at, c.len_utf8()));
+    };
+    let mut i = 0;
+    while let Some(c) = text[i..].chars().next() {
+        let (decoded, len) = if c == '\\' {
+            match text.as_bytes().get(i + 1) {
+                Some(b'"') => (Some('"'), 2),
+                Some(b'\\') => (Some('\\'), 2),
+                Some(b'/') => (Some('/'), 2),
+                Some(b'b') => (Some('\u{8}'), 2),
+                Some(b'f') => (Some('\u{c}'), 2),
+                Some(b'n') => (Some('\n'), 2),
+                Some(b'r') => (Some('\r'), 2),
+                Some(b't') => (Some('\t'), 2),
+                Some(b'u') => match hex4(text, i) {
+                    Some(hi @ 0xD800..=0xDBFF) => match hex4(text, i + 6) {
+                        Some(lo @ 0xDC00..=0xDFFF) => {
+                            let code = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                            (char::from_u32(code), 12)
+                        }
+                        _ => (None, 1),
+                    },
+                    Some(code) => (char::from_u32(code), 6),
+                    None => (None, 1),
+                },
+                _ => (None, 1),
+            }
+        } else {
+            (None, c.len_utf8())
+        };
+        match decoded {
+            Some(d) => push(&mut view, d, i),
+            // A plain char, a malformed escape or a lone surrogate: copied literally.
+            None => {
+                for (k, ch) in text[i..i + len].char_indices() {
+                    push(&mut view, ch, i + k);
+                }
+            }
+        }
+        i += len;
+    }
+    at.push(text.len());
+    Some((view, at))
+}
+
+/// PR #1353 r10: `spans` found on a view of `text` (`at[i]`: the byte of `text` view byte
+/// `i` came from), as ranges of `text`: the first matched char's start through the last
+/// matched char's end, so a char the view dropped between them is covered too.
+fn spans_back(text: &str, at: &[usize], spans: Vec<Span>) -> Vec<Span> {
+    let char_end = |i: usize| i + text[i..].chars().next().map_or(0, char::len_utf8);
+    spans
+        .into_iter()
+        .filter(|span| !span.range.is_empty())
+        .map(|span| Span {
+            range: at[span.range.start]..char_end(at[span.range.end - 1]),
+            ..span
+        })
+        .collect()
+}
+
+/// PR #1353 r11 (I1): `at[i]`, the byte of `text` that byte `i` of `shown` came from, for
+/// `shown` a [`main_compat`] helper's output of `text`: its chars in order, some dropped, a
+/// line break or a separator folded into a space. Each char aligns with the next char of
+/// `text` that it equals or folds from (a dropped char never equals a later kept one).
+fn aligned_at(text: &str, shown: &str) -> Vec<usize> {
+    let mut source = text.char_indices();
+    let mut at = Vec::with_capacity(shown.len());
+    for c in shown.chars() {
+        let folds = |s: char| matches!(s, '\n' | '\t' | '\r' | '\u{2028}' | '\u{2029}');
+        let i = source
+            .find(|&(_, s)| s == c || (c == ' ' && folds(s)))
+            .map_or(text.len(), |(i, _)| i);
+        at.extend(std::iter::repeat_n(i, c.len_utf8()));
+    }
+    at
+}
+
+/// PR #1353 r10: [`replace_spans`] plus `at[i]`, the byte of `text` output byte `i` came
+/// from (every byte of a marker maps to the start of the span it replaced).
+fn replaced_at(text: &str, mut spans: Vec<Span>) -> (String, Vec<usize>) {
+    spans.sort_by_key(|s| (s.range.start, std::cmp::Reverse(s.range.end)));
+    let (mut out, mut at) = (String::with_capacity(text.len()), Vec::new());
+    let (mut cursor, mut i) = (0, 0);
+    while i < spans.len() {
+        let (start, mut end, mut j) = (spans[i].range.start, spans[i].range.end, i + 1);
+        while j < spans.len() && spans[j].range.start < end {
+            end = end.max(spans[j].range.end);
+            j += 1;
+        }
+        let group = spans[i..j].iter().map(|s| Span {
+            range: s.range.start - start..s.range.end - start,
+            ..s.clone()
+        });
+        let marker = replace_spans(&text[start..end], group.collect());
+        out.push_str(&text[cursor..start]);
+        at.extend(cursor..start);
+        out.push_str(&marker);
+        at.extend(std::iter::repeat_n(start, marker.len()));
+        (cursor, i) = (end, j);
+    }
+    out.push_str(&text[cursor..]);
+    at.extend(cursor..text.len());
+    (out, at)
+}
 
 /// Pure matching engine for exact-value secret redaction.
 ///
@@ -76,6 +204,13 @@ impl SecretRedactor {
     #[must_use]
     pub fn display_spans(&self, text: &str) -> Vec<Span> {
         let mut spans = pattern_spans(text);
+        spans.extend(self.known_spans(text));
+        spans
+    }
+
+    /// The known-value half of [`Self::display_spans`].
+    fn known_spans(&self, text: &str) -> Vec<Span> {
+        let mut spans = Vec::new();
         let markers = marker_ranges(text, |label| {
             is_pattern_label(label) || self.entries.iter().any(|(k, _)| k == label)
         });
@@ -107,6 +242,238 @@ impl SecretRedactor {
     #[must_use]
     pub fn redact_for_display(&self, text: &str) -> String {
         replace_spans(text, self.display_spans(text))
+    }
+
+    /// BUX-3 #1114 item 1: spans of `text` found on its one-level JSON-unescaped view
+    /// (known values and credential shapes), mapped back onto `text`. Empty when `text`
+    /// holds no `\\`.
+    fn json_view_spans(&self, text: &str) -> Vec<Span> {
+        let Some((view, at)) = json_unescaped(text) else {
+            return Vec::new();
+        };
+        self.display_spans(&view)
+            .into_iter()
+            .map(|span| Span {
+                range: at[span.range.start]..at[span.range.end],
+                ..span
+            })
+            .filter(|span| !span.range.is_empty())
+            .collect()
+    }
+
+    /// BUX-3 r1: spans found on the separator- and zero-width-deleted form of `text`
+    /// ([`joined_keeps`]; `\n` stays), as ranges of `text`. Empty when nothing is deleted.
+    fn joined_spans(&self, text: &str) -> Vec<Span> {
+        self.spans_on_joined(text, joined_keeps, |joined| self.display_spans(joined))
+    }
+
+    /// BUX-3 tester r2: known values (never credential shapes) found on the [`joined_keeps`]
+    /// form with every line break deleted too, so a value a raw tab, CR, VT, FF, `\n` or
+    /// CRLF splits is masked across it.
+    fn line_joined_known_spans(&self, text: &str) -> Vec<Span> {
+        let keeps = |c: char| c != '\n' && joined_keeps(c);
+        self.spans_on_joined(text, keeps, |joined| self.known_spans(joined))
+    }
+
+    /// Spans `find` returns on the form of `text` that keeps only the chars `keeps`
+    /// accepts, as ranges of `text`. Empty when nothing is deleted.
+    fn spans_on_joined(
+        &self,
+        text: &str,
+        keeps: impl Fn(char) -> bool,
+        find: impl Fn(&str) -> Vec<Span>,
+    ) -> Vec<Span> {
+        let (mut joined, mut joined_at) = (String::new(), Vec::new());
+        for (i, c) in text.char_indices().filter(|(_, c)| keeps(*c)) {
+            joined.push(c);
+            joined_at.extend(i..i + c.len_utf8());
+        }
+        if joined.len() == text.len() {
+            return Vec::new();
+        }
+        // BUX-3 r3 (I1): the end maps through the last matched byte, so the chars deleted
+        // after the value (a line break, a tab) stay outside the span.
+        find(&joined)
+            .into_iter()
+            .filter(|span| !span.range.is_empty())
+            .map(|span| Span {
+                range: joined_at[span.range.start]..joined_at[span.range.end - 1] + 1,
+                ..span
+            })
+            .collect()
+    }
+
+    /// BUX-3 r1 (I2): [`Self::joined_spans`] of the JSON-unescaped view (a value split by
+    /// an escaped `\u200b` or `\t`), mapped back onto `text`. Empty when `text` holds no `\\`.
+    /// PR #1353 r7 (I1): plus [`Self::line_joined_known_spans`] of the view, so a known
+    /// value split by an escaped `\n`, `\u000a` or `\r\n` is masked too (known values only).
+    fn json_joined_spans(&self, text: &str) -> Vec<Span> {
+        let Some((view, at)) = json_unescaped(text) else {
+            return Vec::new();
+        };
+        let mut spans = self.joined_spans(&view);
+        spans.extend(self.line_joined_known_spans(&view));
+        spans
+            .into_iter()
+            .map(|span| Span {
+                range: at[span.range.start]..at[span.range.end],
+                ..span
+            })
+            .filter(|span| !span.range.is_empty())
+            .collect()
+    }
+
+    /// BUX-3 #1114 item 1: [`Self::redact_for_display`], plus the spans a JSON-escaped
+    /// spelling (`\"`, `\\`, `\t`, `\n`, `\uXXXX`, …) of a known value or a credential
+    /// shape takes in `text`, a value split by an escaped separator or zero-width char
+    /// included (BUX-3 r1). For display sinks that show JSON-rendered text.
+    #[must_use]
+    pub fn redact_for_display_json(&self, text: &str) -> String {
+        replace_spans(text, self.display_json_spans(text))
+    }
+
+    /// The spans [`Self::redact_for_display_json`] replaces.
+    fn display_json_spans(&self, text: &str) -> Vec<Span> {
+        let mut spans = self.display_spans(text);
+        spans.extend(self.json_view_spans(text));
+        spans.extend(self.json_joined_spans(text));
+        // BUX-3 tester r2: a known value a RAW tab, CR, VT, FF, zero-width char or line
+        // break splits, found on the raw text before cleaning folds it into a space. Known
+        // values only: a credential shape would run on into the next word.
+        spans.extend(self.line_joined_known_spans(text));
+        spans
+    }
+
+    /// PR #1353 r10 (I1), the superset rule: the spans main's `display_safe` (be86f77b)
+    /// masks in `text` — redact, sanitise every line, join, redact the joined text once —
+    /// as ranges of `text`. `first` is that first redaction's spans
+    /// ([`Self::display_spans`] of `text`); they are not repeated in the result. r11: lines
+    /// are sanitised by main's own [`main_compat::sanitize_one_line`].
+    fn main_display_spans(&self, text: &str, first: &[Span]) -> Vec<Span> {
+        let (r1, r1_at) = replaced_at(text, first.to_vec());
+        let (mut shown, mut at) = (String::with_capacity(r1.len()), Vec::new());
+        for (k, line) in r1.lines().enumerate() {
+            let base = line.as_ptr() as usize - r1.as_ptr() as usize;
+            if k > 0 {
+                shown.push('\n');
+                at.push(r1_at[base - 1]);
+            }
+            let clean = main_compat::sanitize_one_line(line);
+            let clean_at = aligned_at(line, &clean);
+            shown.push_str(&clean);
+            at.extend(clean_at.iter().map(|i| r1_at[base + i]));
+        }
+        spans_back(text, &at, self.display_spans(&shown))
+    }
+
+    /// Main's `redact_separated` (be86f77b) spans: on the spaced form, and on the
+    /// separator-deleted form mapped onto it (`joined_at`).
+    fn separated_spans(&self, spaced: &str, joined: &str, joined_at: &[usize]) -> Vec<Span> {
+        let mut spans = self.display_spans(spaced);
+        if joined != spaced {
+            for span in self.display_spans(joined) {
+                let range = joined_at[span.range.start]..joined_at[span.range.end];
+                if !range.is_empty() {
+                    spans.push(Span { range, ..span });
+                }
+            }
+        }
+        spans
+    }
+
+    /// chela#1261: show the spaced form, with spans from it, from the separator- and
+    /// zero-width-deleted form (BUX-3), and from its JSON-unescaped view (#1114 item 1).
+    /// BUX-3: the raw text is redacted first, so a known value holding a tab or a newline
+    /// (which the spaced form turns into a space) is still found. PR #1353 r10: that first
+    /// redaction also masks every span main's `redact_separated` finds, mapped onto `text`;
+    /// r11 (I1): on main's own forms ([`main_compat::separator_forms`], whose joined form
+    /// keeps the zero-width chars a BUX-3 joined form drops).
+    #[must_use]
+    pub fn redact_separated(&self, text: &str) -> String {
+        let main = main_compat::separator_forms(text);
+        let main_spans = self.separated_spans(&main.spaced, &main.joined, &main.joined_at);
+        let mut spans = self.display_json_spans(text);
+        spans.extend(spans_back(
+            text,
+            &aligned_at(text, &main.spaced),
+            main_spans,
+        ));
+        let forms = separator_forms(&replace_spans(text, spans));
+        let mut spans = self.separated_spans(&forms.spaced, &forms.joined, &forms.joined_at);
+        spans.extend(self.json_view_spans(&forms.spaced));
+        replace_spans(&forms.spaced, spans)
+    }
+
+    /// chela#1012 + chela#1014: tool output as the terminal may show it — redacted (JSON
+    /// spellings included), each line made control/bidi-free, then each line redacted
+    /// again on its shown and its separator/zero-width-deleted forms (B11 r2: the result
+    /// is a fixed point of the redaction), then the shown lines joined once more (BUX-3
+    /// r1, as main did). Line breaks stay. PR #1353 r10 (I1): the first redaction also
+    /// masks every span main's algorithm finds ([`Self::main_display_spans`]), so what
+    /// main masks is never shown (a key whose header a NUL or a ZWSP splits included).
+    #[must_use]
+    pub fn display_safe(&self, text: &str) -> String {
+        let mut spans = self.display_json_spans(text);
+        spans.extend(self.main_display_spans(text, &self.display_spans(text)));
+        let redacted = replace_spans(text, spans);
+        let lines: Vec<String> = redacted
+            .lines()
+            .map(|line| self.redact_separated(&sanitize_one_line(line)))
+            .collect();
+        // BUX-3 r1 (I1): once more over the shown lines joined, as main did, and on their
+        // zero-width-deleted form, so a value spanning a line break the source spelled
+        // differently (CRLF, an escape or a zero-width char before it) is still found.
+        let shown = lines.join("\n");
+        let mut spans = self.display_spans(&shown);
+        spans.extend(self.json_view_spans(&shown));
+        spans.extend(self.json_joined_spans(&shown));
+        spans.extend(self.joined_spans(&shown));
+        replace_spans(&shown, spans)
+    }
+
+    /// BUX-3 tester r2: a one-line label or message (`label_safe`, a provider warning):
+    /// redacted on the raw text first, then made one control-free line, then
+    /// [`Self::display_safe`] again, so no separator is folded into a space unredacted.
+    /// PR #1353 r10: the first redaction also masks, mapped onto `text`, every span main's
+    /// one-line paths find: `label_safe` (main `display_safe` of the cleaned line) and
+    /// `display_label` (`redact_for_display` of the visible line). r11: on main's own
+    /// [`main_compat`] forms of the line.
+    #[must_use]
+    pub fn one_line_safe(&self, text: &str) -> String {
+        let mut spans = self.display_json_spans(text);
+        let clean = main_compat::sanitize_one_line(text);
+        let mut main = self.display_spans(&clean);
+        main.extend(self.main_display_spans(&clean, &main));
+        let visible = main_compat::visible_one_line(text);
+        spans.extend(spans_back(text, &aligned_at(text, &clean), main));
+        let visible_spans = self.display_spans(&visible);
+        spans.extend(spans_back(text, &aligned_at(text, &visible), visible_spans));
+        self.display_safe(&sanitize_one_line(&replace_spans(text, spans)))
+    }
+
+    /// chela#1142: the preview of a tool's COMPLETE output: [`Self::display_safe`] over the
+    /// whole source first, only then the first [`PREVIEW_LINES`] non-blank lines are
+    /// picked (ends trimmed) and the rest counted. A source over [`PREVIEW_SOURCE_MAX`]
+    /// bytes is `Unavailable`.
+    #[must_use]
+    pub fn preview(&self, source: &str) -> Preview {
+        if source.len() > PREVIEW_SOURCE_MAX {
+            return Preview::Unavailable;
+        }
+        let safe = self.display_safe(source);
+        let mut rest = safe
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.trim().is_empty());
+        let lines = rest
+            .by_ref()
+            .take(PREVIEW_LINES)
+            .map(str::to_string)
+            .collect();
+        Preview::Lines {
+            lines,
+            more: rest.count(),
+        }
     }
 
     /// Redact, then — if the capture is incomplete — conservatively truncate
@@ -753,5 +1120,838 @@ mod tests {
         assert_eq!(sr.push("again\n").as_deref(), Some("again\n"));
         sr.reset();
         assert_eq!(sr.finish(), None);
+    }
+
+    /// BUX-3 T-P3: no window of `width` consecutive chars of `secret` is visible in `out`
+    /// (zero-width characters removed first, so a split cannot hide a fragment).
+    fn assert_no_fragment(out: &str, secret: &str, width: usize) {
+        let seen = chela_transport::text::visible_one_line(out);
+        let chars: Vec<char> = secret.chars().collect();
+        for window in chars.windows(width.min(chars.len())) {
+            let frag: String = window.iter().collect();
+            assert!(!seen.contains(&frag), "{frag:?} of {secret:?} in {out:?}");
+        }
+    }
+
+    /// BUX-3 #1114 item 1: each JSON spelling of a known value is masked on the display
+    /// sinks; benign escapes and a trailing lone `\` are unchanged.
+    #[test]
+    fn redact_for_display_json_masks_escaped_spellings() {
+        let r = SecretRedactor::new(&secrets(&[
+            ("BUX_Q", "a\"b-sekq"),
+            ("BUX_BS", "a\\b-sekbs"),
+            ("BUX_TAB", "sektab\tvalue777"),
+            ("BUX_NL", "seknl\nvalue888"),
+            ("BUX_SL", "sek/slash777"),
+            ("BUX_SECRET", "sekritvalue123456"),
+            ("BUX_UP", "SEKUPPER"),
+            ("BUX_AMP", "sek&amp777"),
+        ]));
+        for (raw, name) in [
+            (r#"{"stdout": "x a\"b-sekq y"}"#, "BUX_Q"),
+            (r#"{"stdout": "x a\\b-sekbs y"}"#, "BUX_BS"),
+            (r#"{"stdout": "x sektab\tvalue777 y"}"#, "BUX_TAB"),
+            (r#"{"stdout": "x seknl\nvalue888 y"}"#, "BUX_NL"),
+            (r#"{"stdout": "x sek\/slash777 y"}"#, "BUX_SL"),
+            (r#"{"stdout": "x \u0073ekritvalue123456 y"}"#, "BUX_SECRET"),
+            (r#"{"stdout": "x \u0053EKUPPER y"}"#, "BUX_UP"),
+            (r#"{"stdout": "x sek\u0026amp777 y"}"#, "BUX_AMP"),
+        ] {
+            let out = r.redact_for_display_json(raw);
+            assert!(
+                out.contains(&format!("[REDACTED:{name}]")),
+                "{raw} -> {out}"
+            );
+            assert!(out.starts_with(r#"{"stdout": "x "#), "{out}");
+            assert!(out.ends_with(r#" y"}"#), "{out}");
+            assert_ne!(r.redact_for_display(raw), out, "fails on main: {raw}");
+        }
+        for benign in [r"C:\new\path", r"tail \", r"\uD83D lone", r"\u12 short"] {
+            assert_eq!(r.redact_for_display_json(benign), benign);
+        }
+        // A surrogate pair is decoded as one char; the text around it maps back.
+        let out = r.redact_for_display_json(r"\uD83D\uDE00 \u0073ekritvalue123456");
+        assert_eq!(out, r"\uD83D\uDE00 [REDACTED:BUX_SECRET]");
+    }
+
+    /// BUX-3: a tool-call string whose known value holds a tab or a newline is masked on
+    /// the call line too (the raw pass runs before the separators are folded).
+    #[test]
+    fn redact_separated_masks_separator_holding_values() {
+        let r = SecretRedactor::new(&secrets(&[
+            ("BUX_TAB", "sektab\tvalue777"),
+            ("BUX_NL", "seknl\nvalue888"),
+            ("BUX_SECRET", "sekritvalue123456"),
+        ]));
+        assert_eq!(
+            r.redact_separated("tab sektab\tvalue777"),
+            "tab [REDACTED:BUX_TAB]"
+        );
+        assert_eq!(
+            r.redact_separated("nl seknl\nvalue888"),
+            "nl [REDACTED:BUX_NL]"
+        );
+        assert_eq!(
+            r.redact_separated("vs sek\u{FE0F}ritvalue123456"),
+            "vs [REDACTED:BUX_SECRET]"
+        );
+        assert_eq!(r.redact_separated("a\tb"), "a b");
+    }
+
+    /// BUX-3 #1114 item 1: the decoded view maps every byte back to its raw escape.
+    #[test]
+    fn json_unescaped_maps_view_bytes_to_raw_offsets() {
+        assert!(json_unescaped("plain").is_none());
+        let (view, at) = json_unescaped(r#"a\tb\u00e9c"#).unwrap();
+        assert_eq!(view, "a\tb\u{e9}c");
+        assert_eq!(at, vec![0, 1, 3, 4, 4, 10, 11]);
+    }
+
+    /// BUX-3 T-P2: three non-blank lines and a count of the rest; a source over the cap
+    /// is unavailable; a value spanning two lines is masked before any line is picked.
+    #[test]
+    fn preview_picks_lines_after_redacting_the_whole_source() {
+        let r = SecretRedactor::new(&secrets(&[("BUX_NL", "sekrit\nvalue888")]));
+        assert_eq!(
+            r.preview("l1\n\nl2  \nl3\nl4\n\nl5\n"),
+            Preview::Lines {
+                lines: vec!["l1".into(), "l2".into(), "l3".into()],
+                more: 2,
+            }
+        );
+        assert_eq!(
+            r.preview(&"a".repeat(PREVIEW_SOURCE_MAX + 1)),
+            Preview::Unavailable
+        );
+        assert!(matches!(
+            r.preview(&"a".repeat(PREVIEW_SOURCE_MAX)),
+            Preview::Lines { .. }
+        ));
+        let Preview::Lines { lines, more } = r.preview("l1\nl2\nkey sekrit\nvalue888 end\nl5")
+        else {
+            panic!("lines");
+        };
+        assert!(lines[2].contains("[REDACTED:"), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains("sekrit")), "{lines:?}");
+        assert_eq!(more, 1);
+        assert_eq!(
+            r.preview(""),
+            Preview::Lines {
+                lines: vec![],
+                more: 0
+            }
+        );
+    }
+
+    /// BUX-3 T-P3: canaries split by U+FE0F, U+200B and U+200D, a VS16-split token, and
+    /// values holding a tab or a newline: every output holds a marker and no fragment.
+    #[test]
+    fn display_safe_and_preview_canaries() {
+        let secret = "sekritvalue123456";
+        let r = SecretRedactor::new(&secrets(&[
+            ("BUX_SECRET", secret),
+            ("BUX_TAB", "sektab\tvalue777"),
+            ("BUX_NL", "seknl\nvalue888"),
+        ]));
+        let token = format!("ghp_{}", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let cases = [
+            (
+                "x sek\u{FE0F}ritvalue123456 y".to_string(),
+                secret.to_string(),
+            ),
+            (
+                "x sek\u{200B}ritvalue123456 y".to_string(),
+                secret.to_string(),
+            ),
+            (
+                "x sek\u{200D}ritvalue123456 y".to_string(),
+                secret.to_string(),
+            ),
+            (format!("x g\u{FE0F}{} y", &token[1..]), token.clone()),
+            ("x sektab\tvalue777 y".to_string(), "sektabvalue777".into()),
+            ("x seknl\nvalue888 y".to_string(), "seknlvalue888".into()),
+        ];
+        for (input, canary) in &cases {
+            let safe = r.display_safe(input);
+            let Preview::Lines { lines, .. } = r.preview(input) else {
+                panic!("lines");
+            };
+            for out in [safe, lines.join("\n")] {
+                assert!(out.contains("[REDACTED:"), "{input:?} -> {out:?}");
+                assert_no_fragment(&out, canary, 6);
+            }
+        }
+        // Benign Thai marks and an emoji ZWJ sequence display unchanged.
+        let benign = "สวัสดี 👩\u{200D}💻 ok";
+        assert_eq!(r.display_safe(benign), benign);
+    }
+
+    /// BUX-3 review r1 I1: a multi-line value whose line break the output spells
+    /// differently (CRLF, an escape or a zero-width char before the newline) is masked by
+    /// `display_safe` and the preview, as on main.
+    #[test]
+    fn display_safe_masks_a_value_across_a_respelled_line_break() {
+        let r = SecretRedactor::new(&secrets(&[("ML", "seknl\nvalue888")]));
+        for brk in ["\r\n", "\u{1b}\n", "\u{200B}\n", "\u{FE0F}\n"] {
+            let input = format!("x seknl{brk}value888 y");
+            assert_eq!(r.display_safe(&input), "x [REDACTED:ML] y", "{input:?}");
+            let Preview::Lines { lines, more } = r.preview(&input) else {
+                panic!("lines");
+            };
+            assert_eq!(lines, ["x [REDACTED:ML] y"], "{input:?}");
+            assert_eq!(more, 0);
+        }
+    }
+
+    /// BUX-3 tester r2: a contiguous value split by a RAW tab, CR, CRLF, VT or FF is masked
+    /// by `display_safe`, the preview, `redact_separated` and the one-line label path: the
+    /// separator-aware match runs on the raw text, before cleaning folds it into a space.
+    #[test]
+    fn raw_separator_split_values_are_masked_before_cleaning() {
+        let secret = "left13right13";
+        let r = SecretRedactor::new(&secrets(&[("R2", secret)]));
+        for sep in ["\t", "\r", "\r\n", "\n", "\u{b}", "\u{c}", "\t\r"] {
+            let input = format!("x left13{sep}right13 y");
+            let Preview::Lines { lines, .. } = r.preview(&input) else {
+                panic!("lines");
+            };
+            for out in [
+                r.display_safe(&input),
+                lines.join("\n"),
+                r.redact_separated(&input),
+                r.one_line_safe(&input),
+                r.redact_for_display_json(&input),
+            ] {
+                assert!(out.contains("[REDACTED:R2]"), "{input:?} -> {out:?}");
+                assert_no_fragment(&out, secret, 6);
+            }
+            assert_eq!(lines, ["x [REDACTED:R2] y"], "{input:?}");
+        }
+        // Text that only looks split (no registered value across it) keeps its line break.
+        assert_eq!(r.display_safe("left13\nother"), "left13\nother");
+    }
+
+    /// BUX-3 review r1 I2: a value split by a JSON-escaped zero-width character or
+    /// separator is masked on every display path: stream-json, `-v` and the preview.
+    #[test]
+    fn escaped_split_values_are_masked_on_every_path() {
+        let secret = "sekritvalue123456";
+        let r = SecretRedactor::new(&secrets(&[("BUX_SECRET", secret)]));
+        for esc in [
+            r"\u200b", r"\u200B", r"\u200d", r"\u00ad", r"\ufe0f", r"\t", r"\r",
+            // PR #1353 r7 (I1): an escaped line break, as a raw one is (tester r2).
+            r"\n", r"\u000a", r"\u000A", r"\r\n",
+        ] {
+            let input = format!("x sek{esc}ritvalue123456 y");
+            let json = r.redact_for_display_json(&input);
+            assert_eq!(json, "x [REDACTED:BUX_SECRET] y", "{input}");
+            let safe = r.display_safe(&input);
+            assert_eq!(safe, "x [REDACTED:BUX_SECRET] y", "{input}");
+            let Preview::Lines { lines, .. } = r.preview(&input) else {
+                panic!("lines");
+            };
+            assert_eq!(lines, ["x [REDACTED:BUX_SECRET] y"], "{input}");
+            assert!(r.redact_separated(&input).contains("[REDACTED:"), "{input}");
+        }
+        // Inside pretty JSON, with a surrogate pair before it; the rest maps back.
+        let out = r.redact_for_display_json(r#"{"o": "\uD83D\uDE00 sek\u200britvalue123456\n"}"#);
+        assert_eq!(out, r#"{"o": "\uD83D\uDE00 [REDACTED:BUX_SECRET]\n"}"#);
+        // No registered value spans the escaped newline: the text stays byte-identical.
+        let benign = r"sek\nrit value123456 \r\n sekrit";
+        assert_eq!(r.redact_for_display_json(benign), benign);
+        assert_eq!(r.display_safe(benign), benign);
+    }
+
+    /// BUX-3 review r3 I1: a value at the end of a line, contiguous or split, keeps the
+    /// `\n`, `\r\n` or `\t` after it on every display sink, and the preview counts the
+    /// lines after it.
+    #[test]
+    fn a_masked_value_keeps_the_line_break_after_it() {
+        let r = SecretRedactor::new(&secrets(&[("K", "left13right13")]));
+        for value in ["left13right13", "left13\tright13", "left13\u{200B}right13"] {
+            let input = format!("A={value}\nB=next\nC=3\nD=4\n");
+            let safe = "A=[REDACTED:K]\nB=next\nC=3\nD=4";
+            assert_eq!(r.display_safe(&input), safe, "{input:?}");
+            assert_eq!(
+                r.preview(&input),
+                Preview::Lines {
+                    lines: vec!["A=[REDACTED:K]".into(), "B=next".into(), "C=3".into()],
+                    more: 1,
+                },
+                "{input:?}"
+            );
+            assert_eq!(r.one_line_safe(&input), "A=[REDACTED:K] B=next C=3 D=4 ");
+            assert_eq!(r.redact_separated(&input), format!("{safe}\n"));
+            let json = "A=[REDACTED:K]\nB=next\nC=3\nD=4\n";
+            assert_eq!(r.redact_for_display_json(&input), json, "{input:?}");
+
+            let input = format!("A={value}\r\nB=next");
+            assert_eq!(r.display_safe(&input), "A=[REDACTED:K]\nB=next");
+            assert_eq!(r.one_line_safe(&input), "A=[REDACTED:K]  B=next");
+            // PR #1353 r10, superset rule: main's `redact_separated` maps a joined-form
+            // match's end onto the next kept char, so it masks the CR after the value too.
+            assert_eq!(r.redact_separated(&input), "A=[REDACTED:K]\nB=next");
+            assert_eq!(
+                r.redact_for_display_json(&input),
+                "A=[REDACTED:K]\r\nB=next"
+            );
+
+            let input = format!("A={value}\tB");
+            for out in [r.display_safe(&input), r.one_line_safe(&input)] {
+                assert_eq!(out, "A=[REDACTED:K] B", "{input:?}");
+            }
+            // PR #1353 r10, superset rule: main's `redact_separated` masks the tab too.
+            assert_eq!(r.redact_separated(&input), "A=[REDACTED:K]B", "{input:?}");
+            assert_eq!(r.redact_for_display_json(&input), "A=[REDACTED:K]\tB");
+        }
+    }
+
+    /// BUX-3 review r3: across a fixed corpus (a value at the start, middle and end of a
+    /// line; contiguous or split; multibyte neighbours), every sink shows exactly what it
+    /// shows with a marker spliced in place of the value: no byte outside it is lost.
+    #[test]
+    fn every_byte_outside_a_marker_survives() {
+        let r = SecretRedactor::new(&secrets(&[("K", "left13right13"), ("M", "sekré😀vé😀")]));
+        let sinks = |t: &str| {
+            [
+                ("display_safe", r.display_safe(t)),
+                ("preview", format!("{:?}", r.preview(t))),
+                ("one_line_safe", r.one_line_safe(t)),
+                ("redact_separated", r.redact_separated(t)),
+                ("json", r.redact_for_display_json(t)),
+            ]
+        };
+        let mut adjusted = 0;
+        for (input, spliced) in survival_corpus() {
+            assert_eq!(r.redact_for_display_json(&input), spliced, "{input:?}");
+            let mut want = sinks(&spliced);
+            // PR #1353 r10, superset rule (the only adjustment): main's `redact_separated`
+            // masks a tab or CR between the value and the `\n` that ends its line (its
+            // joined-form end maps onto the next kept char), so there `redact_separated`
+            // shows what main shows. Every other sink, and every other input, is unchanged.
+            let got = sinks(&input);
+            if got[3] != want[3] {
+                adjusted += 1;
+                assert!(
+                    input.contains("\r\n") || input.contains("\t\n"),
+                    "{input:?}"
+                );
+                want[3].1 = main_redact_separated(&r, &input);
+            }
+            assert_eq!(got, want, "{input:?}");
+        }
+        // Trails "\r\n", "\t\n" and "\r\nB=é": 3 of 13, for each of 4 × 5 × 6 contiguous
+        // or raw-split values.
+        assert_eq!(adjusted, 360);
+    }
+
+    /// The byte-survival corpus: `(input, the input with a marker spliced over the value)`.
+    fn survival_corpus() -> Vec<(String, String)> {
+        let values = [
+            ("left13right13", "[REDACTED:K]"),
+            ("left13\tright13", "[REDACTED:K]"),
+            ("left13\u{200B}right13", "[REDACTED:K]"),
+            ("left13\nright13", "[REDACTED:K]"),
+            ("left13\r\nright13", "[REDACTED:K]"),
+            ("sekré😀vé😀", "[REDACTED:M]"),
+            ("sekré\t😀vé😀", "[REDACTED:M]"),
+            ("sekré😀v\u{200B}é😀", "[REDACTED:M]"),
+            // PR #1353 r7 (I1): split by a JSON-escaped line break.
+            (r"left13\nright13", "[REDACTED:K]"),
+            (r"left13\u000aright13", "[REDACTED:K]"),
+            (r"left13\r\nright13", "[REDACTED:K]"),
+            (r"sekré😀v\né😀", "[REDACTED:M]"),
+        ];
+        let before = ["", "first\n", "first\r\n", "é\t"];
+        let leads = ["", "x ", "é ", "ไทย", "😀"];
+        let trails = [
+            "",
+            " y",
+            "é",
+            "\n",
+            "\r\n",
+            "\t",
+            "\t\n",
+            "\nB=next\nC=3",
+            "\r\nB=é",
+            "\u{200B}\nz",
+            r"\n",
+            r"\u000a",
+            r"\r\nB=é",
+        ];
+        let mut out = Vec::new();
+        for pre in before {
+            for lead in leads {
+                for (value, marker) in values {
+                    for trail in trails {
+                        let input = format!("{pre}{lead}{value}{trail}");
+                        out.push((input, format!("{pre}{lead}{marker}{trail}")));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// PR #1353 r10: main's `display_safe` (be86f77b `crates/chela/src/main.rs`), verbatim;
+    /// r11: with main's own helpers ([`main_compat`]), so the oracle cannot drift with HEAD.
+    fn main_display_safe(redactor: &SecretRedactor, output: &str) -> String {
+        let redacted = redactor.redact_for_display(output);
+        let lines: Vec<String> = redacted
+            .lines()
+            .map(main_compat::sanitize_one_line)
+            .collect();
+        // B11 r2 (N1): redact again what the terminal will show, so a secret re-joined by a
+        // stripped character cannot print whole.
+        redactor.redact_for_display(&lines.join("\n"))
+    }
+
+    /// Main's `redact_separated` (be86f77b `crates/chela/src/main.rs`), verbatim, with main's
+    /// own `separator_forms` ([`main_compat`]).
+    fn main_redact_separated(redactor: &SecretRedactor, text: &str) -> String {
+        let forms = main_compat::separator_forms(text);
+        let mut spans = redactor.display_spans(&forms.spaced);
+        if forms.joined != forms.spaced {
+            for span in redactor.display_spans(&forms.joined) {
+                let range = forms.joined_at[span.range.start]..forms.joined_at[span.range.end];
+                if !range.is_empty() {
+                    spans.push(chela_transport::scrub::Span {
+                        range,
+                        label: span.label,
+                        known: span.known,
+                    });
+                }
+            }
+        }
+        chela_transport::scrub::replace_spans(&forms.spaced, spans)
+    }
+
+    /// `text` as compared: each genuine marker one `■`, every blank, control, format and
+    /// zero-width char dropped (they differ between the paths and show nothing).
+    fn normalised(text: &str) -> Vec<char> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let (lit, marker) = match rest.find(REDACTION_MARKER_PREFIX) {
+                Some(at) => match rest[at..].find(']') {
+                    Some(end) => (&rest[..at], Some(at + end + 1)),
+                    None => (rest, None),
+                },
+                None => (rest, None),
+            };
+            out.extend(
+                lit.chars()
+                    .filter(|c| joined_keeps(*c) && !c.is_whitespace()),
+            );
+            match marker {
+                Some(end) => {
+                    out.push('■');
+                    rest = &rest[end..];
+                }
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// The runs of `plain` (the unredacted text main shows) that `main_out` masks: its
+    /// literal pieces are found in `plain` in order, and what lies under each marker is
+    /// masked. An earlier match only shortens a run, so the check stays sound.
+    fn main_masked_runs(plain: &str, main_out: &str) -> Vec<Vec<char>> {
+        let plain = normalised(plain);
+        let main = normalised(main_out);
+        let mut runs = Vec::new();
+        let (mut pos, mut after_marker) = (0, false);
+        for piece in main.split(|c| *c == '■') {
+            let at = if piece.is_empty() {
+                Some(0)
+            } else {
+                plain[pos..].windows(piece.len()).position(|w| w == piece)
+            };
+            let at = at.unwrap_or_else(|| panic!("{piece:?} of {main_out:?} not in {plain:?}"));
+            if after_marker && at > 0 {
+                runs.push(plain[pos..pos + at].to_vec());
+            }
+            (pos, after_marker) = (pos + at + piece.len(), true);
+        }
+        if main.last() == Some(&'■') && pos < plain.len() {
+            runs.push(plain[pos..].to_vec());
+        }
+        runs
+    }
+
+    /// The superset rule: no window (8 chars, or the whole run if shorter) of a run main
+    /// masks shows in `new_out` unless main's own output shows it too. Returns the number of
+    /// windows checked.
+    fn assert_superset(
+        what: &str,
+        input: &str,
+        plain: &str,
+        main_out: &str,
+        new_out: &str,
+    ) -> usize {
+        let shown = normalised(new_out);
+        let main = normalised(main_out);
+        let contains = |hay: &[char], w: &[char]| hay.windows(w.len()).any(|h| h == w);
+        let mut checked = 0;
+        for run in main_masked_runs(plain, main_out) {
+            for w in run.windows(run.len().min(8)) {
+                checked += 1;
+                assert!(
+                    !contains(&shown, w) || contains(&main, w),
+                    "{what}: {:?} masked by main shows in {new_out:?} (main {main_out:?}, input {input:?})",
+                    w.iter().collect::<String>()
+                );
+            }
+        }
+        checked
+    }
+
+    const PEM_BODY: &str = "MC4CAQAwBQYDK2VwBCIEIP7a0Qy1vXwqfRz3kLm9nB2cD4eF6gH8iJ0kL2mN4oP6";
+    const EC_BODY: [&str; 3] = [
+        "MHcCAQEEIFakeEcScalarOnlyForTests0123456789abcdefgoAoGCCqGSM49",
+        "AwEHoUQDQgAEFakePublicPointOnlyForTests0123456789ABCDEFGHIJKLMN",
+        "OPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/==",
+    ];
+    const OPENSSH_BODY: [&str; 2] = [
+        "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW",
+        "QyNTUxOQAAACBGakePrivateBodyOnlyForTests0123456789abcdefghijklmn==",
+    ];
+    const PUTTY_PRIVATE: &str = "AAAAIFakePrivateKeyBodyForTestsOnly0123456789abcdefgh";
+
+    /// The keys of the differential corpus, each with the body fragments that must not show.
+    fn keys() -> Vec<(String, Vec<&'static str>)> {
+        let pem = |kind: &str, body: &[&str]| {
+            format!(
+                "-----BEGIN {kind}PRIVATE KEY-----\n{}\n-----END {kind}PRIVATE KEY-----\n",
+                body.join("\n")
+            )
+        };
+        let putty = format!(
+            "PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nComment: eddsa-key-20261211\n\
+             Public-Lines: 2\nAAAAC3NzaC1lZDI1NTE5AAAAIFakePublicKeyBodyOnlyForTests00\n\
+             AAAAFakeSecondPublicLine\nPrivate-Lines: 1\n{PUTTY_PRIVATE}\n\
+             Private-MAC: 0123456789abcdef0123456789abcdef01234567\n"
+        );
+        vec![
+            (pem("", &[PEM_BODY]), vec![PEM_BODY]),
+            (pem("EC ", &EC_BODY), EC_BODY.to_vec()),
+            (pem("RSA ", &EC_BODY), EC_BODY.to_vec()),
+            (pem("OPENSSH ", &OPENSSH_BODY), OPENSSH_BODY.to_vec()),
+            (putty, vec![PUTTY_PRIVATE]),
+        ]
+    }
+
+    /// `text` as a UTF-16LE file reads when decoded as UTF-8 (`cat` of a PowerShell `>`
+    /// file): a NUL after every ASCII char, a lossy BOM in front.
+    fn utf16le(text: &str, bom: &str) -> String {
+        let mut out = bom.to_string();
+        for c in text.chars() {
+            out.push(c);
+            out.push('\0');
+        }
+        out
+    }
+
+    /// `key` with `ins` put into its header (after 7 chars), into its first body line,
+    /// or both.
+    fn split_key(key: &str, ins: &str, header: bool, body: bool) -> String {
+        let mut lines: Vec<String> = key.split('\n').map(str::to_string).collect();
+        if header {
+            lines[0].insert_str(7, ins);
+        }
+        if body {
+            let line = &mut lines[if key.starts_with("PuTTY") { 7 } else { 1 }];
+            line.insert_str(line.len() / 2, ins);
+        }
+        lines.join("\n")
+    }
+
+    /// The differential corpus: keys split by NUL, ZWSP, U+00AD and U+2060 in the header
+    /// and the body, UTF-16LE keys and text, multi-line tokens, the existing redactor test
+    /// inputs and the byte-survival corpus. Fixed, so the run is deterministic.
+    fn differential_corpus() -> Vec<String> {
+        let mut corpus = Vec::new();
+        for (key, _) in keys() {
+            for ins in ["\0", "\u{200B}", "\u{AD}", "\u{2060}"] {
+                for (header, body) in [(true, false), (false, true), (true, true)] {
+                    let split = split_key(&key, ins, header, body);
+                    corpus.push(format!("pre\n{split}post\n"));
+                    corpus.push(split.replace('\n', "\r\n"));
+                    corpus.push(split);
+                }
+            }
+            for bom in ["", "\u{FEFF}", "\u{FFFD}\u{FFFD}"] {
+                corpus.push(utf16le(&key, bom));
+                corpus.push(utf16le(&format!("before\r\n{key}after\r\n"), bom));
+            }
+            corpus.push(key);
+        }
+        let a36 = "A".repeat(36);
+        let aws = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let jwt = format!("eyJ{0}.eyJ{0}.{0}", "x".repeat(10));
+        corpus.extend([
+            utf16le(
+                "plain UTF-16 text, no secret\r\nsecond line\r\n",
+                "\u{FFFD}\u{FFFD}",
+            ),
+            utf16le(&format!("token ghp_{a36} end\r\n"), ""),
+            utf16le("x sekritvalue123456 y\r\nleft13right13\r\n", "\u{FEFF}"),
+            format!("ghp_{}\n{}", &a36[..18], &a36[18..]),
+            format!("ghp_{}\u{200B}\n{}", &a36[..18], &a36[18..]),
+            format!("x {}\n{} y", &jwt[..20], &jwt[20..]),
+            format!("Authorization:\nBearer {a36}\n"),
+            format!("aws_secret_access_key=\n{aws}\nafter\n"),
+            "a\nmulti-line-secret-1\nmulti-line-secret-2\nb\n".into(),
+            "x seknl\r\nvalue888 y".into(),
+            "x seknl\u{200B}\nvalue888 y".into(),
+            "x seknl\0\nvalue888 y".into(),
+            "x sek\0ritvalue123456 y".into(),
+            "x sek\u{2060}ritvalue123456 y".into(),
+            "x sek\u{AD}ritvalue123456 y".into(),
+            format!("g\0hp_{a36}"),
+            format!("gh\u{200B}p_{a36}\nnext"),
+            format!("sk-ant-\u{2060}{a36}"),
+        ]);
+        corpus.extend(existing_inputs());
+        corpus.extend(survival_corpus().into_iter().map(|(input, _)| input));
+        corpus.extend(width0_split_corpus());
+        corpus.extend(union_pins());
+        corpus
+    }
+
+    /// PR #1353 r11 (I1): known values holding a zero-width char (a combining mark, VS16, a
+    /// ZWJ emoji, Thai marks), each split by a TAB, CR, U+2028 or U+2029 at every char
+    /// boundary inside it. Main's joined form keeps the zero-width char; a BUX-3 one drops it.
+    const WIDTH0_VALUES: [(&str, &str); 4] = [
+        ("NFD", "se\u{301}kritvalue123"),
+        ("VS16", "\u{2764}\u{FE0F}lovelypass42"),
+        (
+            "ZWJ",
+            "pw\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}secret9",
+        ),
+        ("THAI", "ที่ลับpass77"),
+    ];
+
+    fn width0_split_corpus() -> Vec<String> {
+        let mut out = Vec::new();
+        for (_, value) in WIDTH0_VALUES {
+            for sep in ["\t", "\r", "\u{2028}", "\u{2029}"] {
+                for (k, _) in value.char_indices().skip(1) {
+                    out.push(format!("cmd {}{sep}{} end", &value[..k], &value[k..]));
+                }
+            }
+        }
+        out.push("cmd a\u{301}password=\thunter2secretXYZ end".into());
+        out
+    }
+
+    /// PR #1353 r11 (S1): inputs only one union masks as main does, so the differential
+    /// test fails when that union is removed. `redact_separated`: the I1 inputs above.
+    /// `one_line_safe` (main `label_safe`): a raw-text match of `L_C` breaks `K_C`, which
+    /// main's cleaned line holds whole. `one_line_safe` (main `display_label`): a raw match
+    /// of `L_D` breaks a token main's visible line (no U+0301) holds whole.
+    fn union_pins() -> Vec<String> {
+        vec![
+            "x la\u{301}belvalue123\u{200B}456\u{200B}tailpart y".into(),
+            format!("watch ghp_{}\u{301}{} done", "A".repeat(10), "B".repeat(16)),
+        ]
+    }
+
+    /// The inputs of the other redactor tests in this module.
+    fn existing_inputs() -> Vec<String> {
+        let a36 = "A".repeat(36);
+        let v = "Q".repeat(40);
+        let body = "MHcCAQEEI".to_string() + &"b".repeat(40);
+        let token = format!("ghp_{}", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let mut out: Vec<String> = vec![
+            format!("x ghp_{} y", "J".repeat(36)),
+            "solo ghp_JJ".into(),
+            format!(r#"{{"x-api-key":"{v}"}}"#),
+            format!("{{'X-Api-Key': '{v}'}}"),
+            format!(r#"{{"private-token": "{v}"}}"#),
+            format!(r#"headers={{"Authorization": "token {v}"}}"#),
+            format!(r#"authorization="{v}""#),
+            format!(r#"Authorization : "{v}""#),
+            format!("git said: token {v}"),
+            format!("pre\n-----BEGIN RSA PRIVATE KEY-----\n{body}\n{body}\n-----END RSA PRIVATE KEY-----\npost"),
+            format!(r#"PRIVATE_KEY="-----BEGIN EC PRIVATE KEY-----\n{body}\n"#),
+            format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n{body}\n-----END PGP PRIVATE KEY BLOCK----- tail"),
+            format!("tok ghp_{a36} x"),
+            format!("eeeghp_{a36}"),
+            format!("github_pat_{a36}_{a36}"),
+            format!("glpat-{}", "b".repeat(20)),
+            format!("key sk-ant-{a36}."),
+            format!("xoxb-{}", "1".repeat(12)),
+            "AKIAABCDEFGHIJKLMNOP".into(),
+            format!("-H \"Authorization: Bearer {a36}\" next"),
+            format!("got bearer {a36} back"),
+            "-----BEGIN RSA PRIVATE KEY-----".into(),
+            format!("push ghp_{} with hunter2pw", "Z".repeat(36)),
+            format!("https://x-access-token:{}@github.com/o/r", "b".repeat(24)),
+            format!("fatal: https://{}@github.com/o/r", "t".repeat(40)),
+            "postgres://user:pass@localhost/db".into(),
+            r#"{"stdout": "x a\"b-sekq y"}"#.into(),
+            r#"{"stdout": "x sektab\tvalue777 y"}"#.into(),
+            r#"{"stdout": "x \u0073ekritvalue123456 y"}"#.into(),
+            r#"{"o": "\uD83D\uDE00 sek\u200britvalue123456\n"}"#.into(),
+            r"sek\nrit value123456 \r\n sekrit".into(),
+            "l1\nl2\nkey sekrit\nvalue888 end\nl5".into(),
+            "x sek\u{FE0F}ritvalue123456 y".into(),
+            format!("x g\u{FE0F}{} y", &token[1..]),
+            "สวัสดี 👩\u{200D}💻 ok".into(),
+            "left13\nother".into(),
+        ];
+        for line in [
+            "tool `x` is not enabled",
+            "invalid token",
+            "Authorization required",
+            "import sk-learn as skl",
+            "https://github.com/o/r.git",
+            "สวัสดีครับ — em dash",
+        ] {
+            out.push(line.into());
+        }
+        for sep in ["\t", "\r", "\r\n", "\n", "\u{b}", "\u{c}", "\t\r"] {
+            out.push(format!("x left13{sep}right13 y"));
+        }
+        for esc in [
+            r"\u200b", r"\u00ad", r"\ufe0f", r"\t", r"\n", r"\u000a", r"\r\n",
+        ] {
+            out.push(format!("x sek{esc}ritvalue123456 y"));
+        }
+        out
+    }
+
+    /// PR #1353 r10 (I1), the superset rule: across the fixed differential corpus, with an
+    /// empty redactor and with known values loaded, no char main's algorithm masks shows in
+    /// `display_safe`, the preview, `one_line_safe` (main's `label_safe` and `display_label`),
+    /// `redact_separated` or `redact_for_display_json` (main's `redact_for_display`).
+    #[test]
+    fn display_paths_mask_everything_main_masks() {
+        let known = secrets(&[
+            ("K", "left13right13"),
+            ("M", "sekré😀vé😀"),
+            ("BUX_SECRET", "sekritvalue123456"),
+            ("ML", "seknl\nvalue888"),
+            ("ML2", "multi-line-secret-1\nmulti-line-secret-2"),
+            ("BUX_TAB", "sektab\tvalue777"),
+            ("DB", "hunter2pw"),
+            ("NFD", WIDTH0_VALUES[0].1),
+            ("VS16", WIDTH0_VALUES[1].1),
+            ("ZWJ", WIDTH0_VALUES[2].1),
+            ("THAI", WIDTH0_VALUES[3].1),
+            ("K_C", "la\u{301}belvalue123456"),
+            ("L_C", "456\u{200B}tailpart"),
+            ("L_D", "\u{301}BBBB"),
+        ]);
+        // r11: 51 inner boundaries x 4 separators, plus a credential shape.
+        assert_eq!(width0_split_corpus().len(), 205);
+        let corpus = differential_corpus();
+        let (mut inputs, mut windows) = (0, 0);
+        for r in [
+            SecretRedactor::new(&HashMap::new()),
+            SecretRedactor::new(&known),
+        ] {
+            for input in &corpus {
+                inputs += 1;
+                let plain_lines = |t: &str| {
+                    t.lines()
+                        .map(main_compat::sanitize_one_line)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                let main = main_display_safe(&r, input);
+                let plain = plain_lines(input);
+                let Preview::Lines { lines, .. } = r.preview(input) else {
+                    panic!("lines");
+                };
+                windows +=
+                    assert_superset("display_safe", input, &plain, &main, &r.display_safe(input));
+                windows += assert_superset("preview", input, &plain, &main, &lines.join("\n"));
+                let one_line = r.one_line_safe(input);
+                let clean = main_compat::sanitize_one_line(input);
+                let main_label = main_display_safe(&r, &clean);
+                windows += assert_superset("label_safe", input, &clean, &main_label, &one_line);
+                let visible = main_compat::visible_one_line(input);
+                let main_bg = r.redact_for_display(&visible);
+                windows += assert_superset("display_label", input, &visible, &main_bg, &one_line);
+                let spaced = main_compat::separator_forms(input).spaced;
+                let main_sep = main_redact_separated(&r, input);
+                let sep = r.redact_separated(input);
+                windows += assert_superset("redact_separated", input, &spaced, &main_sep, &sep);
+                let main_raw = r.redact_for_display(input);
+                let json = r.redact_for_display_json(input);
+                windows += assert_superset("json", input, input, &main_raw, &json);
+            }
+        }
+        assert!(
+            inputs > 1000 && windows > 10_000,
+            "{inputs} inputs, {windows} windows"
+        );
+    }
+
+    /// PR #1353 r11: across the differential corpus, [`aligned_at`] maps every output char of
+    /// main's helpers onto a char of the input it equals or folds from (never past the end).
+    #[test]
+    fn aligned_at_maps_every_main_helper_char_onto_its_source() {
+        let mut checked = 0;
+        for input in differential_corpus() {
+            let forms = main_compat::separator_forms(&input);
+            for shown in [
+                main_compat::sanitize_one_line(&input),
+                main_compat::visible_one_line(&input),
+                forms.spaced,
+            ] {
+                let at = aligned_at(&input, &shown);
+                for (i, c) in shown.char_indices() {
+                    let source = input[at[i]..].chars().next();
+                    let folds =
+                        matches!(source, Some('\n' | '\t' | '\r' | '\u{2028}' | '\u{2029}'));
+                    assert!(source == Some(c) || (c == ' ' && folds), "{input:?} {i}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 300_000, "{checked}");
+    }
+
+    /// PR #1353 r10 (I1): a PEM or PuTTY key whose header a NUL (a UTF-16LE file) or a ZWSP
+    /// splits shows as exactly one marker on `display_safe` and the preview, with no body
+    /// line and no END line, as on main.
+    #[test]
+    fn split_header_keys_show_one_marker_and_no_body() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for (key, body) in keys() {
+            let end = key.lines().last().unwrap_or_default().to_string();
+            let cases = [
+                utf16le(&key, ""),
+                utf16le(&key, "\u{FFFD}\u{FFFD}"),
+                split_key(&key, "\u{200B}", true, false),
+                split_key(&key, "\u{200B}", true, true),
+                split_key(&key, "\0", true, false),
+            ];
+            for input in cases {
+                let Preview::Lines { lines, more } = r.preview(&input) else {
+                    panic!("lines");
+                };
+                let safe = r.display_safe(&input);
+                // A lossy UTF-16 BOM stays in front of the marker.
+                let lead = if input.starts_with('\u{FFFD}') {
+                    "\u{FFFD}\u{FFFD}"
+                } else {
+                    ""
+                };
+                let want = format!("{lead}[REDACTED:private-key]");
+                assert_eq!(lines, [want], "{input:?} -> {safe:?}");
+                assert_eq!(more, 0, "{input:?}");
+                assert_eq!(safe.matches(REDACTION_MARKER_PREFIX).count(), 1, "{safe:?}");
+                for out in [&safe, &lines.join("\n")] {
+                    for fragment in body.iter().chain([&end.as_str()]) {
+                        assert_no_fragment(out, fragment, 8);
+                    }
+                }
+            }
+        }
     }
 }

@@ -128,7 +128,7 @@ impl SessionGate {
 
     /// The masked copy of `text` and how many parts it hides; `None` when nothing was masked.
     fn display_copy(&self, text: &str) -> (Option<String>, u32) {
-        let shown = self.redactor.redact_for_display(text);
+        let shown = self.redactor.redact_for_display_json(text);
         if shown == text {
             return (None, 0);
         }

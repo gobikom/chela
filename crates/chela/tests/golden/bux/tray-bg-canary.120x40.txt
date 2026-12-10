@@ -1,0 +1,8 @@
+⧗ 1 agent ([REDACTED:BUX_SECRET] 0s) · 5 monitors (vs [REDACTED:BUX_SECRET] 30s, +4 more) · /bg
+Background (6)
+  monitor  00000001         vs [REDACTED:BUX_SECRET]                 30s
+  monitor  00000002         gh [REDACTED:github-token]               30s
+  monitor  00000003         tab [REDACTED:BUX_TAB]                   30s
+  monitor  00000004         nl [REDACTED:BUX_NL]                     30s
+  agent    call_1           [REDACTED:BUX_SECRET]                    0s
+  monitor  00000006         gh [REDACTED:github-token]               30s

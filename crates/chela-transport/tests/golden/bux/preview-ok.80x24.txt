@@ -1,0 +1,12 @@
+├─ bash: command="cat five.txt"
+│  └─ ✓ five.txt (35 chars) 0.1s
+│     line-1
+│     line-2
+│     line-3
+│     +2 lines
+├─ read_file: path="notes.txt"
+│  └─ ✓ (6 chars) 0.1s
+│     notes
+├─ mcp__srv__get:
+│  └─ ✓ (300 chars) 0.1s
+│     mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm…

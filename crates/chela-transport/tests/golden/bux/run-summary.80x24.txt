@@ -1,0 +1,8 @@
+├─ bash: command="if test -e flag; then yes aaaaaaaaaaa..." [×3, no change]
+├─ bash: command="if test -e flag; then yes aaaaaaa… [×3, no change] · 1 error ✗
+├─ bash: command="if test -e flag; then yes aaaaa… [×3, no change] · 2 unknown !
+├─ bash: command="if test -e flag; th… [×3, no change] · 1 error ✗ · 1 unknown !
+├─ bash: +2 more calls (0.0KB, 0.2s) ✓
+├─ bash: +2 more calls (0.0KB, 0.2s, 1 error) ✗ "exit 2: boom"
+├─ bash: +2 more calls (0.0KB, 0.2s, 2 unknown) !
+├─ bash: +2 more calls (0.0KB, 0.2s, 1 error ✗, 1 unknown !) ✗ "exit 2: boom"

@@ -200,13 +200,16 @@ REPL command (e.g. `/steer /exit`) runs as that command whenever the steer is
 routed as a prompt — while idle, or after the turn's last step.
 
 Plain `--interactive` input while a turn runs (chela#876): a line typed mid-turn
-is queued — stderr acks it as `chela: queued (N): <first 80 chars>` — and runs as
+is queued — stderr acks it as `chela: queued (N): <first 80 chars>` (the ` (N)`
+part is left out when nothing is waiting: `chela: queued: <text>`) — and runs as
 the next turn in arrival order. `N` is the number of lines waiting, and it goes
 down by one each time a turn takes a line (chela#1011 UX6). In a terminal,
 `/queue` lists up to 10 waiting lines in order plus `+N more`; it is never sent
 as a prompt. While a turn runs with a pinned task status block, the block shows
 one dim hint row: `↵ type to queue · /steer <text> · STOP cancels`, plus
-`⧗ N queued` when lines wait. Unless stdin and stderr are both terminals, `/queue` is an ordinary line.
+`⧗ N queued` when lines wait. `/queue` is an ordinary line, sent as a prompt,
+unless stdin and stderr are both terminals; it is also sent as an ordinary line
+whenever input events are on (`CHELA_INPUT_EVENTS=1` with `--output-format stream-json`).
 A terminal bracketed paste (mode 2004) is ONE
 prompt with its newlines kept, not one prompt per line; a `STOP` line *inside* a
 paste is prompt text, not a cancel — only a typed `STOP` line, or a paste whose
@@ -231,12 +234,15 @@ FIFO/pipe sessions (`--interactive` with redirected stdin) are unchanged: no
 tty, no paste assembly, no echo control.
 
 ภาษาไทย — การป้อนข้อมูลระหว่าง turn ใน plain `--interactive` (chela#876): บรรทัดที่
-พิมพ์ระหว่าง turn จะถูกจับคิว (stderr แจ้ง `chela: queued (N): <80 ตัวอักษรแรก>`)
+พิมพ์ระหว่าง turn จะถูกจับคิว (stderr แจ้ง `chela: queued (N): <80 ตัวอักษรแรก>`
+โดยจะไม่มีส่วน ` (N)` เมื่อไม่มีบรรทัดรออยู่: `chela: queued: <ข้อความ>`)
 แล้วรันเป็น turn ถัดไปตามลำดับที่พิมพ์ โดย `N` คือจำนวนบรรทัดที่รออยู่ และลดลงทีละหนึ่ง
 ทุกครั้งที่ turn หยิบบรรทัดไปรัน (chela#1011 UX6); ในเทอร์มินัล `/queue` แสดงบรรทัดที่รอ
 สูงสุด 10 บรรทัดตามลำดับ พร้อม `+N more` และไม่ถูกส่งเป็น prompt; ระหว่าง turn ที่มี
 status block ของ task ปักอยู่ จะมีแถวคำแนะนำสีจาง `↵ type to queue · /steer <text> · STOP cancels`
-และ `⧗ N queued` เมื่อมีบรรทัดรอ; ถ้า stdin หรือ stderr ไม่ใช่เทอร์มินัล `/queue` เป็นบรรทัดธรรมดา การ paste แบบ bracketed paste (mode 2004)
+และ `⧗ N queued` เมื่อมีบรรทัดรอ; `/queue` เป็นบรรทัดธรรมดาที่ถูกส่งเป็น prompt
+เว้นแต่ stdin และ stderr เป็นเทอร์มินัลทั้งคู่ และจะถูกส่งเป็นบรรทัดธรรมดาเสมอเมื่อเปิด
+input events (`CHELA_INPUT_EVENTS=1` คู่กับ `--output-format stream-json`) การ paste แบบ bracketed paste (mode 2004)
 นับเป็น ONE prompt เดียว คง newline ทั้งหมดไว้ ไม่แตกเป็นหลาย prompt; บรรทัด
 `STOP` ที่อยู่*ใน* paste เป็นข้อความ prompt ไม่ใช่คำสั่งยกเลิก — เฉพาะ `STOP` ที่
 พิมพ์เดี่ยว ๆ หรือ paste ที่เนื้อหาทั้งหมดเป็น `STOP` เท่านั้นที่ยกเลิก turn;

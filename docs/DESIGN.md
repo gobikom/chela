@@ -318,11 +318,49 @@ resume(session_id) -> session                           # reattach from SQLite s
     terminal is restored; E4 `not echoed`; E5 the disposition note (a steer's only exit); E6
     `not run (<kind>)`; E7 malformed receipt `unconfirmed`; E9 drained: lines chela wrote
     before the TUI exited are applied before exit (quit or error), so none is dropped unread.
+    BUX-3 #1351: a line echoed the old way while no `process_start` has come (the start wait
+    timed out) keeps its text; E2, E3 and E8 list it first as `not run (<reason>)`. A late
+    start with input events pairs those lines by text, never echoing them again; a start
+    without input events forgets them, since which of them ran is unknown. While the start
+    wait runs, the strip says `⧗ waiting for chela to start… (N)` for the lines sent so far.
     Rows wait in three places: the reader channel `rx`, the pending list and the queue. Rows
     leave the pending list only after they are drawn, so a failed draw repeats them on stderr
     (at-least-once). A process
     ended without unwinding (SIGKILL, SIGTERM or SIGHUP at default disposition, abort) is not
     an exit: nothing is printed.
+    SECRET-FREE DISPLAY (chela#1142, BUX-3): in text mode a `bash`, `read_file` or `mcp__*`
+    result shows up to 3 preview rows (`│     <line>`, then `+K lines`). Preview text comes only
+    from the executor, which holds the tool's complete pre-budget output (`RenderedOutput.source`,
+    moved there when the budget cut it) and its typed provenance (the tool name it dispatched).
+    The executor builds the preview in this order: redact for display over the whole source
+    (JSON-escaped spellings of a known value included, and the separator- and
+    zero-width-deleted form of the JSON-unescaped view; a known value also with its line
+    breaks deleted, so an escaped `\n`, `\u000a` or `\r\n` inside it is masked), make each line control/bidi-free,
+    redact each line again on its shown form and on its separator- and zero-width-deleted
+    form, redact the shown lines joined once more (so a value spanning a respelled line
+    break is found), and only then select lines. The renderer cuts to width and never splits a
+    `[REDACTED…]` marker. When the complete source is not known (a `bash` capture cut by its
+    cap or a read error, or a source over 1 MiB) it shows `(details unavailable)`. Status labels
+    come from the typed `bash` fields with fixed wording (`✗ exit N`, `✗ signal N`,
+    `✗ interrupted`, `! output limit`, `! read error`, `! reap failed`, `! status unknown`);
+    nothing is parsed from the result text, and the model's `is_error` and the wire are
+    unchanged. A failed `bash` shows stderr first; hidden in a collapsed run it counts as an
+    error and, after the run closed, gets `a collapsed call failed ✗ exit N "<first line>"`.
+    An unknown outcome hidden in a run counts as `N unknown` with `!` on the run summary
+    (after the error count when both occur), and after the run closed gets its own
+    `a collapsed call ! output limit` line. With both kinds each count keeps its own mark
+    (`1 error ✗, 1 unknown !`). The run summary fits the width: the call summary is cut
+    first, then whole words go (`, no change`; the size and time; `calls`; then
+    `1 error`/`1 unknown` become `1 ✗`/`1 !`), then the `├─ <tool>: +N more` head is cut,
+    the tool name first. From 21 columns up a mark or a count is never cut; below that the
+    row keeps only the counts and marks, cut at the width, so no row is wider than the
+    terminal. A late line narrower than its head keeps only its `✗`/`!` label.
+    Any other tool, a cache stub, an error, a batched or skill call and the bridge path carry
+    no display and render exactly as before. Contract: `ToolExecutor::take_display` drains the
+    display of the call `execute`/`execute_call` just ran (reset at every call); the kernel
+    sends it as `TurnObserver::on_tool_display(id, display)` right before `on_tool_result(id)`,
+    for a directly dispatched call only. An observer that wraps another must forward it;
+    `TextObserver` keys displays by id and drops them at every turn start.
   - **(chela#758) Usage.** One `provider_usage` line per provider response, with the
     provider's own counts, or none and `usage_missing: true` when it sent no usage block.
     `usage` on `turn_end`/`task_end`/`process_end` sums those lines (`calls`,

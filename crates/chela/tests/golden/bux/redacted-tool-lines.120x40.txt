@@ -5,4 +5,4 @@
 Calling the API.
 
 
-├─ bash: a collapsed call failed ✗ "curl: (22) 401 for bux:[REDACTED:BUX_SECRET] with"
+├─ bash: a collapsed call failed ✗ "curl: (22) 401 for bux:[REDACTED:BUX_SECRET] with…"

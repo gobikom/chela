@@ -1,0 +1,25 @@
+├─ bash: command="cat k.txt"
+│  └─ ✓ k.txt (26 chars) 0.1s
+│     key [REDACTED:BUX_SECRET] end
+├─ read_file: path="vs.txt"
+│  └─ ✓ (19 chars) 0.1s
+│     [REDACTED:BUX_SECRET]
+├─ bash: command="cat zw1.txt"
+│  └─ ✓ zw1.txt (19 chars) 0.1s
+│     [REDACTED:BUX_SECRET]
+├─ read_file: path="zw2.txt"
+│  └─ ✓ (19 chars) 0.1s
+│     [REDACTED:BUX_SECRET]
+├─ bash: command="cat gh.txt"
+│  └─ ✓ gh.txt (42 chars) 0.1s
+│     [REDACTED:github-token]
+├─ read_file: path="tab.txt"
+│  └─ ✓ (16 chars) 0.1s
+│     [REDACTED:BUX_TAB]
+├─ bash: command="cat nl.txt"
+│  └─ ✓ nl.txt (15 chars) 0.1s
+│     [REDACTED:BUX_NL]
+├─ read_file: path="big.txt"
+│  └─ ✓ (374 chars) 0.1s
+│     xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…
+│     tail [REDACTED:BUX_SECRET] end

@@ -390,8 +390,6 @@ struct App {
     /// its old-chela rows wait in `deferred`; the answer decides which one is used.
     awaiting_start: Option<Instant>,
     deferred: Vec<events::Logical>,
-    /// Lines echoed the old way before any `process_start` (after `START_WAIT`).
-    echoed_early: usize,
 }
 
 fn main() {
@@ -464,7 +462,6 @@ fn run(mode: Mode) -> std::io::Result<()> {
         last_paste: None,
         awaiting_start: matches!(mode, Mode::Live(_)).then(Instant::now),
         deferred: Vec::new(),
-        echoed_early: 0,
     };
     let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
     let result = guarded(|| event_loop(&mut terminal, &mut app, &rx, stdin));
@@ -685,22 +682,24 @@ fn on_line(app: &mut App, line: &str, width: u16) {
 /// BUX-2 r1: `process_start` settled how input is shown. Lines sent while waiting are
 /// already in the pairing: with input events their receipts pair them as if typed after,
 /// otherwise their old-chela rows (echo at submit) are shown now, below the start row.
+/// BUX-3 #1351: lines echoed before a start without input events are forgotten (which
+/// of them ran is unknown); with input events they pair by text and are not echoed again.
 fn on_start(app: &mut App) {
     if app.awaiting_start.take().is_some() && !app.live.input_events {
         settle_legacy(app);
     } else if app.live.input_events {
-        app.queue.echoed_before_start(app.echoed_early);
+        app.queue.echoed_before_start();
         app.deferred.clear();
     }
-    app.echoed_early = 0;
+    if !app.live.input_events {
+        app.queue.forget_early();
+    }
 }
 
-/// No input events: the waiting lines get the old echo, and leave the pairing.
+/// No input events: the waiting lines get the old echo, and leave the pairing (their
+/// texts stay listed as early lines until chela starts).
 fn settle_legacy(app: &mut App) {
     let n = app.queue.forget_sent();
-    if !app.live.started {
-        app.echoed_early += n;
-    }
     if n > 0 {
         app.live.busy = true;
     }
@@ -1087,7 +1086,9 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
                 if app.live.input_events || app.awaiting_start.is_some() {
                     app.queue.sent(line);
                 } else if !app.live.started {
-                    app.echoed_early += 1;
+                    // BUX-3 #1351: kept for a late start's pairing; a cancel is never
+                    // listed (`queue::closed`).
+                    app.queue.early(line);
                 }
                 return true;
             }
@@ -1221,7 +1222,13 @@ fn draw(f: &mut Frame, app: &mut App) {
             dim,
         )],
     };
-    if let Some(queued) = app.queue.strip_text() {
+    // BUX-3 #1351: while chela has not started, lines sent so far are said to wait.
+    let n = app.queue.unanswered();
+    let waiting = (app.awaiting_start.is_some() && n > 0).then(|| {
+        let (sand, dots) = (events::glyph("⧗", "~"), events::glyph("…", "..."));
+        format!("{sand} waiting for chela to start{dots} ({n})")
+    });
+    if let Some(queued) = waiting.or_else(|| app.queue.strip_text()) {
         strip_line.push(Span::styled(
             format!("   {queued}"),
             Style::new().fg(Color::Yellow),
@@ -1939,7 +1946,6 @@ mod approval_card_tests {
             last_paste: None,
             awaiting_start: None,
             deferred: Vec::new(),
-            echoed_early: 0,
             card_shown: Some((
                 key,
                 Instant::now()
@@ -4006,7 +4012,7 @@ mod queue_tests {
     }
 
     /// BUX-2 r1: a live session before `process_start` — nothing said yet about input.
-    fn unstarted_app() -> App {
+    pub(super) fn unstarted_app() -> App {
         let mut app = approval_card_tests::app_with_pending("ls");
         app.live = events::Live::default();
         app.pending.clear();
@@ -4014,7 +4020,7 @@ mod queue_tests {
         app
     }
 
-    fn start(app: &mut App, input_events: bool) {
+    pub(super) fn start(app: &mut App, input_events: bool) {
         let start = format!(r#"{{"type":"process_start","input_events":{input_events}}}"#);
         on_line(app, &start, 200);
     }
@@ -4136,6 +4142,254 @@ mod queue_tests {
         assert_eq!(drain(&mut app), ["  not run (chela exited): one", "bye"]);
         check_start_wait(&mut app, Instant::now() + START_WAIT);
         assert!(drain(&mut app).is_empty());
+    }
+
+    /// BUX-3 #1351 T1 (the issue's test): lines echoed after the start wait timed out,
+    /// with no `process_start` ever, are listed as not run on quit.
+    #[test]
+    fn slow_start_quit_lists_lines_echoed_during_the_wait() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        send(&mut app, "one", &mut w);
+        send(&mut app, "two", &mut w);
+        check_start_wait(&mut app, Instant::now() + START_WAIT);
+        let (_tx, rx) = mpsc::channel();
+        quit(&mut app);
+        exit_drain(&mut app, &rx, 80);
+        let rows = drain(&mut app);
+        assert!(
+            rows.iter().any(|r| r == "  not run (quit): one"),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r == "  not run (quit): two"),
+            "{rows:?}"
+        );
+        // A line typed after the timeout, before any start, is listed too.
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        check_start_wait(&mut app, Instant::now() + START_WAIT);
+        send(&mut app, "three", &mut w);
+        assert_eq!(drain(&mut app), ["❯ three", ""]);
+        // The first ctrl+c while busy sends STOP: a cancel, never listed as not run.
+        cancel(&mut app, Some(&mut w));
+        drain(&mut app);
+        exit_drain(&mut app, &rx, 80);
+        assert_eq!(drain(&mut app), ["  not run (quit): three"]);
+    }
+
+    /// BUX-3 #1351 T1: a late start with input events pairs the early lines by text: they
+    /// are listed on quit, and never echoed a second time.
+    #[test]
+    fn late_start_with_input_events_then_quit() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        send(&mut app, "one", &mut w);
+        send(&mut app, "two", &mut w);
+        check_start_wait(&mut app, Instant::now() + START_WAIT);
+        assert_eq!(drain(&mut app), ["❯ one", "", "❯ two", ""]);
+        start(&mut app, true);
+        fact(&mut app, 1, "queue", "", 1);
+        let (_tx, rx) = mpsc::channel();
+        quit(&mut app);
+        exit_drain(&mut app, &rx, 80);
+        let rows = drain(&mut app);
+        assert!(!rows.iter().any(|r| r.starts_with("❯ one")), "{rows:?}");
+        let not_run: Vec<&String> = rows.iter().filter(|r| r.contains("not run")).collect();
+        assert_eq!(
+            not_run,
+            ["  not run (quit): one", "  not run (quit): two"],
+            "{rows:?}"
+        );
+        // Taken after the late start: paired by text, not echoed again.
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        send(&mut app, "one", &mut w);
+        check_start_wait(&mut app, Instant::now() + START_WAIT);
+        drain(&mut app);
+        start(&mut app, true);
+        fact(&mut app, 1, "queue", "", 1);
+        fact(&mut app, 1, "user", "turn", 0);
+        let rows = drain(&mut app);
+        assert!(!rows.iter().any(|r| r.starts_with("❯ one")), "{rows:?}");
+    }
+
+    /// BUX-3 PR #1353 r5 (I1): a `/steer` typed during the start wait was echoed then;
+    /// after a late start chela takes it as a steer, and it is not echoed a second time.
+    #[test]
+    fn late_start_steer_is_not_echoed_twice() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        send(&mut app, "/steer fix it", &mut w);
+        check_start_wait(&mut app, Instant::now() + START_WAIT);
+        assert_eq!(drain(&mut app), ["❯ /steer fix it", ""]);
+        start(&mut app, true);
+        drain(&mut app);
+        fact(&mut app, 1, "steer", "", 0);
+        assert_eq!(drain(&mut app), ["  ↳ steer: fix it"]);
+        fact(&mut app, 1, "steer", "turn", 0);
+        assert!(drain(&mut app).is_empty(), "echoed once, during the wait");
+        // A steer typed after the start is echoed at its take, as before.
+        send(&mut app, "/steer more", &mut w);
+        fact(&mut app, 2, "steer", "", 0);
+        fact(&mut app, 2, "steer", "turn", 0);
+        assert_eq!(drain(&mut app), ["  ↳ steer: more", "❯ more", ""]);
+    }
+
+    /// PR #1353 r7 S1: after a late start with input events, a resync that drops a line
+    /// echoed during the start wait does not report it as `not echoed`; r8 S1: it says
+    /// `not run (resync)` instead.
+    #[test]
+    fn late_start_resync_keeps_the_echoed_flag() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        send(&mut app, "one", &mut w);
+        send(&mut app, "two", &mut w);
+        check_start_wait(&mut app, Instant::now() + START_WAIT);
+        assert_eq!(drain(&mut app), ["❯ one", "", "❯ two", ""]);
+        start(&mut app, true);
+        drain(&mut app);
+        fact(&mut app, 1, "queue", "", 1);
+        fact(&mut app, 2, "queue", "", 2);
+        fact(&mut app, 9, "user", "turn", 1);
+        let one = ["  ↳ input queue resynced", "  ↳ not run (resync): one"];
+        assert_eq!(drain(&mut app), one);
+        // A waiting count below the strip drops `two` the other way.
+        fact(&mut app, 10, "queue", "", 0);
+        let two = ["  ↳ input queue resynced", "  ↳ not run (resync): two"];
+        assert_eq!(drain(&mut app), two);
+    }
+
+    /// BUX-3 #1351 T1: the E8 path lists the early lines too; a start without input
+    /// events forgets them (which of them ran is unknown).
+    #[test]
+    fn tui_error_after_a_slow_start_lists_the_early_lines() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        send(&mut app, "one", &mut w);
+        check_start_wait(&mut app, Instant::now() + START_WAIT);
+        let rows = leftover(&mut app);
+        assert!(
+            rows.iter().any(|r| r == "  not run (tui error): one"),
+            "{rows:?}"
+        );
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        send(&mut app, "one", &mut w);
+        check_start_wait(&mut app, Instant::now() + START_WAIT);
+        start(&mut app, false);
+        assert!(app.queue.closed("x", true).is_empty());
+    }
+
+    /// BUX-3 #1351 tester r1: a STOP sent during the start wait (typed, or esc) is a
+    /// cancel: it never counts as waiting and is never listed as not run, on quit or exit.
+    #[test]
+    fn stop_during_the_start_wait_is_never_listed() {
+        let _g = events::display_test_lock();
+        let (_tx, rx) = mpsc::channel();
+        for exit in [false, true] {
+            let (mut app, mut w) = (unstarted_app(), Vec::new());
+            send(&mut app, "alpha", &mut w);
+            send(&mut app, "STOP", &mut w);
+            app.live.busy = true;
+            cancel(&mut app, Some(&mut w));
+            send(&mut app, "bravo", &mut w);
+            assert_eq!(written(&w), "alpha\nSTOP\nSTOP\nbravo\n");
+            let rows = pane(&mut app, 80);
+            assert!(
+                rows.iter()
+                    .any(|r| r.contains("⧗ waiting for chela to start… (2)")),
+                "{rows:#?}"
+            );
+            check_start_wait(&mut app, Instant::now() + START_WAIT);
+            drain(&mut app);
+            let reason = if exit {
+                on_closed(&mut app, "bye".into());
+                "chela exited"
+            } else {
+                quit(&mut app);
+                exit_drain(&mut app, &rx, 80);
+                "quit"
+            };
+            let not_run: Vec<String> = drain(&mut app)
+                .into_iter()
+                .filter(|r| r.contains("not run"))
+                .collect();
+            assert_eq!(
+                not_run,
+                [
+                    format!("  not run ({reason}): alpha"),
+                    format!("  not run ({reason}): bravo")
+                ]
+            );
+        }
+        // Closed inside the wait (no timeout): the same.
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        send(&mut app, "alpha", &mut w);
+        send(&mut app, "STOP", &mut w);
+        on_closed(&mut app, "bye".into());
+        assert_eq!(drain(&mut app), ["  not run (chela exited): alpha", "bye"]);
+        // A late start with input events still pairs the STOP's receipt to the STOP.
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        send(&mut app, "alpha", &mut w);
+        send(&mut app, "STOP", &mut w);
+        check_start_wait(&mut app, Instant::now() + START_WAIT);
+        start(&mut app, true);
+        drain(&mut app);
+        fact(&mut app, 1, "queue", "", 1);
+        fact(&mut app, 2, "stop", "", 1);
+        assert_eq!(drain(&mut app), ["  ↳ cancel requested"]);
+        assert_eq!(app.queue.strip_text().unwrap(), "⧗ queued (1): alpha");
+    }
+
+    /// BUX-3 #1351 T2: while chela has not started, the strip says the sent lines wait;
+    /// once the wait ends the hint is gone.
+    #[test]
+    fn start_wait_shows_the_waiting_hint() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        send(&mut app, "one", &mut w);
+        send(&mut app, "two", &mut w);
+        let rows = pane(&mut app, 80);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("⧗ waiting for chela to start… (2)")),
+            "{rows:#?}"
+        );
+        check_start_wait(&mut app, Instant::now() + START_WAIT);
+        let rows = pane(&mut app, 80);
+        assert!(
+            !rows.iter().any(|r| r.contains("waiting for chela")),
+            "{rows:#?}"
+        );
+    }
+
+    /// BUX-3 #1351 width guard: the strip with the hint fits every width, and the hint
+    /// is whole from 72 columns up.
+    #[test]
+    fn start_wait_strip_fits_every_width() {
+        use ratatui::{backend::TestBackend, Terminal};
+        use unicode_width::UnicodeWidthStr;
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        send(&mut app, "one", &mut w);
+        send(&mut app, "two", &mut w);
+        for width in 20..=160u16 {
+            let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let cells = &terminal.backend().buffer().content;
+            let rows: Vec<String> = cells
+                .chunks(usize::from(width))
+                .map(|row| row.iter().map(|c| c.symbol()).collect())
+                .collect();
+            for row in &rows {
+                assert!(row.width() <= usize::from(width), "{width}: {row:?}");
+            }
+            if width >= 72 {
+                assert!(
+                    rows.iter()
+                        .any(|r| r.contains("⧗ waiting for chela to start… (2)")),
+                    "{width}: {rows:#?}"
+                );
+            }
+        }
     }
 
     /// BUX-2 r1 (C1): an `input_received` disposition is an enum on the wire; an unknown
@@ -4727,6 +4981,99 @@ mod bux_goldens {
 
     /// G-U6 (chela#1071): 600 lines and the close, then quit: the last screen still has
     /// the last assistant line and the reason.
+    /// G3-U1 (BUX-3 #1351 T2): two lines sent while chela has not started: the strip
+    /// says they wait.
+    #[test]
+    fn g3_u1_start_wait() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let mut app = queue_tests::unstarted_app();
+            let mut out = Vec::new();
+            queue_tests::send(&mut app, "one", &mut out);
+            queue_tests::send(&mut app, "two", &mut out);
+            let (_, viewport) = screen_parts(&mut app, w, h);
+            let hint: Vec<&String> = viewport
+                .iter()
+                .filter(|r| r.contains("waiting for chela to start… (2)"))
+                .collect();
+            assert_eq!(hint.len(), 1, "{viewport:?}");
+            assert_golden(&format!("start-wait.{w}x{h}.txt"), &screen(&mut app, w, h));
+        }
+    }
+
+    /// G3-U2 (BUX-3 #1351 T1): the start wait timed out (legacy echo), then quit: the
+    /// echoed lines are listed as not run.
+    #[test]
+    fn g3_u2_slow_start_quit() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let mut app = queue_tests::unstarted_app();
+            let mut out = Vec::new();
+            queue_tests::send(&mut app, "one", &mut out);
+            queue_tests::send(&mut app, "two", &mut out);
+            check_start_wait(&mut app, Instant::now() + START_WAIT);
+            let (_tx, rx) = mpsc::channel();
+            quit(&mut app);
+            exit_drain(&mut app, &rx, w);
+            let text = screen(&mut app, w, h);
+            for row in ["  not run (quit): one", "  not run (quit): two"] {
+                assert!(text.lines().any(|r| r == row), "{text}");
+            }
+            assert_golden(&format!("slow-start-quit.{w}x{h}.txt"), &text);
+        }
+    }
+
+    /// G3-U3 (BUX-3 #1351 T1): timeout echo, then a start with input events, then quit:
+    /// `❯ one` shows exactly once and the line is listed as not run.
+    #[test]
+    fn g3_u3_late_start_quit() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let mut app = queue_tests::unstarted_app();
+            let mut out = Vec::new();
+            queue_tests::send(&mut app, "one", &mut out);
+            check_start_wait(&mut app, Instant::now() + START_WAIT);
+            queue_tests::start(&mut app, true);
+            line(
+                &mut app,
+                r#"{"type":"input_received","input_seq":1,"disposition":"queue","waiting":1}"#,
+            );
+            let (_tx, rx) = mpsc::channel();
+            quit(&mut app);
+            exit_drain(&mut app, &rx, w);
+            let text = screen(&mut app, w, h);
+            assert_eq!(text.lines().filter(|r| r.starts_with("❯ one")).count(), 1);
+            assert!(text.lines().any(|r| r == "  not run (quit): one"), "{text}");
+            assert_golden(&format!("late-start-quit.{w}x{h}.txt"), &text);
+        }
+    }
+
+    /// G3-U4 (PR #1353 r5 I1): a `/steer` typed during the start wait, echoed at the
+    /// timeout, then taken as a steer after a late start: no second `❯ fix it` row.
+    #[test]
+    fn g3_u4_late_start_steer() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let mut app = queue_tests::unstarted_app();
+            let mut out = Vec::new();
+            queue_tests::send(&mut app, "/steer fix it", &mut out);
+            check_start_wait(&mut app, Instant::now() + START_WAIT);
+            queue_tests::start(&mut app, true);
+            line(
+                &mut app,
+                r#"{"type":"input_received","input_seq":1,"disposition":"steer","waiting":0}"#,
+            );
+            line(
+                &mut app,
+                r#"{"type":"input_taken","input_seq":1,"source":"steer","kind":"turn","waiting":0}"#,
+            );
+            let text = screen(&mut app, w, h);
+            assert_eq!(text.matches("fix it").count(), 2, "one echo, one steer row");
+            assert!(text.lines().any(|r| r == "  ↳ steer: fix it"), "{text}");
+            assert_golden(&format!("late-start-steer.{w}x{h}.txt"), &text);
+        }
+    }
+
     #[test]
     fn g_u6_exit_drain() {
         let _g = events::display_test_lock();

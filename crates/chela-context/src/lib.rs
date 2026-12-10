@@ -28,6 +28,7 @@ pub use git_cmd::{
 pub use worker_result::ParentDirGuard;
 pub use worker_result::{truncate_at_char_boundary, WorkerResult, WorkerStatus};
 
+pub use chela_transport::text::{Preview, ResultStatus, ToolDisplay};
 pub use compaction::{
     compact, drop_unmatched_results, echoed_reasoning_start, estimate_message_tokens,
     estimate_messages_tokens, first_paired_index, rebuild_session, render_for_summary,

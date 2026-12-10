@@ -1,0 +1,6 @@
+├─ bash: command="yes"
+│  └─ ! output limit (4 chars) 0.1s
+│     (details unavailable)
+├─ read_file: path="big.txt"
+│  └─ ✓ (1 chars) 0.1s
+│     (details unavailable)

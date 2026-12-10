@@ -39,7 +39,7 @@ use chela_policy::{
 use chela_providers::model_registry::{self, Lookup, Registry};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
-use chela_transport::text::{separator_forms, TextRenderer};
+use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 
 /// chela#651 P1a (L2 I2): best-effort diagnostics only — never let a failed `eprintln!` turn a
@@ -2305,7 +2305,9 @@ fn redact_json_leaves(
 ) -> serde_json::Value {
     use serde_json::Value;
     match value {
-        Value::String(s) => Value::String(redactor.redact_for_display(s)),
+        // PR #1353 tester r6: the JSON view too, so a value split by a spelled-out break
+        // (`\u000a`, `\n`, `\r\n` as text) is masked before any summary cuts it.
+        Value::String(s) => Value::String(redactor.redact_for_display_json(s)),
         // A number or bool is judged by its text; it stays itself unless that text changed.
         Value::Number(_) | Value::Bool(_) => {
             let text = value.to_string();
@@ -2339,48 +2341,29 @@ fn redact_json_leaves(
     }
 }
 
-/// chela#1261: show the spaced form, with spans from it and from the separator-deleted form.
-fn redact_separated(redactor: &chela_context::redactor::SecretRedactor, text: &str) -> String {
-    let forms = separator_forms(text);
-    let mut spans = redactor.display_spans(&forms.spaced);
-    if forms.joined != forms.spaced {
-        for span in redactor.display_spans(&forms.joined) {
-            let range = forms.joined_at[span.range.start]..forms.joined_at[span.range.end];
-            if !range.is_empty() {
-                spans.push(chela_transport::scrub::Span {
-                    range,
-                    label: span.label,
-                    known: span.known,
-                });
-            }
-        }
-    }
-    chela_transport::scrub::replace_spans(&forms.spaced, spans)
-}
-
-/// JSON strings and keys through [`redact_separated`] so `\u001b` is a real control first.
+/// JSON strings and keys through `SecretRedactor::redact_separated` (chela#1261) so
+/// `\u001b` is a real control first; a non-JSON input is redacted as text there, its
+/// JSON-escaped spellings included (BUX-3 #1114 item 1).
 fn fold_tool_input(redactor: &chela_context::redactor::SecretRedactor, input: &str) -> String {
     fn walk(
         redactor: &chela_context::redactor::SecretRedactor,
         value: &serde_json::Value,
     ) -> serde_json::Value {
         match value {
-            serde_json::Value::String(s) => {
-                serde_json::Value::String(redact_separated(redactor, s))
-            }
+            serde_json::Value::String(s) => serde_json::Value::String(redactor.redact_separated(s)),
             serde_json::Value::Array(items) => {
                 serde_json::Value::Array(items.iter().map(|v| walk(redactor, v)).collect())
             }
             serde_json::Value::Object(map) => serde_json::Value::Object(
                 map.iter()
-                    .map(|(k, v)| (redact_separated(redactor, k), walk(redactor, v)))
+                    .map(|(k, v)| (redactor.redact_separated(k), walk(redactor, v)))
                     .collect(),
             ),
             other => other.clone(),
         }
     }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(input) else {
-        return redact_separated(redactor, input);
+        return redactor.redact_separated(input);
     };
     let folded = walk(redactor, &value);
     if folded == value {
@@ -2398,7 +2381,8 @@ fn fold_tool_input(redactor: &chela_context::redactor::SecretRedactor, input: &s
 /// (a truncated object, say) comes back as the text-pass result, not wrapped as a JSON string.
 fn redact_tool_input(redactor: &chela_context::redactor::SecretRedactor, input: &str) -> String {
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(input) else {
-        return redactor.redact_for_display(input);
+        // BUX-3 #1114 item 1: a JSON-escaped spelling of a known value is masked too.
+        return redactor.redact_for_display_json(input);
     };
     // chela#1075: a null under an auth-header key holds no secret, but the text pass flags the
     // key and would turn the object into invalid JSON. The text pass therefore sees the input
@@ -2709,10 +2693,11 @@ impl TurnObserver for StreamObserver {
 
     fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
         // `output` is already rendered by chela-context; nothing is reformatted here beyond
-        // chela#1042: the whole text is redacted for every sink the emitter writes.
+        // chela#1042: the whole text is redacted for every sink the emitter writes; BUX-3
+        // #1114 item 1: JSON-escaped spellings of a known value included.
         self.emitter.emit_lossy(&Event::ToolResult {
             id: id.to_string(),
-            output: self.redactor.redact_for_display(output),
+            output: self.redactor.redact_for_display_json(output),
             is_error,
         });
     }
@@ -2926,6 +2911,10 @@ impl TurnObserver for CompositeObserver {
         self.a.on_tool_call(id, name, input);
         call_b_safe!(self, on_tool_call, id, name, input);
     }
+    fn on_tool_display(&mut self, id: &str, display: &chela_context::ToolDisplay) {
+        self.a.on_tool_display(id, display);
+        call_b_safe!(self, on_tool_display, id, display);
+    }
     fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
         self.a.on_tool_result(id, output, is_error);
         call_b_safe!(self, on_tool_result, id, output, is_error);
@@ -3063,25 +3052,18 @@ struct VerboseObserver {
 /// A writer shared by an observer and whoever reads what it wrote (stderr in production).
 type SharedWriter = Arc<Mutex<dyn std::io::Write + Send>>;
 
-/// chela#1012 + chela#1014: tool output as the terminal may show it — redacted, each line
-/// made control/bidi-free, then redacted again (B11 r2: the result is a fixed point of the
-/// redaction). Line breaks stay, so a first-line preview still shows only the first line.
+/// chela#1012 + chela#1014: tool output as the terminal may show it; one implementation,
+/// `SecretRedactor::display_safe` (BUX-3 #1142). Line breaks stay.
 fn display_safe(redactor: &chela_context::redactor::SecretRedactor, output: &str) -> String {
-    let redacted = redactor.redact_for_display(output);
-    let lines: Vec<String> = redacted
-        .lines()
-        .map(chela_transport::text::sanitize_one_line)
-        .collect();
-    // B11 r2 (N1): redact again what the terminal will show, so a secret re-joined by a
-    // stripped character cannot print whole.
-    redactor.redact_for_display(&lines.join("\n"))
+    redactor.display_safe(output)
 }
 
 /// chela#1075: a tool name, policy id or verdict as a one-line label — an id can come from
 /// config or an MCP server, so it is made control/bidi-free and redacted like any other text.
 fn label_safe(redactor: &chela_context::redactor::SecretRedactor, label: &str) -> String {
     const MAX: usize = 128;
-    let shown = display_safe(redactor, &chela_transport::text::sanitize_one_line(label));
+    // BUX-3 tester r2: redacted on the raw label before a separator folds into a space.
+    let shown = redactor.one_line_safe(label);
     if shown.trim().is_empty() {
         return "<unprintable>".to_string();
     }
@@ -3104,6 +3086,7 @@ fn session_observer(
         // In text mode, StreamObserver still runs (writes to log-only emitter),
         // and VerboseObserver is skipped (text mode IS the verbose output).
         let text_observer: Box<dyn TurnObserver> = Box::new(TextObserver {
+            displays: Default::default(),
             renderer: renderer.clone(),
             tool_starts: HashMap::new(),
             redactor: secret_redactor.clone(),
@@ -3411,10 +3394,11 @@ fn provider_warning_line(message: &str) -> String {
     )
 }
 
-/// A provider warning made one control/bidi-free line FIRST, then redacted, so a known value
-/// split by an escape or bidi character is rejoined before the redactor looks for it.
+/// A provider warning redacted on its raw text (BUX-3 tester r2: a value a tab or CR splits),
+/// then made one control/bidi-free line and redacted again, so a known value split by an
+/// escape or bidi character is rejoined before the redactor looks for it.
 fn redacted_warning(redactor: &chela_context::redactor::SecretRedactor, message: &str) -> String {
-    redactor.redact_for_display(&chela_transport::text::sanitize_one_line(message))
+    redactor.one_line_safe(message)
 }
 
 /// chela#1126: emits a provider warning as a non-fatal `error` event; when the event
@@ -3453,6 +3437,9 @@ struct TextObserver {
     /// chela#1012: an error result's text is redacted (known values + credential shapes)
     /// before the renderer previews and cuts it. Not an `Option`: no observer without one.
     redactor: chela_context::redactor::SecretRedactor,
+    /// chela#1142: the executor's display-safe preview per call id, taken by its result;
+    /// cleared at every turn start so an orphan never attaches to a later call.
+    displays: HashMap<String, chela_context::ToolDisplay>,
 }
 
 impl TextObserver {
@@ -3474,7 +3461,11 @@ impl TextObserver {
 
 impl TurnObserver for TextObserver {
     fn on_turn_start(&mut self, turn: u32) {
+        self.displays.clear();
         lock_renderer(&self.renderer).render_turn_start(turn);
+    }
+    fn on_tool_display(&mut self, id: &str, display: &chela_context::ToolDisplay) {
+        self.displays.insert(id.to_string(), display.clone());
     }
     fn on_tool_call(&mut self, id: &str, name: &str, input: &str) {
         self.tool_starts
@@ -3502,8 +3493,15 @@ impl TurnObserver for TextObserver {
         } else {
             String::new()
         };
-        lock_renderer(&self.renderer)
-            .render_tool_result_shown(id, output, &shown, is_error, elapsed);
+        let display = self.displays.remove(id);
+        lock_renderer(&self.renderer).render_tool_result_display(
+            id,
+            output,
+            &shown,
+            is_error,
+            elapsed,
+            display.as_ref(),
+        );
     }
     fn on_assistant_text(&mut self, text: &str) {
         lock_renderer(&self.renderer).render_message(&self.redactor.redact_for_display(text));
@@ -3591,7 +3589,7 @@ impl TurnObserver for TextObserver {
         eprintln!("[verify] running: {command}");
     }
     fn on_turn_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff_secs: f64) {
-        let reason = self.redactor.redact_for_display(reason);
+        let reason = self.redactor.one_line_safe(reason);
         lock_renderer(&self.renderer).render_error(
             "turn_retry",
             &format!("attempt {attempt}/{max} after {reason} — backoff {backoff_secs:.1}s"),
@@ -3609,6 +3607,16 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// PR #1353 tester r6: the first `n` chars of `s`, cut back to the start of a
+/// `[REDACTED…]` marker the cut would split.
+fn take_keeping_markers(s: &str, n: usize) -> &str {
+    let end = s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
+    match s[..end].rfind('[') {
+        Some(at) if s[at..].starts_with("[REDACTED") && !s[at..end].contains(']') => &s[..at],
+        _ => &s[..end],
+    }
+}
+
 fn summarize_tool_input(input: &str) -> String {
     if let Ok(obj) = serde_json::from_str::<serde_json::Value>(input) {
         if let Some(map) = obj.as_object() {
@@ -3619,7 +3627,7 @@ fn summarize_tool_input(input: &str) -> String {
                     let v_str = match v {
                         serde_json::Value::String(s) => {
                             if s.chars().count() > 40 {
-                                let truncated: String = s.chars().take(37).collect();
+                                let truncated = take_keeping_markers(s, 37);
                                 format!("\"{truncated}...\"")
                             } else {
                                 format!("\"{s}\"")
@@ -9945,10 +9953,11 @@ fn build_emitter(format: OutputFormat) -> EmitterConfig {
 }
 
 /// chela#1011 UX4: one running agent or monitor as the tray and `/bg` show it.
-/// chela#1053 M1 / BUX-1 S2: every label, agent registry names included, is normalised
-/// THEN credential-scrubbed here, by the monitor path's own function, so a secret split
-/// by a zero-width character is joined before the scrub looks (monitor labels were
-/// already redacted by their own redactor; a second pass is a no-op on them).
+/// chela#1053 M1 / BUX-1 S2: every label, agent registry names included, goes through
+/// the monitor path's own function with the session's known secrets (BUX-3 #1347 L5),
+/// so an agent label holding a registered value is masked and a secret split by a
+/// zero-width character is joined before the second pass looks (monitor labels were
+/// already redacted by their own redactor; another pass is a no-op on them).
 /// BUX-2 r1 (C2): an agent's id is the provider's `call_id`, so its display copy goes
 /// through the same path with the session's known secrets as well.
 fn bg_view(
@@ -9966,7 +9975,7 @@ fn bg_view(
         age: since(e.started),
         idle: (e.last_activity != e.started).then(|| since(e.last_activity)),
         id: chela_tools::monitor::display_label(&e.id, Some(secrets)),
-        label: chela_tools::monitor::display_label(&e.label, None),
+        label: chela_tools::monitor::display_label(&e.label, Some(secrets)),
     }
 }
 
@@ -11854,6 +11863,7 @@ mod tests {
         let secrets: std::collections::HashMap<String, String> =
             [("VK".to_string(), known.clone())].into();
         let observer = super::TextObserver {
+            displays: Default::default(),
             renderer: std::sync::Arc::new(std::sync::Mutex::new(
                 chela_transport::text::TextRenderer::new(),
             )),
@@ -11879,6 +11889,7 @@ mod tests {
         let secrets: std::collections::HashMap<String, String> =
             [("VK".to_string(), known.clone())].into();
         let mut observer = super::TextObserver {
+            displays: Default::default(),
             renderer: std::sync::Arc::new(std::sync::Mutex::new(
                 chela_transport::text::TextRenderer::new(),
             )),
@@ -12645,6 +12656,27 @@ mod tests {
         let _ = v;
     }
 
+    /// PR #1353 r11 (I1): a Thai password (vowel and tone marks are zero-width) that a TAB
+    /// splits in a tool input is masked on the tool-call display path
+    /// (`TextObserver::on_tool_call`: `fold_tool_input`, then `redact_tool_input`), as on main.
+    #[test]
+    fn tool_input_display_masks_a_tab_split_thai_password() {
+        let red = redactor_knowing("ที่ลับpass77");
+        for input in [
+            r#"{"command":"mysql -pที่ล\tับpass77"}"#,
+            r#"{"command":"mysql -pที่ลับ\rpass77 -e x"}"#,
+            "{\"command\":\"mysql -pที่\u{2028}ลับpass77\"}",
+        ] {
+            let shown = super::redact_tool_input(&red, &super::fold_tool_input(&red, input));
+            let v: serde_json::Value = serde_json::from_str(&shown).expect("valid JSON");
+            let command = v["command"].as_str().unwrap_or_default();
+            assert!(command.starts_with("mysql -p[REDACTED:"), "{shown}");
+            for leak in ["ลับ", "pass77"] {
+                assert!(!command.contains(leak), "{leak} in {shown}");
+            }
+        }
+    }
+
     /// B6/B7: nothing to redact is byte-identical; non-JSON is redacted as text.
     #[test]
     fn redact_tool_input_clean_and_text_inputs() {
@@ -12752,6 +12784,7 @@ mod tests {
         ));
         renderer.lock().unwrap().record_lines();
         let mut obs = super::TextObserver {
+            displays: Default::default(),
             renderer: renderer.clone(),
             tool_starts: std::collections::HashMap::new(),
             redactor: red,
@@ -12776,6 +12809,7 @@ mod tests {
         ));
         renderer.lock().unwrap().record_lines();
         let mut obs = super::TextObserver {
+            displays: Default::default(),
             renderer: renderer.clone(),
             tool_starts: std::collections::HashMap::new(),
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
@@ -12801,6 +12835,7 @@ mod tests {
         ));
         renderer.lock().unwrap().record_lines();
         let mut obs = super::TextObserver {
+            displays: Default::default(),
             renderer: renderer.clone(),
             tool_starts: std::collections::HashMap::new(),
             redactor,
@@ -12886,6 +12921,25 @@ mod tests {
         }
     }
 
+    /// BUX-3 #1347 L5: an agent label goes through the session redactor, so a
+    /// registered value used as an agent name is masked in the tray and `/bg`.
+    #[test]
+    fn bg_view_redacts_a_registered_secret_agent_label() {
+        let secrets: std::collections::HashMap<String, String> =
+            [("BUX_SECRET".to_string(), "sekritvalue123456".to_string())].into();
+        let redactor = chela_context::redactor::SecretRedactor::new(&secrets);
+        let now = std::time::Instant::now();
+        let entry = chela_tools::subagent::BgEntry {
+            id: "call_1".to_string(),
+            kind: chela_tools::subagent::BgKind::Agent,
+            label: "sekritvalue123456".to_string(),
+            started: now,
+            last_activity: now,
+        };
+        let view = super::bg_view(entry, now, &redactor);
+        assert_eq!(view.label, "[REDACTED:BUX_SECRET]");
+    }
+
     /// BUX-2 r1 (C2): an agent id is the provider's `call_id`; a registered secret or a
     /// token-shaped value used as one never reaches the tray or `/bg`.
     #[test]
@@ -12937,6 +12991,7 @@ mod tests {
             let secrets: std::collections::HashMap<String, String> =
                 [("BUX_SECRET".to_string(), secret.to_string())].into();
             let mut obs = super::TextObserver {
+                displays: Default::default(),
                 renderer: renderer.clone(),
                 tool_starts: std::collections::HashMap::new(),
                 redactor: chela_context::redactor::SecretRedactor::new(&secrets),
@@ -12960,6 +13015,400 @@ mod tests {
             assert!(text.contains("[REDACTED"), "{text}");
             assert!(text.contains("a collapsed call failed"), "{text}");
             bux_golden::assert_golden(&format!("redacted-tool-lines.{w}x{h}.txt"), &text);
+        }
+    }
+
+    fn bux3_redactor() -> chela_context::redactor::SecretRedactor {
+        let secrets: std::collections::HashMap<String, String> = [
+            ("BUX_SECRET", "sekritvalue123456"),
+            ("BUX_TAB", "sektab\tvalue777"),
+            ("BUX_NL", "seknl\nvalue888"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        chela_context::redactor::SecretRedactor::new(&secrets)
+    }
+
+    /// BUX-3 canary scan: no 6-char window of any canary in `text` once zero-width
+    /// characters are removed; every marker is whole.
+    fn bux3_no_canary(text: &str) {
+        let seen = chela_transport::text::visible_one_line(text);
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        for canary in [
+            "sekritvalue123456",
+            "sektabvalue777",
+            "seknlvalue888",
+            token,
+        ] {
+            let chars: Vec<char> = canary.chars().collect();
+            for window in chars.windows(6) {
+                let frag: String = window.iter().collect();
+                assert!(!seen.contains(&frag), "{frag:?} in {text}");
+            }
+        }
+        for line in text.lines() {
+            let opens = line.matches("[REDACTED").count();
+            assert_eq!(opens, line.matches("[REDACTED:").count(), "{line}");
+            if let Some(at) = line.rfind("[REDACTED:") {
+                assert!(line[at..].contains(']'), "split marker: {line}");
+            }
+        }
+    }
+
+    fn bux3_text_observer(
+        w: usize,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<chela_transport::text::TextRenderer>>,
+        super::TextObserver,
+    ) {
+        let renderer = std::sync::Arc::new(std::sync::Mutex::new(
+            chela_transport::text::TextRenderer::new(),
+        ));
+        renderer.lock().unwrap().pin_display_for_tests(w);
+        renderer.lock().unwrap().record_lines();
+        renderer.lock().unwrap().render_turn_start(1);
+        let obs = super::TextObserver {
+            displays: Default::default(),
+            renderer: renderer.clone(),
+            tool_starts: std::collections::HashMap::new(),
+            redactor: bux3_redactor(),
+        };
+        (renderer, obs)
+    }
+
+    /// G3-C1 + G3-T4 (chela#1142): previews through `TextObserver` with a real redactor:
+    /// a known value; U+FE0F, U+200B and U+200D splits; a VS16-split token; tab- and
+    /// newline-in-value secrets; and a bash output over its budget whose secret sits past
+    /// the model's cut (the real executor builds that display). No canary fragment.
+    #[test]
+    fn g3_c1_text_observer_preview() {
+        use chela_kernel::TurnObserver;
+        let redactor = bux3_redactor();
+        let mut executor = chela_tools::ChelaToolExecutor::new()
+            .with_redactor(redactor.clone())
+            .with_budgets(chela_context::ToolOutputBudgets::default().with_budget("bash", 300));
+        let printf = format!(
+            "printf '%s\\n%s' '{}' 'tail sekritvalue123456 end'",
+            "x".repeat(400)
+        );
+        let model = chela_kernel::ToolExecutor::execute(
+            &mut executor,
+            "bash",
+            &serde_json::json!({ "command": printf }).to_string(),
+        )
+        .expect("bash runs");
+        assert!(
+            !model.contains("tail [REDACTED"),
+            "past the model cut: {model}"
+        );
+        let over_budget =
+            chela_kernel::ToolExecutor::take_display(&mut executor).expect("a display");
+        let token_tail = "hp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let sources = [
+            (
+                "bash",
+                "cat k.txt",
+                "key sekritvalue123456 end\n".to_string(),
+            ),
+            (
+                "read_file",
+                "vs.txt",
+                "sek\u{FE0F}ritvalue123456\n".to_string(),
+            ),
+            (
+                "bash",
+                "cat zw1.txt",
+                "sek\u{200B}ritvalue123456\n".to_string(),
+            ),
+            (
+                "read_file",
+                "zw2.txt",
+                "sek\u{200D}ritvalue123456\n".to_string(),
+            ),
+            ("bash", "cat gh.txt", format!("g\u{FE0F}{token_tail}\n")),
+            ("read_file", "tab.txt", "sektab\tvalue777\n".to_string()),
+            ("bash", "cat nl.txt", "seknl\nvalue888\n".to_string()),
+        ];
+        for (w, h) in [(80, 24), (120, 40)] {
+            let (renderer, mut obs) = bux3_text_observer(w);
+            for (i, (tool, arg, source)) in sources.iter().enumerate() {
+                let id = format!("c{i}");
+                let input = if *tool == "bash" {
+                    serde_json::json!({ "command": arg })
+                } else {
+                    serde_json::json!({ "path": arg })
+                };
+                obs.on_tool_call(&id, tool, &input.to_string());
+                let display = chela_context::ToolDisplay {
+                    status: chela_context::ResultStatus::Clean,
+                    preview: redactor.preview(source),
+                };
+                obs.on_tool_display(&id, &display);
+                // Re-stamped right before the result, so the row reads 0.1s (as G-T3).
+                obs.tool_starts.insert(
+                    id.clone(),
+                    std::time::Instant::now() - std::time::Duration::from_millis(110),
+                );
+                obs.on_tool_result(&id, source, false);
+            }
+            obs.on_tool_call("big", "read_file", r#"{"path":"big.txt"}"#);
+            obs.on_tool_display("big", &over_budget);
+            obs.tool_starts.insert(
+                "big".to_string(),
+                std::time::Instant::now() - std::time::Duration::from_millis(110),
+            );
+            obs.on_tool_result("big", &model, false);
+            let text = renderer.lock().unwrap().recorded_lines().join("\n");
+            assert!(
+                text.contains("│     key [REDACTED:BUX_SECRET] end"),
+                "{text}"
+            );
+            assert!(text.contains("│     [REDACTED:github-token]"), "{text}");
+            assert!(text.contains("│     [REDACTED:BUX_TAB]"), "{text}");
+            assert!(text.contains("│     [REDACTED:BUX_NL]"), "{text}");
+            assert!(
+                text.contains("│     tail [REDACTED:BUX_SECRET] end"),
+                "{text}"
+            );
+            assert_eq!(text.matches("[REDACTED:BUX_SECRET]").count(), 5, "{text}");
+            bux3_no_canary(&text);
+            bux_golden::assert_golden(&format!("text-observer-preview.{w}x{h}.txt"), &text);
+        }
+    }
+
+    /// T-P8 (chela#1142): a display is used once, by its own id; a turn start drops one
+    /// that never got its result.
+    #[test]
+    fn text_observer_drops_orphan_displays_at_turn_start() {
+        use chela_kernel::TurnObserver;
+        let (renderer, mut obs) = bux3_text_observer(80);
+        let display = chela_context::ToolDisplay {
+            status: chela_context::ResultStatus::Exit(2),
+            preview: chela_context::Preview::Lines {
+                lines: vec!["orphan".into()],
+                more: 0,
+            },
+        };
+        obs.on_tool_display("x1", &display);
+        obs.on_turn_start(2);
+        obs.on_tool_call("x1", "read_file", r#"{"path":"a"}"#);
+        obs.on_tool_result("x1", "ok", false);
+        let text = renderer.lock().unwrap().recorded_lines().join("\n");
+        assert!(
+            !text.contains("orphan") && !text.contains("exit 2"),
+            "{text}"
+        );
+        assert!(text.contains("│  └─ ✓ (2 chars)"), "{text}");
+    }
+
+    /// BUX-3 #1114 item 1: a stream-json tool result whose pretty JSON holds a known value
+    /// in its escaped spelling (`\t`) is masked on the wire.
+    #[test]
+    fn stream_observer_masks_json_escaped_known_values() {
+        use chela_kernel::TurnObserver;
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut obs = super::StreamObserver {
+            emitter: chela_transport::StreamEmitter::new(Box::new(Sink(out.clone())), "t"),
+            context_gauge: Default::default(),
+            usage: Default::default(),
+            redactor: bux3_redactor(),
+            partial: None,
+            wire_emitted: false,
+        };
+        let pretty = serde_json::to_string_pretty(&serde_json::json!({
+            "stdout": "a sektab\tvalue777 b\nseknl\nvalue888\n", "stderr": "",
+        }))
+        .unwrap();
+        assert!(pretty.contains(r"sektab\tvalue777"), "{pretty}");
+        obs.on_tool_result("c1", &pretty, false);
+        let wire = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let event: serde_json::Value = serde_json::from_str(wire.trim()).expect("one event");
+        let output = event["output"].as_str().expect("output");
+        assert!(output.contains("[REDACTED:BUX_TAB]"), "{output}");
+        assert!(output.contains("[REDACTED:BUX_NL]"), "{output}");
+        for raw in ["sektab", "value777", "seknl", "value888"] {
+            assert!(!output.contains(raw), "{output}");
+        }
+    }
+
+    /// BUX-3 review r1 I1 + I2: `-v` (the result line) and the stream-json result mask a
+    /// value split by an escaped zero-width char or tab; `-v` also masks a multi-line value
+    /// across a CRLF, an escape or a zero-width char before the newline.
+    #[test]
+    fn verbose_and_stream_json_mask_escaped_splits_and_respelled_breaks() {
+        use chela_kernel::TurnObserver;
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let verbose = super::VerboseObserver {
+            out: std::sync::Arc::new(std::sync::Mutex::new(std::io::sink())),
+            use_color: false,
+            max_width: 400,
+            redactor: bux3_redactor(),
+        };
+        for esc in [r"\u200b", r"\u200d", r"\ufe0f", r"\t"] {
+            let input = format!(r#"{{"stdout": "x sek{esc}ritvalue123456 y"}}"#);
+            for err in [false, true] {
+                let shown = verbose.result_line(&input, err).1;
+                assert!(shown.contains("[REDACTED:BUX_SECRET]"), "{shown}");
+            }
+            let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut obs = super::StreamObserver {
+                emitter: chela_transport::StreamEmitter::new(Box::new(Sink(out.clone())), "t"),
+                context_gauge: Default::default(),
+                usage: Default::default(),
+                redactor: bux3_redactor(),
+                partial: None,
+                wire_emitted: false,
+            };
+            obs.on_tool_result("c1", &input, false);
+            let wire = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+            let event: serde_json::Value = serde_json::from_str(wire.trim()).expect("event");
+            let output = event["output"].as_str().expect("output");
+            assert_eq!(output, r#"{"stdout": "x [REDACTED:BUX_SECRET] y"}"#);
+        }
+        for brk in ["\r\n", "\u{1b}\n", "\u{200B}\n"] {
+            let input = format!("x seknl{brk}value888 y");
+            let shown = verbose.result_line(&input, false).1;
+            assert_eq!(shown, "x [REDACTED:BUX_NL] y", "{input:?}");
+        }
+    }
+
+    /// G3-C2 (#1347 L5): an agent whose label is a registered value, through `bg_view`.
+    #[test]
+    fn g3_c2_bg_view_agent_secret() {
+        let now = std::time::Instant::now();
+        let entry = chela_tools::subagent::BgEntry {
+            id: "call_1".to_string(),
+            kind: chela_tools::subagent::BgKind::Agent,
+            label: "sekritvalue123456".to_string(),
+            started: now,
+            last_activity: now,
+        };
+        let view = super::bg_view(entry, now, &bux3_redactor());
+        for (w, h) in [(80, 24), (120, 40)] {
+            let mut rows = vec![
+                chela_transport::text::tray_line(std::slice::from_ref(&view), w)
+                    .unwrap_or_default(),
+            ];
+            rows.extend(chela_transport::text::bg_list_lines(
+                std::slice::from_ref(&view),
+                w,
+            ));
+            let text = rows.join("\n");
+            assert!(text.contains("[REDACTED:BUX_SECRET]"), "{text}");
+            bux3_no_canary(&text);
+            bux_golden::assert_golden(&format!("bg-view-agent-secret.{w}x{h}.txt"), &text);
+        }
+    }
+
+    /// G3-B1 (#1347): tray and `/bg` with four monitor labels (a VS16-split known value, a
+    /// VS16-split token, tab- and newline-in-value secrets), labelled as the monitor path
+    /// does, plus an agent named by a registered value through `bg_view`. No fragment.
+    #[test]
+    fn g3_b1_tray_bg_canary() {
+        let redactor = bux3_redactor();
+        let now = std::time::Instant::now();
+        let labels = [
+            "vs sek\u{FE0F}ritvalue123456".to_string(),
+            "gh g\u{FE0F}hp_abcdefghijklmnopqrstuvwxyz0123456789".to_string(),
+            "tab sektab\tvalue777".to_string(),
+            "nl seknl\nvalue888".to_string(),
+        ];
+        let mut views: Vec<chela_transport::text::BgView> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| chela_transport::text::BgView {
+                kind: chela_transport::text::BgViewKind::Monitor,
+                id: format!("{:08}", i + 1),
+                label: chela_tools::monitor::display_label(label, Some(&redactor)),
+                age: std::time::Duration::from_secs(30),
+                idle: None,
+            })
+            .collect();
+        let agent = chela_tools::subagent::BgEntry {
+            id: "call_1".to_string(),
+            kind: chela_tools::subagent::BgKind::Agent,
+            label: "sekritvalue123456".to_string(),
+            started: now,
+            last_activity: now,
+        };
+        views.push(super::bg_view(agent, now, &redactor));
+        // The renderer's own second layer, on a raw label no producer pass saw.
+        views.push(chela_transport::text::BgView {
+            kind: chela_transport::text::BgViewKind::Monitor,
+            id: "00000006".into(),
+            label: labels[1].clone(),
+            age: std::time::Duration::from_secs(30),
+            idle: None,
+        });
+        for (w, h) in [(80, 24), (120, 40)] {
+            let mut rows = vec![chela_transport::text::tray_line(&views, w).unwrap_or_default()];
+            rows.extend(chela_transport::text::bg_list_lines(&views, w));
+            let text = rows.join("\n");
+            for name in ["BUX_SECRET", "github-token", "BUX_TAB", "BUX_NL"] {
+                assert!(text.contains(&format!("[REDACTED:{name}]")), "{text}");
+            }
+            bux3_no_canary(&text);
+            bux_golden::assert_golden(&format!("tray-bg-canary.{w}x{h}.txt"), &text);
+        }
+    }
+
+    /// G3-B1b (BUX-3 tester r3, #1347): a registered value split in a monitor label by a
+    /// raw TAB, CR or LF, twice, next to a multibyte char, or by an escaped TAB, CR or
+    /// U+200B is rejoined before cleaning: tray and `/bg` show a marker and no fragment.
+    #[test]
+    fn g3_b1b_split_monitor_labels() {
+        let redactor = bux3_redactor();
+        for label in [
+            "tab sekrit\tvalue123456",
+            "cr sekrit\rvalue123456",
+            "lf sekrit\nvalue123456",
+            "crlf sekrit\r\nvalue123456",
+            "two sek\trit\nvalue123456",
+            "mb ไทยsekrit\tvalue123456é",
+            "mb2 é sek\u{200B}rit\tvalue123456",
+            r"esc-t sekrit\tvalue123456",
+            r"esc-r sekrit\rvalue123456",
+            "esc-zw sekrit\\u200bvalue123456",
+        ] {
+            let views = [chela_transport::text::BgView {
+                kind: chela_transport::text::BgViewKind::Monitor,
+                id: "00000001".into(),
+                label: chela_tools::monitor::display_label(label, Some(&redactor)),
+                age: std::time::Duration::from_secs(30),
+                idle: None,
+            }];
+            for w in [80, 120] {
+                let tray = chela_transport::text::tray_line(&views, w).unwrap_or_default();
+                let bg = chela_transport::text::bg_list_lines(&views, w).join("\n");
+                assert!(bg.contains("[REDACTED:BUX_SECRET]"), "{label:?} -> {bg}");
+                bux3_no_canary(&bg);
+                // The tray may elide the marker at its width; it still shows no fragment.
+                let seen = chela_transport::text::visible_one_line(&tray);
+                for window in "sekritvalue123456".as_bytes().windows(6) {
+                    let frag = std::str::from_utf8(window).unwrap();
+                    assert!(!seen.contains(frag), "{label:?} -> {tray}");
+                }
+            }
         }
     }
 
@@ -17096,6 +17545,64 @@ truncated-stream gap"
         }
     }
 
+    /// PR #1353 tester r6 (B / verbose): a `-v` tool row masks a known value split by an
+    /// escaped line break at its start, its end, or several, before the summary cuts the
+    /// input: no 6-char window of the value, every other byte kept, markers whole.
+    #[test]
+    fn verbose_tool_row_masks_split_secrets() {
+        let k = "kL9qP2mN8vR4sT6wX3yZ7bD5";
+        let secrets: std::collections::HashMap<String, String> =
+            [("K".to_string(), k.to_string())].into_iter().collect();
+        let observer = super::VerboseObserver {
+            out: std::sync::Arc::new(std::sync::Mutex::new(std::io::sink())),
+            use_color: false,
+            max_width: 400,
+            redactor: chela_context::redactor::SecretRedactor::new(&secrets),
+        };
+        let cases = [
+            (
+                r"true 'HEAD-kL9qP2mN8vR4\u000asT6wX3yZ7bD5'",
+                "true 'HEAD-[REDACTED:K]'",
+            ),
+            (
+                r"true 'kL9qP2mN8vR4\u000asT6wX3yZ7bD5-TAIL'",
+                "true '[REDACTED:K]-TAIL'",
+            ),
+            (
+                r"true 'HEAD-kL9qP2mN8vR4\nsT6wX3yZ7bD5'",
+                "true 'HEAD-[REDACTED:K]'",
+            ),
+            (
+                r"true 'HEAD-kL9qP2mN8vR4\r\nsT6wX3yZ7bD5'",
+                "true 'HEAD-[REDACTED:K]'",
+            ),
+            (
+                r"true 'KEEP-kL9qP2\nmN8vR4\u000asT6wX3\r\nyZ7bD5-END'",
+                "true 'KEEP-[REDACTED:K]-END'",
+            ),
+            (
+                r"true 'KEEP-kL9qP2mN8vR4sT6wX3yZ7bD5-END'",
+                "true 'KEEP-[REDACTED:K]-END'",
+            ),
+        ];
+        for (command, want) in cases {
+            let input = serde_json::json!({ "command": command }).to_string();
+            let (prefix, body) = observer.tool_line("bash", &input);
+            assert_eq!(prefix, "[tool:bash] ");
+            assert_eq!(body, format!("command=\"{want}\""), "{command}");
+            let chars: Vec<char> = k.chars().collect();
+            for window in chars.windows(6) {
+                let frag: String = window.iter().collect();
+                assert!(!body.contains(&frag), "{frag:?} in {body}");
+            }
+        }
+        // A long redacted value is cut after the redaction and never splits a marker.
+        let command = format!("{}{k}{}", "x".repeat(30), "y".repeat(30));
+        let input = serde_json::json!({ "command": command }).to_string();
+        let body = observer.tool_line("bash", &input).1;
+        assert_eq!(body, format!("command=\"{}...\"", "x".repeat(30)));
+    }
+
     /// A capture the `-v` observer writes into, readable after the call.
     #[derive(Clone, Default)]
     struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -17207,6 +17714,39 @@ truncated-stream gap"
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
         chela_context::redactor::SecretRedactor::new(&secrets)
+    }
+
+    /// BUX-3 tester r2: a contiguous value split by a RAW tab, CR, CRLF, VT or FF is masked
+    /// on `-v` (`[result]`/`[error]`), a label and a provider warning: each is redacted on
+    /// the raw text before cleaning folds the separator into a space.
+    #[test]
+    fn raw_separator_split_value_is_masked_on_verbose_and_labels() {
+        let secret = "left13right13";
+        let redactor = redactor_of(&[("R2", secret)]);
+        let observer = super::VerboseObserver {
+            out: std::sync::Arc::new(std::sync::Mutex::new(std::io::sink())),
+            use_color: false,
+            max_width: 400,
+            redactor: redactor.clone(),
+        };
+        for sep in ["\t", "\r", "\r\n", "\u{b}", "\u{c}"] {
+            let input = format!("x left13{sep}right13 y");
+            for shown in [
+                super::display_safe(&redactor, &input),
+                observer.result_line(&input, true).1,
+                observer.result_line(&input, false).1,
+                super::label_safe(&redactor, &input),
+                super::redacted_warning(&redactor, &input),
+            ] {
+                assert!(shown.contains("[REDACTED:R2]"), "{sep:?} {shown:?}");
+                let seen = chela_transport::text::visible_one_line(&shown);
+                let chars: Vec<char> = secret.chars().collect();
+                for w in chars.windows(6) {
+                    let frag: String = w.iter().collect();
+                    assert!(!seen.contains(&frag), "{sep:?} {frag:?} in {shown:?}");
+                }
+            }
+        }
     }
 
     /// B11 r2 T3 (N1, B2): a known value or token split by a stripped character is not
@@ -17803,6 +18343,7 @@ truncated-stream gap"
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect();
             let observer = TextObserver {
+                displays: Default::default(),
                 renderer: renderer.clone(),
                 tool_starts: std::collections::HashMap::new(),
                 redactor: chela_context::redactor::SecretRedactor::new(&secrets),

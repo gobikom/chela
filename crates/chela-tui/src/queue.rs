@@ -73,16 +73,32 @@ fn steer_text(line: &str) -> String {
     rest.trim().to_string()
 }
 
+/// BUX-3 #1351 tester r1: `STOP` cancels a turn and is never a prompt, so it never waits
+/// and is never listed as not run. It stays in the pairing (chela answers it too).
+fn is_cancel(text: &str) -> bool {
+    text.trim() == "STOP"
+}
+
+/// A line written to chela, not yet answered by `input_received`.
+struct Sent {
+    text: Option<String>,
+    /// BUX-3 #1351: already echoed the old way before chela said it reports input
+    /// (BUX-2 r1), so taking it never echoes it again.
+    echoed: bool,
+}
+
 #[derive(Default)]
 pub struct InputQueue {
-    /// Written to chela, not yet answered by `input_received`. `None`: a line already
-    /// echoed before chela said it reports input (BUX-2 r1), paired count-only.
-    sent: VecDeque<Option<String>>,
-    /// Queued in chela, oldest first: `(input_seq, text)`. The text is `None` when the
-    /// TUI never sent the line (replay, or a resync placeholder): count-only.
-    strip: VecDeque<(u64, Option<String>)>,
-    /// Steers accepted into the running turn, `(input_seq, text)`.
-    steers: Vec<(u64, String)>,
+    /// Written to chela, not yet answered by `input_received`, oldest first.
+    sent: VecDeque<Sent>,
+    /// BUX-3 #1351: lines echoed the old way while no `process_start` has come; listed
+    /// as not run on close, paired (echoed) if chela then says it reports input.
+    early: Vec<String>,
+    /// Queued in chela, oldest first: `(input_seq, text, echoed)`. The text is `None`
+    /// when the TUI never sent the line (replay, or a resync placeholder): count-only.
+    strip: VecDeque<(u64, Option<String>, bool)>,
+    /// Steers accepted into the running turn, `(input_seq, text, echoed)`.
+    steers: Vec<(u64, String, bool)>,
 }
 
 /// First 80 chars, `\n`/`\t` flattened, cut on a char boundary (mirrors chela's
@@ -120,21 +136,50 @@ fn echo(out: &mut Vec<Logical>, text: &str) {
 impl InputQueue {
     /// A line was written to chela's stdin (only after the write succeeded).
     pub fn sent(&mut self, text: &str) {
-        self.sent.push_back(Some(text.replace('\n', " ")));
+        let text = Some(text.replace('\n', " "));
+        self.sent.push_back(Sent {
+            text,
+            echoed: false,
+        });
     }
 
     /// BUX-2 r1: chela never said it reports input, so the lines written so far are
-    /// echoed the old way and leave the pairing; returns how many there were.
+    /// echoed the old way and leave the pairing; returns how many there were. BUX-3
+    /// #1351: their texts are kept as early lines until chela starts or the TUI closes.
     pub fn forget_sent(&mut self) -> usize {
-        self.sent.drain(..).count()
+        let n = self.sent.len();
+        self.early
+            .extend(self.sent.drain(..).filter_map(|s| s.text));
+        n
     }
 
-    /// BUX-2 r1: chela said it reports input only after `n` lines were already echoed
-    /// the old way; their receipts come first and pair count-only, never echoed again.
-    pub fn echoed_before_start(&mut self, n: usize) {
-        for _ in 0..n {
-            self.sent.push_front(None);
+    /// BUX-3 #1351: a line echoed the old way before any `process_start`.
+    pub fn early(&mut self, text: &str) {
+        self.early.push(text.replace('\n', " "));
+    }
+
+    /// BUX-3 #1351: a `process_start` without input events: which early lines ran is
+    /// unknown, so none is listed as not run.
+    pub fn forget_early(&mut self) {
+        self.early.clear();
+    }
+
+    /// BUX-2 r1: chela said it reports input only after the early lines were already
+    /// echoed the old way; their receipts come first and pair by text (BUX-3 #1351),
+    /// never echoed again.
+    pub fn echoed_before_start(&mut self) {
+        for text in self.early.drain(..).rev() {
+            self.sent.push_front(Sent {
+                text: Some(text),
+                echoed: true,
+            });
         }
+    }
+
+    /// BUX-3 #1351: lines written to chela and not yet answered.
+    pub fn unanswered(&self) -> usize {
+        let cancel = |s: &&Sent| s.text.as_deref().is_some_and(is_cancel);
+        self.sent.iter().filter(|s| !cancel(s)).count()
     }
 
     #[cfg(test)]
@@ -144,7 +189,7 @@ impl InputQueue {
 
     /// The strip row: `⧗ queued (N): <oldest preview>`, or `None` when nothing waits.
     pub fn strip_text(&self) -> Option<String> {
-        let (_, front) = self.strip.front()?;
+        let (_, front, _) = self.strip.front()?;
         let mut row = format!("{} queued ({})", glyph("⧗", "~"), self.strip.len());
         if let Some(text) = front {
             row.push_str(": ");
@@ -164,7 +209,7 @@ impl InputQueue {
                 return self
                     .sent
                     .pop_front()
-                    .flatten()
+                    .and_then(|s| s.text)
                     .map(row)
                     .into_iter()
                     .collect();
@@ -174,19 +219,24 @@ impl InputQueue {
                 disposition,
                 waiting,
             } => {
-                let text = self.sent.pop_front().flatten();
+                let (text, echoed) = self
+                    .sent
+                    .pop_front()
+                    .map_or((None, false), |s| (s.text, s.echoed));
                 let steer = text.as_deref().map(steer_text).unwrap_or_default();
                 let t = text
                     .as_ref()
                     .map_or(String::new(), |t| format!(": {}", preview(t)));
                 match disposition.as_str() {
-                    "queue" => self.strip.push_back((seq, text)),
-                    "steer_as_prompt" => self.strip.push_back((seq, text.map(|_| steer))),
+                    "queue" => self.strip.push_back((seq, text, echoed)),
+                    "steer_as_prompt" => {
+                        self.strip.push_back((seq, text.map(|_| steer), echoed));
+                    }
                     "stop" if t == ": STOP" => out.push(note("cancel requested".into())),
                     "stop" => out.push(note(format!("cancel requested{t}"))), // a mis-pairing
                     "steer" => {
                         out.push(note(format!("steer: {}", preview(&steer))));
-                        self.steers.push((seq, steer));
+                        self.steers.push((seq, steer, echoed));
                     }
                     "steer_rejected" => out.push(note(format!("steer refused (no text){t}"))),
                     // BUX-2 r1 (C1): the wire value is an enum; anything else is never
@@ -205,27 +255,35 @@ impl InputQueue {
                 let shown = kind != "skip" && kind != "quit";
                 if source == "steer" {
                     let steers = std::mem::take(&mut self.steers);
-                    for (_, text) in steers.into_iter().filter(|(s, _)| *s >= seq) {
-                        if shown && !text.is_empty() {
+                    for (_, text, echoed) in steers.into_iter().filter(|(s, _, _)| *s >= seq) {
+                        // PR #1353 r5: a steer echoed during the start wait shows once.
+                        if shown && !echoed && !text.is_empty() {
                             echo(&mut out, &text);
                         }
                     }
                 } else {
                     self.steers.clear();
-                    match self.strip.iter().position(|(s, _)| *s == seq) {
+                    match self.strip.iter().position(|(s, _, _)| *s == seq) {
                         Some(at) => {
                             resynced = at > 0;
-                            dropped.extend(self.strip.drain(..at).filter_map(|(_, t)| t));
+                            // PR #1353 r7 S1: a line echoed during the start wait is
+                            // not reported `not echoed` (also below).
+                            let drained = self.strip.drain(..at);
+                            dropped.extend(drained.filter_map(|(_, t, e)| t.map(|t| (t, e))));
                             match self.strip.pop_front() {
-                                Some((_, Some(text))) if shown => echo(&mut out, &text),
-                                Some((_, Some(t))) if !t.trim().is_empty() => {
+                                Some((_, Some(text), echoed)) if shown => {
+                                    if !echoed {
+                                        echo(&mut out, &text);
+                                    }
+                                }
+                                Some((_, Some(t), _)) if !t.trim().is_empty() => {
                                     out.push(note(format!("not run ({kind}): {t}")))
                                 }
                                 _ => {}
                             }
                         }
                         // A count-only placeholder from an earlier resync stands for it.
-                        None if self.strip.front().is_some_and(|(s, _)| *s == 0) => {
+                        None if self.strip.front().is_some_and(|(s, _, _)| *s == 0) => {
                             self.strip.pop_front();
                         }
                         None => resynced = true,
@@ -236,14 +294,24 @@ impl InputQueue {
         };
         if resynced || self.strip.len() != waiting {
             while self.strip.len() > waiting {
-                dropped.extend(self.strip.pop_front().and_then(|(_, t)| t));
+                dropped.extend(
+                    self.strip
+                        .pop_front()
+                        .and_then(|(_, t, e)| t.map(|t| (t, e))),
+                );
             }
             while self.strip.len() < waiting {
-                self.strip.push_back((0, None));
+                self.strip.push_back((0, None, false));
             }
             out.push(note("input queue resynced".into()));
-            for text in dropped {
-                out.push(note(format!("not echoed: {}", text.replace('\n', " "))));
+            // PR #1353 r8 S1: a line echoed during the start wait says it did not run.
+            for (text, echoed) in dropped {
+                let what = if echoed {
+                    "not run (resync)"
+                } else {
+                    "not echoed"
+                };
+                out.push(note(format!("{what}: {}", text.replace('\n', " "))));
             }
         }
         out
@@ -252,11 +320,16 @@ impl InputQueue {
     /// E2 chela exit, E3 quit, E8 TUI error: `not run (<reason>)` rows (count-only: if asked).
     pub fn closed(&mut self, reason: &str, count_only: bool) -> Vec<Logical> {
         self.steers.clear();
-        let texts = self.strip.drain(..).map(|(_, t)| t);
-        let unanswered = self.sent.drain(..);
-        texts
+        // BUX-3 #1351: early lines first (they were typed first), then chela's queue,
+        // then the lines it never answered.
+        let early = self.early.drain(..).map(Some);
+        let texts = self.strip.drain(..).map(|(_, t, _)| t);
+        let unanswered = self.sent.drain(..).map(|s| s.text);
+        early
+            .chain(texts)
             .chain(unanswered)
             .filter(|t| count_only || t.is_some())
+            .filter(|t| !t.as_deref().is_some_and(is_cancel))
             .map(|t| {
                 let tail = t.map(|t| format!(": {t}")).unwrap_or_default();
                 vec![Span::styled(format!("  not run ({reason}){tail}"), dim())]

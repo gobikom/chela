@@ -1,0 +1,10 @@
+├─ bash: command="echo out; echo boom >&2; exit 3"
+│  └─ ✗ exit 3 (17 chars) 0.1s
+│     boom
+│     out
+│     exit 99
+├─ read_file: path="a"
+│  └─ ✗ signal 9 (0 chars) 0.1s
+├─ bash: command="sleep 9"
+│  └─ ✗ interrupted (7 chars) 0.1s
+│     partial

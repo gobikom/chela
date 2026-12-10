@@ -865,6 +865,11 @@ pub trait ToolExecutor {
         Vec::new()
     }
 
+    /// chela#1142: the display of the call `execute`/`execute_call` just ran (drained once).
+    fn take_display(&mut self) -> Option<chela_context::ToolDisplay> {
+        None
+    }
+
     /// chela#750: background work is running, or finished and not yet reported.
     fn background_outstanding(&self) -> bool {
         false
@@ -2660,6 +2665,9 @@ pub trait TurnObserver {
     fn on_text_block_end(&mut self) {}
     fn on_tool_call(&mut self, _id: &str, _name: &str, _input: &str) {}
     fn on_tool_result(&mut self, _id: &str, _output: &str, _is_error: bool) {}
+    /// chela#1142: the display-safe preview of call `id`, sent just before its
+    /// `on_tool_result`; only for a directly dispatched call that has one.
+    fn on_tool_display(&mut self, _id: &str, _display: &chela_context::ToolDisplay) {}
     /// A tool call was denied by the active [`PolicyEngine`], alongside the
     /// `is_error` tool_result the model receives. This is the operator/stream
     /// signal; the tool_result is the model-facing one — both fire on a denial.
@@ -3827,7 +3835,11 @@ where
         if self.interrupt_ends_turn(false) {
             return Err(ToolError::new(INTERRUPT_NOT_STARTED));
         }
-        self.tool_executor.execute_call(call_id, tool_name, input)
+        let result = self.tool_executor.execute_call(call_id, tool_name, input);
+        if let Some(display) = self.tool_executor.take_display() {
+            self.observer.on_tool_display(call_id, &display);
+        }
+        result
     }
 
     /// chela#651 P1a: the installed token, if any (supervisor reset at turn
@@ -9406,6 +9418,98 @@ mod tests {
                 "skill execution not supported by this executor".to_string(),
             ))
         }
+    }
+
+    /// BUX-3 T-P7 (chela#1142): a directly dispatched call's display reaches the observer
+    /// before its result, under the same id; a batched call carries none.
+    #[test]
+    fn tool_display_precedes_its_result_and_only_for_direct_calls() {
+        use chela_context::{Preview, ResultStatus, ToolDisplay};
+        struct Calls(usize);
+        impl ApiClient for Calls {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.0 += 1;
+                let use_ = |id: &str, name: &str| AssistantEvent::ToolUse {
+                    id: id.into(),
+                    name: name.into(),
+                    input: "{}".into(),
+                };
+                Ok(finished(if self.0 == 1 {
+                    vec![
+                        use_("d1", "alpha"),
+                        use_("b1", "agent"),
+                        use_("b2", "agent"),
+                        AssistantEvent::MessageStop,
+                    ]
+                } else {
+                    vec![
+                        AssistantEvent::TextDelta("done".into()),
+                        AssistantEvent::MessageStop,
+                    ]
+                }))
+            }
+        }
+        #[derive(Default)]
+        struct Displaying(Option<ToolDisplay>);
+        impl ToolExecutor for Displaying {
+            fn execute(&mut self, tool_name: &str, _: &str) -> Result<String, ToolError> {
+                self.0 = Some(ToolDisplay {
+                    status: ResultStatus::Clean,
+                    preview: Preview::Lines {
+                        lines: vec![tool_name.into()],
+                        more: 0,
+                    },
+                });
+                Ok("ok".into())
+            }
+            fn batches(&self, tool_name: &str) -> bool {
+                tool_name == "agent"
+            }
+            fn execute_batch(
+                &mut self,
+                calls: &[(String, String, String)],
+            ) -> Vec<Result<String, ToolError>> {
+                calls.iter().map(|_| Ok("ok".into())).collect()
+            }
+            fn take_display(&mut self) -> Option<ToolDisplay> {
+                self.0.take()
+            }
+        }
+        impl SkillPreparer for Displaying {
+            fn prepare_skill(&self, _: &str) -> Result<SkillExecution, ToolError> {
+                unreachable!("no skill call")
+            }
+        }
+        #[derive(Default)]
+        struct Seen(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+        impl TurnObserver for Seen {
+            fn on_tool_display(&mut self, id: &str, display: &ToolDisplay) {
+                let Preview::Lines { lines, .. } = &display.preview else {
+                    panic!("lines");
+                };
+                self.0
+                    .borrow_mut()
+                    .push(format!("display:{id}:{}", lines[0]));
+            }
+            fn on_tool_result(&mut self, id: &str, _: &str, _: bool) {
+                self.0.borrow_mut().push(format!("result:{id}"));
+            }
+        }
+        let seen = Seen::default();
+        let events = std::rc::Rc::clone(&seen.0);
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Calls(0),
+            Displaying::default(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        )
+        .with_observer(Box::new(seen));
+        runtime.run_turn("go").expect("turn runs");
+        assert_eq!(
+            *events.borrow(),
+            ["display:d1:alpha", "result:d1", "result:b1", "result:b2"]
+        );
     }
 
     #[test]

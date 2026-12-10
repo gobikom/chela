@@ -63,6 +63,68 @@ pub enum BgViewKind {
     Monitor,
 }
 
+/// chela#1142: what the text renderer may show of one tool result. Built by the executor
+/// from the COMPLETE pre-budget source and already display-safe; the renderer only cuts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolDisplay {
+    pub status: ResultStatus,
+    pub preview: Preview,
+}
+
+/// chela#1142: typed bash outcome (chela-tools `BashCommandOutput`), fixed labels only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultStatus {
+    Clean,
+    Exit(i32),
+    Signal(i32),
+    Interrupted,
+    OutputLimit,
+    ReadError,
+    ReapFailed,
+    Unknown,
+}
+
+impl ResultStatus {
+    /// The fixed label shown after the icon; `None` for a clean result.
+    #[must_use]
+    pub fn label(self) -> Option<String> {
+        Some(match self {
+            Self::Clean => return None,
+            Self::Exit(n) => format!("exit {n}"),
+            Self::Signal(n) => format!("signal {n}"),
+            Self::Interrupted => "interrupted".into(),
+            Self::OutputLimit => "output limit".into(),
+            Self::ReadError => "read error".into(),
+            Self::ReapFailed => "reap failed".into(),
+            Self::Unknown => "status unknown".into(),
+        })
+    }
+
+    /// A non-zero exit, a signal or an interrupt (shown as `✗`).
+    #[must_use]
+    pub fn failed(self) -> bool {
+        matches!(self, Self::Exit(n) if n != 0)
+            || matches!(self, Self::Signal(_) | Self::Interrupted)
+    }
+
+    /// The outcome is not known (shown as `!`).
+    #[must_use]
+    pub fn unknown(self) -> bool {
+        matches!(
+            self,
+            Self::OutputLimit | Self::ReadError | Self::ReapFailed | Self::Unknown
+        )
+    }
+}
+
+/// chela#1142: up to three display-safe lines and how many non-blank lines follow, or
+/// `Unavailable` when the complete source is not known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Preview {
+    Lines { lines: Vec<String>, more: usize },
+    Unavailable,
+}
+
 /// chela#1011 UX4: one running background agent or monitor, as plain data built by
 /// the binary (the tray row and `/bg`).
 #[derive(Debug, Clone)]
@@ -199,6 +261,8 @@ struct ToolRun {
     bytes: usize,
     secs: f64,
     errors: usize,
+    /// PR #1353 r5: hidden results whose outcome is unknown (`!`), not counted as ok.
+    unknown: usize,
     /// BUX-2 review r1: the first hidden error's reason (`error_reason` of the redacted
     /// text), shown on the summary line as the late-error line shows its own.
     first_error: Option<String>,
@@ -643,6 +707,7 @@ impl TextRenderer {
             bytes: 0,
             secs: 0.0,
             errors: 0,
+            unknown: 0,
             first_error: None,
         });
         None
@@ -651,6 +716,9 @@ impl TextRenderer {
     /// chela#1011 UX2: close the open run. Prints one line only when some call
     /// was hidden: `├─ bash: "poll" [×14, no change]` for an identical run, else
     /// `├─ bash: +3 more calls (1.2KB, 0.4s) ✓` (Invariant I1: hidden calls only).
+    /// PR #1353 r6: the line fits the width. The first [`run_line_parts`] level that
+    /// fits wins (the summary may be cut, to at least 16 cells, before a level drops
+    /// whole words); the `✗`/`!` markers are never dropped.
     fn flush_run(&mut self) {
         let Some(run) = self.run.take() else {
             return;
@@ -658,53 +726,97 @@ impl TextRenderer {
         if run.hidden == 0 {
             return;
         }
-        let errors = |n: usize| format!("{n} error{}", if n == 1 { "" } else { "s" });
-        let mut plain = 0;
-        let mut line = if run.identical {
-            let marker = format!(
-                "├─ {}: {} [×{}, no change]",
-                run.name, run.summary, run.calls
-            );
-            let mut line = self.fmt_color("2", &marker);
-            plain = marker.width();
-            if run.errors > 0 {
-                let tail = format!(" · {} ✗", errors(run.errors));
-                plain += tail.width();
-                line.push_str(&self.fmt_color("31", &tail));
-            }
-            line
-        } else {
-            let noun = if run.hidden == 1 { "call" } else { "calls" };
-            let mut text = format!("├─ {}: +{} more {noun}", run.name, run.hidden);
-            if run.results == 0 {
-                self.fmt_color("2", &text)
-            } else {
-                let kb = run.bytes as f64 / 1024.0;
-                let _ = write!(text, " ({kb:.1}KB, {:.1}s", run.secs);
-                if run.errors > 0 {
-                    let _ = write!(text, ", {}", errors(run.errors));
+        let w = self.max_width;
+        let (mut head, mut body, mut rest) = run_line_parts(&run, 3);
+        for level in 0..4 {
+            let parts = run_line_parts(&run, level);
+            let fixed = parts.0.width() + parts.2.iter().map(|s| s.0.width()).sum::<usize>();
+            if level == 3 || fixed + parts.1.width().min(16) <= w {
+                (head, body, rest) = parts;
+                let room = w.saturating_sub(fixed);
+                if body.width() > room {
+                    body = if room < 4 {
+                        String::new()
+                    } else {
+                        fit_cols(&body, room)
+                    };
                 }
-                text.push(')');
-                let icon = if run.errors > 0 {
-                    self.fmt_color("31", "✗")
-                } else {
-                    self.fmt_color("32", "✓")
-                };
-                plain = text.width() + 2;
-                format!("{} {icon}", self.fmt_color("2", &text))
+                break;
             }
-        };
+        }
+        if body.is_empty() {
+            head.truncate(head.trim_end().len());
+        }
+        let mut tail: usize = rest.iter().map(|s| s.0.width()).sum();
+        let mut head = fit_run_head(&head, &run.name, w.saturating_sub(tail + body.width()));
+        // PR #1353 r8 S3: below the floor only the marks and counts are left, cut at `w`.
+        if head.width() + body.width() + tail > w {
+            let all = format!(
+                "{head}{body}{}",
+                rest.iter().map(|s| s.0.as_str()).collect::<String>()
+            );
+            let blank = rest.iter().take_while(|s| s.0.trim().is_empty()).count();
+            rest.drain(..blank);
+            match rest.first_mut() {
+                Some(first) => first.0 = first.0.trim_start().to_string(),
+                None => rest.push((all, "2")),
+            }
+            if rest.iter().map(|s| s.0.width()).sum::<usize>() > w {
+                let bare = rest.iter().map(|s| s.0.as_str()).collect::<String>();
+                rest = vec![(fit_cols(&bare, w), "2")];
+            }
+            (head, body) = (String::new(), String::new());
+            tail = rest.iter().map(|s| s.0.width()).sum();
+        }
+        let plain = head.width() + body.width() + tail;
+        // Adjacent dim pieces share one color span, as the line always printed.
+        let (mut line, mut dim) = (String::new(), format!("{head}{body}"));
+        for (text, color) in rest {
+            if color == "2" {
+                dim.push_str(&text);
+                continue;
+            }
+            if !dim.is_empty() {
+                line.push_str(&self.fmt_color("2", &std::mem::take(&mut dim)));
+            }
+            match color {
+                "" => line.push_str(&text),
+                _ => line.push_str(&self.fmt_color(color, &text)),
+            }
+        }
+        if !dim.is_empty() {
+            line.push_str(&self.fmt_color("2", &dim));
+        }
         // BUX-2 review r1: an error inside the open run says why, like a late error:
         // the redacted reason, markers whole, fitted to what is left of the width.
         if let Some(reason) = run.first_error.filter(|_| run.errors > 0) {
             let room = self.max_width.saturating_sub(plain + 3);
-            let reason = fit_keeping_markers(&reason, room);
-            if !reason.is_empty() && reason != "…" {
+            if let Some(reason) = fit_run_reason(&reason, room) {
                 line.push(' ');
                 line.push_str(&self.fmt_color("31", &format!("\"{reason}\"")));
             }
         }
         self.write_line(&line);
+    }
+
+    /// A late line for a collapsed call: the dim `head`, cut to fit, then `mark`; and its
+    /// width in cells. PR #1353 r8 S4: under `├─ …` of room, the mark alone; then its icon.
+    fn late_line(&self, head: &str, mark: &str, color: &str) -> (String, usize) {
+        let w = self.max_width;
+        let room = w.saturating_sub(1 + mark.width());
+        if room >= 4 {
+            let head = fit_cols(head, room);
+            let used = head.width() + 1 + mark.width();
+            let line = format!(
+                "{} {}",
+                self.fmt_color("2", &head),
+                self.fmt_color(color, mark)
+            );
+            return (line, used);
+        }
+        let icon = mark.split(' ').next().unwrap_or(mark);
+        let mark = if mark.width() <= w { mark } else { icon };
+        (self.fmt_color(color, mark), mark.width())
     }
 
     pub fn render_tool_result(
@@ -728,6 +840,24 @@ impl TextRenderer {
         is_error: bool,
         elapsed: Duration,
     ) {
+        self.render_tool_result_display(id, output, shown, is_error, elapsed, None);
+    }
+
+    /// chela#1142: [`Self::render_tool_result_shown`] plus the executor's display (typed
+    /// status label and display-safe preview rows). `None` renders exactly as before; a
+    /// display is ignored on an error result.
+    pub fn render_tool_result_display(
+        &mut self,
+        id: &str,
+        output: &str,
+        shown: &str,
+        is_error: bool,
+        elapsed: Duration,
+        display: Option<&ToolDisplay>,
+    ) {
+        let display = display.filter(|_| !is_error);
+        let failed = display.is_some_and(|d| d.status.failed());
+        let unknown = display.is_some_and(|d| d.status.unknown());
         self.stop_spinner();
         // chela#1011 UX1: the tool is done; the spinner now waits on the model.
         self.current_wait = None;
@@ -737,7 +867,7 @@ impl TextRenderer {
         // in full. A result never closes the run, so call → result loops collapse too.
         match self.owed.remove(id) {
             None | Some(Owed::Printed) => {
-                self.show_tool_result(output, shown, is_error, elapsed);
+                self.show_tool_result(output, shown, is_error, elapsed, display);
                 return;
             }
             Some(Owed::Hidden(gen, name)) => match self.run.as_mut().filter(|r| r.gen == gen) {
@@ -745,22 +875,55 @@ impl TextRenderer {
                     run.results += 1;
                     run.bytes += output.chars().count();
                     run.secs += elapsed.as_secs_f64();
-                    run.errors += usize::from(is_error);
-                    if is_error && run.first_error.is_none() {
-                        run.first_error = Some(error_reason(shown));
+                    run.errors += usize::from(is_error || failed);
+                    run.unknown += usize::from(unknown);
+                    if run.first_error.is_none() {
+                        if is_error {
+                            run.first_error = Some(error_reason(shown));
+                        } else if let Some((label, first)) = display.and_then(failed_reason) {
+                            // chela#1142: `exit 2: boom`, the fixed label then the
+                            // display-safe first preview line (stderr first).
+                            run.first_error = Some(match first {
+                                Some(first) => format!("{label}: {}", error_reason(&first)),
+                                None => label,
+                            });
+                        }
                     }
+                }
+                // BUX-3 #1114 item 3: a hidden bash that exited non-zero after its run
+                // closed says so, with its fixed label and the first preview line. PR #1353
+                // r6 (B3): so does one whose outcome is unknown, `! output limit`.
+                None if !is_error && (failed || unknown) => {
+                    let Some(d) = display else { return };
+                    let Some(label) = d.status.label() else {
+                        return;
+                    };
+                    let first = match &d.preview {
+                        Preview::Lines { lines, .. } => lines.first().cloned(),
+                        Preview::Unavailable => None,
+                    };
+                    let (verb, color, icon) = if failed {
+                        (" failed", "31", "✗")
+                    } else {
+                        ("", "33", "!")
+                    };
+                    let head = format!("├─ {name}: a collapsed call{verb}");
+                    let (mut out, used) = self.late_line(&head, &format!("{icon} {label}"), color);
+                    let room = self.max_width.saturating_sub(used + 3);
+                    let reason =
+                        fit_keeping_markers(&error_reason(&first.unwrap_or_default()), room);
+                    if !reason.is_empty() && reason != "…" {
+                        out.push(' ');
+                        out.push_str(&self.fmt_color(color, &format!("\"{reason}\"")));
+                    }
+                    self.write_line(&out);
                 }
                 None if is_error => {
                     // BUX-1 P1: the whole line fits the width in display cells.
                     let head = format!("├─ {name}: a collapsed call failed");
-                    let head = fit_cols(&head, self.max_width.saturating_sub(2));
-                    let mut out = format!(
-                        "{} {}",
-                        self.fmt_color("2", &head),
-                        self.fmt_color("31", "✗")
-                    );
+                    let (mut out, used) = self.late_line(&head, "✗", "31");
                     // chela#1045: say why, with the same reason text as a printed call's result.
-                    let room = self.max_width.saturating_sub(head.width() + 5);
+                    let room = self.max_width.saturating_sub(used + 3);
                     let reason = fit_keeping_markers(&error_reason(shown), room);
                     if !reason.is_empty() && reason != "…" {
                         out.push(' ');
@@ -796,11 +959,27 @@ impl TextRenderer {
         self.render_tool_result(&id, output, is_error, elapsed);
     }
 
-    fn show_tool_result(&mut self, output: &str, shown: &str, is_error: bool, elapsed: Duration) {
-        let icon = if is_error {
-            self.fmt_color("31", "✗")
+    fn show_tool_result(
+        &mut self,
+        output: &str,
+        shown: &str,
+        is_error: bool,
+        elapsed: Duration,
+        display: Option<&ToolDisplay>,
+    ) {
+        let status = display.map_or(ResultStatus::Clean, |d| d.status);
+        // chela#1142: red for an error or a failed command, yellow for an unknown outcome.
+        let color = if is_error || status.failed() {
+            "31"
+        } else if status.unknown() {
+            "33"
         } else {
-            self.fmt_color("32", "✓")
+            "32"
+        };
+        let icon = match color {
+            "31" => self.fmt_color(color, "✗"),
+            "33" => self.fmt_color(color, "!"),
+            _ => self.fmt_color(color, "✓"),
         };
         let secs = elapsed.as_secs_f64();
         // chela#517 B2: an error result shows WHY it failed — the first line
@@ -823,13 +1002,47 @@ impl TextRenderer {
                 Some(f) => format!("{f} ({len} chars) {secs:.1}s"),
                 None => format!("({len} chars) {secs:.1}s"),
             };
-            self.write_line(&format!(
-                "{} {icon} {}",
-                self.fmt_color("2", "│  └─"),
-                self.fmt_color("2", &meta),
-            ));
+            match status.label() {
+                Some(label) => self.write_line(&format!(
+                    "{} {icon} {} {}",
+                    self.fmt_color("2", "│  └─"),
+                    self.fmt_color(color, &label),
+                    self.fmt_color("2", &meta),
+                )),
+                None => self.write_line(&format!(
+                    "{} {icon} {}",
+                    self.fmt_color("2", "│  └─"),
+                    self.fmt_color("2", &meta),
+                )),
+            }
+            if let Some(display) = display {
+                self.write_preview(&display.preview);
+            }
         }
         self.start_spinner("Thinking");
+    }
+
+    /// chela#1142: the preview rows under a result, `│     <line>`, each cut to the width
+    /// without splitting a `[REDACTED…]` marker, then `+K lines`; or one fixed row when
+    /// the complete output is not known.
+    fn write_preview(&mut self, preview: &Preview) {
+        const INDENT: &str = "│     ";
+        let room = self.max_width.saturating_sub(6);
+        let rows: Vec<String> = match preview {
+            Preview::Unavailable => vec!["(details unavailable)".to_string()],
+            Preview::Lines { lines, more } => {
+                let mut rows = lines.clone();
+                if *more > 0 {
+                    let noun = if *more == 1 { "line" } else { "lines" };
+                    rows.push(format!("+{more} {noun}"));
+                }
+                rows
+            }
+        };
+        for row in rows {
+            let row = fit_keeping_markers(&row, room);
+            self.write_line(&self.fmt_color("2", &format!("{INDENT}{row}")));
+        }
     }
 
     pub fn render_message(&mut self, text: &str) {
@@ -2013,6 +2226,79 @@ impl TextRenderer {
     }
 }
 
+/// PR #1353 r6: a run's summary line at `level` (0 fullest .. 3 tightest), as a dim head,
+/// a dim cuttable summary and the rest as (text, color) pieces. Identical form: 1 drops
+/// `, no change`, 2 shortens the counts to `· 1 ✗ · 2 !`. Otherwise: 1 drops the size
+/// and time, 2 drops `calls`, 3 shortens the counts. An error is listed before unknown.
+/// The counts and marks are never-cut pieces of the rest (PR #1353 r8 I1).
+fn run_line_parts(run: &ToolRun, level: u8) -> (String, String, Vec<(String, &'static str)>) {
+    let short = level >= if run.identical { 2 } else { 3 };
+    // `2 errors ✗` or `2 ✗`; a full count in the parentheses has no mark (`2 errors`).
+    let count = |n: usize, word: &str, mark: &str, marked: bool| {
+        let plural = if word == "error" && n != 1 { "s" } else { "" };
+        match (short, marked) {
+            (true, _) => format!("{n} {mark}"),
+            (false, true) => format!("{n} {word}{plural} {mark}"),
+            (false, false) => format!("{n} {word}{plural}"),
+        }
+    };
+    let mut rest = Vec::new();
+    if run.identical {
+        let change = if level == 0 { ", no change" } else { "" };
+        rest.push((format!(" [×{}{change}]", run.calls), "2"));
+        if run.errors > 0 {
+            rest.push((
+                format!(" · {}", count(run.errors, "error", "✗", true)),
+                "31",
+            ));
+        }
+        if run.unknown > 0 {
+            rest.push((
+                format!(" · {}", count(run.unknown, "unknown", "!", true)),
+                "33",
+            ));
+        }
+        return (format!("├─ {}: ", run.name), run.summary.clone(), rest);
+    }
+    let noun = match (level >= 2, run.hidden) {
+        (true, _) => "",
+        (false, 1) => " call",
+        (false, _) => " calls",
+    };
+    let head = format!("├─ {}: +{} more{noun}", run.name, run.hidden);
+    if run.results == 0 {
+        return (head, String::new(), rest);
+    }
+    let mut stats = Vec::new();
+    if level == 0 {
+        stats.push(format!(
+            "{:.1}KB, {:.1}s",
+            run.bytes as f64 / 1024.0,
+            run.secs
+        ));
+    }
+    // Tester r6: with both kinds, each count keeps its own mark (`1 error ✗, 1 unknown !`).
+    let both = run.errors > 0 && run.unknown > 0;
+    if run.errors > 0 {
+        stats.push(count(run.errors, "error", "✗", both));
+    }
+    if run.unknown > 0 {
+        stats.push(count(run.unknown, "unknown", "!", both));
+    }
+    // PR #1353 r8 I1: the counts are a never-cut piece, as in the identical form.
+    if !stats.is_empty() {
+        rest.push((format!(" ({})", stats.join(", ")), "2"));
+    }
+    let icon = match (run.errors, run.unknown) {
+        (0, 0) => ("✓", "32"),
+        (0, _) => ("!", "33"),
+        _ => ("✗", "31"),
+    };
+    rest.push((" ".to_string(), ""));
+    rest.push((icon.0.to_string(), icon.1));
+    (head, String::new(), rest)
+}
+
 /// chela#517 B1: summary for a bash tool call — the `description` field when
 /// the caller provided one (quoted, so it reads as intent), else the generic
 /// key=value summary. Char-boundary-safe truncation happens in the caller.
@@ -2291,7 +2577,8 @@ const BG_LABEL_MAX_CHARS: usize = 256;
 /// character stays (`fit_cols` counts that pair as 2 columns).
 fn bg_label(label: &str, cols: usize) -> String {
     // A second layer: the producer already ran `visible_one_line` before redacting.
-    let visible: String = visible_one_line(label)
+    // BUX-3 #1347 L2: the credential shapes are scrubbed again on the visible form.
+    let visible: String = crate::scrub::pattern_scrub(&visible_one_line(label))
         .chars()
         .take(BG_LABEL_MAX_CHARS)
         .collect();
@@ -2300,19 +2587,24 @@ fn bg_label(label: &str, cols: usize) -> String {
 }
 
 /// chela#1053 M1: [`sanitize_one_line`], then every remaining zero-width character
-/// dropped (ZWJ/ZWNJ, combining and other width-0 marks; U+FE0F kept after a base).
+/// dropped (ZWJ/ZWNJ, combining and other width-0 marks; U+FE0F kept only after a
+/// non-ASCII, non-alphanumeric base).
 /// What is left is exactly what the terminal shows, so a redactor run on the result
 /// sees a secret that zero-width characters had split.
 #[must_use]
 pub fn visible_one_line(text: &str) -> String {
     let mut visible = String::with_capacity(text.len());
-    let mut after_base = false;
+    // BUX-3 #1347 L1: U+FE0F stays only after a non-ASCII, non-alphanumeric base (an
+    // emoji such as ❤); after a letter or digit it would hide a split token from `grep`.
+    let mut prev: Option<char> = None;
     for ch in sanitize_one_line(text).chars() {
-        let keep = ch.width().is_some_and(|w| w > 0) || (ch == '\u{FE0F}' && after_base);
+        let vs16_ok =
+            ch == '\u{FE0F}' && prev.is_some_and(|p| !p.is_ascii() && !p.is_alphanumeric());
+        let keep = ch.width().is_some_and(|w| w > 0) || vs16_ok;
         if keep {
             visible.push(ch);
         }
-        after_base = keep && ch != '\u{FE0F}';
+        prev = (keep && ch != '\u{FE0F}').then_some(ch);
     }
     visible
 }
@@ -2411,8 +2703,15 @@ pub fn bg_list_lines(views: &[BgView], cols: usize) -> Vec<String> {
         .collect();
     // BUX-1 P1: the label field shrinks so a row fits `cols` display cells; every row
     // shares it, so the columns stay aligned. Padding counts cells, not chars.
+    // BUX-3 #1347 L3: at narrow widths the id column shrinks first (floor 8), then the
+    // label keeps a floor of 4 cells; 13 = indent 2 + kind 8 + three single spaces.
     let widest = times.iter().map(|t| t.width()).max().unwrap_or(0);
-    let label_cols = BG_LIST_LABEL_COLS.min(cols.saturating_sub(29 + widest));
+    let id_cols = BG_LIST_ID_COLS
+        .min(cols.saturating_sub(13 + widest + 4))
+        .max(8);
+    let label_cols = BG_LIST_LABEL_COLS
+        .min(cols.saturating_sub(13 + id_cols + widest))
+        .max(4);
     let pad = |s: String, n: usize| {
         let fill = n.saturating_sub(s.width());
         s + &" ".repeat(fill)
@@ -2422,7 +2721,7 @@ pub fn bg_list_lines(views: &[BgView], cols: usize) -> Vec<String> {
             BgViewKind::Agent => "agent",
             BgViewKind::Monitor => "monitor",
         };
-        let id = pad(bg_label(&view.id, BG_LIST_ID_COLS), BG_LIST_ID_COLS);
+        let id = pad(bg_label(&view.id, id_cols), id_cols);
         let label = pad(bg_label(&view.label, label_cols), label_cols);
         lines.push(fit_cols(&format!("  {kind:<8} {id} {label} {time}"), cols));
     }
@@ -2922,15 +3221,34 @@ fn compact_notice_line(code: &str, reason: Option<&str>) -> (&'static str, Strin
 /// chela#1045: the reason shown for a failed tool call — the first line of its
 /// output, on one line with control characters removed (tool output is untrusted),
 /// at most 60 chars. The one source for every tool-error reason line.
+/// chela#1142: the fixed label and the first preview line of a failed bash display.
+fn failed_reason(display: &ToolDisplay) -> Option<(String, Option<String>)> {
+    let label = display.status.label().filter(|_| display.status.failed())?;
+    let first = match &display.preview {
+        Preview::Lines { lines, .. } => lines.first().cloned(),
+        Preview::Unavailable => None,
+    };
+    Some((label, first))
+}
+
 fn error_reason(output: &str) -> String {
     let first = sanitize_one_line(output.lines().next().unwrap_or(""));
-    let at = first.char_indices().nth(60).map_or(first.len(), |(i, _)| i);
-    let cut = marker_safe_cut(&first, at);
-    if cut == at {
-        first[..at].to_string()
-    } else {
-        first[..cut].trim_end().to_string()
+    if first.chars().count() <= 60 {
+        return first;
     }
+    // PR #1353 r10 S2: a cut reason ends in `…`, 60 chars in all.
+    let at = first.char_indices().nth(59).map_or(first.len(), |(i, _)| i);
+    let mut cut = marker_safe_cut(&first, at);
+    // PR #1353 r11 S3: a `[REDACTED` with no `]` after it (or text, not a label, before its
+    // `]`) is no marker to keep whole; when it starts the line, cut at the cap, not to `…`.
+    let open = &first[cut..];
+    let marker = open
+        .find(']')
+        .is_some_and(|j| !open[..j].contains(char::is_whitespace));
+    if first[..cut].trim().is_empty() && !marker {
+        cut = at;
+    }
+    format!("{}…", first[..cut].trim_end())
 }
 
 /// BUX-1 P1: a cut at byte `at` moved back to the start of a `[REDACTED…]` marker it
@@ -2965,6 +3283,45 @@ fn fit_keeping_markers(s: &str, cols: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// PR #1353 r8 I1: a run line's head (`├─ {name}: +N more` or `├─ {name}: `) in `cols`
+/// cells: the tool name is cut first, then the rest, to `├─ …` at the least.
+fn fit_run_head(head: &str, name: &str, cols: usize) -> String {
+    let cols = cols.max(4);
+    if head.width() <= cols {
+        return head.to_string();
+    }
+    let after = head.strip_prefix("├─ ").and_then(|h| h.strip_prefix(name));
+    match after {
+        Some(after) if 3 + after.width() < cols => {
+            format!("├─ {}{after}", fit_cols(name, cols - 3 - after.width()))
+        }
+        _ => fit_cols(head, cols),
+    }
+}
+
+/// PR #1353 r8 S2: a run's first error reason in `room` cells, or `None` for nothing to
+/// say. A cut keeps a fixed `exit N` / `signal N` label whole when it fits; a cut stub
+/// without one (`"e…"`) is left out. An uncut reason is always kept.
+fn fit_run_reason(reason: &str, room: usize) -> Option<String> {
+    let fitted = fit_keeping_markers(reason, room);
+    if fitted == reason {
+        return (!fitted.is_empty()).then_some(fitted);
+    }
+    let label = reason
+        .split(": ")
+        .next()
+        .filter(|l| l.starts_with("exit ") || l.starts_with("signal ") || *l == "interrupted");
+    match label {
+        Some(l) if fitted.starts_with(&format!("{l}:")) || fitted.starts_with(&format!("{l}…")) => {
+            Some(fitted)
+        }
+        Some(l) if l.width() < room => Some(format!("{l}…")),
+        Some(l) if l.width() == room => Some(l.to_string()),
+        Some(_) => None,
+        None => (fitted.width() >= 8).then_some(fitted),
+    }
 }
 
 /// Tab, CR, U+2028 and U+2029. [`separator_forms`] folds each of these to one space
@@ -3041,6 +3398,16 @@ pub fn sanitize_one_line(text: &str) -> String {
     out
 }
 
+/// BUX-3 r1 (I2): whether the joined form of [`separator_forms`] keeps `c` (it drops
+/// control characters but `\n`, separators, Cf and zero-width characters).
+#[must_use]
+pub fn joined_keeps(c: char) -> bool {
+    (!c.is_control() || c == '\n')
+        && !is_token_separator(c)
+        && !is_bidi_or_invisible(c)
+        && c.width() != Some(0)
+}
+
 /// Spaced form and separator-deleted form. `joined_at[i]` maps joined byte `i` onto `spaced`.
 pub struct SeparatorForms {
     pub spaced: String,
@@ -3064,6 +3431,11 @@ pub fn separator_forms(text: &str) -> SeparatorForms {
         }
         let start = spaced.len();
         spaced.push(c);
+        // BUX-3 #1142: the joined form also skips every zero-width char (ZWJ/ZWNJ, VS16,
+        // combining marks), so a value they split is found; the spaced form keeps them.
+        if c.width() == Some(0) {
+            continue;
+        }
         joined.push(c);
         end_at = spaced.len();
         joined_at.extend((0..c.len_utf8()).map(|i| start + i));
@@ -3120,7 +3492,13 @@ fn emoji_tag_len(rest: &[char]) -> Option<usize> {
     let end = head.iter().position(|&c| c == '\u{E007F}')?;
     let payload: String = head[..end]
         .iter()
-        .map(|&c| char::from_u32(c as u32 - 0xE0000).unwrap_or('?'))
+        // PR #1353 r11 S2: a lookahead char below the tag block is no tag (no underflow).
+        .map(|&c| {
+            (c as u32)
+                .checked_sub(0xE0000)
+                .and_then(char::from_u32)
+                .unwrap_or('?')
+        })
         .collect();
     RGI.contains(&payload.as_str()).then_some(end + 1)
 }
@@ -4193,6 +4571,20 @@ second line",
     }
 
     /// chela#1075 (N8): Arabic number signs survive; a well-formed emoji tag sequence is kept
+    /// PR #1353 r11 S2: a black flag followed by a non-tag char and then a cancel tag does
+    /// not underflow (it panicked in debug builds); the non-tag char stays, the tag goes.
+    #[test]
+    fn emoji_tag_len_ignores_non_tag_lookahead() {
+        assert_eq!(emoji_tag_len(&['a', '\u{E007F}']), None);
+        assert_eq!(sanitize_one_line("\u{1F3F4}a\u{E007F}"), "\u{1F3F4}a");
+        assert_eq!(
+            visible_one_line("x \u{1F3F4}\0\u{E007F} y"),
+            "x \u{1F3F4} y"
+        );
+        let compat = crate::main_compat::sanitize_one_line("\u{1F3F4}a\u{E007F}");
+        assert_eq!(compat, "\u{1F3F4}a");
+    }
+
     /// but a stray or hidden-ASCII tag run is still dropped.
     #[test]
     fn sanitize_one_line_n8_arabic_signs_and_emoji_tag_sequences() {
@@ -5536,7 +5928,8 @@ mod ux2_tests {
         );
     }
 
-    /// T3 (B3): a first line longer than 60 chars is cut to 60 chars.
+    /// T3 (B3): a first line longer than 60 chars is cut to 60 chars, the last one a `…`
+    /// (PR #1353 r10 S2).
     #[test]
     fn late_error_reason_is_cut_to_60_chars() {
         let mut r = closed_hidden_run();
@@ -5545,7 +5938,7 @@ mod ux2_tests {
             .split_once('"')
             .and_then(|(_, rest)| rest.strip_suffix('"'))
             .unwrap_or_default();
-        assert_eq!(quoted, "x".repeat(60), "B3: {line:?}");
+        assert_eq!(quoted, format!("{}…", "x".repeat(59)), "B3: {line:?}");
     }
 
     /// BUX-1 P1: a `[REDACTED…]` marker is either whole in `line` or absent; no prefix
@@ -5610,7 +6003,27 @@ mod ux2_tests {
         assert!(line.ends_with("bux:…\""), "cut with an ellipsis: {line:?}");
         // 120: the 60-char cap lands inside the second marker, which is dropped whole.
         let line = late_at(120);
-        assert!(line.ends_with("[REDACTED:BUX_SECRET] with\""), "{line:?}");
+        assert!(line.ends_with("[REDACTED:BUX_SECRET] with…\""), "{line:?}");
+    }
+
+    /// PR #1353 r11 S3: an unclosed `[REDACTED` (or one with text before its `]`) at the
+    /// start of a long line is cut at the cap, not to a bare `…`; a genuine marker there
+    /// is still never split.
+    #[test]
+    fn error_reason_cuts_an_unclosed_marker_at_the_cap() {
+        for line in [
+            format!("[REDACTED{}", "x".repeat(80)),
+            format!("[REDACTED:K and then {}] end", "y".repeat(70)),
+        ] {
+            let reason = error_reason(&line);
+            assert_eq!(reason.chars().count(), 60, "{reason:?}");
+            assert!(
+                reason.starts_with("[REDACTED") && reason.ends_with('…'),
+                "{reason:?}"
+            );
+        }
+        let genuine = format!("[REDACTED:{}] tail", "K".repeat(60));
+        assert_eq!(error_reason(&genuine), "…");
     }
 
     /// BUX-1 P1: the 60-char reason cap (B3) never cuts through a marker either, on the
@@ -6232,6 +6645,80 @@ mod ux4_tests {
         assert_eq!(r.input_hint(), None);
         assert!(r.hint_panic_logged.load(Ordering::SeqCst));
         assert_eq!(r.input_hint(), None);
+    }
+
+    /// BUX-3 #1347 L1: U+FE0F after an ASCII letter or digit, or after any alphanumeric,
+    /// is dropped, so `g\u{FE0F}hp_` joins into a scrubbable token; an emoji keeps it.
+    #[test]
+    fn visible_one_line_drops_vs16_after_ascii() {
+        let tail = "a".repeat(36);
+        assert_eq!(
+            visible_one_line(&format!("g\u{FE0F}hp_{tail}")),
+            format!("ghp_{tail}")
+        );
+        assert_eq!(visible_one_line("\u{2764}\u{FE0F}"), "\u{2764}\u{FE0F}");
+        assert_eq!(visible_one_line("\u{2600}\u{FE0F}"), "\u{2600}\u{FE0F}");
+        assert_eq!(visible_one_line("\u{E9}\u{FE0F}"), "\u{E9}");
+        assert_eq!(visible_one_line("7\u{FE0F}"), "7");
+        assert_eq!(
+            visible_one_line("\u{2764}\u{FE0F}\u{FE0F}"),
+            "\u{2764}\u{FE0F}"
+        );
+    }
+
+    /// BUX-3 #1347 L2: a raw label that never went through a producer pass still loses
+    /// its credential shape in the tray and `/bg` (the renderer's own second layer).
+    #[test]
+    fn bg_label_scrubs_a_vs16_split_token_without_a_producer_pass() {
+        let views = [BgView {
+            kind: BgViewKind::Monitor,
+            id: "00000001".into(),
+            label: format!("gh g\u{FE0F}hp_{}", "a".repeat(36)),
+            age: Duration::from_secs(5),
+            idle: None,
+        }];
+        for cols in [40, 80, 120, 200] {
+            let tray = tray_line(&views, cols).unwrap_or_default();
+            let list = bg_list_lines(&views, cols).join("\n");
+            for shown in [&tray, &list] {
+                assert!(!shown.contains("hp_"), "{cols}: {shown}");
+            }
+        }
+        assert!(bg_list_lines(&views, 200)[1].contains("[REDACTED:github-token]"));
+    }
+
+    /// BUX-3 #1347 L3: at narrow widths every `/bg` row still fits and keeps a label
+    /// prefix (the id column shrinks first).
+    #[test]
+    fn bg_list_lines_keeps_a_label_prefix_at_narrow_widths() {
+        let views = [
+            BgView {
+                kind: BgViewKind::Monitor,
+                id: "00000001".into(),
+                label: "vs watch the build".into(),
+                age: Duration::from_secs(12),
+                idle: Some(Duration::from_secs(5)),
+            },
+            BgView {
+                kind: BgViewKind::Agent,
+                id: "call_0123456789abcdef".into(),
+                label: "vs reviewer".into(),
+                age: Duration::from_secs(12),
+                idle: None,
+            },
+        ];
+        for cols in [30, 40, 44] {
+            let lines = bg_list_lines(&views, cols);
+            for row in &lines {
+                assert!(row.width() <= cols, "{cols}: {row:?}");
+            }
+            for row in &lines[1..] {
+                assert!(row.contains("vs"), "{cols}: no label cell in {row:?}");
+            }
+        }
+        // 80 and 120 keep today's columns: a 16-cell id, the full label.
+        let wide = bg_list_lines(&views, 120);
+        assert!(wide[2].contains("call_0123456789…"), "{:?}", wide[2]);
     }
 
     /// chela#1053 M1: zero-width characters that split a secret are gone before any
@@ -6996,7 +7483,7 @@ mod bux_goldens {
             }
         }
         assert!(
-            dirs.len() >= 3 && files >= 24,
+            dirs.len() >= 3 && files >= 47,
             "found {files} goldens in {dirs:?}"
         );
         assert!(
@@ -7117,6 +7604,660 @@ mod bux_goldens {
             let text = screen.join("\n");
             assert!(!text.contains("sekrit"), "{text}");
             assert_golden(&format!("tray-bg.{w}x{h}.txt"), &text);
+        }
+    }
+
+    fn lines(lines: &[&str], more: usize) -> Preview {
+        Preview::Lines {
+            lines: lines.iter().map(|l| (*l).to_string()).collect(),
+            more,
+        }
+    }
+
+    fn shown(status: ResultStatus, preview: Preview) -> ToolDisplay {
+        ToolDisplay { status, preview }
+    }
+
+    /// One printed call and its result with a display.
+    fn printed(
+        r: &mut TextRenderer,
+        id: &str,
+        name: &str,
+        input: &str,
+        out: &str,
+        d: &ToolDisplay,
+    ) {
+        r.render_tool_call(id, name, input);
+        r.render_tool_result_display(id, out, "", false, Duration::from_millis(100), Some(d));
+    }
+
+    /// The G3-T1 screen: bash `cat five.txt` with 5 lines, read_file, a 300-char MCP line.
+    fn preview_ok_screen(w: usize) -> TextRenderer {
+        let mut r = renderer(w);
+        let five = "line-1\nline-2\nline-3\nline-4\nline-5\n";
+        let bash = shown(
+            ResultStatus::Clean,
+            lines(&["line-1", "line-2", "line-3"], 2),
+        );
+        printed(
+            &mut r,
+            "c1",
+            "bash",
+            r#"{"command":"cat five.txt"}"#,
+            five,
+            &bash,
+        );
+        let notes = shown(ResultStatus::Clean, lines(&["notes"], 0));
+        printed(
+            &mut r,
+            "c2",
+            "read_file",
+            r#"{"path":"notes.txt"}"#,
+            "notes\n",
+            &notes,
+        );
+        let long = "m".repeat(300);
+        let mcp = shown(ResultStatus::Clean, lines(&[&long], 0));
+        printed(&mut r, "c3", "mcp__srv__get", "{}", &long, &mcp);
+        r
+    }
+
+    /// The G3-T2 screen: exit 3 (stderr first; the text says `exit 99`), signal 9, interrupted.
+    fn preview_failed_screen(w: usize) -> TextRenderer {
+        let mut r = renderer(w);
+        let exit = shown(ResultStatus::Exit(3), lines(&["boom", "out", "exit 99"], 0));
+        let cmd = r#"{"command":"echo out; echo boom >&2; exit 3"}"#;
+        printed(&mut r, "c1", "bash", cmd, "out\nboom\nexit 99\n", &exit);
+        let signal = shown(ResultStatus::Signal(9), lines(&[], 0));
+        printed(&mut r, "c2", "read_file", r#"{"path":"a"}"#, "", &signal);
+        let stop = shown(ResultStatus::Interrupted, lines(&["partial"], 0));
+        printed(
+            &mut r,
+            "c3",
+            "bash",
+            r#"{"command":"sleep 9"}"#,
+            "partial",
+            &stop,
+        );
+        r
+    }
+
+    /// The G3-T3 screen: an incomplete capture, then a clean source over the preview cap.
+    fn preview_unavailable_screen(w: usize) -> TextRenderer {
+        let mut r = renderer(w);
+        let limit = shown(ResultStatus::OutputLimit, Preview::Unavailable);
+        printed(
+            &mut r,
+            "c1",
+            "bash",
+            r#"{"command":"yes"}"#,
+            "y\ny\n",
+            &limit,
+        );
+        let big = shown(ResultStatus::Clean, Preview::Unavailable);
+        printed(
+            &mut r,
+            "c2",
+            "read_file",
+            r#"{"path":"big.txt"}"#,
+            "b",
+            &big,
+        );
+        r
+    }
+
+    /// The G3-T5 screens: a hidden bash that exits 2, after its run closed and inside it.
+    fn late_error_exit_screen(w: usize) -> TextRenderer {
+        let failed = shown(ResultStatus::Exit(2), lines(&["boom"], 0));
+        let ok = shown(ResultStatus::Clean, lines(&[], 0));
+        let ms = Duration::from_millis(100);
+        let mut r = renderer(w);
+        for i in 1..=5 {
+            r.render_tool_call(
+                &format!("c{i}"),
+                "bash",
+                &format!(r#"{{"command":"ls d{i}"}}"#),
+            );
+        }
+        r.render_tool_result_display("c1", "", "", false, ms, Some(&ok));
+        r.render_message("Reading the files.");
+        for i in 2..=5 {
+            let d = if i == 5 { &failed } else { &ok };
+            r.render_tool_result_display(&format!("c{i}"), "", "", false, ms, Some(d));
+        }
+        for i in 6..=10 {
+            r.render_tool_call(
+                &format!("c{i}"),
+                "bash",
+                &format!(r#"{{"command":"ls e{i}"}}"#),
+            );
+        }
+        for i in 6..=10 {
+            let d = if i == 10 { &failed } else { &ok };
+            r.render_tool_result_display(&format!("c{i}"), "", "", false, ms, Some(d));
+        }
+        r.render_message("Done.");
+        r
+    }
+
+    /// G3-T1 (chela#1142): preview rows under bash, read_file and an MCP result; a long
+    /// line is cut with `…`; every row fits.
+    #[test]
+    fn g3_t1_preview_ok() {
+        for (w, h) in SIZES {
+            let r = preview_ok_screen(w);
+            let text = r.recorded_lines().join("\n");
+            for row in [
+                "│     line-1",
+                "│     line-3",
+                "│     +2 lines",
+                "│     notes",
+            ] {
+                assert!(text.lines().any(|l| l == row), "{row}: {text}");
+            }
+            assert!(text.contains("│  └─ ✓ five.txt (35 chars) 0.1s"), "{text}");
+            assert!(!text.contains("line-4"), "{text}");
+            assert!(text
+                .lines()
+                .any(|l| l.starts_with("│     mmm") && l.ends_with('…')));
+            assert!(text.lines().all(|l| l.width() <= w), "{text}");
+            assert_golden(&format!("preview-ok.{w}x{h}.txt"), &text);
+        }
+    }
+
+    /// G3-T2 (chela#1142, #1114 item 3): the failed label comes from the typed status, not
+    /// the text; stderr is the first preview row.
+    #[test]
+    fn g3_t2_preview_failed() {
+        for (w, h) in SIZES {
+            let r = preview_failed_screen(w);
+            let text = r.recorded_lines().join("\n");
+            let rows: Vec<&str> = text.lines().collect();
+            let at = rows
+                .iter()
+                .position(|l| l.starts_with("│  └─ ✗ exit 3 ("))
+                .expect(&text);
+            assert_eq!(&rows[at + 1..at + 3], ["│     boom", "│     out"]);
+            assert!(!text.contains("✗ exit 99"), "{text}");
+            assert!(text.contains("│  └─ ✗ signal 9 (0 chars) 0.1s"), "{text}");
+            assert!(
+                text.contains("│  └─ ✗ interrupted (7 chars) 0.1s"),
+                "{text}"
+            );
+            assert_golden(&format!("preview-failed.{w}x{h}.txt"), &text);
+        }
+    }
+
+    /// G3-T3 (chela#1142): an unknown outcome is `!` plus its label; an unknown source
+    /// shows the fixed `(details unavailable)` row.
+    #[test]
+    fn g3_t3_preview_unavailable() {
+        for (w, h) in SIZES {
+            let r = preview_unavailable_screen(w);
+            let text = r.recorded_lines().join("\n");
+            assert!(
+                text.contains("│  └─ ! output limit (4 chars) 0.1s"),
+                "{text}"
+            );
+            assert!(text.contains("│  └─ ✓ (1 chars) 0.1s"), "{text}");
+            let unavailable = text
+                .lines()
+                .filter(|l| *l == "│     (details unavailable)")
+                .count();
+            assert_eq!(unavailable, 2, "{text}");
+            assert_golden(&format!("preview-unavailable.{w}x{h}.txt"), &text);
+        }
+    }
+
+    /// G3-T5 (#1114 item 3): a hidden bash exiting 2 after its run closed gets a late row
+    /// (one row at 80); inside an open run it counts as an error with its reason.
+    #[test]
+    fn g3_t5_late_error_exit() {
+        for (w, h) in SIZES {
+            let r = late_error_exit_screen(w);
+            let text = r.recorded_lines().join("\n");
+            assert!(
+                text.lines()
+                    .any(|l| l == "├─ bash: a collapsed call failed ✗ exit 2 \"boom\""),
+                "{text}"
+            );
+            assert!(
+                text.lines().any(
+                    |l| l == "├─ bash: +3 more calls (0.0KB, 0.3s, 1 error) ✗ \"exit 2: boom\""
+                ),
+                "{text}"
+            );
+            assert_golden(&format!("late-error-exit.{w}x{h}.txt"), &text);
+        }
+    }
+
+    /// PR #1353 r5 (#1114 item 3): a hidden bash whose outcome is unknown (`!`: output
+    /// limit, read error, reap failed, status unknown) is not counted as a success in its
+    /// run's summary; it is marked `!`, as its uncollapsed row is.
+    #[test]
+    fn collapsed_unknown_outcome_is_not_ok() {
+        let ms = Duration::from_millis(100);
+        let ok = shown(ResultStatus::Clean, lines(&[], 0));
+        for status in [
+            ResultStatus::OutputLimit,
+            ResultStatus::ReadError,
+            ResultStatus::ReapFailed,
+            ResultStatus::Unknown,
+        ] {
+            let odd = shown(status, Preview::Unavailable);
+            let mut r = renderer(120);
+            for i in 1..=4 {
+                r.render_tool_call(
+                    &format!("c{i}"),
+                    "bash",
+                    &format!(r#"{{"command":"ls {i}"}}"#),
+                );
+            }
+            for i in 1..=4 {
+                let d = if i == 4 { &odd } else { &ok };
+                r.render_tool_result_display(&format!("c{i}"), "", "", false, ms, Some(d));
+            }
+            r.render_message("Done.");
+            let text = r.recorded_lines().join("\n");
+            assert!(
+                text.lines()
+                    .any(|l| l == "├─ bash: +2 more calls (0.0KB, 0.2s, 1 unknown) !"),
+                "{status:?}: {text}"
+            );
+            // The same calls, identical, close as `[×N, no change] · 1 unknown !`.
+            let mut r = renderer(120);
+            for i in 1..=3 {
+                r.render_tool_call(&format!("c{i}"), "bash", r#"{"command":"ls"}"#);
+            }
+            for i in 1..=3 {
+                let d = if i == 3 { &odd } else { &ok };
+                r.render_tool_result_display(&format!("c{i}"), "", "", false, ms, Some(d));
+            }
+            r.render_message("Done.");
+            let text = r.recorded_lines().join("\n");
+            assert!(
+                text.contains("no change] · 1 unknown !"),
+                "{status:?}: {text}"
+            );
+            // Round-6 review S1: with an error too, both counts show, the error first.
+            let failed = shown(ResultStatus::Exit(2), lines(&["boom"], 0));
+            let r = run_screen(120, "bash", true, [&failed, &odd]);
+            let text = r.recorded_lines().join("\n");
+            assert!(
+                text.contains("[×3, no change] · 1 error ✗ · 1 unknown !"),
+                "{status:?}: {text}"
+            );
+            // B3: a late unknown result for a run already closed gets its own `!` line.
+            let mut r = renderer(80);
+            for i in 1..=4 {
+                let input = format!(r#"{{"command":"ls {i}"}}"#);
+                r.render_tool_call(&format!("c{i}"), "bash", &input);
+            }
+            for i in 1..=3 {
+                r.render_tool_result_display(&format!("c{i}"), "", "", false, ms, Some(&ok));
+            }
+            r.render_tool_call("c5", "read_file", r#"{"path":"notes.txt"}"#);
+            r.render_tool_result_display("c4", "", "", false, ms, Some(&odd));
+            let label = status.label().unwrap_or_default();
+            let want = format!("├─ bash: a collapsed call ! {label}");
+            assert!(
+                r.recorded_lines().contains(&want),
+                "{status:?}: {:?}",
+                r.recorded_lines()
+            );
+        }
+    }
+
+    /// A run of `bash`-like calls closed by text: three identical calls (two hidden), or
+    /// four differing ones (two hidden). The last two results are `odd`; the rest are ok.
+    /// The command is the tester's B2 fixture.
+    fn run_screen(w: usize, name: &str, identical: bool, odd: [&ToolDisplay; 2]) -> TextRenderer {
+        let ms = Duration::from_millis(100);
+        let ok = shown(ResultStatus::Clean, lines(&[], 0));
+        let cmd = "if test -e flag; then yes aaaaaaaaaaaaaaaaaaaa | head -c 11000000; else touch flag; fi";
+        let n = if identical { 3 } else { 4 };
+        let mut r = renderer(w);
+        for i in 1..=n {
+            let cmd = if identical {
+                cmd.to_string()
+            } else {
+                format!("{i}{cmd}")
+            };
+            let input = serde_json::json!({ "command": cmd }).to_string();
+            r.render_tool_call(&format!("c{i}"), name, &input);
+        }
+        for i in 1..=n {
+            let d = if i > n - 2 { odd[i + 1 - n] } else { &ok };
+            r.render_tool_result_display(&format!("c{i}"), "", "", false, ms, Some(d));
+        }
+        r.render_message("Done.");
+        r
+    }
+
+    /// G3-T6 (PR #1353 r6, tester r5 B2): the run summary rows, every form, from the
+    /// tester's fixture, pinned as goldens (so the golden width guard checks them too).
+    #[test]
+    fn g3_t6_run_summary_forms() {
+        let ok = shown(ResultStatus::Clean, lines(&[], 0));
+        let failed = shown(ResultStatus::Exit(2), lines(&["boom"], 0));
+        let cap = shown(ResultStatus::OutputLimit, Preview::Unavailable);
+        let cases = [[&ok, &ok], [&ok, &failed], [&cap, &cap], [&failed, &cap]];
+        for (w, h) in SIZES {
+            let mut rows = Vec::new();
+            for identical in [true, false] {
+                for odd in cases {
+                    let r = run_screen(w, "bash", identical, odd);
+                    rows.extend(
+                        r.recorded_lines()
+                            .iter()
+                            .filter(|l| l.contains("[×") || l.contains(" more"))
+                            .cloned(),
+                    );
+                }
+            }
+            assert_golden(&format!("run-summary.{w}x{h}.txt"), &rows.join("\n"));
+        }
+    }
+
+    /// Tool names for the width sweeps: short, long MCP names (PR #1353 r8 I1), and long
+    /// ones with CJK, combining marks, a VS16 emoji and a crab.
+    const RUN_NAMES: [&str; 6] = [
+        "bash",
+        "mcp__srv__get",
+        "mcp__github__get_file_contents",
+        "mcp__github__create_pull_request_review",
+        "mcp__資料庫__クエリを実行する__get_rows_now",
+        "mcp__se\u{301}rvice__\u{2699}\u{FE0F}_🦀_get_everything_at_once",
+    ];
+
+    /// The run row of a [`run_screen`]: the last non-blank row before `Done.`.
+    fn run_row(r: &TextRenderer) -> String {
+        let rows = r.recorded_lines();
+        let done = rows.iter().position(|l| l == "Done.").unwrap_or(rows.len());
+        let row = rows[..done].iter().rev().find(|l| !l.trim().is_empty());
+        row.cloned().unwrap_or_default()
+    }
+
+    /// PR #1353 r8 I1: the counts and marks of a run row, all after its last `…` (so never
+    /// cut): `errors` as `N ✗`/`N error`, `unknown` as `N !`/`N unknown`.
+    fn assert_run_counts(row: &str, errors: usize, unknown: usize, ctx: &str) {
+        let counts = row.split(" \"").next().unwrap_or("");
+        let after = counts.rsplit('…').next().unwrap_or("");
+        let has = |n: usize, mark: &str, word: &str| {
+            after.contains(&format!("{n} {mark}")) || after.contains(&format!("{n} {word}"))
+        };
+        assert_eq!(after.contains('✗'), errors > 0, "{ctx}");
+        assert!(errors == 0 || has(errors, "✗", "error"), "{ctx}");
+        assert!(unknown == 0 || has(unknown, "!", "unknown"), "{ctx}");
+        assert_eq!(after.contains('!'), unknown > 0, "{ctx}");
+        if errors > 0 && unknown > 0 {
+            let marked = |n: usize, mark: &str, word: &str| {
+                let plural = if n == 1 || word == "unknown" { "" } else { "s" };
+                after.contains(&format!("{n} {mark}"))
+                    || after.contains(&format!("{n} {word}{plural} {mark}"))
+            };
+            assert!(marked(errors, "✗", "error"), "{ctx}");
+            assert!(marked(unknown, "!", "unknown"), "{ctx}");
+        }
+    }
+
+    /// PR #1353 r6 (tester r5 B2), r8 (I1, S3): every run summary form (ok, error, unknown,
+    /// error and unknown; identical and not), with long MCP names too, is at most W cells at
+    /// every width from 1 to 200. From 21 up every count and `✗`/`!` mark is whole: only the
+    /// call summary and the `├─ {name}: +N more` head (the name first) are ever cut.
+    #[test]
+    fn run_summary_fits_every_width() {
+        let ok = shown(ResultStatus::Clean, lines(&[], 0));
+        let failed = shown(ResultStatus::Exit(2), lines(&["boom"], 0));
+        let cap = shown(ResultStatus::OutputLimit, Preview::Unavailable);
+        let cases = [[&ok, &ok], [&ok, &failed], [&ok, &cap], [&failed, &cap]];
+        for cols in 1..=200 {
+            for name in RUN_NAMES {
+                for identical in [true, false] {
+                    for odd in cases {
+                        let row = run_row(&run_screen(cols, name, identical, odd));
+                        let ctx = format!("{cols} {name} {identical} {odd:?}: {row:?}");
+                        assert!(row.width() <= cols, "{ctx}");
+                        if cols < 21 {
+                            continue;
+                        }
+                        let errs = odd.iter().filter(|d| d.status.failed()).count();
+                        let unknown = odd.iter().filter(|d| d.status.unknown()).count();
+                        assert_run_counts(&row, errs, unknown, &ctx);
+                        if errs > 0 && unknown > 0 && row.contains(" · ") {
+                            assert!(row.find('✗') < row.find('!'), "{ctx}");
+                        }
+                    }
+                }
+            }
+        }
+        // The tester's 80-column row keeps every count and bracket word.
+        let r = run_screen(80, "bash", true, [&cap, &cap]);
+        let want =
+            "├─ bash: command=\"if test -e flag; then yes aaaaa… [×3, no change] · 2 unknown !";
+        assert!(
+            r.recorded_lines().iter().any(|l| l == want),
+            "{:?}",
+            r.recorded_lines()
+        );
+    }
+
+    /// PR #1353 r8 I1, S2, S3: a run line built straight from a [`ToolRun`], so both forms
+    /// show at every width whatever the call summaries: at most W cells from 1 to 200, and
+    /// from 21 up every count and mark whole. The reviewer's rows keep `1 !`.
+    #[test]
+    fn run_line_keeps_counts_with_long_names() {
+        let row = |cols: usize, name: &str, identical: bool, errors: usize, unknown: usize| {
+            let mut r = renderer(cols);
+            r.stop_spinner();
+            let before = r.recorded_lines().len();
+            r.run = Some(ToolRun {
+                gen: 1,
+                name: name.to_string(),
+                summary: "command=\"ls -la\"".into(),
+                calls: 5,
+                identical,
+                hidden: 2,
+                results: 2,
+                bytes: 2048,
+                secs: 1.5,
+                errors,
+                unknown,
+                first_error: (errors > 0).then(|| "exit 2: boom".into()),
+            });
+            r.flush_run();
+            r.recorded_lines()[before].clone()
+        };
+        let counts = [(0, 0), (1, 0), (0, 1), (1, 1), (2, 3)];
+        for cols in 1..=200 {
+            for name in RUN_NAMES {
+                for identical in [true, false] {
+                    for (errors, unknown) in counts {
+                        let row = row(cols, name, identical, errors, unknown);
+                        let ctx = format!("{cols} {name} {identical} {errors} {unknown}: {row:?}");
+                        assert!(row.width() <= cols, "{ctx}");
+                        if cols >= 21 {
+                            assert_run_counts(&row, errors, unknown, &ctx);
+                            let ok = errors + unknown > 0 || identical || row.ends_with('✓');
+                            assert!(ok, "{ctx}");
+                        }
+                    }
+                }
+            }
+        }
+        for (name, cols) in [
+            ("mcp__github__get_file_contents", 48..=54),
+            ("mcp__github__create_pull_request_review", 57..=63),
+        ] {
+            for cols in cols {
+                let r = row(cols, name, false, 1, 1);
+                assert!(r.contains("(1 ✗, 1 !) ✗"), "{cols}: {r:?}");
+                assert!(r.contains(": +2 more"), "{cols}: {r:?}");
+            }
+        }
+    }
+
+    /// PR #1353 r8 S2: a cut reason keeps its `exit N` label whole when it fits; only a
+    /// cut stub with no label is left out; an uncut reason is always kept.
+    #[test]
+    fn run_reason_keeps_the_exit_label() {
+        assert_eq!(
+            fit_run_reason("exit 2: boom", 7).as_deref(),
+            Some("exit 2…")
+        );
+        assert_eq!(fit_run_reason("exit 2: boom", 6).as_deref(), Some("exit 2"));
+        assert_eq!(fit_run_reason("exit 2: boom", 5), None);
+        assert_eq!(
+            fit_run_reason("exit 23: boom", 7).as_deref(),
+            Some("exit 23")
+        );
+        assert_eq!(
+            fit_run_reason("signal 9: killed", 9).as_deref(),
+            Some("signal 9…")
+        );
+        assert_eq!(
+            fit_run_reason("exit 2: boom", 12).as_deref(),
+            Some("exit 2: boom")
+        );
+        assert_eq!(fit_run_reason("no such file here", 6), None);
+        assert_eq!(fit_run_reason("abc…", 4).as_deref(), Some("abc…"));
+        assert_eq!(fit_run_reason("", 4), None);
+    }
+
+    /// PR #1353 r8 S4: the late failed, unknown and error lines of a closed run are at
+    /// most W cells at every width from 1 to 120, and always keep their `✗`/`!` icon.
+    #[test]
+    fn late_lines_fit_every_width() {
+        let ms = Duration::from_millis(100);
+        let ok = shown(ResultStatus::Clean, lines(&[], 0));
+        let failed = shown(ResultStatus::Exit(2), lines(&["boom"], 0));
+        let cap = shown(ResultStatus::OutputLimit, Preview::Unavailable);
+        for cols in 1..=120 {
+            for name in RUN_NAMES {
+                for (late, icon) in [(Some(&failed), '✗'), (Some(&cap), '!'), (None, '✗')] {
+                    let mut r = renderer(cols);
+                    for i in 1..=4 {
+                        r.render_tool_call(&format!("c{i}"), name, r#"{"command":"ls"}"#);
+                    }
+                    for i in 1..=3 {
+                        r.render_tool_result_display(
+                            &format!("c{i}"),
+                            "",
+                            "",
+                            false,
+                            ms,
+                            Some(&ok),
+                        );
+                    }
+                    r.render_tool_call("c5", "read_file", r#"{"path":"notes.txt"}"#);
+                    let before = r.recorded_lines().len();
+                    let error = late.is_none();
+                    r.render_tool_result_display("c4", "boom", "boom", error, ms, late);
+                    let rows = &r.recorded_lines()[before..];
+                    let ctx = format!("{cols} {name} {late:?}: {rows:?}");
+                    assert_eq!(rows.len(), 1, "{ctx}");
+                    assert!(rows[0].width() <= cols && rows[0].contains(icon), "{ctx}");
+                }
+            }
+        }
+    }
+
+    fn narrow_views() -> Vec<BgView> {
+        vec![
+            BgView {
+                kind: BgViewKind::Monitor,
+                id: "00000001".into(),
+                label: "vs watch the build".into(),
+                age: Duration::from_secs(12),
+                idle: Some(Duration::from_secs(5)),
+            },
+            BgView {
+                kind: BgViewKind::Agent,
+                id: "call_0123456789abcdef".into(),
+                label: "vs reviewer".into(),
+                age: Duration::from_secs(12),
+                idle: None,
+            },
+        ]
+    }
+
+    /// G3-B2 (#1347 L3): `/bg` at 30, 40 and 44 columns keeps a label cell on every row.
+    #[test]
+    fn g3_b2_bg_narrow() {
+        for w in [30, 40, 44] {
+            let rows = bg_list_lines(&narrow_views(), w);
+            for row in &rows[1..] {
+                assert!(row.width() <= w && row.contains("vs"), "{w}: {row:?}");
+            }
+            assert_golden(&format!("bg-narrow.{w}x24.txt"), &rows.join("\n"));
+        }
+    }
+
+    /// BUX-3 width guard: every row of the G3 screens fits from 12 to 200 columns; from 30
+    /// up every `/bg` row keeps a label prefix. No panic.
+    #[test]
+    fn bux3_rows_fit_every_width() {
+        for cols in 12..=200 {
+            for r in [
+                preview_ok_screen(cols),
+                preview_failed_screen(cols),
+                preview_unavailable_screen(cols),
+                late_error_exit_screen(cols),
+            ] {
+                for line in r.recorded_lines() {
+                    let new_row =
+                        line.starts_with("│     ") || line.contains("collapsed call failed");
+                    if new_row {
+                        assert!(line.width() <= cols, "{cols}: {line:?}");
+                    }
+                }
+            }
+            let rows = bg_list_lines(&narrow_views(), cols);
+            let _ = tray_line(&narrow_views(), cols);
+            // The entry rows (the `Background (N)` header is not cut, as on main).
+            for row in &rows[1..] {
+                assert!(row.width() <= cols, "{cols}: {row:?}");
+            }
+            if cols >= 30 {
+                assert!(
+                    rows[1..].iter().all(|r| r.contains("vs")),
+                    "{cols}: {rows:?}"
+                );
+            }
+        }
+    }
+
+    /// T-P6: with no display, every path is byte-identical to `render_tool_result_shown`.
+    #[test]
+    fn no_display_is_byte_identical() {
+        let outputs = ["", "ok", "a\nb", "No such file\nmore", &"x".repeat(500)];
+        for (i, output) in outputs.iter().enumerate() {
+            for is_error in [false, true] {
+                for hidden in [false, true] {
+                    let run = |with_display: bool| {
+                        let mut r = renderer(80);
+                        for k in 1..=4 {
+                            r.render_tool_call(
+                                &format!("c{k}"),
+                                "bash",
+                                &format!(r#"{{"command":"cat f{k}"}}"#),
+                            );
+                        }
+                        if !hidden {
+                            r.render_message("closed");
+                        }
+                        let ms = Duration::from_millis(100 * i as u64);
+                        if with_display {
+                            r.render_tool_result_display("c4", output, output, is_error, ms, None);
+                        } else {
+                            r.render_tool_result_shown("c4", output, output, is_error, ms);
+                        }
+                        r.render_message("end");
+                        r.recorded_lines().to_vec()
+                    };
+                    assert_eq!(run(true), run(false), "{i} {is_error} {hidden}");
+                }
+            }
         }
     }
 

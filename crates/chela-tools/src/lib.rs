@@ -1691,6 +1691,9 @@ pub struct ChelaToolExecutor {
     /// chela#999 PR-1: the `--proactive` wake hub; `None` leaves `wake_after`
     /// unavailable.
     wake: Option<Arc<chela_kernel::wake::WakeHub>>,
+    /// chela#1142: the display of the call `execute` just ran, built from its complete
+    /// pre-budget output; reset at every call, drained by `take_display`.
+    last_display: Option<chela_context::ToolDisplay>,
 }
 
 impl std::fmt::Debug for ChelaToolExecutor {
@@ -1857,6 +1860,62 @@ impl ChelaToolExecutor {
         match &self.redactor {
             Some(r) if !r.is_empty() => r.redact(&text),
             _ => text,
+        }
+    }
+
+    /// chela#1142: what the text renderer may show of `tool`'s COMPLETE output `source`,
+    /// by the tool this executor dispatched (typed provenance, never the output's shape).
+    /// `None` for a tool with no preview, so its line renders as before.
+    fn build_display(&self, tool: &str, source: &str) -> Option<chela_context::ToolDisplay> {
+        use chela_context::{Preview, ResultStatus, ToolDisplay};
+        let redactor = self.redactor.clone().unwrap_or_else(|| {
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
+        });
+        let clean = |text: &str| ToolDisplay {
+            status: ResultStatus::Clean,
+            preview: redactor.preview(text),
+        };
+        match tool {
+            "bash" => {
+                let Ok(out) = serde_json::from_str::<BashCommandOutput>(source) else {
+                    return Some(ToolDisplay {
+                        status: ResultStatus::Unknown,
+                        preview: Preview::Unavailable,
+                    });
+                };
+                let code = out.return_code_interpretation.as_deref();
+                // `interrupted` is also set for an incomplete capture or a failed reap;
+                // those keep their own label.
+                let status = match code {
+                    Some("output_limit") => ResultStatus::OutputLimit,
+                    Some("output_read_error") => ResultStatus::ReadError,
+                    Some("reap_failed") => ResultStatus::ReapFailed,
+                    _ if out.interrupted => ResultStatus::Interrupted,
+                    None => ResultStatus::Clean,
+                    Some(code) => {
+                        let number = |prefix| code.strip_prefix(prefix)?.parse::<i32>().ok();
+                        match (number("exit_code:"), number("signal:")) {
+                            (Some(n), _) => ResultStatus::Exit(n),
+                            (_, Some(n)) => ResultStatus::Signal(n),
+                            _ => ResultStatus::Unknown,
+                        }
+                    }
+                };
+                let preview = match status {
+                    ResultStatus::OutputLimit | ResultStatus::ReadError => Preview::Unavailable,
+                    // BUX-3 #1114 item 3: a failed command shows its stderr first.
+                    _ if status.failed() => {
+                        redactor.preview(&format!("{}\n{}", out.stderr, out.stdout))
+                    }
+                    _ => redactor.preview(&format!("{}\n{}", out.stdout, out.stderr)),
+                };
+                Some(ToolDisplay { status, preview })
+            }
+            "read_file" => serde_json::from_str::<file_ops::ReadFileOutput>(source)
+                .ok()
+                .map(|out| clean(&out.file.content)),
+            _ if tool.starts_with("mcp__") => Some(clean(source)),
+            _ => None,
         }
     }
 
@@ -2181,6 +2240,7 @@ impl ToolExecutor for ChelaToolExecutor {
         tool_name: &str,
         input: &str,
     ) -> Result<String, ToolError> {
+        self.last_display = None;
         if tool_name != agent_defs::AGENT_TOOL {
             return self.execute(tool_name, input);
         }
@@ -2235,6 +2295,10 @@ impl ToolExecutor for ChelaToolExecutor {
         self.subagents.as_ref()?.background.take_credit_stop()
     }
 
+    fn take_display(&mut self) -> Option<chela_context::ToolDisplay> {
+        self.last_display.take()
+    }
+
     fn take_notices(&mut self) -> Vec<String> {
         let Some(ctx) = &self.subagents else {
             return Vec::new();
@@ -2263,6 +2327,8 @@ impl ToolExecutor for ChelaToolExecutor {
     }
 
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
+        // chela#1142: a stub, an error or a skill never inherits an earlier call's display.
+        self.last_display = None;
         if let Some(allowed) = &self.allowed_tools {
             if !allowed.contains(tool_name) {
                 return Err(ToolError::new(format!("tool `{tool_name}` is not enabled")));
@@ -2341,6 +2407,8 @@ impl ToolExecutor for ChelaToolExecutor {
                     tokio::task::block_in_place(|| rt.block_on(registry.call(tool_name, input)))
                         .map_err(|e| ToolError::new(e.to_string()))?;
                 let raw = self.redact_if_needed(raw);
+                // chela#1142: the preview comes from the complete text, before the cut.
+                self.last_display = self.build_display(tool_name, &raw);
                 let max_chars = self.budgets.for_tool(tool_name);
                 let rendered = chela_context::truncate_output(raw, max_chars);
                 return Ok(rendered.text);
@@ -2538,7 +2606,8 @@ impl ToolExecutor for ChelaToolExecutor {
             self.cache.disable_for_run();
         }
 
-        let (rendered, witness) = outcome.map_err(|e| ToolError::new(self.redact_if_needed(e)))?;
+        let (mut rendered, witness) =
+            outcome.map_err(|e| ToolError::new(self.redact_if_needed(e)))?;
 
         // Errors never reach here, so they are never cached: a failure is often
         // transient (a file mid-write, a lock, a race) and "this failed before"
@@ -2558,6 +2627,14 @@ impl ToolExecutor for ChelaToolExecutor {
             self.cache
                 .remember(tool_name, &value, rendered.text.chars().count(), witness);
         }
+        // chela#1142: the display is built from the complete pre-budget output (the
+        // ceiling moved it into `source`), after the notes above so their timing is
+        // unchanged; the model text is unchanged.
+        self.last_display = self.build_display(
+            tool_name,
+            rendered.source.as_deref().unwrap_or(&rendered.text),
+        );
+        let _ = rendered.source.take();
         Ok(self.redact_if_needed(rendered.text))
     }
 
@@ -10991,6 +11068,156 @@ mod agent_spec_tests {
         assert!(
             !map_provider_error_for_model(error("anthropic"), "claude-opus-5")
                 .is_credits_exhausted()
+        );
+    }
+}
+
+/// BUX-3 chela#1142: the executor builds the display from the complete pre-budget output,
+/// by the tool it dispatched, and never lets a call inherit an earlier call's display.
+#[cfg(test)]
+mod bux3_display_tests {
+    use super::*;
+    use chela_context::{Preview, ResultStatus, ToolDisplay};
+
+    const SECRET: &str = "sekritvalue123456";
+
+    fn executor() -> ChelaToolExecutor {
+        let secrets: std::collections::HashMap<String, String> =
+            [("BUX_SECRET".to_string(), SECRET.to_string())].into();
+        ChelaToolExecutor::new()
+            .with_redactor(chela_context::redactor::SecretRedactor::new(&secrets))
+            .with_budgets(ToolOutputBudgets::default().with_budget("bash", 300))
+    }
+
+    fn no_fragment(text: &str) {
+        let chars: Vec<char> = SECRET.chars().collect();
+        for window in chars.windows(6) {
+            let frag: String = window.iter().collect();
+            assert!(!text.contains(&frag), "{frag:?} in {text:?}");
+        }
+    }
+
+    fn bash_json(code: Option<&str>, interrupted: bool) -> String {
+        json!({
+            "stdout": "out\n", "stderr": "boom\n", "interrupted": interrupted,
+            "returnCodeInterpretation": code,
+        })
+        .to_string()
+    }
+
+    /// T-P4: a newline-free stdout over the bash budget: the model text is cut, the
+    /// display still shows the secret's line, masked; the next call starts clean.
+    #[test]
+    fn display_comes_from_the_pre_budget_source() {
+        let mut ex = executor();
+        let printf = format!(
+            "printf '%s' '{}{SECRET}{}'",
+            "x".repeat(200),
+            "y".repeat(400)
+        );
+        let model = ex
+            .execute("bash", &json!({ "command": printf }).to_string())
+            .expect("bash runs");
+        assert!(model.contains("tool output truncated"), "{model}");
+        let tail = "y".repeat(400);
+        assert!(!model.contains(&tail), "the stdout line is cut: {model}");
+        let display = ex.take_display().expect("a display");
+        assert_eq!(display.status, ResultStatus::Clean);
+        let Preview::Lines { lines, .. } = &display.preview else {
+            panic!("lines: {display:?}");
+        };
+        assert!(lines[0].contains("[REDACTED:BUX_SECRET]"), "{lines:?}");
+        assert!(lines[0].ends_with(&tail), "the complete line: {lines:?}");
+        no_fragment(&lines.join("\n"));
+        assert_eq!(ex.take_display(), None, "drained once");
+        // A tool with no display, and an error, never inherit the previous one.
+        ex.execute("bash", r#"{"command":"echo hi"}"#)
+            .expect("bash");
+        let _ = ex.execute("report_phase", "{}");
+        assert_eq!(ex.take_display(), None);
+        ex.execute("bash", r#"{"command":"echo hi"}"#)
+            .expect("bash");
+        let _ = ex.execute("bash", "not json");
+        assert_eq!(ex.take_display(), None);
+    }
+
+    /// T-P4 (MCP): an MCP result's display is built from the raw text before the cut.
+    #[test]
+    fn mcp_display_is_built_from_the_raw_text() {
+        let raw = format!("{}{SECRET}{}", "x".repeat(200), "y".repeat(400));
+        let display = executor()
+            .build_display("mcp__x__y", &raw)
+            .expect("display");
+        assert_eq!(display.status, ResultStatus::Clean);
+        let Preview::Lines { lines, more } = display.preview else {
+            panic!("lines");
+        };
+        assert_eq!(more, 0);
+        assert!(lines[0].contains("[REDACTED:BUX_SECRET]"), "{lines:?}");
+        no_fragment(&lines[0]);
+    }
+
+    /// T-P5: the status comes from the typed bash fields only; an incomplete capture is
+    /// unavailable; a failed command previews stderr first; the provenance is the tool
+    /// name, never the output's shape.
+    #[test]
+    fn bash_status_is_typed() {
+        let ex = executor();
+        let status = |code: Option<&str>, interrupted: bool| {
+            ex.build_display("bash", &bash_json(code, interrupted))
+                .expect("display")
+                .status
+        };
+        assert_eq!(status(None, false), ResultStatus::Clean);
+        assert_eq!(status(None, true), ResultStatus::Interrupted);
+        assert_eq!(status(Some("exit_code:3"), false), ResultStatus::Exit(3));
+        assert_eq!(status(Some("exit_code:x"), false), ResultStatus::Unknown);
+        assert_eq!(status(Some("signal:9"), false), ResultStatus::Signal(9));
+        assert_eq!(status(Some("timeout"), true), ResultStatus::Interrupted);
+        assert_eq!(status(Some("odd"), false), ResultStatus::Unknown);
+        // An incomplete capture or a failed reap also sets `interrupted`; the label stays.
+        assert_eq!(
+            status(Some("output_limit"), true),
+            ResultStatus::OutputLimit
+        );
+        assert_eq!(
+            status(Some("output_read_error"), true),
+            ResultStatus::ReadError
+        );
+        assert_eq!(status(Some("reap_failed"), true), ResultStatus::ReapFailed);
+        for code in ["output_limit", "output_read_error"] {
+            let d = ex
+                .build_display("bash", &bash_json(Some(code), true))
+                .unwrap();
+            assert_eq!(d.preview, Preview::Unavailable, "{code}");
+        }
+        let lines = |d: ToolDisplay| match d.preview {
+            Preview::Lines { lines, .. } => lines,
+            Preview::Unavailable => panic!("unavailable"),
+        };
+        let failed = ex.build_display("bash", &bash_json(Some("exit_code:3"), false));
+        assert_eq!(lines(failed.unwrap()), ["boom", "out"]);
+        let clean = ex.build_display("bash", &bash_json(None, false));
+        assert_eq!(lines(clean.unwrap()), ["out", "boom"]);
+        assert_eq!(
+            ex.build_display("bash", "not json"),
+            Some(ToolDisplay {
+                status: ResultStatus::Unknown,
+                preview: Preview::Unavailable
+            })
+        );
+        // Provenance, not shape: bash-shaped JSON from another tool has no display.
+        assert_eq!(
+            ex.build_display("web_fetch", &bash_json(Some("exit_code:3"), false)),
+            None
+        );
+        assert_eq!(ex.build_display("read_file", "not json"), None);
+        let read = json!({"type": "text", "file": {"filePath": "n.txt", "content": "notes\n",
+            "numLines": 1, "startLine": 1, "totalLines": 1}});
+        let d = ex.build_display("read_file", &read.to_string()).unwrap();
+        assert_eq!(
+            (d.status, lines(d)),
+            (ResultStatus::Clean, vec!["notes".to_string()])
         );
     }
 }

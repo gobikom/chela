@@ -96,6 +96,9 @@ pub struct RenderedOutput {
     pub text: String,
     /// Characters dropped by the ceiling; 0 when nothing was cut.
     pub truncated_chars: usize,
+    /// chela#1142: the complete pre-budget text, moved here (not copied) when the ceiling
+    /// cut it; `None` when `text` is already complete. Display only, never the model's.
+    pub source: Option<String>,
 }
 
 impl RenderedOutput {
@@ -162,6 +165,7 @@ pub fn truncate_output(text: String, max_chars: usize) -> RenderedOutput {
         return RenderedOutput {
             text,
             truncated_chars: 0,
+            source: None,
         };
     }
 
@@ -170,6 +174,7 @@ pub fn truncate_output(text: String, max_chars: usize) -> RenderedOutput {
         return RenderedOutput {
             text,
             truncated_chars: 0,
+            source: None,
         };
     }
 
@@ -205,6 +210,7 @@ pub fn truncate_output(text: String, max_chars: usize) -> RenderedOutput {
         return RenderedOutput {
             text: format!("{kept}{}", end_notice(truncated_chars, total_chars)),
             truncated_chars,
+            source: Some(text),
         };
     }
 
@@ -215,12 +221,14 @@ pub fn truncate_output(text: String, max_chars: usize) -> RenderedOutput {
     let tail = tail_slice(&text, available - head_budget);
     let truncated_chars = total_chars - head.chars().count() - tail.chars().count();
 
+    let cut = format!(
+        "{head}{}{tail}",
+        middle_notice(truncated_chars, total_chars)
+    );
     RenderedOutput {
-        text: format!(
-            "{head}{}{tail}",
-            middle_notice(truncated_chars, total_chars)
-        ),
+        text: cut,
         truncated_chars,
+        source: Some(text),
     }
 }
 
@@ -897,5 +905,20 @@ mod tests {
         assert!(!ours.contains(theirs), "notices are not distinguishable");
         assert!(ours.contains("[chela: tool output truncated"));
         assert!(theirs.contains("[...truncated by chela"));
+    }
+
+    /// BUX-3 T-P1: the complete text moves into `source` exactly when the ceiling cut it
+    /// (both cut branches); an uncut text has none.
+    #[test]
+    fn truncate_output_keeps_the_complete_source_only_when_it_cut() {
+        let text = format!("{}\n{}", "a".repeat(5_000), "b".repeat(5_000));
+        let cut = truncate_output(text.clone(), 1_000);
+        assert!(cut.was_truncated());
+        assert_eq!(cut.source.as_deref(), Some(text.as_str()));
+        let head_only = truncate_output(text.clone(), 20);
+        assert!(head_only.was_truncated());
+        assert_eq!(head_only.source.as_deref(), Some(text.as_str()));
+        assert_eq!(truncate_output(text.clone(), 20_000).source, None);
+        assert_eq!(truncate_output(text, NO_TRUNCATION).source, None);
     }
 }

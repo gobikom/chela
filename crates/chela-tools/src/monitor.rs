@@ -534,19 +534,27 @@ pub struct MonitorSnapshot {
     shared: Arc<SupervisorShared>,
 }
 
-/// chela#1053 M1: a monitor description as the tray and `/bg` show it. Normalised
-/// first (one line, no controls, bidi or zero-width characters), THEN redacted for
-/// display (known values and credential shapes), so a secret split by an invisible
-/// character is joined before the redactor looks. With no redactor, the credential
-/// shapes are still scrubbed. BUX-1 S2: chela's tray/`/bg` view runs every label,
-/// agent registry names included, through this one function.
+/// chela#1053 M1: a monitor description as the tray and `/bg` show it. BUX-3 #1347 L4:
+/// redacted on the RAW text first by `one_line_safe` (tester r3: a value a raw or escaped
+/// TAB, CR or LF splits is rejoined before cleaning folds it into a space), then
+/// normalised (one line, no controls, bidi or zero-width characters), THEN redacted
+/// again, so a secret split by an invisible character is joined before the second pass
+/// looks. With no redactor, the credential shapes are still scrubbed. BUX-1 S2: chela's
+/// tray/`/bg` view runs every label, agent registry names included, through this.
 #[must_use]
 pub fn display_label(description: &str, redactor: Option<&SecretRedactor>) -> String {
-    let visible = chela_transport::text::visible_one_line(description);
-    match redactor {
-        Some(redactor) => redactor.redact_for_display(&visible),
-        None => chela_transport::scrub::pattern_scrub(&visible),
-    }
+    // PR #1353 r10: with no redactor, a shapes-only one, so the first pass also masks what
+    // main's `pattern_scrub` of the visible line masks (a superset of main).
+    let shapes_only;
+    let redactor = match redactor {
+        Some(redactor) => redactor,
+        None => {
+            shapes_only = SecretRedactor::new(&HashMap::new());
+            &shapes_only
+        }
+    };
+    let visible = chela_transport::text::visible_one_line(&redactor.one_line_safe(description));
+    redactor.one_line_safe(&visible)
 }
 
 impl MonitorSnapshot {
@@ -2979,6 +2987,90 @@ mod snapshot_tests {
         assert!(!label.contains("sekritvalue"), "{label}");
         assert!(label.contains("[REDACTED:API_KEY]"), "{label}");
         sup.stop(&id).expect("stop");
+    }
+
+    /// BUX-3 #1347 L1/L4: a known value holding a tab, a newline or a combining mark
+    /// matches only on the raw text, and a VS16-split token only after it is joined, so
+    /// `display_label` redacts raw, cleans, then redacts again.
+    #[test]
+    fn display_label_redacts_raw_then_visible() {
+        let secrets: std::collections::HashMap<String, String> = [
+            ("BUX_TAB".to_string(), "sektab\tvalue777".to_string()),
+            ("BUX_NL".to_string(), "seknl\nvalue888".to_string()),
+            ("BUX_MARK".to_string(), "sek\u{0301}ritvalue".to_string()),
+        ]
+        .into();
+        let redactor = SecretRedactor::new(&secrets);
+        for (description, name) in [
+            ("watch sektab\tvalue777", "BUX_TAB"),
+            ("watch seknl\nvalue888", "BUX_NL"),
+            ("watch sek\u{0301}ritvalue", "BUX_MARK"),
+        ] {
+            let label = display_label(description, Some(&redactor));
+            assert!(
+                label.contains(&format!("[REDACTED:{name}]")),
+                "{description:?} -> {label}"
+            );
+            for raw in ["sektab", "value777", "seknl", "value888", "ritvalue"] {
+                assert!(!label.contains(raw), "{description:?} -> {label}");
+            }
+        }
+        let token = format!("g\u{FE0F}hp_{}", "a".repeat(36));
+        let label = display_label(&format!("watch {token}"), None);
+        assert!(label.contains("[REDACTED:github-token]"), "{label}");
+        assert!(!label.contains("hp_"), "{label}");
+    }
+
+    /// BUX-3 tester r3: a known value a raw TAB, CR or LF, a double split, a split next to
+    /// a multibyte char or an escaped separator interrupts is one marker in the label.
+    #[test]
+    fn display_label_rejoins_separator_split_values() {
+        let value = "0b8e5bdc553d418aa0f528f7cd6839";
+        let secrets: std::collections::HashMap<String, String> =
+            [("R3".to_string(), value.to_string())].into();
+        let redactor = SecretRedactor::new(&secrets);
+        for description in [
+            "label-tab 0b8e5bdc553d418a\ta0f528f7cd6839",
+            "label-cr 0b8e5bdc553d418a\ra0f528f7cd6839",
+            "label-lf 0b8e5bdc553d418a\na0f528f7cd6839",
+            "label-two 0b8e5bdc\t553d418a\na0f528f7cd6839",
+            "label-mb é0b8e5bdc553d418a\ta0f528f7cd6839ไทย",
+            r"label-esc 0b8e5bdc553d418a\ta0f528f7cd6839",
+            r"label-esc 0b8e5bdc553d418a\ra0f528f7cd6839",
+            "label-esc 0b8e5bdc553d418a\\u200ba0f528f7cd6839",
+        ] {
+            let label = display_label(description, Some(&redactor));
+            assert!(
+                label.contains("[REDACTED:R3]"),
+                "{description:?} -> {label}"
+            );
+            for window in value.as_bytes().windows(6) {
+                let frag = std::str::from_utf8(window).unwrap();
+                assert!(!label.contains(frag), "{description:?} -> {label}");
+            }
+        }
+    }
+
+    /// PR #1353 r10, superset rule: a token whose tail a ZWSP or NUL splits off is masked
+    /// whole, as main's `display_label` (redact the visible line) masks it, with and
+    /// without a redactor; the raw first pass alone would mask only the head.
+    #[test]
+    fn display_label_masks_what_main_masks() {
+        let tail = "TAILtail0123";
+        let redactor = SecretRedactor::new(&HashMap::new());
+        for sep in ["\u{200B}", "\0", "\u{2060}"] {
+            let description = format!("watch ghp_{}{sep}{tail} done", "A".repeat(20));
+            let visible = chela_transport::text::visible_one_line(&description);
+            let main = chela_transport::scrub::pattern_scrub(&visible);
+            assert!(!main.contains("TAIL"), "{main}");
+            for label in [
+                display_label(&description, None),
+                display_label(&description, Some(&redactor)),
+            ] {
+                assert!(!label.contains("TAIL"), "{description:?} -> {label}");
+                assert!(label.ends_with(" done"), "{label}");
+            }
+        }
     }
 
     /// chela#1053 M1: a known secret split by a zero-width character is joined BEFORE
