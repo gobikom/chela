@@ -284,6 +284,45 @@ resume(session_id) -> session                           # reattach from SQLite s
   `context_exhausted`, a budget or credit code, or `model_unavailable` from a typed provider
   signal only: Anthropic 404 `not_found_error`, an error `code` of `model_not_found`, z.ai
   code `1211`; chela#1309) and `retryable`; both are absent elsewhere (chela#1299).
+  - **(chela#1013) Plain-REPL input queue, opt-in.** With `CHELA_INPUT_EVENTS=1` and
+    `--output-format stream-json`, plain `--interactive` adds `process_start.input_events:
+    true` and two events that carry no text: `input_received {input_seq, disposition, waiting}`,
+    one per stdin line the reader routes (`disposition`: `queue` | `steer_as_prompt` |
+    `stop` | `steer` | `steer_rejected`), and `input_taken {input_seq, source, kind, waiting}`,
+    one per line the REPL takes, written before the `task_start` it causes (`source`:
+    `user` | `steer`, `wake` reserved; `kind`: `turn` | `command` | `skip` | `quit`).
+    `input_seq` counts lines from 1 per process (the envelope `seq` is the emitter's; 0 means
+    no known seq and is not expected). `waiting` is the number of lines queued for the REPL
+    after the event, so a client can draw the queue from the latest value. Only queued lines
+    (`queue`, `steer_as_prompt`) count in `waiting` and are taken one by one. A `stop` or
+    refused steer is never taken. An accepted `steer` is taken only when the turn ends before
+    applying it: the unapplied steers run together as the next prompt, taken once with
+    `source: steer` and the `input_seq` of the first of them; steers applied mid-turn, or
+    dropped because the turn was stopped, are never taken. `kind: command` can still start a
+    task (`/retry`). A `--proactive` wake turn is not an input line: it emits no `input_taken`
+    and does not change `waiting`; it is identified by `task_start.wake_source`. Plain
+    `--interactive` only (framed sessions use `input_ack`). Off by
+    default: without both conditions stdout is unchanged and text mode never emits them.
+    A steer applied mid-turn gets `input_received` and never `input_taken`; that is not a
+    leak. These events are written under the stdin reader's lock, so a client must keep draining
+    stdout: one that stops reading also stops chela reading stdin, a typed `STOP` included
+    (SIGINT still works). chela-tui turns them on for its child and reads stdout on its own
+    thread (`crates/chela-tui/src/queue.rs`). There each line is echoed once, when it is
+    taken, and the strip under the input box always holds the latest `waiting`. A desync is
+    resynced to `waiting` and the lines it drops are named. Esc or a first ctrl+c while busy
+    sends `STOP`, a second ctrl+c within 2 s quits, alt+enter sends a one-line draft as
+    `/steer`, and lines still queued when chela exits are listed as not run. Without
+    `process_start.input_events` (an older chela) the TUI echoes at submit as before.
+    QUEUE-EXIT: each written line leaves by one exit whose row names it: E1 echo; E2 chela exit,
+    E3 quit, E8 TUI error or panic `not run (<reason>)`, printed escaped on stderr after the
+    terminal is restored; E4 `not echoed`; E5 the disposition note (a steer's only exit); E6
+    `not run (<kind>)`; E7 malformed receipt `unconfirmed`; E9 drained: lines chela wrote
+    before the TUI exited are applied before exit (quit or error), so none is dropped unread.
+    Rows wait in three places: the reader channel `rx`, the pending list and the queue. Rows
+    leave the pending list only after they are drawn, so a failed draw repeats them on stderr
+    (at-least-once). A process
+    ended without unwinding (SIGKILL, SIGTERM or SIGHUP at default disposition, abort) is not
+    an exit: nothing is printed.
   - **(chela#758) Usage.** One `provider_usage` line per provider response, with the
     provider's own counts, or none and `usage_missing: true` when it sent no usage block.
     `usage` on `turn_end`/`task_end`/`process_end` sums those lines (`calls`,

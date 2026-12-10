@@ -1,0 +1,7 @@
+► Fix parser  ·  executing 3/7  ·  step 0s  ·  1m  0/1
+  · ac1 desc
+↵ type to queue · /steer <text> · STOP cancels · ⧗ 3 queued
+
+► Fix parser  ·  executing 3/7  ·  step 0s  ·  1m  0/1
+  · ac1 desc
+↵ type to queue · /steer <text> · STOP cancels · ⧗ 2 queued

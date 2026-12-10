@@ -1,0 +1,8 @@
+├─ bash: command="ls dir1"
+│  └─ ✓ (300 chars) 0.1s
+├─ bash: command="ls dir2"
+│  └─ ✓ (600 chars) 0.2s
+├─ bash: +2 more calls (2.1KB, 0.7s) ✓
+
+Listed the four directories.
+

@@ -236,6 +236,7 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
         session_dir: None,
         detach: false,
         approval_channel: false,
+        intent_nudge: false,
         approval_parent_tools: None,
         proactive: false,
         proactive_limits: chela_tools::budget::Limits::default(),

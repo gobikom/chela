@@ -42,6 +42,48 @@ pub enum AckStatus {
     Rejected,
 }
 
+/// chela#1013: what the plain `--interactive` reader did with one stdin line
+/// (`input_received.disposition`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputDisposition {
+    /// Enqueued for the REPL (an idle or queued line; a bare `/steer` when
+    /// stderr is not a terminal).
+    Queue,
+    /// A `/steer` with no running turn, enqueued as a prompt.
+    SteerAsPrompt,
+    /// `STOP` / `/stop`: cancels the running turn, never enqueued.
+    Stop,
+    /// A `/steer` accepted into the running turn's inbox.
+    Steer,
+    /// A bare `/steer` refused with a note, when stderr is a terminal.
+    SteerRejected,
+}
+
+/// chela#1013: where a line the REPL took came from (`input_taken.source`).
+/// `wake` is reserved for chela#999 and not emitted yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputSource {
+    User,
+    Steer,
+    Wake,
+}
+
+/// chela#1013: what the REPL did with a line it took (`input_taken.kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputKind {
+    /// A line sent to the model as a prompt.
+    Turn,
+    /// A slash command handled by the REPL (`/retry` may still re-run a task).
+    Command,
+    /// A blank line.
+    Skip,
+    /// `/exit` / `/quit`.
+    Quit,
+}
+
 /// chela#651 P1a / chela#827 PR-A: `process_end.reason` — why a session
 /// (framed, or plain `--interactive`) ended other than by a user `end`.
 /// Every non-clean cause exits 10 (fail-closed) except `idle_timeout` and
@@ -268,6 +310,24 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<session_spool::input::RejectReason>,
     },
+    /// chela#1013: the plain `--interactive` reader routed stdin line `input_seq`
+    /// (not `seq`: every line's envelope already carries the emitter's `seq`).
+    /// `waiting` is the number of lines queued for the REPL after it. Only
+    /// with `CHELA_INPUT_EVENTS=1` and stream-json; carries no text.
+    InputReceived {
+        input_seq: u64,
+        disposition: InputDisposition,
+        waiting: usize,
+    },
+    /// chela#1013: the REPL took line `input_seq` (a queued line, or with
+    /// `source: steer` the steers left over from a turn), before any task it
+    /// starts. Same gate as `InputReceived`.
+    InputTaken {
+        input_seq: u64,
+        source: InputSource,
+        kind: InputKind,
+        waiting: usize,
+    },
     /// chela#651 P1b: a tool call needs the human's approval (`--approval-channel`
     /// only). Answer with an `approval_answer` frame echoing `id` as `request_id`
     /// and `action_hash`.
@@ -464,6 +524,9 @@ pub enum Event {
         /// chela#750: the parent's `agent` tool_use id when this process is a subagent.
         #[serde(skip_serializing_if = "Option::is_none")]
         parent_call_id: Option<String>,
+        /// chela#1013: `input_received` / `input_taken` follow (absent when off).
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        input_events: bool,
     },
     /// chela#750: the `agent` tool started a subagent process.
     SpawnDecision {
@@ -742,6 +805,8 @@ impl Event {
             Self::TurnRetry { .. } => "turn_retry",
             Self::ModelSwitch { .. } => "model_switch",
             Self::InputAck { .. } => "input_ack",
+            Self::InputReceived { .. } => "input_received",
+            Self::InputTaken { .. } => "input_taken",
             Self::InterruptPending { .. } => "interrupt_pending",
             Self::AttachChanged { .. } => "attach_changed",
             Self::InputRejected { .. } => "input_rejected",
@@ -1988,6 +2053,7 @@ mod tests {
                 skill_count: 0,
                 mcp_server_count: 0,
                 parent_call_id: None,
+                input_events: false,
             })
             .expect("emit");
         emitter
@@ -2173,6 +2239,7 @@ mod tests {
             skill_count: 0,
             mcp_server_count: 0,
             parent_call_id: None,
+            input_events: false,
         }
     }
 
@@ -3497,6 +3564,7 @@ mod tests {
                 skill_count: 5,
                 mcp_server_count: 2,
                 parent_call_id: None,
+                input_events: false,
             })
             .expect("emit");
 
@@ -4439,6 +4507,58 @@ mod subagent_event_tests {
         serde_json::to_value(event).expect("serialize")
     }
 
+    /// chela#1013 AC-A6: each input event serializes with its snake_case names and no
+    /// text, and `process_start` names `input_events` only when it is on.
+    #[test]
+    fn input_events_serialize_and_process_start_flag_is_absent_when_off() {
+        let received = Event::InputReceived {
+            input_seq: 3,
+            disposition: InputDisposition::SteerAsPrompt,
+            waiting: 2,
+        };
+        assert_eq!(
+            serde_json::to_string(&received).unwrap(),
+            r#"{"type":"input_received","input_seq":3,"disposition":"steer_as_prompt","waiting":2}"#
+        );
+        assert_eq!(received.type_name(), "input_received");
+        let taken = Event::InputTaken {
+            input_seq: 3,
+            source: InputSource::Steer,
+            kind: InputKind::Command,
+            waiting: 0,
+        };
+        assert_eq!(
+            serde_json::to_string(&taken).unwrap(),
+            r#"{"type":"input_taken","input_seq":3,"source":"steer","kind":"command","waiting":0}"#
+        );
+        assert_eq!(taken.type_name(), "input_taken");
+        for (d, name) in [
+            (InputDisposition::Queue, "queue"),
+            (InputDisposition::Stop, "stop"),
+            (InputDisposition::Steer, "steer"),
+            (InputDisposition::SteerRejected, "steer_rejected"),
+        ] {
+            assert_eq!(serde_json::to_value(d).unwrap(), name);
+        }
+        assert_eq!(serde_json::to_value(InputSource::User).unwrap(), "user");
+        assert_eq!(serde_json::to_value(InputSource::Wake).unwrap(), "wake");
+        assert_eq!(serde_json::to_value(InputKind::Turn).unwrap(), "turn");
+        assert_eq!(serde_json::to_value(InputKind::Skip).unwrap(), "skip");
+        assert_eq!(serde_json::to_value(InputKind::Quit).unwrap(), "quit");
+        let start = |input_events| Event::ProcessStart {
+            model: "m".to_string(),
+            cwd: "/".to_string(),
+            version: "0".to_string(),
+            interactive: true,
+            skill_count: 0,
+            mcp_server_count: 0,
+            parent_call_id: None,
+            input_events,
+        };
+        assert!(json_of(&start(false)).get("input_events").is_none());
+        assert_eq!(json_of(&start(true))["input_events"], true);
+    }
+
     #[test]
     fn t_spawn_decision_wire_round_trip() {
         let event = Event::SpawnDecision {
@@ -4469,10 +4589,12 @@ mod subagent_event_tests {
             skill_count: 0,
             mcp_server_count: 0,
             parent_call_id: Some("toolu_1".to_string()),
+            input_events: false,
         };
         assert_eq!(json_of(&start)["parent_call_id"], "toolu_1");
         let plain = Event::ProcessStart {
             parent_call_id: None,
+            input_events: false,
             model: "m".to_string(),
             cwd: "/".to_string(),
             version: "0".to_string(),

@@ -1731,6 +1731,12 @@ impl ChelaToolExecutor {
         self
     }
 
+    /// chela#1011 UX4: a read-only view of the running monitors.
+    #[must_use]
+    pub fn monitor_snapshot(&self) -> monitor::MonitorSnapshot {
+        self.monitor_supervisor.snapshot_handle()
+    }
+
     /// chela#750: route the `agent` tool through this runner.
     #[must_use]
     pub fn with_subagents(mut self, ctx: subagent::SubagentContext) -> Self {

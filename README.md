@@ -169,6 +169,11 @@ working directory: if HEAD cannot be read there (not a repository, git fails) or
 commit, chela exits (policy block) naming the commit and the directory. Run it from inside the
 repository at that commit, or start a fresh run without `--continue`.
 
+`/bg` (chela#1011) lists the background agents and monitors still running — kind, id,
+label and age — or `Background: nothing running`. On a terminal the pinned status block
+also ends with one dim tray row (`⧗ 2 agents (…) · 1 monitor (…) · /bg`) while any are
+running; monitor descriptions go through the monitor's secret redactor.
+
 Auto-compaction triggers on the provider's real occupancy (above 80% of the window). It then
 sizes the summary with a local `chars/4` estimate, and that estimate under-reads dense
 content: source code, JSON and non-Latin text. Since chela#844 W3-1, chela keeps a
@@ -196,7 +201,13 @@ routed as a prompt — while idle, or after the turn's last step.
 
 Plain `--interactive` input while a turn runs (chela#876): a line typed mid-turn
 is queued — stderr acks it as `chela: queued (N): <first 80 chars>` — and runs as
-the next turn in arrival order. A terminal bracketed paste (mode 2004) is ONE
+the next turn in arrival order. `N` is the number of lines waiting, and it goes
+down by one each time a turn takes a line (chela#1011 UX6). In a terminal,
+`/queue` lists up to 10 waiting lines in order plus `+N more`; it is never sent
+as a prompt. While a turn runs with a pinned task status block, the block shows
+one dim hint row: `↵ type to queue · /steer <text> · STOP cancels`, plus
+`⧗ N queued` when lines wait. Unless stdin and stderr are both terminals, `/queue` is an ordinary line.
+A terminal bracketed paste (mode 2004) is ONE
 prompt with its newlines kept, not one prompt per line; a `STOP` line *inside* a
 paste is prompt text, not a cancel — only a typed `STOP` line, or a paste whose
 entire content is `STOP`, cancels; typed text before a pasted block on one line
@@ -221,7 +232,11 @@ tty, no paste assembly, no echo control.
 
 ภาษาไทย — การป้อนข้อมูลระหว่าง turn ใน plain `--interactive` (chela#876): บรรทัดที่
 พิมพ์ระหว่าง turn จะถูกจับคิว (stderr แจ้ง `chela: queued (N): <80 ตัวอักษรแรก>`)
-แล้วรันเป็น turn ถัดไปตามลำดับที่พิมพ์ การ paste แบบ bracketed paste (mode 2004)
+แล้วรันเป็น turn ถัดไปตามลำดับที่พิมพ์ โดย `N` คือจำนวนบรรทัดที่รออยู่ และลดลงทีละหนึ่ง
+ทุกครั้งที่ turn หยิบบรรทัดไปรัน (chela#1011 UX6); ในเทอร์มินัล `/queue` แสดงบรรทัดที่รอ
+สูงสุด 10 บรรทัดตามลำดับ พร้อม `+N more` และไม่ถูกส่งเป็น prompt; ระหว่าง turn ที่มี
+status block ของ task ปักอยู่ จะมีแถวคำแนะนำสีจาง `↵ type to queue · /steer <text> · STOP cancels`
+และ `⧗ N queued` เมื่อมีบรรทัดรอ; ถ้า stdin หรือ stderr ไม่ใช่เทอร์มินัล `/queue` เป็นบรรทัดธรรมดา การ paste แบบ bracketed paste (mode 2004)
 นับเป็น ONE prompt เดียว คง newline ทั้งหมดไว้ ไม่แตกเป็นหลาย prompt; บรรทัด
 `STOP` ที่อยู่*ใน* paste เป็นข้อความ prompt ไม่ใช่คำสั่งยกเลิก — เฉพาะ `STOP` ที่
 พิมพ์เดี่ยว ๆ หรือ paste ที่เนื้อหาทั้งหมดเป็น `STOP` เท่านั้นที่ยกเลิก turn;
@@ -472,6 +487,13 @@ value such as `1` (parsed as above). A subagent watches its parent (kqueue `NOTE
 groups when the parent dies by any means, as `PR_SET_PDEATHSIG` does on Linux.
 `chela --interactive --approval-channel` is refused on macOS, because the kernel hardening
 it needs (Yama `ptrace_scope`, `PR_SET_DUMPABLE`) is Linux-only.
+
+## Intent nudge (`CHELA_INTENT_NUDGE`)
+
+Plain `chela --interactive` text sessions ask the model for one short sentence of intent
+before a batch of tool calls; `agent/` models, `-p`, stream-json and framed sessions never
+get it. `CHELA_INTENT_NUDGE=0` (or `false` / `off` / `no`, any case) turns it off; any other
+value keeps it on, with a warning at startup.
 
 ## License
 

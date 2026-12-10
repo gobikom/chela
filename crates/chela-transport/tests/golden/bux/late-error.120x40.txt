@@ -1,0 +1,10 @@
+├─ bash: command="ls d1"
+├─ bash: command="ls d2"
+│  └─ ✓ (2 chars) 0.1s
+├─ bash: +2 more calls
+
+Reading the files.
+
+
+│  └─ ✓ (2 chars) 0.1s
+├─ bash: a collapsed call failed ✗ "No such file or directory"

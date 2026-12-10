@@ -1,0 +1,24 @@
+
+
+
+
+
+
+
+
+❯ first
+
+Working on the first line.
+
+❯ second
+
+⠋ working   ⧗ queued (1): third   turn 1 · $0.00 · events 8
+┌ ❯ ───────────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+chela-tui · live · — · enter queue · esc cancel · ctrl+c×2 quit
+
+
+

@@ -14,15 +14,27 @@
 //! delivered exactly once, in arrival order, as the next turn(s); a
 //! non-tty session behaves exactly as before.
 
+use std::collections::VecDeque;
 use std::io::{BufRead as _, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::steering::SteeringInbox;
+use chela_transport::{Event, InputDisposition, InputKind, InputSource, StreamEmitter};
 
 use crate::interactive_signals::cancel_running_turn_or_hint;
+
+/// chela#1013: where the line the REPL just took came from.
+#[derive(Clone, Copy)]
+pub(crate) enum Taken {
+    /// The next line on the channel.
+    Line,
+    /// The steers left over from a turn, run as the next prompt; the seq of
+    /// the first of them.
+    Steer(u64),
+}
 
 pub(crate) use crate::proactive::PlainInput;
 
@@ -35,6 +47,169 @@ impl Drop for EofOnPanic {
         if std::thread::panicking() {
             let _ = self.0.send(PlainInput::Eof);
         }
+    }
+}
+
+/// chela#1013: the opt-in `input_received` / `input_taken` stream-json events.
+/// One lock covers the seq counter, the queue of enqueued seqs, the seqs of
+/// accepted steers and every emit. An enqueue (push, send, emit) and a steer
+/// (offer, record, emit) each run under one hold, and so does the REPL's inbox
+/// close: `waiting` is the queue length, the leftover steers are exactly the
+/// newest recorded seqs, and a line's `input_taken` is never written before its
+/// `input_received`. Events wait for [`InputEvents::start`] (called right after
+/// `process_start`), as the reader starts first. Invariant: one
+/// `input_received` per routed line (none when the REPL is gone), at most one
+/// `input_taken` per line; `input_seq` 0 means no known seq (not expected).
+pub(crate) struct InputEvents {
+    emitter: StreamEmitter,
+    state: Mutex<EventState>,
+}
+
+#[derive(Default)]
+struct EventState {
+    /// `process_start` is out; until then events are held in `held`.
+    started: bool,
+    held: Vec<Event>,
+    last_seq: u64,
+    /// Seqs sent on the channel and not yet taken by the REPL.
+    queued: VecDeque<u64>,
+    /// Seqs of the `/steer` lines accepted into the running turn's inbox.
+    steers: Vec<u64>,
+}
+
+impl InputEvents {
+    pub(crate) fn new(emitter: StreamEmitter) -> Self {
+        Self {
+            emitter,
+            state: Mutex::new(EventState::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, EventState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `process_start` was emitted: writes the held events, in order.
+    pub(crate) fn start(&self) {
+        let mut state = self.lock();
+        state.started = true;
+        for event in std::mem::take(&mut state.held) {
+            self.emitter.emit_lossy(&event);
+        }
+    }
+
+    fn emit(&self, state: &mut EventState, event: Event) {
+        if state.started {
+            self.emitter.emit_lossy(&event);
+        } else {
+            state.held.push(event);
+        }
+    }
+
+    fn next_seq(&self) -> u64 {
+        let mut state = self.lock();
+        state.last_seq += 1;
+        state.last_seq
+    }
+
+    fn emit_received(&self, state: &mut EventState, seq: u64, disposition: InputDisposition) {
+        let waiting = state.queued.len();
+        let event = Event::InputReceived {
+            input_seq: seq,
+            disposition,
+            waiting,
+        };
+        self.emit(state, event);
+    }
+
+    /// A line routed without reaching the channel (stop, steer, refused steer).
+    fn received(&self, seq: u64, disposition: InputDisposition) {
+        let mut state = self.lock();
+        self.emit_received(&mut state, seq, disposition);
+    }
+
+    /// Sends line `seq` to the REPL and reports it; nothing is reported when
+    /// the send fails (the REPL is gone).
+    fn send(
+        &self,
+        sender: &mpsc::Sender<PlainInput>,
+        seq: u64,
+        text: String,
+        disposition: InputDisposition,
+    ) -> bool {
+        let mut state = self.lock();
+        state.queued.push_back(seq);
+        if sender.send(PlainInput::Line(text)).is_err() {
+            state.queued.pop_back();
+            return false;
+        }
+        self.emit_received(&mut state, seq, disposition);
+        true
+    }
+
+    /// Offers steer `seq` to the inbox; when accepted, records its seq and
+    /// reports it in the same hold, so the REPL's [`Self::close_inbox`] sees
+    /// either both or neither.
+    fn offer_steer(&self, seq: u64, offer: impl FnOnce() -> bool) -> bool {
+        let mut state = self.lock();
+        let accepted = offer();
+        if accepted {
+            state.steers.push(seq);
+            self.emit_received(&mut state, seq, InputDisposition::Steer);
+        }
+        accepted
+    }
+
+    /// The REPL ends a turn: closes `inbox` under the events lock and returns
+    /// its leftover steers with the seq of the first of them (0 when none).
+    /// The inbox drains in order, so the leftovers are the newest records.
+    pub(crate) fn close_inbox(&self, inbox: &SteeringInbox) -> (Vec<String>, u64) {
+        let mut state = self.lock();
+        let leftover = inbox.close();
+        let steers = std::mem::take(&mut state.steers);
+        // chela#1058 M1: unreachable: every accepted steer is recorded in `steers` under
+        // this lock (`offer_steer`) and the inbox only drains, so the leftovers are the
+        // newest records. The `checked_sub` below stays as the release-build fallback.
+        debug_assert!(
+            steers.len() >= leftover.len(),
+            "leftover steers {} > recorded {}",
+            leftover.len(),
+            steers.len()
+        );
+        let first = steers
+            .len()
+            .checked_sub(leftover.len())
+            .filter(|_| !leftover.is_empty())
+            .map_or(0, |at| steers[at]);
+        (leftover, first)
+    }
+
+    /// The REPL took a line, before running anything it causes.
+    pub(crate) fn taken(&self, from: Taken, kind: InputKind) {
+        let mut state = self.lock();
+        let (seq, source) = match from {
+            Taken::Steer(seq) => (seq, InputSource::Steer),
+            Taken::Line => {
+                // chela#1058 M2: 0 = no known seq; unreachable on the REPL path because
+                // every `Line` taken was sent through `InputEvents::send` (a wake turn's
+                // line never reaches `taken`, see `note_take` in main.rs).
+                debug_assert!(
+                    !state.queued.is_empty(),
+                    "input_taken for a line never sent"
+                );
+                (state.queued.pop_front().unwrap_or(0), InputSource::User)
+            }
+        };
+        let waiting = state.queued.len();
+        let event = Event::InputTaken {
+            input_seq: seq,
+            source,
+            kind,
+            waiting,
+        };
+        self.emit(&mut state, event);
     }
 }
 
@@ -85,6 +260,116 @@ fn ack_preview(text: &str) -> String {
         flat.push('…');
     }
     flat
+}
+
+/// chela#1345: prints a note above the pinned block (`None`: a line was typed at the
+/// idle prompt, so the block is pinned anew below it); `false` = not done.
+pub(crate) type NoteHook = Box<dyn Fn(Option<&str>) -> bool + Send + Sync>;
+
+/// chela#1011 UX6: lines sent on the input channel and not yet taken by the REPL.
+/// Invariant: `depth` is that count, moved only under the previews lock.
+#[derive(Default)]
+pub(crate) struct InputQueue {
+    depth: AtomicUsize,
+    previews: Mutex<VecDeque<String>>,
+    /// False unless stdin and stderr are both terminals: `/queue` is tty-only, so no preview is stored.
+    keep_previews: bool,
+    /// chela#1078 M2: called after every depth change, outside the previews lock (the
+    /// REPL installs a non-blocking status-block refresh).
+    on_change: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// chela#1345: prints a stdin-thread note above the pinned block; `false` = not
+    /// printed (the renderer was busy), so `note` writes it to stderr itself.
+    on_note: std::sync::OnceLock<NoteHook>,
+}
+
+impl InputQueue {
+    pub(crate) fn new(keep_previews: bool) -> Self {
+        Self {
+            keep_previews,
+            ..Self::default()
+        }
+    }
+
+    /// Lines waiting; an atomic load, cheap enough for the render path.
+    pub(crate) fn depth(&self) -> usize {
+        self.depth.load(Ordering::SeqCst)
+    }
+
+    /// chela#1078 M2: install the change hook (once; a second call is ignored).
+    pub(crate) fn set_on_change(&self, hook: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.on_change.set(hook);
+    }
+
+    /// chela#1345: install the note hook (once; a second call is ignored).
+    pub(crate) fn set_on_note(&self, hook: NoteHook) {
+        let _ = self.on_note.set(hook);
+    }
+
+    /// A stdin-thread note: through the renderer when the hook is set, else stderr.
+    fn note(&self, line: &str) {
+        if !self.on_note.get().is_some_and(|hook| hook(Some(line))) {
+            elog!("{line}");
+        }
+    }
+
+    /// A newline was echoed at the idle prompt, so the cursor left the prompt row
+    /// (the hook only marks it, lock-free; the renderer re-pins at its next write).
+    fn left_prompt(&self) {
+        if let Some(hook) = self.on_note.get() {
+            hook(None);
+        }
+    }
+
+    /// `edit` the previews and move the depth one step, under one lock; the change
+    /// hook runs after the lock is released.
+    fn step(&self, up: bool, edit: impl FnOnce(&mut VecDeque<String>)) -> usize {
+        let depth = {
+            let mut previews = self.previews.lock().unwrap_or_else(PoisonError::into_inner);
+            edit(&mut previews);
+            let depth = (self.depth() + usize::from(up)).saturating_sub(usize::from(!up));
+            self.depth.store(depth, Ordering::SeqCst);
+            depth
+        };
+        if let Some(hook) = self.on_change.get() {
+            hook();
+        }
+        depth
+    }
+
+    /// A line is about to be sent: returns the new depth.
+    fn push(&self, text: &str) -> usize {
+        let preview = self.keep_previews.then(|| ack_preview(text));
+        self.step(true, |previews| previews.extend(preview))
+    }
+
+    pub(crate) fn pop_front(&self) {
+        self.step(false, |previews| drop(previews.pop_front()));
+    }
+
+    /// The first `max` previews in arrival order, and the depth, under one lock.
+    fn previews(&self, max: usize) -> (Vec<String>, usize) {
+        let previews = self.previews.lock().unwrap_or_else(PoisonError::into_inner);
+        (previews.iter().take(max).cloned().collect(), self.depth())
+    }
+}
+
+/// chela#1011 UX6: `/queue` — `queue empty`, or up to 10 previews and `+K more`.
+fn queue_list_lines(queue: &InputQueue) -> Vec<String> {
+    let (shown, depth) = queue.previews(10);
+    if depth == 0 {
+        return vec!["chela: queue empty".to_string()];
+    }
+    let rows = shown
+        .iter()
+        .enumerate()
+        .map(|(at, preview)| match preview.as_str() {
+            "" => format!("  {}. (blank)", at + 1),
+            preview => format!("  {}. {preview}", at + 1),
+        });
+    let more = depth.saturating_sub(shown.len());
+    let more = (more > 0).then(|| format!("  +{more} more"));
+    let head = format!("chela: queued ({depth}):");
+    std::iter::once(head).chain(rows).chain(more).collect()
 }
 
 // --- Bracketed-paste assembly (chela#876 PR-A) -------------------------------
@@ -488,6 +773,7 @@ impl Drop for BusyEcho {
 /// chela#876 PR-A: route ONE effective input line (a raw kernel line or an
 /// assembled paste) through the stop/steer/queue handling. Returns `false`
 /// when the REPL is gone (channel send failed) and the reader must exit.
+#[allow(clippy::too_many_arguments)] // chela#1013: + the optional event sink
 fn route_line(
     text: &str,
     sender: &mpsc::Sender<PlainInput>,
@@ -495,63 +781,117 @@ fn route_line(
     turn_running: &AtomicBool,
     steering: &SteeringInbox,
     ack: bool,
-    queued: &mut usize,
+    queue: &InputQueue,
+    events: Option<&InputEvents>,
 ) -> bool {
+    let seq = events.map_or(0, InputEvents::next_seq);
+    // chela#1013: every enqueue goes through `send`, so a queued line is
+    // reported exactly when it reached the channel. chela#1011 UX6: and counted
+    // there, undone on a failed send (`None`: the REPL is gone).
+    let send = |text: String, disposition| {
+        let depth = queue.push(&text);
+        let sent = match events {
+            Some(events) => events.send(sender, seq, text, disposition),
+            None => sender.send(PlainInput::Line(text)).is_ok(),
+        };
+        if !sent {
+            queue.step(false, |previews| drop(previews.pop_back()));
+        }
+        sent.then_some(depth)
+    };
+    let report = |disposition| {
+        if let Some(events) = events {
+            events.received(seq, disposition);
+        }
+    };
     let trimmed = text.trim();
     if is_stop_word(trimmed) {
-        // The note only fires on a real cancel; an idle STOP shows the same
-        // hint an idle Ctrl-C does.
+        // The note only fires for a running turn; an idle STOP shows the same hint an
+        // idle Ctrl-C does. chela#1345 r4: cancel first — the note may wait on rendering,
+        // the cancel never does (it goes above whichever block is pinned when it lands).
         if cancel_running_turn_or_hint(token, turn_running) {
-            elog!("chela: STOP received — cancelling turn");
+            queue.note("chela: STOP received — cancelling turn");
         }
+        report(InputDisposition::Stop);
         return true;
     }
     if let Some(text) = steer_text(trimmed) {
         if text.is_empty() {
             if ack {
-                elog!("chela: usage: /steer <text>");
+                queue.note("chela: usage: /steer <text>");
+                report(InputDisposition::SteerRejected);
             } else {
                 // chela#839 (review R1): a piped session has no stderr —
                 // surface the bare /steer by letting it flow through as an
                 // ordinary prompt instead of dropping it silently.
-                if sender.send(PlainInput::Line(trimmed.to_string())).is_err() {
+                if send(trimmed.to_string(), InputDisposition::Queue).is_none() {
                     return false;
                 }
             }
-        } else if let Ok(pending) = steering.offer(text.clone()) {
+            return true;
+        }
+        let mut pending = 0;
+        let mut offer = || {
+            steering
+                .offer(text.clone())
+                .map(|count| pending = count)
+                .is_ok()
+        };
+        let accepted = match events {
+            Some(events) => events.offer_steer(seq, offer),
+            None => offer(),
+        };
+        if accepted {
             if ack {
-                elog!("chela: steering: will apply at next step ({pending})");
+                queue.note(&format!(
+                    "chela: steering: will apply at next step ({pending})"
+                ));
             }
         } else {
             // No turn running (B6): an ordinary prompt.
             if ack {
-                elog!("chela: no turn running; sent as a prompt");
+                queue.note("chela: no turn running; sent as a prompt");
             }
-            if sender.send(PlainInput::Line(text)).is_err() {
+            if send(text, InputDisposition::SteerAsPrompt).is_none() {
                 return false;
             }
-            *queued = 0;
+        }
+        return true;
+    }
+    // chela#1011 UX6: stdin+stderr tty only, never with `InputEvents`.
+    if ack && queue.keep_previews && events.is_none() && trimmed == "/queue" {
+        for line in queue_list_lines(queue) {
+            queue.note(&line);
         }
         return true;
     }
     let running = turn_running.load(Ordering::SeqCst);
-    if running {
-        *queued += 1;
-        if ack {
-            let preview = ack_preview(text);
-            if preview.is_empty() {
-                elog!("chela: queued ({queued})");
-            } else {
-                elog!("chela: queued ({queued}): {preview}");
-            }
-        }
-    } else {
-        *queued = 0;
+    // A failed send: the REPL loop is gone; nothing left to feed.
+    if send(text.to_string(), InputDisposition::Queue).is_none() {
+        return false;
     }
-    if sender.send(PlainInput::Line(text.to_string())).is_err() {
-        return false; // REPL loop is gone; nothing left to feed
+    if running && ack {
+        queue.note(&queued_ack(queue, text));
     }
     true
+}
+
+/// chela#1078 M3: the ack for a queued line, with the depth read after the send (the
+/// REPL may have taken lines since): a lower bound, never above the live depth. At 0
+/// it names no number.
+fn queued_ack(queue: &InputQueue, text: &str) -> String {
+    let depth = queue.depth();
+    let count = if depth == 0 {
+        String::new()
+    } else {
+        format!(" ({depth})")
+    };
+    let preview = ack_preview(text);
+    if preview.is_empty() {
+        format!("chela: queued{count}")
+    } else {
+        format!("chela: queued{count}: {preview}")
+    }
 }
 
 /// chela#950: the terminal Ctrl-C decision, registered by the signal thread.
@@ -884,6 +1224,28 @@ fn open_echo_tty() -> Option<std::fs::File> {
     opened
 }
 
+/// Echo typed bytes while no turn runs. Non-blocking and best-effort: a stalled
+/// terminal output queue never holds up input or Ctrl-C. chela#1345 r4: an echoed
+/// newline moved the cursor below the pinned block — the one exact signal for it
+/// (a check at dispatch could race the turn starting or ending), so it is marked here.
+fn echo_idle(mut tty: impl Write, bytes: &[u8], turn_running: &AtomicBool, queue: &InputQueue) {
+    if turn_running.load(Ordering::SeqCst) {
+        return;
+    }
+    let wrote = tty.write(bytes);
+    if bytes.contains(&b'\n') && wrote.is_ok_and(|n| n == bytes.len()) {
+        queue.left_prompt();
+    }
+}
+
+/// A lone Escape mid-turn: cancel, then the note (the note may wait on rendering).
+fn escape_cancel(token: &CancellationToken, turn_running: &AtomicBool, queue: &InputQueue) {
+    if turn_running.load(Ordering::SeqCst) {
+        token.cancel();
+        queue.note("chela: Escape received — cancelling turn");
+    }
+}
+
 /// Spawn the detached reader thread (never joined; exit works as today).
 /// `ack` gates the stderr acks (tty-only), never the dropped-steer warning.
 /// chela#999 PR-1: also returns a sender for the `chela-wake` thread.
@@ -892,6 +1254,8 @@ pub(crate) fn spawn_plain_input_thread(
     turn_running: Arc<AtomicBool>,
     steering: Arc<SteeringInbox>,
     ack: bool,
+    queue: Arc<InputQueue>,
+    events: Option<Arc<InputEvents>>,
 ) -> Result<(Receiver<PlainInput>, Sender<PlainInput>), String> {
     let (sender, receiver) = mpsc::channel();
     let wake_sender = sender.clone();
@@ -905,29 +1269,27 @@ pub(crate) fn spawn_plain_input_thread(
             let mut assembler = PasteAssembler::new(paste_assembly);
             let mut tty_line = TtyLine::default();
             let echo_tty = paste_assembly.then(open_echo_tty).flatten();
-            // chela#839 (B8): queued-line ack counter, reset on idle.
-            let mut queued = 0usize;
-            let deliver = |text: &str, queued: &mut usize| -> bool {
-                route_line(text, &sender, &token, &turn_running, &steering, ack, queued)
+            let deliver = |text: &str| -> bool {
+                route_line(
+                    text,
+                    &sender,
+                    &token,
+                    &turn_running,
+                    &steering,
+                    ack,
+                    &queue,
+                    events.as_deref(),
+                )
             };
             loop {
                 line.clear();
                 let read = if paste_assembly {
                     tty_line.read_line(
                         &mut line,
-                        &|| {
-                            if turn_running.load(Ordering::SeqCst) {
-                                token.cancel();
-                                elog!("chela: Escape received — cancelling turn");
-                            }
-                        },
+                        &|| escape_cancel(&token, &turn_running, &queue),
                         &|bytes: &[u8]| {
-                            if !turn_running.load(Ordering::SeqCst) {
-                                // Non-blocking and best-effort: a stalled terminal
-                                // output queue never holds up input or Ctrl-C.
-                                if let Some(mut tty) = echo_tty.as_ref() {
-                                    let _ = std::io::Write::write(&mut tty, bytes);
-                                }
+                            if let Some(tty) = echo_tty.as_ref() {
+                                echo_idle(tty, bytes, &turn_running, &queue);
                             }
                         },
                     )
@@ -946,7 +1308,7 @@ pub(crate) fn spawn_plain_input_thread(
                                 elog!("{warning}");
                             }
                             for text in fed.lines {
-                                if !deliver(&text, &mut queued) {
+                                if !deliver(&text) {
                                     return;
                                 }
                             }
@@ -968,7 +1330,7 @@ pub(crate) fn spawn_plain_input_thread(
                             elog!("{warning}");
                         }
                         for text in fed.lines {
-                            if !deliver(&text, &mut queued) {
+                            if !deliver(&text) {
                                 return;
                             }
                         }
@@ -984,7 +1346,7 @@ pub(crate) fn spawn_plain_input_thread(
                                 elog!("{warning}");
                             }
                             for text in fed.lines {
-                                if !deliver(&text, &mut queued) {
+                                if !deliver(&text) {
                                     return;
                                 }
                             }
@@ -1320,17 +1682,11 @@ mod tests {
         let running = AtomicBool::new(true);
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let mut queued = 0usize;
+        let queue = InputQueue::new(true);
         assert!(route_line(
-            "",
-            &sender,
-            &token,
-            &running,
-            &steering,
-            true,
-            &mut queued
+            "", &sender, &token, &running, &steering, true, &queue, None
         ));
-        assert_eq!(queued, 1, "a busy blank line counts as queued");
+        assert_eq!(queue.depth(), 1, "a busy blank line counts as queued");
         assert!(
             matches!(receiver.try_recv(), Ok(PlainInput::Line(_))),
             "the blank line still flows to the REPL, which skips it"
@@ -1346,15 +1702,9 @@ mod tests {
         let running = AtomicBool::new(true);
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let mut queued = 5usize;
+        let queue = InputQueue::new(true);
         assert!(route_line(
-            "STOP",
-            &sender,
-            &token,
-            &running,
-            &steering,
-            true,
-            &mut queued
+            "STOP", &sender, &token, &running, &steering, true, &queue, None
         ));
         assert!(token.is_cancelled());
         assert!(
@@ -1372,16 +1722,10 @@ mod tests {
         let running = AtomicBool::new(true);
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let mut queued = 0usize;
+        let queue = InputQueue::new(true);
         let text = "line one\nSTOP\nline three";
         assert!(route_line(
-            text,
-            &sender,
-            &token,
-            &running,
-            &steering,
-            true,
-            &mut queued
+            text, &sender, &token, &running, &steering, true, &queue, None
         ));
         assert!(
             !token.is_cancelled(),
@@ -1394,45 +1738,30 @@ mod tests {
         }
     }
 
-    /// A queued line while busy increments the ack counter; the next line
-    /// while idle resets it (chela#839 B8 semantics, preserved).
+    /// T27 (B27, AC1): three busy lines count 1,2,3; each REPL take counts
+    /// down to 0 and never below (the chela#839 idle reset is gone: the
+    /// depth is the lines waiting, not a per-burst counter).
     #[test]
-    fn queued_counter_resets_on_an_idle_arrival() {
+    fn queue_depth_counts_up_on_sends_and_down_on_takes() {
         let token = CancellationToken::new();
         let steering = SteeringInbox::default();
-        let (sender, _receiver) = mpsc::channel();
-        let mut queued = 0usize;
+        let (sender, receiver) = mpsc::channel();
+        let queue = InputQueue::new(true);
         let busy = AtomicBool::new(true);
-        assert!(route_line(
-            "one",
-            &sender,
-            &token,
-            &busy,
-            &steering,
-            true,
-            &mut queued
-        ));
-        assert!(route_line(
-            "two",
-            &sender,
-            &token,
-            &busy,
-            &steering,
-            true,
-            &mut queued
-        ));
-        assert_eq!(queued, 2);
-        let idle = AtomicBool::new(false);
-        assert!(route_line(
-            "three",
-            &sender,
-            &token,
-            &idle,
-            &steering,
-            true,
-            &mut queued
-        ));
-        assert_eq!(queued, 0, "an idle arrival resets the counter");
+        for (text, depth) in [("one", 1), ("two", 2), ("three", 3)] {
+            assert!(route_line(
+                text, &sender, &token, &busy, &steering, true, &queue, None
+            ));
+            assert_eq!(queue.depth(), depth);
+        }
+        for depth in [2, 1, 0] {
+            assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(_))));
+            queue.pop_front();
+            assert_eq!(queue.depth(), depth);
+        }
+        queue.pop_front();
+        assert_eq!(queue.depth(), 0, "a take on an empty queue stays at 0");
+        assert_eq!(queue.previews(10), (Vec::new(), 0));
     }
 
     /// A dead REPL (receiver dropped) makes route_line report false so the
@@ -1444,17 +1773,9 @@ mod tests {
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
         drop(receiver);
-        let mut queued = 0usize;
+        let queue = InputQueue::new(true);
         assert!(
-            !route_line(
-                "hello",
-                &sender,
-                &token,
-                &running,
-                &steering,
-                false,
-                &mut queued
-            ),
+            !route_line("hello", &sender, &token, &running, &steering, false, &queue, None),
             "a failed send must stop the reader thread"
         );
     }
@@ -1489,7 +1810,7 @@ mod tests {
     // --- route_line /steer arms (review R1 decision table) ---------------------
 
     /// A `/steer <text>` while a turn runs goes into the steering inbox —
-    /// nothing on the channel, queued counter untouched.
+    /// nothing on the channel, queue depth untouched.
     #[test]
     fn steer_while_busy_offers_to_the_inbox() {
         let token = CancellationToken::new();
@@ -1497,7 +1818,7 @@ mod tests {
         let steering = SteeringInbox::default();
         steering.open(); // the REPL opens the inbox right before a turn runs
         let (sender, receiver) = mpsc::channel();
-        let mut queued = 3usize;
+        let queue = InputQueue::new(true);
         assert!(route_line(
             "/steer fix it",
             &sender,
@@ -1505,13 +1826,14 @@ mod tests {
             &running,
             &steering,
             true,
-            &mut queued
+            &queue,
+            None
         ));
         assert!(
             receiver_has_no_lines(&receiver),
             "a busy steer must not become a prompt"
         );
-        assert_eq!(queued, 3, "a steer does not count as queued");
+        assert_eq!(queue.depth(), 0, "a steer does not count as queued");
     }
 
     /// chela#876 review R2: a multi-line paste starting `/steer ` is a
@@ -1524,7 +1846,7 @@ mod tests {
         let steering = SteeringInbox::default();
         steering.open();
         let (sender, receiver) = mpsc::channel();
-        let mut queued = 0usize;
+        let queue = InputQueue::new(true);
         assert!(route_line(
             "/steer fix it\nand also this",
             &sender,
@@ -1532,7 +1854,8 @@ mod tests {
             &running,
             &steering,
             true,
-            &mut queued
+            &queue,
+            None
         ));
         match receiver.try_recv() {
             Ok(PlainInput::Line(text)) => {
@@ -1541,18 +1864,22 @@ mod tests {
             Ok(_) => panic!("expected the paste as a queued prompt, got a different PlainInput"),
             Err(error) => panic!("channel error: {error:?}"),
         }
-        assert_eq!(queued, 1, "the paste queues like any other busy line");
+        assert_eq!(
+            queue.depth(),
+            1,
+            "the paste queues like any other busy line"
+        );
     }
 
-    /// A `/steer <text>` while idle is sent as an ordinary prompt and resets
-    /// the queued counter (chela#839 B6).
+    /// A `/steer <text>` while idle is sent as an ordinary prompt (chela#839
+    /// B6) and, as a channel send, counts as one waiting line (UX6 B35).
     #[test]
-    fn steer_while_idle_is_sent_as_prompt_and_resets_counter() {
+    fn steer_while_idle_is_sent_as_prompt_and_counts_once() {
         let token = CancellationToken::new();
         let idle = AtomicBool::new(false);
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let mut queued = 7usize;
+        let queue = InputQueue::new(true);
         assert!(route_line(
             "/steer fix it",
             &sender,
@@ -1560,14 +1887,19 @@ mod tests {
             &idle,
             &steering,
             true,
-            &mut queued
+            &queue,
+            None
         ));
         match receiver.try_recv() {
             Ok(PlainInput::Line(text)) => assert_eq!(text, "fix it"),
             Ok(_) => panic!("expected the steer text as a prompt, got a different PlainInput"),
             Err(error) => panic!("channel error: {error:?}"),
         }
-        assert_eq!(queued, 0, "an idle arrival resets the counter");
+        assert_eq!(
+            queue.depth(),
+            1,
+            "an idle steer sent as a prompt waits once"
+        );
     }
 
     /// A bare `/steer` on a piped session (ack=false, chela#839 review R1)
@@ -1578,15 +1910,9 @@ mod tests {
         let idle = AtomicBool::new(false);
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let mut queued = 0usize;
+        let queue = InputQueue::new(true);
         assert!(route_line(
-            "/steer",
-            &sender,
-            &token,
-            &idle,
-            &steering,
-            false,
-            &mut queued
+            "/steer", &sender, &token, &idle, &steering, false, &queue, None
         ));
         match receiver.try_recv() {
             Ok(PlainInput::Line(text)) => assert_eq!(text, "/steer"),
@@ -1595,26 +1921,240 @@ mod tests {
         }
     }
 
-    /// A busy line with ack=false (piped) still increments the queued
-    /// counter — the counter is not stderr-gated, only the ack is.
+    /// A busy line with ack=false (piped) still counts as waiting — the depth
+    /// is not stderr-gated, only the ack is; a pipe keeps no previews.
     #[test]
     fn busy_line_without_stderr_still_counts_queued() {
         let token = CancellationToken::new();
         let running = AtomicBool::new(true);
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let mut queued = 0usize;
+        let queue = InputQueue::new(true);
         assert!(route_line(
-            "hello",
-            &sender,
-            &token,
-            &running,
-            &steering,
-            false,
-            &mut queued
+            "hello", &sender, &token, &running, &steering, false, &queue, None
         ));
-        assert_eq!(queued, 1);
+        assert_eq!(queue.depth(), 1);
         assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(_))));
+    }
+
+    // --- chela#1011 UX6: InputQueue and `/queue` --------------------------------
+
+    fn route_plain(
+        text: &str,
+        running: bool,
+        ack: bool,
+        queue: &InputQueue,
+        sender: &mpsc::Sender<PlainInput>,
+        steering: &SteeringInbox,
+    ) -> bool {
+        route_line(
+            text,
+            sender,
+            &CancellationToken::new(),
+            &AtomicBool::new(running),
+            steering,
+            ack,
+            queue,
+            None,
+        )
+    }
+
+    /// T25 (B25): an empty queue lists `queue empty`; an idle `/queue` on a
+    /// tty sends nothing.
+    #[test]
+    fn idle_queue_command_lists_empty_and_sends_nothing() {
+        let (sender, receiver) = mpsc::channel();
+        let steering = SteeringInbox::default();
+        let queue = InputQueue::new(true);
+        assert_eq!(queue_list_lines(&queue), vec!["chela: queue empty"]);
+        assert!(route_plain(
+            "/queue", false, true, &queue, &sender, &steering
+        ));
+        assert!(receiver_has_no_lines(&receiver));
+        assert_eq!(queue.depth(), 0);
+    }
+
+    /// T28 (B28, AC2): with 12 waiting, `/queue` lists 10 previews in arrival
+    /// order and `+2 more`; it is never sent and the depth stays 12.
+    #[test]
+    fn queue_command_lists_ten_previews_in_order_and_the_rest() {
+        let (sender, receiver) = mpsc::channel();
+        let steering = SteeringInbox::default();
+        let queue = InputQueue::new(true);
+        for n in 1..=12 {
+            assert!(route_plain(
+                &format!("line {n}"),
+                true,
+                true,
+                &queue,
+                &sender,
+                &steering
+            ));
+        }
+        for _ in 0..12 {
+            assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(_))));
+        }
+        assert!(route_plain(
+            "/queue", true, true, &queue, &sender, &steering
+        ));
+        assert!(receiver_has_no_lines(&receiver), "/queue is never sent");
+        assert_eq!(queue.depth(), 12);
+        let mut expected = vec!["chela: queued (12):".to_string()];
+        expected.extend((1..=10).map(|n| format!("  {n}. line {n}")));
+        expected.push("  +2 more".to_string());
+        assert_eq!(queue_list_lines(&queue), expected);
+    }
+
+    /// An empty preview (a busy blank line) is listed as `(blank)`.
+    #[test]
+    fn queue_list_shows_a_blank_line_as_blank() {
+        let (sender, _receiver) = mpsc::channel();
+        let steering = SteeringInbox::default();
+        let queue = InputQueue::new(true);
+        assert!(route_plain("", true, true, &queue, &sender, &steering));
+        assert_eq!(
+            queue_list_lines(&queue),
+            vec!["chela: queued (1):", "  1. (blank)"]
+        );
+    }
+
+    /// T29 (B29, AC3): on a pipe (`ack == false`) `/queue` reaches the
+    /// channel unchanged, as on the base, and counts as one waiting line.
+    #[test]
+    fn queue_command_on_a_pipe_is_an_ordinary_line() {
+        let (sender, receiver) = mpsc::channel();
+        let steering = SteeringInbox::default();
+        let queue = InputQueue::new(false);
+        assert!(route_plain(
+            "/queue", true, false, &queue, &sender, &steering
+        ));
+        assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(t)) if t == "/queue"));
+        assert_eq!(queue.depth(), 1);
+        assert_eq!(
+            queue.previews(10),
+            (Vec::new(), 1),
+            "a pipe keeps no previews"
+        );
+    }
+
+    /// T29c (C2, R1 Important): stdin piped, stderr a tty: `/queue` is a Line.
+    #[test]
+    fn queue_command_with_piped_stdin_and_tty_stderr_is_an_ordinary_line() {
+        let (sender, receiver) = mpsc::channel();
+        let steering = SteeringInbox::default();
+        let queue = InputQueue::new(false);
+        // ack == true: stderr is a terminal; `keep_previews == false`: stdin is not.
+        assert!(route_plain(
+            "/queue", true, true, &queue, &sender, &steering
+        ));
+        assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(t)) if t == "/queue"));
+        assert_eq!(queue.depth(), 1);
+    }
+
+    /// T29b (B29, AC3): with `InputEvents` present `/queue` is sent as a Line
+    /// even on a tty, and the event rows are the base rows.
+    #[test]
+    fn queue_command_with_input_events_is_sent_and_events_unchanged() {
+        let (kit, receiver, sink) = kit();
+        assert!(route("/queue", true, true, &kit));
+        assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(t)) if t == "/queue"));
+        assert_eq!(emitted(&sink), vec![row("input_received", 1, "queue", 1)]);
+    }
+
+    /// T30 (B30, AC4): STOP with lines waiting keeps the queue and its depth.
+    #[test]
+    fn stop_keeps_the_queue_depth() {
+        let (sender, receiver) = mpsc::channel();
+        let steering = SteeringInbox::default();
+        let queue = InputQueue::new(true);
+        for text in ["a", "b"] {
+            assert!(route_plain(text, true, true, &queue, &sender, &steering));
+        }
+        assert!(route_plain("STOP", true, true, &queue, &sender, &steering));
+        assert_eq!(queue.depth(), 2);
+        for _ in 0..2 {
+            assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(_))));
+        }
+        assert!(receiver_has_no_lines(&receiver), "STOP is not sent");
+    }
+
+    /// T32 (B32, AC6): a multi-line paste while busy is one waiting item with
+    /// one preview, flattened to one line.
+    #[test]
+    fn multi_line_paste_is_one_queued_item() {
+        let (sender, _receiver) = mpsc::channel();
+        let steering = SteeringInbox::default();
+        let queue = InputQueue::new(true);
+        assert!(route_plain(
+            "first\nsecond\nthird",
+            true,
+            true,
+            &queue,
+            &sender,
+            &steering
+        ));
+        assert_eq!(queue.depth(), 1);
+        let expected = (vec!["first second third".to_string()], 1);
+        assert_eq!(queue.previews(10), expected);
+    }
+
+    /// T33 (B33, AC4): a failed send (REPL gone) rolls the depth and preview
+    /// back and tells the reader to exit.
+    #[test]
+    fn failed_send_rolls_the_queue_back() {
+        let (sender, receiver) = mpsc::channel();
+        drop(receiver);
+        let steering = SteeringInbox::default();
+        let queue = InputQueue::new(true);
+        assert!(!route_plain(
+            "hello", true, true, &queue, &sender, &steering
+        ));
+        assert_eq!(queue.depth(), 0);
+        assert_eq!(queue.previews(10), (Vec::new(), 0));
+    }
+
+    /// T35 (B35, AC4): an idle `/steer <text>` and a bare `/steer` on a pipe
+    /// are channel sends, so each counts once.
+    #[test]
+    fn steer_sends_count_once() {
+        let (sender, receiver) = mpsc::channel();
+        let steering = SteeringInbox::default();
+        let queue = InputQueue::new(true);
+        assert!(route_plain(
+            "/steer hello",
+            false,
+            true,
+            &queue,
+            &sender,
+            &steering
+        ));
+        assert_eq!(queue.depth(), 1);
+        let pipe = InputQueue::new(false);
+        assert!(route_plain(
+            "/steer", false, false, &pipe, &sender, &steering
+        ));
+        assert_eq!(pipe.depth(), 1);
+        assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(t)) if t == "hello"));
+        assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(t)) if t == "/steer"));
+        let refused = InputQueue::new(true);
+        assert!(route_plain(
+            "/steer", true, true, &refused, &sender, &steering
+        ));
+        assert_eq!(refused.depth(), 0, "a refused bare /steer is not sent");
+    }
+
+    /// T36 (B36): the depth only moves on a send or a take — a leftover steer
+    /// taken as the next prompt never entered the channel and calls nothing.
+    #[test]
+    fn depth_moves_only_on_send_and_take() {
+        let queue = InputQueue::new(true);
+        assert_eq!(queue.push("a"), 1);
+        assert_eq!(queue.push("b"), 2);
+        queue.pop_front();
+        assert_eq!(queue.previews(10), (vec!["b".to_string()], 1));
+        queue.pop_front();
+        queue.pop_front();
+        assert_eq!(queue.depth(), 0, "a take never wraps");
     }
 
     // --- tty control (case 10, writer abstraction) ------------------------------
@@ -1687,5 +2227,463 @@ mod tests {
         ] {
             assert_eq!(steer_text(word.trim()), steer, "{word:?}");
         }
+    }
+
+    // --- chela#1013 input events ----------------------------------------------
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_events() -> (Capture, InputEvents) {
+        let sink = Capture::default();
+        let events = InputEvents::new(StreamEmitter::new(Box::new(sink.clone()), "t"));
+        events.start();
+        (sink, events)
+    }
+
+    /// Lines routed before `process_start` are held, then written in order.
+    #[test]
+    fn input_events_wait_for_start() {
+        let sink = Capture::default();
+        let events = InputEvents::new(StreamEmitter::new(Box::new(sink.clone()), "t"));
+        let (sender, _receiver) = mpsc::channel();
+        assert!(events.send(
+            &sender,
+            events.next_seq(),
+            "a".into(),
+            InputDisposition::Queue
+        ));
+        events.received(events.next_seq(), InputDisposition::Stop);
+        assert!(emitted(&sink).is_empty(), "nothing before process_start");
+        events.start();
+        assert_eq!(
+            emitted(&sink),
+            vec![
+                row("input_received", 1, "queue", 1),
+                row("input_received", 2, "stop", 1)
+            ]
+        );
+    }
+
+    /// `(type, seq, disposition or kind, waiting)` per captured event.
+    fn emitted(sink: &Capture) -> Vec<(String, u64, String, u64)> {
+        String::from_utf8(sink.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let v: serde_json::Value = serde_json::from_str(line).expect("json");
+                let what = v.get("disposition").or_else(|| v.get("kind"));
+                (
+                    v["type"].as_str().unwrap().to_string(),
+                    v["input_seq"].as_u64().unwrap(),
+                    what.and_then(|w| w.as_str()).unwrap().to_string(),
+                    v["waiting"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn route(text: &str, running: bool, ack: bool, kit: &RouteKit) -> bool {
+        let queue = InputQueue::new(true);
+        route_line(
+            text,
+            &kit.sender,
+            &kit.token,
+            &AtomicBool::new(running),
+            &kit.steering,
+            ack,
+            &queue,
+            Some(&kit.events),
+        )
+    }
+
+    struct RouteKit {
+        sender: mpsc::Sender<PlainInput>,
+        token: CancellationToken,
+        steering: SteeringInbox,
+        events: InputEvents,
+    }
+
+    fn kit() -> (RouteKit, Receiver<PlainInput>, Capture) {
+        let (sender, receiver) = mpsc::channel();
+        let (sink, events) = capture_events();
+        let kit = RouteKit {
+            sender,
+            token: CancellationToken::new(),
+            steering: SteeringInbox::default(),
+            events,
+        };
+        (kit, receiver, sink)
+    }
+
+    fn row(kind: &str, seq: u64, what: &str, waiting: u64) -> (String, u64, String, u64) {
+        (kind.to_string(), seq, what.to_string(), waiting)
+    }
+
+    /// G-P1 (BUX-1 §5.2): `/queue` with 12 waiting lists 10 previews and `+2 more`.
+    /// The listing does not depend on the terminal size; one file per size anyway.
+    #[test]
+    fn g_p1_queue_list() {
+        let queue = InputQueue::new(true);
+        for i in 1..=12 {
+            queue.push(&format!("queued line number {i} with some text to preview"));
+        }
+        let lines = queue_list_lines(&queue);
+        assert_eq!(lines.len(), 12, "header, 10 previews, +2 more: {lines:?}");
+        assert!(
+            lines.last().is_some_and(|l| l.contains("+2 more")),
+            "{lines:?}"
+        );
+        for size in ["80x24", "120x40"] {
+            crate::tests::bux_golden::assert_golden(
+                &format!("queue-list.{size}.txt"),
+                &lines.join("\n"),
+            );
+        }
+    }
+
+    /// chela#1078 M2: the change hook fires once per push and once per pop, and never
+    /// while the previews lock is held.
+    #[test]
+    fn queue_change_hook_fires_per_step_outside_the_lock() {
+        let queue = Arc::new(InputQueue::new(true));
+        let fired = Arc::new(AtomicUsize::new(0));
+        let (q, f) = (Arc::clone(&queue), Arc::clone(&fired));
+        queue.set_on_change(Box::new(move || {
+            assert!(q.previews.try_lock().is_ok(), "hook runs outside the lock");
+            f.fetch_add(1, Ordering::SeqCst);
+        }));
+        queue.push("a");
+        queue.push("b");
+        assert_eq!(fired.load(Ordering::SeqCst), 2);
+        queue.pop_front();
+        assert_eq!(fired.load(Ordering::SeqCst), 3);
+    }
+
+    /// chela#1078 M3: the ack reads the depth after the send, so a line the REPL took
+    /// in between is not counted; at 0 no number is shown.
+    #[test]
+    fn queued_ack_reads_the_live_depth() {
+        let queue = InputQueue::new(true);
+        queue.push("first");
+        queue.push("second");
+        assert_eq!(queued_ack(&queue, "second"), "chela: queued (2): second");
+        queue.pop_front();
+        queue.pop_front();
+        assert_eq!(queued_ack(&queue, "second"), "chela: queued: second");
+        assert_eq!(queued_ack(&queue, "  "), "chela: queued");
+    }
+
+    /// chela#1345: the queued ack, STOP and steer notes go through the note hook (the
+    /// renderer prints them above the pinned block); a refused note falls back to stderr.
+    #[test]
+    fn stdin_notes_go_through_the_note_hook() {
+        let token = CancellationToken::new();
+        let running = AtomicBool::new(true);
+        let steering = SteeringInbox::default();
+        let (sender, _receiver) = mpsc::channel();
+        let queue = InputQueue::new(true);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        queue.set_on_note(Box::new(move |note| {
+            log.lock()
+                .expect("log")
+                .push(note.unwrap_or("<left prompt>").to_string());
+            true
+        }));
+        for line in ["second", "/steer go left", "STOP"] {
+            assert!(route_line(
+                line, &sender, &token, &running, &steering, true, &queue, None
+            ));
+        }
+        running.store(false, Ordering::SeqCst);
+        assert!(route_line(
+            "idle", &sender, &token, &running, &steering, true, &queue, None
+        ));
+        let seen = seen.lock().expect("log").clone();
+        assert_eq!(
+            seen.len(),
+            3,
+            "dispatch never marks the prompt left: {seen:?}"
+        );
+        assert_eq!(seen[0], "chela: queued (1): second");
+        assert!(seen[1].starts_with("chela: "), "{seen:?}");
+        assert_eq!(seen[2], "chela: STOP received — cancelling turn");
+    }
+
+    /// chela#1345 r4: only an echoed newline at the idle prompt marks it left — not a
+    /// typed char, not mid-turn (nothing echoed), not a newline the terminal refused.
+    #[test]
+    fn echoed_newline_at_the_idle_prompt_marks_it_left() {
+        struct Refuse;
+        impl Write for Refuse {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let queue = InputQueue::new(true);
+        let marks = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&marks);
+        queue.set_on_note(Box::new(move |note| {
+            seen.fetch_add(usize::from(note.is_none()), Ordering::SeqCst);
+            true
+        }));
+        let (idle, running) = (AtomicBool::new(false), AtomicBool::new(true));
+        let mut tty = Vec::new();
+        echo_idle(&mut tty, b"a", &idle, &queue);
+        assert_eq!(
+            marks.load(Ordering::SeqCst),
+            0,
+            "a char stays on the prompt row"
+        );
+        echo_idle(&mut tty, b"\n", &running, &queue);
+        assert_eq!(
+            (marks.load(Ordering::SeqCst), &tty[..]),
+            (0, &b"a"[..]),
+            "mid-turn"
+        );
+        echo_idle(Refuse, b"\n", &idle, &queue);
+        assert_eq!(
+            marks.load(Ordering::SeqCst),
+            0,
+            "not echoed, cursor did not move"
+        );
+        echo_idle(&mut tty, b"\n", &idle, &queue);
+        assert_eq!((marks.load(Ordering::SeqCst), &tty[..]), (1, &b"a\n"[..]));
+    }
+
+    /// chela#1345 r4 (I1): STOP and Escape cancel BEFORE their note, so a note that
+    /// waits on rendering (busy renderer, stalled terminal) never holds up the cancel.
+    /// The hook blocks until released; the token must already be cancelled by then.
+    #[test]
+    fn cancel_does_not_wait_on_a_blocked_note() {
+        type Stop = fn(&CancellationToken, &AtomicBool, &InputQueue);
+        let stop: Stop = |token, running, queue| {
+            let steering = SteeringInbox::default();
+            let (sender, _receiver) = mpsc::channel();
+            assert!(route_line(
+                "STOP", &sender, token, running, &steering, true, queue, None
+            ));
+        };
+        for (name, cancel) in [("STOP", stop), ("Escape", escape_cancel as Stop)] {
+            let token = CancellationToken::new();
+            let running = Arc::new(AtomicBool::new(true));
+            let queue = Arc::new(InputQueue::new(true));
+            let (entered, in_hook) = mpsc::channel();
+            let (release, wait) = mpsc::channel::<()>();
+            let wait = Mutex::new(wait);
+            queue.set_on_note(Box::new(move |_| {
+                let _ = entered.send(());
+                let _ = wait.lock().expect("wait").recv();
+                true
+            }));
+            let worker = {
+                let (token, running, queue) =
+                    (token.clone(), Arc::clone(&running), Arc::clone(&queue));
+                std::thread::spawn(move || cancel(&token, &running, &queue))
+            };
+            in_hook
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the note hook ran");
+            let cancelled = token.is_cancelled();
+            release.send(()).expect("release");
+            worker.join().expect("worker");
+            assert!(cancelled, "{name}: the cancel waited on the note");
+        }
+    }
+
+    /// BUX-1 §3.1 (chela#1013 × chela#999): a wake turn's line never came through
+    /// the channel, so `note_take(wake = true)` leaves the queue depth and the
+    /// queued line's seq alone; the real line's later take still carries its own seq.
+    #[test]
+    fn wake_take_leaves_queue_depth_and_seq_untouched() {
+        let (kit, receiver, sink) = kit();
+        let queue = InputQueue::new(true);
+        assert!(route_line(
+            "u1",
+            &kit.sender,
+            &kit.token,
+            &AtomicBool::new(true),
+            &kit.steering,
+            false,
+            &queue,
+            Some(&kit.events),
+        ));
+        assert_eq!(queue.depth(), 1);
+        crate::note_take(
+            true,
+            Taken::Line,
+            &queue,
+            Some(&kit.events),
+            InputKind::Turn,
+        );
+        assert_eq!(queue.depth(), 1, "a wake take pops nothing");
+        assert_eq!(emitted(&sink), vec![row("input_received", 1, "queue", 1)]);
+        assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(t)) if t == "u1"));
+        crate::note_take(
+            false,
+            Taken::Line,
+            &queue,
+            Some(&kit.events),
+            InputKind::Turn,
+        );
+        assert_eq!(queue.depth(), 0);
+        assert_eq!(
+            emitted(&sink),
+            vec![
+                row("input_received", 1, "queue", 1),
+                row("input_taken", 1, "turn", 0)
+            ]
+        );
+        // A leftover-steer prompt was never on the channel: no pop, its own seq.
+        let queue = InputQueue::new(true);
+        crate::note_take(false, Taken::Steer(7), &queue, None, InputKind::Turn);
+        assert_eq!(queue.depth(), 0);
+    }
+
+    /// B1/B3/B10: queued lines count up, a STOP is reported without joining
+    /// the queue, and each take counts down in arrival order with its kind.
+    #[test]
+    fn input_events_count_queue_stop_and_takes_in_order() {
+        let (kit, receiver, sink) = kit();
+        for text in ["a", "/compact", ""] {
+            assert!(route(text, true, false, &kit));
+        }
+        assert!(route("STOP", true, false, &kit));
+        for kind in [InputKind::Turn, InputKind::Command, InputKind::Skip] {
+            assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(_))));
+            kit.events.taken(Taken::Line, kind);
+        }
+        assert!(receiver_has_no_lines(&receiver));
+        assert_eq!(
+            emitted(&sink),
+            vec![
+                row("input_received", 1, "queue", 1),
+                row("input_received", 2, "queue", 2),
+                row("input_received", 3, "queue", 3),
+                row("input_received", 4, "stop", 3),
+                row("input_taken", 1, "turn", 2),
+                row("input_taken", 2, "command", 1),
+                row("input_taken", 3, "skip", 0),
+            ]
+        );
+    }
+
+    /// B11/B12: an accepted steer is reported but not queued; a steer with no
+    /// turn is queued as a prompt; a bare `/steer` is refused with a tty and
+    /// queued without one; the leftover steer's seq is the pending take's seq.
+    #[test]
+    fn input_events_steer_dispositions_and_leftover_seq() {
+        let (kit, receiver, sink) = kit();
+        assert!(route("/steer idle", false, false, &kit));
+        assert!(route("/steer", true, true, &kit));
+        assert!(route("/steer", true, false, &kit));
+        kit.steering.open();
+        assert!(route("/steer one", true, false, &kit));
+        assert_eq!(kit.steering.take(), vec!["one".to_string()]);
+        assert!(route("/steer two", true, false, &kit));
+        let (leftover, first) = kit.events.close_inbox(&kit.steering);
+        assert_eq!((leftover.len(), first), (1, 5));
+        assert_eq!(
+            kit.events.close_inbox(&kit.steering).1,
+            0,
+            "steers are per turn"
+        );
+        kit.events.taken(Taken::Steer(5), InputKind::Turn);
+        assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(t)) if t == "idle"));
+        assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(t)) if t == "/steer"));
+        let rows = emitted(&sink);
+        assert_eq!(
+            rows,
+            vec![
+                row("input_received", 1, "steer_as_prompt", 1),
+                row("input_received", 2, "steer_rejected", 1),
+                row("input_received", 3, "queue", 2),
+                row("input_received", 4, "steer", 2),
+                row("input_received", 5, "steer", 2),
+                row("input_taken", 5, "turn", 2),
+            ]
+        );
+        let last: serde_json::Value = serde_json::from_str(
+            String::from_utf8(sink.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(last["source"], "steer");
+    }
+
+    /// Two steers left unapplied are taken under the first one's seq, and a
+    /// steer offered after the close is refused, not recorded.
+    #[test]
+    fn input_events_two_leftover_steers_take_the_first_seq() {
+        let (kit, _receiver, sink) = kit();
+        kit.steering.open();
+        assert!(route("/steer a", true, false, &kit));
+        assert!(route("/steer b", true, false, &kit));
+        assert_eq!(
+            kit.events.close_inbox(&kit.steering),
+            (vec!["a".into(), "b".into()], 1)
+        );
+        assert!(
+            route("/steer late", false, false, &kit),
+            "idle steer is a prompt"
+        );
+        assert_eq!(kit.events.close_inbox(&kit.steering).1, 0);
+        assert_eq!(
+            emitted(&sink)[2],
+            row("input_received", 3, "steer_as_prompt", 1)
+        );
+    }
+
+    /// A failed send (REPL gone) reports nothing and leaves no queued seq.
+    #[test]
+    fn input_events_report_nothing_when_the_repl_is_gone() {
+        let (kit, receiver, sink) = kit();
+        drop(receiver);
+        assert!(!route("hello", true, false, &kit));
+        assert!(emitted(&sink).is_empty());
+        assert!(kit.events.lock().queued.is_empty(), "no queued seq");
+    }
+
+    /// chela#1058 M2: the `input_seq: 0` fallback of a take with no queued seq is
+    /// defensive only: unreachable on the REPL path, so a debug build asserts, and a
+    /// release build still writes one well-formed event.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "input_taken for a line never sent")
+    )]
+    fn take_without_a_queued_seq_fallback_seq0_is_defensive_only() {
+        let (kit, _receiver, sink) = kit();
+        kit.events.taken(Taken::Line, InputKind::Skip);
+        assert_eq!(emitted(&sink), vec![row("input_taken", 0, "skip", 0)]);
+    }
+
+    /// chela#1058 M1: more leftover steers than recorded ones break the close_inbox
+    /// invariant; a debug build says so instead of guessing a seq.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "leftover steers 1 > recorded 0")]
+    fn close_inbox_with_an_unrecorded_steer_asserts() {
+        let (kit, _receiver, _sink) = kit();
+        kit.steering.open();
+        // Offered past `offer_steer`, so nothing recorded its seq.
+        kit.steering.offer("x".into()).expect("open inbox");
+        let _ = kit.events.close_inbox(&kit.steering);
     }
 }

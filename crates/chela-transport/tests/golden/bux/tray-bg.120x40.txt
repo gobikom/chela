@@ -1,0 +1,10 @@
+► Fix parser  ·  executing 3/7  ·  step 0s  ·  1m  0/1
+  · ac1 desc
+⧗ 1 agent (rev 2m) · 1 monitor (watch [REDACTED:K] 1m) · /bg
+Background (2)
+  agent    call_7           rev                                      2m  idle 20s
+  monitor  mon-1            watch [REDACTED:K]                       1m
+► Fix parser  ·  executing 3/7  ·  step 0s  ·  1m  0/1
+  · ac1 desc
+⧗ background state unavailable · /bg
+Background: state unavailable

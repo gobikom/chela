@@ -1,0 +1,8 @@
+├─ bash: command="curl -u bux:[REDACTED:BUX_SECRET] -H ..."
+│  └─ ✓ (2 chars) 0.1s
+├─ bash: command="curl -u bux:[REDACTED:BUX_SECRET] -H ..." [×4, no change]
+
+Calling the API.
+
+
+├─ bash: a collapsed call failed ✗ "curl: (22) 401 for bux:[REDACTED:BUX_SECRET] with"

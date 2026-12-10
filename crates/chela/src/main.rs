@@ -52,6 +52,7 @@ macro_rules! elog {
     }};
 }
 
+mod intent_nudge;
 #[cfg(unix)]
 mod interactive_signals;
 mod lifetime;
@@ -97,7 +98,8 @@ OPTIONS:
                           Conversation state persists across turns. Ends on done, EOF, /exit, or /quit.
                           REPL: /model [--list|<name>] switches models (the only way they change),
                           /retry resumes the last failed task,
-                          /compact [instructions] summarises the conversation now (between turns).
+                          /compact [instructions] summarises the conversation now (between turns),
+                          /bg lists background work; /queue lists queued lines (terminal only).
                           A line that is exactly `STOP` or `/stop` cancels the
                           running turn (same as a first Ctrl-C).
                           `/steer <text>` mid-turn injects <text> into the
@@ -762,6 +764,9 @@ struct CommonOptions {
     /// chela#651 P1b: `--approval-channel` — a human answers on the framed,
     /// authenticated channel. Requires framed input; hardened at startup.
     approval_channel: bool,
+    /// chela#1011 UX5b: append the intent-line nudge to the system prompt. Set only for
+    /// plain-line `--interactive` text sessions (see `intent_nudge`); `false` everywhere else.
+    intent_nudge: bool,
     /// chela#1202: `--approval-parent-tools <csv>` (internal, hidden) — this process is a child of
     /// an attended parent and decides as the parent does, under the parent's frozen approval set
     /// and a gate that always refuses. Never set together with `approval_channel`.
@@ -1816,6 +1821,13 @@ impl Cli {
                 tools: None,
                 system_prompt_file: None,
                 hermetic: None,
+                // chela#1086 M2: a non-UTF-8 or unknown value keeps the nudge on.
+                intent_nudge: intent_nudge::intent_nudge_applies(
+                    true,
+                    input_format.is_some(),
+                    resolved_format == OutputFormat::Text,
+                    std::env::var_os("CHELA_INTENT_NUDGE").as_deref(),
+                ),
                 no_user_instructions,
                 input_format,
                 session_dir,
@@ -3306,6 +3318,13 @@ impl TurnObserver for VerboseObserver {
     }
 }
 
+/// chela#1011 UX6: the turn ended — redraw a pinned block without the hint row.
+fn refresh_status_block(text_renderer: &Option<Arc<Mutex<TextRenderer>>>) {
+    if let Some(renderer) = text_renderer {
+        lock_renderer(renderer).refresh_status_block();
+    }
+}
+
 /// Lock the text renderer, recovering from a poisoned mutex with a one-time
 /// diagnostic. Centralizes the `PoisonError::into_inner` pattern so every
 /// call site gets the same recovery + logging behaviour (chela#276 review R2).
@@ -3461,14 +3480,19 @@ impl TurnObserver for TextObserver {
         self.tool_starts
             .insert(id.to_string(), std::time::Instant::now());
         let shown = redact_tool_input(&self.redactor, &fold_tool_input(&self.redactor, input));
-        lock_renderer(&self.renderer).render_tool_call(&label_safe(&self.redactor, name), &shown);
+        lock_renderer(&self.renderer).render_tool_call(
+            id,
+            &label_safe(&self.redactor, name),
+            &shown,
+        );
     }
     fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
+        // chela#1011 UX2 v2: `tool_starts` is only a timer; the renderer matches the
+        // result to its call by this id (an unknown id, e.g. a skill step, shows in full).
         let elapsed = self
             .tool_starts
             .remove(id)
-            .map(|start| start.elapsed())
-            .unwrap_or_default();
+            .map_or(std::time::Duration::ZERO, |start| start.elapsed());
         // chela#1012: redact the whole output first, so the renderer's 60-char cut never
         // shows a prefix of a secret (B4/B10), and strip controls/bidi (chela#1014). Every
         // size — the success `(N chars)` and the batch aggregate (addendum F) — counts the
@@ -3478,7 +3502,8 @@ impl TurnObserver for TextObserver {
         } else {
             String::new()
         };
-        lock_renderer(&self.renderer).render_tool_result_shown(output, &shown, is_error, elapsed);
+        lock_renderer(&self.renderer)
+            .render_tool_result_shown(id, output, &shown, is_error, elapsed);
     }
     fn on_assistant_text(&mut self, text: &str) {
         lock_renderer(&self.renderer).render_message(&self.redactor.redact_for_display(text));
@@ -4147,6 +4172,8 @@ struct RuntimeBundle {
     usage_ledger: UsageLedger,
     model_for_pricing: String,
     text_renderer: Option<Arc<Mutex<TextRenderer>>>,
+    /// chela#1011 UX4: the tray / `/bg` view, installed next to the pending-tool handle.
+    background_view: chela_transport::text::BackgroundHandle,
     _mcp_runtime_guard: Option<tokio::runtime::Runtime>,
     skill_summaries: Vec<(String, String)>,
     skill_files: std::collections::HashMap<String, std::path::PathBuf>,
@@ -4823,6 +4850,13 @@ fn build_runtime_with_emitter(
     if !is_agent_model {
         system_prompt.push(chela_kernel::PLANNING_GUIDANCE.to_string());
     }
+    // chela#1011 UX5b: the intent-line nudge (plain `--interactive` text sessions only).
+    intent_nudge::apply_intent_nudge(
+        &mut system_prompt,
+        options.intent_nudge,
+        is_agent_model,
+        hermetic,
+    );
 
     // chela#750: the `agent` tool. Never offered to a `--tools` child (a subagent
     // cannot spawn subagents), to agent/ parents, or to --self-test.
@@ -5213,6 +5247,24 @@ fn build_runtime_with_emitter(
         Some(hub) => executor.with_wake(Arc::clone(hub)),
         None => executor,
     };
+    // chela#1011 UX4: running background agents and monitors as plain data for the
+    // tray and `/bg` (chela-transport needs no chela-tools dependency).
+    // `background` is `None` when subagents are disabled: no agents, monitors only.
+    let monitor_snapshot = executor.monitor_snapshot();
+    let agents_view = background.clone();
+    let bg_redactor = secret_redactor.clone();
+    let background_view: chela_transport::text::BackgroundHandle = Arc::new(move || {
+        let now = std::time::Instant::now();
+        let entries = agents_view
+            .as_ref()
+            .map(|b| b.snapshot())
+            .unwrap_or_default()
+            .into_iter();
+        entries
+            .chain(monitor_snapshot.entries())
+            .map(|e| bg_view(e, now, &bg_redactor))
+            .collect()
+    });
     // Add skill tool spec to extra_tools so the provider sends it to the model.
     let mut extra_tools = extra_tools;
     push_wake_tool(&mut extra_tools, &allowed);
@@ -5801,6 +5853,7 @@ fn build_runtime_with_emitter(
         usage_ledger,
         model_for_pricing,
         text_renderer,
+        background_view,
         _mcp_runtime_guard,
         skill_summaries,
         skill_files,
@@ -6177,6 +6230,7 @@ fn one_shot_common(
         session_dir: None,
         detach: false,
         approval_channel: false,
+        intent_nudge: false,
         approval_parent_tools: options.approval_parent_tools,
         proactive: has_lifetime,
         proactive_limits: chela_tools::budget::Limits::default(),
@@ -6274,6 +6328,8 @@ fn run_one_shot_with_lifetime(
         usage_ledger,
         model_for_pricing,
         text_renderer,
+        // chela#1011 UX4: one-shot mode has no `/bg` and no pinned block to tray.
+        background_view: _,
         _mcp_runtime_guard,
         skill_summaries,
         skill_files: _,
@@ -6463,6 +6519,7 @@ fn run_one_shot_with_lifetime(
         skill_count,
         mcp_server_count,
         parent_call_id: parent_call_id(),
+        input_events: false,
     });
     // Task-level lifecycle: once per user prompt. In one-shot mode the task
     // and the process overlap — both pairs are emitted (chela#280).
@@ -7090,6 +7147,15 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#542: cheap one-shot subprocess probe before the REPL — a stale
     // in-memory binary after a deploy is the #542 confusion source.
     warn_on_binary_version_mismatch();
+    // chela#1086: set only for a plain-line text session (it never is for stream-json).
+    let intent_nudge_on = options.intent_nudge;
+    if intent_nudge_on {
+        let env = std::env::var_os("CHELA_INTENT_NUDGE");
+        if let intent_nudge::Nudge::OnUnrecognised(value) = intent_nudge::parse_env(env.as_deref())
+        {
+            elog!("{}", intent_nudge::unrecognised_warning(&value));
+        }
+    }
     let bundle = match build_runtime(options) {
         Ok(b) => b,
         Err(code) => {
@@ -7109,6 +7175,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#518: mutable — /model <name> repoints pricing at the active model.
         mut model_for_pricing,
         text_renderer,
+        background_view,
         _mcp_runtime_guard,
         skill_summaries,
         skill_files,
@@ -7179,6 +7246,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         });
     }
 
+    // chela#1011 UX6: lines waiting; previews and the hint row need a tty on stdin and stderr.
+    let tty_pair = steering_ack && std::io::stdin().is_terminal();
+    let input_queue = Arc::new(plain_input::InputQueue::new(tty_pair));
     // chela#827 PR-C (AC-C3): hand the spinner a
     // live handle onto the kernel's pending-tool slot as plain data, so
     // chela-transport does not need a chela-kernel dependency just to show
@@ -7186,10 +7256,42 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // `render_context_usage` for `last_context_pct`).
     if let Some(ref renderer) = text_renderer {
         lock_renderer(renderer).set_pending_tool_handle(interrupt_token.pending_op_handle());
+        // chela#1011 UX4: same plain-data injection for the background tray and `/bg`.
+        lock_renderer(renderer).set_background_handle(background_view);
+        if tty_pair {
+            let (running, queue) = (Arc::clone(&turn_running), Arc::clone(&input_queue));
+            let hint = move || running.load(Ordering::SeqCst).then(|| queue.depth());
+            lock_renderer(renderer).set_input_hint_handle(Arc::new(hint));
+            // chela#1078 M2: the hint's `⧗ N queued` follows the depth without a re-pin.
+            // The stdin thread never goes through `lock_renderer`'s re-entrance tripwire;
+            // `refresh_shared` bounds its wait, recovers poison, and cannot panic.
+            let weak = Arc::downgrade(renderer);
+            input_queue.set_on_change(Box::new(move || {
+                if let Some(renderer) = weak.upgrade() {
+                    chela_transport::text::refresh_shared(&renderer);
+                }
+            }));
+            // chela#1345: its notes (queued, STOP, steer) print above the pinned block.
+            let (weak, left) = (
+                Arc::downgrade(renderer),
+                lock_renderer(renderer).prompt_left_handle(),
+            );
+            input_queue.set_on_note(Box::new(move |note: Option<&str>| {
+                weak.upgrade()
+                    .is_some_and(|r| chela_transport::text::note_shared(&r, &left, note))
+            }));
+        }
+        // chela#1011 UX1: the spinner's ctx % turns red at the auto-compact point —
+        // keep in step with `should_compact` (chela-context/src/usage.rs:751, above 80.0).
+        const AUTO_COMPACT_PCT: u8 = 80;
+        lock_renderer(renderer).set_compact_threshold(AUTO_COMPACT_PCT);
     }
     if let Some(ref renderer) = text_renderer {
         let mut r = lock_renderer(renderer);
         r.set_interactive(true);
+        // chela#1086 M3: `/status` says whether the nudge reached the system prompt
+        // (`apply_intent_nudge` skips agent/ models).
+        r.set_intent_nudge(intent_nudge_on && !is_agent_model);
         let auth_type = if is_agent_model {
             "subscription"
         } else {
@@ -7215,11 +7317,18 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // exactly one reader in the plain path) — a STOP typed mid-turn is acted
     // on at once instead of waiting for the turn to end, and every other
     // line arrives in input order on this channel.
+    // chela#1013: `input_received` / `input_taken` only on request and only
+    // in stream-json, so every other consumer's stdout is unchanged.
+    let input_events = (output_format == OutputFormat::StreamJson
+        && std::env::var("CHELA_INPUT_EVENTS").as_deref() == Ok("1"))
+    .then(|| Arc::new(plain_input::InputEvents::new(emitter.clone())));
     let (input_rx, wake_sender) = match plain_input::spawn_plain_input_thread(
         interrupt_token.clone(),
         turn_running.clone(),
         Arc::clone(&steering_inbox),
         steering_ack,
+        Arc::clone(&input_queue),
+        input_events.clone(),
     ) {
         Ok(pair) => pair,
         Err(error) => return fail_startup("stdin_thread_spawn_failed", error),
@@ -7281,6 +7390,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let mut line = String::new();
     // chela#839 (B3): a pending steer runs ahead of queued plain lines.
     let mut pending_prompt: Option<String> = None;
+    // chela#1013: the `input_seq` of the first steer in `pending_prompt`.
+    let mut pending_seq: u64 = 0;
     let mut credits_retry_prompt: Option<String> = None;
     let mut final_code = ExitCode::Clean;
     // chela#827 PR-A review (round 3): structured counterpart to the
@@ -7306,7 +7417,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         skill_count: skill_summaries.len(),
         mcp_server_count,
         parent_call_id: None,
+        input_events: input_events.is_some(),
     });
+    if let Some(events) = &input_events {
+        events.start();
+    }
 
     // Render the per-task session summary. Called at every task boundary and every
     // process exit path so the summary is never skipped — a persistent REPL completes
@@ -7411,8 +7526,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         let mut wake_source: Option<String> = None;
         // chela#839 (B3): a pending steer beats the input queue — it runs as
         // the next prompt before any already-queued plain line.
+        let mut taken_from = plain_input::Taken::Line;
         if let Some(text) = pending_prompt.take() {
+            // chela#1011 UX6: never on the channel, so no `input_queue` take.
             line.push_str(&text);
+            taken_from = plain_input::Taken::Steer(pending_seq);
         } else {
             // chela#836: `recv()` replaces the old blocking `stdin.read_line`. A
             // closed channel means the reader thread died without sending —
@@ -7491,6 +7609,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             };
             match received {
                 Ok(plain_input::PlainInput::Line(received)) => {
+                    // The queue take is `note_take`'s, after the wake check.
                     line.push_str(&received);
                 }
                 // Only a --proactive session has a wake sender.
@@ -7531,6 +7650,20 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         } else {
             classify_line(&line)
         };
+        // chela#1013: one `input_taken` per line taken, before anything it runs. A
+        // chela#999 wake turn is not an input line: no queue take, no `input_taken`.
+        note_take(
+            wake_source.is_some(),
+            taken_from,
+            &input_queue,
+            input_events.as_deref(),
+            // `/proactive` is answered when armed, or disarmed with a halt control.
+            input_kind(
+                &action,
+                proactive.is_some() || halt_control.is_some(),
+                unattended.is_some(),
+            ),
+        );
         let prompt = match action {
             LineAction::Skip => continue,
             LineAction::Quit => {
@@ -7703,6 +7836,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 let report = runtime.compact_manual(arg);
                 drop(busy_echo);
                 drop(turn_guard);
+                refresh_status_block(&text_renderer);
                 match report {
                     Ok(report) => report_manual_compact(&report),
                     Err(error) => {
@@ -7757,6 +7891,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             if let Some(ref renderer) = text_renderer {
                 session_spend(&mut lock_renderer(renderer), usage_ledger.process());
                 lock_renderer(renderer).render_status();
+                lock_renderer(renderer).render_prompt_block();
+            }
+            continue;
+        }
+        if trimmed == "/bg" {
+            if let Some(ref renderer) = text_renderer {
+                lock_renderer(renderer).render_bg_list();
                 lock_renderer(renderer).render_prompt_block();
             }
             continue;
@@ -7911,7 +8052,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         // before leaving this iteration, or idle /steer would
                         // be accepted while nothing can deliver it. Leftover
                         // runs as the next prompt (B3), never lost.
-                        let leftover = steering_inbox.close();
+                        let leftover;
+                        (leftover, pending_seq) = close_steering(&steering_inbox, &input_events);
                         if !leftover.is_empty() {
                             if steering_ack {
                                 elog!(
@@ -8046,10 +8188,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 emitter.emit_lossy(&event);
             }
         }
+        refresh_status_block(&text_renderer);
         // chela#839: refuse further offers atomically. On Interrupted the
         // leftover is dropped with an always-on warning (B4); anything else
         // runs as the next prompt ahead of queued lines (B3) — never lost.
-        let leftover = steering_inbox.close();
+        let leftover;
+        (leftover, pending_seq) = close_steering(&steering_inbox, &input_events);
         if !leftover.is_empty() {
             if matches!(&outcome, Ok(summary) if summary.ended == TurnEnd::Interrupted) {
                 elog!(
@@ -8058,8 +8202,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 );
             } else {
                 if steering_ack {
-                    elog!(
-                        "chela: steering arrived after the last step; running it as the next prompt"
+                    note_above_block(
+                        text_renderer.as_deref(),
+                        "chela: steering arrived after the last step; running it as the next prompt",
                     );
                 }
                 pending_prompt = Some(leftover.join("\n\n"));
@@ -8072,7 +8217,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // chela#758: this turn's own spend — summary.usage is session-cumulative.
                 let (turn_usage, cost) = usage_ledger.end_turn();
                 let stop_reason = stop_reason_for(&summary);
-                log_cache_hit_rate(&summary.usage, &model_for_pricing);
+                if let Some(line) = cache_hit_line(&summary.usage, &model_for_pricing) {
+                    note_above_block(text_renderer.as_deref(), &line);
+                }
                 if let Some(ref renderer) = text_renderer {
                     lock_renderer(renderer).render_turn_end(
                         stop_reason,
@@ -8546,6 +8693,77 @@ fn report_manual_compact(report: &chela_kernel::conversation::ManualCompactRepor
     }
     if report.exhausted {
         eprintln!("[chela] /compact: still over target after compaction");
+    }
+}
+
+/// chela#839/#1013: closes the steering inbox after a turn; with input events
+/// on, under their lock (with the first leftover steer's `input_seq`).
+fn close_steering(
+    inbox: &chela_kernel::steering::SteeringInbox,
+    events: &Option<Arc<plain_input::InputEvents>>,
+) -> (Vec<String>, u64) {
+    match events {
+        Some(events) => events.close_inbox(inbox),
+        None => (inbox.close(), 0),
+    }
+}
+
+/// chela#1013 × chela#999 (BUX-1): the REPL took a line. A wake turn's line was
+/// synthesized from the hub, never sent on the channel, so it neither takes a
+/// queued line's depth nor its `input_seq`, and emits no `input_taken` (it is
+/// identified by `task_start.wake_source`). A leftover-steer prompt was never on
+/// the channel either (chela#1011 UX6), so only `Taken::Line` pops the queue.
+fn note_take(
+    wake: bool,
+    taken_from: plain_input::Taken,
+    queue: &plain_input::InputQueue,
+    events: Option<&plain_input::InputEvents>,
+    kind: chela_transport::InputKind,
+) {
+    if wake {
+        return;
+    }
+    if matches!(taken_from, plain_input::Taken::Line) {
+        queue.pop_front();
+    }
+    if let Some(events) = events {
+        events.taken(taken_from, kind);
+    }
+}
+
+/// chela#1013: the `input_taken.kind` of a classified line. A `Send` that the
+/// REPL answers itself (`/status`, `/bg`, `/skills`, `/`, `/skills <prefix>`,
+/// `/proactive …` when proactive, `/proposals …` when unattended) is a command;
+/// `/retry` and `/goal` are commands even when they start a task. Mirrors the
+/// single-line command dispatch after `classify_line` in `run_interactive`:
+/// change both together.
+fn input_kind(
+    action: &LineAction,
+    proactive: bool,
+    unattended: bool,
+) -> chela_transport::InputKind {
+    use chela_transport::InputKind;
+    match action {
+        LineAction::Skip => InputKind::Skip,
+        LineAction::Quit => InputKind::Quit,
+        LineAction::Retry | LineAction::Model(_) | LineAction::Compact(_) | LineAction::Goal(_) => {
+            InputKind::Command
+        }
+        LineAction::Send(s) => {
+            let t = s.trim();
+            let skills_prefix = t
+                .strip_prefix("/skills ")
+                .is_some_and(|p| !t.contains('\n') && !p.trim().is_empty());
+            if matches!(t, "/status" | "/bg" | "/skills" | "/")
+                || skills_prefix
+                || (proactive && proactive_arg(t).is_some())
+                || (unattended && proposals::proposals_arg(t).is_some())
+            {
+                InputKind::Command
+            } else {
+                InputKind::Turn
+            }
+        }
     }
 }
 
@@ -9255,18 +9473,34 @@ fn task_cost_label(cost: Option<f64>, usage: Option<&UsageTotals>) -> String {
 /// Figures are TASK-CUMULATIVE (the usage tracker folds turns and
 /// compaction side-calls), not per-turn deltas.
 fn log_cache_hit_rate(usage: &chela_context::TokenUsage, model: &str) {
+    if let Some(line) = cache_hit_line(usage, model) {
+        eprintln!("{line}");
+    }
+}
+
+/// The `[cache]` line, `None` when the turn billed no input.
+fn cache_hit_line(usage: &chela_context::TokenUsage, model: &str) -> Option<String> {
     let total_input =
         usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens;
     if total_input == 0 {
-        return;
+        return None;
     }
     let uncached = usage.input_tokens;
     let creation = usage.cache_creation_input_tokens;
     let read = usage.cache_read_input_tokens;
-    eprintln!(
+    Some(format!(
         "[cache] model={model} task-cumulative uncached={uncached} creation={creation} read={read} total={total_input} hit_rate={}%",
         cache_hit_pct(usage),
-    );
+    ))
+}
+
+/// chela#1345: a REPL stderr note printed above the pinned status block (raw below
+/// it, the next re-pin would leave a stale header and erase the note).
+fn note_above_block(renderer: Option<&Mutex<TextRenderer>>, note: &str) {
+    match renderer {
+        Some(renderer) => lock_renderer(renderer).write_note(note),
+        None => elog!("{note}"),
+    }
 }
 
 pub(crate) fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static str {
@@ -9707,6 +9941,32 @@ fn build_emitter(format: OutputFormat) -> EmitterConfig {
         emitter,
         agent_id,
         log_prompts,
+    }
+}
+
+/// chela#1011 UX4: one running agent or monitor as the tray and `/bg` show it.
+/// chela#1053 M1 / BUX-1 S2: every label, agent registry names included, is normalised
+/// THEN credential-scrubbed here, by the monitor path's own function, so a secret split
+/// by a zero-width character is joined before the scrub looks (monitor labels were
+/// already redacted by their own redactor; a second pass is a no-op on them).
+/// BUX-2 r1 (C2): an agent's id is the provider's `call_id`, so its display copy goes
+/// through the same path with the session's known secrets as well.
+fn bg_view(
+    e: chela_tools::subagent::BgEntry,
+    now: std::time::Instant,
+    secrets: &chela_context::redactor::SecretRedactor,
+) -> chela_transport::text::BgView {
+    use chela_transport::text::{BgView, BgViewKind};
+    let since = |t: std::time::Instant| now.saturating_duration_since(t);
+    BgView {
+        kind: match e.kind {
+            chela_tools::subagent::BgKind::Agent => BgViewKind::Agent,
+            chela_tools::subagent::BgKind::Monitor => BgViewKind::Monitor,
+        },
+        age: since(e.started),
+        idle: (e.last_activity != e.started).then(|| since(e.last_activity)),
+        id: chela_tools::monitor::display_label(&e.id, Some(secrets)),
+        label: chela_tools::monitor::display_label(&e.label, None),
     }
 }
 
@@ -11741,6 +12001,66 @@ mod tests {
         assert_eq!(events[0]["message"], "dropped delta");
     }
 
+    /// chela#1011 UX5b (B3/B5): only plain-line `--interactive` with text output gets the
+    /// nudge. The env is read, never set (parallel tests), so B3 compares against the pure fn.
+    #[test]
+    fn intent_nudge_is_set_only_for_plain_interactive_text() {
+        let env = std::env::var_os("CHELA_INTENT_NUDGE");
+        let nudge = |argv: &[&str]| match Cli::parse(&args(argv)) {
+            Ok(Cli::Interactive(options)) => options.intent_nudge,
+            other => panic!("expected Interactive for {argv:?}, got {other:?}"),
+        };
+        let on = crate::intent_nudge::parse_env(env.as_deref()) != crate::intent_nudge::Nudge::Off;
+        assert_eq!(
+            nudge(&["--interactive", "--output-format", "text"]),
+            on,
+            "B3"
+        );
+        let stream = ["--interactive", "--output-format", "stream-json"];
+        assert!(!nudge(&stream), "B5 explicit stream-json");
+        // chela#1086 M1: the bare `--interactive` default follows the test host's TTY, so
+        // B5's default case is pinned on the pure resolver instead.
+        assert!(
+            !crate::intent_nudge::intent_nudge_applies(true, false, false, None),
+            "B5 stream-json default"
+        );
+        let framed = [
+            "--interactive",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "text",
+        ];
+        assert!(!nudge(&framed), "B4 framed");
+    }
+
+    /// chela#1011 UX5b (B6/B7): `-p` runs (incl. `--result`, `--tools`, `--system-prompt-file`)
+    /// parse as one-shot, whose `CommonOptions` are built with `intent_nudge: false`; the
+    /// child-only flags are refused on `--interactive`.
+    #[test]
+    fn intent_nudge_never_reaches_one_shot_or_children() {
+        for argv in [
+            &["-p", "x", "--output-format", "text"][..],
+            &["-p", "x", "--output-format", "stream-json"][..],
+            &["-p", "x", "--output-format", "text", "--result", "r.json"][..],
+            &["-p", "x", "--tools", "bash"][..],
+            &["-p", "x", "--system-prompt-file", "s.md"][..],
+        ] {
+            let parsed = Cli::parse(&args(argv));
+            assert!(
+                matches!(parsed, Ok(Cli::OneShot(_))),
+                "{argv:?}: {parsed:?}"
+            );
+        }
+        for flag in [
+            &["--tools", "bash"][..],
+            &["--system-prompt-file", "s.md"][..],
+        ] {
+            let argv = [&["--interactive", "--output-format", "text"][..], flag].concat();
+            assert!(Cli::parse(&args(&argv)).is_err(), "{argv:?}");
+        }
+    }
+
     /// chela#1042/#1043: a `StreamObserver` over a recording emitter whose redactor knows
     /// `known` as `(name, value)` secrets; `log` swaps in the event-log file emitter (its stdout is the real one).
     fn redacting_stream_observer(
@@ -12490,6 +12810,159 @@ mod tests {
         guard.recorded_lines().join("\n")
     }
 
+    /// BUX-1 §5.1: byte-exact golden files under `tests/golden/bux/`, rows right-trimmed;
+    /// `CHELA_UPDATE_GOLDEN=1` rewrites them. Shared with `plain_input`'s tests.
+    pub(crate) mod bux_golden {
+        pub(crate) fn assert_golden(name: &str, actual: &str) {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/golden/bux")
+                .join(name);
+            let mut rows: Vec<&str> = actual.lines().map(str::trim_end).collect();
+            rows.push("");
+            let actual = rows.join("\n");
+            if std::env::var_os("CHELA_UPDATE_GOLDEN").is_some_and(|v| v == "1") {
+                std::fs::create_dir_all(path.parent().expect("dir")).expect("golden dir");
+                std::fs::write(&path, &actual).expect("write golden");
+                return;
+            }
+            let expected = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                panic!(
+                    "golden {}: {e} (CHELA_UPDATE_GOLDEN=1 writes it)",
+                    path.display()
+                )
+            });
+            if expected != actual {
+                let (e, a): (Vec<&str>, Vec<&str>) =
+                    (expected.lines().collect(), actual.lines().collect());
+                let at = (0..e.len().max(a.len()))
+                    .find(|&i| e.get(i) != a.get(i))
+                    .unwrap_or(0);
+                panic!(
+                    "golden {name} differs at line {}:\n  expected: {:?}\n  actual:   {:?}\n(CHELA_UPDATE_GOLDEN=1 rewrites it)",
+                    at + 1,
+                    e.get(at),
+                    a.get(at)
+                );
+            }
+        }
+    }
+
+    /// BUX-1 S2 / chela#1053 M1: an agent label whose `ghp_` token is split by U+200B
+    /// inside its prefix is normalised THEN scrubbed, so neither the tray nor `/bg`
+    /// shows the joined token.
+    #[test]
+    fn agent_label_is_normalised_before_it_is_scrubbed() {
+        use chela_transport::text::{bg_list_lines, tray_line};
+        let tail = "Q".repeat(36);
+        let now = std::time::Instant::now();
+        for split in [
+            "g\u{200B}hp_",
+            "gh\u{200B}p_",
+            "ghp\u{200B}_",
+            "gh\u{200D}p_",
+        ] {
+            let entry = chela_tools::subagent::BgEntry {
+                id: "call_7".to_string(),
+                kind: chela_tools::subagent::BgKind::Agent,
+                label: format!("rev {split}{tail}"),
+                started: now,
+                last_activity: now,
+            };
+            let none = chela_context::redactor::SecretRedactor::new(&Default::default());
+            let view = super::bg_view(entry, now, &none);
+            let tray = tray_line(std::slice::from_ref(&view), 200).expect("tray");
+            let list = bg_list_lines(std::slice::from_ref(&view), 200).join("\n");
+            for shown in [&view.label, &tray, &list] {
+                assert!(
+                    !shown.contains("ghp_") && !shown.contains(&tail),
+                    "{split:?}: {shown}"
+                );
+            }
+            assert!(
+                view.label.contains("[REDACTED:github-token]"),
+                "{}",
+                view.label
+            );
+        }
+    }
+
+    /// BUX-2 r1 (C2): an agent id is the provider's `call_id`; a registered secret or a
+    /// token-shaped value used as one never reaches the tray or `/bg`.
+    #[test]
+    fn agent_id_is_redacted_in_the_tray_and_bg() {
+        use chela_transport::text::{bg_list_lines, tray_line};
+        let secret = "sekritvalue123456";
+        let token = format!("ghp_{}", "Q".repeat(36));
+        let secrets: std::collections::HashMap<String, String> =
+            [("BUX_SECRET".to_string(), secret.to_string())].into();
+        let redactor = chela_context::redactor::SecretRedactor::new(&secrets);
+        let now = std::time::Instant::now();
+        for id in [secret.to_string(), format!("call_{secret}"), token.clone()] {
+            let entry = chela_tools::subagent::BgEntry {
+                id: id.clone(),
+                kind: chela_tools::subagent::BgKind::Agent,
+                label: "reviewer".to_string(),
+                started: now,
+                last_activity: now,
+            };
+            let view = super::bg_view(entry, now, &redactor);
+            for cols in [80, 120, 200] {
+                let tray = tray_line(std::slice::from_ref(&view), cols).unwrap_or_default();
+                let list = bg_list_lines(std::slice::from_ref(&view), cols).join("\n");
+                for shown in [&view.id, &tray, &list] {
+                    for raw in [secret, "sekrit", &token, "ghp_"] {
+                        assert!(!shown.contains(raw), "{id:?} at {cols}: {shown}");
+                    }
+                }
+            }
+            assert!(view.id.contains("[REDACTED:"), "{}", view.id);
+        }
+    }
+
+    /// G-T3 (BUX-1 S1, B51 chela#1075): a bash command holding a known secret and a
+    /// `ghp_` token goes through `TextObserver::on_tool_call` (fold + redact +
+    /// `label_safe`) into a collapsing run; the late error's reason holds the secret too.
+    /// No secret reaches the call line, the `+N more calls` row or the late-error line.
+    #[test]
+    fn g_t3_redacted_tool_lines() {
+        let secret = "sekritvalue123456";
+        let token = format!("ghp_{}", "Q".repeat(36));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let renderer = std::sync::Arc::new(std::sync::Mutex::new(
+                chela_transport::text::TextRenderer::new(),
+            ));
+            renderer.lock().unwrap().pin_display_for_tests(w);
+            renderer.lock().unwrap().record_lines();
+            renderer.lock().unwrap().render_turn_start(1);
+            let secrets: std::collections::HashMap<String, String> =
+                [("BUX_SECRET".to_string(), secret.to_string())].into();
+            let mut obs = super::TextObserver {
+                renderer: renderer.clone(),
+                tool_starts: std::collections::HashMap::new(),
+                redactor: chela_context::redactor::SecretRedactor::new(&secrets),
+            };
+            let input = format!(
+                r#"{{"command":"curl -u bux:{secret} -H 'Authorization: token {token}' https://x"}}"#
+            );
+            for id in ["c1", "c2", "c3", "c4"] {
+                chela_kernel::TurnObserver::on_tool_call(&mut obs, id, "bash", &input);
+            }
+            // The timer is re-stamped right before the result, so it reads 0.1s.
+            let started = std::time::Instant::now() - std::time::Duration::from_millis(110);
+            obs.tool_starts.insert("c1".to_string(), started);
+            chela_kernel::TurnObserver::on_tool_result(&mut obs, "c1", "ok", false);
+            chela_kernel::TurnObserver::on_assistant_text(&mut obs, "Calling the API.");
+            let error = format!("curl: (22) 401 for bux:{secret} with {token}\nmore");
+            chela_kernel::TurnObserver::on_tool_result(&mut obs, "c4", &error, true);
+            let text = renderer.lock().unwrap().recorded_lines().join("\n");
+            assert!(!text.contains(secret) && !text.contains("sekrit"), "{text}");
+            assert!(!text.contains("ghp_"), "{text}");
+            assert!(text.contains("[REDACTED"), "{text}");
+            assert!(text.contains("a collapsed call failed"), "{text}");
+            bux_golden::assert_golden(&format!("redacted-tool-lines.{w}x{h}.txt"), &text);
+        }
+    }
+
     fn empty_redactor() -> chela_context::redactor::SecretRedactor {
         chela_context::redactor::SecretRedactor::new(&Default::default())
     }
@@ -12919,6 +13392,21 @@ mod tests {
         assert_eq!(prod.matches("p.stop_state()").count(), 1);
         assert_eq!(prod.matches("proactive::stop_state(").count(), 0);
         assert_eq!(prod.matches("proactive::Setup::control").count(), 1);
+    }
+
+    /// chela#1078 M4: the hint row is redrawn after `/compact` and at every turn end
+    /// (exactly those two sites), the queue hook is installed once, and the REPL help
+    /// names `/bg` and `/queue`.
+    #[test]
+    fn status_block_refresh_wiring_and_help() {
+        const SRC: &str = include_str!("main.rs");
+        let prod = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        assert_eq!(
+            prod.matches("refresh_status_block(&text_renderer)").count(),
+            2
+        );
+        assert_eq!(prod.matches("input_queue.set_on_change(").count(), 1);
+        assert!(super::USAGE.contains("/bg lists background work; /queue lists queued lines"));
     }
 
     /// chela#366: all four production call sites must create the heartbeat
@@ -14530,6 +15018,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                intent_nudge: false,
                 approval_parent_tools: None,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
@@ -14575,6 +15064,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                intent_nudge: false,
                 approval_parent_tools: None,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
@@ -14633,6 +15123,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                intent_nudge: false,
                 approval_parent_tools: None,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
@@ -14853,6 +15344,43 @@ truncated-stream gap"
         assert!(!super::is_retryable_outcome(TaskOutcome::PolicyDenied));
     }
 
+    /// chela#1013 (B10): every classified line maps to one `input_taken.kind`.
+    #[test]
+    fn input_kind_names_turns_commands_skips_and_quits() {
+        use chela_transport::InputKind;
+        let kind = |line: &str| super::input_kind(&classify_line(line), false, false);
+        assert_eq!(kind("  "), InputKind::Skip);
+        assert_eq!(kind("/exit"), InputKind::Quit);
+        for command in [
+            "/retry",
+            "/model",
+            "/model x",
+            "/compact",
+            "/status",
+            "/bg",
+            "/skills",
+            "/",
+            "/skills re",
+        ] {
+            assert_eq!(kind(command), InputKind::Command, "{command}");
+        }
+        for turn in ["hello", "/skills x\ny", "/status please", "/review"] {
+            assert_eq!(kind(turn), InputKind::Turn, "{turn}");
+        }
+        // BUX-1: `/goal` is always a command; `/proactive` and `/proposals` only in the
+        // session that answers them (otherwise they reach the model as a turn).
+        assert_eq!(kind("/goal x"), InputKind::Command);
+        assert_eq!(kind("/goal"), InputKind::Command);
+        let with = |line: &str, proactive, unattended| {
+            super::input_kind(&classify_line(line), proactive, unattended)
+        };
+        assert_eq!(with("/proactive status", true, false), InputKind::Command);
+        assert_eq!(with("/proactive status", false, false), InputKind::Turn);
+        assert_eq!(with("/proposals list", false, true), InputKind::Command);
+        assert_eq!(with("/proposals list", false, false), InputKind::Turn);
+        assert_eq!(with("/proposals list", true, false), InputKind::Turn);
+    }
+
     /// chela#999 PR-4 (G16, AC7): `goal_status` is offered with `wake_after`, only when
     /// --proactive allowed them.
     #[test]
@@ -15021,6 +15549,17 @@ truncated-stream gap"
         assert_eq!(
             classify_line("  say hi  \n"),
             LineAction::Send("say hi".to_string())
+        );
+    }
+
+    /// chela#1011 UX4 T25: `/bg` alone is a single line the REPL branch handles; a paste
+    /// whose first line is `/bg` goes to the model whole.
+    #[test]
+    fn classify_line_bg_alone_and_in_a_paste() {
+        assert_eq!(classify_line("/bg\n"), LineAction::Send("/bg".to_string()));
+        assert_eq!(
+            classify_line("/bg\nwhat is still running?"),
+            LineAction::Send("/bg\nwhat is still running?".to_string())
         );
     }
 
@@ -16464,6 +17003,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                intent_nudge: false,
                 approval_parent_tools: None,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
@@ -17496,24 +18036,28 @@ truncated-stream gap"
             let kb_line = |lines: Vec<String>| {
                 lines
                     .into_iter()
-                    .find(|l| l.contains("KB total"))
+                    .find(|l| l.contains("more call"))
                     .expect("batch summary line")
             };
             let (renderer, mut observer) = recording_observer_with(&[]);
             for i in 0..5 {
                 let id = format!("t{i}");
-                observer.on_tool_call(&id, "bash", r#"{"command":"x"}"#);
+                observer.on_tool_call(&id, "bash", &format!(r#"{{"command":"cat f{i}.rs"}}"#));
                 observer.on_tool_result(&id, &output, true);
             }
-            observer.on_tool_call("t9", "read_file", r#"{"path":"x"}"#);
+            renderer
+                .lock()
+                .unwrap()
+                .render_turn_end("done", None, None, false, 5);
             let got = kb_line(renderer.lock().unwrap().recorded_lines().to_vec());
             let mut base = TextRenderer::new();
             base.record_lines();
-            for _ in 0..5 {
-                base.render_tool_call("bash", r#"{"command":"x"}"#);
-                base.render_tool_result(&output, true, std::time::Duration::ZERO);
+            for i in 0..5 {
+                let id = format!("t{i}");
+                base.render_tool_call(&id, "bash", &format!(r#"{{"command":"cat f{i}.rs"}}"#));
+                base.render_tool_result(&id, &output, true, std::time::Duration::ZERO);
             }
-            base.render_tool_call("read_file", r#"{"path":"x"}"#);
+            base.render_turn_end("done", None, None, false, 5);
             let want = kb_line(base.recorded_lines().to_vec());
             let size = |l: &str| l[l.find('(').unwrap()..l.find("KB").unwrap()].to_string();
             assert_eq!(size(&got), size(&want), "{got} vs {want}");

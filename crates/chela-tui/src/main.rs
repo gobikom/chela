@@ -9,6 +9,7 @@ mod approval;
 mod events;
 mod input;
 mod plain;
+mod queue;
 mod scrub;
 mod thai;
 mod thai_words;
@@ -18,7 +19,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
@@ -43,7 +44,18 @@ usage: chela-tui [OPTIONS] [-- <chela args>]
   --sara-am on|off     display-only U+0E33 -> U+0E4D U+0E32 (default on; Terminal.app fix)
 env:
   CHELA_BIN            chela binary (default: chela on PATH)
-  CHELA_TUI_SARA_AM    on|off, same as --sara-am (the flag wins)";
+  CHELA_TUI_SARA_AM    on|off, same as --sara-am (the flag wins)
+  (the child gets CHELA_INPUT_EVENTS=1: queue events; an older chela ignores it)
+keys:
+  enter                send (while chela works, the line waits in the queue strip)
+  shift/alt+enter, ctrl+j  newline (alt+enter steers a one-line draft while chela works)
+  esc                  cancel the running turn (sends STOP; the queue is kept)
+  ctrl+c               cancel while chela works; again within 2 s, or when idle, quit";
+/// A second ctrl+c within this window quits (chela's `DOUBLE_SIGNAL_WINDOW`).
+const CTRL_C_WINDOW: Duration = Duration::from_secs(2);
+/// BUX-2 r1 (#1013 startup race): how long a submit waits for `process_start` to say
+/// whether chela reports input. A child that never sends it is treated as an older chela.
+const START_WAIT: Duration = Duration::from_secs(5);
 /// Rows the approval card gives the action being approved. Each row shows ONE line of
 /// the action (#651 T2, re-route of #820): two source lines never share a row, so an
 /// embedded newline needs no in-line marker to stay visible. An action with more lines
@@ -285,6 +297,9 @@ fn spawn_source(mode: &Mode, tx: Sender<Msg>) -> std::io::Result<Option<Spawned>
             let mut child = Command::new(&bin)
                 .args(["--interactive", "--output-format", "stream-json"])
                 .args(extra)
+                // chela#1013: ask for `input_received`/`input_taken`; an older chela
+                // ignores it and the TUI keeps echoing at submit.
+                .env("CHELA_INPUT_EVENTS", "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::from(log_file))
@@ -359,12 +374,24 @@ struct App {
     /// The card `last_notice` belongs to (#979): a new card clears it even when the
     /// card before never fitted, and so was never armed.
     notice_card: Option<ApprovalKey>,
+    /// chela#1013: lines sent and waiting, as chela reports them (`input_events` only).
+    queue: queue::InputQueue,
+    /// The ctrl+c that cancelled the running turn; a second one within
+    /// `CTRL_C_WINDOW` quits.
+    last_ctrl_c: Option<Instant>,
     /// chela#1307: a paste landed in the approval edit and no Enter has confirmed it
     /// yet. An agent injection pastes and then sends Enter; that Enter must not submit.
     paste_unconfirmed: bool,
     /// chela#1307 (review round 3): when the last paste arrived, ignored or not. An
     /// edit-mode Enter within `PASTE_SETTLE` of it is refused.
     last_paste: Option<Instant>,
+    /// BUX-2 r1: since when a live session waits for `process_start` (`None`: it came,
+    /// or `START_WAIT` passed). Until then a sent line is kept in the queue pairing and
+    /// its old-chela rows wait in `deferred`; the answer decides which one is used.
+    awaiting_start: Option<Instant>,
+    deferred: Vec<events::Logical>,
+    /// Lines echoed the old way before any `process_start` (after `START_WAIT`).
+    echoed_early: usize,
 }
 
 fn main() {
@@ -395,7 +422,8 @@ fn main() {
     events::set_no_color(std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()));
     events::set_ascii(locale_is_not_utf8());
     if let Err(e) = run(mode) {
-        eprintln!("chela-tui: {e}");
+        // #1076: a panic message or a child's error text is escaped like E8.
+        eprintln!("chela-tui: {}", stderr_safe(&e.to_string()));
         std::process::exit(1);
     }
 }
@@ -430,16 +458,23 @@ fn run(mode: Mode) -> std::io::Result<()> {
         refusal: None,
         last_notice: None,
         notice_card: None,
+        queue: queue::InputQueue::default(),
+        last_ctrl_c: None,
         paste_unconfirmed: false,
         last_paste: None,
+        awaiting_start: matches!(mode, Mode::Live(_)).then(Instant::now),
+        deferred: Vec::new(),
+        echoed_early: 0,
     };
-    let result = event_loop(
-        &mut terminal,
-        &mut app,
-        &rx,
-        child.as_mut().map(|(_, stdin, _)| stdin),
-    );
+    let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
+    let result = guarded(|| event_loop(&mut terminal, &mut app, &rx, stdin));
     drop(guard); // terminal restored before anything is printed below
+    if result.is_err() {
+        let mut err = std::io::stderr().lock();
+        for line in error_exit_rows(&mut app, &rx) {
+            let _ = writeln!(err, "{line}"); // E8 must not fail or panic
+        }
+    }
     let mut died = None;
     if let Some((mut c, stdin, log)) = child {
         drop(stdin);
@@ -460,10 +495,44 @@ fn run(mode: Mode) -> std::io::Result<()> {
             let _ = std::fs::remove_file(&log);
         }
     }
-    result?;
-    match died {
-        Some(msg) => Err(std::io::Error::other(msg)),
-        None => Ok(()),
+    exit_error(result, died)
+}
+
+/// #1076 M1: the TUI's error and chela's death are both reported; neither hides the other.
+fn exit_error(result: std::io::Result<()>, died: Option<String>) -> std::io::Result<()> {
+    match (result, died) {
+        (Err(e), Some(d)) => Err(std::io::Error::other(format!("{e}; {d}"))),
+        (Err(e), None) => Err(e),
+        (Ok(()), Some(d)) => Err(std::io::Error::other(d)),
+        (Ok(()), None) => Ok(()),
+    }
+}
+
+fn apply_msg(app: &mut App, msg: Msg, width: u16) {
+    match msg {
+        Msg::Line(l) => on_line(app, &l, width),
+        Msg::Note(n) => app.pending.push(vec![Span::styled(n, events::dim())]),
+        Msg::Closed(n) => on_closed(app, n),
+    }
+}
+
+/// chela#1071 (QUEUE-EXIT E9): apply pending messages, at most `cap` (`None`: every one,
+/// for the exit paths). A live reader gone without its `Closed` (it panicked) closes the
+/// session once; a replay ends by disconnecting, which is normal.
+fn drain(app: &mut App, rx: &Receiver<Msg>, width: u16, cap: Option<usize>) {
+    let mut applied = 0;
+    while cap.is_none_or(|cap| applied < cap) {
+        match rx.try_recv() {
+            Ok(msg) => apply_msg(app, msg, width),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                if app.live_mode && !app.closed {
+                    on_closed(app, "chela output reader stopped".into());
+                }
+                return;
+            }
+        }
+        applied += 1;
     }
 }
 
@@ -476,28 +545,7 @@ fn event_loop(
     let mut last_tick = Instant::now();
     while !app.quit {
         let width = terminal.size()?.width;
-        for msg in rx.try_iter().take(500) {
-            match msg {
-                Msg::Line(l) => {
-                    let lines = events::apply(&l, &mut app.live, width);
-                    app.pending.extend(lines);
-                    if app.live.pending_edit_interrupted {
-                        app.live.pending_edit_interrupted = false;
-                        app.input.take();
-                        if let Some(draft) = app.live.interrupted_draft.take() {
-                            app.input.insert(&draft);
-                        }
-                    }
-                }
-                Msg::Note(n) => app.pending.push(vec![Span::styled(n, events::dim())]),
-                Msg::Closed(n) => {
-                    app.closed = true;
-                    app.live.busy = false;
-                    app.live.tool = None;
-                    app.pending.push(vec![Span::styled(n, events::dim())]);
-                }
-            }
-        }
+        drain(app, rx, width, Some(500));
         flush(terminal, app)?;
         if last_tick.elapsed() >= Duration::from_millis(100) {
             app.tick += 1;
@@ -505,19 +553,169 @@ fn event_loop(
             if let Some(card) = events::check_stuck(&mut app.live) {
                 app.pending.push(card);
             }
+            check_start_wait(app, Instant::now());
         }
         terminal.draw(|f| draw(f, app))?;
         if event::poll(Duration::from_millis(15))? {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => {
-                    on_key(k, app, stdin.as_deref_mut())?
+                    on_key(k, app, stdin.as_deref_mut().map(|w| w as &mut dyn Write))?
                 }
                 Event::Paste(p) => on_paste(app, &p),
                 _ => {}
             }
         }
     }
+    let width = terminal.size()?.width;
+    exit_drain(app, rx, width);
     flush(terminal, app)
+}
+
+/// The only way the TUI quits (QUEUE-EXIT E3). The queue is closed by `exit_drain`, after
+/// chela's unread lines, so a line chela already took is never listed as not run.
+fn quit(app: &mut App) {
+    app.quit = true;
+}
+
+/// chela#1071 E9 then E3: nothing chela wrote before the quit is dropped, and only the
+/// lines still queued after it are listed as not run (BUX-2 review r1).
+fn exit_drain(app: &mut App, rx: &Receiver<Msg>, width: u16) {
+    drain(app, rx, width, None);
+    let rows = app.queue.closed("quit", false);
+    app.pending.extend(rows);
+}
+
+/// A panic in the event loop becomes `Err`, so E8 still runs. `AssertUnwindSafe` is sound:
+/// after a panic `app` is only read by `leftover` (owned strings) and dropped.
+fn guarded(f: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+        let msg = p.downcast_ref::<&str>().map(|s| s.to_string());
+        let msg = msg.or_else(|| p.downcast_ref::<String>().cloned());
+        Err(std::io::Error::other(format!(
+            "tui panic: {}",
+            msg.unwrap_or_default()
+        )))
+    })
+}
+
+/// E8 text for a restored terminal: the transcript's escaping, then no control char at all.
+fn stderr_safe(line: &str) -> String {
+    let painted = thai_words::paint_safe(line);
+    let esc = |c: char| format!("⟨U+{:04X}⟩", c as u32);
+    painted
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                esc(c)
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// E8 + E9: after a TUI error (the terminal is restored), every row still owed, chela's
+/// unread lines included, as escaped stderr text. The drain is guarded: a second panic
+/// must not skip E8.
+fn error_exit_rows(app: &mut App, rx: &Receiver<Msg>) -> Vec<String> {
+    let failed = drain_failure(|| {
+        drain(app, rx, 80, None);
+        Ok(())
+    });
+    failed
+        .into_iter()
+        .chain(leftover(app).iter().map(|l| stderr_safe(l)))
+        .collect()
+}
+
+/// A second failure while draining is said on stderr (escaped), never dropped silently:
+/// the rows the drain did not reach are not shown, and the reader must know.
+fn drain_failure(f: impl FnOnce() -> std::io::Result<()>) -> Option<String> {
+    guarded(f).err().map(|e| {
+        stderr_safe(&format!(
+            "chela-tui: draining the unread lines failed, the rest are not shown: {e}"
+        ))
+    })
+}
+
+fn leftover(app: &mut App) -> Vec<String> {
+    let rows = app.queue.closed("tui error", false);
+    let r = app.pending.drain(..).chain(rows);
+    r.map(|l| l.iter().map(|s| &*s.content).collect()).collect()
+}
+
+/// chela exited: lines it never ran are listed (B5), then why it stopped.
+fn on_closed(app: &mut App, why: String) {
+    app.closed = true;
+    app.awaiting_start = None;
+    app.deferred.clear(); // the queue lists those lines as not run
+    app.live.busy = false;
+    app.live.tool = None;
+    let rows = app.queue.closed("chela exited", true);
+    app.pending.extend(rows);
+    app.pending.push(vec![Span::styled(why, events::dim())]);
+}
+
+/// One stream-json line from chela: transcript rows, then the input queue facts it
+/// carried (chela#1013), then an approval edit it interrupted.
+fn on_line(app: &mut App, line: &str, width: u16) {
+    let started = app.live.started;
+    let lines = events::apply(line, &mut app.live, width);
+    app.pending.extend(lines);
+    if !started && app.live.started {
+        on_start(app);
+    }
+    for fact in std::mem::take(&mut app.live.input_facts) {
+        // With input events, a turn starts when chela takes a prompt, not at submit.
+        if matches!(&fact, queue::InputFact::Taken { kind, .. } if kind == "turn") {
+            app.live.busy = true;
+        }
+        let rows = app.queue.apply(fact);
+        app.pending.extend(rows);
+    }
+    if app.live.pending_edit_interrupted {
+        app.live.pending_edit_interrupted = false;
+        app.input.take();
+        if let Some(draft) = app.live.interrupted_draft.take() {
+            app.input.insert(&draft);
+        }
+    }
+}
+
+/// BUX-2 r1: `process_start` settled how input is shown. Lines sent while waiting are
+/// already in the pairing: with input events their receipts pair them as if typed after,
+/// otherwise their old-chela rows (echo at submit) are shown now, below the start row.
+fn on_start(app: &mut App) {
+    if app.awaiting_start.take().is_some() && !app.live.input_events {
+        settle_legacy(app);
+    } else if app.live.input_events {
+        app.queue.echoed_before_start(app.echoed_early);
+        app.deferred.clear();
+    }
+    app.echoed_early = 0;
+}
+
+/// No input events: the waiting lines get the old echo, and leave the pairing.
+fn settle_legacy(app: &mut App) {
+    let n = app.queue.forget_sent();
+    if !app.live.started {
+        app.echoed_early += n;
+    }
+    if n > 0 {
+        app.live.busy = true;
+    }
+    app.pending.append(&mut app.deferred);
+}
+
+/// BUX-2 r1: no `process_start` within `START_WAIT` of the session start: an older chela.
+fn check_start_wait(app: &mut App, now: Instant) {
+    if app
+        .awaiting_start
+        .is_some_and(|t| now.saturating_duration_since(t) >= START_WAIT)
+    {
+        app.awaiting_start = None;
+        settle_legacy(app);
+    }
 }
 
 /// The terminal rows the transcript paints for `lines` at `width`: display form
@@ -546,21 +744,46 @@ fn flush(terminal: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
         return Ok(());
     }
     let width = terminal.size()?.width;
-    let rows = transcript_rows(app.pending.drain(..), width);
-    for chunk in rows.chunks(200) {
+    flush_with(app, width, |chunk| {
         terminal.insert_before(chunk.len() as u16, |buf| {
             for (i, row) in chunk.iter().enumerate() {
                 buf.set_line(0, i as u16, row, buf.area.width);
             }
-        })?;
+        })
+    })
+}
+
+/// Rows leave `pending` only after every chunk drew; on an error they stay for E8, so a
+/// row may be shown twice but never lost (at-least-once).
+fn flush_with(
+    app: &mut App,
+    width: u16,
+    mut draw: impl FnMut(&[Line<'static>]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let rows = transcript_rows(app.pending.iter().cloned(), width);
+    for chunk in rows.chunks(200) {
+        draw(chunk)?;
     }
+    app.pending.clear();
     Ok(())
 }
 
-fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut ChildStdin>) -> std::io::Result<()> {
+fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     if ctrl && k.code == KeyCode::Char('c') {
-        app.quit = true;
+        // chela#1013 B4: busy, the first ctrl+c cancels the turn; a second one within
+        // CTRL_C_WINDOW, or one while idle, closed or replaying, quits. With an approval
+        // card up it quits as before (BUX-1 S7: the queue keys never act over a card).
+        let again = app.last_ctrl_c.is_some_and(|t| t.elapsed() < CTRL_C_WINDOW);
+        let card = app.live.pending_approval.is_some();
+        if app.live.busy && !app.closed && stdin.is_some() && !again && !card {
+            app.last_ctrl_c = Some(Instant::now());
+            cancel(app, stdin);
+            app.pending
+                .push(queue::note("ctrl+c again within 2 s quits".into()));
+        } else {
+            quit(app);
+        }
         return Ok(());
     }
     // AC-649-J: the inline viewport is write-once (`insert_before` cannot edit an
@@ -576,8 +799,17 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut ChildStdin>) -> std::io
         return on_approval_key(k, app);
     }
     match k.code {
-        KeyCode::Char('d') if ctrl && app.input.is_empty() => app.quit = true,
+        KeyCode::Char('d') if ctrl && app.input.is_empty() => quit(app),
         KeyCode::Char('j') if ctrl => app.input.insert("\n"),
+        KeyCode::Esc if app.live.busy && stdin.is_some() && !app.closed => cancel(app, stdin),
+        KeyCode::Enter
+            if k.modifiers.contains(KeyModifiers::ALT)
+                && app.live.busy
+                && stdin.is_some()
+                && !app.closed =>
+        {
+            steer(app, stdin)
+        }
         KeyCode::Enter
             if k.modifiers
                 .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
@@ -838,46 +1070,116 @@ fn intercepted_by_tui(text: &str) -> bool {
     trimmed == "/exit" || trimmed == "/quit"
 }
 
-fn submit(app: &mut App, stdin: Option<&mut ChildStdin>) -> std::io::Result<()> {
+/// Writes one line to chela; with `input_events` it joins the queue pairing only once
+/// the write succeeded (B16). The reason it was not sent is a dim row.
+fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
+    let why = match stdin {
+        Some(_) if app.closed => "chela is not running; prompt not sent".to_string(),
+        // `chela --interactive` reads ONE prompt per line: newlines are flattened.
+        // Multi-line prompts need the framed input (P1a); T3 wires it.
+        // #1076 M2: one buffer, newline included, so a failed write never leaves a
+        // line without its end for the next line to join.
+        Some(w) => match w
+            .write_all(format!("{}\n", line.replace('\n', " ")).as_bytes())
+            .and_then(|()| w.flush())
+        {
+            Ok(()) => {
+                if app.live.input_events || app.awaiting_start.is_some() {
+                    app.queue.sent(line);
+                } else if !app.live.started {
+                    app.echoed_early += 1;
+                }
+                return true;
+            }
+            Err(e) => format!("could not send to chela: {e}"),
+        },
+        None => "replay: prompt not sent".to_string(),
+    };
+    let tail = if app.live.input_events || app.awaiting_start.is_some() {
+        format!(": {}", queue::preview(line))
+    } else {
+        String::new()
+    };
+    app.pending.push(vec![Span::styled(
+        format!("  ({why}){tail}"),
+        events::dim(),
+    )]);
+    false
+}
+
+fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     if app.input.is_empty() {
         return Ok(());
     }
     let text = app.input.take();
     if intercepted_by_tui(&text) {
-        app.quit = true;
+        quit(app);
         return Ok(());
     }
-    app.pending.push(vec![
-        Span::styled(
-            "❯ ",
-            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(text.clone()),
-    ]);
-    match stdin {
-        // `chela --interactive` reads ONE prompt per line: newlines are flattened.
-        // Multi-line prompts need the framed input (P1a); T3 wires it.
-        Some(_) if app.closed => app.pending.push(vec![Span::styled(
-            "  (chela is not running; prompt not sent)",
-            events::dim(),
-        )]),
-        Some(w) => match writeln!(w, "{}", text.replace('\n', " ")).and_then(|_| w.flush()) {
-            Ok(()) => app.live.busy = true,
-            Err(e) => {
-                app.live.busy = false;
-                app.pending.push(vec![Span::styled(
-                    format!("  (could not send to chela: {e})"),
-                    events::dim(),
-                )]);
-            }
-        },
-        None => app.pending.push(vec![Span::styled(
-            "  (replay: prompt not sent)",
-            events::dim(),
-        )]),
+    // BUX-2 r1: before `process_start` nothing is echoed yet; an older chela's echo waits.
+    let waiting = app.awaiting_start.is_some();
+    let legacy = !app.live.input_events && !waiting;
+    if legacy {
+        // An older chela (B7): echo at submit, as before chela#1013.
+        app.pending.push(queue::echo_row(&text));
     }
-    app.pending.push(vec![]);
+    let writable = stdin.is_some() && !app.closed;
+    let sent = send_line(app, stdin, &text);
+    if legacy {
+        if sent {
+            app.live.busy = true;
+        } else if writable {
+            app.live.busy = false;
+        }
+        app.pending.push(vec![]);
+    } else if !sent {
+        app.input.insert(&text); // nothing echoed it: keep the draft (B16)
+    } else if waiting {
+        app.deferred.extend([queue::echo_row(&text), vec![]]);
+    }
     Ok(())
+}
+
+/// An older chela's row for a sent line: shown now, or with the echo it waits for.
+fn legacy_row(app: &mut App, row: events::Logical) {
+    if app.awaiting_start.is_some() {
+        app.deferred.push(row);
+    } else {
+        app.pending.push(row);
+    }
+}
+
+/// esc / first ctrl+c while busy: `STOP` cancels the running turn; chela keeps the
+/// queue (B3). An older chela reads `STOP` the same way (#836).
+fn cancel(app: &mut App, stdin: Option<&mut dyn Write>) {
+    if send_line(app, stdin, "STOP") && !app.live.input_events {
+        legacy_row(app, queue::note("cancel requested".into()));
+    }
+}
+
+/// alt+enter while busy: `/steer <draft>` into the running turn (B11). One line only,
+/// as a typed `/steer`; a multi-line draft is kept and refused with a note.
+fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
+    if app.input.is_empty() {
+        return;
+    }
+    if app.input.view().0.len() > 1 {
+        app.pending.push(vec![Span::styled(
+            "  (steer is one line; draft kept — enter queues it instead)",
+            events::dim(),
+        )]);
+        return;
+    }
+    let text = app.input.take();
+    let sent = send_line(app, stdin, &format!("/steer {text}"));
+    if !sent {
+        app.input.insert(&text);
+    } else if !app.live.input_events {
+        legacy_row(
+            app,
+            queue::note(format!("steer: {}", queue::preview(&text))),
+        );
+    }
 }
 
 fn draw(f: &mut Frame, app: &mut App) {
@@ -919,6 +1221,12 @@ fn draw(f: &mut Frame, app: &mut App) {
             dim,
         )],
     };
+    if let Some(queued) = app.queue.strip_text() {
+        strip_line.push(Span::styled(
+            format!("   {queued}"),
+            Style::new().fg(Color::Yellow),
+        ));
+    }
     strip_line.push(Span::styled(
         format!(
             "   turn {} · {} · events {}",
@@ -1024,17 +1332,63 @@ fn draw(f: &mut Frame, app: &mut App) {
         app.live.model.as_str()
     };
     let mode = if app.live_mode { "live" } else { "replay" };
+    // BUX-1 P1: (hint, drop rank) in display order; 0 = always kept.
+    let hints: Vec<(&str, u8)> = if app.live.busy {
+        let enter = if app.live.input_events {
+            "enter queue"
+        } else {
+            "enter send"
+        };
+        let tail = [
+            ("esc cancel", 4),
+            ("alt+enter steer", 5),
+            ("ctrl+c×2 quit", 0),
+        ];
+        [(mode, 1), (model, 2), (enter, 3)]
+            .into_iter()
+            .chain(tail)
+            .collect()
+    } else {
+        let tail = [("ctrl+j newline", 4), ("ctrl+c quit", 0)];
+        [(mode, 1), (model, 2), ("enter send", 3)]
+            .into_iter()
+            .chain(tail)
+            .collect()
+    };
+    let budget = usize::from(status.width).saturating_sub(cells("chela-tui "));
     let status_line = Line::from(vec![
         Span::styled(
             "chela-tui ",
             Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!("· {mode} · {model} · enter send · ctrl+j newline · ctrl+c quit"),
-            dim,
-        ),
+        Span::styled(footer_hints(hints, budget), dim),
     ]);
     f.render_widget(Paragraph::new(status_line), status);
+}
+
+/// BUX-1 P1: the footer hints joined as `· a · b`, dropping the highest-ranked hint
+/// whole until the row fits `budget` cells, so no hint is ever cut mid-word and the
+/// rank-0 quit shortcut always shows.
+fn footer_hints(mut hints: Vec<(&str, u8)>, budget: usize) -> String {
+    let join = |hints: &[(&str, u8)]| {
+        let parts: Vec<String> = hints.iter().map(|(h, _)| format!("· {h}")).collect();
+        parts.join(" ")
+    };
+    while cells(&join(&hints)) > budget {
+        let drop = hints
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, rank))| *rank > 0)
+            .max_by_key(|(_, (_, rank))| *rank)
+            .map(|(i, _)| i);
+        match drop {
+            Some(i) => {
+                hints.remove(i);
+            }
+            None => break,
+        }
+    }
+    join(&hints)
 }
 
 /// Display width as ratatui paints it: grapheme by grapheme. `str::width()` can come
@@ -1555,7 +1909,7 @@ mod approval_card_tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
-    fn app_with_pending(action: &str) -> App {
+    pub(super) fn app_with_pending(action: &str) -> App {
         let appr = approval::PendingApproval::new(
             "req1".into(),
             "bash".into(),
@@ -1579,8 +1933,13 @@ mod approval_card_tests {
             refusal: None,
             last_notice: None,
             notice_card: None,
+            queue: queue::InputQueue::default(),
+            last_ctrl_c: None,
             paste_unconfirmed: false,
             last_paste: None,
+            awaiting_start: None,
+            deferred: Vec::new(),
+            echoed_early: 0,
             card_shown: Some((
                 key,
                 Instant::now()
@@ -1697,7 +2056,7 @@ mod approval_card_tests {
 
     /// The buffer row (trimmed) that contains `needle`, so a test can assert what
     /// shares a row with it.
-    fn row_containing(app: &mut App, width: u16, needle: &str) -> String {
+    pub(super) fn row_containing(app: &mut App, width: u16, needle: &str) -> String {
         let backend = TestBackend::new(width, VIEWPORT_ROWS);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| draw(f, app)).unwrap();
@@ -3291,6 +3650,1103 @@ mod tests {
         }
         for line in ["/exit", "/quit", "  /exit  "] {
             assert!(intercepted_by_tui(line), "the TUI must intercept {line:?}");
+        }
+    }
+}
+
+/// chela#1013 PR-B: queue-aware input against scripted chela events (no live child).
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    pub(super) fn new_app(input_events: bool) -> App {
+        let mut app = approval_card_tests::app_with_pending("ls");
+        app.live = events::Live::default();
+        let start = format!(r#"{{"type":"process_start","input_events":{input_events}}}"#);
+        on_line(&mut app, &start, 200);
+        app.pending.clear();
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode, mods: KeyModifiers, w: Option<&mut dyn Write>) {
+        on_key(KeyEvent::new(code, mods), app, w).unwrap();
+    }
+
+    /// BUX-1 P1: the footer row fits its width and ends in a whole quit shortcut; a
+    /// hint that does not fit is dropped whole, never cut mid-word.
+    #[test]
+    fn footer_keeps_the_quit_shortcut_whole() {
+        let _g = events::display_test_lock();
+        let hints = [
+            "live",
+            "—",
+            "claude-opus-5",
+            "enter queue",
+            "enter send",
+            "esc cancel",
+            "alt+enter steer",
+            "ctrl+j newline",
+            "ctrl+c×2 quit",
+            "ctrl+c quit",
+        ];
+        for model in ["", "claude-opus-5"] {
+            for busy in [true, false] {
+                for w in [36, 50, 60, 70, 80, 90, 100, 120] {
+                    let mut app = new_app(true);
+                    app.live.model = model.to_string();
+                    app.live.busy = busy;
+                    let row = super::approval_card_tests::row_containing(&mut app, w, "chela-tui");
+                    let row = row.trim_end();
+                    let quit = if busy {
+                        "ctrl+c×2 quit"
+                    } else {
+                        "ctrl+c quit"
+                    };
+                    assert!(row.ends_with(quit), "{w} busy={busy}: {row:?}");
+                    assert!(cells(row) <= usize::from(w), "{w}: {row:?}");
+                    let rest = row.strip_prefix("chela-tui · ").expect("prefix");
+                    for part in rest.split(" · ") {
+                        assert!(hints.contains(&part), "{w}: cut hint {part:?} in {row:?}");
+                    }
+                    if w >= 120 {
+                        let all = if busy { 6 } else { 5 };
+                        assert_eq!(rest.split(" · ").count(), all, "{w}: {row:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn ctrl_c(app: &mut App, w: Option<&mut dyn Write>) {
+        press(app, KeyCode::Char('c'), KeyModifiers::CONTROL, w);
+    }
+
+    pub(super) fn send(app: &mut App, text: &str, w: &mut Vec<u8>) {
+        app.input.insert(text);
+        press(app, KeyCode::Enter, KeyModifiers::NONE, Some(w));
+    }
+
+    /// Feeds one `input_received` (`kind` empty) or `input_taken`; asserts strip == waiting.
+    fn fact(app: &mut App, seq: u64, what: &str, kind: &str, waiting: usize) {
+        let json = if kind.is_empty() {
+            format!(
+                r#"{{"type":"input_received","input_seq":{seq},"disposition":"{what}","waiting":{waiting}}}"#
+            )
+        } else {
+            format!(
+                r#"{{"type":"input_taken","input_seq":{seq},"source":"{what}","kind":"{kind}","waiting":{waiting}}}"#
+            )
+        };
+        on_line(app, &json, 200);
+        assert_eq!(app.queue.waiting(), waiting, "strip == waiting: {json}");
+    }
+
+    /// The transcript rows written since the last call, as plain text.
+    fn drain(app: &mut App) -> Vec<String> {
+        let rows = app.pending.drain(..);
+        rows.map(|l| l.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    fn written(w: &[u8]) -> &str {
+        std::str::from_utf8(w).unwrap()
+    }
+
+    /// T1 (B1) + T10 (B10) + T13 (B13) + T14 (B14): nothing is echoed at submit; each line
+    /// once at its take, in take order; a typed STOP never; a queued slash command at its
+    /// take; a multi-line draft is one written line; strip == `waiting` after every event.
+    #[test]
+    fn echo_at_take_and_strip_follows_waiting() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (new_app(true), Vec::new());
+        app.input.insert("a");
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::CONTROL, None);
+        send(&mut app, "b", &mut w);
+        fact(&mut app, 1, "queue", "", 1);
+        fact(&mut app, 1, "user", "turn", 0);
+        assert_eq!(drain(&mut app), ["❯ a b", ""]);
+        for text in ["also docs", "/compact", "STOP", "then tests"] {
+            send(&mut app, text, &mut w);
+            assert!(drain(&mut app).is_empty(), "no echo at submit");
+        }
+        fact(&mut app, 2, "queue", "", 1);
+        fact(&mut app, 3, "queue", "", 2);
+        let strip = app.queue.strip_text().unwrap();
+        assert!(strip.contains("queued (2): also docs"), "{strip}");
+        fact(&mut app, 4, "stop", "", 2);
+        assert_eq!(drain(&mut app), ["  ↳ cancel requested"]);
+        fact(&mut app, 5, "queue", "", 3);
+        fact(&mut app, 2, "user", "turn", 2);
+        fact(&mut app, 3, "user", "command", 1);
+        fact(&mut app, 5, "user", "turn", 0);
+        let echoed = ["❯ also docs", "", "❯ /compact", "", "❯ then tests", ""];
+        assert_eq!(drain(&mut app), echoed);
+        assert_eq!(written(&w), "a b\nalso docs\n/compact\nSTOP\nthen tests\n");
+        assert!(app.queue.strip_text().is_none());
+    }
+
+    /// T2 (B2): Enter while an approval card is pending writes nothing.
+    #[test]
+    fn enter_during_approval_writes_nothing() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (approval_card_tests::app_with_pending("ls"), Vec::new());
+        app.live.busy = true;
+        send(&mut app, "x", &mut w);
+        assert!(w.is_empty() && drain(&mut app).is_empty());
+        assert!(app.queue.strip_text().is_none());
+    }
+
+    /// T4 (B4) + T3 (B3, TUI side): busy, esc and the first ctrl+c write STOP and do not
+    /// quit; a second ctrl+c within the window quits; idle or replay ctrl+c quits.
+    #[test]
+    fn cancel_and_double_ctrl_c() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (new_app(true), Vec::new());
+        app.live.busy = true;
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE, Some(&mut w));
+        ctrl_c(&mut app, Some(&mut w));
+        assert!(!app.quit);
+        assert!(drain(&mut app)
+            .iter()
+            .any(|r| r.contains("again within 2 s")));
+        app.last_ctrl_c = Instant::now().checked_sub(CTRL_C_WINDOW / 2);
+        ctrl_c(&mut app, Some(&mut w));
+        assert!(app.quit, "second ctrl+c within 2 s quits");
+        assert_eq!(written(&w), "STOP\nSTOP\n");
+        for (busy, stdin, stale, quits) in [
+            (false, true, false, true),
+            (true, false, false, true),
+            (true, true, true, false),
+        ] {
+            let mut app = new_app(true);
+            app.live.busy = busy;
+            app.last_ctrl_c = Instant::now()
+                .checked_sub(CTRL_C_WINDOW * 2)
+                .filter(|_| stale);
+            let w: Option<&mut dyn Write> = if stdin { Some(&mut w) } else { None };
+            ctrl_c(&mut app, w);
+            assert_eq!(app.quit, quits, "busy {busy} stdin {stdin} stale {stale}");
+        }
+    }
+
+    /// BUX-1 S7: with an approval card up, esc, alt+enter and ctrl+c keep their
+    /// pre-chela#1013 meaning: nothing is written to chela, and ctrl+c quits.
+    #[test]
+    fn queue_keys_never_act_over_an_approval_card() {
+        let _g = events::display_test_lock();
+        let card = || {
+            let mut app = approval_card_tests::app_with_pending("rm -rf /tmp/x");
+            app.live.busy = true;
+            app.live.input_events = true;
+            app
+        };
+        let mut w = Vec::new();
+        let mut app = card();
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE, Some(&mut w));
+        let mut app = card();
+        app.input.insert("x");
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT, Some(&mut w));
+        let mut app = card();
+        ctrl_c(&mut app, Some(&mut w));
+        assert!(app.quit, "ctrl+c over a card quits, as on main");
+        assert_eq!(written(&w), "", "no STOP or /steer reached chela");
+    }
+
+    /// chela#1071 (E9): quitting applies every message chela wrote (no 500 cap), and
+    /// the rows reach the terminal; a stdout reader gone without `Closed` is said once.
+    #[test]
+    fn quit_drains_every_unread_line() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(false);
+        let (tx, rx) = mpsc::channel();
+        for i in 1..=600 {
+            let line = format!(r#"{{"type":"message","text":"row {i:03}"}}"#);
+            tx.send(Msg::Line(line)).unwrap();
+        }
+        tx.send(Msg::Closed("x-closed".into())).unwrap();
+        app.quit = true;
+        super::drain(&mut app, &rx, 80, None);
+        let mut drawn = Vec::new();
+        flush_with(&mut app, 80, |rows| {
+            drawn.extend(rows.iter().map(|r| r.to_string()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(drawn.iter().filter(|r| r.starts_with("row ")).count(), 600);
+        assert!(drawn.iter().any(|r| r == "row 600"));
+        assert!(drawn.iter().any(|r| r == "x-closed"));
+        // Disconnected without `Closed`: once, live mode only.
+        let (tx, rx) = mpsc::channel::<Msg>();
+        drop(tx);
+        let mut app = new_app(false);
+        super::drain(&mut app, &rx, 80, None);
+        super::drain(&mut app, &rx, 80, None);
+        let rows: Vec<String> = leftover(&mut app);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.contains("chela output reader stopped"))
+                .count(),
+            1,
+            "{rows:?}"
+        );
+        app.live_mode = false;
+        app.closed = false;
+        super::drain(&mut app, &rx, 80, None);
+        assert!(
+            leftover(&mut app).is_empty(),
+            "a replay ends by disconnecting"
+        );
+    }
+
+    /// chela#1071 (E8 + E9): after a TUI error, the unread lines reach stderr, escaped.
+    #[test]
+    fn error_exit_prints_unread_lines_escaped() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(false);
+        let (tx, rx) = mpsc::channel();
+        let last = r#"{"type":"message","text":"last [31mline"}"#;
+        tx.send(Msg::Line(last.into())).unwrap();
+        let rows = error_exit_rows(&mut app, &rx);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("last") && r.contains("line")),
+            "{rows:?}"
+        );
+        assert!(rows.iter().all(|r| !r.contains('\u{1b}')), "{rows:?}");
+    }
+
+    /// chela#1078 r1: a failure while draining is reported (escaped), not dropped.
+    #[test]
+    fn a_failing_error_drain_is_reported_on_stderr() {
+        let row = drain_failure(|| panic!("second \x1b[31mfailure")).expect("reported");
+        assert!(row.contains("second") && row.contains("not shown"), "{row}");
+        assert!(!row.contains('\u{1b}'), "{row}");
+        assert_eq!(drain_failure(|| Ok(())), None);
+    }
+
+    /// #1076 M1: neither the TUI error nor chela's death hides the other.
+    #[test]
+    fn exit_error_reports_both() {
+        let died = || Some("chela exited with 3; stderr: /tmp/x.log".to_string());
+        let both = exit_error(Err(std::io::Error::other("tui panic: boom")), died());
+        let text = both.unwrap_err().to_string();
+        assert!(
+            text.contains("tui panic: boom") && text.contains("/tmp/x.log"),
+            "{text}"
+        );
+        assert!(exit_error(Ok(()), died())
+            .unwrap_err()
+            .to_string()
+            .contains("/tmp/x.log"));
+        assert!(exit_error(Ok(()), None).is_ok());
+    }
+
+    /// #1076 M2: a line and its newline are one write, so a failed write never leaves
+    /// a line without its end.
+    #[test]
+    fn send_line_writes_line_and_newline_together() {
+        struct Calls(Vec<Vec<u8>>);
+        impl Write for Calls {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.push(buf.to_vec());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        let mut w = Calls(Vec::new());
+        assert!(send_line(&mut app, Some(&mut w), "two\nlines"));
+        assert_eq!(w.0, [b"two lines\n".to_vec()]);
+    }
+
+    /// T5 (B5): chela exits with lines queued: each becomes a dim `not run` row.
+    #[test]
+    fn exit_with_queue_lists_lines_not_run() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (new_app(true), Vec::new());
+        send(&mut app, "one", &mut w);
+        send(&mut app, "two", &mut w);
+        fact(&mut app, 1, "queue", "", 1);
+        on_closed(&mut app, "gone".into());
+        let rows = [
+            "  not run (chela exited): one",
+            "  not run (chela exited): two",
+            "gone",
+        ];
+        assert_eq!(drain(&mut app), rows);
+        assert!(app.queue.strip_text().is_none());
+    }
+
+    /// T6 (B6): replay has no stdin, so recorded events give a count-only strip and
+    /// takes echo nothing.
+    #[test]
+    fn replay_shows_count_only_strip() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        fact(&mut app, 1, "queue", "", 1);
+        fact(&mut app, 2, "queue", "", 2);
+        assert_eq!(app.queue.strip_text().unwrap(), "⧗ queued (2)");
+        fact(&mut app, 1, "user", "turn", 1);
+        assert!(drain(&mut app).is_empty());
+    }
+
+    /// T7 (B7): an older chela (no `input_events`) keeps today's echo at submit.
+    #[test]
+    fn older_chela_echoes_at_submit() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (new_app(false), Vec::new());
+        send(&mut app, "hello", &mut w);
+        assert_eq!(drain(&mut app), ["❯ hello", ""]);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE, Some(&mut w));
+        assert_eq!(drain(&mut app), ["  ↳ cancel requested"]);
+        assert_eq!(written(&w), "hello\nSTOP\n");
+    }
+
+    /// BUX-2 r1: a live session before `process_start` — nothing said yet about input.
+    fn unstarted_app() -> App {
+        let mut app = approval_card_tests::app_with_pending("ls");
+        app.live = events::Live::default();
+        app.pending.clear();
+        app.awaiting_start = Some(Instant::now());
+        app
+    }
+
+    fn start(app: &mut App, input_events: bool) {
+        let start = format!(r#"{{"type":"process_start","input_events":{input_events}}}"#);
+        on_line(app, &start, 200);
+    }
+
+    /// The pane as a terminal shows it: the transcript rows, then the drawn viewport.
+    fn pane(app: &mut App, width: u16) -> Vec<String> {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut rows: Vec<String> = transcript_rows(app.pending.drain(..), width)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        rows.extend((0..buf.area.height).map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+        }));
+        rows
+    }
+
+    /// BUX-2 r1 (A, #1013 startup race): lines submitted before `process_start` are not
+    /// echoed and keep their text; once chela says it reports input they render exactly
+    /// as lines typed after it: `queued (1): two` in the strip, `❯ two` only at its take.
+    #[test]
+    fn submit_before_the_capability_renders_as_after_it() {
+        let _g = events::display_test_lock();
+        for width in [80, 120] {
+            let (mut early, mut w) = (unstarted_app(), Vec::new());
+            send(&mut early, "one", &mut w);
+            send(&mut early, "two", &mut w);
+            let shown = pane(&mut early, width);
+            assert!(!shown
+                .iter()
+                .any(|r| r.contains("❯ one") || r.contains("❯ two")));
+            start(&mut early, true);
+            let (mut after, mut w2) = (new_app(true), Vec::new());
+            send(&mut after, "one", &mut w2);
+            send(&mut after, "two", &mut w2);
+            assert_eq!(written(&w), "one\ntwo\n");
+            assert_eq!(written(&w), written(&w2));
+            let header = drain(&mut early);
+            assert_eq!(header.len(), 1, "only the start row: {header:?}");
+            for app in [&mut early, &mut after] {
+                fact(app, 1, "queue", "", 1);
+                fact(app, 2, "queue", "", 2);
+                fact(app, 1, "user", "turn", 1);
+            }
+            let rows = pane(&mut early, width);
+            assert_eq!(rows, pane(&mut after, width), "{width}");
+            assert!(
+                rows.iter().any(|r| r.contains("⧗ queued (1): two")),
+                "{rows:#?}"
+            );
+            assert_eq!(rows.iter().filter(|r| r.starts_with("❯ one")).count(), 1);
+            assert!(
+                !rows.iter().any(|r| r.starts_with("❯ two")),
+                "no early echo"
+            );
+            fact(&mut early, 2, "user", "turn", 0);
+            assert_eq!(drain(&mut early), ["❯ two", ""]);
+        }
+    }
+
+    /// BUX-2 r1: an older chela answers `process_start` without `input_events`: the lines
+    /// sent while waiting get today's echo below the start row, once, and leave the pairing.
+    #[test]
+    fn older_chela_start_shows_the_waiting_echo_once() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        send(&mut app, "one", &mut w);
+        assert!(drain(&mut app).is_empty() && !app.live.busy);
+        start(&mut app, false);
+        let rows = drain(&mut app);
+        assert_eq!(rows[1..], ["❯ one", ""], "{rows:?}");
+        assert!(app.live.busy && app.awaiting_start.is_none());
+        send(&mut app, "two", &mut w);
+        assert_eq!(drain(&mut app), ["❯ two", ""]);
+        assert!(app.queue.closed("x", true).is_empty(), "no pairing left");
+    }
+
+    /// BUX-2 r1: no `process_start` at all (a child too old to send one): after
+    /// `START_WAIT` the waiting lines get today's echo; a late start with input events
+    /// pairs their receipts count-only, so nothing is echoed twice or mis-paired.
+    #[test]
+    fn no_capability_falls_back_after_a_bounded_wait() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        let since = app.awaiting_start.unwrap();
+        send(&mut app, "one", &mut w);
+        check_start_wait(&mut app, since + START_WAIT - Duration::from_millis(1));
+        assert!(drain(&mut app).is_empty(), "still waiting");
+        check_start_wait(&mut app, since + START_WAIT);
+        assert_eq!(drain(&mut app), ["❯ one", ""]);
+        assert!(app.live.busy && app.awaiting_start.is_none());
+        send(&mut app, "two", &mut w);
+        assert_eq!(drain(&mut app), ["❯ two", ""], "old echo at submit now");
+        start(&mut app, true);
+        drain(&mut app);
+        fact(&mut app, 1, "queue", "", 1);
+        fact(&mut app, 1, "user", "turn", 0);
+        fact(&mut app, 2, "queue", "", 1);
+        fact(&mut app, 2, "user", "turn", 0);
+        assert!(drain(&mut app).is_empty(), "never echoed twice");
+        send(&mut app, "three", &mut w);
+        fact(&mut app, 3, "queue", "", 1);
+        assert_eq!(app.queue.strip_text().unwrap(), "⧗ queued (1): three");
+    }
+
+    /// BUX-2 r1: chela exits before `process_start`: the waiting line is listed as not
+    /// run, and its held echo is never shown.
+    #[test]
+    fn exit_before_the_capability_lists_the_line_not_run() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (unstarted_app(), Vec::new());
+        send(&mut app, "one", &mut w);
+        on_closed(&mut app, "bye".into());
+        assert_eq!(drain(&mut app), ["  not run (chela exited): one", "bye"]);
+        check_start_wait(&mut app, Instant::now() + START_WAIT);
+        assert!(drain(&mut app).is_empty());
+    }
+
+    /// BUX-2 r1 (C1): an `input_received` disposition is an enum on the wire; an unknown
+    /// value from a replayed or untrusted file is never shown (tester fixture
+    /// `synthetic-disposition.ndjson`).
+    #[test]
+    fn unknown_disposition_is_never_echoed() {
+        let _g = events::display_test_lock();
+        let token = format!("ghp_{}", "Q".repeat(36));
+        let mut app = approval_card_tests::app_with_pending("ls");
+        app.live = events::Live::default();
+        app.pending.clear();
+        let fixture = [
+            r#"{"type":"process_start","model":"m","cwd":"/","version":"0","interactive":true,"input_events":true}"#.to_string(),
+            format!(r#"{{"type":"input_received","input_seq":1,"waiting":0,"disposition":"{token}"}}"#),
+        ];
+        for line in &fixture {
+            on_line(&mut app, line, 200);
+        }
+        for width in [80, 120] {
+            let mut copy = app.pending.clone();
+            let rows = pane(&mut app, width);
+            assert!(!rows.iter().any(|r| r.contains("ghp_")), "{rows:#?}");
+            assert!(rows
+                .iter()
+                .any(|r| r.contains("input of an unknown disposition")));
+            app.pending.append(&mut copy);
+        }
+    }
+
+    /// T11 (B11) + T12 (TUI side): alt+enter while busy writes `/steer <text>`; a
+    /// multi-line draft is refused and kept; idle alt+enter is a newline. Only the
+    /// unapplied steers are echoed, at their `source: steer` take.
+    #[test]
+    fn alt_enter_steers_while_busy() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (new_app(true), Vec::new());
+        app.live.busy = true;
+        app.input.insert("use rg");
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT, Some(&mut w));
+        fact(&mut app, 1, "steer", "", 0);
+        assert_eq!(drain(&mut app), ["  ↳ steer: use rg"]);
+        app.input.insert("a\nb");
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT, Some(&mut w));
+        assert!(drain(&mut app)[0].contains("steer is one line"));
+        assert_eq!(app.input.take(), "a\nb", "draft kept");
+        app.input.insert("skip tests");
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT, Some(&mut w));
+        assert_eq!(written(&w), "/steer use rg\n/steer skip tests\n");
+        fact(&mut app, 2, "steer", "", 0);
+        drain(&mut app);
+        fact(&mut app, 2, "steer", "turn", 0);
+        assert_eq!(
+            drain(&mut app),
+            ["❯ skip tests", ""],
+            "only the unapplied steer"
+        );
+
+        let mut idle = new_app(true);
+        idle.input.insert("a");
+        press(&mut idle, KeyCode::Enter, KeyModifiers::ALT, Some(&mut w));
+        assert_eq!(idle.input.take(), "a\n", "idle alt+enter is a newline");
+    }
+
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// T16 (B16): a failed write never enters the pairing; the note names the line.
+    #[test]
+    fn failed_write_is_not_paired() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        app.input.insert("lost");
+        press(
+            &mut app,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            Some(&mut Broken),
+        );
+        let rows = drain(&mut app);
+        assert!(rows[0].starts_with("  (could not send to chela") && rows[0].ends_with(": lost"));
+        assert!(!app.live.busy);
+        assert_eq!(app.input.take(), "lost", "draft kept");
+        fact(&mut app, 1, "queue", "", 1);
+        assert_eq!(
+            app.queue.strip_text().unwrap(),
+            "⧗ queued (1)",
+            "not paired"
+        );
+    }
+
+    /// T17 (B17): a take of an unknown seq, or a jump in `waiting`, resyncs the strip
+    /// to `waiting` with a note; a resync placeholder is taken without another note.
+    #[test]
+    fn unknown_seq_resyncs() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (new_app(true), Vec::new());
+        send(&mut app, "a", &mut w);
+        send(&mut app, "b", &mut w);
+        fact(&mut app, 1, "queue", "", 1);
+        fact(&mut app, 2, "queue", "", 2);
+        fact(&mut app, 9, "user", "turn", 1);
+        assert_eq!(
+            drain(&mut app),
+            ["  ↳ input queue resynced", "  ↳ not echoed: a"]
+        );
+        fact(&mut app, 10, "queue", "", 3);
+        assert_eq!(drain(&mut app), ["  ↳ input queue resynced"]);
+        fact(&mut app, 2, "user", "turn", 2);
+        fact(&mut app, 10, "user", "turn", 1);
+        fact(&mut app, 12, "user", "turn", 0);
+        assert_eq!(drain(&mut app), ["❯ b", ""]);
+    }
+
+    /// R1 review: a malformed event is shown and changes nothing; events before
+    /// `process_start.input_events` are ignored; an unknown kind is echoed; with input
+    /// events a turn is busy from its take, not from the submit.
+    #[test]
+    fn malformed_and_unknown_facts() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (new_app(true), Vec::new());
+        send(&mut app, "a", &mut w);
+        assert!(!app.live.busy, "not busy at submit");
+        for bad in [
+            r#"{"type":"input_received","input_seq":1,"disposition":"queue"}"#,
+            r#"{"type":"input_received","input_seq":0,"disposition":"queue","waiting":1}"#,
+            r#"{"type":"input_taken","input_seq":1,"source":"user","kind":"turn","waiting":99999}"#,
+        ] {
+            on_line(&mut app, bad, 200);
+            assert!(drain(&mut app)[0].contains("malformed"), "{bad}");
+        }
+        fact(&mut app, 1, "queue", "", 1);
+        fact(&mut app, 1, "user", "turn", 0);
+        assert!(app.live.busy, "busy from the take");
+        send(&mut app, "b", &mut w);
+        fact(&mut app, 2, "queue", "", 1);
+        fact(&mut app, 2, "user", "future_kind", 0);
+        assert_eq!(
+            drain(&mut app),
+            ["❯ b", ""],
+            "the malformed receipt consumed a (E7)"
+        );
+
+        let mut old = new_app(false);
+        let stray = r#"{"type":"input_received","input_seq":1,"disposition":"queue","waiting":1}"#;
+        on_line(&mut old, stray, 200);
+        assert!(old.queue.strip_text().is_none() && drain(&mut old).is_empty());
+    }
+
+    fn queued_two() -> (App, Vec<u8>) {
+        let (mut app, mut w) = (new_app(true), Vec::new());
+        send(&mut app, "a", &mut w);
+        send(&mut app, "b", &mut w);
+        fact(&mut app, 1, "queue", "", 1);
+        (app, w)
+    }
+
+    #[test]
+    fn quit_lists_queued_lines_not_run() {
+        let rows = "  not run (quit): a|  not run (quit): b";
+        for key in ["/exit", "/quit", "d", "c", "cc"] {
+            let (mut app, mut w) = queued_two();
+            app.live.busy = key == "cc";
+            app.last_ctrl_c = app.live.busy.then(Instant::now);
+            match key {
+                "d" => press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL, None),
+                "c" | "cc" => ctrl_c(&mut app, Some(&mut w)),
+                _ => send(&mut app, key, &mut w),
+            }
+            close_at_quit(&mut app, &[]);
+            assert!(app.quit && drain(&mut app).join("|") == rows, "{key}");
+        }
+        let (mut replay, mut gone) = (new_app(true), queued_two().0);
+        fact(&mut replay, 1, "queue", "", 1);
+        on_closed(&mut gone, "gone".into());
+        quit(&mut replay);
+        quit(&mut gone);
+        close_at_quit(&mut replay, &[]);
+        close_at_quit(&mut gone, &[]);
+        assert!(drain(&mut replay).is_empty() && drain(&mut gone).len() == 3);
+    }
+
+    /// The exit path after `quit`: chela's unread `lines`, then the queue is closed.
+    fn close_at_quit(app: &mut App, lines: &[&str]) {
+        let (tx, rx) = mpsc::channel();
+        for line in lines {
+            tx.send(Msg::Line(line.to_string())).unwrap();
+        }
+        exit_drain(app, &rx, 200);
+    }
+
+    /// BUX-2 review r1 (E3 order): an `input_taken` chela wrote before the quit but the
+    /// TUI had not read yet is shown as taken, never as `not run`, and adds no resync row;
+    /// the line still queued after it is the only one listed as not run.
+    #[test]
+    fn quit_reads_unread_takes_before_listing_not_run() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = queued_two();
+        fact(&mut app, 2, "queue", "", 2);
+        drain(&mut app);
+        ctrl_c(&mut app, Some(&mut w));
+        assert!(app.quit);
+        let taken =
+            r#"{"type":"input_taken","input_seq":1,"source":"user","kind":"turn","waiting":1}"#;
+        close_at_quit(&mut app, &[taken]);
+        let rows = drain(&mut app);
+        assert_eq!(rows, ["❯ a", "", "  not run (quit): b"], "{rows:?}");
+        assert!(!rows.iter().any(|r| r.contains("resynced")));
+    }
+
+    #[test]
+    fn disposition_notes_name_the_line() {
+        let (mut app, mut w) = (new_app(true), Vec::new());
+        let cases = "/steer steer_rejected,x new,y stop,STOP stop".split(',');
+        for (seq, (line, disposition)) in (1..).zip(cases.filter_map(|c| c.split_once(' '))) {
+            send(&mut app, line, &mut w);
+            fact(&mut app, seq, disposition, "", 0);
+        }
+        assert_eq!(drain(&mut app).join("|").replace("->", "↳"), "  ↳ steer refused (no text): /steer|  ↳ input of an unknown disposition: x|  ↳ cancel requested: y|  ↳ cancel requested");
+    }
+
+    #[test]
+    fn skipped_take_names_the_line() {
+        let (mut app, mut w) = (new_app(true), Vec::new());
+        send(&mut app, "odd", &mut w);
+        send(&mut app, " ", &mut w);
+        fact(&mut app, 1, "queue", "", 1);
+        fact(&mut app, 2, "queue", "", 2);
+        fact(&mut app, 1, "user", "skip", 1);
+        fact(&mut app, 2, "user", "skip", 0);
+        assert!(drain(&mut app).concat().ends_with(" not run (skip): odd"));
+    }
+
+    #[test]
+    fn malformed_receipt_does_not_shift_pairing() {
+        let (mut app, mut w) = (new_app(true), Vec::new());
+        send(&mut app, "A", &mut w);
+        send(&mut app, "B", &mut w);
+        on_line(&mut app, r#"{"type":"input_received","input_seq":1}"#, 200);
+        fact(&mut app, 2, "queue", "", 1);
+        fact(&mut app, 2, "user", "turn", 0);
+        let rows = drain(&mut app).join("|");
+        assert!(rows.ends_with(" unconfirmed (malformed input_received): A|❯ B|"));
+    }
+
+    #[test]
+    fn leftover_names_undrawn_rows_and_lines() {
+        let mut app = queued_two().0;
+        app.pending.push(vec![Span::raw("undrawn")]);
+        let rows = "undrawn|  not run (tui error): a|  not run (tui error): b";
+        assert_eq!(leftover(&mut app).join("|"), rows);
+        assert!(leftover(&mut app).is_empty(), "stores empty");
+    }
+
+    #[test]
+    fn flush_error_keeps_rows() {
+        let mut app = queued_two().0;
+        app.pending.push(vec![Span::raw("row")]);
+        let failed = flush_with(&mut app, 80, |_| Err(std::io::Error::other("x")));
+        assert!(failed.is_err() && app.pending.len() == 1);
+        let rows = "row|  not run (tui error): a|  not run (tui error): b";
+        assert_eq!(leftover(&mut app).join("|"), rows);
+    }
+
+    #[test]
+    fn flush_partial_error_loses_nothing() {
+        let rows = || (0..450).map(|i| vec![Span::raw(format!("r{i}"))]).collect();
+        let (mut app, mut calls, mut drawn) = (new_app(true), 0, 0);
+        app.pending = rows();
+        let failed = flush_with(&mut app, 80, |_| {
+            calls += 1;
+            (calls == 1).then_some(()).ok_or(std::io::Error::other("x"))
+        });
+        assert!(failed.is_err() && app.pending.len() == 450);
+        let left = leftover(&mut app);
+        assert!(left.len() == 450 && left[0] == "r0" && left[449] == "r449");
+        app.pending = rows();
+        let ok = flush_with(&mut app, 80, |c| {
+            drawn += c.len();
+            Ok(())
+        });
+        assert!(ok.is_ok() && app.pending.is_empty() && drawn == 450);
+    }
+
+    #[test]
+    fn panic_reaches_leftover() {
+        let mut app = queued_two().0;
+        app.pending.push(vec![Span::raw("row")]);
+        let r = guarded(|| {
+            on_line(&mut app, "{}", 200);
+            panic!("boom")
+        });
+        assert!(r.unwrap_err().to_string().contains("tui panic: boom"));
+        let rows = leftover(&mut app).join("|");
+        assert!(rows.contains("row") && rows.contains("): a") && rows.contains("): b"));
+        assert!(guarded(|| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn stderr_safe_escapes_controls() {
+        let out = stderr_safe("a\u{1b}]52;c;eA==\u{7}b\u{202e}c\r");
+        assert!(
+            !out.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{out}"
+        );
+        assert!(out.starts_with('a') && out.contains('b') && out.contains('c'));
+    }
+
+    #[test]
+    fn non_json_receipt_is_unpaired() {
+        let garbage = "input_received garbage {\"input_received\"";
+        let (mut app, mut w) = (new_app(true), Vec::new());
+        send(&mut app, "A", &mut w);
+        send(&mut app, "B", &mut w);
+        on_line(&mut app, garbage, 200);
+        fact(&mut app, 2, "queue", "", 1);
+        fact(&mut app, 2, "user", "turn", 0);
+        let rows = drain(&mut app).join("|");
+        assert!(rows.ends_with(" unconfirmed (malformed input_received): A|❯ B|"));
+        let mut old = new_app(false);
+        on_line(&mut old, garbage, 200);
+        assert!(old.live.input_facts.is_empty() && drain(&mut old).len() == 1);
+    }
+
+    #[test]
+    fn design_lists_non_exits() {
+        let design = include_str!("../../../docs/DESIGN.md");
+        let at = design.find("QUEUE-EXIT:").expect("QUEUE-EXIT paragraph");
+        let para = design[at..].split("\n  - ").next().unwrap_or_default();
+        for word in ["SIGKILL", "SIGTERM", "SIGHUP", "abort", "panic"] {
+            assert!(para.contains(word), "{word}");
+        }
+    }
+}
+
+/// BUX-1 §5: golden screens of the TUI at 80x24 and 120x40. A screen is the last
+/// `H - VIEWPORT_ROWS` transcript rows (`transcript_rows`, the painter `flush` uses)
+/// above the inline viewport as `draw` paints it, rows right-trimmed. Tick 0, so the
+/// spinner frame is fixed. `CHELA_UPDATE_GOLDEN=1` rewrites the files.
+#[cfg(test)]
+mod bux_goldens {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn assert_golden(name: &str, actual: &str) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden/bux")
+            .join(name);
+        let mut rows: Vec<&str> = actual.lines().map(str::trim_end).collect();
+        rows.push("");
+        let actual = rows.join("\n");
+        if std::env::var_os("CHELA_UPDATE_GOLDEN").is_some_and(|v| v == "1") {
+            std::fs::create_dir_all(path.parent().expect("dir")).expect("golden dir");
+            std::fs::write(&path, &actual).expect("write golden");
+            return;
+        }
+        let expected = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!(
+                "golden {}: {e} (CHELA_UPDATE_GOLDEN=1 writes it)",
+                path.display()
+            )
+        });
+        if expected != actual {
+            let (e, a): (Vec<&str>, Vec<&str>) =
+                (expected.lines().collect(), actual.lines().collect());
+            let at = (0..e.len().max(a.len()))
+                .find(|&i| e.get(i) != a.get(i))
+                .unwrap_or(0);
+            panic!(
+                "golden {name} differs at line {}:\n  expected: {:?}\n  actual:   {:?}\n(CHELA_UPDATE_GOLDEN=1 rewrites it)",
+                at + 1,
+                e.get(at),
+                a.get(at)
+            );
+        }
+    }
+
+    const SIZES: [(u16, u16); 2] = [(80, 24), (120, 40)];
+
+    fn row_text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    /// The transcript part and the viewport part of one screen.
+    fn screen_parts(app: &mut App, w: u16, h: u16) -> (Vec<String>, Vec<String>) {
+        let rows: Vec<String> = transcript_rows(app.pending.iter().cloned(), w)
+            .iter()
+            .map(row_text)
+            .collect();
+        let keep = usize::from(h - VIEWPORT_ROWS);
+        let mut top = vec![String::new(); keep.saturating_sub(rows.len())];
+        top.extend(rows[rows.len().saturating_sub(keep)..].iter().cloned());
+        let mut terminal = Terminal::new(TestBackend::new(w, VIEWPORT_ROWS)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let cells = &terminal.backend().buffer().content;
+        let viewport = cells
+            .chunks(usize::from(w))
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect();
+        (top, viewport)
+    }
+
+    fn screen(app: &mut App, w: u16, h: u16) -> String {
+        let (mut rows, viewport) = screen_parts(app, w, h);
+        rows.extend(viewport);
+        rows.join("\n")
+    }
+
+    fn line(app: &mut App, json: &str) {
+        on_line(app, json, 200);
+    }
+
+    /// A live app with input events, `first` taken and running, then `second` and
+    /// `third` queued behind it (G-U1).
+    fn queued_two() -> (App, Vec<u8>) {
+        let mut app = queue_tests::new_app(true);
+        let mut w = Vec::new();
+        queue_tests::send(&mut app, "first", &mut w);
+        line(
+            &mut app,
+            r#"{"type":"input_received","input_seq":1,"disposition":"queue","waiting":1}"#,
+        );
+        line(
+            &mut app,
+            r#"{"type":"input_taken","input_seq":1,"source":"user","kind":"turn","waiting":0}"#,
+        );
+        line(&mut app, r#"{"type":"turn_start","turn":1}"#);
+        line(
+            &mut app,
+            r#"{"type":"message","text":"Working on the first line."}"#,
+        );
+        queue_tests::send(&mut app, "second", &mut w);
+        queue_tests::send(&mut app, "third", &mut w);
+        line(
+            &mut app,
+            r#"{"type":"input_received","input_seq":2,"disposition":"queue","waiting":1}"#,
+        );
+        line(
+            &mut app,
+            r#"{"type":"input_received","input_seq":3,"disposition":"queue","waiting":2}"#,
+        );
+        (app, w)
+    }
+
+    /// G-U1: the queue view: busy turn, two queued, the strip under the input box; the
+    /// queued text is not in the transcript.
+    #[test]
+    fn g_u1_queue_view() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let (mut app, _) = queued_two();
+            let (top, viewport) = screen_parts(&mut app, w, h);
+            assert!(!top
+                .iter()
+                .any(|r| r.contains("second") || r.contains("third")));
+            assert!(
+                viewport.iter().any(|r| r.contains("queued (2)")),
+                "{viewport:?}"
+            );
+            assert_golden(&format!("queue-view.{w}x{h}.txt"), &screen(&mut app, w, h));
+        }
+    }
+
+    /// G-U2: a draft typed while lines are queued: the draft row and the strip both show.
+    #[test]
+    fn g_u2_draft_with_queued_input() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let (mut app, _) = queued_two();
+            app.input.insert("draft for later");
+            let (_, viewport) = screen_parts(&mut app, w, h);
+            assert!(viewport.iter().any(|r| r.contains("draft for later")));
+            assert!(viewport.iter().any(|r| r.contains("queued (2)")));
+            assert_golden(
+                &format!("draft-queued.{w}x{h}.txt"),
+                &screen(&mut app, w, h),
+            );
+        }
+    }
+
+    /// G-U3: `second` is taken: its echo lands once, at turn start, and the strip shrinks.
+    #[test]
+    fn g_u3_taken_echo() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let (mut app, _) = queued_two();
+            line(
+                &mut app,
+                r#"{"type":"input_taken","input_seq":2,"source":"user","kind":"turn","waiting":1}"#,
+            );
+            let (top, viewport) = screen_parts(&mut app, w, h);
+            assert_eq!(
+                top.iter().filter(|r| r.contains("second")).count(),
+                1,
+                "{top:?}"
+            );
+            assert!(
+                viewport.iter().any(|r| r.contains("queued (1)")),
+                "{viewport:?}"
+            );
+            assert_golden(&format!("taken-echo.{w}x{h}.txt"), &screen(&mut app, w, h));
+        }
+    }
+
+    const TOKEN_ACTION: &str = "curl -H 'Authorization: token ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' https://api.github.com/user";
+    const MASKED_ACTION: &str =
+        "curl -H 'Authorization: token [REDACTED:github-token]' https://api.github.com/user";
+
+    /// An armed approval card for `request` (the draw arms it; aged past `ARM_DELAY`).
+    fn armed_card(action: &str, display: Option<&str>) -> App {
+        let mut app = queue_tests::new_app(true);
+        let mut request = serde_json::json!({
+            "type": "approval_request", "id": "r1", "tool": "bash",
+            "action": action, "action_hash": "h", "tier": "require_approval",
+            "rule": "network", "reason": "network call",
+        });
+        if let Some(display) = display {
+            request["action_display"] = display.into();
+        }
+        line(&mut app, &request.to_string());
+        let _ = screen_parts(&mut app, 120, 40);
+        let (id, at) = app.card_shown.clone().expect("the draw armed the card");
+        app.card_shown = Some((id, at.checked_sub(ARM_DELAY).unwrap_or(at)));
+        app
+    }
+
+    fn key(app: &mut App, code: KeyCode, stdin: Option<&mut dyn Write>) {
+        on_key(KeyEvent::new(code, KeyModifiers::NONE), app, stdin).unwrap();
+    }
+
+    /// G-U4 (B53 chela#1248/#1148): a masked card never shows the raw token, keeps the
+    /// producer's marker, and `e` is refused (a masked action is deny-only).
+    #[test]
+    fn g_u4_masked_approval_card() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let mut app = armed_card(TOKEN_ACTION, Some(MASKED_ACTION));
+            key(&mut app, KeyCode::Char('e'), None);
+            assert!(app
+                .live
+                .pending_approval
+                .as_ref()
+                .is_some_and(|a| !a.editing));
+            let text = screen(&mut app, w, h);
+            assert!(!text.contains("ghp_"), "{text}");
+            // The refused `e` seeds nothing: the edit buffer holds no token either.
+            let buffer = app.input.take();
+            assert!(!buffer.contains("ghp_"), "edit buffer: {buffer:?}");
+            assert!(approval::count_markers(&text) >= approval::count_markers(MASKED_ACTION));
+            assert_golden(&format!("masked-card.{w}x{h}.txt"), &text);
+        }
+    }
+
+    /// G-U5 (B53 chela#1307): in an edit, Enter within `PASTE_SETTLE` of a paste is
+    /// refused with the settle notice, and nothing is sent.
+    #[test]
+    fn g_u5_paste_settle_notice() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let mut app = armed_card("rm -rf /tmp/bux", None);
+            key(&mut app, KeyCode::Char('e'), None);
+            assert!(app
+                .live
+                .pending_approval
+                .as_ref()
+                .is_some_and(|a| a.editing));
+            on_paste(&mut app, " --verbose");
+            let mut sent = Vec::new();
+            key(&mut app, KeyCode::Enter, Some(&mut sent));
+            assert!(sent.is_empty(), "the decision was not sent");
+            assert!(app
+                .live
+                .pending_approval
+                .as_ref()
+                .is_some_and(|a| a.editing));
+            let text = screen(&mut app, w, h);
+            assert!(text.contains(PASTE_SETTLE_NOTICE), "{text}");
+            assert_golden(&format!("paste-settle.{w}x{h}.txt"), &text);
+        }
+    }
+
+    /// G-U6 (chela#1071): 600 lines and the close, then quit: the last screen still has
+    /// the last assistant line and the reason.
+    #[test]
+    fn g_u6_exit_drain() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let mut app = queue_tests::new_app(true);
+            let (tx, rx) = mpsc::channel();
+            for i in 1..=600 {
+                let json = format!(r#"{{"type":"message","text":"line {i:03}"}}"#);
+                tx.send(Msg::Line(json)).unwrap();
+            }
+            tx.send(Msg::Closed(
+                "chela is no longer running (output closed)".into(),
+            ))
+            .unwrap();
+            quit(&mut app);
+            exit_drain(&mut app, &rx, w);
+            let text = screen(&mut app, w, h);
+            assert!(text.contains("line 600"), "{text}");
+            assert!(text.contains("output closed"), "{text}");
+            assert_golden(&format!("exit-drain.{w}x{h}.txt"), &text);
         }
     }
 }

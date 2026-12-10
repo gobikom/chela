@@ -11,7 +11,7 @@
 //! an error. No default wall-clock cap: a child is killed only when its events log shows no
 //! progress for [`STALL`] (heartbeats do not count), or when the caller set `timeout_secs`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -193,6 +193,8 @@ impl Default for Background {
 #[derive(Default)]
 struct BackgroundState {
     running: usize,
+    /// chela#1011 UX4: one entry per running background agent, keyed by call id.
+    entries: HashMap<String, BgEntry>,
     done: Vec<String>,
     /// chela#999: children holding a slot, and accepted calls waiting for one.
     active: usize,
@@ -204,6 +206,26 @@ impl BackgroundState {
     fn ready(&self) -> bool {
         !self.done.is_empty() || self.credit_stop.is_some()
     }
+}
+
+/// chela#1011 UX4: what a running background entry is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BgKind {
+    Agent,
+    Monitor,
+}
+
+/// chela#1011 UX4: one running background agent or monitor, read-only (tray, `/bg`,
+/// chela#999 `/proactive status`).
+#[derive(Debug, Clone)]
+pub struct BgEntry {
+    /// Call id (agent) or monitor id.
+    pub id: String,
+    pub kind: BgKind,
+    /// Agent: registry name. Monitor: its description, redacted when it has a redactor.
+    pub label: String,
+    pub started: Instant,
+    pub last_activity: Instant,
 }
 
 impl Background {
@@ -279,6 +301,39 @@ impl Background {
         state.ready()
     }
 
+    /// chela#1011 UX4: the running background agents, oldest first.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<BgEntry> {
+        let mut entries: Vec<BgEntry> = self.lock().entries.values().cloned().collect();
+        entries.sort_by_key(|e| e.started);
+        entries
+    }
+
+    /// chela#1011 UX4: note progress of a running agent (no-op for an unknown id).
+    pub fn touch(&self, id: &str) {
+        if let Some(entry) = self.lock().entries.get_mut(id) {
+            entry.last_activity = Instant::now();
+        }
+    }
+
+    /// chela#1011 UX4: a background agent's worker is about to run (past the queue
+    /// and the gate), so the tray shows it. Removed by [`Reservation`]'s drop.
+    fn track(&self, id: &str, label: &str) {
+        let now = Instant::now();
+        let entry = BgEntry {
+            id: id.to_string(),
+            kind: BgKind::Agent,
+            label: label.to_string(),
+            started: now,
+            last_activity: now,
+        };
+        self.lock().entries.insert(id.to_string(), entry);
+    }
+
+    fn forget(&self, id: &str) {
+        self.lock().entries.remove(id);
+    }
+
     /// Reserve an active slot or a place in the queue.
     fn admit(self: &Arc<Self>) -> Result<Reservation, ToolError> {
         if self.halted() {
@@ -302,6 +357,7 @@ impl Background {
             round: None,
             outcome: None,
             credit_stop: None,
+            entry: None,
         })
     }
 
@@ -386,10 +442,16 @@ struct Reservation {
     round: Option<(Arc<Round>, usize)>,
     outcome: Option<ItemOutcome>,
     credit_stop: Option<Box<(String, RuntimeError)>>,
+    /// chela#1011 UX4: the tray entry this slot's worker inserted; forgotten on every
+    /// exit (ok, error, panic, refused while queued, failed spawn) by the drop below.
+    entry: Option<String>,
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        if let Some(id) = self.entry.take() {
+            self.background.forget(&id);
+        }
         // A round member never pushes its own notice: only the last one pushes the round's.
         // The round lock is released before `unadmit` takes the state lock.
         let notice = match self.round.take() {
@@ -1161,6 +1223,8 @@ impl SubagentContext {
                         Ok(None) => {}
                     }
                 }
+                ctx.background.track(&id, &kind);
+                slot.entry = Some(id.clone());
                 match ctx.run_parsed(&id, parsed, false, &mut cost) {
                     Ok(text) => (ItemStatus::Ok, text),
                     Err(error) => {
@@ -1391,7 +1455,7 @@ impl SubagentContext {
                 eprintln!("[agents] timeout_secs {requested} raised to floor {floor}")
             },
         );
-        let outcome = self.wait(&mut child, cap, group);
+        let outcome = self.wait(call_id, &mut child, cap, group);
         // After the wait: the child creates its log during startup, so a lookup right
         // after spawn would usually find nothing.
         let child_log = find_log_in(&self.logs(), pid);
@@ -1629,7 +1693,13 @@ impl SubagentContext {
         })
     }
 
-    fn wait(&self, child: &mut Child, cap: Option<Duration>, group: TrackedGroup) -> Wait {
+    fn wait(
+        &self,
+        call_id: &str,
+        child: &mut Child,
+        cap: Option<Duration>,
+        group: TrackedGroup,
+    ) -> Wait {
         let pid = child.id();
         let pgid = pid as i32;
         let (logs, began) = (self.logs(), Instant::now());
@@ -1651,6 +1721,7 @@ impl SubagentContext {
                     .is_some_and(CancellationToken::is_cancelled);
             if tick % SCAN_EVERY == 0 && progress.advance(&logs, pid) {
                 last_progress = Instant::now();
+                self.background.touch(call_id);
             }
             tick = tick.wrapping_add(1);
             let capped = cap.filter(|c| began.elapsed() >= *c);
@@ -4085,9 +4156,125 @@ mod tests {
             ctx.background.wait(Duration::from_secs(10)),
             "a panicked background agent was never reported; the turn would wait forever"
         );
+        assert!(
+            ctx.background.snapshot().is_empty(),
+            "UX4: a panicked worker leaves no tray entry"
+        );
         let mut parent = f.ctx();
         parent.background = ctx.background.clone();
         assert_parent_outcome(parent, "bgpanic", 0, Some("child_credit_status_unknown"));
+    }
+
+    /// chela#1011 UX4 T21: `snapshot()` lists each running background agent by its
+    /// registry name and empties as they finish; `outstanding()` is unchanged.
+    #[test]
+    fn background_snapshot_lists_running_agents_until_they_finish() {
+        let script = format!("sleep 2\n{}", writes("later"));
+        let f = Fixture::new("bgsnap", &script);
+        let ctx = ctx_arc(&f);
+        assert!(ctx.background.snapshot().is_empty());
+        for id in ["bgs1", "bgs2"] {
+            ctx.dispatch(id, &call_for(id, r#","run_in_background":true"#).2)
+                .expect("started");
+        }
+        // The entry is inserted by the worker once it runs, so wait for both.
+        let snap = snapshot_len(&ctx.background, 2);
+        assert_eq!(snap.len(), 2, "{snap:?}");
+        assert!(snap
+            .iter()
+            .all(|e| e.kind == BgKind::Agent && e.label == "rev"));
+        let mut ids: Vec<&str> = snap.iter().map(|e| e.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["bgs1", "bgs2"]);
+        assert!(ctx.background.outstanding());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut notices = Vec::new();
+        while notices.len() < 2 && Instant::now() < deadline {
+            ctx.background.wait(Duration::from_secs(5));
+            notices.extend(ctx.background.take());
+        }
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(ctx.background.snapshot().is_empty());
+        assert!(!ctx.background.outstanding());
+    }
+
+    /// chela#1011 UX4 T22: a background agent whose child cannot start leaves no entry.
+    #[test]
+    fn background_spawn_failure_leaves_no_snapshot_entry() {
+        let f = Fixture::new("bgnospawn", "exit 0");
+        let mut ctx = f.ctx();
+        ctx.chela_bin = f.dir.join("does-not-exist");
+        let ctx = Arc::new(ctx);
+        ctx.dispatch("bgx", &call_for("bgx", r#","run_in_background":true"#).2)
+            .expect("started");
+        assert!(ctx.background.wait(Duration::from_secs(20)));
+        assert!(ctx.background.take()[0].contains("finished: error"));
+        assert!(ctx.background.snapshot().is_empty());
+        let bg = Background::default();
+        bg.touch("unknown");
+        assert!(
+            bg.snapshot().is_empty(),
+            "touch of an unknown id adds nothing"
+        );
+    }
+
+    /// Wait (up to 20 s) until the snapshot holds `n` entries; returns the last one.
+    fn snapshot_len(bg: &Background, n: usize) -> Vec<BgEntry> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let snap = bg.snapshot();
+            if snap.len() == n || Instant::now() >= deadline {
+                return snap;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// BUX-1 §3.3: a queued agent is never shown as running; it appears once its worker
+    /// starts, and the tray empties when both finish.
+    #[test]
+    fn background_snapshot_holds_the_active_agent_not_the_queued_one() {
+        let f = Fixture::new("bgsnapq", "echo start >> \"$0.trace\"\nsleep 2");
+        let ctx = capped(&f, 1, 1);
+        assert_eq!(status(&ctx.dispatch("r", &call_for("r", BG).2)), "running");
+        assert_eq!(status(&ctx.dispatch("w", &call_for("w", BG).2)), "queued");
+        started(&f);
+        let snap = snapshot_len(&ctx.background, 1);
+        let ids: Vec<&str> = snap.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["r"], "the queued agent is not running yet");
+        let done = notices(&ctx, 2);
+        assert_eq!(done.len(), 2, "{done:?}");
+        assert!(ctx.background.snapshot().is_empty());
+    }
+
+    /// BUX-1 §3.3: a worker thread that cannot start never inserts an entry.
+    #[test]
+    fn background_failed_thread_start_leaves_no_snapshot_entry() {
+        let f = Fixture::new("bgthreadfail", "exit 0");
+        let ctx = ctx_arc(&f);
+        let slot = ctx.background.admit().unwrap();
+        let parsed = parse_input(&call_for("t", BG).2).unwrap();
+        ctx.start_background_with("t", parsed, slot, |_| {
+            Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+        })
+        .unwrap_err();
+        assert!(ctx.background.snapshot().is_empty());
+        assert!(!ctx.background.outstanding());
+    }
+
+    /// BUX-1 §3.3: fan-out members are tracked under their member ids.
+    #[test]
+    fn background_fanout_members_appear_as_call_index() {
+        let f = Fixture::new("bgfansnap", &fan_script("sleep 2"));
+        let ctx = ctx_arc(&f);
+        fan(&ctx, "call", &fan_call(2));
+        let snap = snapshot_len(&ctx.background, 2);
+        let mut ids: Vec<&str> = snap.iter().map(|e| e.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["call#0", "call#1"], "{snap:?}");
+        let done = notices(&ctx, 1);
+        assert_eq!(done.len(), 1, "one round notice: {done:?}");
+        assert!(ctx.background.snapshot().is_empty());
     }
 
     #[test]

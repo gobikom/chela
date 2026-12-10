@@ -2634,6 +2634,419 @@ mod tests {
             assert_eq!(usage, has_usage, "{response}: {events:?}");
         }
     }
+
+    // ---- chela#1011 UX5a: capture one reasoning-summary stream (measure only) ----
+
+    /// Keys whose values are ids, cache keys or opaque blobs. Replaced in memory
+    /// before a captured stream is written.
+    const UX5A_SCRUB_KEYS: &[&str] = &[
+        "id",
+        "item_id",
+        "response_id",
+        "previous_response_id",
+        "prompt_cache_key",
+        "user",
+        "safety_identifier",
+        "encrypted_content",
+        "instructions",
+    ];
+
+    /// Objects emptied to `{}`: `metadata`, and `attribution`, whose map is
+    /// keyed by item ids (a key is never rewritten by [`UX5A_SCRUB_KEYS`]).
+    const UX5A_EMPTY_KEYS: &[&str] = &["metadata", "attribution"];
+
+    /// True when `text` holds a server id shape that survived scrubbing:
+    /// `msg_`, `resp_`, `rs_` or `fc_` followed by 16 or more hex digits,
+    /// in a value or in a key.
+    fn has_id_shaped_token(text: &str) -> bool {
+        ["msg_", "resp_", "rs_", "fc_"].iter().any(|prefix| {
+            text.match_indices(prefix).any(|(at, _)| {
+                text[at + prefix.len()..]
+                    .chars()
+                    .take_while(char::is_ascii_hexdigit)
+                    .count()
+                    >= 16
+            })
+        })
+    }
+
+    fn scrub_value(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, inner) in map.iter_mut() {
+                    if UX5A_EMPTY_KEYS.contains(&key.as_str()) {
+                        *inner = json!({});
+                    } else if UX5A_SCRUB_KEYS.contains(&key.as_str()) {
+                        *inner = json!("<scrubbed>");
+                    } else {
+                        scrub_value(inner);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(scrub_value),
+            _ => {}
+        }
+    }
+
+    /// Test-only scrubber for a captured SSE stream: keeps `event:` lines,
+    /// rewrites each `data:` JSON with [`UX5A_SCRUB_KEYS`] replaced, drops every
+    /// other line, and refuses (panics) when a held secret or an id-shaped
+    /// token survives. `secrets` pairs a kind name with its value; the panic
+    /// names the kind, never the value. An empty value is skipped (it would
+    /// match everything).
+    fn scrub_sse(raw: &str, secrets: &[(&str, &str)]) -> String {
+        let mut out = String::new();
+        for frame in raw.replace("\r\n", "\n").split("\n\n") {
+            if frame.trim().is_empty() {
+                continue;
+            }
+            for line in frame.lines() {
+                if line.starts_with("event:") {
+                    out.push_str(line);
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    match serde_json::from_str::<Value>(rest.trim_start()) {
+                        Ok(mut value) => {
+                            scrub_value(&mut value);
+                            out.push_str("data: ");
+                            out.push_str(&value.to_string());
+                        }
+                        Err(_) => out.push_str("data: \"<unparsed frame dropped>\""),
+                    }
+                } else {
+                    continue;
+                }
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        for (kind, secret) in secrets {
+            assert!(
+                secret.is_empty() || !out.contains(secret),
+                "scrubbed capture still contains the {kind} (value not printed)"
+            );
+        }
+        assert!(
+            !has_id_shaped_token(&out),
+            "scrubbed capture still contains a server id (value not printed)"
+        );
+        out
+    }
+
+    #[test]
+    fn scrub_sse_empties_an_id_keyed_attribution_map() {
+        let raw = "event: response.completed\n\
+                   data: {\"response\":{\"usage\":{\"output_tokens\":5,\"attribution\":{\"items\":{\"msg_00dfe3835f66aa11bb22\":{\"output_tokens\":5}}}}}}\n\n";
+        let out = scrub_sse(raw, &[]);
+        assert!(!out.contains("msg_"), "{out}");
+        assert!(out.contains("\"attribution\":{}"), "{out}");
+        assert!(out.contains("\"output_tokens\":5"), "{out}");
+    }
+
+    #[test]
+    #[should_panic(expected = "still contains a server id (value not printed)")]
+    fn scrub_sse_panics_when_an_id_survives_in_a_key() {
+        let raw = "event: response.completed\n\
+                   data: {\"other\":{\"rs_0123456789abcdef01\":1}}\n\n";
+        scrub_sse(raw, &[]);
+    }
+
+    #[test]
+    fn id_shape_needs_sixteen_hex_digits() {
+        assert!(has_id_shaped_token("x msg_0123456789abcdef y"));
+        assert!(!has_id_shaped_token("msg_0123456789abcde"));
+        assert!(!has_id_shaped_token("resp_<scrubbed> fc_call"));
+    }
+
+    #[test]
+    fn scrub_sse_removes_ids_and_refuses_a_leftover_secret() {
+        let raw = "event: response.created\n\
+                   data: {\"response\":{\"id\":\"resp_1\",\"metadata\":{\"k\":\"v\"}}}\n\n\
+                   event: response.output_item.done\n\
+                   data: {\"item\":{\"id\":\"rs_2\",\"encrypted_content\":\"blob\"},\"item_id\":\"rs_2\"}\n\n\
+                   data: [DONE]\n\n";
+        let out = scrub_sse(
+            raw,
+            &[("access token", "tok-secret"), ("refresh token", "")],
+        );
+        for gone in ["resp_1", "rs_2", "blob", "\"k\""] {
+            assert!(!out.contains(gone), "{gone} survived: {out}");
+        }
+        assert_eq!(out.matches("\"<scrubbed>\"").count(), 4, "{out}");
+        assert!(out.contains("\"metadata\":{}"), "{out}");
+        assert!(out.contains("data: \"<unparsed frame dropped>\""), "{out}");
+        assert!(out.contains("event: response.output_item.done\n"), "{out}");
+    }
+
+    #[test]
+    #[should_panic(expected = "still contains the account id (value not printed)")]
+    fn scrub_sse_panics_when_a_secret_is_left_in_free_text() {
+        let raw = "event: response.output_text.delta\n\
+                   data: {\"delta\":\"your account is acct-123\"}\n\n";
+        scrub_sse(raw, &[("account id", "acct-123")]);
+    }
+
+    /// Event-type counts (from `event:` lines, else the JSON `type`) and the
+    /// `usage` of `response.completed`, the only response data the capture prints.
+    fn ux5a_summary(sse: &str) -> (std::collections::BTreeMap<String, usize>, Value) {
+        let mut counts = std::collections::BTreeMap::new();
+        let mut usage = Value::Null;
+        for frame in sse.replace("\r\n", "\n").split("\n\n") {
+            let mut kind = None;
+            let mut data = None;
+            for line in frame.lines() {
+                if let Some(rest) = line.strip_prefix("event:") {
+                    kind = Some(rest.trim().to_string());
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    data = serde_json::from_str::<Value>(rest.trim_start()).ok();
+                }
+            }
+            let kind = kind.or_else(|| {
+                data.as_ref()
+                    .and_then(|d| d["type"].as_str().map(str::to_string))
+            });
+            let Some(kind) = kind else { continue };
+            if kind == "response.completed" {
+                if let Some(u) = data.as_ref().map(|d| &d["response"]["usage"]) {
+                    usage = json!({
+                        "input_tokens": u["input_tokens"],
+                        "output_tokens": u["output_tokens"],
+                        "input_tokens_details": u["input_tokens_details"],
+                        "output_tokens_details": u["output_tokens_details"],
+                    });
+                }
+            }
+            *counts.entry(kind).or_insert(0) += 1;
+        }
+        (counts, usage)
+    }
+
+    /// chela#1011 UX5a: one live capture of the chatgpt-codex stream with
+    /// `reasoning.summary = "auto"`, sending exactly what production sends
+    /// (`request_headers` + `build_body`) plus that one field. Opt-in: needs
+    /// `CHELA_UX5A_CAPTURE=1` and the stored subscription credential; it fails
+    /// (never skips) without them, and never prints the credential, the
+    /// headers, the request body or any response field other than event-type
+    /// counts and `usage`. At most three calls (A with the field, B control
+    /// without it, C with `effort` too only when A carried no summary event).
+    #[test]
+    #[ignore = "opt-in: one live chatgpt-codex call on the stored subscription credential — see chela#1011 UX5a"]
+    fn capture_reasoning_summary_stream() {
+        assert_eq!(
+            std::env::var("CHELA_UX5A_CAPTURE").as_deref(),
+            Ok("1"),
+            "set CHELA_UX5A_CAPTURE=1 to run the live capture"
+        );
+        let profile = std::env::var("CHELA_UX5A_PROFILE").unwrap_or_else(|_| "default".to_string());
+        let model = std::env::var("CHELA_UX5A_MODEL")
+            .unwrap_or_else(|_| "chatgpt-codex/gpt-6.2-sol".to_string());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let Ok(Some(auth)) =
+            runtime.block_on(crate::codex_auth_store::resolve_for_profile(&profile))
+        else {
+            panic!("no Codex credential for profile {profile} (value never printed)");
+        };
+        let client = ResponsesApiClient::new(
+            Credential::new(auth.access_token.clone()),
+            auth.account_id.clone(),
+        );
+        let question = ConversationMessage::user_text(
+            "A farmer has 17 sheep; all but 9 run away. How many are left? \
+             Answer with one number.",
+        );
+        let request = ResponsesApiRequest {
+            model: model.clone(),
+            input: messages_to_responses_input(None, &[question], None),
+            tools: vec![],
+            prompt_cache_key: "ux5a-capture".to_string(),
+        };
+        let headers = client.request_headers(&request).expect("request headers");
+
+        // Ok(body text) on 2xx; Err(error code) otherwise (the error body is not kept).
+        let send = |reasoning: Option<Value>| -> (u16, Result<String, Option<String>>) {
+            let mut body = build_body(&request);
+            if let Some(reasoning) = reasoning {
+                body["reasoning"] = reasoning;
+            }
+            runtime.block_on(async {
+                let response = client
+                    .http
+                    .post(&client.base_url)
+                    .headers(headers.clone())
+                    .body(body.to_string())
+                    .send()
+                    .await
+                    .expect("no response arrived from the Codex endpoint");
+                let status = response.status();
+                if status.is_success() {
+                    let text = response.text().await.expect("read the 2xx stream");
+                    (status.as_u16(), Ok(text))
+                } else {
+                    let body_text = crate::error::read_error_body(response).await;
+                    (
+                        status.as_u16(),
+                        Err(crate::error::parse_error_code(&body_text)),
+                    )
+                }
+            })
+        };
+        let has_summary = |counts: &std::collections::BTreeMap<String, usize>| {
+            counts
+                .keys()
+                .any(|kind| kind.starts_with("response.reasoning_summary"))
+        };
+        let report =
+            |run: &str, status: u16, outcome: &Result<String, Option<String>>| match outcome {
+                Ok(text) => {
+                    let (counts, usage) = ux5a_summary(text);
+                    println!("run {run}: model {model} status {status}");
+                    println!("run {run}: events {counts:?}");
+                    println!("run {run}: usage {usage}");
+                    has_summary(&counts)
+                }
+                Err(code) => {
+                    println!("run {run}: model {model} status {status} error code {code:?}");
+                    false
+                }
+            };
+
+        let (status_a, run_a) = send(Some(json!({ "summary": "auto" })));
+        let a_summary = report("A", status_a, &run_a);
+        let (status_b, run_b) = send(None);
+        report("B", status_b, &run_b);
+        let mut chosen = run_a.as_ref().ok().map(|text| ("A", text.clone()));
+        if run_a.is_ok() && !a_summary {
+            let (status_c, run_c) = send(Some(json!({ "effort": "medium", "summary": "auto" })));
+            if report("C", status_c, &run_c) {
+                chosen = run_c.ok().map(|text| ("C", text));
+            }
+        }
+        let Some((run, text)) = chosen else {
+            println!("fixture: not written (run A rejected)");
+            return;
+        };
+        let secrets = [
+            ("access token", auth.access_token.as_str()),
+            ("refresh token", auth.refresh_token.as_str()),
+            ("account id", auth.account_id.as_str()),
+            ("cache key", request.prompt_cache_key.as_str()),
+        ];
+        let scrubbed = scrub_sse(&text, &secrets);
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/codex-reasoning-summary.sse"
+        );
+        std::fs::write(path, scrubbed).expect("write the fixture");
+        println!("fixture: written from run {run}");
+    }
+
+    /// chela#1011 UX5a T3: the committed capture replays through today's parser
+    /// frame by frame, split exactly as `stream()` splits it, and the parser
+    /// ignores any reasoning summary the stream carries.
+    #[test]
+    fn fixture_replays_through_todays_parser() {
+        let raw = include_str!("../tests/fixtures/codex-reasoning-summary.sse");
+        // The committed fixture is already in scrubbed form: scrubbing it again
+        // changes nothing and finds no surviving id.
+        assert_eq!(scrub_sse(raw, &[]), raw, "fixture is not fully scrubbed");
+        let (events, completed, stream_error) = replay_frames(raw);
+        assert!(completed, "{events:?}");
+        assert!(stream_error.is_none(), "{stream_error:?}");
+        let text = text_of(&events);
+        assert!(!text.is_empty(), "{events:?}");
+        let usage = events
+            .iter()
+            .filter(|event| matches!(event, AssistantEvent::Usage(_)))
+            .count();
+        assert_eq!(usage, 1, "{events:?}");
+        // Summary text the capture carries (none in the committed run) must not
+        // reach the text the user sees.
+        assert_eq!(
+            summary_frames_checked(raw, &text),
+            raw.split("\n\n")
+                .filter(|f| f.contains("response.reasoning_summary"))
+                .count()
+        );
+    }
+
+    /// chela#1083: the leak check above never ran on the committed capture (it has no
+    /// summary frame), so it is proven here on a synthetic one: the loop runs, and the
+    /// summary canary never reaches the visible text.
+    #[test]
+    fn summary_leak_check_runs_on_a_synthetic_summary_frame() {
+        let frame = |kind: &str, body: &str| {
+            format!("event: {kind}\ndata: {{\"type\":\"{kind}\",{body}}}\n\n")
+        };
+        let raw = [
+            frame("response.output_text.delta", r#""delta":"visible answer""#),
+            frame(
+                "response.reasoning_summary_text.delta",
+                r#""delta":"SUMMARY-LEAK-CANARY""#,
+            ),
+            frame("response.output_text.delta", r#""delta":" done""#),
+        ]
+        .concat();
+        let (events, _, _) = replay_frames(&raw);
+        let text = text_of(&events);
+        assert!(text.contains("visible answer"), "{events:?}");
+        assert!(!text.contains("SUMMARY-LEAK-CANARY"), "{text}");
+        assert!(
+            summary_frames_checked(&raw, &text) >= 1,
+            "the leak loop ran"
+        );
+    }
+
+    type Replayed = (Vec<AssistantEvent>, bool, Option<String>);
+
+    fn replay_frames(raw: &str) -> Replayed {
+        let (mut events, mut tools, mut completed, mut stream_error) =
+            (Vec::new(), Vec::new(), false, None);
+        let mut buffer = raw.as_bytes().to_vec();
+        while let Some((pos, sep_len)) = next_sse_boundary(&buffer) {
+            let frame: Vec<u8> = buffer.drain(..pos + sep_len).collect();
+            parse_sse_frame(
+                &String::from_utf8_lossy(&frame),
+                &mut events,
+                &mut tools,
+                &mut completed,
+                &mut stream_error,
+            );
+        }
+        (events, completed, stream_error.map(|e| format!("{e:?}")))
+    }
+
+    fn text_of(events: &[AssistantEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AssistantEvent::TextDelta(delta) => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Asserts no reasoning-summary frame's text is in `text`; returns how many it checked.
+    fn summary_frames_checked(raw: &str, text: &str) -> usize {
+        let mut checked = 0;
+        for frame in raw.split("\n\n") {
+            if !frame.contains("response.reasoning_summary") {
+                continue;
+            }
+            let Some(data) = frame.lines().find_map(|l| l.strip_prefix("data:")) else {
+                continue;
+            };
+            checked += 1;
+            let value: Value = serde_json::from_str(data.trim_start()).expect("fixture JSON");
+            for key in ["delta", "text"] {
+                if let Some(summary) = value[key].as_str().filter(|s| s.len() > 1) {
+                    assert!(!text.contains(summary), "summary text leaked: {summary}");
+                }
+            }
+        }
+        checked
+    }
 }
 
 /// chela#1262: a 500 whose body never arrives ends at the attempt deadline, not `READ_TIMEOUT`.

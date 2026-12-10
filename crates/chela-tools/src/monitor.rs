@@ -42,6 +42,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use chela_context::redactor::SecretRedactor;
+
+use crate::subagent::{BgEntry, BgKind};
 use serde::Deserialize;
 
 use crate::bash::{prepare_command, preset_sandbox_status, require_operator_confinement};
@@ -525,6 +527,64 @@ impl Default for RedactionPipeline {
 
 // ========================= supervisor =========================
 
+/// chela#1011 UX4: a cloneable, read-only view of the running monitors (tray, `/bg`,
+/// chela#999 `/proactive status`).
+#[derive(Clone)]
+pub struct MonitorSnapshot {
+    shared: Arc<SupervisorShared>,
+}
+
+/// chela#1053 M1: a monitor description as the tray and `/bg` show it. Normalised
+/// first (one line, no controls, bidi or zero-width characters), THEN redacted for
+/// display (known values and credential shapes), so a secret split by an invisible
+/// character is joined before the redactor looks. With no redactor, the credential
+/// shapes are still scrubbed. BUX-1 S2: chela's tray/`/bg` view runs every label,
+/// agent registry names included, through this one function.
+#[must_use]
+pub fn display_label(description: &str, redactor: Option<&SecretRedactor>) -> String {
+    let visible = chela_transport::text::visible_one_line(description);
+    match redactor {
+        Some(redactor) => redactor.redact_for_display(&visible),
+        None => chela_transport::scrub::pattern_scrub(&visible),
+    }
+}
+
+impl MonitorSnapshot {
+    /// Running monitors, oldest first. The description goes through the monitor's own
+    /// redactor when it has one; the lock is held only to copy.
+    #[must_use]
+    pub fn entries(&self) -> Vec<BgEntry> {
+        let running: Vec<_> = {
+            let inner = self.shared.inner.lock().unwrap_or_else(poisoned);
+            inner
+                .active
+                .iter()
+                .filter(|(_, h)| matches!(h.state, MonitorState::Running))
+                .map(|(id, h)| {
+                    (
+                        id.clone(),
+                        h.description.clone(),
+                        h.redactor.clone(),
+                        h.started,
+                    )
+                })
+                .collect()
+        };
+        let mut entries: Vec<BgEntry> = running
+            .into_iter()
+            .map(|(id, description, redactor, started)| BgEntry {
+                id,
+                kind: BgKind::Monitor,
+                label: display_label(&description, redactor.as_ref()),
+                started,
+                last_activity: started,
+            })
+            .collect();
+        entries.sort_by_key(|e| e.started);
+        entries
+    }
+}
+
 /// Session-owned monitor supervisor. Plain field on `ChelaToolExecutor`; no
 /// `Arc<Mutex<Supervisor>>` — the executor owns it and both call paths reach it
 /// through `self.executor`.
@@ -595,6 +655,8 @@ struct MonitorHandle {
     stderr_pipe: RedactionPipeline,
     /// Absolute TTL deadline — never reset by polling.
     deadline: Instant,
+    /// chela#1011 UX4: when the monitor was started (tray / `/bg` age).
+    started: Instant,
     description: String,
     redactor: Option<SecretRedactor>,
 }
@@ -696,6 +758,14 @@ impl MonitorSupervisor {
         Self {
             shared,
             reaper_handle: Some(reaper_handle),
+        }
+    }
+
+    /// chela#1011 UX4: a read-only view of the running monitors.
+    #[must_use]
+    pub fn snapshot_handle(&self) -> MonitorSnapshot {
+        MonitorSnapshot {
+            shared: Arc::clone(&self.shared),
         }
     }
 
@@ -844,6 +914,7 @@ impl MonitorSupervisor {
             stdout_pipe: RedactionPipeline::new(),
             stderr_pipe: RedactionPipeline::new(),
             deadline,
+            started: Instant::now(),
             description: input.description.clone(),
             redactor,
         };
@@ -2548,6 +2619,7 @@ mod tests_isolation {
             stdout_pipe: RedactionPipeline::new(),
             stderr_pipe: RedactionPipeline::new(),
             deadline: Instant::now() + Duration::from_secs(60),
+            started: Instant::now(),
             description: "chela#633 test".to_string(),
             redactor: None,
         }
@@ -2857,5 +2929,83 @@ mod tests_isolation {
             let r = check_handle(&mut handle, PAGE_BUDGET_BYTES).expect("check");
             assert_eq!(r.dropped_bytes, 0, "stderr={stderr}: {r:?}");
         }
+    }
+}
+
+/// chela#1011 UX4: the read-only monitor snapshot (tray, `/bg`).
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    fn input(command: &str, description: &str) -> MonitorStartInput {
+        serde_json::from_value(serde_json::json!({
+            "command": command,
+            "description": description,
+            "timeoutSecs": 60,
+        }))
+        .expect("valid input")
+    }
+
+    /// T23: a running monitor is listed with its id and dropped after `stop`.
+    #[test]
+    fn monitor_snapshot_lists_running_and_drops_stopped() {
+        let mut sup = MonitorSupervisor::new();
+        let snap = sup.snapshot_handle();
+        assert!(snap.entries().is_empty());
+        let id = sup
+            .start(&input("sleep 30", "ci watch"), None)
+            .expect("start");
+        let entries = snap.entries();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].id, id);
+        assert_eq!(entries[0].kind, BgKind::Monitor);
+        assert_eq!(entries[0].label, "ci watch");
+        sup.stop(&id).expect("stop");
+        assert!(snap.entries().is_empty(), "a stopped monitor is not listed");
+    }
+
+    /// T20c: a description containing a secret the monitor's redactor knows never
+    /// reaches the snapshot.
+    #[test]
+    fn monitor_snapshot_redacts_the_description() {
+        let mut secrets = std::collections::HashMap::new();
+        secrets.insert("API_KEY".to_string(), "sekritvalue".to_string());
+        let redactor = SecretRedactor::new(&secrets);
+        let mut sup = MonitorSupervisor::new();
+        let id = sup
+            .start(&input("sleep 30", "poll with sekritvalue"), Some(redactor))
+            .expect("start");
+        let label = sup.snapshot_handle().entries()[0].label.clone();
+        assert!(!label.contains("sekritvalue"), "{label}");
+        assert!(label.contains("[REDACTED:API_KEY]"), "{label}");
+        sup.stop(&id).expect("stop");
+    }
+
+    /// chela#1053 M1: a known secret split by a zero-width character is joined BEFORE
+    /// the redactor runs, so it never reaches the tray; without a redactor the
+    /// credential shapes are still scrubbed.
+    #[test]
+    fn monitor_label_normalises_before_redacting() {
+        let mut secrets = std::collections::HashMap::new();
+        secrets.insert("BUX_SECRET".to_string(), "sekritvalue123456".to_string());
+        let redactor = SecretRedactor::new(&secrets);
+        for description in [
+            "watch sek\u{200B}ritvalue123456",
+            "watch sek\u{200D}ritvalue123456",
+            "watch sek\u{2028}ritvalue123456 now",
+        ] {
+            let label = display_label(description, Some(&redactor));
+            if description.contains('\u{2028}') {
+                // A line separator is a visible space, so nothing is joined.
+                assert!(!label.contains('\u{2028}'), "{label:?}");
+                continue;
+            }
+            assert!(label.contains("[REDACTED"), "{description:?} -> {label}");
+            assert!(!label.contains("sekritvalue"), "{description:?} -> {label}");
+        }
+        let token = format!("ghp_{}", "a".repeat(36));
+        let label = display_label(&format!("poll {token}"), None);
+        assert!(!label.contains("ghp_"), "{label}");
+        assert!(label.contains("[REDACTED"), "{label}");
     }
 }

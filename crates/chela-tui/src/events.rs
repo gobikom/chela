@@ -11,6 +11,7 @@ use ratatui::text::Span;
 use serde_json::Value;
 
 use crate::approval::PendingApproval;
+use crate::queue::InputFact;
 
 pub type Logical = Vec<Span<'static>>;
 
@@ -127,6 +128,14 @@ pub struct Live {
     /// to restore into `app.input` when `pending_edit_interrupted` is set —
     /// `None` means the draft was empty, not that nothing needs restoring.
     pub interrupted_draft: Option<String>,
+    /// chela#1013: `process_start.input_events` — chela reports its input queue, so the
+    /// TUI echoes a line when it is taken (`crate::queue`). False for an older chela.
+    pub input_events: bool,
+    /// A `process_start` arrived: the child said whether it reports `input_events`
+    /// (BUX-2 r1, #1013 startup race).
+    pub started: bool,
+    /// `input_received` / `input_taken` facts for the event loop, which owns the queue.
+    pub input_facts: Vec<InputFact>,
 }
 
 #[cfg(test)]
@@ -432,13 +441,17 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
     let v: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(_) => {
+            // QUEUE-EXIT E7: a receipt too broken to parse still answers its line.
+            if live.input_events && line.contains("\"input_received\"") {
+                live.input_facts.push(InputFact::Unpaired);
+            }
             return vec![vec![s(
                 format!(
                     "[non-json] {}",
                     crate::scrub::scrub(&sanitize(line.to_string()))
                 ),
                 fg(Color::Red),
-            )]]
+            )]];
         }
     };
     live.events += 1;
@@ -452,6 +465,8 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
     match kind.as_str() {
         "process_start" => {
             live.model = str_of(&v, "model");
+            live.input_events = v.get("input_events").and_then(Value::as_bool) == Some(true);
+            live.started = true;
             vec![vec![
                 s(
                     format!("{} chela ", glyph("❯", ">")),
@@ -564,6 +579,25 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             ),
             dim(),
         )]],
+        "input_received" if live.input_events && InputFact::parse(&v).is_none() => {
+            live.input_facts.push(InputFact::Unpaired);
+            let g = glyph("·", "-");
+            let row = s(format!("{g} malformed {kind} event ignored"), dim());
+            vec![vec![row]]
+        }
+        // chela#1013: only after `process_start.input_events` (a stray or replayed event
+        // cannot drive the queue); a malformed one is shown and changes nothing.
+        "input_received" | "input_taken" => match InputFact::parse(&v) {
+            Some(fact) if live.input_events => {
+                live.input_facts.push(fact);
+                vec![]
+            }
+            Some(_) => vec![],
+            None => vec![vec![s(
+                format!("{} malformed {kind} event ignored", glyph("·", "-")),
+                dim(),
+            )]],
+        },
         "input_ack" => {
             if str_of(&v, "status") == "rejected" {
                 vec![vec![s(

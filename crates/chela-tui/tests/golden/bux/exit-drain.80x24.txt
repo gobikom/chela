@@ -1,0 +1,24 @@
+
+line 595
+
+line 596
+
+line 597
+
+line 598
+
+line 599
+
+line 600
+
+chela is no longer running (output closed)
+○ idle   turn 0 · $0.00 · events 601
+┌ ❯ ───────────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+chela-tui · live · — · enter send · ctrl+j newline · ctrl+c quit
+
+
+

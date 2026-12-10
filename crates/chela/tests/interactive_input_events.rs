@@ -1,0 +1,596 @@
+//! chela#1013 PR-A: the opt-in `input_received` / `input_taken` stream-json
+//! events of plain `--interactive`, driven against the real binary with a
+//! loopback Anthropic mock (the `interactive_signals.rs` pattern, trimmed).
+//! Test names carry the plan's T-ids; the AC each proves is in its doc comment.
+//!
+//! The first turn of every busy-path test is held open by a gated mock step,
+//! so "a turn is running" is an observed fact (the mock saw the request), not
+//! a guessed sleep.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+/// Every wait in this file: generous for a loaded CI host, returns on the
+/// first observation so passing runs are not slower.
+const BOUND: Duration = Duration::from_secs(20);
+
+fn text_sse(text: &str) -> String {
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"mock\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":5,\"output_tokens\":1}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{text}\"}}}}\n\n\
+         event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\",\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":5,\"output_tokens\":2}}}}\n\n\
+         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<()> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    while buf.len() < header_end + len {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Some(())
+}
+
+/// A mock whose FIRST request is answered only after [`Mock::release`] (or
+/// `BOUND`, so a failed test never leaves chela hanging); every later request
+/// is answered at once with `text_sse("ok")`.
+struct Mock {
+    url: String,
+    received: Arc<AtomicUsize>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Mock {
+    fn new(hold_first: bool) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let received = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(!hold_first), Condvar::new()));
+        let (count, held) = (Arc::clone(&received), Arc::clone(&gate));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let (count, held) = (Arc::clone(&count), Arc::clone(&held));
+                std::thread::spawn(move || {
+                    if read_request(&mut stream).is_none() {
+                        return;
+                    }
+                    if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let (lock, cvar) = &*held;
+                        let guard = lock.lock().unwrap();
+                        let _ = cvar.wait_timeout_while(guard, BOUND, |open| !*open);
+                    }
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{}",
+                        text_sse("ok")
+                    );
+                });
+            }
+        });
+        Self {
+            url,
+            received,
+            gate,
+        }
+    }
+
+    fn release(&self) {
+        let (lock, cvar) = &*self.gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    /// The first (held) request reached the mock: a turn is running.
+    fn await_first_request(&self) {
+        let deadline = Instant::now() + BOUND;
+        while self.received.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "no request reached the mock");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A live plain `--interactive` chela with its raw stdout/stderr and parsed events.
+struct Session {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    events: Receiver<Value>,
+    stdout: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    root: PathBuf,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Format {
+    StreamJson,
+    Text,
+}
+
+impl Session {
+    fn start(tag: &str, url: &str, format: Format, input_events: Option<&str>) -> Self {
+        Self::start_bin(env!("CARGO_BIN_EXE_chela"), tag, url, format, input_events)
+    }
+
+    fn start_bin(
+        bin: &str,
+        tag: &str,
+        url: &str,
+        format: Format,
+        input_events: Option<&str>,
+    ) -> Self {
+        let root = std::env::temp_dir().join(format!("chela-1013-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["home", "chela-home", "tmp"] {
+            std::fs::create_dir_all(root.join(dir)).expect("sandbox");
+        }
+        let mut cmd = Command::new(bin);
+        cmd.arg("--interactive");
+        cmd.args([
+            "--output-format",
+            match format {
+                Format::StreamJson => "stream-json",
+                Format::Text => "text",
+            },
+        ]);
+        cmd.args(["--policy", "allow-all"])
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", root.join("home"))
+            .env("CHELA_HOME", root.join("chela-home"))
+            .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("CHELA_MODEL", "claude-opus-5")
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("ANTHROPIC_BASE_URL", url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(value) = input_events {
+            cmd.env("CHELA_INPUT_EVENTS", value);
+        }
+        let mut child = cmd.spawn().expect("spawn chela");
+        let stdin = child.stdin.take();
+        let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&stderr);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = err.read(&mut chunk) {
+                sink.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        });
+        let stdout = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&stdout);
+        let (sender, events) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut pending = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = out.read(&mut chunk) {
+                sink.lock().unwrap().extend_from_slice(&chunk[..n]);
+                pending.extend_from_slice(&chunk[..n]);
+                while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = pending.drain(..=end).collect();
+                    if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+                        let _ = sender.send(value);
+                    }
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            events,
+            stdout,
+            stderr,
+            root,
+        }
+    }
+
+    fn send(&mut self, text: &str) {
+        writeln!(self.stdin.as_mut().expect("stdin open"), "{text}").expect("write stdin");
+    }
+
+    /// The next event matching `pred`, skipping others; panics after `BOUND`.
+    fn next(&self, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + BOUND;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(left) {
+                Ok(value) if pred(&value) => return value,
+                Ok(_) => {}
+                Err(_) => panic!(
+                    "no {what} within {BOUND:?}; stderr:\n{}",
+                    String::from_utf8_lossy(&self.stderr.lock().unwrap())
+                ),
+            }
+        }
+    }
+
+    /// The next `input_received` / `input_taken`, as `(type, seq, disposition|kind, waiting)`.
+    fn next_input(&self) -> (String, u64, String, u64) {
+        let v = self.next("input event", |v| {
+            v["type"].as_str().is_some_and(|t| t.starts_with("input_"))
+        });
+        let what = v.get("disposition").or_else(|| v.get("kind")).unwrap();
+        (
+            v["type"].as_str().unwrap().to_string(),
+            v["input_seq"].as_u64().unwrap(),
+            what.as_str().unwrap().to_string(),
+            v["waiting"].as_u64().unwrap(),
+        )
+    }
+
+    /// Closes stdin and waits for a clean exit; returns `(stdout, stderr)`.
+    fn finish(mut self) -> (Vec<u8>, Vec<u8>) {
+        self.stdin = None;
+        let deadline = Instant::now() + BOUND;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().expect("try_wait") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "chela did not exit after EOF");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            status.success(),
+            "chela exited {status}; stderr:\n{}",
+            String::from_utf8_lossy(&self.stderr.lock().unwrap())
+        );
+        // The reader threads see EOF right after the exit.
+        std::thread::sleep(Duration::from_millis(200));
+        let out = self.stdout.lock().unwrap().clone();
+        let err = self.stderr.lock().unwrap().clone();
+        (out, err)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn row(kind: &str, seq: u64, what: &str, waiting: u64) -> (String, u64, String, u64) {
+    (kind.to_string(), seq, what.to_string(), waiting)
+}
+
+/// T1b (AC-A1, B1/B14): three lines typed during one held turn are each
+/// reported once, `waiting` 1,2,3; after the turn they are taken in order,
+/// `waiting` 2,1,0, and every take precedes the `task_start` it causes.
+#[test]
+fn t1b_queued_lines_count_up_then_drain_in_order() {
+    let mock = Mock::new(true);
+    let mut s = Session::start("t1b", &mock.url, Format::StreamJson, Some("1"));
+    let start = s.next("process_start", |v| v["type"] == "process_start");
+    assert_eq!(start["input_events"], true);
+    s.send("go");
+    assert_eq!(s.next_input(), row("input_received", 1, "queue", 1));
+    assert_eq!(s.next_input(), row("input_taken", 1, "turn", 0));
+    mock.await_first_request();
+    for text in ["a", "b", "c"] {
+        s.send(text);
+    }
+    for (seq, waiting) in [(2, 1), (3, 2), (4, 3)] {
+        assert_eq!(s.next_input(), row("input_received", seq, "queue", waiting));
+    }
+    mock.release();
+    for (seq, waiting) in [(2, 2), (3, 1), (4, 0)] {
+        assert_eq!(s.next_input(), row("input_taken", seq, "turn", waiting));
+        let task = s.next("task_start or input event", |v| {
+            v["type"] == "task_start" || v["type"].as_str().is_some_and(|t| t.starts_with("input_"))
+        });
+        assert_eq!(task["type"], "task_start", "a take precedes its task");
+    }
+    let (out, _) = s.finish();
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(
+        text.matches("\"input_received\"").count(),
+        4,
+        "one per line"
+    );
+    assert_eq!(text.matches("\"input_taken\"").count(), 4, "one per take");
+}
+
+/// A line written right after spawn is reported after `process_start`. Smoke
+/// test only: whether it beats `process_start` is timing; the unit test
+/// `input_events_wait_for_start` proves the hold deterministically.
+#[test]
+fn t1c_a_line_written_before_startup_follows_process_start() {
+    let mock = Mock::new(false);
+    let mut s = Session::start("t1c", &mock.url, Format::StreamJson, Some("1"));
+    s.send("early");
+    let first = s.next("process_start or input event", |v| {
+        v["type"] == "process_start" || v["type"].as_str().is_some_and(|t| t.starts_with("input_"))
+    });
+    assert_eq!(first["type"], "process_start");
+    assert_eq!(s.next_input(), row("input_received", 1, "queue", 1));
+    assert_eq!(s.next_input(), row("input_taken", 1, "turn", 0));
+}
+
+/// T3 + T13 (AC-A2, AC-A5): a typed `STOP` while two lines wait is reported
+/// as `stop` with `waiting` still 2, cancels the turn, never becomes a task,
+/// and the queue then drains; an idle `/stop` is reported the same way.
+#[test]
+fn t3_stop_keeps_the_queue_and_is_never_a_prompt() {
+    let mock = Mock::new(true);
+    let mut s = Session::start("t3", &mock.url, Format::StreamJson, Some("1"));
+    s.send("go");
+    assert_eq!(s.next_input(), row("input_received", 1, "queue", 1));
+    assert_eq!(s.next_input(), row("input_taken", 1, "turn", 0));
+    mock.await_first_request();
+    s.send("a");
+    s.send("b");
+    assert_eq!(s.next_input(), row("input_received", 2, "queue", 1));
+    assert_eq!(s.next_input(), row("input_received", 3, "queue", 2));
+    s.send("STOP");
+    assert_eq!(s.next_input(), row("input_received", 4, "stop", 2));
+    // The held request never answered: only the STOP can end this turn.
+    s.next("interrupted turn_end", |v| {
+        v["type"] == "turn_end" && v["stop_reason"] == "interrupted"
+    });
+    mock.release();
+    assert_eq!(s.next_input(), row("input_taken", 2, "turn", 1));
+    assert_eq!(s.next_input(), row("input_taken", 3, "turn", 0));
+    s.next("turn_end of b", |v| v["type"] == "turn_end");
+    s.send("/stop");
+    assert_eq!(s.next_input(), row("input_received", 5, "stop", 0));
+    let (out, _) = s.finish();
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(text.matches("\"task_start\"").count(), 3, "STOP never ran");
+}
+
+/// T10 (AC-A4, B10): queued REPL commands, a blank line and `/exit` are taken
+/// with kind `command` / `skip` / `quit`, so the queue always drains.
+#[test]
+fn t10_commands_blanks_and_quit_are_taken_with_their_kind() {
+    let mock = Mock::new(true);
+    let mut s = Session::start("t10", &mock.url, Format::StreamJson, Some("1"));
+    s.send("go");
+    mock.await_first_request();
+    for text in ["/model", "", "/status", "/exit"] {
+        s.send(text);
+    }
+    mock.release();
+    let takes: Vec<_> = (0..10)
+        .map(|_| s.next_input())
+        .filter(|r| r.0 == "input_taken")
+        .collect();
+    assert_eq!(
+        takes,
+        vec![
+            row("input_taken", 1, "turn", 0),
+            row("input_taken", 2, "command", 3),
+            row("input_taken", 3, "skip", 2),
+            row("input_taken", 4, "command", 1),
+            row("input_taken", 5, "quit", 0),
+        ]
+    );
+    let (out, _) = s.finish();
+    assert_eq!(
+        String::from_utf8_lossy(&out)
+            .matches("\"task_start\"")
+            .count(),
+        1,
+        "only `go` was a turn"
+    );
+}
+
+/// T12 (AC-A5, B11/B12): `/steer` with no turn is `steer_as_prompt` and its
+/// take is `source:"user"`; a steer accepted mid-turn that the turn never
+/// applied runs next with `source:"steer"` and the `/steer` line's seq.
+#[test]
+fn t12_steer_dispositions_and_sources() {
+    let mock = Mock::new(true);
+    let mut s = Session::start("t12", &mock.url, Format::StreamJson, Some("1"));
+    s.send("go");
+    assert_eq!(s.next_input(), row("input_received", 1, "queue", 1));
+    assert_eq!(s.next_input(), row("input_taken", 1, "turn", 0));
+    mock.await_first_request();
+    s.send("/steer also check docs");
+    assert_eq!(s.next_input(), row("input_received", 2, "steer", 0));
+    mock.release();
+    let taken = s.next("steer take", |v| v["type"] == "input_taken");
+    assert_eq!(
+        (&taken["input_seq"], &taken["source"], &taken["kind"]),
+        (&Value::from(2), &Value::from("steer"), &Value::from("turn"))
+    );
+    s.next("turn_end of the steer", |v| v["type"] == "turn_end");
+    // The inbox closes after `turn_end`; a blank line's take proves the REPL
+    // is back at its loop top, so the next `/steer` finds no turn.
+    s.send("");
+    assert_eq!(s.next_input(), row("input_received", 3, "queue", 1));
+    assert_eq!(s.next_input(), row("input_taken", 3, "skip", 0));
+    s.send("/steer idle now");
+    assert_eq!(
+        s.next_input(),
+        row("input_received", 4, "steer_as_prompt", 1)
+    );
+    let taken = s.next("idle steer take", |v| v["type"] == "input_taken");
+    assert_eq!(
+        (&taken["input_seq"], &taken["source"], &taken["kind"]),
+        (&Value::from(4), &Value::from("user"), &Value::from("turn"))
+    );
+}
+
+/// T13 (chela#1058 M3): a steer accepted mid-turn and then dropped because the turn
+/// was STOPped is never taken; the next line is taken as `source:"user"` with its OWN
+/// seq (not the steer's, not 0), and no `input_taken` ever names `source:"steer"`.
+#[test]
+fn t13_steer_then_stop_next_take_is_user_with_own_seq() {
+    let mock = Mock::new(true);
+    let mut s = Session::start("t13", &mock.url, Format::StreamJson, Some("1"));
+    s.send("go");
+    assert_eq!(s.next_input(), row("input_received", 1, "queue", 1));
+    assert_eq!(s.next_input(), row("input_taken", 1, "turn", 0));
+    mock.await_first_request();
+    s.send("/steer x");
+    assert_eq!(s.next_input(), row("input_received", 2, "steer", 0));
+    s.send("STOP");
+    assert_eq!(s.next_input(), row("input_received", 3, "stop", 0));
+    s.next("interrupted turn_end", |v| {
+        v["type"] == "turn_end" && v["stop_reason"] == "interrupted"
+    });
+    mock.release();
+    s.send("hello");
+    assert_eq!(s.next_input(), row("input_received", 4, "queue", 1));
+    let taken = s.next("hello take", |v| v["type"] == "input_taken");
+    assert_eq!(
+        (&taken["input_seq"], &taken["source"], &taken["kind"]),
+        (&Value::from(4), &Value::from("user"), &Value::from("turn"))
+    );
+    s.next("turn_end of hello", |v| v["type"] == "turn_end");
+    let (out, _) = s.finish();
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(
+        text.matches(r#""source":"steer""#).count(),
+        0,
+        "a dropped steer is never taken"
+    );
+    assert_eq!(text.matches(r#""type":"input_taken""#).count(), 2, "{text}");
+}
+
+/// The raw stdout bytes with only the VALUES of what legitimately varies
+/// between runs (clock, duration, sandbox path, crate version) replaced by
+/// `*`, and heartbeat lines dropped; key order, every other byte and the line
+/// order are kept.
+fn normalize_json(out: &[u8]) -> String {
+    let mut text = String::new();
+    for line in String::from_utf8_lossy(out).lines() {
+        serde_json::from_str::<Value>(line).expect("stream-json line");
+        if line.contains("\"type\":\"heartbeat\"") {
+            continue;
+        }
+        let mut line = line.to_string();
+        for key in ["ts", "duration_secs", "cwd", "version"] {
+            let needle = format!("\"{key}\":");
+            if let Some(at) = line.find(&needle) {
+                let from = at + needle.len();
+                let len = if line[from..].starts_with('"') {
+                    line[from + 1..].find('"').expect("closing quote") + 2
+                } else {
+                    line[from..].find([',', '}']).expect("value end")
+                };
+                line.replace_range(from..from + len, "\"*\"");
+            }
+        }
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text
+}
+
+/// A two-prompt idle session, closed by EOF.
+fn two_prompt_session(
+    bin: &str,
+    tag: &str,
+    format: Format,
+    env: Option<&str>,
+) -> (Vec<u8>, Vec<u8>) {
+    let mock = Mock::new(false);
+    let mut s = Session::start_bin(bin, tag, &mock.url, format, env);
+    s.send("hello");
+    s.send("again");
+    s.finish()
+}
+
+const GOLDEN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/golden/input_events_env_unset.jsonl"
+);
+
+/// T8 (AC-A3, B8): with `CHELA_INPUT_EVENTS` unset, a stream-json session's
+/// stdout equals the golden captured from the feat/ux base binary (6a318a0e),
+/// with only clocks, durations, the sandbox cwd and the version normalised —
+/// no `input_*` event and no `process_start.input_events`.
+/// Regenerate from a base binary: `CHELA_T8_BIN=<base chela> CHELA_T8_WRITE=1
+/// cargo test -p chela --test interactive_input_events t8_`.
+#[test]
+fn t8_env_unset_stream_json_matches_the_base_golden() {
+    let bin = std::env::var("CHELA_T8_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_chela").into());
+    let (out, _) = two_prompt_session(&bin, "t8", Format::StreamJson, None);
+    let got = normalize_json(&out);
+    if std::env::var_os("CHELA_T8_WRITE").is_some() {
+        std::fs::write(GOLDEN, &got).expect("write golden");
+        return;
+    }
+    let golden = std::fs::read_to_string(GOLDEN).expect("golden");
+    assert_eq!(
+        got, golden,
+        "env-unset stream-json stdout drifted from the base"
+    );
+    for name in ["input_received", "input_taken", "input_events"] {
+        assert!(!got.contains(name), "{name} appears with the env unset");
+    }
+}
+
+/// T9 (AC-A3, B9): text mode over a pipe ignores `CHELA_INPUT_EVENTS=1`:
+/// stdout and stderr are the same bytes as with it unset (digits normalised,
+/// since the text renderer prints clock times and durations).
+#[test]
+fn t9_text_mode_is_byte_identical_with_the_env_set() {
+    let digits = |bytes: Vec<u8>| -> Vec<u8> {
+        bytes
+            .into_iter()
+            .map(|b| if b.is_ascii_digit() { b'0' } else { b })
+            .collect()
+    };
+    let bin = env!("CARGO_BIN_EXE_chela");
+    let (out_unset, err_unset) = two_prompt_session(bin, "t9u", Format::Text, None);
+    let (out_set, err_set) = two_prompt_session(bin, "t9s", Format::Text, Some("1"));
+    assert!(!out_unset.is_empty(), "the text session printed nothing");
+    assert_eq!(
+        String::from_utf8_lossy(&digits(out_set)),
+        String::from_utf8_lossy(&digits(out_unset)),
+        "text stdout changed with the env set"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&digits(err_set)),
+        String::from_utf8_lossy(&digits(err_unset)),
+        "text stderr changed with the env set"
+    );
+}
