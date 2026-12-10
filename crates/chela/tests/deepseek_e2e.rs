@@ -51,8 +51,14 @@ impl Sandbox {
 
     /// Run `chela -p hi` with `model`; `env` holds the provider key/base-url variables.
     fn run(&self, model: &str, env: &[(&str, &str)]) -> Output {
+        self.run_args(model, &[], env)
+    }
+
+    /// [`Self::run`] with extra CLI arguments after the fixed ones.
+    fn run_args(&self, model: &str, extra: &[&str], env: &[(&str, &str)]) -> Output {
         let child = Command::new(env!("CARGO_BIN_EXE_chela"))
             .args(["-p", "hi", "--output-format", "stream-json"])
+            .args(extra)
             .current_dir(self.0.join("cwd"))
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -240,6 +246,11 @@ fn mock_thinking(enforce: bool) -> (String, mpsc::Receiver<Vec<u8>>) {
 
 /// Loopback mock that answers every request with a fixed error status.
 fn mock_status(status: &'static str) -> String {
+    mock_status_body(status, r#"{"error":{"message":"Insufficient Balance"}}"#)
+}
+
+/// Like [`mock_status`], with the given JSON error body.
+fn mock_status_body(status: &'static str, body: &'static str) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -248,7 +259,6 @@ fn mock_status(status: &'static str) -> String {
             if read_request(&mut stream).is_none() {
                 continue;
             }
-            let body = r#"{"error":{"message":"Insufficient Balance"}}"#;
             let head = format!(
                 "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
                  content-length: {}\r\nconnection: close\r\n\r\n",
@@ -662,6 +672,141 @@ fn http_402_surfaces_as_credits_exhausted() {
             "{model}: stdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
+}
+
+/// chela#1309: an OpenAI-shaped 404 `model_not_found` reaches the stream-json turn-failure
+/// `error` event as the typed `model_unavailable` class, and the run exits 1.
+#[test]
+fn model_not_found_turn_error_carries_class() {
+    let sandbox = Sandbox::new("404model");
+    let base = mock_status_body(
+        "404 Not Found",
+        r#"{"error":{"message":"The model `x` does not exist","type":"invalid_request_error","code":"model_not_found"}}"#,
+    );
+    let out = sandbox.run(
+        "opencode/x",
+        &[("OPENCODE_API_KEY", FAKE_KEY), ("OPENCODE_BASE_URL", &base)],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let classes: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["type"] == "error")
+        // `ErrorClass` is flattened into the event: `kind` + `retryable` at top level.
+        .map(|event| serde_json::json!({"kind": event["kind"], "retryable": event["retryable"]}))
+        .collect();
+    assert_eq!(
+        classes,
+        [serde_json::json!({"kind": "model_unavailable", "retryable": false})],
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr:\n{stderr}");
+}
+
+/// chela#1192 K6: the flag and its env alias reach the real request's system prompt (cwd file
+/// only); without either, the user-scope and parent files are there too (positive control).
+#[test]
+fn no_user_instructions_keeps_only_cwd_files_in_the_prompt() {
+    for (tag, extra, alias, wide) in [
+        ("k6full", &[][..], false, true),
+        ("k6flag", &["--no-user-instructions"][..], false, false),
+        ("k6env", &[][..], true, false),
+    ] {
+        let sandbox = Sandbox::new(tag);
+        std::fs::create_dir_all(sandbox.0.join("home/.claude")).expect("mkdir");
+        std::fs::write(sandbox.0.join("home/.claude/CLAUDE.md"), "USER-SCOPE-K6").expect("w");
+        std::fs::write(sandbox.0.join("CLAUDE.md"), "PARENT-K6").expect("write parent");
+        std::fs::write(sandbox.0.join("cwd/CLAUDE.md"), "CWD-K6").expect("write cwd");
+        let (base, requests) = mock_chat();
+        let mut env = vec![
+            ("DEEPSEEK_API_KEY", FAKE_KEY),
+            ("DEEPSEEK_BASE_URL", base.as_str()),
+        ];
+        if alias {
+            env.push(("CHELA_NO_USER_INSTRUCTIONS", "1"));
+        }
+        let out = sandbox.run_args("deepseek-flash", extra, &env);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{tag}: stderr:\n{stderr}");
+        let raw = requests.try_iter().next().expect("a provider request");
+        let first = String::from_utf8_lossy(&raw).into_owned();
+        assert!(first.contains("CWD-K6"), "{tag}: cwd file missing");
+        assert_eq!(
+            first.contains("USER-SCOPE-K6"),
+            wide,
+            "{tag}: user-scope file"
+        );
+        assert_eq!(first.contains("PARENT-K6"), wide, "{tag}: parent file");
+    }
+}
+
+/// chela#1296 (tester r2): an attempt that drops a malformed chunk and then ends in a stream
+/// error still reaches stream-json as one `provider_warning` per attempt (every retry is its
+/// own call), and the turn failure is unchanged.
+#[test]
+fn a_malformed_chunk_before_a_stream_error_still_warns_once_per_attempt() {
+    const SSE: &str =
+        "data: {\"id\":\"malformed\"}\n\ndata: {\"error\":{\"type\":\"x\",\"message\":\"m\"}}\n\n";
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let base = format!(
+        "http://127.0.0.1:{}/v1",
+        listener.local_addr().unwrap().port()
+    );
+    let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = served.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            if read_request(&mut stream).is_none() {
+                continue;
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n",
+                SSE.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(SSE.as_bytes());
+        }
+    });
+    let sandbox = Sandbox::new("1296err");
+    let out = sandbox.run(
+        "deepseek-flash",
+        &[("DEEPSEEK_API_KEY", FAKE_KEY), ("DEEPSEEK_BASE_URL", &base)],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let warnings: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["code"] == "provider_warning")
+        .map(|e| &e["message"])
+        .collect();
+    let attempts = served.load(Ordering::SeqCst);
+    assert!(attempts >= 1, "{stdout}");
+    let expected = "deepseek: skipped 1 malformed stream chunk(s) with no choices, usage or error";
+    assert_eq!(
+        warnings,
+        vec![&serde_json::json!(expected); attempts],
+        "{stdout}"
+    );
+    let failed: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["type"] == "error" && e["fatal"] == true)
+        .collect();
+    assert_eq!(failed.len(), 1, "{stdout}");
+    assert!(
+        failed[0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("stream error (x): m"),
+        "{stdout}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
 }
 
 /// A saved session reloaded from disk and the request built from it.

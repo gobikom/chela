@@ -251,9 +251,20 @@ resume(session_id) -> session                           # reattach from SQLite s
   flight, events streaming; `stuck` = busy AND no event emitted for `stall_timeout`
   (default 600s) — kernel self-reports stuck via heartbeat, pool doesn't have to infer
   from pane-scraping.
+- **Instruction files (chela#1192 K6):** by default the system prompt reads
+  `~/.claude/CLAUDE.md` (or `$CLAUDE_CONFIG_HOME/CLAUDE.md`), the instruction files of the cwd
+  and of every parent directory, and a git status snapshot. `--no-user-instructions` (or
+  `CHELA_NO_USER_INSTRUCTIONS` set to `1` or `true`, any case) skips the global file and the
+  parent walk: only cwd files and the git snapshot remain. Subagent children inherit the env
+  variable, not the flag; `--orchestrate` / `--supervise` children get the flag. An `agent/` model
+  runs Claude Code, which reads its own instruction files: the flag does not reach it. `--self-test` reads cwd files only, with no global file and no snapshot.
 - **Event schema (stream-json, one JSON object per line):** `turn_start`, `thinking`,
   `tool_call {id, name, input}`, `tool_result {id, output, is_error}`,
-  `policy_block {policy_id, reason}`, `approval_request {action, tier}`, `message
+  `policy_block {policy_id, reason}`, `policy_evaluated {tool_name, verdict:
+  allow|deny|deny_terminal, policy_id, reason?, input_summary?}` (one per tool-call policy
+  outcome; `policy_id` is the deciding engine's id, e.g. `chain`, `allow-all` or `headless`),
+  `approval_request {action, tier}`, `approval_cancelled {id, reason:
+  interrupted|timeout|no_human}` (chela#1192), `message
   {text}`, `compact {before, after}`, `heartbeat {ts, context_pct}`, `turn_end
   {stop_reason, cost_usd, context_exhausted, usage}`, `error {code, fatal, message, kind?,
   retryable?}`,
@@ -265,8 +276,9 @@ resume(session_id) -> session                           # reattach from SQLite s
   Every `error` event's `code` and `message` are credential-pattern redacted and made one
   control/bidi-free line before any sink (chela#1295). A turn-failure `error` also carries
   `kind` (the exit-outcome code: `turn_failed`, `provider_auth`, `policy_capability_denied`,
-  `context_exhausted`, a budget or credit code) and `retryable`; both are absent elsewhere
-  (chela#1299).
+  `context_exhausted`, a budget or credit code, or `model_unavailable` from a typed provider
+  signal only: Anthropic 404 `not_found_error`, an error `code` of `model_not_found`, z.ai
+  code `1211`; chela#1309) and `retryable`; both are absent elsewhere (chela#1299).
   - **(chela#758) Usage.** One `provider_usage` line per provider response, with the
     provider's own counts, or none and `usage_missing: true` when it sent no usage block.
     `usage` on `turn_end`/`task_end`/`process_end` sums those lines (`calls`,
@@ -479,7 +491,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     `require_approval` is the only thing between a tool call and running it, the kernel emits
     `approval_request {id, tool, action, action_hash, tier, rule, reason, session_scope, action_display?, reason_display?, hidden_parts?}` (the optional `*_display` fields are masked copies for the operator-visible prompt, with `hidden_parts` counting what they hide; `action` and `action_hash` stay as hashed; one channel for the direct tool loop, skill bash steps and the `agent/` bridge) and waits (bounded:
     600 s, `CHELA_APPROVAL_TIMEOUT_SECS`; expiry is a deny with reason `timeout`; an interrupt
-    or a session dir nobody has attached to is a deny too). The answer is the frame
+    or a session dir nobody has attached to is a deny too). A request withdrawn without an
+    answer (interrupt, timeout, or no human any more) is announced as
+    `approval_cancelled {id, reason: interrupted|timeout|no_human}` (chela#1192) so a UI can drop
+    it; nothing is announced when an accepted answer won the race or the reader closed the
+    registry. The answer is the frame
     `approval_answer {request_id, action_hash, decision: allow|allow_session|edit|deny,
     edited_command?}`: `request_id` AND `action_hash` (sha256 of the canonical `{tool, input}`)
     must both match, the first valid answer wins, a stale or second one is `unknown_request`,

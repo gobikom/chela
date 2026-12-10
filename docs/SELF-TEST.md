@@ -51,7 +51,7 @@ No session, MCP or content-store state outlives the process, with the exceptions
 - the trusted root and the content store are redirected into a scratch directory under the OS
   temp dir, and `CHELA_EVENT_LOG` is ignored; the directory is removed on exit;
 - the working directory is that scratch directory, so project-scope config and skills are not
-  loaded — user-scope config and credentials are.
+  loaded — user-scope config and credentials are (but not the user-scope `CLAUDE.md`, below).
 
 Exceptions and limits:
 
@@ -75,10 +75,10 @@ Exceptions and limits:
   untracked file names and diff hunks in the prompt) (chela#629). The scratch dir sits under the
   OS temp dir (world-writable `/tmp` by default), so without this anyone who can write `/tmp`
   could add text to the self-test's system prompt. User-scope instructions
-  (`~/.claude/CLAUDE.md`, or `$CLAUDE_CONFIG_HOME/CLAUDE.md`) **are still loaded**: they are the
-  operator's own file (`HOME` / `CLAUDE_CONFIG_HOME` are trusted inputs here), not writable
-  through the temp dir, and skipping them would make the
-  probe run under different instructions than the real agent it smoke-tests. Covered by
+  (`~/.claude/CLAUDE.md`, or `$CLAUDE_CONFIG_HOME/CLAUDE.md`) are **not** loaded either
+  (chela#1192 K6): the self-test reads cwd instruction files only, so its prompt does not depend
+  on the operator's own file. The probe therefore runs without the user-scope instructions the
+  real agent would see; that is accepted, since it checks the provider path, not the prompt. Covered by
   `instruction_files_in_scratch_parents_never_reach_the_system_prompt`,
   `a_git_repo_in_the_scratch_parent_…` and `a_skill_in_the_scratch_parent_…`
   (`crates/chela/tests/self_test_exit.rs`). `TMPDIR` on a private directory is no longer

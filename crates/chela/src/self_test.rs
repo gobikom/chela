@@ -231,6 +231,7 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
         tools: None,
         system_prompt_file: None,
         hermetic: Some(scratch),
+        no_user_instructions: false,
         input_format: None,
         session_dir: None,
         detach: false,

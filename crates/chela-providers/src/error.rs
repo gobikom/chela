@@ -309,6 +309,37 @@ impl ApiError {
         }
     }
 
+    /// chela#1309: the provider says the model does not exist, is retired or is not on the plan.
+    /// Typed fields only, never message text: Anthropic 404 `not_found_error` (provider
+    /// `anthropic` only); `code`
+    /// `model_not_found` (OpenAI-compatible and Responses clients); z.ai `1211`; never on a 5xx.
+    #[must_use]
+    pub fn is_model_unavailable(&self) -> bool {
+        match self {
+            Self::Api {
+                status,
+                error_type,
+                provider,
+                rate_limit,
+                ..
+            } => {
+                // A 5xx is a server error first (transient), whatever code it carries.
+                let code = rate_limit
+                    .code
+                    .as_deref()
+                    .filter(|_| !status.is_server_error());
+                let anthropic = provider.as_deref() == Some("anthropic");
+                (anthropic
+                    && status.as_u16() == 404
+                    && error_type.as_deref() == Some("not_found_error"))
+                    || code == Some("model_not_found")
+                    || (provider.as_deref() == Some("zai") && code == Some("1211"))
+            }
+            Self::RetriesExhausted { last_error, .. } => last_error.is_model_unavailable(),
+            _ => false,
+        }
+    }
+
     /// The provider's `Retry-After` hint, if [`Self::is_rate_limited`]
     /// captured one. `None` for every other error, and for a rate-limited
     /// one with no usable header.
@@ -1063,6 +1094,95 @@ mod tests {
             provider: None,
         };
         assert!(wrapped.is_token_expired());
+    }
+
+    /// chela#1309 table M1-M8, M10, M11 (M9, 401 + code, is pinned at the tools mapping site).
+    /// M4 source: z.ai error-code page https://docs.z.ai/api-reference/api-code lists
+    /// `1211 | 400 | Unknown Model, please check the model code.` (read 2026-12-10).
+    #[test]
+    fn model_unavailable_signals_per_provider() {
+        let api = |status: u16, error_type: Option<&str>, code: Option<&str>, provider: &str| {
+            ApiError::Api {
+                status: reqwest::StatusCode::from_u16(status).expect("status"),
+                error_type: error_type.map(str::to_string),
+                message: Some("model: x not found".to_string()),
+                body: r#"{"detail":"The model is not supported"}"#.to_string(),
+                retryable: false,
+                provider: Some(provider.to_string()),
+                rate_limit: Box::new(RateLimitInfo {
+                    code: code.map(str::to_string),
+                    retry_after: None,
+                }),
+            }
+        };
+        let rows = [
+            (
+                "M1",
+                api(404, Some("not_found_error"), None, "anthropic"),
+                true,
+            ),
+            (
+                "M2",
+                api(404, None, Some("model_not_found"), "openai"),
+                true,
+            ),
+            (
+                "M3",
+                api(400, None, Some("model_not_found"), "opencode"),
+                true,
+            ),
+            ("M4", api(400, None, Some("1211"), "zai"), true),
+            ("M5", api(400, None, Some("1211"), "deepseek"), false),
+            ("M6", api(404, None, None, "openai"), false),
+            (
+                "M7",
+                api(400, Some("invalid_request_error"), None, "anthropic"),
+                false,
+            ),
+            (
+                "M8",
+                ApiError::RetriesExhausted {
+                    attempts: 3,
+                    last_error: Box::new(api(404, None, Some("model_not_found"), "openai")),
+                    provider: Some("openai".to_string()),
+                },
+                true,
+            ),
+            ("M10", api(400, None, None, "codex"), false),
+            ("M11", api(404, None, Some("model_not_found"), "grok"), true),
+            // review r1: a 5xx carrying the code stays a server error (transient), not unavailable.
+            (
+                "5xx code",
+                api(503, None, Some("model_not_found"), "opencode"),
+                false,
+            ),
+            ("5xx 1211", api(500, None, Some("1211"), "zai"), false),
+            // tester r1 (Q6): `not_found_error` is the Anthropic signal only.
+            (
+                "deepseek 404 not_found_error",
+                api(404, Some("not_found_error"), None, "deepseek"),
+                false,
+            ),
+            (
+                "zai 404 not_found_error",
+                api(404, Some("not_found_error"), None, "zai"),
+                false,
+            ),
+            (
+                "anthropic 404 not_found_error",
+                api(404, Some("not_found_error"), None, "anthropic"),
+                true,
+            ),
+            (
+                "not-404 not_found_error",
+                api(400, Some("not_found_error"), None, "anthropic"),
+                false,
+            ),
+        ];
+        for (row, error, expected) in rows {
+            assert_eq!(error.is_model_unavailable(), expected, "{row}");
+        }
+        assert!(!ApiError::MissingApiKey.is_model_unavailable());
     }
 
     // ---- chela#378: transport-class errors are retryable ----

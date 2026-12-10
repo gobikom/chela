@@ -172,6 +172,16 @@ impl SessionGate {
     }
 }
 
+/// chela#1192: the `approval_cancelled` reason for a withdrawn request.
+fn cancel_reason(cause: &DenyCause) -> &'static str {
+    match cause {
+        DenyCause::Interrupted => "interrupted",
+        DenyCause::Timeout { .. } => "timeout",
+        // `wait` never returns User or Uninspectable; listed so a new cause must be named here.
+        DenyCause::NoHuman | DenyCause::User | DenyCause::Uninspectable => "no_human",
+    }
+}
+
 /// What the kernel acts on for one human decision.
 fn answer_for(decision: Decision, mut input: serde_json::Value) -> ApprovalAnswer {
     match decision {
@@ -227,6 +237,11 @@ impl ApprovalGate for SessionGate {
                 // An undelivered answer disconnects the channel at once; a reader
                 // stuck writing its ack is bounded by RACED_ANSWER_GRACE.
                 if self.approvals.withdraw(&request.id) {
+                    // chela#1192: only after a won withdraw, so a raced answer is never "cancelled".
+                    self.emitter.emit_lossy(&Event::ApprovalCancelled {
+                        id: request.id.clone(),
+                        reason: cancel_reason(&cause).to_string(),
+                    });
                     return ApprovalAnswer::Deny(cause);
                 }
                 let DenyCause::Timeout { .. } = cause else {
@@ -479,6 +494,8 @@ fn detach_bootstrap(
             std::fs::File::from_raw_fd(fds[1]),
         )
     };
+    // chela#1120: drained once, before both processes hold a copy of the queue.
+    chela_providers::codex_auth::flush_pending_warnings_to_stderr();
     // SAFETY: no other thread exists (see the function doc).
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -507,6 +524,8 @@ fn detach_bootstrap(
     drop(read_end);
     // Every child failure before `ok` reports its cause on the readiness pipe.
     fn fail(pipe: &mut std::fs::File, reason: String) -> ! {
+        // chela#1120: before the `err:` line, which makes the parent SIGKILL this child.
+        chela_providers::codex_auth::flush_pending_warnings_to_stderr();
         let _ = writeln!(pipe, "err:{reason}");
         std::process::exit(FAIL_CLOSED.code());
     }
@@ -555,6 +574,7 @@ fn detach_bootstrap(
         fail(&mut write_end, format!("pid:{error}"));
     }
     if writeln!(write_end, "ok").is_err() {
+        chela_providers::codex_auth::flush_pending_warnings_to_stderr(); // chela#1120
         std::process::exit(FAIL_CLOSED.code());
     }
     drop(write_end);
@@ -1450,6 +1470,36 @@ fn session_failure(exit_code: i64, reason: Option<&str>) -> String {
 mod tests {
     use super::*;
 
+    /// chela#1120 (Q13 A): the parent drains the warning queue before `fork`, and every
+    /// daemon-child exit before `ok` flushes it before `std::process::exit`.
+    #[test]
+    fn daemon_child_exits_flush_warnings() {
+        const SRC: &str = include_str!("session_mode.rs");
+        const FLUSH: &str = "flush_pending_warnings_to_stderr()";
+        const EXIT: &str = "std::process::exit(";
+        let prod = &SRC[..SRC
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("tests module")];
+        let start = prod.find("fn detach_bootstrap(").expect("detach_bootstrap");
+        let body = &prod[start..start + prod[start..].find("\n}\n").expect("end")];
+        assert_eq!(
+            body.matches(FLUSH).count(),
+            4,
+            "pre-fork, fail, ok-write, end"
+        );
+        let fork = body.find("libc::fork()").expect("fork");
+        assert!(body[..fork].contains(FLUSH), "drained before fork");
+        let fail = &body[body.find("fn fail(").expect("fail")..];
+        let fail = &fail[..fail.find("\n    }\n").expect("fail end")];
+        // Before the `err:` line too: the parent SIGKILLs the child as soon as it reads it.
+        assert!(fail.find(FLUSH).expect("fail flushes") < fail.find("writeln!").expect("err line"));
+        assert!(fail.find(FLUSH).expect("fail flushes") < fail.find(EXIT).expect("fail exits"));
+        let ok = &body[body
+            .find(r#"writeln!(write_end, "ok").is_err()"#)
+            .expect("ok write")..];
+        assert!(ok.find(FLUSH).expect("ok-write flushes") < ok.find(EXIT).expect("exits"));
+    }
+
     /// chela#1211: an unsupported OS refuses before the pid file is read, so a dead-pid
     /// `false` can never be reported as an ended session; the positive control reaches
     /// the pid-file read and fails there.
@@ -2305,7 +2355,12 @@ mod tests {
                 0,
                 "a timed-out request is withdrawn"
             );
-            let event = &sink.events()[0];
+            let events = sink.events();
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert_eq!(events[1]["type"], "approval_cancelled");
+            assert_eq!(events[1]["id"], "t1.0");
+            assert_eq!(events[1]["reason"], "timeout");
+            let event = &events[0];
             let mut late = serde_json::Map::new();
             late.insert("request_id".into(), event["id"].clone());
             late.insert("action_hash".into(), event["action_hash"].clone());
@@ -2323,6 +2378,7 @@ mod tests {
         fn a_timeout_waits_for_an_answer_accepted_but_not_yet_delivered() {
             // 1 s, not less: a loaded host must still accept before the timeout.
             let (mut gate, sink) = gate(Duration::from_secs(1), None);
+            let seen = sink.clone();
             let approvals = gate.approvals.clone();
             let helper = std::thread::spawn(move || loop {
                 let announced = sink
@@ -2345,6 +2401,9 @@ mod tests {
             });
             assert_eq!(gate.ask(&request("ls")), ApprovalAnswer::Allow);
             helper.join().unwrap();
+            // chela#1192: the accepted answer won the race, so nothing is announced as cancelled.
+            let types: Vec<_> = seen.events().iter().map(|e| e["type"].clone()).collect();
+            assert_eq!(types, ["approval_request"]);
         }
 
         /// chela#726: an accepted answer dropped undelivered (the reader panicked
@@ -2385,7 +2444,7 @@ mod tests {
 
         #[test]
         fn an_interrupt_ends_the_wait() {
-            let (mut gate, _sink) = gate(Duration::from_secs(30), None);
+            let (mut gate, sink) = gate(Duration::from_secs(30), None);
             gate.token.cancel();
             assert_eq!(
                 gate.ask(&request("ls")),
@@ -2396,6 +2455,19 @@ mod tests {
                 0,
                 "an interrupted request is withdrawn"
             );
+            let events = sink.events();
+            let types: Vec<_> = events.iter().map(|e| e["type"].clone()).collect();
+            assert_eq!(types, ["approval_request", "approval_cancelled"]);
+            assert_eq!(events[1]["id"], "t1.0");
+            assert_eq!(events[1]["reason"], "interrupted");
+        }
+
+        /// chela#1192 (Q4 B): every withdraw cause has its wire reason.
+        #[test]
+        fn cancel_reasons_name_every_withdraw_cause() {
+            assert_eq!(cancel_reason(&DenyCause::Interrupted), "interrupted");
+            assert_eq!(cancel_reason(&DenyCause::Timeout { secs: 1 }), "timeout");
+            assert_eq!(cancel_reason(&DenyCause::NoHuman), "no_human");
         }
 
         #[test]
@@ -2416,6 +2488,7 @@ mod tests {
         #[test]
         fn a_dead_reader_releases_a_waiting_gate_at_once() {
             let (mut gate, sink) = gate(Duration::from_secs(600), None);
+            let seen = sink.clone();
             let approvals = gate.approvals.clone();
             let closer = std::thread::spawn(move || loop {
                 if sink
@@ -2440,6 +2513,9 @@ mod tests {
                 started.elapsed()
             );
             assert_eq!(gate.approvals.pending(), 0);
+            // chela#1192: the closed registry already dropped it; no `approval_cancelled`.
+            let types: Vec<_> = seen.events().iter().map(|e| e["type"].clone()).collect();
+            assert_eq!(types, ["approval_request"]);
         }
 
         /// Review r1 #691: a request that cannot reach a framed-stdout client ends

@@ -311,6 +311,8 @@ fn lock_age(path: &Path) -> Option<std::time::Duration> {
 /// Takes the lock file at `path` (0600, holding our token), waiting up to `wait`. A lock older
 /// than `stale` is taken over by renaming it to a unique sibling: only one renamer wins. If
 /// the renamed file turns out fresh (a live holder took the path in between), it is put back.
+/// Accepted residual (chela#1120 D8): if the put-back hard_link fails because a live holder's lock
+/// was renamed aside and the path re-created, two holders exist until one releases. Not closed.
 fn acquire_lock(
     path: &Path,
     stale: std::time::Duration,

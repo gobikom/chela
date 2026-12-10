@@ -3517,6 +3517,9 @@ fn map_provider_error(error: chela_providers::ApiError) -> RuntimeError {
         // the model-level transient-retry path.
         let retry_after = error.retry_after();
         RuntimeError::rate_limited(error.to_string(), retry_after)
+    } else if error.is_model_unavailable() {
+        // chela#1309: a typed provider signal only; auth and rate limit outrank it.
+        RuntimeError::of_known_kind(error.to_string(), "model_unavailable")
     } else if matches!(error, chela_providers::ApiError::AttemptDeadline) {
         // chela#1239: retryable, but not transient — a transient mapping would open a new budget.
         RuntimeError::new(format!("api returned 408 Request Timeout: {error}"))
@@ -10132,6 +10135,33 @@ mod tests {
         let mapped = map_provider_error(auth_and_rate_limited);
         assert!(mapped.is_auth_failure());
         assert!(!mapped.is_rate_limited());
+    }
+
+    /// chela#1309: a typed model-unavailable signal maps to the `model_unavailable` kind, not
+    /// transient or rate limited; auth still outranks it (M9: 401 with the same code).
+    #[test]
+    fn map_provider_error_marks_model_unavailable() {
+        use chela_providers::ApiError;
+        let api = |status: reqwest::StatusCode| ApiError::Api {
+            status,
+            error_type: Some("invalid_request_error".to_string()),
+            message: None,
+            body: String::new(),
+            retryable: false,
+            provider: Some("openai".to_string()),
+            rate_limit: Box::new(chela_providers::RateLimitInfo {
+                code: Some("model_not_found".to_string()),
+                retry_after: None,
+            }),
+        };
+        let mapped = map_provider_error(api(reqwest::StatusCode::NOT_FOUND));
+        assert_eq!(mapped.kind(), "model_unavailable");
+        assert!(!mapped.is_transient());
+        assert!(!mapped.is_rate_limited());
+        assert!(!mapped.is_auth_failure());
+        let auth = map_provider_error(api(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(auth.is_auth_failure());
+        assert_ne!(auth.kind(), "model_unavailable");
     }
 
     // ---- chela#378 review R2: classify_subprocess_error coverage ----

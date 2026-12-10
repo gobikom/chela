@@ -109,6 +109,9 @@ pub trait LiveSink {
     fn discard(&mut self);
     /// One text block ended (a tool call follows); the next delta starts a new block.
     fn boundary(&mut self) {}
+    /// chela#1296: a provider warning from an attempt that ends in an error (a successful
+    /// attempt returns its warnings in-band as `ProviderWarning`).
+    fn warn(&mut self, _message: &str) {}
 }
 
 /// A [`LiveSink`] that drops everything (non-live callers, e.g. compaction).
@@ -125,6 +128,9 @@ struct ObserverSink<'a>(&'a mut dyn TurnObserver);
 impl LiveSink for ObserverSink<'_> {
     fn delta(&mut self, text: &str) {
         self.0.on_text_delta(text);
+    }
+    fn warn(&mut self, message: &str) {
+        self.0.on_provider_warning(message);
     }
     fn discard(&mut self) {
         self.0.on_text_discard();

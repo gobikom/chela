@@ -155,7 +155,7 @@ pub enum Event {
         tool_name: String,
         /// "allow" | "deny" | "deny_terminal"
         verdict: String,
-        /// For allows: "policy-chain". For denials: the specific engine id.
+        /// The deciding engine's id (`PolicyEngine::policy_id`, e.g. "chain", "allow-all").
         policy_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -293,6 +293,12 @@ pub enum Event {
         /// chela#1192 K5: what `allow_session` pre-answers. Always `"exact_action"`: the same
         /// (rule, normalised action) only. Absent from an older producer.
         session_scope: String,
+    },
+    /// chela#1192: pending `approval_request` `id` was withdrawn without an answer. `reason`:
+    /// `interrupted`, `timeout` or `no_human`. A later answer to it is `unknown_request`.
+    ApprovalCancelled {
+        id: String,
+        reason: String,
     },
     /// chela#651 P1c (K3): the result of a `user_shell` frame `id`. Not in the
     /// model's context unless the client sends `share {id}`. `blocked` carries
@@ -712,6 +718,7 @@ impl Event {
             Self::TaskEnd { .. } => "task_end",
             Self::PhaseChange { .. } => "phase_change",
             Self::ApprovalRequest { .. } => "approval_request",
+            Self::ApprovalCancelled { .. } => "approval_cancelled",
             Self::UserShellResult { .. } => "user_shell_result",
             Self::ReadFileResult { .. } => "read_file_result",
             Self::SessionNote { .. } => "session_note",
@@ -4658,6 +4665,20 @@ mod usage_event_tests {
                 "reason": "why",
                 "session_scope": "exact_action",
             })
+        );
+    }
+
+    /// chela#1192: a withdrawn approval is announced with its id and why.
+    #[test]
+    fn approval_cancelled_wire_shape() {
+        let event = Event::ApprovalCancelled {
+            id: "a1".into(),
+            reason: "interrupted".into(),
+        };
+        assert_eq!(event.type_name(), "approval_cancelled");
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            serde_json::json!({"type": "approval_cancelled", "id": "a1", "reason": "interrupted"})
         );
     }
 }

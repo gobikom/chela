@@ -460,8 +460,8 @@ fn configured_mcp_server_is_never_started_and_env_overrides_are_neutralised() {
 }
 
 // chela#629: instruction files planted in the parents of the scratch dir (world-writable
-// TMPDIR) never reach the request's system prompt; user-scope ~/.claude/CLAUDE.md still does
-// (it also proves the capture sees the prompt at all).
+// TMPDIR) never reach the request's system prompt; since chela#1192 (Q2 A) neither does the
+// user-scope ~/.claude/CLAUDE.md. The environment section proves the capture sees the prompt.
 #[test]
 fn instruction_files_in_scratch_parents_never_reach_the_system_prompt() {
     let sandbox = Sandbox::new("parents");
@@ -492,8 +492,13 @@ fn instruction_files_in_scratch_parents_never_reach_the_system_prompt() {
     assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
     let bodies = seen.lock().unwrap().join("\n");
     assert!(
-        bodies.contains("USER-SCOPE-CLAUDE-629"),
+        bodies.contains("# Environment context"),
         "capture saw no system prompt"
+    );
+    // chela#1192 Q2 A: --self-test (Hermetic) skips the user-scope file too.
+    assert!(
+        !bodies.contains("USER-SCOPE-CLAUDE-629"),
+        "the user-scope CLAUDE.md reached a --self-test prompt"
     );
     assert!(
         !bodies.contains("PLANTED-PARENT"),
@@ -555,8 +560,13 @@ fn a_git_repo_in_the_scratch_parent_never_reaches_the_system_prompt() {
     assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
     let bodies = seen.lock().unwrap().join("\n");
     assert!(
-        bodies.contains("USER-SCOPE-CLAUDE-629"),
+        bodies.contains("# Environment context"),
         "capture saw no system prompt"
+    );
+    // chela#1192 Q2 A: --self-test (Hermetic) skips the user-scope file too.
+    assert!(
+        !bodies.contains("USER-SCOPE-CLAUDE-629"),
+        "the user-scope CLAUDE.md reached a --self-test prompt"
     );
     assert!(
         !bodies.contains("PLANTED-"),

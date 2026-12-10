@@ -66,6 +66,9 @@ impl LiveSink for Tracking<'_> {
     fn boundary(&mut self) {
         self.inner.boundary();
     }
+    fn warn(&mut self, message: &str) {
+        self.inner.warn(message);
+    }
 }
 
 use crate::provider::ProviderKind;

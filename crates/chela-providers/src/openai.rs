@@ -260,9 +260,15 @@ impl OpenAIClient {
 
         use futures_util::StreamExt;
         let mut ended = false;
-        while !ended {
+        let mut malformed = 0usize; // chela#1296: D4-malformed payloads dropped in this call
+        let mut failure = None; // chela#1296: a failed read ends at the one finish point below
+        'read: while !ended {
             match stream.next().await {
-                Some(result) => buffer.extend_from_slice(&result.map_err(ApiError::Http)?),
+                Some(Ok(bytes)) => buffer.extend_from_slice(&bytes),
+                Some(Err(error)) => {
+                    failure = Some(ApiError::Http(error));
+                    break 'read;
+                }
                 None => ended = true,
             }
             // chela#869 R3 (codex AC3): frames end at `\n\n` or `\r\n\r\n` (the SSE spec's line
@@ -283,18 +289,28 @@ impl OpenAIClient {
                             break;
                         }
                         if let Some(error) = stream_error_frame(data) {
-                            return Err(error);
+                            failure = Some(error);
+                            break 'read;
                         }
-                        if let Ok(chunk) = serde_json::from_str::<OpenAIStreamChunk>(data) {
-                            // Same text, same order as `openai_chunks_to_events` keeps.
-                            for choice in &chunk.choices {
-                                if let Some(text) =
-                                    choice.delta.content.as_deref().filter(|t| !t.is_empty())
-                                {
-                                    sink.delta(text);
+                        // chela#1296: only an object is a chunk; serde would read an array
+                        // positionally into the struct (`[null,[],null]`), skipping D4.
+                        let typed = serde_json::from_str::<OpenAIStreamChunk>(data)
+                            .ok()
+                            .filter(|_| data.starts_with('{'));
+                        match typed {
+                            Some(chunk) => {
+                                // Same text, same order as `openai_chunks_to_events` keeps.
+                                for choice in &chunk.choices {
+                                    if let Some(text) =
+                                        choice.delta.content.as_deref().filter(|t| !t.is_empty())
+                                    {
+                                        sink.delta(text);
+                                    }
                                 }
+                                chunks.push(chunk);
                             }
-                            chunks.push(chunk);
+                            None if is_malformed_chunk(data) => malformed += 1,
+                            None => {}
                         }
                     }
                 }
@@ -305,7 +321,25 @@ impl OpenAIClient {
             .last()
             .is_some_and(|chunk| chunk.choices.is_empty() && chunk.usage.is_some());
         let serving = chunks.iter().find_map(|chunk| chunk.model.clone());
+        // Secret-free: the count and the provider, never chunk content.
+        let warning = (malformed > 0).then(|| {
+            format!(
+                "{}: skipped {malformed} malformed stream chunk(s) \
+                 with no choices, usage or error",
+                self.provider_label
+            )
+        });
+        if let Some(error) = failure {
+            // chela#1296: a failed attempt has no events to carry it, so the sink does, once.
+            if let Some(text) = warning {
+                sink.warn(&text);
+            }
+            return Err(error);
+        }
         let mut result = tagged_events(chunks, &request.model);
+        if let Some(text) = warning {
+            result.0.insert(0, AssistantEvent::ProviderWarning(text));
+        }
         // Reasoning is kept only for requests that echo it (thinking on): any other provider
         // would never send it back, so storing it would only bloat the session and estimate.
         if request.thinking.is_none() {
@@ -332,6 +366,16 @@ fn tagged_events(chunks: Vec<OpenAIStreamChunk>, requested: &str) -> (Vec<Assist
     let (mut events, finished) = openai_chunks_to_events(chunks);
     crate::tag_serving_model(&mut events, requested, named.as_deref());
     (events, finished)
+}
+
+/// chela#1296 (D4): a dropped payload is malformed when it is JSON with none of `choices`,
+/// `usage`, `error`. A usage-only chunk is not; non-JSON is not counted (D4).
+fn is_malformed_chunk(data: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(data).is_ok_and(|v| {
+        !["choices", "usage", "error"]
+            .iter()
+            .any(|k| v.get(k).is_some())
+    })
 }
 
 /// chela#871 R2 (codex AC3/AC4): an HTTP 200 stream can still fail with a `data: {"error": …}`
@@ -1824,5 +1868,245 @@ mod send_guard_install {
             ProviderKind::DeepSeek,
             "https://opencode.ai/inference/go/v1"
         ));
+    }
+}
+
+/// chela#1296 (D4, table B1-B11): one `ProviderWarning` per call that dropped JSON chunks with
+/// none of `choices`, `usage`, `error`.
+#[cfg(test)]
+mod malformed_chunks {
+    use super::*;
+
+    const B1: &str = r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#;
+    const B2: &str = r#"{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3}}"#;
+    const B5: &str = r#"{"id":"c1","object":"chat.completion.chunk"}"#;
+
+    /// Serve each payload list (as `data:` frames plus `[DONE]`) to one call, in order.
+    fn serve(calls: Vec<Vec<&'static str>>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let handle = std::thread::spawn(move || {
+            for payloads in calls {
+                let (mut conn, _) = listener.accept().expect("accept");
+                let _ = conn.read(&mut [0u8; 8192]);
+                let mut body: String = payloads.iter().map(|p| format!("data: {p}\n\n")).collect();
+                body.push_str("data: [DONE]\n\n");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = conn.write_all(head.as_bytes());
+                let _ = conn.write_all(body.as_bytes());
+            }
+        });
+        (url, handle)
+    }
+
+    fn request() -> OpenAIChatRequest {
+        OpenAIChatRequest {
+            model: "m".to_string(),
+            messages: vec![],
+            tools: None,
+            max_tokens: None,
+            max_completion_tokens: None,
+            stream: true,
+            stream_options: None,
+            thinking: None,
+        }
+    }
+
+    /// One result per call, against one client.
+    fn run(calls: Vec<Vec<&'static str>>) -> Vec<Result<Vec<AssistantEvent>, ApiError>> {
+        run_as(crate::ProviderKind::OpenAI, calls)
+    }
+
+    /// [`run`] with a client labelled as `kind`.
+    fn run_as(
+        kind: crate::ProviderKind,
+        calls: Vec<Vec<&'static str>>,
+    ) -> Vec<Result<Vec<AssistantEvent>, ApiError>> {
+        run_sinked(kind, calls)
+            .into_iter()
+            .map(|(result, _)| result)
+            .collect()
+    }
+
+    /// Records what an attempt hands its live sink as a warning (the failed-call channel).
+    struct WarnSink(Vec<String>);
+    impl chela_kernel::LiveSink for WarnSink {
+        fn delta(&mut self, _text: &str) {}
+        fn discard(&mut self) {}
+        fn warn(&mut self, message: &str) {
+            self.0.push(message.to_string());
+        }
+    }
+
+    type Sinked = (Result<Vec<AssistantEvent>, ApiError>, Vec<String>);
+
+    /// One (result, sink warnings) per call, against one client labelled as `kind`.
+    fn run_sinked(kind: crate::ProviderKind, calls: Vec<Vec<&'static str>>) -> Vec<Sinked> {
+        let count = calls.len();
+        let (url, server) = serve(calls);
+        let client = OpenAIClient::new(Credential::new("key"))
+            .with_provider_label(kind)
+            .with_base_url(url);
+        let runtime = tokio::runtime::Runtime::new().expect("rt");
+        let results = (0..count)
+            .map(|_| {
+                let mut sink = WarnSink(Vec::new());
+                let result = runtime
+                    .block_on(client.stream_chat_with(&request(), &mut sink))
+                    .map(|(events, _)| events);
+                (result, sink.0)
+            })
+            .collect();
+        server.join().expect("server");
+        results
+    }
+
+    fn warnings(events: &[AssistantEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AssistantEvent::ProviderWarning(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn one_call(payloads: Vec<&'static str>) -> Vec<AssistantEvent> {
+        run(vec![payloads]).remove(0).expect("stream")
+    }
+
+    fn warning(count: usize) -> String {
+        format!("openai: skipped {count} malformed stream chunk(s) with no choices, usage or error")
+    }
+
+    /// B1, B2, B10: good chunks keep their events; `[DONE]` ends the stream; no warning.
+    #[test]
+    fn malformed_count_ignores_well_formed_chunks() {
+        let events = one_call(vec![B1, B2]);
+        assert_eq!(warnings(&events), Vec::<String>::new());
+        assert!(
+            events.contains(&AssistantEvent::TextDelta("hi".into())),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, AssistantEvent::Usage(_))),
+            "{events:?}"
+        );
+    }
+
+    /// B3: a usage-only chunk with no `choices` key is not malformed (dropped as today, Q9 A).
+    #[test]
+    fn a_usage_only_chunk_without_choices_is_not_malformed() {
+        let events = one_call(vec![
+            B1,
+            r#"{"usage":{"prompt_tokens":5,"completion_tokens":3}}"#,
+        ]);
+        assert_eq!(warnings(&events), Vec::<String>::new());
+    }
+
+    /// B4: an error frame is still the stream error, never a counted chunk.
+    #[test]
+    fn malformed_count_ignores_error_frames() {
+        const ERR: &str = r#"{"error":{"type":"x","message":"m"}}"#;
+        // tester r2 (AC7): a call that dropped a malformed chunk and then ends in a stream
+        // error still warns, exactly once, through the sink; the error itself is unchanged.
+        // Every attempt is its own call (retries included), so each failed attempt warns once.
+        let calls = run_sinked(
+            crate::ProviderKind::DeepSeek,
+            vec![vec![B5, ERR], vec![B5, ERR], vec![ERR]],
+        );
+        let shapes: Vec<(String, Vec<String>)> = calls
+            .into_iter()
+            .map(|(result, warned)| match result {
+                Err(error @ ApiError::StreamError { .. }) => (error.to_string(), warned),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let warned = vec![
+            "deepseek: skipped 1 malformed stream chunk(s) with no choices, usage or error"
+                .to_string(),
+        ];
+        assert_eq!(
+            shapes,
+            [
+                ("stream error (x): m".to_string(), warned.clone()),
+                ("stream error (x): m".to_string(), warned),
+                ("stream error (x): m".to_string(), vec![]), // error-only control
+            ]
+        );
+    }
+
+    /// tester r2: a successful call reports its warning in-band only, never also via the sink.
+    #[test]
+    fn a_successful_call_warns_in_band_only() {
+        let (result, sinked) =
+            run_sinked(crate::ProviderKind::OpenAI, vec![vec![B5, B1]]).remove(0);
+        assert_eq!(warnings(&result.expect("stream")), [warning(1)]);
+        assert_eq!(sinked, Vec::<String>::new());
+    }
+
+    /// B5, B6, B9: one warning per call, naming how many were dropped; non-object JSON counts.
+    #[test]
+    fn one_warning_names_the_malformed_count() {
+        let once = one_call(vec![B5, B1]);
+        assert_eq!(warnings(&once), [warning(1)]);
+        assert!(once.contains(&AssistantEvent::TextDelta("hi".into())));
+        assert_eq!(warnings(&one_call(vec![B5, B1, B5])), [warning(2)]);
+        assert_eq!(warnings(&one_call(vec!["[1]", "7", B1])), [warning(2)]);
+    }
+
+    /// B7: the count is per call, not per client or process.
+    #[test]
+    fn the_malformed_warning_is_per_call() {
+        let results = run(vec![vec![B5, B1], vec![B1]]);
+        let warned: Vec<Vec<String>> = results
+            .iter()
+            .map(|r| warnings(r.as_ref().expect("stream")))
+            .collect();
+        assert_eq!(warned, [vec![warning(1)], vec![]]);
+    }
+
+    /// tester r1 (AC7): a top-level JSON value that is not an object (an array, which serde
+    /// would otherwise read positionally into the chunk struct, or a scalar) is never a chunk:
+    /// it is D4-malformed, counted once, and the text after it is still delivered.
+    #[test]
+    fn a_non_object_payload_is_never_a_chunk() {
+        for payload in ["[null,[],null]", "[1]", r#""str""#] {
+            let events = run_as(crate::ProviderKind::DeepSeek, vec![vec![payload, B1]])
+                .remove(0)
+                .expect("stream");
+            assert_eq!(
+                warnings(&events),
+                ["deepseek: skipped 1 malformed stream chunk(s) with no choices, usage or error"],
+                "{payload}"
+            );
+            assert!(
+                events.contains(&AssistantEvent::TextDelta("hi".into())),
+                "{payload}"
+            );
+        }
+    }
+
+    /// B8: a non-JSON payload is dropped but not counted (D4 literal, Q8 A).
+    #[test]
+    fn non_json_payload_is_not_counted_under_d4() {
+        assert_eq!(
+            warnings(&one_call(vec!["not json", B1])),
+            Vec::<String>::new()
+        );
+    }
+
+    /// B11: a chunk that has a `choices` key but fails the typed parse is not counted.
+    #[test]
+    fn a_choices_key_is_never_counted() {
+        assert_eq!(
+            warnings(&one_call(vec![r#"{"choices":null}"#, B1])),
+            Vec::<String>::new()
+        );
     }
 }

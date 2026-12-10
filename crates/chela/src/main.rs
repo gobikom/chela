@@ -126,6 +126,8 @@ OPTIONS:
         --system-prompt-file <path>
                           One-shot: replace the default instruction sections with this
                           file's text (environment and project sections are kept)
+        --no-user-instructions  Skip ~/.claude/CLAUDE.md and parent-directory instruction files
+                          (cwd files only; not agent/ models). Also CHELA_NO_USER_INSTRUCTIONS=1, the form agent-tool children inherit.
         --verbose             Print thinking, tool calls, and results inline to stderr.
                           Also enabled by CHELA_VERBOSE=1.
         --input-format <f>    Interactive input framing: stream-json (one JSON object
@@ -745,6 +747,8 @@ struct CommonOptions {
     /// chela#545: `--self-test` scratch dir. `Some` moves the default trusted root inside it
     /// instead of `~/.task-state`.
     hermetic: Option<std::path::PathBuf>,
+    /// chela#1192 K6: --no-user-instructions / CHELA_NO_USER_INSTRUCTIONS: no ~/.claude/CLAUDE.md, no parent walk.
+    no_user_instructions: bool,
     /// chela#651 P1a: `--input-format stream-json` — framed input, only with
     /// `--interactive`. Plain-line mode (the default) is byte-for-byte
     /// unchanged.
@@ -825,6 +829,8 @@ struct OneShotOptions {
     recall_server: Option<String>,
     tools: Option<Vec<String>>,
     system_prompt_file: Option<std::path::PathBuf>,
+    /// chela#1192 K6: --no-user-instructions / CHELA_NO_USER_INSTRUCTIONS: no ~/.claude/CLAUDE.md, no parent walk.
+    no_user_instructions: bool,
     /// chela#1202: see `CommonOptions::approval_parent_tools`.
     approval_parent_tools: Option<std::collections::BTreeSet<String>>,
 }
@@ -1026,6 +1032,7 @@ impl Cli {
         let mut unattended = false;
         let mut idle_min: Option<u32> = None;
         let mut include_partial_messages = false;
+        let mut no_user_instructions = false;
         let mut from_seq: Option<u64> = None;
         let mut steal = false;
         let mut attach_dir: Option<std::path::PathBuf> = None;
@@ -1285,6 +1292,10 @@ impl Cli {
                     approval_channel = true;
                     index += 1;
                 }
+                "--no-user-instructions" => {
+                    no_user_instructions = true;
+                    index += 1;
+                }
                 // chela#1202: internal; the parent's frozen approval set (may be empty).
                 "--approval-parent-tools" => {
                     approval_parent_tools = Some(
@@ -1449,6 +1460,10 @@ impl Cli {
             || std::env::var("CHELA_VERBOSE")
                 .ok()
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let no_user_instructions = no_user_instructions
+            || std::env::var("CHELA_NO_USER_INSTRUCTIONS")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
         // chela#651 P1a: the session flags belong to --interactive/--attach only;
         // reject them before the orchestrate/supervise/continue early returns,
@@ -1536,6 +1551,9 @@ impl Cli {
             if verbose {
                 passthrough.push("--verbose".to_string());
             }
+            if no_user_instructions {
+                passthrough.push("--no-user-instructions".to_string()); // chela#1192 K6
+            }
             if let Some(preset) = sandbox_preset {
                 passthrough.extend(["--sandbox".to_string(), preset.as_str().to_string()]);
             }
@@ -1596,6 +1614,9 @@ impl Cli {
             }
             if verbose {
                 passthrough.push("--verbose".to_string());
+            }
+            if no_user_instructions {
+                passthrough.push("--no-user-instructions".to_string()); // chela#1192 K6
             }
             if let Some(preset) = sandbox_preset {
                 passthrough.extend(["--sandbox".to_string(), preset.as_str().to_string()]);
@@ -1675,6 +1696,7 @@ impl Cli {
                 recall_server: recall_server.clone(),
                 tools: tools.clone(),
                 system_prompt_file: system_prompt_file.clone(),
+                no_user_instructions,
                 approval_parent_tools: approval_parent_tools.clone(),
             }));
         }
@@ -1794,6 +1816,7 @@ impl Cli {
                 tools: None,
                 system_prompt_file: None,
                 hermetic: None,
+                no_user_instructions,
                 input_format,
                 session_dir,
                 detach,
@@ -1833,6 +1856,7 @@ impl Cli {
             recall_server,
             tools,
             system_prompt_file,
+            no_user_instructions,
             approval_parent_tools,
         }))
     }
@@ -4709,8 +4733,9 @@ fn build_runtime_with_emitter(
         ..confinement
     };
     let hermetic = options.hermetic.is_some(); // chela#629: --self-test never looks above its scratch dir
+    let scope = instruction_scope(hermetic, options.no_user_instructions);
     let mut system_prompt =
-        match load_system_prompt(&cwd, today(), std::env::consts::OS, "", &model, !hermetic) {
+        match load_system_prompt(&cwd, today(), std::env::consts::OS, "", &model, scope) {
             Ok(prompt) => {
                 match subagent_system_prompt(prompt, options.system_prompt_file.as_deref()) {
                     Ok(prompt) => prompt,
@@ -6043,6 +6068,16 @@ fn fallback_one_shot_emitter(format: OutputFormat) -> StreamEmitter {
     }
 }
 
+/// chela#1192 K6: `--self-test` (hermetic) wins over `--no-user-instructions`.
+fn instruction_scope(hermetic: bool, no_user: bool) -> chela_kernel::InstructionScope {
+    use chela_kernel::InstructionScope;
+    match (hermetic, no_user) {
+        (true, _) => InstructionScope::Hermetic,
+        (false, true) => InstructionScope::Project,
+        (false, false) => InstructionScope::Full,
+    }
+}
+
 /// chela#1202: the one-shot → common options conversion, its own function so a test can pin that
 /// every field (the parent's approval set included) survives it.
 fn one_shot_common(
@@ -6074,6 +6109,7 @@ fn one_shot_common(
         tools: options.tools,
         system_prompt_file: options.system_prompt_file,
         hermetic: None,
+        no_user_instructions: options.no_user_instructions,
         input_format: None,
         session_dir: None,
         detach: false,
@@ -8944,6 +8980,7 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
             | "paid_budget_unavailable"
             | "credits_exhausted"
             | "child_credit_status_unknown"
+            | "model_unavailable"
     ) {
         (ExitCode::TaskFailed, error.kind())
     } else {
@@ -11274,7 +11311,15 @@ mod tests {
 
     fn prompt_sections() -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
-        chela_kernel::load_system_prompt(dir.path(), "2026-11-30", "linux", "", "m", false).unwrap()
+        chela_kernel::load_system_prompt(
+            dir.path(),
+            "2026-11-30",
+            "linux",
+            "",
+            "m",
+            chela_kernel::InstructionScope::Hermetic,
+        )
+        .unwrap()
     }
 
     /// T37: with the `agent` tool off the system prompt is unchanged, byte for byte.
@@ -13149,10 +13194,22 @@ truncated-stream gap"
                 RuntimeError::context_exhausted_after_compaction(RuntimeError::transient("x")),
                 class("context_exhausted", false),
             ),
+            (
+                RuntimeError::of_known_kind("x", "model_unavailable"),
+                class("model_unavailable", false),
+            ),
         ];
         for (error, expected) in cases {
             assert_eq!(super::turn_error_class(&error), expected, "{error}");
         }
+        // chela#1309 (Q7 A): exit 1, like every other failed turn.
+        assert_eq!(
+            super::exit_outcome_for_turn_error(&RuntimeError::of_known_kind(
+                "x",
+                "model_unavailable"
+            )),
+            (ExitCode::TaskFailed, "model_unavailable")
+        );
     }
 
     #[test]
@@ -13522,6 +13579,8 @@ truncated-stream gap"
 
     #[test]
     fn parses_the_ac3_invocation() {
+        let _k6_lock = test_env_lock();
+        let _k6 = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS"); // chela#1192: a dev may export it
         let parsed = Cli::parse(&args(&[
             "-p",
             "reply exactly OK",
@@ -13552,6 +13611,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                no_user_instructions: false,
                 approval_parent_tools: None,
             })
         );
@@ -13559,6 +13619,8 @@ truncated-stream gap"
 
     #[test]
     fn parses_model_and_cwd() {
+        let _k6_lock = test_env_lock();
+        let _k6 = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS"); // chela#1192: a dev may export it
         let _env = EnvVarGuard::set_str("CHELA_VERBOSE", "");
         let parsed = Cli::parse(&args(&[
             "--prompt",
@@ -13592,6 +13654,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                no_user_instructions: false,
                 approval_parent_tools: None,
             })
         );
@@ -13601,6 +13664,8 @@ truncated-stream gap"
     // OneShotOptions (which build_runtime later consumes to wrap the client).
     #[test]
     fn parses_single_fallback_model() {
+        let _k6_lock = test_env_lock();
+        let _k6 = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS"); // chela#1192: a dev may export it
         let parsed = Cli::parse(&args(&[
             "--model",
             "glm-5.2",
@@ -13633,6 +13698,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                no_user_instructions: false,
                 approval_parent_tools: None,
             })
         );
@@ -13709,6 +13775,8 @@ truncated-stream gap"
     // fallbacks, in order.
     #[test]
     fn parses_comma_separated_fallback_models() {
+        let _k6_lock = test_env_lock();
+        let _k6 = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS"); // chela#1192: a dev may export it
         let parsed = Cli::parse(&args(&[
             "--model",
             "claude-opus-4-6",
@@ -13741,6 +13809,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                no_user_instructions: false,
                 approval_parent_tools: None,
             })
         );
@@ -13920,6 +13989,8 @@ truncated-stream gap"
 
     #[test]
     fn parses_policy_allow_all_and_headless() {
+        let _k6_lock = test_env_lock();
+        let _k6 = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS"); // chela#1192: a dev may export it
         let parsed = Cli::parse(&args(&["-p", "x", "--policy", "allow-all"])).expect("parse");
         assert_eq!(
             parsed,
@@ -13944,6 +14015,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                no_user_instructions: false,
                 approval_parent_tools: None,
             })
         );
@@ -13972,6 +14044,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                no_user_instructions: false,
                 approval_parent_tools: None,
             })
         );
@@ -14330,6 +14403,8 @@ truncated-stream gap"
 
     #[test]
     fn parses_interactive_mode() {
+        let _k6_lock = test_env_lock();
+        let _k6 = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS"); // chela#1192: a dev may export it
         let parsed =
             Cli::parse(&args(&["--interactive", "--model", "claude-sonnet-5"])).expect("parse");
         assert_eq!(
@@ -14357,6 +14432,7 @@ truncated-stream gap"
                 tools: None,
                 system_prompt_file: None,
                 hermetic: None,
+                no_user_instructions: false,
                 input_format: None,
                 session_dir: None,
                 detach: false,
@@ -14373,6 +14449,8 @@ truncated-stream gap"
 
     #[test]
     fn parses_bare_interactive() {
+        let _k6_lock = test_env_lock();
+        let _k6 = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS"); // chela#1192: a dev may export it
         let parsed = Cli::parse(&args(&["--interactive"])).expect("parse");
         assert_eq!(
             parsed,
@@ -14399,6 +14477,7 @@ truncated-stream gap"
                 tools: None,
                 system_prompt_file: None,
                 hermetic: None,
+                no_user_instructions: false,
                 input_format: None,
                 session_dir: None,
                 detach: false,
@@ -14421,6 +14500,8 @@ truncated-stream gap"
 
     #[test]
     fn interactive_with_cwd_and_policy() {
+        let _k6_lock = test_env_lock();
+        let _k6 = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS"); // chela#1192: a dev may export it
         let parsed = Cli::parse(&args(&[
             "--interactive",
             "--cwd",
@@ -14454,6 +14535,7 @@ truncated-stream gap"
                 tools: None,
                 system_prompt_file: None,
                 hermetic: None,
+                no_user_instructions: false,
                 input_format: None,
                 session_dir: None,
                 detach: false,
@@ -15826,6 +15908,8 @@ truncated-stream gap"
     #[test]
     fn sandbox_flag_overrides_config_and_reaches_workers() {
         use chela_kernel::config::SandboxPreset;
+        let _k6_lock = test_env_lock();
+        let _k6 = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS"); // chela#1192: a dev may export it
         let mut config = chela_kernel::ChelaConfig::defaults_in("/tmp/chela-config-test");
         let path = std::path::Path::new("config.json");
         for invalid in [
@@ -15966,6 +16050,7 @@ truncated-stream gap"
     #[test]
     fn parses_verbose_flag() {
         let _guard = test_env_lock();
+        let _k6 = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS"); // chela#1192: a dev may export it
         let _env = EnvVarGuard::set_str("CHELA_VERBOSE", "");
         std::env::remove_var("CHELA_VERBOSE");
 
@@ -15993,6 +16078,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                no_user_instructions: false,
                 approval_parent_tools: None,
             })
         );
@@ -16001,6 +16087,7 @@ truncated-stream gap"
     #[test]
     fn parses_verbose_short_flag() {
         let _guard = test_env_lock();
+        let _k6 = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS"); // chela#1192: a dev may export it
         let _env = EnvVarGuard::set_str("CHELA_VERBOSE", "");
         std::env::remove_var("CHELA_VERBOSE");
 
@@ -16028,6 +16115,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                no_user_instructions: false,
                 approval_parent_tools: None,
             })
         );
@@ -16036,6 +16124,7 @@ truncated-stream gap"
     #[test]
     fn verbose_env_var_enables_verbose() {
         let _guard = test_env_lock();
+        let _k6 = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS"); // chela#1192: a dev may export it
         let _env = EnvVarGuard::set_str("CHELA_VERBOSE", "1");
         let parsed = Cli::parse(&args(&["-p", "x"])).expect("parse");
         assert_eq!(
@@ -16061,6 +16150,7 @@ truncated-stream gap"
                 recall_server: None,
                 tools: None,
                 system_prompt_file: None,
+                no_user_instructions: false,
                 approval_parent_tools: None,
             })
         );
@@ -16088,9 +16178,87 @@ truncated-stream gap"
         ));
     }
 
+    /// chela#1192 K6: the flag and its env alias, in both run modes.
+    #[test]
+    fn no_user_instructions_flag_and_env_alias() {
+        let _guard = test_env_lock();
+        let _env = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS");
+        let one_shot = |argv: &[&str]| match Cli::parse(&args(argv)).expect("parse") {
+            Cli::OneShot(o) => o.no_user_instructions,
+            other => panic!("{other:?}"),
+        };
+        let Cli::Interactive(i) =
+            Cli::parse(&args(&["--interactive", "--no-user-instructions"])).expect("parse")
+        else {
+            panic!("interactive")
+        };
+        assert!(i.no_user_instructions);
+        assert!(one_shot(&["-p", "x", "--no-user-instructions"]));
+        assert!(!one_shot(&["-p", "x"]));
+        for (value, expected) in [
+            ("1", true),
+            ("TRUE", true),
+            ("true", true),
+            ("0", false),
+            ("", false),
+        ] {
+            let _v = EnvVarGuard::set_str("CHELA_NO_USER_INSTRUCTIONS", value);
+            assert_eq!(one_shot(&["-p", "x"]), expected, "env {value:?}");
+        }
+    }
+
+    /// chela#1192 K6 (review r1): --orchestrate / --supervise children get the flag, never drop it.
+    #[test]
+    fn no_user_instructions_reaches_orchestrate_and_supervise_children() {
+        let _guard = test_env_lock();
+        let _env = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS");
+        let tasks = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let Cli::Orchestrate(orch) = Cli::parse(&args(&[
+            "--orchestrate",
+            "--tasks",
+            tasks,
+            "--result",
+            "/tmp/r",
+            "--no-user-instructions",
+        ]))
+        .expect("parse") else {
+            panic!("orchestrate")
+        };
+        assert_eq!(orch.passthrough, ["--no-user-instructions"]);
+        let Cli::Supervise(sup) = Cli::parse(&args(&[
+            "-p",
+            "x",
+            "--supervise",
+            "--result",
+            "/tmp/r",
+            "--no-user-instructions",
+        ]))
+        .expect("parse") else {
+            panic!("supervise")
+        };
+        assert_eq!(sup.passthrough, ["--no-user-instructions"]);
+        let _v = EnvVarGuard::set_str("CHELA_NO_USER_INSTRUCTIONS", "1");
+        let Cli::Supervise(env) =
+            Cli::parse(&args(&["-p", "x", "--supervise", "--result", "/tmp/r"])).expect("parse")
+        else {
+            panic!("supervise")
+        };
+        assert_eq!(env.passthrough, ["--no-user-instructions"]);
+    }
+
+    #[test]
+    fn instruction_scope_table() {
+        use chela_kernel::InstructionScope::{Full, Hermetic, Project};
+        assert_eq!(crate::instruction_scope(false, false), Full);
+        assert_eq!(crate::instruction_scope(false, true), Project);
+        assert_eq!(crate::instruction_scope(true, false), Hermetic);
+        assert_eq!(crate::instruction_scope(true, true), Hermetic);
+    }
+
     #[test]
     fn verbose_with_interactive() {
         let _guard = test_env_lock();
+        let _k6 = EnvVarGuard::unset("CHELA_NO_USER_INSTRUCTIONS"); // chela#1192: a dev may export it
         let _env = EnvVarGuard::set_str("CHELA_VERBOSE", "");
         std::env::remove_var("CHELA_VERBOSE");
 
@@ -16120,6 +16288,7 @@ truncated-stream gap"
                 tools: None,
                 system_prompt_file: None,
                 hermetic: None,
+                no_user_instructions: false,
                 input_format: None,
                 session_dir: None,
                 detach: false,
@@ -17952,7 +18121,10 @@ mod t1202_tests {
         else {
             panic!("must parse")
         };
+        let mut o = o;
+        o.no_user_instructions = true; // chela#1192 K6: the field survives the conversion too.
         let common = one_shot_common(o, OutputFormat::Text, false, false);
+        assert!(common.no_user_instructions);
         assert_eq!(common.approval_parent_tools, Some(set(&["bash"])));
         assert!(!common.approval_channel, "a child is never itself attended");
     }
