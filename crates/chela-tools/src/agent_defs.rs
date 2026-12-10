@@ -206,7 +206,7 @@ impl AgentRegistry {
         for (path, why) in &self.errors {
             message.push_str(&format!(
                 "; {} did not load: {}",
-                printable(&path.display().to_string()),
+                printable(&path.file_name().unwrap_or_default().to_string_lossy()),
                 printable(why)
             ));
         }
@@ -592,6 +592,26 @@ mod tests {
             "{error}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// chela#1231: a long project path must not cut the file name out of the error
+    /// (printable caps at 80 chars; the path used to be capped from the front).
+    #[test]
+    fn a_long_project_path_still_names_the_broken_file() {
+        let root = scratch("long").join("p".repeat(100));
+        write(&root.join(".git"), "keep", "");
+        write(
+            &root.join(".claude/agents"),
+            "explore.md",
+            "no frontmatter at all",
+        );
+        let reg = AgentRegistry::discover(&root, Some(&root.join("home")));
+        let error = reg.resolve("explore").expect_err("must not fold");
+        assert!(
+            error.ends_with("; explore.md did not load: no frontmatter"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     /// chela#1126 review: file names and load errors in the message are sanitised too, and

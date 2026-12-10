@@ -6,6 +6,7 @@
 mod common;
 
 use common::{confined, lock, scratch, Cleanup, EnvGuard};
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 
 /// chela#910 Design 4: the exact number of load lines one confined `bash -lc "echo
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 /// inside the sandbox — the filter below allows loads only from the shell's side of the
 /// log in time, never by name. If this number is wrong the assert prints the measured
 /// log — update this const from that log, never by guess.
+#[cfg(target_os = "linux")]
 const EXPECTED_SHELL_LOADS: usize = 1;
 
 /// chela#902: the host-side launcher loads libraries with the workspace as its cwd, so a
@@ -81,6 +83,7 @@ fn workspace_planted_library_is_never_loaded_on_the_host() {
 /// chela#903: builds a library whose constructor appends `<exe> <cwd>` to `log` (an absolute
 /// path that is writable both before and after the pivot). `None` when there is no C compiler
 /// (a failure under a REQUIRING `CHELA_REQUIRE_CONFINEMENT` value).
+#[cfg(target_os = "linux")]
 fn build_logging_library(dir: &Path, log: &Path) -> Option<PathBuf> {
     let (source, object) = (dir.join("l.c"), dir.join("l.so"));
     std::fs::write(
@@ -122,6 +125,7 @@ fn build_logging_library(dir: &Path, log: &Path) -> Option<PathBuf> {
 /// the operator presets do not expose a network-only or namespace-only mode.
 /// Perturbation that must turn this red: restore the carried variables before the nested
 /// `unshare`, or spawn a launcher without `isolate_launcher_env`.
+#[cfg(target_os = "linux")]
 fn planted_library_loads_only_in_the_command_shell(tag: &str, var: &'static str) {
     let _guard = lock();
     let (ws, outside) = (scratch(tag), scratch(&format!("{tag}-out")));
@@ -180,12 +184,16 @@ fn planted_library_loads_only_in_the_command_shell(tag: &str, var: &'static str)
     );
 }
 
+/// Linux-only: LD_PRELOAD/LD_AUDIT and /proc/self/{exe,cwd} do not exist on macOS (dyld ignores LD_*; chela#1231).
 #[test]
+#[cfg(target_os = "linux")]
 fn full_mode_ld_preload_loads_only_in_the_command_shell() {
     planted_library_loads_only_in_the_command_shell("l903a", "LD_PRELOAD");
 }
 
+/// Linux-only: LD_PRELOAD/LD_AUDIT and /proc/self/{exe,cwd} do not exist on macOS (dyld ignores LD_*; chela#1231).
 #[test]
+#[cfg(target_os = "linux")]
 fn full_mode_ld_audit_loads_only_in_the_command_shell() {
     planted_library_loads_only_in_the_command_shell("l903b", "LD_AUDIT");
 }

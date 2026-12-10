@@ -115,8 +115,18 @@ fn confined_gh_token_mode_never_falls_back() {
                 .is_none()
         })
     );
+    // chela#1231: Linux does not mount the host store (absent); Seatbelt allows
+    // file-read-metadata everywhere, so on macOS the proof is that its contents are unreadable.
+    #[cfg(target_os = "linux")]
+    let hidden = "test ! -e";
+    #[cfg(not(target_os = "linux"))]
+    let hidden = "! { : <";
+    #[cfg(target_os = "linux")]
+    let close = "";
+    #[cfg(not(target_os = "linux"))]
+    let close = "; } 2>/dev/null";
     let absent = format!(
-        "test ! -e '{}' && test -z \"${{GH_CONFIG_DIR+x}}${{GITHUB_TOKEN+x}}\"",
+        "{hidden} '{}'{close} && test -z \"${{GH_CONFIG_DIR+x}}${{GITHUB_TOKEN+x}}\"",
         config.join("hosts.yml").display()
     );
     let token = host.join("token");
@@ -447,7 +457,9 @@ fn the_confined_command_keeps_its_environment() {
 /// resetting PATH afterwards cannot hide a changed one.
 /// Perturbation that must turn this red: stop carrying PATH (the command then gets the
 /// launcher's fixed `/usr/sbin:/usr/bin:/sbin:/bin`).
+/// Linux-only: reads /proc/$$/environ (no procfs on macOS; chela#1231).
 #[test]
+#[cfg(target_os = "linux")]
 fn the_confined_command_gets_its_own_path() {
     let _guard = lock();
     let ws = scratch("ws6");

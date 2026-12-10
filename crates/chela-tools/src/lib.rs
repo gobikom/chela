@@ -8430,9 +8430,11 @@ mod tests {
             // safe, so refusing unknown sessions is the testable invariant.
             let _lock = super::super::test_env_lock();
             // chela#638: never the ambient socket — a matching ambient session
-            // would receive the inject. With tmux absent the check still runs.
-            let _tmux = super::super::PrivateTmux::start()
-                .unwrap_or_else(super::super::PrivateTmux::no_server);
+            // would receive the inject. Without tmux installed the has-session probe
+            // cannot spawn, so the outcome is `tmux unavailable` instead (asserted below).
+            let started = super::super::PrivateTmux::start();
+            let tmux_installed = started.is_some();
+            let _tmux = started.unwrap_or_else(super::super::PrivateTmux::no_server);
             let trusted = temp_dir("unknown-session");
             std::fs::create_dir_all(&trusted).expect("seed trusted root");
             let workspace = temp_dir("unknown-session-ws");
@@ -8457,9 +8459,31 @@ mod tests {
             .text;
             std::env::set_current_dir(previous).expect("restore cwd");
 
-            assert!(
-                outcome.contains("unknown session"),
-                "outcome must name the refused session: {outcome}"
+            // Exact equality on the parsed fields, not substrings of the rendered text.
+            let reported: serde_json::Value =
+                serde_json::from_str(&outcome).expect("ping_reply output is JSON");
+            let expected_tmux = if tmux_installed {
+                "unknown session: chela-test-session-that-cannot-exist-9831 — file reply only"
+            } else {
+                // chela#1231: without tmux the has-session probe cannot spawn; still no inject.
+                // A host that REQUIRES confinement (Linux CI) must have tmux: do not let this
+                // branch silently replace the `unknown session` check there.
+                eprintln!("SKIP unknown-session check: tmux is not installed");
+                assert!(
+                    std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_none(),
+                    "CHELA_REQUIRE_CONFINEMENT is set but tmux is not installed"
+                );
+                "tmux unavailable (NotFound) — file reply only"
+            };
+            assert_eq!(reported["tmux"], expected_tmux, "{outcome}");
+            assert_eq!(reported["status"], "replied", "{outcome}");
+            // (canonicalised: macOS temp dirs are `/private/var` aliases)
+            assert_eq!(
+                reported["file"]
+                    .as_str()
+                    .map(|file| std::fs::canonicalize(file).expect("reply file")),
+                Some(std::fs::canonicalize(trusted.join("reply.md")).expect("reply file")),
+                "{outcome}"
             );
             assert!(trusted.join("reply.md").is_file(), "file reply still lands");
         }
