@@ -160,10 +160,6 @@ fn is_credit_refusal(
     if status.as_u16() == 402 && matches!(provider, Some("deepseek" | "opencode")) {
         return true;
     }
-    let matches = |text: &str| {
-        text.to_ascii_lowercase()
-            .contains("credit balance is too low")
-    };
     if !matches!(status.as_u16(), 400 | 402) {
         return false;
     }
@@ -177,7 +173,48 @@ fn is_credit_refusal(
             }
         }
     }
-    message.is_some_and(matches) || matches(body)
+    message.is_some_and(low_credit) || low_credit(body)
+}
+
+fn low_credit(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .contains("credit balance is too low")
+}
+
+/// chela#1275: a credit-balance body whose `error.type` is unexpected is not a credit refusal
+/// (see `is_credit_refusal`). Returns the type to log, so the demotion is visible.
+fn credit_demotion(
+    status: reqwest::StatusCode,
+    body: &str,
+    provider: Option<&str>,
+) -> Option<String> {
+    // A deepseek/opencode 402 is a credit refusal by status alone.
+    if status.as_u16() == 402 && matches!(provider, Some("deepseek" | "opencode")) {
+        return None;
+    }
+    if !matches!(status.as_u16(), 400 | 402) || !low_credit(body) {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    let kind = json.get("error")?.get("type")?;
+    if matches!(
+        kind.as_str(),
+        Some("invalid_request_error" | "billing_error")
+    ) {
+        return None;
+    }
+    // Provider-controlled: log only a short identifier, never free text.
+    Some(match kind.as_str() {
+        Some(s)
+            if !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) =>
+        {
+            s.to_owned()
+        }
+        _ => "<non-identifier>".to_owned(),
+    })
 }
 
 impl ApiError {
@@ -551,6 +588,13 @@ pub(crate) async fn read_error_body_with_hold(
     let status = response.status();
     match read_capped(response).await {
         Ok(body) => {
+            if let Some(kind) = credit_demotion(status, &body, provider) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela] WARNING: HTTP {} credit-balance text with error.type {kind:?}; not treated as credits_exhausted",
+                    status.as_u16()
+                );
+            }
             if let Some(hold) = hold.filter(|_| {
                 matches!(status.as_u16(), 400 | 401 | 403 | 404 | 413 | 422 | 429)
                     || is_credit_refusal(status, None, &body, provider)
@@ -907,10 +951,114 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_error_code, parse_retry_after, ApiError, EnvVarProblem, RateLimitInfo};
+    use super::{
+        credit_demotion, parse_error_code, parse_retry_after, ApiError, EnvVarProblem,
+        RateLimitInfo,
+    };
     use std::env::VarError;
     use std::ffi::OsString;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn credit_demotion_names_only_unexpected_types() {
+        use reqwest::StatusCode as S;
+        let body = |kind: &str| {
+            serde_json::json!({"type":"error","error":{"type":kind,"message":"Your credit balance is too low"}})
+                .to_string()
+        };
+        assert_eq!(
+            credit_demotion(S::BAD_REQUEST, &body("overloaded_error"), Some("anthropic"))
+                .as_deref(),
+            Some("overloaded_error")
+        );
+        assert_eq!(
+            credit_demotion(S::PAYMENT_REQUIRED, &body("server_error"), None).as_deref(),
+            Some("server_error")
+        );
+        assert_eq!(
+            credit_demotion(S::BAD_REQUEST, &body("invalid_request_error"), None),
+            None
+        );
+        assert_eq!(
+            credit_demotion(S::BAD_REQUEST, &body("billing_error"), None),
+            None
+        );
+        assert_eq!(
+            credit_demotion(S::TOO_MANY_REQUESTS, &body("overloaded_error"), None),
+            None
+        );
+        assert_eq!(
+            credit_demotion(
+                S::BAD_REQUEST,
+                r#"{"error":{"type":"x","message":"prompt is too long"}}"#,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            credit_demotion(S::BAD_REQUEST, "credit balance is too low", None),
+            None,
+            "not JSON: is_credit_refusal already accepts it"
+        );
+        assert_eq!(
+            credit_demotion(S::PAYMENT_REQUIRED, &body("server_error"), Some("deepseek")),
+            None,
+            "402 by status"
+        );
+        assert_eq!(
+            credit_demotion(S::BAD_REQUEST, &body("bad type\nsk-ant-SECRET"), None).as_deref(),
+            Some("<non-identifier>")
+        );
+    }
+
+    /// The helper and the classifier must agree: whenever `credit_demotion` fires,
+    /// `is_credit_refusal` is false, and whenever it stays quiet on a credit body it may be true.
+    #[test]
+    fn credit_demotion_agrees_with_the_classifier() {
+        let text = "Your credit balance is too low";
+        let body = |kind: &str| {
+            serde_json::json!({"type":"error","error":{"type":kind,"message":text}}).to_string()
+        };
+        let odd = |kind: serde_json::Value| {
+            serde_json::json!({"type":"error","error":{"type":kind,"message":text}}).to_string()
+        };
+        let cases: [(u16, String, Option<&str>); 12] = [
+            (400, body("overloaded_error"), Some("anthropic")),
+            (402, body("server_error"), None),
+            (400, body("invalid_request_error"), None),
+            (400, body("billing_error"), None),
+            (402, body("server_error"), Some("deepseek")),
+            (400, text.to_owned(), None),
+            (400, odd(serde_json::json!(5)), None),
+            (400, odd(serde_json::json!(null)), None),
+            (400, odd(serde_json::json!("")), None),
+            (400, odd(serde_json::json!("a".repeat(65))), None),
+            (400, odd(serde_json::json!("a.b-c_d")), None),
+            (
+                400,
+                r#"{"error":"credit balance is too low"}"#.to_owned(),
+                None,
+            ),
+        ];
+        for (status, body, provider) in cases {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            let demoted = credit_demotion(status, &body, provider).is_some();
+            let err = ApiError::Api {
+                status,
+                error_type: None,
+                message: Some(text.to_owned()),
+                body: body.clone(),
+                retryable: false,
+                provider: provider.map(str::to_owned),
+                rate_limit: Box::default(),
+            };
+            assert_eq!(
+                demoted,
+                !err.is_credits_exhausted(),
+                "{status} {body} {provider:?}"
+            );
+        }
+    }
 
     #[test]
     fn credits_exhausted_is_status_and_phrase_specific() {

@@ -36,7 +36,11 @@ paid_budget_mode = "enforce"
 
 Profile and environment caps can lower, but not raise, the host cap. If the host
 file sets a cap, its warning thresholds and mode (including their defaults) are
-authoritative. Keep the host policy and ledger outside model-writable roots.
+authoritative; a host `paid_budget_mode` alone also overrides the local mode.
+Without a host cap or host mode, the profile or environment mode decides: a local
+`warn` runs the period cap in shadow mode and nothing is refused for the period
+cap. On a shared host, set the cap in `$HOME/.chela/config.toml` to keep
+enforcement on. Keep the host policy and ledger outside model-writable roots.
 A dangling host config symlink is an error. `HOME` must be set, non-empty and
 absolute even when `CHELA_HOME` is set; there is no passwd fallback.
 
@@ -71,9 +75,14 @@ token ratio, not a dollar ratio.
   billing and use `/retry`; a billing-blocked prompt without task state takes
   priority over older saved failures.
 - `paid_budget_unavailable`: the ledger or its inputs could not be used. Messages
-  include `missing estimate input: …` and `ledger path refused: …` (naming the
-  failing step and I/O error kind). When a retry follows an earlier refused or
+  include `missing estimate input: …`, `ledger path refused: …` for an unsafe
+  ledger path (a symlinked leaf), and `ledger unavailable: …` for an I/O failure,
+  naming the failing step and I/O error kind (for example no storage space or a
+  read-only filesystem). When a retry follows an earlier refused or
   failed attempt, the message ends with `; previous attempt: …`.
+- A settlement that matches no live reservation, or that fails, is logged to
+  stderr and events as `paid_budget_settle`. The reservation stays charged at its
+  estimate; an unsettled one becomes final spend at its estimate when its one-hour TTL expires.
 - After a credit stop, calls of the same batch that had already run keep their own
   result text; only calls that never ran read "not started".
 - A background-agent panic, or a `dispatch_all` worker panic, stops the parent turn
@@ -96,6 +105,27 @@ and 1.5x output for the whole request (vendor page, read 2026-12-09). The estima
 uses the same tier once the request body exceeds 272,000 bytes, which is
 conservative: bytes are at least tokens, so a 272 KB to 1 MB request may reserve
 up to 2x its true tier.
+
+Outside the DeepSeek and OpenCode exception below, a response is a credit refusal
+(`credits_exhausted`) only when all of these hold: the HTTP status is 400 or 402;
+the body is not JSON with an `error.type` other than `invalid_request_error` or
+`billing_error` (a non-JSON body, or a body with no `error.type`, passes this
+condition and does not make it a refusal by itself); and the message or the body
+contains the case-insensitive substring `credit balance is too low`. For example,
+an Anthropic 400 with the plain-text body `prompt is too long` is not a refusal and
+gets no warning.
+
+When the status is 400 or 402, the body contains the substring `credit balance is
+too low`, and the body is JSON whose `error.type` is not `invalid_request_error` or
+`billing_error`, the response is not treated as `credits_exhausted`, and chela logs
+one stderr warning that prints the type. The type is printed only when it is a
+short identifier (1 to 64 bytes, each an ASCII letter, ASCII digit, `_`, `.` or `-`);
+anything else, including a non-string type, prints as `<non-identifier>`. For
+example, the types `bad type` and `é` are printed as `<non-identifier>`.
+
+The exception is an HTTP 402 from DeepSeek or OpenCode: for those two providers the
+status alone is a credit refusal, so a 402 is never demoted and never logged this
+way.
 
 A credential reload rebuilds the Anthropic client and does not reinstall the
 paid-send guard, so a reload that changes the auth kind is not re-evaluated.

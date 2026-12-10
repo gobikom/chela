@@ -84,6 +84,16 @@ impl Fixture {
         budget: Option<Arc<ProactiveBudget>>,
         extra: impl Fn(&SubagentNote) + Send + Sync + 'static,
     ) -> Arc<SubagentContext> {
+        Arc::new(self.ctx_with(Arc::new(background), budget, extra))
+    }
+
+    /// Like `ctx`, but over a `Background` the caller keeps a handle to.
+    fn ctx_with(
+        &self,
+        background: Arc<Background>,
+        budget: Option<Arc<ProactiveBudget>>,
+        extra: impl Fn(&SubagentNote) + Send + Sync + 'static,
+    ) -> SubagentContext {
         let seen = Arc::clone(&self.notes);
         let sink: NoteSink = Arc::new(move |note| {
             extra(&note);
@@ -92,7 +102,7 @@ impl Fixture {
                 .push(note);
             Ok(())
         });
-        Arc::new(SubagentContext {
+        SubagentContext {
             chela_bin: self.dir.join("fake-chela"),
             parent_model: "claude-sonnet-5".to_string(),
             parent_agent_id: "parent".to_string(),
@@ -104,11 +114,11 @@ impl Fixture {
             logs_dir: Some(self.dir.join("logs")),
             cancel: None,
             on_note: Some(sink),
-            background: Arc::new(background),
+            background,
             budget,
             approval_tools: Default::default(),
             attendance: None,
-        })
+        }
     }
 
     fn starts(&self) -> usize {
@@ -328,6 +338,49 @@ fn t_sync_shutdown_refuses_queued_start() {
     assert_eq!(f.starts(), 1, "the queued call started");
     assert_eq!(f.charges(), ["toolu_a"], "the refused call was charged");
     assert!(!ctx.background.outstanding(), "a slot leaked");
+}
+
+/// chela#1281 L2 (sibling of T-SYNC-3): a background child killed by shutdown before it wrote
+/// any result is a terminal credit-unknown stop (fail closed), not a notice, and its slot is
+/// released once the stop is taken.
+#[test]
+fn t_sync_shutdown_kill_without_result_is_a_credit_unknown_stop() {
+    let _turn = Turn::take();
+    let f = Fixture::new("noresult", "touch \"$0.ready\"\nsleep 30");
+    let bg = Arc::new(Background::with_limits(1, 1));
+    let ctx = Arc::new(f.ctx_with(Arc::clone(&bg), None, |_| {}));
+    ctx.dispatch("toolu_a", BG_CALL).expect("starts");
+    let end = Instant::now() + Duration::from_secs(10);
+    while !f.dir.join("fake-chela.ready").exists() {
+        assert!(Instant::now() < end, "the child never became ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    chela_providers::process_group::kill_all();
+    // `wait` returns after one timed wait, so loop on it; re-killing is idempotent.
+    let settle_by = Instant::now() + Duration::from_secs(15);
+    while !bg.wait(Duration::from_millis(100)) {
+        assert!(Instant::now() < settle_by, "the killed child never settled");
+        chela_providers::process_group::kill_all();
+    }
+    assert!(
+        bg.take().is_empty(),
+        "a kill with no result is a stop, not a notice"
+    );
+    let mut exec = chela_tools::ChelaToolExecutor::new().with_subagents(f.ctx_with(
+        Arc::clone(&bg),
+        None,
+        |_| {},
+    ));
+    let stop =
+        chela_kernel::ToolExecutor::take_credit_stop(&mut exec).expect("credit stop recorded");
+    assert_eq!(stop.kind(), "child_credit_status_unknown");
+    assert!(
+        chela_kernel::ToolExecutor::take_credit_stop(&mut exec).is_none(),
+        "taken once"
+    );
+    assert!(!bg.outstanding(), "a slot leaked");
+    assert_eq!(f.starts(), 1);
+    assert_eq!(f.ends(), 1, "exactly one End(error)");
 }
 
 /// T-SYNC-4: fan-out of 3, shutdown begins after the gates and before the starts → none

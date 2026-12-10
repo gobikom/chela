@@ -1559,11 +1559,19 @@ mod tests {
     }
 
     fn temp_home(label: &str) -> PathBuf {
+        // pid + counter: the host-mode tests run in parallel and each spawns a child that asks for
+        // the same label; the macOS clock ticks in microseconds, so nanos alone collided and one
+        // child's host TOML overwrote the other's (chela#1298: got Warn, expected Enforce).
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time should be after epoch")
             .as_nanos();
-        std::env::temp_dir().join(format!("chela-config-{label}-{nanos}"))
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "chela-config-{label}-{}-{nanos}-{n}",
+            std::process::id()
+        ))
     }
 
     /// Clears every config env var, runs `body`, then restores what was there.
@@ -2953,6 +2961,25 @@ mod tests {
         assert_eq!(mode, "Warn");
         assert!(stderr.contains("overridden by host policy"), "{stderr}");
         let (mode, stderr) = host_mode_case("warn", toml);
+        assert_eq!(mode, "Warn");
+        assert!(!stderr.contains("overridden by host policy"), "{stderr}");
+    }
+
+    #[test]
+    fn temp_home_is_unique_per_process_and_call() {
+        let (a, b) = (temp_home("x"), temp_home("x"));
+        assert_ne!(a, b);
+        assert!(
+            a.to_string_lossy()
+                .contains(&format!("-{}-", std::process::id())),
+            "{a:?}"
+        );
+    }
+
+    /// D5 pin: with no host policy, a local `warn` stays `warn` (documented in PAID-BUDGET.md).
+    #[test]
+    fn local_warn_without_host_policy_stays_warn() {
+        let (mode, stderr) = host_mode_case("warn", "");
         assert_eq!(mode, "Warn");
         assert!(!stderr.contains("overridden by host policy"), "{stderr}");
     }

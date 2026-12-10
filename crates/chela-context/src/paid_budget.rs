@@ -32,7 +32,7 @@ impl std::fmt::Display for BudgetError {
             Self::InvalidAmount => f.write_str("invalid amount"),
             Self::MissingInput(input) => write!(f, "missing estimate input: {input}"),
             Self::UnsafePath(reason) => write!(f, "ledger path refused: {reason}"),
-            Self::LedgerIo(op, kind) => write!(f, "ledger path refused: {op} failed ({kind})"),
+            Self::LedgerIo(op, kind) => write!(f, "ledger unavailable: {op} failed ({kind})"),
             Self::Clock => f.write_str("invalid system clock"),
             Self::ForeignReservation => f.write_str("reservation belongs to another ledger"),
             Self::Storage(error) => {
@@ -558,25 +558,40 @@ impl BudgetLedger {
     }
 }
 
+fn has_nonce(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT count(*) FROM pragma_table_info('paid_calls') WHERE name = 'nonce'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count > 0)
+}
+
 /// Adds the settle-identity column to a ledger created before it existed. Rows
 /// without a nonce are never settled; their estimates expire as before.
 fn add_nonce_column(conn: &Connection) -> Result<(), BudgetError> {
-    let has_nonce = |conn: &Connection| {
-        conn.query_row(
-            "SELECT count(*) FROM pragma_table_info('paid_calls') WHERE name = 'nonce'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map(|count| count > 0)
-    };
     if has_nonce(conn)? {
         return Ok(());
     }
-    match conn.execute("ALTER TABLE paid_calls ADD COLUMN nonce INTEGER", []) {
+    alter_outcome(
+        conn.execute("ALTER TABLE paid_calls ADD COLUMN nonce INTEGER", []),
+        || has_nonce(conn),
+    )
+}
+
+/// Another process may add the column between the check and the ALTER: a failed ALTER is
+/// fine only when a recheck proves the column exists. Otherwise the ALTER error is returned,
+/// including when the recheck itself fails (chela#1275).
+fn alter_outcome(
+    alter: rusqlite::Result<usize>,
+    recheck: impl FnOnce() -> rusqlite::Result<bool>,
+) -> Result<(), BudgetError> {
+    match alter {
         Ok(_) => Ok(()),
-        // Another process may have added it between the check and the ALTER.
-        Err(_) if has_nonce(conn)? => Ok(()),
-        Err(e) => Err(e.into()),
+        Err(error) => match recheck() {
+            Ok(true) => Ok(()),
+            Ok(false) | Err(_) => Err(error.into()),
+        },
     }
 }
 
@@ -909,6 +924,76 @@ mod tests {
             .query_row("SELECT sum(amount) FROM paid_calls", [], |r| r.get(0))
             .unwrap();
         assert_eq!(total, 12);
+    }
+
+    #[test]
+    fn ledger_io_is_unavailable_and_unsafe_path_is_refused() {
+        assert_eq!(
+            BudgetError::LedgerIo("open ledger file", std::io::ErrorKind::PermissionDenied)
+                .to_string(),
+            "ledger unavailable: open ledger file failed (permission denied)"
+        );
+        assert!(
+            BudgetError::LedgerIo("create ledger directory", std::io::ErrorKind::StorageFull)
+                .to_string()
+                .starts_with("ledger unavailable: create ledger directory failed (")
+        );
+        assert_eq!(
+            BudgetError::UnsafePath("ledger file is a symlink").to_string(),
+            "ledger path refused: ledger file is a symlink"
+        );
+    }
+
+    fn sqlite_err(code: std::os::raw::c_int, msg: &str) -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some(msg.into()))
+    }
+
+    #[test]
+    fn concurrent_alter_lost_race_is_ok() {
+        // Real SQLite: the column already exists, so the ALTER fails with "duplicate column".
+        let db = Db::new();
+        let ledger = db.ledger();
+        let conn = ledger.connect().unwrap();
+        let alter = conn.execute("ALTER TABLE paid_calls ADD COLUMN nonce INTEGER", []);
+        assert!(
+            alter
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate column"),
+            "{alter:?}"
+        );
+        assert!(alter_outcome(alter, || has_nonce(&conn)).is_ok());
+    }
+
+    #[test]
+    fn failed_alter_keeps_its_error_when_the_recheck_fails_or_finds_no_column() {
+        let alter = || {
+            Err(sqlite_err(
+                rusqlite::ffi::SQLITE_READONLY,
+                "attempt to write a readonly database",
+            ))
+        };
+        for recheck in [
+            Ok(false),
+            Err(sqlite_err(rusqlite::ffi::SQLITE_BUSY, "database is locked")),
+        ] {
+            match alter_outcome(alter(), || recheck) {
+                Err(BudgetError::Storage(e)) => {
+                    assert_eq!(
+                        e.sqlite_error_code(),
+                        Some(rusqlite::ErrorCode::ReadOnly),
+                        "{e}"
+                    );
+                }
+                other => panic!("expected the ALTER error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn successful_alter_skips_the_recheck() {
+        assert!(alter_outcome(Ok(0), || panic!("recheck must not run")).is_ok());
     }
 
     #[test]

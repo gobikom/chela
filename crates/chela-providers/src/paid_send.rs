@@ -80,13 +80,15 @@ impl Hold {
     pub(crate) fn settle(self, settlement: Settlement) {
         match self.0 .0.settle(self.1, settlement) {
             Ok(true) => {}
+            // chela#1275: settle matches by id and nonce; no live row means the reservation
+            // expired (charged at its estimate) or the ledger was replaced.
             Ok(false) => self.0.warn(
                 "paid_budget_settle",
-                "[chela] paid ledger settlement was a no-op",
+                "[chela] paid ledger settlement was a no-op: no live reservation matched (expired, or the ledger was replaced); an expired reservation stays charged at its estimate",
             ),
             Err(err) => self.0.warn(
                 "paid_budget_settle",
-                &format!("[chela] paid ledger settlement failed: {err}"),
+                &format!("[chela] paid ledger settlement failed: {err}; the reservation stays charged at its estimate until its TTL expires"),
             ),
         }
     }
@@ -149,14 +151,26 @@ mod tests {
 
     #[test]
     fn settlement_noop_and_error_emit_structured_warnings() {
-        let dir = std::env::temp_dir().join(format!("chela-settle-warning-{}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "chela-settle-warning-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("budget.db");
         let codes = Arc::new(Mutex::new(Vec::new()));
         let recorded = codes.clone();
         let task = Arc::new(
-            TaskGuard::new(BudgetLedger::new(path.clone(), 100), None, None)
-                .with_warning(move |code, _| recorded.lock().unwrap().push(code)),
+            TaskGuard::new(BudgetLedger::new(path.clone(), 100), None, None).with_warning(
+                move |code, line| {
+                    recorded.lock().unwrap().push((code, line.to_owned()));
+                },
+            ),
         );
         let hold = Hold(PaidGuard::new(task.clone()), task.reserve(1).unwrap());
         // Recreate the ledger and settle the replacement row with the same id.
@@ -167,9 +181,21 @@ mod tests {
         let invalid = Hold(PaidGuard::new(task.clone()), task.reserve(1).unwrap());
         invalid.settle(Settlement::ActualMicros(-1));
         std::fs::remove_dir_all(dir).unwrap();
+        let seen = codes.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
         assert_eq!(
-            *codes.lock().unwrap(),
-            ["paid_budget_settle", "paid_budget_settle"]
+            seen[0],
+            (
+                "paid_budget_settle",
+                "[chela] paid ledger settlement was a no-op: no live reservation matched (expired, or the ledger was replaced); an expired reservation stays charged at its estimate".to_owned()
+            )
+        );
+        assert_eq!(
+            seen[1],
+            (
+                "paid_budget_settle",
+                "[chela] paid ledger settlement failed: invalid amount; the reservation stays charged at its estimate until its TTL expires".to_owned()
+            )
         );
     }
 }

@@ -3851,6 +3851,19 @@ fn frozen_approval_tiers(
     })
 }
 
+/// chela#1281 L1: the approval layer source. A spawned child always uses its frozen parent
+/// set (never main's default); only a top-level session falls back to main's rule.
+fn approval_tiers_for(
+    parent_tools: Option<&std::collections::BTreeSet<String>>,
+    approval_channel: bool,
+    tool_tiers: &std::collections::HashMap<String, chela_policy::ToolTier>,
+) -> Option<std::collections::HashMap<String, chela_policy::ToolTier>> {
+    match parent_tools {
+        Some(parent) => frozen_approval_tiers(parent),
+        None => approval_default_for_commands(approval_channel, tool_tiers),
+    }
+}
+
 /// chela#1202: the one policy stack both the direct path and the agent/ bridge run:
 /// PhasePolicyLayer(OverridePolicy?(base chain)). One builder so the two cannot drift.
 /// Invariant: phase restrictions wrap overrides, so a phase cannot be overridden.
@@ -4477,10 +4490,11 @@ fn build_runtime_with_emitter(
     // then wrap with PhasePolicyLayer for plan/act mode. Built after config load
     // because TierPolicy reads tool_tiers from config.
     // Share the same approval layer between direct and agent/ bridge paths.
-    let approval_tiers = match options.approval_parent_tools.as_ref() {
-        Some(parent) => frozen_approval_tiers(parent),
-        None => approval_default_for_commands(options.approval_channel, config.tool_tiers()),
-    };
+    let approval_tiers = approval_tiers_for(
+        options.approval_parent_tools.as_ref(),
+        options.approval_channel,
+        config.tool_tiers(),
+    );
     // One builder for the direct path and the agent/ bridge, so `forced` cannot drift apart.
     let base_chain_for = |selected: Box<dyn PolicyEngine>| {
         policy_base_chain(
@@ -18183,5 +18197,24 @@ mod t1202_tests {
         );
         assert!(own.is_superset(&s), "{own:?}");
         assert!(!own.contains("read_file"));
+    }
+
+    #[test]
+    fn t1281_l1_approval_source_wiring() {
+        let none = HashMap::new();
+        let child = approval_tiers_for(Some(&set(&["write_file"])), true, &none).unwrap();
+        assert_eq!(
+            child,
+            HashMap::from([("write_file".into(), ToolTier::RequireApproval)]),
+            "a child never gets main's default"
+        );
+        assert!(!child.contains_key("bash"));
+        assert!(
+            approval_tiers_for(Some(&set(&[])), true, &none).is_none(),
+            "empty parent set: none, not main's default"
+        );
+        let main = approval_tiers_for(None, true, &none).unwrap();
+        assert_eq!(main.get("bash"), Some(&ToolTier::RequireApproval));
+        assert!(approval_tiers_for(None, false, &none).is_none());
     }
 }
