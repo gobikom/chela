@@ -46,8 +46,9 @@ pub use session::{
     MessageOrigin, MessageRole, Session, SessionError, TaskPhase, TaskState, UNASSIGNED_MESSAGE_ID,
 };
 pub use store::{
-    ArchivedTaskRecord, ContinueContext, GoalRow, ResumedState, SearchResult, Selected,
-    SessionStore, SessionSummary, StoreError,
+    fts_quote, open_read_only, search, session_messages, ArchivedTaskRecord, ContinueContext,
+    GoalRow, ReadOnlyDb, ResumedState, SearchError, SearchResult, Selected, SessionHit,
+    SessionMessage, SessionMessagesError, SessionStore, SessionSummary, StoreError,
 };
 pub use tool_cache::{
     cache_policy_for, CachePolicy, CacheStats, ContentWitness, FileFingerprint, HitKind,

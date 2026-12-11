@@ -552,6 +552,45 @@ milestone ใต้ header `✓ PR  ✓ test  ○ lint  ○ CI` ซึ่งต�
 `CHELA_AGENT_PROGRESS=1` / `CHELA_MILESTONES=1` (env ชนะ รับเฉพาะ
 `1/true/0/false`)
 
+## Session search
+
+`chela sessions` searches past sessions through the FTS5 index already kept on
+`messages.plain_text`. It opens the store read-only and never creates a session, a log
+or any other file.
+
+```bash
+chela sessions search <query> [--all-cwd] [--raw] [--limit N]
+chela sessions show <id> [--all-cwd] [--full]
+```
+
+By default only sessions whose directory is the one you invoked chela from are
+visible, including `/tmp` and `/private/tmp` for the same directory. `--all-cwd`
+includes every directory and prints each hit's cwd. Each query term is quoted, so the
+search is literal; `--raw` passes FTS5 syntax through, and a syntax error exits 1
+with `invalid search query` and no SQL text. Snippets are at most 24 tokens and every
+printed line is at most 240 bytes. `show` prints each message up to 2 KiB unless
+`--full`. Printed ids, cwd,
+snippets and messages go through the display redactor (control and bidi characters,
+credential shapes, registered secrets). Continue with the printed
+`chela --continue <id>`.
+
+ภาษาไทย — `chela sessions` ค้นเซสชันเก่าผ่านดัชนี FTS5 ที่มีอยู่แล้วบน
+`messages.plain_text` โดยเปิดฐานข้อมูลแบบอ่านอย่างเดียว และไม่สร้างเซสชัน ไฟล์ล็อก
+หรือไฟล์อื่นใด
+
+```bash
+chela sessions search <คำค้น> [--all-cwd] [--raw] [--limit N]
+chela sessions show <id> [--all-cwd] [--full]
+```
+
+ค่าเริ่มต้นเห็นเฉพาะเซสชันที่ `cwd` ตรงกับไดเรกทอรีที่เรียก chela `--all-cwd`
+รวมทุกไดเรกทอรีและแสดง cwd ของแต่ละรายการ แต่ละคำถูกใส่เครื่องหมายคำพูดจึงค้นตามตัวอักษร
+`--raw` ส่งไวยากรณ์ FTS5 ตรง ๆ ถ้าไวยากรณ์ผิดจะจบด้วยรหัส 1 พร้อมข้อความ
+`invalid search query` และไม่พิมพ์ SQL ตัวอย่างข้อความไม่เกิน 24 โทเคน `show`
+แสดงแต่ละข้อความไม่เกิน 2 KiB เว้นแต่ใส่ `--full` id, cwd, ตัวอย่าง และข้อความที่พิมพ์
+ผ่านตัวกรองแสดงผล (อักขระควบคุม, bidi, รูปแบบรหัสลับ และความลับที่ลงทะเบียนไว้)
+ทำต่อด้วย `chela --continue <id>` ที่พิมพ์ไว้
+
 ## License
 
 MIT OR Apache-2.0. Private during incubation (decision 2026-07-24).

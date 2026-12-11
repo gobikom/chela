@@ -1,0 +1,1287 @@
+//! `chela sessions` — read-only search and replay over the FTS5 session index (#996).
+//!
+//! SEARCH-SCOPE / CLEAN-PARSE / NO-NEW-EXPOSURE: this cwd only unless `--all-cwd`, every
+//! term quoted unless `--raw`, and the store is never created or written.
+
+use std::io::Write;
+use std::path::Path;
+
+use chela_context::redactor::SecretRedactor;
+use chela_context::{
+    open_read_only, search, session_messages, ReadOnlyDb, SearchError, SessionMessagesError,
+    SessionStore,
+};
+use chela_transport::ExitCode;
+
+const SHOW_BYTES: usize = 2048;
+/// A search line, including the id and the snippet, never exceeds this.
+const LINE_CAP: usize = 240;
+const SNIPPET_TOKENS: usize = 24;
+
+#[derive(Debug, PartialEq)]
+pub struct SessionsOptions {
+    command: Command,
+}
+
+#[derive(Debug, PartialEq)]
+enum Command {
+    Search {
+        query: String,
+        all_cwd: bool,
+        raw: bool,
+        limit: u32,
+    },
+    Show {
+        id: String,
+        all_cwd: bool,
+        full: bool,
+    },
+}
+
+impl SessionsOptions {
+    /// Parse argv after the literal `sessions`.
+    pub fn parse(args: &[String]) -> Result<Self, String> {
+        match args.first().map(String::as_str) {
+            Some("search") => parse_search(&args[1..]),
+            Some("show") => parse_show(&args[1..]),
+            Some(_) => Err("unknown sessions command".to_string()),
+            None => Err("sessions requires `search <query>` or `show <id>`".to_string()),
+        }
+    }
+}
+
+fn parse_search(args: &[String]) -> Result<SessionsOptions, String> {
+    let mut query = None;
+    let mut all_cwd = false;
+    let mut raw = false;
+    let mut limit = 20u32;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--all-cwd" => all_cwd = true,
+            "--raw" => raw = true,
+            "--limit" => {
+                index += 1;
+                let value = args.get(index).ok_or("--limit requires a value")?;
+                let parsed: u32 = value
+                    .parse()
+                    .map_err(|_| "invalid limit (expected an integer 1..=500)".to_string())?;
+                if !(1..=500).contains(&parsed) {
+                    return Err(format!("limit must be 1..=500, got {parsed}"));
+                }
+                limit = parsed;
+            }
+            other if other.starts_with('-') => {
+                return Err("unknown sessions flag".to_string());
+            }
+            other => {
+                if query.is_some() {
+                    return Err("unexpected argument".to_string());
+                }
+                query = Some(other.to_string());
+            }
+        }
+        index += 1;
+    }
+    let query = query.ok_or("search query must not be empty")?;
+    if query.trim().is_empty() {
+        return Err("search query must not be empty".to_string());
+    }
+    Ok(SessionsOptions {
+        command: Command::Search {
+            query,
+            all_cwd,
+            raw,
+            limit,
+        },
+    })
+}
+
+fn parse_show(args: &[String]) -> Result<SessionsOptions, String> {
+    let mut id = None;
+    let mut all_cwd = false;
+    let mut full = false;
+    for arg in args {
+        match arg.as_str() {
+            "--all-cwd" => all_cwd = true,
+            "--full" => full = true,
+            other if other.starts_with('-') => {
+                return Err("unknown sessions flag".to_string());
+            }
+            other => {
+                if id.is_some() {
+                    return Err("unexpected argument".to_string());
+                }
+                id = Some(other.to_string());
+            }
+        }
+    }
+    let id = id.ok_or("show requires a session id")?;
+    if id.trim().is_empty() {
+        return Err("show requires a session id".to_string());
+    }
+    Ok(SessionsOptions {
+        command: Command::Show { id, all_cwd, full },
+    })
+}
+
+/// Operator entry. Loads registered secrets when that is a read, else pattern-only.
+pub fn run(options: SessionsOptions) -> ExitCode {
+    let path = SessionStore::default_path();
+    let cwd = std::env::current_dir()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let redactor = load_session_redactor(&mut std::io::stderr());
+    run_with(
+        &options,
+        &path,
+        &cwd,
+        &redactor,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+}
+
+/// Registered secrets when that load is a read. On failure, one fixed warning
+/// and the pattern-only redactor. The loader's message can quote the config
+/// line, so it is never printed.
+pub fn load_session_redactor(err: &mut dyn Write) -> SecretRedactor {
+    secrets_or_pattern(chela_kernel::secrets::load_secrets(None), err)
+}
+
+/// Split out from [`load_session_redactor`] so the failure path is testable.
+fn secrets_or_pattern(
+    loaded: Result<chela_kernel::secrets::LoadedSecrets, String>,
+    err: &mut dyn Write,
+) -> SecretRedactor {
+    match loaded {
+        Ok(loaded) => loaded.redactor,
+        Err(_) => {
+            let redactor = SecretRedactor::new(&std::collections::HashMap::new());
+            let _ = writeln!(
+                err,
+                "chela sessions: could not load registered secrets; continuing with pattern scrub"
+            );
+            redactor
+        }
+    }
+}
+
+pub fn run_with(
+    options: &SessionsOptions,
+    db_path: &Path,
+    cwd: &str,
+    redactor: &SecretRedactor,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    let db = match open_store(db_path, redactor, err) {
+        Ok(db) => db,
+        Err(code) => return code,
+    };
+    match &options.command {
+        Command::Search {
+            query,
+            all_cwd,
+            raw,
+            limit,
+        } => run_search(&db, query, cwd, *all_cwd, *raw, *limit, redactor, out, err),
+        Command::Show { id, all_cwd, full } => {
+            run_show(&db, id, cwd, *all_cwd, *full, redactor, out, err)
+        }
+    }
+}
+
+fn open_store(
+    path: &Path,
+    redactor: &SecretRedactor,
+    err: &mut dyn Write,
+) -> Result<ReadOnlyDb, ExitCode> {
+    if !path.is_file() {
+        scrubbed(
+            redactor,
+            err,
+            &format!("chela sessions: no session store at {}", path.display()),
+        );
+        return Err(ExitCode::TaskFailed);
+    }
+    match open_read_only(path) {
+        Ok(db) => Ok(db),
+        Err(error) => {
+            scrubbed(redactor, err, &format!("chela sessions: {error}"));
+            Err(ExitCode::TaskFailed)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_search(
+    db: &rusqlite::Connection,
+    query: &str,
+    cwd: &str,
+    all_cwd: bool,
+    raw: bool,
+    limit: u32,
+    redactor: &SecretRedactor,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    let scope = if all_cwd { None } else { Some(cwd) };
+    let hits = match search(db, query, scope, raw, limit) {
+        Ok(hits) => hits,
+        Err(SearchError::InvalidQuery(_)) => {
+            // Review round 3 (B15): SQLite can quote a PIECE of the input, and a
+            // piece does not match the redactor. Never echo the detail or any
+            // part of the query; print one fixed message.
+            scrubbed(
+                redactor,
+                err,
+                "chela sessions: invalid search query (FTS5 syntax); see --help",
+            );
+            return ExitCode::TaskFailed;
+        }
+    };
+    for hit in &hits {
+        let id = redactor.one_line_safe(&hit.session_id);
+        let turn = hit
+            .turn_number
+            .map(|turn| turn.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let at = redactor.one_line_safe(&hit.created_at);
+        // Redact the whole message before any highlight or window, so an FTS
+        // bracket cannot split a token the redactor would otherwise see.
+        let safe = redactor.one_line_safe(&hit.snippet);
+        let snippet = bounded_snippet(&hit.snippet, &safe, query);
+        let line = if all_cwd {
+            let cwd = redactor.one_line_safe(&hit.cwd);
+            format!(
+                "{id}  msg {}  turn {turn}  {at}  {cwd}  {snippet}",
+                hit.message_id
+            )
+        } else {
+            format!("{id}  msg {}  turn {turn}  {at}  {snippet}", hit.message_id)
+        };
+        let line = cap_line(&line);
+        if writeln!(out, "{line}").is_err() {
+            return ExitCode::Internal;
+        }
+        if writeln!(out, "resume: chela --continue {id}").is_err() {
+            return ExitCode::Internal;
+        }
+    }
+    if writeln!(out, "{} hits", hits.len()).is_err() {
+        return ExitCode::Internal;
+    }
+    ExitCode::Clean
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_show(
+    db: &rusqlite::Connection,
+    id: &str,
+    cwd: &str,
+    all_cwd: bool,
+    full: bool,
+    redactor: &SecretRedactor,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    let scope = if all_cwd { None } else { Some(cwd) };
+    let messages = match session_messages(db, id, scope) {
+        Ok(messages) => messages,
+        Err(SessionMessagesError::NoSuchSession) => {
+            let _ = writeln!(err, "no such session");
+            return ExitCode::TaskFailed;
+        }
+        Err(SessionMessagesError::OtherCwd) => {
+            let _ = writeln!(err, "session is not in this cwd (use --all-cwd)");
+            return ExitCode::TaskFailed;
+        }
+        Err(SessionMessagesError::Store(_)) => {
+            let _ = writeln!(
+                err,
+                "chela sessions: could not read the session from the store"
+            );
+            return ExitCode::TaskFailed;
+        }
+    };
+    for message in messages {
+        let turn = message
+            .turn_number
+            .map(|turn| turn.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        if writeln!(out, "--- msg {} (turn {turn}) ---", message.message_id).is_err() {
+            return ExitCode::Internal;
+        }
+        let safe = redactor.display_safe(&message.plain_text);
+        let (text, more) = if full {
+            (safe, None)
+        } else {
+            bound_shown(&safe)
+        };
+        if writeln!(out, "{text}").is_err() {
+            return ExitCode::Internal;
+        }
+        if let Some(more) = more {
+            if writeln!(out, "… ({more} more bytes, --full)").is_err() {
+                return ExitCode::Internal;
+            }
+        }
+    }
+    ExitCode::Clean
+}
+
+/// First 2 KiB of already-redacted text, on a char boundary, without splitting a marker.
+fn bound_shown(text: &str) -> (String, Option<usize>) {
+    if text.len() <= SHOW_BYTES {
+        return (text.to_string(), None);
+    }
+    let shown = cut_keeping_markers(text, SHOW_BYTES);
+    (shown.to_string(), Some(text.len() - shown.len()))
+}
+
+/// 24 tokens around the query, after redaction. Highlight brackets go on the
+/// matched token only when that token is not itself a `[REDACTED…]` marker.
+fn bounded_snippet(original: &str, redacted: &str, query: &str) -> String {
+    let tokens: Vec<&str> = redacted.split_whitespace().collect();
+    if tokens.is_empty() {
+        return String::new();
+    }
+    let mid = match_token(original, &tokens, query).unwrap_or(0);
+    let mut start = mid.saturating_sub(SNIPPET_TOKENS / 2 - 1);
+    let end = (start + SNIPPET_TOKENS).min(tokens.len());
+    if end.saturating_sub(start) < SNIPPET_TOKENS {
+        start = end.saturating_sub(SNIPPET_TOKENS);
+    }
+    let mut parts = Vec::with_capacity(end - start);
+    for (offset, token) in tokens[start..end].iter().enumerate() {
+        let at = start + offset;
+        if at == mid && !token.contains("[REDACTED") {
+            parts.push(format!("[{token}]"));
+        } else {
+            parts.push((*token).to_string());
+        }
+    }
+    let mut body = parts.join(" ");
+    if start > 0 {
+        body.insert(0, '…');
+    }
+    if end < tokens.len() {
+        body.push('…');
+    }
+    body
+}
+
+fn match_token(original: &str, redacted: &[&str], query: &str) -> Option<usize> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|term| term.to_lowercase())
+        .filter(|term| !term.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return None;
+    }
+    let contains = |token: &str| {
+        let lower = token.to_lowercase();
+        terms.iter().any(|term| lower.contains(term))
+    };
+    let original_at = original.split_whitespace().position(contains);
+    if let Some(at) = original_at {
+        if at < redacted.len() {
+            return Some(at);
+        }
+    }
+    redacted
+        .iter()
+        .position(|token| contains(token))
+        .or_else(|| {
+            redacted
+                .iter()
+                .position(|token| token.starts_with("[REDACTED"))
+        })
+}
+
+#[cfg(test)]
+fn diagnostic_line(redactor: &SecretRedactor, message: &str) -> String {
+    redactor.one_line_safe(message)
+}
+
+fn scrubbed(redactor: &SecretRedactor, err: &mut dyn Write, message: &str) {
+    let _ = writeln!(err, "{}", redactor.one_line_safe(message));
+}
+
+fn cap_line(line: &str) -> String {
+    if line.len() <= LINE_CAP {
+        return line.to_string();
+    }
+    let ellipsis = '…';
+    let room = LINE_CAP - ellipsis.len_utf8();
+    format!("{}{ellipsis}", cut_keeping_markers(line, room))
+}
+
+fn cut_keeping_markers(text: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(at) = text[..end].rfind('[') {
+        if text[at..].starts_with("[REDACTED") && !text[at..end].contains(']') {
+            return &text[..at];
+        }
+    }
+    &text[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chela_context::redactor::SecretRedactor;
+    use chela_context::store::SessionStore;
+    use chela_context::{ConversationMessage, Session, Spend};
+    use chela_transport::ExitCode;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
+
+    struct Seeded {
+        home: PathBuf,
+        db: PathBuf,
+        /// (cwd, session id, message ids in order)
+        sessions: Vec<(String, String, Vec<i64>)>,
+    }
+
+    fn seed(name: &str, sessions: &[(&str, &[&str])]) -> Seeded {
+        let home = std::env::temp_dir().join(format!(
+            "chela-b58-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let db = home.join("sessions.db");
+        let mut out = Vec::new();
+        for (cwd, texts) in sessions {
+            let mut store = SessionStore::open_or_create(&db, "m", cwd).unwrap();
+            let id = store.session_id().to_string();
+            let mut session = Session::new();
+            let mut ids = Vec::new();
+            for text in *texts {
+                ids.push(session.push(ConversationMessage::user_text(*text)) as i64);
+            }
+            store.save_turn(&session, 1, &Spend::default()).unwrap();
+            drop(store);
+            out.push(((*cwd).to_string(), id, ids));
+        }
+        Seeded {
+            home,
+            db,
+            sessions: out,
+        }
+    }
+
+    fn created_at(db: &Path, session_id: &str, message_id: i64) -> String {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.query_row(
+            "SELECT created_at FROM messages WHERE session_id=?1 AND message_id=?2",
+            rusqlite::params![session_id, message_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn empty_redactor() -> SecretRedactor {
+        SecretRedactor::new(&HashMap::new())
+    }
+
+    fn run_args(
+        db: &Path,
+        cwd: &str,
+        args: &[&str],
+        redactor: &SecretRedactor,
+    ) -> (ExitCode, String, String) {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let options = SessionsOptions::parse(&owned).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with(&options, db, cwd, redactor, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    fn hit_line(
+        session_id: &str,
+        message_id: i64,
+        at: &str,
+        cwd: Option<&str>,
+        snippet: &str,
+    ) -> String {
+        match cwd {
+            Some(cwd) => format!(
+                "{session_id}  msg {message_id}  turn 1  {at}  {cwd}  {snippet}\nresume: chela --continue {session_id}\n"
+            ),
+            None => format!(
+                "{session_id}  msg {message_id}  turn 1  {at}  {snippet}\nresume: chela --continue {session_id}\n"
+            ),
+        }
+    }
+
+    fn files_of(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// T1 (B1): hits in this cwd only, and `show` replays that session in order.
+    #[test]
+    fn t1_search_is_scoped_to_this_cwd() {
+        let seeded = seed(
+            "t1",
+            &[
+                ("/cwd-a", &["alpha one", "alpha two"]),
+                ("/cwd-b", &["alpha other"]),
+            ],
+        );
+        let (cwd_a, id_a, ids_a) = &seeded.sessions[0];
+        let at1 = created_at(&seeded.db, id_a, ids_a[0]);
+        let at2 = created_at(&seeded.db, id_a, ids_a[1]);
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["search", "alpha"], &empty_redactor());
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(err, "");
+        let expected = format!(
+            "{}{}2 hits\n",
+            hit_line(id_a, ids_a[0], &at1, None, "[alpha] one"),
+            hit_line(id_a, ids_a[1], &at2, None, "[alpha] two"),
+        );
+        assert_eq!(out, expected);
+        assert!(!out.contains("alpha other"));
+        let (code, shown, err) = run_args(&seeded.db, cwd_a, &["show", id_a], &empty_redactor());
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(err, "");
+        assert_eq!(
+            shown,
+            "--- msg 1 (turn 1) ---\nalpha one\n--- msg 2 (turn 1) ---\nalpha two\n"
+        );
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// T2 (B2): `--all-cwd` returns both cwds and prints each cwd.
+    #[test]
+    fn t2_all_cwd_shows_each_cwd() {
+        let seeded = seed(
+            "t2",
+            &[
+                ("/cwd-a", &["alpha decision in a"]),
+                ("/cwd-b", &["alpha decision in b"]),
+            ],
+        );
+        let (cwd_a, id_a, _) = &seeded.sessions[0];
+        let (cwd_b, id_b, _) = &seeded.sessions[1];
+        let at_a = created_at(&seeded.db, id_a, 1);
+        let at_b = created_at(&seeded.db, id_b, 1);
+        let (code, out, err) = run_args(
+            &seeded.db,
+            cwd_a,
+            &["search", "alpha", "--all-cwd"],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(err, "");
+        let expected = format!(
+            "{}{}2 hits\n",
+            hit_line(id_a, 1, &at_a, Some(cwd_a), "[alpha] decision in a"),
+            hit_line(id_b, 1, &at_b, Some(cwd_b), "[alpha] decision in b"),
+        );
+        assert_eq!(out, expected);
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// T3 (B3): a cwd with no sessions prints `0 hits` and exits 0.
+    #[test]
+    fn t3_cwd_with_no_sessions_is_zero_hits() {
+        let seeded = seed("t3", &[("/cwd-a", &["alpha decision"])]);
+        let (code, out, err) = run_args(
+            &seeded.db,
+            "/cwd-empty",
+            &["search", "alpha"],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(err, "");
+        assert_eq!(out, "0 hits\n");
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// T4 (B4): default mode quotes hostile input, so each search exits 0.
+    #[test]
+    fn t4_default_mode_quotes_hostile_queries() {
+        let seeded = seed("t4", &[("/cwd-a", &["alpha decision"])]);
+        for query in ["foo\"", "AND", "a NEAR(", "col:x", "*", "chela-context"] {
+            let (code, out, err) =
+                run_args(&seeded.db, "/cwd-a", &["search", query], &empty_redactor());
+            assert_eq!(code, ExitCode::Clean, "{query}: {err}");
+            assert_eq!(err, "", "{query}");
+            assert_eq!(out, "0 hits\n", "{query}");
+            assert!(!out.contains("SELECT"), "{query}");
+        }
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// T5 (B5): `--raw` maps a MATCH syntax error to exit 1 with a fixed message.
+    /// No SQLite detail and no part of the query is echoed (review round 3, B15).
+    #[test]
+    fn t5_raw_mode_reports_invalid_query() {
+        let seeded = seed("t5", &[("/cwd-a", &["alpha decision"])]);
+        for query in ["foo\"", "AND", "col:x", "*", "chela-context"] {
+            let (code, out, err) = run_args(
+                &seeded.db,
+                "/cwd-a",
+                &["search", query, "--raw"],
+                &empty_redactor(),
+            );
+            assert_eq!(code, ExitCode::TaskFailed, "{query}: {err}");
+            assert_eq!(out, "", "{query}");
+            assert_eq!(
+                err, "chela sessions: invalid search query (FTS5 syntax); see --help\n",
+                "{query}"
+            );
+            assert!(!err.contains(query), "{query}: echoed input in {err:?}");
+            assert!(!err.contains("SELECT"), "{query}: {err}");
+            assert!(!err.contains("messages_fts"), "{query}: {err}");
+            assert!(!err.contains("snippet("), "{query}: {err}");
+        }
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// T6 (B6): an empty or whitespace query is a usage error before any SQL.
+    #[test]
+    fn t6_empty_query_is_a_usage_error() {
+        let home = std::env::temp_dir().join(format!("chela-b58-t6-{}", std::process::id()));
+        let _ = fs::create_dir_all(&home);
+        for query in ["", "   ", "\t"] {
+            let args = vec!["search".to_string(), query.to_string()];
+            let err = SessionsOptions::parse(&args).unwrap_err();
+            assert_eq!(err, "search query must not be empty");
+        }
+        assert!(!home.join("sessions.db").exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// T7 (B7): a missing store is an error and the file is not created.
+    #[test]
+    fn t7_missing_db_is_not_created() {
+        let home = std::env::temp_dir().join(format!(
+            "chela-b58-t7-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&home).unwrap();
+        let db = home.join("sessions.db");
+        let (code, out, err) = run_args(&db, "/cwd-a", &["search", "alpha"], &empty_redactor());
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert_eq!(out, "");
+        assert_eq!(
+            err,
+            format!("chela sessions: no session store at {}\n", db.display())
+        );
+        assert!(!db.exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// T8 (B8): search does not change the session row count or the schema.
+    #[test]
+    fn t8_search_does_not_change_rows_or_schema() {
+        let seeded = seed("t8", &[("/cwd-a", &["alpha decision"])]);
+        let conn = rusqlite::Connection::open(&seeded.db).unwrap();
+        let before_count: i64 = conn
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        let before_schema: Vec<String> = conn
+            .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY sql")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let before_row: String = conn
+            .query_row(
+                "SELECT id || status || updated_at || ifnull(heartbeat_at,'') FROM sessions",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(conn);
+        let (code, out, err) = run_args(
+            &seeded.db,
+            "/cwd-a",
+            &["search", "alpha"],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::Clean, "{err}{out}");
+        let conn = rusqlite::Connection::open(&seeded.db).unwrap();
+        let after_count: i64 = conn
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        let after_schema: Vec<String> = conn
+            .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY sql")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let after_row: String = conn
+            .query_row(
+                "SELECT id || status || updated_at || ifnull(heartbeat_at,'') FROM sessions",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_count, before_count);
+        assert_eq!(after_schema, before_schema);
+        assert_eq!(after_row, before_row);
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// T9 (B9): a hit inside a huge message is the 24-token snippet, not the body.
+    #[test]
+    fn t9_snippet_is_bounded_on_a_huge_message() {
+        let left = (0..40)
+            .map(|i| format!("L{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let right = (0..40)
+            .map(|i| format!("R{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let pad = "x".repeat(70_000);
+        let huge = format!("{pad} {left} alpha {right} {pad}");
+        assert!(huge.len() > 64 * 1024);
+        let seeded = seed("t9", &[("/cwd-a", &[huge.as_str()])]);
+        let (cwd, id, _) = &seeded.sessions[0];
+        let at = created_at(&seeded.db, id, 1);
+        let snippet = "…L29 L30 L31 L32 L33 L34 L35 L36 L37 L38 L39 [alpha] R00 R01 R02 R03 R04 R05 R06 R07 R08 R09 R10 R11…";
+        assert!(snippet.split_whitespace().count() <= 24);
+        let (code, out, err) = run_args(&seeded.db, cwd, &["search", "alpha"], &empty_redactor());
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(err, "");
+        assert_eq!(
+            out,
+            format!("{}1 hits\n", hit_line(id, 1, &at, None, snippet))
+        );
+        assert!(out.len() < 500);
+        assert!(!out.contains(&pad));
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// T10 (B10): `show` of another cwd is refused without `--all-cwd`.
+    #[test]
+    fn t10_show_refuses_another_cwd() {
+        let seeded = seed(
+            "t10",
+            &[("/cwd-a", &["alpha here"]), ("/cwd-b", &["alpha there"])],
+        );
+        let id_b = &seeded.sessions[1].1;
+        let (code, out, err) = run_args(&seeded.db, "/cwd-a", &["show", id_b], &empty_redactor());
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert_eq!(out, "");
+        assert_eq!(err, "session is not in this cwd (use --all-cwd)\n");
+        let (code, out, err) = run_args(
+            &seeded.db,
+            "/cwd-a",
+            &["show", id_b, "--all-cwd"],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(err, "");
+        assert_eq!(out, "--- msg 1 (turn 1) ---\nalpha there\n");
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// T11 (B11): an unknown session id.
+    #[test]
+    fn t11_show_unknown_id() {
+        let seeded = seed("t11", &[("/cwd-a", &["alpha here"])]);
+        let (code, out, err) = run_args(
+            &seeded.db,
+            "/cwd-a",
+            &["show", "no-such-session"],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert_eq!(out, "");
+        assert_eq!(err, "no such session\n");
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// T12 (B12): `--limit` accepts 1..=500 and rejects 0, 501 and non-integers.
+    #[test]
+    fn t12_limit_is_validated() {
+        let home = std::env::temp_dir().join(format!("chela-b58-t12-{}", std::process::id()));
+        let _ = fs::create_dir_all(&home);
+        for (args, message) in [
+            (
+                vec!["search", "alpha", "--limit", "0"],
+                "limit must be 1..=500, got 0",
+            ),
+            (
+                vec!["search", "alpha", "--limit", "501"],
+                "limit must be 1..=500, got 501",
+            ),
+            (
+                vec!["search", "alpha", "--limit", "abc"],
+                "invalid limit (expected an integer 1..=500)",
+            ),
+        ] {
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(SessionsOptions::parse(&owned).unwrap_err(), message);
+        }
+        let seeded = seed("t12b", &[("/cwd-a", &["alpha one", "alpha two"])]);
+        let (cwd, id, _) = &seeded.sessions[0];
+        let at = created_at(&seeded.db, id, 1);
+        let (code, out, err) = run_args(
+            &seeded.db,
+            cwd,
+            &["search", "alpha", "--limit", "1"],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(
+            out,
+            format!("{}1 hits\n", hit_line(id, 1, &at, None, "[alpha] one"))
+        );
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// T13 (B13): a search creates no file and does not touch the database mtime.
+    #[test]
+    fn t13_search_writes_nothing() {
+        let seeded = seed("t13", &[("/cwd-a", &["alpha decision"])]);
+        let before = files_of(&seeded.home);
+        let mtime = fs::metadata(&seeded.db).unwrap().modified().unwrap();
+        let (code, _, err) = run_args(
+            &seeded.db,
+            "/cwd-a",
+            &["search", "alpha"],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(files_of(&seeded.home), before);
+        assert!(!seeded.home.join("logs").exists());
+        assert_eq!(fs::metadata(&seeded.db).unwrap().modified().unwrap(), mtime);
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// T14 (B14): OSC, CSI, bidi and NUL bytes never reach search or show output.
+    #[test]
+    fn t14_control_and_bidi_bytes_are_not_printed() {
+        let hostile = "alpha \u{1b}]0;evil\u{7} \u{1b}[31mred\u{1b}[0m \u{202e}hid \u{0} tail";
+        let seeded = seed("t14", &[("/cwd-a", &[hostile])]);
+        let (cwd, id, _) = &seeded.sessions[0];
+        let at = created_at(&seeded.db, id, 1);
+        let snippet = "[alpha] ]0;evil [31mred[0m hid tail";
+        let (code, out, err) = run_args(&seeded.db, cwd, &["search", "alpha"], &empty_redactor());
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(
+            out,
+            format!("{}1 hits\n", hit_line(id, 1, &at, None, snippet))
+        );
+        let (code, shown, err) = run_args(&seeded.db, cwd, &["show", id], &empty_redactor());
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(
+            shown,
+            "--- msg 1 (turn 1) ---\nalpha ]0;evil [31mred[0m hid  tail\n"
+        );
+        for blob in [&out, &shown] {
+            assert!(!blob.contains('\u{1b}'), "{blob:?}");
+            assert!(!blob.contains('\u{7}'), "{blob:?}");
+            assert!(!blob.contains('\u{202e}'), "{blob:?}");
+            assert!(!blob.contains('\u{0}'), "{blob:?}");
+        }
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// T15 (B15): a `ghp_` token and a registered secret are redacted in search and show.
+    #[test]
+    fn t15_secrets_are_redacted_in_snippet_and_show() {
+        let token = format!("ghp_{}", "J".repeat(36));
+        let secret = "sess-secret-value-b58";
+        let text = format!("alpha {token} {secret} end");
+        let seeded = seed("t15", &[("/cwd-a", &[text.as_str()])]);
+        let (cwd, id, _) = &seeded.sessions[0];
+        let at = created_at(&seeded.db, id, 1);
+        let mut known = HashMap::new();
+        known.insert("SESS_SECRET".to_string(), secret.to_string());
+        let redactor = SecretRedactor::new(&known);
+        let snippet = "[alpha] [REDACTED:github-token] [REDACTED:SESS_SECRET] end";
+        let (code, out, err) = run_args(&seeded.db, cwd, &["search", "alpha"], &redactor);
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(err, "");
+        assert_eq!(
+            out,
+            format!("{}1 hits\n", hit_line(id, 1, &at, None, snippet))
+        );
+        let (code, shown, err) = run_args(&seeded.db, cwd, &["show", id], &redactor);
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(
+            shown,
+            "--- msg 1 (turn 1) ---\nalpha [REDACTED:github-token] [REDACTED:SESS_SECRET] end\n"
+        );
+        for blob in [&out, &shown] {
+            assert!(blob.contains("[REDACTED:github-token]"), "{blob}");
+            assert!(blob.contains("[REDACTED:SESS_SECRET]"), "{blob}");
+            assert!(!blob.contains(&token), "{blob}");
+            assert!(!blob.contains(secret), "{blob}");
+        }
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// T16 (B16): `show` without `--full` prints at most 2 KiB plus the more-bytes line.
+    #[test]
+    fn t16_show_bounds_a_large_message() {
+        let body = "A".repeat(1024 * 1024);
+        let seeded = seed("t16", &[("/cwd-a", &[body.as_str()])]);
+        let (cwd, id, _) = &seeded.sessions[0];
+        let (code, out, err) = run_args(&seeded.db, cwd, &["show", id], &empty_redactor());
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(err, "");
+        let mut lines = out.lines();
+        assert_eq!(lines.next().unwrap(), "--- msg 1 (turn 1) ---");
+        let printed = lines.next().unwrap();
+        assert_eq!(printed.len(), 2048);
+        assert!(printed.chars().all(|c| c == 'A'));
+        assert_eq!(lines.next().unwrap(), "… (1046528 more bytes, --full)");
+        assert_eq!(lines.next(), None);
+        let (code, full, err) =
+            run_args(&seeded.db, cwd, &["show", id, "--full"], &empty_redactor());
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert!(full.contains(&body));
+        assert!(!full.contains("more bytes"));
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// I1: search and show see a committed row before any checkpoint, and write nothing.
+    #[test]
+    fn t_i1_uncheckpointed_wal_row_is_found() {
+        let home = std::env::temp_dir().join(format!(
+            "chela-b58-wal-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let db = home.join("sessions.db");
+        let cwd = "/cwd-wal";
+        let mut store = SessionStore::open_or_create(&db, "m", cwd).unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("wal-marker-unique"));
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+        let id = store.session_id().to_string();
+        let before = files_of(&home);
+        let mtime = fs::metadata(&db).unwrap().modified().unwrap();
+        let (code, out, err) = run_args(
+            &db,
+            cwd,
+            &["search", "wal-marker-unique"],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert!(out.contains("wal-marker-unique"), "{out}");
+        assert!(out.contains(&id), "{out}");
+        let (code, shown, err) = run_args(&db, cwd, &["show", &id], &empty_redactor());
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert!(shown.contains("wal-marker-unique"), "{shown}");
+        assert_eq!(files_of(&home), before, "search created a file");
+        assert_eq!(fs::metadata(&db).unwrap().modified().unwrap(), mtime);
+        drop(store);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// B15: a query that is only part of a token must not print any 6-char fragment.
+    #[test]
+    fn t15b_substring_query_does_not_leak_secret_fragments() {
+        let token = format!("ghp_{}", "J".repeat(36));
+        let secret = "sess-secret-value-b58";
+        let text = format!("alpha {token} middle {secret} end");
+        let seeded = seed("t15b", &[("/cwd-a", &[text.as_str()])]);
+        let (cwd, _, _) = &seeded.sessions[0];
+        let mut known = HashMap::new();
+        known.insert("SESS_SECRET".to_string(), secret.to_string());
+        let redactor = SecretRedactor::new(&known);
+        for args in [
+            vec!["search", "ghp"],
+            vec!["search", "sess"],
+            vec!["search", "ghp", "--raw"],
+            vec!["search", "sess", "--raw"],
+        ] {
+            let (code, out, err) = run_args(&seeded.db, cwd, &args, &redactor);
+            assert_eq!(code, ExitCode::Clean, "{args:?} {err}");
+            assert_eq!(err, "", "{args:?}");
+            assert_no_six_char_fragments(&out, &token);
+            assert_no_six_char_fragments(&out, secret);
+            assert!(out.contains("[REDACTED:github-token]"), "{args:?} {out}");
+            assert!(out.contains("[REDACTED:SESS_SECRET]"), "{args:?} {out}");
+        }
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    fn assert_no_six_char_fragments(blob: &str, secret: &str) {
+        let chars: Vec<char> = secret.chars().collect();
+        if chars.len() < 6 {
+            return;
+        }
+        for window in chars.windows(6) {
+            let frag: String = window.iter().collect();
+            assert!(!blob.contains(&frag), "leaked {frag} in {blob}");
+        }
+    }
+
+    /// B9: a 1 MiB row never prints a search line over 240 bytes.
+    #[test]
+    fn t9b_snippet_lines_are_byte_capped() {
+        let huge = "Z".repeat(1024 * 1024);
+        let text = format!("alpha {huge} secretmarker tailword");
+        let seeded = seed("t9b", &[("/cwd-a", &[text.as_str()])]);
+        let (cwd, _, _) = &seeded.sessions[0];
+        for query in ["alpha", "secretmarker", "tailword"] {
+            let (code, out, err) = run_args(&seeded.db, cwd, &["search", query], &empty_redactor());
+            assert_eq!(code, ExitCode::Clean, "{query} {err}");
+            assert!(out.contains("1 hits"), "{query} {out}");
+            for line in out.lines() {
+                assert!(line.len() <= 240, "{query} line is {} bytes", line.len());
+            }
+            assert!(!out.contains(&"Z".repeat(300)), "{query}");
+        }
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// S1: `/tmp/x` and `/private/tmp/x` are the same directory; a sibling is not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn t_s1_canonical_cwd_matches_tmp_and_private_tmp() {
+        let name = format!(
+            "chela-b58-canon-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let via_tmp = std::path::PathBuf::from("/tmp").join(&name);
+        let via_private = std::path::PathBuf::from("/private/tmp").join(&name);
+        let sibling = std::path::PathBuf::from("/tmp").join(format!("{name}-sib"));
+        fs::create_dir_all(&via_tmp).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let stored = via_private.to_string_lossy().into_owned();
+        let seeded = seed("s1", &[(&stored, &["canon-marker alpha"])]);
+        let (code, out, err) = run_args(
+            &seeded.db,
+            &via_tmp.to_string_lossy(),
+            &["search", "canon-marker"],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert!(out.contains("canon-marker"), "{out}");
+        let (code, missed, err) = run_args(
+            &seeded.db,
+            &sibling.to_string_lossy(),
+            &["search", "canon-marker"],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(missed, "0 hits\n", "{missed}");
+        let _ = fs::remove_dir_all(&via_tmp);
+        let _ = fs::remove_dir_all(&sibling);
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// S1: a highlight must not wrap or enter a redaction marker.
+    #[test]
+    fn t_s1_highlight_does_not_wrap_a_redaction_marker() {
+        let token = format!("ghp_{}", "J".repeat(36));
+        let text = format!("pre{token}post tail");
+        let seeded = seed("hl", &[("/cwd-a", &[text.as_str()])]);
+        let (cwd, _, _) = &seeded.sessions[0];
+        let (code, out, err) = run_args(&seeded.db, cwd, &["search", "preghp"], &empty_redactor());
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert!(out.contains("[REDACTED:github-token]"), "{out}");
+        assert!(!out.contains("[pre[REDACTED"), "{out}");
+        assert!(!out.contains("]]"), "{out}");
+        assert_no_six_char_fragments(&out, &token);
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// B14: raw-query errors and limit errors print no ESC, BEL, bidi or NUL.
+    #[test]
+    fn t_b14_diagnostics_strip_controls() {
+        let hostile = "x\u{1b}]0;evil\u{7}\u{202e}";
+        let seeded = seed("b14d", &[("/cwd-a", &["alpha"])]);
+        let (cwd, _, _) = &seeded.sessions[0];
+        let (code, out, err) = run_args(
+            &seeded.db,
+            cwd,
+            &["search", &format!("{hostile}:z"), "--raw"],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::TaskFailed, "{out}");
+        assert_no_control_bytes(&out);
+        assert_no_control_bytes(&err);
+        let limit = format!("bad{hostile}");
+        let parsed =
+            SessionsOptions::parse(&["search".into(), "alpha".into(), "--limit".into(), limit])
+                .unwrap_err();
+        let shown = diagnostic_line(&empty_redactor(), &parsed);
+        assert_no_control_bytes(&shown);
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// B15: whole and partial credentials in raw queries, bad limits and `show`
+    /// ids echo no 6-char secret fragment on stdout or stderr (review round 3).
+    #[test]
+    fn t_b15_rejected_input_does_not_echo_secrets() {
+        let token = format!("ghp_{}", "J".repeat(36));
+        let secret = "nvprivatecode-b58-value";
+        let payload = token.trim_start_matches("ghp_").to_string();
+        let mut known = HashMap::new();
+        known.insert("SESS_SECRET".to_string(), secret.to_string());
+        let redactor = SecretRedactor::new(&known);
+        let seeded = seed("b15r", &[("/cwd-a", &["alpha"])]);
+        let (cwd, _, _) = &seeded.sessions[0];
+        let whole_and_partial = || {
+            vec![
+                token.clone(),
+                payload.clone(),
+                payload[..10].to_string(),
+                "ghp".to_string(),
+                secret.to_string(),
+                "nvprivatecode".to_string(),
+                "b58-value".to_string(),
+                secret[..10].to_string(),
+                format!("{token}:x"),
+                format!("{secret}:x"),
+            ]
+        };
+        for query in whole_and_partial() {
+            let (code, out, err) =
+                run_args(&seeded.db, cwd, &["search", &query, "--raw"], &redactor);
+            // A bare credential-shaped word is valid FTS5 and simply finds nothing;
+            // a query with a hyphen or colon is rejected. Either way nothing leaks.
+            let blob = format!("{out}{err}");
+            match code {
+                ExitCode::TaskFailed => {
+                    assert_eq!(
+                        err, "chela sessions: invalid search query (FTS5 syntax); see --help\n",
+                        "{query}: SQLite detail or input echoed"
+                    );
+                }
+                ExitCode::Clean => assert_eq!(out, "0 hits\n", "{query}"),
+                other => panic!("{query}: unexpected {other:?} ({blob})"),
+            }
+            assert_no_six_char_fragments(&blob, &token);
+            assert_no_six_char_fragments(&blob, &payload);
+            assert_no_six_char_fragments(&blob, secret);
+            assert_no_control_bytes(&blob);
+        }
+        for value in whole_and_partial() {
+            let parsed = SessionsOptions::parse(&[
+                "search".into(),
+                "alpha".into(),
+                "--limit".into(),
+                value.clone(),
+            ])
+            .unwrap_err();
+            let shown = diagnostic_line(&redactor, &parsed);
+            assert_no_six_char_fragments(&shown, &token);
+            assert_no_six_char_fragments(&shown, &payload);
+            assert_no_six_char_fragments(&shown, secret);
+        }
+        for id in whole_and_partial() {
+            let (code, out, err) = run_args(&seeded.db, cwd, &["show", &id], &redactor);
+            assert_eq!(code, ExitCode::TaskFailed, "{id} {out}");
+            let blob = format!("{out}{err}");
+            assert_no_six_char_fragments(&blob, &token);
+            assert_no_six_char_fragments(&blob, &payload);
+            assert_no_six_char_fragments(&blob, secret);
+        }
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// B58 fix round 4 (review I2): a secrets file whose unsupported line holds
+    /// a value must not put that value, or a 6-char fragment of it, on stderr or
+    /// stdout. A failed load also means the stored value is not registered, so
+    /// only the pattern scrub applies.
+    #[test]
+    fn t_b15_secrets_load_failure_does_not_echo_the_value() {
+        let value = "UNSUPPORTEDVALUE_b58fix4_987654";
+        let home = std::env::temp_dir().join(format!(
+            "chela-b58-badsecrets-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let config = home.join("secrets.yaml");
+        fs::write(&config, format!("QA_REGISTERED: {value}\n")).unwrap();
+
+        let error = match chela_kernel::secrets::load_secrets(Some(&config)) {
+            Ok(_) => panic!("unsupported YAML must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            !error.contains("UNSUPPORTEDVALUE"),
+            "parser echoed the value: {error}"
+        );
+        assert_no_six_char_fragments(&error, value);
+
+        let mut warning = Vec::new();
+        let redactor = secrets_or_pattern(Err(error), &mut warning);
+        let warning = String::from_utf8(warning).unwrap();
+        assert!(
+            warning.contains("could not load registered secrets"),
+            "{warning}"
+        );
+        assert!(!warning.contains("UNSUPPORTEDVALUE"), "{warning}");
+        assert_no_six_char_fragments(&warning, value);
+
+        // The pattern scrub still masks a credential-shaped token in stored text.
+        let token = format!("ghp_{}", "K".repeat(36));
+        let text = format!("alpha {token}");
+        let seeded = seed("b15secrets", &[("/cwd-a", &[text.as_str()])]);
+        let (cwd, _, _) = &seeded.sessions[0];
+        let (code, out, err) = run_args(&seeded.db, cwd, &["search", "alpha"], &redactor);
+        assert_eq!(code, ExitCode::Clean, "{out}{err}");
+        assert!(out.contains("[REDACTED:github-token]"), "{out}");
+        assert!(!out.contains(&token), "{out}");
+        assert_no_six_char_fragments(&out, value);
+        assert_no_six_char_fragments(&err, value);
+
+        let _ = fs::remove_dir_all(&seeded.home);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    fn assert_no_control_bytes(blob: &str) {
+        let bytes = blob.as_bytes();
+        assert!(!bytes.contains(&0x1b), "{blob:?}");
+        assert!(!bytes.contains(&0x07), "{blob:?}");
+        assert!(!bytes.contains(&0x00), "{blob:?}");
+        assert!(!blob.contains('\u{202e}'), "{blob:?}");
+    }
+}

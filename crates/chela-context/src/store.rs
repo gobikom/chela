@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::json::JsonValue;
 use crate::session::{ConversationMessage, Session, SessionError};
@@ -808,6 +808,615 @@ pub fn latest_active_session(db: &rusqlite::Connection, cwd: &str) -> Result<Opt
     .map_err(Into::into)
 }
 
+/// A read-only session store. When the WAL has no `-shm`, the connection is a copy
+/// in a private directory that is removed when this value is dropped.
+pub struct ReadOnlyDb {
+    conn: Connection,
+    _scratch: Option<ScratchDir>,
+}
+
+impl std::ops::Deref for ReadOnlyDb {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl ReadOnlyDb {
+    /// The private scratch directory holding this copy, when the WAL was copied.
+    #[must_use]
+    pub fn scratch_dir(&self) -> Option<&Path> {
+        self._scratch.as_ref().map(|scratch| scratch.path.as_path())
+    }
+}
+
+/// Removed after the connection, so the copy is closed before its directory goes.
+struct ScratchDir {
+    path: PathBuf,
+    #[cfg(unix)]
+    slot: usize,
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        // Stop intercepting signals before the directory is gone: a handler that
+        // fired during normal teardown must not race the removal.
+        #[cfg(unix)]
+        scratch_signal::uninstall(self.slot);
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// SIGINT/SIGTERM/SIGABRT cleanup for the private WAL copies (B58 review round 5).
+///
+/// A killed process never runs `Drop`, so a copy would outlive it. While any
+/// scratch directory exists, these three signals remove every published copy and
+/// terminate. SIGKILL still skips this path; [`sweep_stale_scratch`] reclaims
+/// those leftovers on the next run.
+///
+/// The handler is async-signal-safe: it only loads each slot's published flag,
+/// then calls `unlink` and `rmdir` (async-signal-safe) before terminating. It
+/// takes no lock, allocates nothing, and calls no `std::fs` function. SIGINT and
+/// SIGTERM exit `128 + signal`; SIGABRT restores `SIG_DFL` and re-raises so the
+/// process remains `WIFSIGNALED` and can still dump core.
+#[cfg(unix)]
+mod scratch_signal {
+    use std::cell::UnsafeCell;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    /// How many scratch copies can be open (and cleaned) at once. A ninth fails
+    /// closed rather than overwriting another copy's slot.
+    const SLOT_COUNT: usize = 8;
+
+    /// `PATH_MAX` is 1024 on macOS and 4096 on Linux; 4096 covers both with
+    /// room for the NUL.
+    const PATH_MAX: usize = 4096;
+
+    /// One fixed NUL-terminated path buffer. The thread that installs the
+    /// handler writes it before its slot is published; the bytes live for the
+    /// whole process, so the handler never sees freed memory.
+    struct PathBuffer {
+        bytes: UnsafeCell<[u8; PATH_MAX]>,
+    }
+
+    // SAFETY: the only writer is the thread that claims the containing slot, and
+    // it finishes every write before publishing; the buffer is a static that is
+    // never freed.
+    unsafe impl Sync for PathBuffer {}
+
+    impl PathBuffer {
+        const fn new() -> Self {
+            Self {
+                bytes: UnsafeCell::new([0; PATH_MAX]),
+            }
+        }
+
+        /// Copy `path` and a NUL into the buffer. An over-long path stores an
+        /// empty first byte instead of a truncated path, so `unlink`/`rmdir`
+        /// see `""` and fail with `ENOENT` rather than acting on another file.
+        fn set(&self, path: &Path) {
+            let raw = path.as_os_str().as_bytes();
+            // SAFETY: written before its slot is published (see `install`).
+            let dest = unsafe { &mut *self.bytes.get() };
+            if raw.len() >= PATH_MAX {
+                dest[0] = 0;
+                return;
+            }
+            dest[..raw.len()].copy_from_slice(raw);
+            dest[raw.len()] = 0;
+        }
+
+        fn as_ptr(&self) -> *const libc::c_char {
+            self.bytes.get().cast::<libc::c_char>()
+        }
+    }
+
+    /// One cleanup slot: its own claim and publish flags and its own paths, so
+    /// concurrent scratch copies never overwrite each other.
+    struct ScratchSlot {
+        claimed: AtomicBool,
+        published: AtomicBool,
+        dir: PathBuffer,
+        files: [PathBuffer; 4],
+    }
+
+    impl ScratchSlot {
+        const fn new() -> Self {
+            Self {
+                claimed: AtomicBool::new(false),
+                published: AtomicBool::new(false),
+                dir: PathBuffer::new(),
+                files: [
+                    PathBuffer::new(),
+                    PathBuffer::new(),
+                    PathBuffer::new(),
+                    PathBuffer::new(),
+                ],
+            }
+        }
+    }
+
+    static SLOTS: [ScratchSlot; SLOT_COUNT] = [const { ScratchSlot::new() }; SLOT_COUNT];
+    /// How many slots currently hold the handler installed.
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    /// Serialises the `ACTIVE` transition with the `signal()` calls, so a
+    /// concurrent install can never save our own handler as the previous one.
+    /// Used only in normal context; the signal handler never takes it.
+    static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+    static PREVIOUS_INT: AtomicUsize = AtomicUsize::new(0);
+    static PREVIOUS_TERM: AtomicUsize = AtomicUsize::new(0);
+    static PREVIOUS_ABRT: AtomicUsize = AtomicUsize::new(0);
+
+    /// Test-only probe: the first byte a path leaves in a buffer.
+    #[cfg(test)]
+    pub(super) fn probe_first_byte(path: &Path) -> u8 {
+        static PROBE: PathBuffer = PathBuffer::new();
+        PROBE.set(path);
+        // SAFETY: test-only, single-threaded access to a static buffer.
+        unsafe { (*PROBE.bytes.get())[0] }
+    }
+
+    extern "C" fn cleanup_and_stop(signo: libc::c_int) {
+        // SAFETY: `unlink`, `rmdir`, `signal`, `raise` and `_exit` are
+        // async-signal-safe; every pointer is a static NUL-terminated buffer that
+        // outlives the process, and no lock or allocation is taken here.
+        unsafe {
+            for slot in &SLOTS {
+                if slot.published.load(Ordering::Acquire) {
+                    for file in &slot.files {
+                        libc::unlink(file.as_ptr());
+                    }
+                    libc::rmdir(slot.dir.as_ptr());
+                }
+            }
+            if signo == libc::SIGABRT {
+                // Keep abort semantics: restore the default, unblock ABRT (the
+                // kernel masks a signal during its own handler, so a bare raise
+                // would only queue it), and re-raise. The process is then
+                // WIFSIGNALED and may still dump core. `sigprocmask`, not
+                // `pthread_sigmask`: the latter is not async-signal-safe, and on
+                // these platforms `sigprocmask` affects the calling thread while
+                // `raise` targets that same thread.
+                libc::signal(libc::SIGABRT, libc::SIG_DFL);
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGABRT);
+                libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                libc::raise(libc::SIGABRT);
+            }
+            libc::_exit(128 + signo);
+        }
+    }
+
+    /// Reserve a free slot with a compare-exchange; `None` means all are taken.
+    pub(super) fn claim_slot() -> Option<usize> {
+        SLOTS.iter().position(|slot| {
+            slot.claimed
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        })
+    }
+
+    /// Give a claimed-but-unpublished slot back (a failed setup).
+    pub(super) fn release_slot(slot: usize) {
+        SLOTS[slot].published.store(false, Ordering::Release);
+        SLOTS[slot].claimed.store(false, Ordering::Release);
+    }
+
+    /// Fill a claimed slot, publish it, and install the handlers once.
+    pub(super) fn install(slot: usize, dir: &Path) {
+        let entry = &SLOTS[slot];
+        // Unpublish while the fixed buffers are rewritten, so a signal that
+        // lands mid-write cannot read a torn path.
+        entry.published.store(false, Ordering::Release);
+        entry.dir.set(dir);
+        for (buffer, name) in entry.files.iter().zip([
+            "sessions.db",
+            "sessions.db-wal",
+            "sessions.db-shm",
+            "sessions.db-journal",
+        ]) {
+            buffer.set(&dir.join(name));
+        }
+        entry.published.store(true, Ordering::Release);
+        // Install once, so the saved dispositions stay the operator's handlers
+        // rather than our own. The lock keeps the refcount transition atomic with
+        // the `signal()` calls.
+        let _guard = INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if ACTIVE.fetch_add(1, Ordering::AcqRel) == 0 {
+            let handler = cleanup_and_stop as *const () as libc::sighandler_t;
+            // SAFETY: runs on the thread that opens the copy and records the
+            // dispositions to restore in `uninstall`.
+            let (previous_int, previous_term, previous_abrt) = unsafe {
+                (
+                    libc::signal(libc::SIGINT, handler),
+                    libc::signal(libc::SIGTERM, handler),
+                    libc::signal(libc::SIGABRT, handler),
+                )
+            };
+            PREVIOUS_INT.store(previous_int, Ordering::SeqCst);
+            PREVIOUS_TERM.store(previous_term, Ordering::SeqCst);
+            PREVIOUS_ABRT.store(previous_abrt, Ordering::SeqCst);
+        }
+    }
+
+    /// Unpublish one slot and, when it was the last, restore the handlers.
+    pub(super) fn uninstall(slot: usize) {
+        SLOTS[slot].published.store(false, Ordering::Release);
+        SLOTS[slot].claimed.store(false, Ordering::Release);
+        let _guard = INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if ACTIVE.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // SAFETY: restores the dispositions saved by `install`.
+            unsafe {
+                libc::signal(libc::SIGINT, PREVIOUS_INT.load(Ordering::SeqCst));
+                libc::signal(libc::SIGTERM, PREVIOUS_TERM.load(Ordering::SeqCst));
+                libc::signal(libc::SIGABRT, PREVIOUS_ABRT.load(Ordering::SeqCst));
+            }
+        }
+    }
+}
+
+/// Remove stale `chela-sessions-ro-<pid>-<nanos>` directories this uid created
+/// more than `max_age` ago whose creator pid is gone. A name that does not match
+/// the exact shape, a path that is not a real directory, and any other owner are
+/// left untouched, so SIGKILL leftovers are reclaimed without ever touching
+/// someone else's files.
+#[cfg(unix)]
+fn sweep_stale_scratch(root: &Path, max_age: Duration) {
+    use std::os::unix::fs::MetadataExt;
+
+    const PREFIX: &str = "chela-sessions-ro-";
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((pid, created)) = name
+            .to_str()
+            .and_then(|name| parse_scratch_name(name, PREFIX))
+        else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() || metadata.uid() != uid {
+            continue;
+        }
+        if now.saturating_sub(created) < max_age.as_nanos() {
+            continue;
+        }
+        if process_is_alive(pid) {
+            continue;
+        }
+        let _ = fs::remove_dir_all(&path);
+    }
+}
+
+/// Split `chela-sessions-ro-<pid>-<nanos>` into its two numeric fields. Any other
+/// shape (an extra dash, a non-digit, an empty field, pid 0) is rejected.
+#[cfg(unix)]
+fn parse_scratch_name(name: &str, prefix: &str) -> Option<(i32, u128)> {
+    let rest = name.strip_prefix(prefix)?;
+    let (pid, nanos) = rest.rsplit_once('-')?;
+    if pid.is_empty()
+        || nanos.is_empty()
+        || !pid.bytes().all(|byte| byte.is_ascii_digit())
+        || !nanos.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let pid: i32 = pid.parse().ok()?;
+    if pid <= 0 {
+        return None;
+    }
+    Some((pid, nanos.parse().ok()?))
+}
+
+/// True when `pid` exists and may be signalled by this uid (or exists and belongs
+/// to someone else — `EPERM`); false only on `ESRCH`. Every other error keeps the
+/// directory, the fail-safe direction.
+#[cfg(unix)]
+fn process_is_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 checks existence and permission; it delivers nothing.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Read-only open for `chela sessions` (#996). No create flag and no `init_db`.
+/// A non-empty `-wal` whose `-shm` is already present is opened in place (`mode=ro`).
+/// A non-empty `-wal` with no `-shm` is copied into a private temp directory first, so
+/// SQLite's read does not create `-shm` beside the operator's database. No WAL bytes
+/// stays `immutable=1`.
+pub fn open_read_only(path: &Path) -> Result<ReadOnlyDb> {
+    if wal_has_bytes(path) && !sidecar_exists(path, "-shm") {
+        return open_wal_copy(path);
+    }
+    let query = if wal_has_bytes(path) {
+        "mode=ro"
+    } else {
+        "mode=ro&immutable=1"
+    };
+    let conn = open_uri(path, query)?;
+    Ok(ReadOnlyDb {
+        conn,
+        _scratch: None,
+    })
+}
+
+fn open_wal_copy(path: &Path) -> Result<ReadOnlyDb> {
+    let scratch = private_scratch()?;
+    let db = scratch.path.join("sessions.db");
+    fs::copy(path, &db)?;
+    fs::copy(sidecar(path, "-wal"), scratch.path.join("sessions.db-wal"))?;
+    let conn = open_uri(&db, "mode=ro")?;
+    Ok(ReadOnlyDb {
+        conn,
+        _scratch: Some(scratch),
+    })
+}
+
+fn private_scratch() -> Result<ScratchDir> {
+    let root = std::env::temp_dir();
+    // Reclaim leftovers from a SIGKILL of an earlier run before making a new
+    // copy (B58 review round 5). Only this uid's stale, dead-pid dirs go.
+    #[cfg(unix)]
+    sweep_stale_scratch(&root, Duration::from_secs(600));
+    // Fail closed when every cleanup slot is taken: a ninth copy would have no
+    // signal path, so it is refused rather than created unprotected.
+    #[cfg(unix)]
+    let slot = match scratch_signal::claim_slot() {
+        Some(slot) => slot,
+        None => {
+            return Err(StoreError::Io(std::io::Error::other(
+                "cannot open a private session copy: every scratch cleanup slot is in use",
+            )))
+        }
+    };
+    let dir = root.join(format!(
+        "chela-sessions-ro-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    #[cfg(unix)]
+    let fail = |error: std::io::Error| -> StoreError {
+        scratch_signal::release_slot(slot);
+        StoreError::Io(error)
+    };
+    #[cfg(not(unix))]
+    let fail = StoreError::Io;
+    if let Err(error) = fs::create_dir_all(&dir) {
+        return Err(fail(error));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)) {
+            return Err(fail(error));
+        }
+    }
+    #[cfg(unix)]
+    scratch_signal::install(slot, &dir);
+    Ok(ScratchDir {
+        path: dir,
+        #[cfg(unix)]
+        slot,
+    })
+}
+
+fn open_uri(path: &Path, query: &str) -> Result<Connection> {
+    let mut uri = String::from("file:");
+    for byte in path.to_string_lossy().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'_' | b'-' => {
+                uri.push(byte as char);
+            }
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri.push('?');
+    uri.push_str(query);
+    let db = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.pragma_update(None, "busy_timeout", 5000)?;
+    db.pragma_update(None, "query_only", 1)?;
+    Ok(db)
+}
+
+/// True when a committed frame may still sit in the WAL (a live writer, or a crash
+/// before checkpoint). An absent or zero-length WAL has nothing `immutable=1` would hide.
+fn wal_has_bytes(path: &Path) -> bool {
+    fs::metadata(sidecar(path, "-wal")).is_ok_and(|meta| meta.len() > 0)
+}
+
+fn sidecar_exists(path: &Path, suffix: &str) -> bool {
+    fs::metadata(sidecar(path, suffix)).is_ok()
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Quote each whitespace-separated term as an FTS5 string. Internal quotes are doubled.
+#[must_use]
+pub fn fts_quote(query: &str) -> String {
+    query
+        .split_whitespace()
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One ranked hit from [`search`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionHit {
+    pub session_id: String,
+    pub cwd: String,
+    pub message_id: i64,
+    pub turn_number: Option<i64>,
+    pub created_at: String,
+    pub snippet: String,
+}
+
+/// `MATCH` failed. The string is the SQLite message, never the statement text.
+#[derive(Debug)]
+pub enum SearchError {
+    InvalidQuery(String),
+}
+
+/// One stored message, in transcript order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMessage {
+    pub message_id: i64,
+    pub turn_number: Option<i64>,
+    pub plain_text: String,
+}
+
+/// Why [`session_messages`] did not return a transcript.
+#[derive(Debug)]
+pub enum SessionMessagesError {
+    NoSuchSession,
+    OtherCwd,
+    Store(StoreError),
+}
+
+fn invalid_query(error: rusqlite::Error) -> SearchError {
+    SearchError::InvalidQuery(error.to_string())
+}
+
+/// Ranked FTS5 hits. `cwd` `None` is every directory. `raw` skips [`fts_quote`].
+/// `snippet` is the row's full plain text; the CLI redacts it before windowing.
+/// Scope is the canonical directory, not only the raw `cwd` string.
+pub fn search(
+    db: &Connection,
+    query: &str,
+    cwd: Option<&str>,
+    raw: bool,
+    limit: u32,
+) -> std::result::Result<Vec<SessionHit>, SearchError> {
+    let match_expr = if raw {
+        query.to_string()
+    } else {
+        fts_quote(query)
+    };
+    let mut stmt = db
+        .prepare(
+            "SELECT m.session_id, s.cwd, m.message_id, m.turn_number, m.created_at, m.plain_text \
+             FROM messages_fts \
+             JOIN messages m ON m.rowid = messages_fts.rowid \
+             JOIN sessions s ON s.id = m.session_id \
+             WHERE messages_fts MATCH ?1 \
+             ORDER BY rank, m.rowid",
+        )
+        .map_err(invalid_query)?;
+    let rows = stmt
+        .query_map(params![match_expr], |row| {
+            Ok(SessionHit {
+                session_id: row.get(0)?,
+                cwd: row.get(1)?,
+                message_id: row.get(2)?,
+                turn_number: row.get(3)?,
+                created_at: row.get(4)?,
+                snippet: row.get(5)?,
+            })
+        })
+        .map_err(invalid_query)?;
+    let mut hits = Vec::new();
+    for row in rows {
+        let hit = row.map_err(invalid_query)?;
+        if cwd.is_some_and(|want| !cwd_equivalent(&hit.cwd, want)) {
+            continue;
+        }
+        hits.push(hit);
+        if hits.len() >= limit as usize {
+            break;
+        }
+    }
+    Ok(hits)
+}
+
+/// Same directory: equal strings, or both canonicalize to one path (`/tmp` and
+/// `/private/tmp`, a trailing slash). A missing path does not match a different string.
+fn cwd_equivalent(stored: &str, want: &str) -> bool {
+    if stored == want {
+        return true;
+    }
+    match (canonical_cwd(stored), canonical_cwd(want)) {
+        (Some(stored), Some(want)) => stored == want,
+        _ => false,
+    }
+}
+
+fn canonical_cwd(path: &str) -> Option<std::path::PathBuf> {
+    let trimmed = path.trim_end_matches('/');
+    let candidate = if trimmed.is_empty() { path } else { trimmed };
+    std::fs::canonicalize(candidate).ok()
+}
+
+/// Messages of `session_id` in order. `Some(cwd)` refuses a session from elsewhere.
+pub fn session_messages(
+    db: &Connection,
+    session_id: &str,
+    cwd: Option<&str>,
+) -> std::result::Result<Vec<SessionMessage>, SessionMessagesError> {
+    let stored: Option<String> = db
+        .query_row(
+            "SELECT cwd FROM sessions WHERE id=?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| SessionMessagesError::Store(error.into()))?;
+    let Some(stored) = stored else {
+        return Err(SessionMessagesError::NoSuchSession);
+    };
+    if cwd.is_some_and(|cwd| !cwd_equivalent(&stored, cwd)) {
+        return Err(SessionMessagesError::OtherCwd);
+    }
+    let mut stmt = db
+        .prepare(
+            "SELECT message_id, turn_number, plain_text FROM messages \
+             WHERE session_id=?1 ORDER BY message_id",
+        )
+        .map_err(|error| SessionMessagesError::Store(error.into()))?;
+    let rows = stmt
+        .query_map([session_id], |row| {
+            Ok(SessionMessage {
+                message_id: row.get(0)?,
+                turn_number: row.get(1)?,
+                plain_text: row.get(2)?,
+            })
+        })
+        .map_err(|error| SessionMessagesError::Store(error.into()))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| SessionMessagesError::Store(error.into()))
+}
+
 // ---- chela#412 Phase 3: orchestrate task completion ----
 
 pub fn is_task_completed(db: &rusqlite::Connection, dedupe_id: &str) -> Result<bool> {
@@ -1459,6 +2068,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("chela-store-{name}-{}", make_token()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("sessions.db")
+    }
+
+    /// Serialises tests that hold an in-process scratch copy, so the eight-slot
+    /// table is not exhausted by a concurrent test.
+    fn scratch_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// R11: the first save on a connection, while another connection holds the write lock
@@ -2574,5 +3191,365 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(store.proactive_ledger().unwrap().load().unwrap(), None);
+    }
+
+    /// T7 (B7) at the store: a missing path is an error and nothing is created.
+    #[test]
+    fn open_read_only_does_not_create_a_missing_db() {
+        let path = temp_db("ro-missing");
+        assert!(super::open_read_only(&path).is_err());
+        assert!(!path.exists());
+    }
+
+    /// T4 (B4) quoting: hostile terms become FTS strings and cannot be syntax.
+    #[test]
+    fn fts_quote_wraps_every_term() {
+        assert_eq!(super::fts_quote("foo\""), "\"foo\"\"\"");
+        assert_eq!(super::fts_quote("AND"), "\"AND\"");
+        assert_eq!(super::fts_quote("a NEAR("), "\"a\" \"NEAR(\"");
+        assert_eq!(super::fts_quote("col:x"), "\"col:x\"");
+        assert_eq!(super::fts_quote("*"), "\"*\"");
+        assert_eq!(super::fts_quote("chela-context"), "\"chela-context\"");
+    }
+
+    /// I1: a committed row still in the WAL is visible, and the read creates nothing.
+    #[test]
+    fn open_read_only_reads_uncheckpointed_wal_without_new_files() {
+        let path = temp_db("wal-visible");
+        let dir = path.parent().unwrap().to_path_buf();
+        let mut store = SessionStore::open_or_create(&path, "m", "/cwd-wal").unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("wal-marker-unique"));
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+        let id = store.session_id().to_string();
+        let before = dir_names(&dir);
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let db = super::open_read_only(&path).unwrap();
+        let hits = super::search(&db, "wal-marker-unique", Some("/cwd-wal"), false, 20).unwrap();
+        assert!(
+            hits.iter()
+                .any(|hit| hit.snippet.contains("wal-marker-unique")),
+            "committed wal row must be visible, got {hits:?}"
+        );
+        let msgs = super::session_messages(&db, &id, Some("/cwd-wal")).unwrap();
+        assert!(msgs
+            .iter()
+            .any(|m| m.plain_text.contains("wal-marker-unique")));
+        drop(db);
+        assert_eq!(dir_names(&dir), before, "read-only open created a file");
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+        drop(store);
+    }
+
+    /// B8: a WAL with no `-shm` is readable and the read adds no file beside the db.
+    #[test]
+    fn open_read_only_missing_shm_does_not_create_one() {
+        let _guard = scratch_test_lock();
+        let path = temp_db("wal-no-shm");
+        let dir = path.parent().unwrap().to_path_buf();
+        let mut store = SessionStore::open_or_create(&path, "m", "/cwd-wal").unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("wal-no-shm-marker"));
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+        let wal = path.with_file_name(format!(
+            "{}-wal",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        let shm = path.with_file_name(format!(
+            "{}-shm",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        let isolated = std::env::temp_dir().join(format!(
+            "chela-b58-noshm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&isolated).unwrap();
+        let copy = isolated.join("sessions.db");
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::copy(&wal, isolated.join("sessions.db-wal")).unwrap();
+        assert!(!isolated.join("sessions.db-shm").exists());
+        let before = dir_names(&isolated);
+        let db = super::open_read_only(&copy).unwrap();
+        let hits = super::search(&db, "wal-no-shm-marker", None, false, 20).unwrap();
+        assert!(
+            hits.iter()
+                .any(|hit| hit.snippet.contains("wal-no-shm-marker")),
+            "{hits:?}"
+        );
+        drop(db);
+        assert_eq!(
+            dir_names(&isolated),
+            before,
+            "read created a file beside the db"
+        );
+        assert!(!isolated.join("sessions.db-shm").exists());
+        let _ = shm;
+        drop(store);
+        let _ = std::fs::remove_dir_all(&isolated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B58 fix round 6 (S2): a ninth concurrent scratch copy fails closed with a
+    /// clear error instead of creating an unprotected copy.
+    #[cfg(unix)]
+    #[test]
+    fn ninth_scratch_copy_fails_closed() {
+        let _guard = scratch_test_lock();
+        let path = temp_db("ninth");
+        let dir = path.parent().unwrap().to_path_buf();
+        let mut store = SessionStore::open_or_create(&path, "m", "/cwd-ninth").unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("ninth-marker"));
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+        let wal = path.with_file_name(format!(
+            "{}-wal",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        let isolated = std::env::temp_dir().join(format!("chela-b58-ninth-{}", make_token()));
+        std::fs::create_dir_all(&isolated).unwrap();
+        let copy = isolated.join("sessions.db");
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::copy(&wal, isolated.join("sessions.db-wal")).unwrap();
+        assert!(!isolated.join("sessions.db-shm").exists());
+
+        let mut held = Vec::new();
+        for index in 0..8 {
+            let db = super::open_read_only(&copy)
+                .unwrap_or_else(|error| panic!("slot {index} must open: {error}"));
+            held.push(db);
+        }
+        let error = match super::open_read_only(&copy) {
+            Ok(_) => panic!("the ninth copy must fail closed"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("every scratch cleanup slot is in use"),
+            "{error}"
+        );
+
+        drop(held);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&isolated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dir_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// B58 review round 3: the startup sweep removes only this uid's stale
+    /// `chela-sessions-ro-<pid>-<nanos>` dirs whose creator pid is gone.
+    #[cfg(unix)]
+    #[test]
+    fn sweep_removes_only_stale_dead_pid_scratch_dirs() {
+        let root = std::env::temp_dir();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let old = now - 11 * 60 * 1_000_000_000;
+        // A pid far beyond any kernel pid_t is reliably dead (kill reports ESRCH).
+        let dead = i32::MAX;
+        let own = std::process::id();
+        let stale = root.join(format!("chela-sessions-ro-{dead}-{old}"));
+        let live = root.join(format!("chela-sessions-ro-{own}-{old}"));
+        let fresh = root.join(format!("chela-sessions-ro-{dead}-{now}"));
+        let bad_pid = root.join(format!("chela-sessions-ro-not-a-pid-{old}"));
+        let bad_prefix = root.join(format!("chela-other-{dead}-{old}"));
+        let dirs = [&stale, &live, &fresh, &bad_pid, &bad_prefix];
+        for dir in dirs {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("sessions.db"), b"x").unwrap();
+        }
+        super::sweep_stale_scratch(&root, std::time::Duration::from_secs(600));
+        assert!(!stale.exists(), "stale dead-pid dir must be swept");
+        assert!(live.exists(), "a live creator pid must keep the dir");
+        assert!(fresh.exists(), "a recent dir must be kept");
+        assert!(bad_pid.exists(), "a name that does not parse must be kept");
+        assert!(bad_prefix.exists(), "an unrelated prefix must be kept");
+        for dir in [&live, &fresh, &bad_pid, &bad_prefix] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Seed a DB with a non-empty WAL and no `-shm`, then copy db+wal into an
+    /// isolated dir so opening it takes the private-copy path. Returns the copy
+    /// path, the writer store (kept alive to hold the lock) and its dir.
+    #[cfg(unix)]
+    fn seed_wal_copy(name: &str) -> (PathBuf, SessionStore, PathBuf) {
+        let path = temp_db(name);
+        let dir = path.parent().unwrap().to_path_buf();
+        let mut store = SessionStore::open_or_create(&path, "m", "/cwd-signals").unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("signals-marker"));
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+        let wal = path.with_file_name(format!(
+            "{}-wal",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        let isolated = std::env::temp_dir().join(format!("chela-b58-{name}-{}", make_token()));
+        std::fs::create_dir_all(&isolated).unwrap();
+        let copy = isolated.join("sessions.db");
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::copy(&wal, isolated.join("sessions.db-wal")).unwrap();
+        assert!(!isolated.join("sessions.db-shm").exists());
+        (copy, store, dir)
+    }
+
+    /// Spawn the re-exec child holding one (or two) copies, wait for READY, send
+    /// `signo`, and return its status plus the published scratch dirs.
+    #[cfg(unix)]
+    fn spawn_and_signal(
+        db: &Path,
+        db2: Option<&Path>,
+        signo: libc::c_int,
+    ) -> (std::process::ExitStatus, Vec<PathBuf>) {
+        use std::io::{BufRead, BufReader};
+
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "store::tests::signals_remove_every_scratch_copy",
+                "--nocapture",
+            ])
+            .env("CHELA_B58_SCRATCH_HOLD_DB", db)
+            .current_dir(std::env::temp_dir())
+            .stdout(std::process::Stdio::piped());
+        if let Some(db2) = db2 {
+            command.env("CHELA_B58_SCRATCH_HOLD_DB2", db2);
+        }
+        let mut child = command.spawn().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut scrubbed = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = reader.read_line(&mut line).unwrap();
+            assert!(read > 0, "child exited before READY");
+            let text = line.trim_end();
+            if let Some(path) = text.strip_prefix("SCRATCH:") {
+                scrubbed.push(PathBuf::from(path));
+            }
+            if text == "READY" {
+                break;
+            }
+        }
+        assert!(!scrubbed.is_empty(), "child published no scratch dir");
+        // SAFETY: signal to the child this test spawned.
+        let sent = unsafe { libc::kill(child.id() as libc::pid_t, signo) };
+        assert_eq!(sent, 0, "kill({signo}) failed");
+        (child.wait().unwrap(), scrubbed)
+    }
+
+    /// B58 fix round 5 (review I1/S3): every published scratch slot is cleaned.
+    /// Two concurrent copies are both removed by one SIGTERM, and the three
+    /// signals give the conventional outcome: SIGINT/SIGTERM exit `128 + n`,
+    /// while SIGABRT is re-raised so `WIFSIGNALED` (and core dumps) still hold.
+    #[cfg(unix)]
+    #[test]
+    fn signals_remove_every_scratch_copy() {
+        use std::os::unix::process::ExitStatusExt;
+
+        const CHILD: &str = "CHELA_B58_SCRATCH_HOLD_DB";
+        const CHILD2: &str = "CHELA_B58_SCRATCH_HOLD_DB2";
+        if let Ok(db) = std::env::var(CHILD) {
+            let db = super::open_read_only(std::path::Path::new(&db)).expect("open scratch copy");
+            println!(
+                "SCRATCH:{}",
+                db.scratch_dir().expect("scratch dir").display()
+            );
+            let second = std::env::var(CHILD2).ok().map(|path| {
+                super::open_read_only(std::path::Path::new(&path)).expect("open copy 2")
+            });
+            if let Some(second) = &second {
+                println!(
+                    "SCRATCH:{}",
+                    second.scratch_dir().expect("second scratch dir").display()
+                );
+            }
+            println!("READY");
+            // Keep the copies alive until the signal arrives.
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            drop(second);
+            drop(db);
+            return;
+        }
+
+        let (copy_a, keep_a, dir_a) = seed_wal_copy("signals-a");
+        let (copy_b, keep_b, dir_b) = seed_wal_copy("signals-b");
+
+        for (signo, code) in [
+            (libc::SIGINT, 128 + libc::SIGINT),
+            (libc::SIGTERM, 128 + libc::SIGTERM),
+            (libc::SIGABRT, 128 + libc::SIGABRT),
+        ] {
+            let (status, scrubbed) = spawn_and_signal(&copy_a, None, signo);
+            if signo == libc::SIGABRT {
+                assert_eq!(
+                    status.signal(),
+                    Some(libc::SIGABRT),
+                    "SIGABRT must be re-raised: {status:?}"
+                );
+            } else {
+                assert_eq!(status.code(), Some(code), "signal {signo}: {status:?}");
+            }
+            assert_eq!(scrubbed.len(), 1, "signal {signo}");
+            for dir in &scrubbed {
+                assert!(
+                    !dir.exists(),
+                    "signal {signo} must remove the copy: {}",
+                    dir.display()
+                );
+            }
+        }
+
+        // Two copies open at once: one SIGTERM must remove both.
+        let (status, scrubbed) = spawn_and_signal(&copy_a, Some(&copy_b), libc::SIGTERM);
+        assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{status:?}");
+        assert_eq!(scrubbed.len(), 2, "the child must report both copies");
+        for dir in &scrubbed {
+            assert!(
+                !dir.exists(),
+                "one SIGTERM must remove every copy, left {}",
+                dir.display()
+            );
+        }
+
+        drop(keep_a);
+        drop(keep_b);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// B58 fix round 5 (S2): a path at or over `PATH_MAX` is never truncated
+    /// into some other valid path; the buffer stores an empty first byte, so
+    /// `unlink("")` returns ENOENT and nothing is removed.
+    #[cfg(unix)]
+    #[test]
+    fn oversize_scratch_path_is_not_truncated() {
+        let long = format!("/tmp/{}", "x".repeat(5000));
+        assert!(long.len() > 4096);
+        assert_eq!(
+            super::scratch_signal::probe_first_byte(std::path::Path::new(&long)),
+            0,
+            "an over-long path must store an empty first byte"
+        );
+        assert_eq!(
+            super::scratch_signal::probe_first_byte(std::path::Path::new("/tmp/ok")),
+            b'/',
+            "a normal path keeps its first byte"
+        );
     }
 }

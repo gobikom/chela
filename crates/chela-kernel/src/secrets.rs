@@ -115,8 +115,13 @@ pub fn load_secrets(config_path: Option<&Path>) -> Result<LoadedSecrets, String>
         .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
 
     let config: SecretsConfig = if config_path.extension().is_some_and(|e| e == "json") {
-        serde_json::from_str(&content)
-            .map_err(|e| format!("invalid JSON in {}: {e}", config_path.display()))?
+        serde_json::from_str(&content).map_err(|error| {
+            format!(
+                "invalid JSON in {}: {}",
+                config_path.display(),
+                serde_json_position(&error)
+            )
+        })?
     } else {
         serde_yaml_parse(&content)
             .map_err(|e| format!("invalid YAML in {}: {e}", config_path.display()))?
@@ -275,7 +280,17 @@ fn serde_yaml_parse(content: &str) -> Result<SecretsConfig, String> {
     // For a real YAML parser we'd add the `serde_yaml` dep, but this avoids
     // a new dependency for a config that will rarely be complex.
     let json = yaml_subset_to_json(content)?;
-    serde_json::from_str(&json).map_err(|e| e.to_string())
+    serde_json::from_str(&json).map_err(|error| serde_json_position(&error))
+}
+
+/// Position-only text for a `serde_json` error: a serde error can quote the
+/// value it rejected, so the message carries the line and column only.
+fn serde_json_position(error: &serde_json::Error) -> String {
+    format!(
+        "invalid secrets config at line {}, column {}",
+        error.line(),
+        error.column()
+    )
 }
 
 fn yaml_subset_to_json(yaml: &str) -> Result<String, String> {
@@ -317,7 +332,7 @@ fn yaml_subset_to_json(yaml: &str) -> Result<String, String> {
                 }
             }
             return Err(format!(
-                "unsupported YAML at line {}: scalar key `{key}:` without array body",
+                "unsupported YAML at line {}: scalar key without array body",
                 line_no + 1
             ));
         } else if in_array {
@@ -344,22 +359,13 @@ fn yaml_subset_to_json(yaml: &str) -> Result<String, String> {
                         json_value(v.trim())
                     ));
                 } else {
-                    return Err(format!(
-                        "unsupported YAML at line {}: `{trimmed}`",
-                        line_no + 1
-                    ));
+                    return Err(format!("unsupported YAML at line {}", line_no + 1));
                 }
             } else {
-                return Err(format!(
-                    "unsupported YAML at line {}: `{trimmed}`",
-                    line_no + 1
-                ));
+                return Err(format!("unsupported YAML at line {}", line_no + 1));
             }
         } else {
-            return Err(format!(
-                "unsupported YAML at line {}: `{trimmed}`",
-                line_no + 1
-            ));
+            return Err(format!("unsupported YAML at line {}", line_no + 1));
         }
     }
 
@@ -440,6 +446,18 @@ mod tests {
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(content.as_bytes()).unwrap();
         path
+    }
+
+    /// Assert no 6-character window of `value` appears in `haystack`.
+    fn assert_no_six_char_fragments(haystack: &str, value: &str) {
+        let chars: Vec<char> = value.chars().collect();
+        for window in chars.windows(6) {
+            let fragment: String = window.iter().collect();
+            assert!(
+                !haystack.contains(&fragment),
+                "leaked {fragment} in {haystack}"
+            );
+        }
     }
 
     #[test]
@@ -636,6 +654,87 @@ mod tests {
     fn absent_config_no_behavior_change() {
         let result = load_secrets(Some(Path::new("/nonexistent/secrets.yaml")));
         assert!(result.is_err());
+    }
+
+    /// B58 fix round 4 (review I2): a parser error names the line only and never
+    /// echoes the source text, which can be a credential value.
+    #[test]
+    fn yaml_error_does_not_echo_the_source_line() {
+        let dir = temp_dir();
+        let value = "UNSUPPORTEDVALUE_b58fix4_987654";
+        let config = write_file(
+            dir.path(),
+            "secrets.yaml",
+            &format!("QA_REGISTERED: {value}\n"),
+        );
+        let error = match load_secrets(Some(&config)) {
+            Ok(_) => panic!("unsupported YAML must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            !error.contains("UNSUPPORTEDVALUE"),
+            "parser echoed the value: {error}"
+        );
+        assert!(
+            error.contains("unsupported YAML at line 1"),
+            "error must name the line: {error}"
+        );
+    }
+
+    /// B58 fix round 5 (S4): the serde_json fallback must report a position,
+    /// never the value it could not deserialize.
+    #[test]
+    fn json_shape_error_does_not_echo_the_value() {
+        let dir = temp_dir();
+        let value = "DISTINCTIVESECRETVALUE_987654";
+        let config = write_file(
+            dir.path(),
+            "secrets.yaml",
+            &format!("sources:\n  - {value}\n"),
+        );
+        let error = match load_secrets(Some(&config)) {
+            Ok(_) => panic!("a wrong-shape source must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            !error.contains("DISTINCTIVESECRETVALUE"),
+            "serde error echoed the value: {error}"
+        );
+        assert!(
+            error.contains("line") && error.contains("column"),
+            "the error must keep a position: {error}"
+        );
+    }
+
+    /// B58 fix round 6 (tester F1): a native `secrets.json` error must report a
+    /// position only, never a value, for both a wrong shape and a syntax error.
+    #[test]
+    fn native_json_errors_do_not_echo_the_value() {
+        let dir = temp_dir();
+        for (name, content, value) in [
+            (
+                "shape.json",
+                r#"{"sources":["R6WrongJSONShapeSecret_453921"]}"#,
+                "R6WrongJSONShapeSecret_453921",
+            ),
+            (
+                "syntax.json",
+                r#"{"sources":["R6MalformedJSONSecret_89657203"}"#,
+                "R6MalformedJSONSecret_89657203",
+            ),
+        ] {
+            let path = write_file(dir.path(), name, content);
+            let error = match load_secrets(Some(&path)) {
+                Ok(_) => panic!("{name} must fail"),
+                Err(error) => error,
+            };
+            assert!(!error.contains(value), "{name} echoed the value: {error}");
+            assert_no_six_char_fragments(&error, value);
+            assert!(
+                error.contains("line") && error.contains("column"),
+                "{name} must keep a position: {error}"
+            );
+        }
     }
 
     #[test]

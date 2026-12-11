@@ -61,6 +61,7 @@ mod logs;
 #[cfg(unix)]
 mod mcp_cli;
 mod outcome;
+mod sessions;
 use outcome::{Reply, Terminal};
 #[cfg(unix)]
 mod plain_input;
@@ -89,6 +90,8 @@ USAGE:
     chela login grok          # xAI Grok subscription device-code login
     chela usage grok          # Grok subscription credit usage (no account identity)
     chela usage budget        # current host paid-API budget (read-only)
+    chela sessions search <q> [--all-cwd] [--raw] [--limit N]
+    chela sessions show <id> [--all-cwd] [--full]
     chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
     chela mcp list|add|remove|check\n    chela --help | --version
 
@@ -415,6 +418,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         #[cfg(not(unix))]
         Ok(Cli::SelfTest) => refuse_unsupported_mode("self-test"),
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
+        Ok(Cli::Sessions(options)) => exit(sessions::run(options)),
         Ok(Cli::Store(cmd)) => exit(run_store(cmd)),
         #[cfg(unix)]
         Ok(Cli::Mcp(args)) => ProcessExitCode::from(mcp_cli::run(&args)),
@@ -510,6 +514,17 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                     Some(&message),
                     || (),
                 ))
+            } else if args.first().is_some_and(|arg| arg == "sessions") {
+                // chela#996: every sessions error, including one that also names a
+                // one-shot flag, is rejected here. Building an emitter would create
+                // logs/ under CHELA_EVENT_LOG=1.
+                let mut note = Vec::new();
+                let redactor = sessions::load_session_redactor(&mut note);
+                eprint!("{}", String::from_utf8_lossy(&note));
+                let message = redactor.one_line_safe(&message);
+                eprintln!("chela: {message}\n");
+                eprint!("{USAGE}");
+                exit(ExitCode::Internal)
             } else if args.iter().any(|arg| arg == "--proactive-max-wall")
                 || (args.iter().any(|arg| arg == "--proactive")
                     && !args.iter().any(|arg| arg == "--interactive"))
@@ -866,6 +881,8 @@ enum Cli {
     /// chela#545: post-deploy smoke test.
     SelfTest,
     Logs(logs::LogsOptions),
+    /// chela#996: read-only FTS search and replay. Never opens a write connection.
+    Sessions(sessions::SessionsOptions),
     Store(StoreSubcommand),
     Mcp(Vec<String>),
     OneShot(OneShotOptions),
@@ -990,6 +1007,10 @@ impl Cli {
         if args[0] == "logs" {
             let options = logs::LogsOptions::parse(&args[1..])?;
             return Ok(Self::Logs(options));
+        }
+        if args[0] == "sessions" {
+            let options = sessions::SessionsOptions::parse(&args[1..])?;
+            return Ok(Self::Sessions(options));
         }
         if args[0] == "store" {
             let cmd = Self::parse_store(&args[1..])?;
@@ -4497,6 +4518,12 @@ fn mcp_runtime_or_fail(
     })
 }
 
+/// The startup warning for a failed secrets load. The loader's message is
+/// position-only, so this never carries a config value.
+fn secret_config_warning(error: &str) -> String {
+    format!("[chela] WARNING: secret config load failed: {error}")
+}
+
 fn build_runtime_with_emitter(
     options: CommonOptions,
     emitter: Option<StreamEmitter>,
@@ -5038,7 +5065,7 @@ fn build_runtime_with_emitter(
             Some(loaded)
         }
         Err(e) => {
-            eprintln!("[chela] WARNING: secret config load failed: {e}");
+            eprintln!("{}", secret_config_warning(&e));
             None
         }
     };
@@ -15894,6 +15921,207 @@ truncated-stream gap"
         assert!(extra.contains("takes no further arguments"), "{extra}");
         assert!(super::USAGE.contains("chela usage grok"));
         assert!(super::USAGE.contains("x_search"));
+    }
+
+    #[test]
+    fn sessions_subcommand_parses_and_help_names_it() {
+        assert!(matches!(
+            Cli::parse(&args(&["sessions", "search", "alpha"])),
+            Ok(Cli::Sessions(_))
+        ));
+        assert!(Cli::parse(&args(&["sessions", "show", "abc", "--all-cwd"])).is_ok());
+        assert!(Cli::parse(&args(&["sessions"])).is_err());
+        assert!(super::USAGE.contains("chela sessions search"));
+        assert!(super::USAGE.contains("chela sessions show"));
+    }
+
+    /// B13: a sessions usage error and a rejected raw query create no event log.
+    #[test]
+    fn sessions_errors_write_no_event_log() {
+        let _lock = test_env_lock();
+        let home = std::env::temp_dir().join(format!(
+            "chela-b58-nolog-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let _home = EnvVarGuard::set("CHELA_HOME", &home);
+        let _log = EnvVarGuard::set_str("CHELA_EVENT_LOG", "1");
+        let _session = EnvVarGuard::set_str("CHELA_SESSION_NAME", "b58-nolog");
+        let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", &home.join("xdg-empty"));
+        let recovery = super::Recovery::default();
+        let _ = super::run_cli(
+            &["sessions".into(), "search".into(), "   ".into()],
+            &recovery,
+        );
+        assert!(
+            !home.join("logs").exists(),
+            "empty query must not create an event log"
+        );
+        let db = home.join("sessions.db");
+        let cwd = std::env::current_dir().unwrap();
+        let mut store =
+            chela_context::store::SessionStore::open_or_create(&db, "m", &cwd.to_string_lossy())
+                .unwrap();
+        let mut session = chela_context::Session::new();
+        session.push(chela_context::ConversationMessage::user_text("alpha"));
+        store
+            .save_turn(&session, 1, &chela_context::Spend::default())
+            .unwrap();
+        drop(store);
+        let before = dir_tree(&home);
+        let _ = super::run_cli(
+            &[
+                "sessions".into(),
+                "search".into(),
+                "foo\"".into(),
+                "--raw".into(),
+            ],
+            &recovery,
+        );
+        assert!(!home.join("logs").exists(), "rejected search created logs/");
+        assert_eq!(dir_tree(&home), before, "rejected search created a file");
+        for extra in [
+            vec!["sessions", "search", "x", "--proactive"],
+            vec!["sessions", "search", "x", "--proactive-max-wall", "5"],
+        ] {
+            let owned: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+            let _ = super::run_cli(&owned, &recovery);
+            assert!(
+                !home.join("logs").exists(),
+                "{extra:?} created an event log"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn dir_tree(dir: &std::path::Path) -> Vec<String> {
+        let mut names = Vec::new();
+        fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let rel = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                out.push(rel.clone());
+                if path.is_dir() {
+                    walk(&path, &rel, out);
+                }
+            }
+        }
+        walk(dir, "", &mut names);
+        names
+    }
+
+    /// S2: a secrets-load error is one scrubbed warning, and the search still runs.
+    #[test]
+    fn sessions_secrets_load_error_warns_and_continues() {
+        let _lock = test_env_lock();
+        let home = std::env::temp_dir().join(format!(
+            "chela-b58-sec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let config_root = home.join(format!("xdg{}", '\u{1b}'));
+        let config_dir = config_root.join("chela");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("secrets.yaml"), "{{{{").unwrap();
+        let db = home.join("sessions.db");
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        {
+            let mut store =
+                chela_context::store::SessionStore::open_or_create(&db, "m", &cwd_str).unwrap();
+            let mut session = chela_context::Session::new();
+            session.push(chela_context::ConversationMessage::user_text("alpha only"));
+            store
+                .save_turn(&session, 1, &chela_context::Spend::default())
+                .unwrap();
+        }
+        let _home = EnvVarGuard::set("CHELA_HOME", &home);
+        let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", &config_root);
+        let _log = EnvVarGuard::unset("CHELA_EVENT_LOG");
+        let mut warning = Vec::new();
+        let redactor = super::sessions::load_session_redactor(&mut warning);
+        let warning = String::from_utf8(warning).unwrap();
+        assert!(
+            warning.contains("pattern scrub"),
+            "missing secrets warning: {warning}"
+        );
+        assert!(!warning.contains('\u{1b}'), "{warning:?}");
+        assert!(
+            redactor.is_empty(),
+            "a failed load must not register secrets"
+        );
+        let recovery = super::Recovery::default();
+        let code = super::run_cli(
+            &["sessions".into(), "search".into(), "alpha".into()],
+            &recovery,
+        );
+        assert_eq!(code, std::process::ExitCode::SUCCESS);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// B58 fix round 6 (tester F1): the startup warning for a native JSON
+    /// secrets error carries a position only, never a value.
+    #[test]
+    fn secret_config_warning_does_not_echo_a_json_value() {
+        let home = std::env::temp_dir().join(format!(
+            "chela-b58-r6-warn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        for (name, content, value) in [
+            (
+                "shape.json",
+                r#"{"sources":["R6WrongJSONShapeSecret_453921"]}"#,
+                "R6WrongJSONShapeSecret_453921",
+            ),
+            (
+                "syntax.json",
+                r#"{"sources":["R6MalformedJSONSecret_89657203"]}"#,
+                "R6MalformedJSONSecret_89657203",
+            ),
+        ] {
+            let path = home.join(name);
+            std::fs::write(&path, content).unwrap();
+            let error = match chela_kernel::secrets::load_secrets(Some(&path)) {
+                Ok(_) => panic!("{name} must fail"),
+                Err(error) => error,
+            };
+            let warning = super::secret_config_warning(&error);
+            assert!(!warning.contains(value), "{name}: {warning}");
+            let chars: Vec<char> = value.chars().collect();
+            for window in chars.windows(6) {
+                let fragment: String = window.iter().collect();
+                assert!(
+                    !warning.contains(&fragment),
+                    "{name} leaked {fragment}: {warning}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

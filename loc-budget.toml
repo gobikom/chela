@@ -394,7 +394,8 @@
 # 13154 -> 13181 (B55 chela#1074 #1059, loc_bump): exact +27, validate_goal refuses every Cf range and U+2028/2029 through the GOAL_REFUSED range table, at the edges too (ASCII-only trim) (L5, GOAL-TEXT). Measured 13154 at origin/main 1c2cb9f8 (after B56), 13181 at this head via scripts/loc-gate.sh. No cap lowered.
 # 13181 -> 13192 (BUX-3 chela#1142 #1114 #1347, loc_bump): exact +11, ToolExecutor take_display, TurnObserver on_tool_display, execute_tracked sends the display right before the result. Measured 13181 at be86f77b, 13192 at this head via scripts/loc-gate.sh. No cap lowered.
 # 13192 -> 13238 (BUX-4 chela#567 #759, loc_bump): exact +46, two display switches milestones and agent_progress, opt-in and default off since PR 1359 r1: the ChelaConfig fields, the config.json keys and the CHELA_MILESTONES and CHELA_AGENT_PROGRESS env overrides with the loud 1 true 0 false parse, and their accessors. Measured 13192 at 766b2d40, 13238 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 13238
+# 13238 to 13243 (B58 fix round 6, loc_bump): exact +5, the shared position-only helper used by both JSON paths. Measured 13238 at 9723207c, 13243 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 13243
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1058,9 +1059,14 @@ chela-providers = 12454
 # 6548 -> 6552 (BUX-3 review r7 I1, loc_bump): exact +4, json_joined_spans also runs line_joined_known_spans on the JSON-unescaped view, so a known value split by an escaped LF, u000a or CRLF is masked (known values only). Measured 6548 at 68c03988, 6552 at this head via scripts/loc-gate.sh. No cap lowered.
 # 6552 -> 6646 (BUX-3 review r10 I1, loc_bump): exact +94, the superset rule. main_display_spans runs main display_safe (redact, sanitise every line, join, redact once) with offset maps (replaced_at, spans_back) and unions its spans into the first redaction of display_safe, so the preview too; one_line_safe and redact_separated union main label_safe, display_label and redact_separated spans the same way (separated_spans, display_json_spans). Measured 6552 at b0a18b9e, 6646 at this head via scripts/loc-gate.sh. No cap lowered.
 # 6646 -> 6667 (BUX-3 review r11 I1 S1, loc_bump): exact +21, the superset union now runs on main's own frozen helpers (chela_transport main_compat), so aligned_at maps their output back onto the raw text, and separated_spans takes the forms as slices so both main's and the BUX-3 SeparatorForms feed it. Measured 6646 at 46bde4fb, 6667 at this head via scripts/loc-gate.sh.
+# 6715 to 6963 (B58 chela#996, loc_bump): exact +248, read-only FTS search, WAL copy when shm is absent, and canonical cwd. Measured 6715 at origin/main ef4f2c05, 6963 at this head via scripts/loc-gate.sh. No cap lowered.
 # 6713 -> 6715 (B65 review r1 I1, loc_bump): exact +2, the short-fold guard skips a fold under 4 chars only when folding changed the value, so a short registered value a separator splits is still masked. Measured 6713 at 7e05d276, 6715 at this head via scripts/loc-gate.sh. No cap lowered.
 # 6667 -> 6713 (B65 chela#1358, loc_bump): exact +46, known_spans_folded matches a registered value with zero-width chars and separators removed, and joined_spans plus line_joined_known_spans use it so a value that itself holds those chars is masked. Measured 6667 at origin/main e8df0079, 6713 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-context = 6715
+# 6963 to 7108 (B58 fix round 3, loc_bump): exact +145, the SIGINT and SIGTERM scratch cleanup, the startup stale-dir sweep, the scratch path accessor, and no-echo diagnostics. Measured 6963 at 252eb44c, 7108 at this head via scripts/loc-gate.sh. No cap lowered.
+# 7108 to 7168 (B58 fix round 4, loc_bump): exact +60, async-signal-safe fixed-buffer cleanup handlers for INT TERM and ABRT, unlink then rmdir then _exit, with the previous dispositions restored. Measured 7108 at b24a4e23, 7168 at this head via scripts/loc-gate.sh. No cap lowered.
+# 7168 to 7260 (B58 fix round 5, loc_bump): exact +92, the multi-slot cleanup (eight slots with a claim and a publish flag each), the oversize-path guard, and the SIGABRT re-raise. Measured 7168 at a8f8541d, 7260 at this head via scripts/loc-gate.sh. No cap lowered.
+# 7260 to 7275 (B58 fix round 6, loc_bump): exact +15, position-only parse errors for the loader and the ninth-slot regression test. Measured 7260 at 9723207c, 7275 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-context = 7275
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1791,10 +1797,14 @@ chela-tui = 4500
 # 17602 -> 17662 (BUX-4 chela#567 #759, loc_bump): exact +60, TextObserver notes a milestone from the call display, set_milestones from config, agent_view and agent_done_view through display_label with the session secrets, and the interactive agent handle and display hook install. Measured 17602 at 766b2d40, 17662 at this head via scripts/loc-gate.sh. No cap lowered.
 # 17662 -> 17678 (BUX-4 PR 1359 review r1 I2, loc_bump): exact +16, the display hook writes a ChildEvent::Note through note_shared above the pinned rows, and raw stderr only when the renderer is gone or busy. Measured 17662 at 382c523d, 17678 at this head via scripts/loc-gate.sh. No cap lowered.
 # 17678 -> 17687 (BUX-4 PR 1359 review r4 I1, loc_bump): exact +9, the manual compact report goes through the renderer write_note above any pinned block, raw stderr only with no renderer. Measured 17678 at cc9d3cf3, 17687 at this head via scripts/loc-gate.sh. No cap lowered.
+# 17756 to 18174 (B58 chela#996, loc_bump): exact +418, the sessions search and show command plus scrubbed diagnostics and the early sessions error path. Measured 17756 at origin/main ef4f2c05, 18174 at this head via scripts/loc-gate.sh. No cap lowered.
 # 17725 -> 17756 (B65 review r1 S3a S3b S3c, loc_bump): exact +31, wire_id turns a redacted provider id into a stable placeholder and wire_tool_name shape-scrubs tool names, on tool_call, tool_result, policy events and the subagent call_id and attempt_id. Measured 17725 at 7e05d276, 17756 at this head via scripts/loc-gate.sh. No cap lowered.
 # 17756 -> 17759 (B68 chela#1338, loc_bump): exact +3, log_proactive_restore prints kept_closed the same way it prints a raise. Measured 17756 at origin/main 107b62e9, 17759 at this head via scripts/loc-gate.sh. No cap lowered.
 # 17687 -> 17725 (B65 chela#1352 #1312, loc_bump): exact +38, stream-json tool-call id and name, subagent metadata, JSON keys and policy reason and input_summary go through the JSON-aware redactor, and process_end detail goes through scrub_one_line. Measured 17687 at origin/main e8df0079, 17725 at this head via scripts/loc-gate.sh. No cap lowered.
-chela = 17759
+# 18174 to 18184 (B58 fix round 4, loc_bump): exact +11, the fixed secrets-load warning and the fixed session-store read error. Measured 18174 at b24a4e23, 18184 at this head via scripts/loc-gate.sh. No cap lowered.
+# 18184 to 18189 (B58 fix round 6, loc_bump): exact +5, the startup warning helper for a failed secrets load. Measured 18184 at 9723207c, 18189 at this head via scripts/loc-gate.sh. No cap lowered.
+# 18189 to 18192 (B58 merge with main, loc_bump): recomputed exactly from the merged tree.
+chela = 18192
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2158,8 +2168,11 @@ chela = 17759
 # 82693 -> 82732 (B49 chela#1288 leftovers, loc_bump): exact +39, the two bumped rows (chela-context +36, chela-hooks +2) plus chela-rpc +1 and chela-policy +1 under their own caps, minus chela-kernel -1 (PostCompact push reflow). Measured 82693 at origin/main ead12880, 82732 at this head via scripts/loc-gate.sh. No cap lowered.
 # 84005 -> 84170 (B54 chela#1192 #1309 #1296 #1120, loc_bump): exact +165, the sum of the bumped rows (chela-kernel +19, chela-providers +80, chela-tools +3, chela-transport +7, chela +56). Measured 84005 at origin/main 4ba68403 (after B53 and release 1.53.0), 84170 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
+# B58 merge with main: recomputed exactly from the merged tree.
+max = 90053
+# 89961 to 89988 (B58 fix round 6, loc_bump): exact +27, chela-context +15, chela-kernel +5 and chela +5; measured 89988 at this head via scripts/loc-gate.sh. No cap lowered.
 # 89032 to 89055 (B68 chela#1338 fix r1, loc_bump): exact plus 23, the bumped row chela-tools plus 23. Measured 89032 at f38eadb3, 89055 at this head via scripts/loc-gate.sh. No cap lowered.
-max = 89055
+# 88957 to 88990 (B65 review r1 I1 I2 S3a S3b S3c S6, loc_bump): exact +33, the bumped rows chela-context +2 and chela +31. Measured 88957 at 7e05d276, 88990 at this head via scripts/loc-gate.sh. No cap lowered.
 # 88873 -> 88957 (B65 chela#1358 #1312 #1352, loc_bump): exact +84, the bumped rows chela-context +46 and chela +38. Measured 88873 at origin/main e8df0079, 88957 at this head via scripts/loc-gate.sh. No cap lowered.
 # 87897 -> 88873 (BUX-4 chela#567 #759 with PR 1359 review r1 r2 r4 r6 r7 and QA r1 r2 r3, loc_bump): exact +976, the bumped rows chela-kernel +46, chela-tools +501, chela-transport +344 and chela +85. Measured 87897 at 766b2d40, 88451 at 382c523d, 88580 at 479322e4, 88747 at cc9d3cf3, 88820 at eb74a802, 88854 at 06982563, 88873 at this head via scripts/loc-gate.sh. No cap lowered.
 # 87743 -> 87897 (BUX-3 review r11 I1 S2 S3, loc_bump): exact +154, the bumped rows chela-context +21 and chela-transport +133. Measured 87743 at 46bde4fb, 87897 at this head via scripts/loc-gate.sh. No cap lowered.

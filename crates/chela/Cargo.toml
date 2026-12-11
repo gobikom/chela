@@ -18,6 +18,7 @@ chela-rpc = { workspace = true }
 chela-store = { workspace = true }
 chela-tools = { workspace = true }
 chela-transport = { workspace = true }
+rusqlite = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -30,7 +31,6 @@ libc = { workspace = true }
 
 [dev-dependencies]
 chela-policy = { workspace = true, features = ["test-support"] }
-rusqlite = { workspace = true }
 
 [[bin]]
 name = "chela"

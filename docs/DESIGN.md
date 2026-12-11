@@ -984,3 +984,33 @@ added (issue 3):
 |---|---|---|---|
 | R2 | devlead-codex | REVISE (6 issues) | 1: lean law gameable → per-crate budgets + counted scope + MCP-only list (§4); 2: ARI too thin → event schema + lifecycle semantics (§7); 3: vendor-pin needs governance → PATCHES.md + rename + monthly upstream review (§11.1); 4: exit criteria unmeasurable → measurement protocol (§8.1); 5: missing auth-extraction risk → added w/ exit gate (§10); 6: missing policy override/audit model → added (§4.3) |
 | R3 | devlead-codex | **APPROVE** | all 6 R2 issues confirmed addressed. Non-blocking note: binary budget moved 20K→25K — acceptable with explicit per-crate budgets, but "leaner than thclaws" stays the governing target and **CI LOC enforcement must land in the first scaffold PR** |
+
+## 14. Session search (chela#996)
+
+`chela sessions search|show` is a read-only operator path over the existing `messages_fts`
+index. It does not call `open_or_create`, `resume_latest` or `init_db`.
+
+**Invariant SEARCH-SCOPE / CLEAN-PARSE / NO-NEW-EXPOSURE:**
+
+1. **Scope.** Hits and transcripts are limited to sessions whose `cwd` is the same
+   directory as the invoking process (`current_dir`, or the same path after
+   canonicalization, so `/tmp` and `/private/tmp` match), unless the operator passes
+   `--all-cwd`. `show` of a session from another directory without `--all-cwd` is refused.
+2. **Clean parse.** No user query reaches `MATCH` unquoted unless `--raw` is given. Default
+   mode wraps every whitespace-separated term as an FTS5 string. A `--raw` SQLite error
+   becomes `invalid search query (FTS5 syntax); see --help` with exit 1. The SQLite detail
+   and the query text are never echoed, because SQLite can quote a fragment of the input that
+   no longer matches the redactor. Never a panic, never the SQL text.
+3. **No new exposure.** The database is opened with `SQLITE_OPEN_READ_ONLY` and is not
+   created when missing. The command writes no file, row, log, event or telemetry. Printed
+   ids, cwd, snippets and messages go through `SecretRedactor::one_line_safe` /
+   `display_safe` (registered secrets when they load without writing, otherwise the
+   pattern-only scrub), so control, bidi and credential-shaped text do not reach the
+   terminal. Search snippets come from the row's `plain_text`, windowed by the CLI to
+   24 whitespace-separated tokens after redaction, so the bound is measured on the
+   printed text. `show` without `--full` keeps each message to 2 KiB on a char boundary
+   without splitting a redaction marker.
+
+**Accepted SQLite behaviour (review S1):** when a live writer is present, SQLite may rewrite
+the `-shm` content during an in-place read; that is expected SQLite behaviour, not a store
+write by `chela sessions`.
