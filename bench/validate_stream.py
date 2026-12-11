@@ -46,7 +46,9 @@ SCHEMA = {
     "message": ({"text"}, set()),
     "heartbeat": ({"ts"}, {"context_pct"}),
     "turn_end": ({"stop_reason"}, {"cost_usd", "context_exhausted", "usage"}),
-    "error": ({"code", "fatal", "message"}, set()),
+    # chela#1314 / #1299: a turn-failure `error` also carries `kind` and `retryable`
+    # (ErrorClass, flattened). Other errors omit both. See _ERROR_KINDS.
+    "error": ({"code", "fatal", "message"}, {"kind", "retryable"}),
     # chela#869: the close cost is omitted when calls were made and none could be priced
     # (unknown cost is never $0) -- see _UNKNOWN_COST below.
     "task_end": (
@@ -70,6 +72,25 @@ SCHEMA = {
 # Envelope fields every emitted line carries (the events-log writer adds them to each event).
 ENVELOPE = {"seq", "ts", "agent"}
 
+# chela#1299: `error.kind` is the exit-outcome code from
+# `exit_outcome_for_turn_error` (crates/chela/src/main.rs). The six named arms plus
+# `turn_failed` (the else) are the documented set; a budget or credit code is whatever
+# `RuntimeError::kind()` that arm returns. Source of the wire shape: ErrorClass is
+# flattened onto the error event at crates/chela-transport/src/lib.rs:148; the test
+# `turn_failure_class_serializes_inline` (lib.rs:4478) shows both keys on the wire.
+_ERROR_KINDS = frozenset({
+    "turn_failed",
+    "provider_auth",
+    "policy_capability_denied",
+    "context_exhausted",
+    "paid_budget_exhausted",
+    "task_budget_exhausted",
+    "paid_budget_unavailable",
+    "credits_exhausted",
+    "child_credit_status_unknown",
+    "model_unavailable",
+})
+
 TYPES = {
     "turn_start": {"turn": int},
     "tool_call": {"id": str, "name": str, "input": str},
@@ -78,7 +99,7 @@ TYPES = {
     "heartbeat": {"ts": int, "context_pct": int},
     "turn_end": {"stop_reason": str, "cost_usd": (int, float), "context_exhausted": bool,
                  "usage": dict},
-    "error": {"code": str, "fatal": bool, "message": str},
+    "error": {"code": str, "fatal": bool, "message": str, "kind": str, "retryable": bool},
     "task_end": {
         "task_number": int,
         "turns": int,
@@ -235,6 +256,11 @@ def validate(stream):
                 errors.append(
                     f"line {lineno}: {kind}.{field} is {type(value).__name__}, "
                     f"expected {_type_name(expected)}"
+                )
+        if kind == "error" and "kind" in event and isinstance(event["kind"], str):
+            if event["kind"] not in _ERROR_KINDS:
+                errors.append(
+                    f"line {lineno}: error.kind {event['kind']!r} is not in the documented set"
                 )
 
     if not counts:

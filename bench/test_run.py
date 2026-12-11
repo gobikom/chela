@@ -433,6 +433,49 @@ def test_validator_accepts_post_758_stream_with_envelope():
     assert any("bogus" in e for e in errors)
 
 
+def test_validator_accepts_turn_failure_class_and_rejects_a_wrong_type():
+    """chela#1314: error.kind and error.retryable (#1299) are allowed, and typed."""
+    good = [
+        {"type": "turn_start", "turn": 1},
+        {"type": "error", "code": "turn_error", "fatal": False, "message": "boom",
+         "kind": "turn_failed", "retryable": True},
+        {"type": "turn_end", "stop_reason": "turn_failed"},
+    ]
+    errors, _, _ = validate_stream.validate(json.dumps(x) for x in good)
+    assert errors == [], errors
+    # A startup error still omits both keys.
+    bare = [
+        {"type": "error", "code": "auth_failed", "fatal": True, "message": "m"},
+        {"type": "turn_end", "stop_reason": "error"},
+    ]
+    errors, _, _ = validate_stream.validate(json.dumps(x) for x in bare)
+    assert errors == [], errors
+    bad_kind = [
+        {"type": "turn_start", "turn": 1},
+        {"type": "error", "code": "turn_error", "fatal": False, "message": "boom",
+         "kind": 1, "retryable": True},
+        {"type": "turn_end", "stop_reason": "turn_failed"},
+    ]
+    errors, _, _ = validate_stream.validate(json.dumps(x) for x in bad_kind)
+    assert any("error.kind is int" in e for e in errors), errors
+    bad_retry = [
+        {"type": "turn_start", "turn": 1},
+        {"type": "error", "code": "turn_error", "fatal": False, "message": "boom",
+         "kind": "turn_failed", "retryable": "yes"},
+        {"type": "turn_end", "stop_reason": "turn_failed"},
+    ]
+    errors, _, _ = validate_stream.validate(json.dumps(x) for x in bad_retry)
+    assert any("error.retryable is str" in e for e in errors), errors
+    unknown = [
+        {"type": "turn_start", "turn": 1},
+        {"type": "error", "code": "turn_error", "fatal": False, "message": "boom",
+         "kind": "not_a_real_kind", "retryable": False},
+        {"type": "turn_end", "stop_reason": "turn_failed"},
+    ]
+    errors, _, _ = validate_stream.validate(json.dumps(x) for x in unknown)
+    assert any("not in the documented set" in e for e in errors), errors
+
+
 def test_validator_checks_close_events_after_turn_end():
     lines = [{"type": "turn_start", "turn": 1}, {"type": "turn_end", "stop_reason": "x"},
              {"type": "task_end", "task_number": 1, "turns": 1, "cost_usd": "free",
