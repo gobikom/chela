@@ -141,6 +141,43 @@ explicit override + audit contract, not silent hard-blocking:
   the agent should do when blocked" (e.g. budget cap hit → checkpoint state + handoff,
   not silent death).
 
+### 4.4 Display-only invariants (BUX-4, chela#567 #759)
+
+- **MILESTONE-PROVENANCE.** A milestone (`PR`, `test`, `lint`, `CI`) is set only by the
+  executor, from the tool it dispatched (`bash`), its typed command
+  (`BashCommandInput.command`, one program after `cd <relative-path> &&` prefixes and one
+  trailing ` 2>&1`; no pipe, list, redirect, substitution, quote or glob anywhere; no
+  leading `NAME=value`, no `cd` that can leave the workspace (absolute, `~`, `-`, `..`), no
+  `--manifest-path`, cargo `--config`/`-Z…`, `gh -R`/`--repo`, or lint level lowered after
+  `--` (`-A`, `--allow`, `--cap-lints`); info and output-format flags never count), its
+  typed exit status (`ResultStatus`), and fixed evidence lines in the complete pre-budget
+  stdout/stderr (CSI and OSC/DCS strings and other control characters stripped; cargo's
+  exact summary/`Finished` lines, and gh's non-TTY `pr checks` table with every row `pass`
+  or `skipping` and at least one `pass`, as positive evidence).
+  Nothing the model says, and no other tool's output, can set one. Milestones never reach
+  the model, the wire or the events log; they are display only.
+- **AGENT-PROGRESS-DISPLAY-ONLY.** The live agent rows read the child's events log
+  (`Progress`, a full fold: tool-call count and last tool name) and the `Start`/`End`
+  lifecycle (`Background::child_start` / `child_end`, one site in `run_parsed_if` for
+  foreground, parallel, background and fan-out), and write only to the renderer. They never
+  add to the parent's messages, never offer a wake, and never change a tool result. Shown:
+  the agent name and the last tool name (both through `display_label(.., Some(secrets))`),
+  the count, the elapsed time, the fixed end status (`ok|error|timeout|interrupted`) and the
+  cost as a number. Never shown: tool inputs, outputs, error text or prompts. Interactive TTY
+  only; `-p` and piped runs are byte-identical.
+- **No-task agent block.** With no task goal, the agent rows are pinned on their own only
+  while a turn runs, and cleared before the prompt's rule; a finish line written at the idle
+  prompt waits for the next turn. Every row fits its width or is dropped; a count, a mark and
+  ` (bg)` are never cut.
+- **Opt-in.** Both switches (`milestones`, `agent_progress`) default off: an unconfigured
+  session is identical to main, with one intentional exception: the idle `/compact` report
+  now prints on its own line instead of being glued to the spinner row. **No raw stderr while agent rows are pinned:** with the
+  display installed, every subagent stderr diagnostic is queued in the renderer's note inbox
+  and written above the pinned block (a busy renderer keeps it queued for its next refresh,
+  write or turn boundary); raw stderr only when the renderer is gone. The first display-hook
+  panic queues one warning and turns the agent rows off for the session. With the display
+  off, diagnostics are raw stderr as on main (a task block can then be pinned, as on main).
+
 ## 5. CLI Scope (explicit — per นุด 2026-07-24, "เผื่อลืม")
 
 Three tiers. Tiers 1-2 are core scope; tier 3 is IN SCOPE but deferred — it must not

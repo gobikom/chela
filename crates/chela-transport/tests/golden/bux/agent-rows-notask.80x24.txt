@@ -1,0 +1,13 @@
+  ⧗ code-reviewer · 42 tools · read_file · 6m
+  ⧗ security-reviewer · 19 tools · grep · 3m
+  ⧗ silent-failure-hunter · 0 tools · 0s
+
+
+✓ security-reviewer · 19 tools · 3m · $0.42
+  ⧗ code-reviewer · 42 tools · read_file · 6m
+  ⧗ silent-failure-hunter · 0 tools · 0s
+
+
+✓ security-reviewer · 19 tools · 3m · $0.42
+✗ silent-failure-hunter · 0 tools · 10m · timeout
+  ⧗ code-reviewer · 42 tools · read_file · 6m

@@ -501,6 +501,57 @@ before a batch of tool calls; `agent/` models, `-p`, stream-json and framed sess
 get it. `CHELA_INTENT_NUDGE=0` (or `false` / `off` / `no`, any case) turns it off; any other
 value keeps it on, with a warning at startup.
 
+## Live agent progress and milestones (`agent_progress`, `milestones`, `CHELA_AGENT_PROGRESS`, `CHELA_MILESTONES`)
+
+In a plain `chela --interactive` text session on a terminal, every running subagent
+(foreground, parallel, background or fan-out) gets a dim row under the status block:
+`⧗ <name> · <n> tools · <last tool> · <elapsed>`, with ` (bg)` for a background one. With no
+task goal set, the rows are pinned on their own while a turn runs and cleared before the
+prompt. When a child ends, one line is written above the block: `✓ <name> · <n> tools ·
+<time> · $<cost>`, or `✗ … · error|timeout|interrupted`; at the idle prompt it waits for the
+next turn. Names and tool names go through the same redaction as `/bg`; tool inputs,
+outputs, error text and prompts are never shown. A task's status block also gets a row of
+milestone ticks under its header, `✓ PR  ✓ test  ○ lint  ○ CI`, set only from a `bash`
+call's own exit status and output: `gh pr create` printing a pull-request URL, `cargo test`
+with a `test result: ok. N passed;` line (N > 0) and no failure, `cargo clippy` with a
+`Finished` line and no warning or error, and `gh pr checks` whose table shows every check
+`pass` or `skipping` with at least one `pass` (exit 0 alone never counts: gh also exits 0 for
+cancelled checks, which it prints as `fail`, and for all-skipped runs; help, version,
+`--web`, `--required`, JSON and other output-format flags never count). A piped, compound or quoted
+command (`cargo test | tail`, `cd x || y && cargo test`) never counts, nor one with a leading
+`NAME=value`, a `cd` out of the workspace, `--manifest-path`, cargo `--config` or `-Z…`,
+`gh -R`/`--repo`, or clippy lints lowered after `--` (`-A`, `--allow`, `--cap-lints`).
+Both are display only: nothing reaches the model, the wire or the events log, and `-p` and
+piped output are unchanged. Both are opt-in and off by default, so an unconfigured session is
+unchanged, with one deliberate exception: the idle `/compact` report now prints on its own
+line instead of being glued to the spinner row. Turn them on with `"agent_progress": true` / `"milestones": true` in
+`config.json`, or `CHELA_AGENT_PROGRESS=1` / `CHELA_MILESTONES=1` (the env wins; only
+`1/true/0/false` are accepted).
+
+ภาษาไทย — ใน `chela --interactive` แบบ text บนเทอร์มินัล subagent ที่กำลังรันทุกตัว (foreground,
+parallel, background หรือ fan-out) จะมีแถวสีจางใต้ status block:
+`⧗ <ชื่อ> · <n> tools · <tool ล่าสุด> · <เวลา>` (background มี ` (bg)`) ถ้าไม่มี task goal
+แถวเหล่านี้จะปักไว้เองระหว่าง turn และถูกล้างก่อนแสดง prompt เมื่อ child จบ จะมีหนึ่งบรรทัดเหนือ
+block: `✓ <ชื่อ> · <n> tools · <เวลา> · $<ค่าใช้จ่าย>` หรือ `✗ … · error|timeout|interrupted`
+(ถ้าอยู่ที่ prompt ว่าง บรรทัดจะรอ turn ถัดไป) ชื่อและชื่อ tool ผ่าน redaction เดียวกับ `/bg`
+และไม่แสดง input, output, ข้อความ error หรือ prompt ของ tool เลย status block ของ task ยังมีแถว
+milestone ใต้ header `✓ PR  ✓ test  ○ lint  ○ CI` ซึ่งตั้งได้จาก exit status และ output ของ
+คำสั่ง `bash` นั้นเองเท่านั้น (`gh pr create` ที่พิมพ์ URL ของ pull request, `cargo test` ที่มี
+บรรทัด `test result: ok. N passed;` (N > 0) และไม่มี failure, `cargo clippy` ที่มีบรรทัด
+`Finished` และไม่มี warning/error, `gh pr checks` ที่ตารางแสดงทุก check เป็น `pass` หรือ
+`skipping` และมี `pass` อย่างน้อยหนึ่งตัว (exit 0 อย่างเดียวไม่นับ เพราะ gh exit 0 ด้วยเมื่อ check
+ถูก cancel ซึ่งพิมพ์เป็น `fail` และเมื่อ skip ทั้งหมด; help, version, `--web`, `--required`, JSON
+และ flag รูปแบบ output อื่นไม่นับ) คำสั่งที่มี pipe, คำสั่งต่อกัน หรือมี quote
+(`cargo test | tail`, `cd x || y && cargo test`) ไม่นับ รวมถึงคำสั่งที่ขึ้นต้นด้วย `NAME=value`,
+`cd` ออกนอก workspace, `--manifest-path`, cargo `--config` หรือ `-Z…`, `gh -R`/`--repo`
+หรือ clippy ที่ลดระดับ lint หลัง `--` (`-A`, `--allow`, `--cap-lints`) ทั้งสองอย่างเป็นการแสดงผล
+อย่างเดียว ไม่ส่งถึง model, wire หรือ events log และ output ของ `-p` หรือแบบ pipe ไม่เปลี่ยน
+ทั้งสองเป็น opt-in ปิดเป็นค่าเริ่มต้น (session ที่ไม่ได้ตั้งค่าจึงเหมือนเดิม ยกเว้นจุดเดียวที่ตั้งใจ:
+รายงาน `/compact` ตอน idle พิมพ์บนบรรทัดของตัวเองแทนที่จะต่อท้ายแถว spinner) เปิดได้ด้วย
+`"agent_progress": true` / `"milestones": true` ใน `config.json` หรือ
+`CHELA_AGENT_PROGRESS=1` / `CHELA_MILESTONES=1` (env ชนะ รับเฉพาะ
+`1/true/0/false`)
+
 ## License
 
 MIT OR Apache-2.0. Private during incubation (decision 2026-07-24).

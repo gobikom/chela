@@ -18,7 +18,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use chela_kernel::interrupt::CancellationToken;
@@ -62,6 +62,13 @@ const REAP_GRACE: Duration = Duration::from_millis(500);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static TEST_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn push_note(notes: &NoteInbox, line: String) {
+    notes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(line);
+}
 
 fn agents_log(line: String) {
     eprintln!("{line}");
@@ -182,7 +189,51 @@ pub struct Background {
     /// chela#999 PR-1 v2: a `hard` STOP is present (HARD-STOP-LEVEL). Written only by
     /// [`Self::set_halted`]; read without the state lock (`await_slot` holds it).
     halted: AtomicBool,
+    /// chela#759 AGENT-PROGRESS-DISPLAY-ONLY: the display's hook and its note inbox (set
+    /// once by the binary), called outside the state lock; after the hook panics once it
+    /// is not called again and no rows are shown.
+    on_display: OnceLock<(ChildHook, NoteInbox)>,
+    display_failed: AtomicBool,
 }
+
+/// chela#759: one running child, foreground or background (display only).
+#[derive(Debug, Clone)]
+pub struct ChildProgress {
+    pub label: String,
+    pub background: bool,
+    pub tools: usize,
+    pub last_tool: Option<String>,
+    pub started: Instant,
+}
+
+/// chela#759: a finished child; `status` is the `End` note's fixed word.
+#[derive(Debug, Clone)]
+pub struct ChildDone {
+    pub label: String,
+    pub background: bool,
+    pub tools: usize,
+    pub took: Duration,
+    pub cost: Option<f64>,
+    pub status: &'static str,
+}
+
+/// chela#759: what the display hook is told.
+#[derive(Debug, Clone)]
+pub enum ChildEvent {
+    Changed,
+    Done(ChildDone),
+    /// R2 I2: a diagnostic was queued in the note inbox; the hook has the renderer write
+    /// it ABOVE any pinned agent rows (a busy renderer keeps it queued, never raw).
+    Note,
+}
+
+pub type ChildHook = Arc<dyn Fn(ChildEvent) + Send + Sync>;
+/// R2 I2: the renderer's queue for diagnostics (plain data: pushing cannot fail).
+pub type NoteInbox = Arc<Mutex<Vec<String>>>;
+
+/// R2 I2: the one line shown when the display hook fails; the agent rows go with it.
+pub const DISPLAY_FAILED_NOTE: &str =
+    "[agents] live agent progress failed and is off for this session";
 
 impl Default for Background {
     fn default() -> Self {
@@ -195,6 +246,8 @@ struct BackgroundState {
     running: usize,
     /// chela#1011 UX4: one entry per running background agent, keyed by call id.
     entries: HashMap<String, BgEntry>,
+    /// chela#759: every running child (foreground too), keyed by call id; display only.
+    live: HashMap<String, ChildProgress>,
     done: Vec<String>,
     /// chela#999: children holding a slot, and accepted calls waiting for one.
     active: usize,
@@ -228,6 +281,16 @@ pub struct BgEntry {
     pub last_activity: Instant,
 }
 
+/// chela#759 R4 S1: ends a child's live row as `error` if its run unwinds after
+/// `child_start`; after the run's own `end` the row is gone and this changes nothing.
+struct LiveRow<'a>(&'a Background, &'a str, Instant);
+
+impl Drop for LiveRow<'_> {
+    fn drop(&mut self) {
+        self.0.child_end(self.1, "error", self.2.elapsed(), None);
+    }
+}
+
 impl Background {
     /// A cap of 0 running children is raised to 1, never read as unlimited.
     #[must_use]
@@ -238,7 +301,98 @@ impl Background {
             max_active: max_active.max(1),
             queue_max,
             halted: AtomicBool::new(false),
+            on_display: OnceLock::new(),
+            display_failed: AtomicBool::new(false),
         }
+    }
+
+    /// chela#759: install the display hook and the renderer's note inbox (once).
+    pub fn set_on_display(&self, hook: ChildHook, notes: NoteInbox) {
+        let first = self.on_display.set((hook, notes)).is_ok();
+        debug_assert!(first, "set_on_display called twice");
+    }
+
+    /// chela#759: the hook panicked once and is no longer called.
+    #[must_use]
+    pub fn display_failed(&self) -> bool {
+        self.display_failed.load(Ordering::SeqCst)
+    }
+
+    /// chela#759: the running children, oldest first (display only: none once the display
+    /// hook failed, so no rows stay pinned and nothing can be written under them).
+    #[must_use]
+    pub fn children(&self) -> Vec<ChildProgress> {
+        if self.display_failed() {
+            return Vec::new();
+        }
+        let mut live: Vec<ChildProgress> = self.lock().live.values().cloned().collect();
+        live.sort_by_key(|c| c.started);
+        live
+    }
+
+    /// `true` when the hook took the event (installed, not failed, did not panic).
+    /// R2 I2: on the first panic one warning is queued (the safe path) and the rows stop.
+    fn emit(&self, event: ChildEvent) -> bool {
+        let Some((hook, notes)) = self.on_display.get().filter(|_| !self.display_failed()) else {
+            return false;
+        };
+        let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(event)));
+        if call.is_err() && !self.display_failed.swap(true, Ordering::SeqCst) {
+            push_note(notes, DISPLAY_FAILED_NOTE.to_string());
+        }
+        call.is_ok()
+    }
+
+    /// R1/R2 I2: a stderr diagnostic while agent rows may be pinned. With a display it is
+    /// queued for the renderer (written above the rows, even after the hook failed); raw
+    /// stderr only with no display, where nothing is pinned (as on main).
+    fn log(&self, line: String) {
+        match self.on_display.get() {
+            Some((_, notes)) => {
+                push_note(notes, line);
+                self.emit(ChildEvent::Note);
+            }
+            None => agents_log(line),
+        }
+    }
+
+    fn child_start(&self, id: &str, label: &str, background: bool) {
+        let child = ChildProgress {
+            label: label.to_string(),
+            background,
+            tools: 0,
+            last_tool: None,
+            started: Instant::now(),
+        };
+        self.lock().live.insert(id.to_string(), child);
+        self.emit(ChildEvent::Changed);
+    }
+
+    fn child_tools(&self, id: &str, tools: usize, last: Option<String>) {
+        let changed = self.lock().live.get_mut(id).is_some_and(|c| {
+            let changed = c.tools != tools || last.is_some() && c.last_tool != last;
+            c.tools = tools;
+            c.last_tool = last.or(c.last_tool.take());
+            changed
+        });
+        if changed {
+            self.emit(ChildEvent::Changed);
+        }
+    }
+
+    fn child_end(&self, id: &str, status: &'static str, took: Duration, cost: Option<f64>) {
+        let Some(c) = self.lock().live.remove(id) else {
+            return;
+        };
+        let (label, background, tools) = (c.label, c.background, c.tools);
+        self.emit(ChildEvent::Done(ChildDone {
+            label,
+            background,
+            tools,
+            took,
+            cost,
+            status,
+        }));
     }
 
     /// chela#999 PR-1 v2: the wake thread writes the STOP level here on every poll.
@@ -270,7 +424,7 @@ impl Background {
 
     pub(crate) fn take_credit_stop(&self) -> Option<RuntimeError> {
         let (id, stop) = self.lock().credit_stop.take()?;
-        agents_log(format!(
+        self.log(format!(
             "[agents] credit stop from background agent {id} applied"
         ));
         Some(stop)
@@ -374,9 +528,7 @@ impl Background {
         stop: Option<Box<(String, RuntimeError)>>,
     ) {
         let mut state = self.lock();
-        if let Some(stop) = stop {
-            Self::record_credit_stop(&mut state, stop.0, stop.1);
-        }
+        let line = stop.map(|stop| Self::record_credit_stop(&mut state, stop.0, stop.1));
         if let Some(notice) = notice {
             state.done.push(notice);
         }
@@ -387,29 +539,43 @@ impl Background {
             state.queued = state.queued.saturating_sub(1);
         }
         self.changed.notify_all();
+        drop(state);
+        // R2 I2: logged after the state lock is released.
+        if let Some(line) = line {
+            self.log(line);
+        }
     }
 
-    fn record_credit_stop(state: &mut BackgroundState, id: String, stop: RuntimeError) {
+    /// The line to log (by the caller, once the state lock is released).
+    fn record_credit_stop(state: &mut BackgroundState, id: String, stop: RuntimeError) -> String {
         if state.credit_stop.is_none() {
-            agents_log(format!("[agents] background agent {id} hit a credit stop"));
+            let line = format!("[agents] background agent {id} hit a credit stop");
             state.credit_stop = Some((id, stop));
+            line
         } else {
-            agents_log(format!(
+            format!(
                 "[agents] background agent {id} credit stop dropped: {} (one already pending)",
                 stop.kind()
-            ));
+            )
         }
     }
 
     #[cfg(test)]
     fn finish(&self, id: String, result: Result<String, RuntimeError>) {
         let mut state = self.lock();
-        match result {
-            Ok(notice) => state.done.push(notice),
-            Err(stop) => Self::record_credit_stop(&mut state, id, stop),
-        }
+        let line = match result {
+            Ok(notice) => {
+                state.done.push(notice);
+                None
+            }
+            Err(stop) => Some(Self::record_credit_stop(&mut state, id, stop)),
+        };
         state.running = state.running.saturating_sub(1);
         self.changed.notify_all();
+        drop(state);
+        if let Some(line) = line {
+            self.log(line);
+        }
     }
 
     /// A queued call waits for a slot. False when `cancelled` fired first.
@@ -721,48 +887,53 @@ fn effective_caller_cap(
     Some(requested.max(floor))
 }
 
-/// Incremental reader of the child's events log: true when a NEW progress event appeared.
-/// Only tool_call, tool_result, turn_end and message count; heartbeats are liveness, not work.
+/// Incremental reader of the child's events log: `Some((tool calls so far, last tool name))`
+/// when a NEW progress event appeared. Only tool_call, tool_result, turn_end and message
+/// count; heartbeats are liveness, not work. chela#759: every line is read (no short-circuit).
 #[derive(Default)]
 struct Progress {
     path: Option<PathBuf>,
     offset: u64,
     partial: Vec<u8>,
+    tools: usize,
+    last_tool: Option<String>,
 }
 
 impl Progress {
-    fn advance(&mut self, logs: &Path, pid: u32) -> bool {
+    fn advance(&mut self, logs: &Path, pid: u32) -> Option<(usize, Option<String>)> {
         #[derive(Deserialize)]
         struct Ev {
             r#type: String,
+            #[serde(default)]
+            name: Option<String>,
         }
         if self.path.is_none() {
             self.path = find_log_in(logs, pid).map(PathBuf::from);
         }
-        let Some(mut file) = self.path.as_ref().and_then(|p| std::fs::File::open(p).ok()) else {
-            return false;
-        };
-        if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(self.offset)).is_err() {
-            return false;
-        }
+        let mut file = self
+            .path
+            .as_ref()
+            .and_then(|p| std::fs::File::open(p).ok())?;
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(self.offset)).ok()?;
         let mut fresh = Vec::new();
-        if file.read_to_end(&mut fresh).is_err() {
-            return false;
-        }
+        file.read_to_end(&mut fresh).ok()?;
         self.offset += fresh.len() as u64;
         self.partial.extend_from_slice(&fresh);
-        let Some(end) = self.partial.iter().rposition(|b| *b == b'\n') else {
-            return false;
-        };
+        let end = self.partial.iter().rposition(|b| *b == b'\n')?;
         let complete: Vec<u8> = self.partial.drain(..=end).collect();
-        complete.split(|b| *b == b'\n').any(|line| {
-            serde_json::from_slice::<Ev>(line).is_ok_and(|ev| {
-                matches!(
-                    ev.r#type.as_str(),
-                    "tool_call" | "tool_result" | "turn_end" | "message"
-                )
-            })
-        })
+        let mut progressed = false;
+        for ev in complete
+            .split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Ev>(line).ok())
+        {
+            let kind = ev.r#type.as_str();
+            progressed |= matches!(kind, "tool_call" | "tool_result" | "turn_end" | "message");
+            if kind == "tool_call" {
+                self.tools += 1;
+                self.last_tool = ev.name.or(self.last_tool.take());
+            }
+        }
+        progressed.then(|| (self.tools, self.last_tool.clone()))
     }
 }
 
@@ -823,7 +994,8 @@ impl SubagentContext {
     fn note(&self, note: SubagentNote) {
         if let Some(sink) = &self.on_note {
             if let Err(error) = sink(note) {
-                agents_log(format!("[agents] subagent note not delivered: {error}"));
+                self.background
+                    .log(format!("[agents] subagent note not delivered: {error}"));
             }
         }
     }
@@ -1025,7 +1197,7 @@ impl SubagentContext {
         }
         match (result, delivered) {
             (Ok(Some(pid)), Err(error)) => {
-                agents_log(format!(
+                self.background.log(format!(
                     "[agents] spawn decision for {id} not delivered, proposal #{pid} stands: {error}"
                 ));
                 Ok(Some(pid))
@@ -1291,7 +1463,8 @@ impl SubagentContext {
                 .zip(calls)
                 .map(|(handle, (id, _, _))| {
                     handle.join().unwrap_or_else(|_| {
-                        agents_log(format!("[agents] subagent {id} worker panicked"));
+                        self.background
+                            .log(format!("[agents] subagent {id} worker panicked"));
                         self.cost_lost();
                         Err(ToolError::child_credit_status_unknown())
                     })
@@ -1391,10 +1564,17 @@ impl SubagentContext {
             model: model.clone(),
             child_agent_id: child_agent_id.clone(),
         });
+        // chela#759: the same one site for foreground, parallel, background and fan-out.
+        self.background
+            .child_start(call_id, &def.name, input.run_in_background);
         let started = Instant::now();
+        // R4 S1: a panic from here on still unpins the row (a no-op after `end`).
+        let _live = LiveRow(&self.background, call_id, started);
         // One closing note for every path, spawn failure included: a start with no end
         // would read as a pass still running (review F4).
         let end = |status: &'static str, cost_usd: Option<f64>, child_log: Option<String>| {
+            self.background
+                .child_end(call_id, status, started.elapsed(), cost_usd);
             self.note(SubagentNote::End {
                 call_id: call_id.to_string(),
                 status,
@@ -1448,11 +1628,15 @@ impl SubagentContext {
                 note,
             ))
         })?;
+        // Where main has it (after the spawn, so a refused or failed spawn prints no floor
+        // note); R2 I2: through the note queue, above any pinned rows.
         let cap = effective_caller_cap(
             input.timeout_secs,
             self.caller_timeout_floor,
             |requested, floor| {
-                eprintln!("[agents] timeout_secs {requested} raised to floor {floor}")
+                self.background.log(format!(
+                    "[agents] timeout_secs {requested} raised to floor {floor}"
+                ));
             },
         );
         let outcome = self.wait(call_id, &mut child, cap, group);
@@ -1464,7 +1648,7 @@ impl SubagentContext {
             Ok(text) => match serde_json::from_str(text) {
                 Ok(result) => Some(result),
                 Err(err) => {
-                    agents_log(format!(
+                    self.background.log(format!(
                         "[agents] child result {} unreadable: {:?} at line {} column {}",
                         result_path.display(),
                         err.classify(),
@@ -1476,7 +1660,7 @@ impl SubagentContext {
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => {
-                agents_log(format!(
+                self.background.log(format!(
                     "[agents] child result {} unreadable: {:?}",
                     result_path.display(),
                     err.kind()
@@ -1568,7 +1752,7 @@ impl SubagentContext {
             let result_reason = result.as_ref().and_then(|r| r.exit_reason.as_deref());
             let events = child_log
                 .as_deref()
-                .map(|path| fatal_error(Path::new(path)));
+                .map(|path| fatal_error(Path::new(path), &|l| self.background.log(l)));
             if let Some(stop) = child_exit_stop(result_reason, events.as_ref(), exited) {
                 finish("error");
                 return Err(stop);
@@ -1579,7 +1763,7 @@ impl SubagentContext {
                 } else {
                     "unreadable"
                 };
-                eprintln!("[chela] child {pid} ({status}): no readable exit reason in result.json and events log {reason}; stopping parent turn");
+                self.background.log(format!("[chela] child {pid} ({status}): no readable exit reason in result.json and events log {reason}; stopping parent turn"));
                 finish(status);
                 return Err(ToolError::child_credit_status_unknown());
             }
@@ -1706,7 +1890,13 @@ impl SubagentContext {
         let (mut progress, mut last_progress, mut tick) = (Progress::default(), began, 0u32);
         loop {
             match child.try_wait() {
-                Ok(Some(status)) => return Wait::Exited(status),
+                Ok(Some(status)) => {
+                    // R1: one last scan, so the finish line counts calls logged since the last.
+                    if let Some((tools, last)) = progress.advance(&logs, pid) {
+                        self.background.child_tools(call_id, tools, last);
+                    }
+                    return Wait::Exited(status);
+                }
                 Ok(None) => {}
                 Err(e) => return Wait::Failed(e.to_string()),
             }
@@ -1719,9 +1909,13 @@ impl SubagentContext {
                     .as_ref()
                     .or_else(|| chela_kernel::interrupt::session_token())
                     .is_some_and(CancellationToken::is_cancelled);
-            if tick % SCAN_EVERY == 0 && progress.advance(&logs, pid) {
+            if let Some((tools, last)) = (tick % SCAN_EVERY == 0)
+                .then(|| progress.advance(&logs, pid))
+                .flatten()
+            {
                 last_progress = Instant::now();
                 self.background.touch(call_id);
+                self.background.child_tools(call_id, tools, last);
             }
             tick = tick.wrapping_add(1);
             let capped = cap.filter(|c| began.elapsed() >= *c);
@@ -2088,7 +2282,7 @@ fn tail_of(path: &Path) -> String {
 /// not clear an earlier string message. No other field is returned.
 #[cfg(test)]
 fn fatal_error_message(path: &Path) -> Result<Option<String>, String> {
-    fatal_error(path).map(|(_, message)| message)
+    fatal_error(path, &agents_log).map(|(_, message)| message)
 }
 
 fn is_fatal_error(value: &serde_json::Value) -> bool {
@@ -2111,14 +2305,15 @@ fn credit_stop_code(value: &serde_json::Value) -> Option<&'static str> {
 type ChildFatal = Result<(Option<&'static str>, Option<String>), String>;
 
 /// Also detect terminal credit-stop codes independently of the diagnostic message.
-fn fatal_error(path: &Path) -> ChildFatal {
-    fatal_error_with(path, read_cut_line)
+/// `warn` takes the one diagnostic line (R1 I2: the caller's note path).
+fn fatal_error(path: &Path, warn: &dyn Fn(String)) -> ChildFatal {
+    fatal_error_with(path, read_cut_line, warn)
 }
 
 /// Reads the cut line back from the file (`read_cut_line`); injectable so tests can fail it.
 type Lookback = fn(&Path, u64, &[u8]) -> std::io::Result<(Vec<u8>, bool)>;
 
-fn fatal_error_with(path: &Path, lookback: Lookback) -> ChildFatal {
+fn fatal_error_with(path: &Path, lookback: Lookback, warn: &dyn Fn(String)) -> ChildFatal {
     const CAP: usize = 512;
     let unreadable = |e| format!("[events log unreadable: {e}]");
     let (mut buf, seeked, len) = read_events_tail(path).map_err(unreadable)?;
@@ -2147,9 +2342,9 @@ fn fatal_error_with(path: &Path, lookback: Lookback) -> ChildFatal {
     let cut = fragment
         .map(|fragment| match lookback(path, len, &fragment) {
             Err(e) if message.is_some() => {
-                eprintln!(
+                warn(format!(
                     "[chela] WARNING: events log cut line unreadable ({e}); credit status unknown"
-                );
+                ));
                 unread = true;
                 Ok((fragment, false))
             }
@@ -3294,7 +3489,15 @@ mod tests {
             br#""}"#,
             ALIGNED_FATAL,
         );
-        let got = fatal_error_with(&path, failing_lookback);
+        let warned = Mutex::new(Vec::new());
+        let got = fatal_error_with(&path, failing_lookback, &|l| warned.lock().unwrap().push(l));
+        // R1 I2: the one warning goes to the caller's sink (its note path), not raw stderr.
+        let warned = warned.into_inner().unwrap();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0].starts_with("[chela] WARNING: events log cut line unreadable"),
+            "{warned:?}"
+        );
         // The unread cut line could be a credit stop, so its credit status is unknown.
         assert_eq!(
             got,
@@ -3316,7 +3519,7 @@ mod tests {
             br#""}"#,
             ALIGNED_FATAL,
         );
-        let got = fatal_error_with(&path, failing_lookback);
+        let got = fatal_error_with(&path, failing_lookback, &agents_log);
         assert_eq!(
             got,
             Ok((
@@ -3380,7 +3583,7 @@ mod tests {
         for (name, lookback, last, stop, message) in cases {
             let path = write_cut_then(name, br#"{"type":"tool_result","output":""#, br#""}"#, last);
             assert_eq!(
-                fatal_error_with(&path, lookback),
+                fatal_error_with(&path, lookback, &agents_log),
                 Ok((stop, Some(message.to_string()))),
                 "{name}"
             );
@@ -3398,7 +3601,7 @@ mod tests {
             br#"","type":"error","fatal":true}"#,
             ALIGNED_FATAL,
         );
-        let got = fatal_error_with(&path, failing_lookback);
+        let got = fatal_error_with(&path, failing_lookback, &agents_log);
         assert_eq!(
             got,
             Ok((
@@ -3420,7 +3623,7 @@ mod tests {
             br#""}"#,
             ALIGNED_FATAL,
         );
-        let events = fatal_error_with(&path, failing_lookback);
+        let events = fatal_error_with(&path, failing_lookback, &agents_log);
         let stop = child_exit_stop(None, Some(&events), true).expect("fail-closed stop");
         assert_eq!(
             stop.credit_stop().map(|e| e.kind()),
@@ -3442,7 +3645,7 @@ mod tests {
             br#""}"#,
             br#"{"type":"tool_result","output":"done"}"#,
         );
-        let got = fatal_error_with(&path, failing_lookback);
+        let got = fatal_error_with(&path, failing_lookback, &agents_log);
         assert_eq!(
             got,
             Err("[events log unreadable: lookback failed]".to_string())
@@ -6180,5 +6383,448 @@ mod tests {
             "proactive_hard_stop: a hard STOP is in force; background agents stay stopped until \
              the operator runs /proactive resume with no hard STOP file present, or restarts chela"
         );
+    }
+
+    // --- BUX-4 chela#759 AGENT-PROGRESS-DISPLAY-ONLY ---
+
+    /// B-S3: one write of three `tool_call` lines and a `message` is folded whole (main
+    /// stopped at the first line): `(3, last name)`.
+    #[test]
+    fn progress_counts_every_tool_call_in_one_chunk() {
+        let dir = std::env::temp_dir().join(format!("chela-759-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let log = dir.join("events-a-b-20261211T000000-77.jsonl");
+        let lines = [
+            r#"{"type":"tool_call","name":"bash"}"#,
+            r#"{"type":"tool_call","name":"grep"}"#,
+            r#"{"type":"tool_call","name":"read_file"}"#,
+            r#"{"type":"message","text":"x"}"#,
+        ];
+        std::fs::write(&log, format!("{}\n", lines.join("\n"))).expect("log");
+        let mut progress = Progress::default();
+        assert_eq!(
+            progress.advance(&dir, 77),
+            Some((3, Some("read_file".to_string())))
+        );
+        assert_eq!(progress.advance(&dir, 77), None, "nothing new");
+        let mut more = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .expect("open");
+        std::io::Write::write_all(&mut more, b"{\"type\":\"heartbeat\"}\n").expect("w");
+        assert_eq!(
+            progress.advance(&dir, 77),
+            None,
+            "a heartbeat is not progress"
+        );
+        std::io::Write::write_all(&mut more, b"{\"type\":\"tool_result\"}\n").expect("w");
+        assert_eq!(
+            progress.advance(&dir, 77),
+            Some((3, Some("read_file".to_string())))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The hook's events, and each note it drained with the index of its `Note` event.
+    #[derive(Default)]
+    struct Rec {
+        events: Vec<ChildEvent>,
+        notes: Vec<(usize, String)>,
+    }
+
+    type Seen = Arc<Mutex<Rec>>;
+
+    fn recording(bg: &Background) -> Seen {
+        let seen: Seen = Arc::default();
+        let (s, inbox) = (Arc::clone(&seen), NoteInbox::default());
+        let queue = Arc::clone(&inbox);
+        bg.set_on_display(
+            Arc::new(move |e| {
+                let mut rec = s.lock().unwrap();
+                let at = rec.events.len();
+                if matches!(e, ChildEvent::Note) {
+                    let lines = std::mem::take(&mut *queue.lock().unwrap());
+                    rec.notes.extend(lines.into_iter().map(|l| (at, l)));
+                }
+                rec.events.push(e);
+            }),
+            inbox,
+        );
+        seen
+    }
+
+    fn dones(seen: &Seen) -> Vec<ChildDone> {
+        let rec = seen.lock().unwrap();
+        rec.events
+            .iter()
+            .filter_map(|e| match e {
+                ChildEvent::Done(d) => Some(d.clone()),
+                ChildEvent::Changed | ChildEvent::Note => None,
+            })
+            .collect()
+    }
+
+    /// B-S1: start two, progress one, end it: one entry left, one `Done` with the count.
+    #[test]
+    fn children_track_start_progress_end() {
+        let bg = Background::default();
+        let seen = recording(&bg);
+        bg.child_start("a", "rev", false);
+        bg.child_start("b", "sec", true);
+        bg.child_tools("a", 3, Some("grep".into()));
+        bg.child_tools("a", 3, None);
+        let kids = bg.children();
+        assert_eq!(kids.len(), 2);
+        assert_eq!(
+            (kids[0].tools, kids[0].last_tool.as_deref()),
+            (3, Some("grep"))
+        );
+        bg.child_end("a", "ok", Duration::from_secs(2), Some(0.5));
+        bg.child_end("a", "ok", Duration::from_secs(2), None);
+        bg.child_tools("gone", 9, None);
+        let kids = bg.children();
+        assert_eq!(kids.len(), 1);
+        assert!(kids[0].background && kids[0].label == "sec");
+        let done = dones(&seen);
+        assert_eq!(done.len(), 1, "one Done per end");
+        assert_eq!(
+            (done[0].tools, done[0].status, done[0].cost),
+            (3, "ok", Some(0.5))
+        );
+        let changed = seen
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| matches!(e, ChildEvent::Changed))
+            .count();
+        assert_eq!(changed, 3, "two starts and one real change");
+        // The tray, `/bg` and the wake state are untouched.
+        assert!(bg.snapshot().is_empty() && !bg.outstanding());
+    }
+
+    /// R4 S1: a run that panics after `child_start` (in a worker thread, as the
+    /// background and `dispatch_all` arms see it) leaves no live row: one `error` Done.
+    #[test]
+    fn a_child_panicking_after_start_leaves_no_live_row() {
+        let bg = Arc::new(Background::default());
+        let seen = recording(&bg);
+        let worker = Arc::clone(&bg);
+        let joined = std::thread::spawn(move || {
+            worker.child_start("pk", "rev", true);
+            let _live = LiveRow(&worker, "pk", Instant::now());
+            assert_eq!(worker.children().len(), 1);
+            panic!("child run broke after start");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert!(bg.children().is_empty(), "row unpinned");
+        let done = dones(&seen);
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].label.as_str(), done[0].status), ("rev", "error"));
+        // A normal end first: the guard then changes nothing.
+        bg.child_start("ok", "sec", false);
+        let live = LiveRow(&bg, "ok", Instant::now());
+        bg.child_end("ok", "ok", Duration::ZERO, None);
+        drop(live);
+        assert_eq!(dones(&seen).len(), 2);
+    }
+
+    /// B-S2: a panicking hook is caught: the child still ends, its result is unchanged, and
+    /// the hook is not called again.
+    #[test]
+    fn a_panicking_display_hook_changes_nothing() {
+        let f = Fixture::new("hookpanic", &writes("fine"));
+        let plain = f.ctx().run_blocking("c", CALL).expect("ok");
+        let ctx = f.ctx();
+        let calls = Arc::new(AtomicU64::new(0));
+        let c = Arc::clone(&calls);
+        let inbox = NoteInbox::default();
+        let hook: ChildHook = Arc::new(move |_| {
+            c.fetch_add(1, Ordering::SeqCst);
+            panic!("display broke");
+        });
+        ctx.background.set_on_display(hook, Arc::clone(&inbox));
+        let out = ctx.run_blocking("c", CALL).expect("ok");
+        let norm = |t: &str| {
+            regex::Regex::new(r"· log \S+|\d+\.\d+s")
+                .unwrap()
+                .replace_all(t, "")
+                .to_string()
+        };
+        assert_eq!(norm(&out), norm(&plain));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(ctx.background.display_failed() && ctx.background.children().is_empty());
+        assert_eq!(*inbox.lock().unwrap(), [DISPLAY_FAILED_NOTE]);
+    }
+
+    /// R2 I2 (b): the first hook panic queues ONE warning on the safe path and the rows
+    /// stop (no children shown while one is live); later notes are still queued for the
+    /// renderer, in order, never raw stderr (which would land under pinned rows).
+    #[test]
+    fn a_failed_display_hook_warns_once_then_shows_no_rows() {
+        let bg = Background::default();
+        let (calls, inbox) = (Arc::new(AtomicU64::new(0)), NoteInbox::default());
+        let c = Arc::clone(&calls);
+        let hook: ChildHook = Arc::new(move |_| {
+            c.fetch_add(1, Ordering::SeqCst);
+            panic!("display broke");
+        });
+        bg.set_on_display(hook, Arc::clone(&inbox));
+        bg.child_start("hp-a", "rev", true);
+        bg.child_start("hp-b", "sec", false);
+        bg.log("[agents] hp later one".into());
+        bg.child_tools("hp-a", 2, Some("grep".into()));
+        bg.log("[agents] hp later two".into());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "not called again");
+        assert!(bg.display_failed());
+        assert!(bg.children().is_empty(), "no rows once failed");
+        let want = [
+            DISPLAY_FAILED_NOTE,
+            "[agents] hp later one",
+            "[agents] hp later two",
+        ];
+        assert_eq!(*inbox.lock().unwrap(), want);
+        assert!(!test_logs().iter().any(|l| l.contains("hp later")));
+    }
+
+    /// R2 I2 (c): with a display, the credit-stop lines (logged after the state lock is
+    /// released) and the spawn-time lines are queued notes, not raw stderr.
+    #[test]
+    fn credit_stop_lines_take_the_note_path() {
+        let bg = Background::default();
+        let seen = recording(&bg);
+        let stop = || {
+            ToolError::child_credit_status_unknown()
+                .credit_stop()
+                .unwrap()
+        };
+        bg.finish("np-first".into(), Err(stop()));
+        bg.finish("np-second".into(), Err(stop()));
+        assert!(bg.take_credit_stop().is_some());
+        let rec = seen.lock().unwrap();
+        let lines: Vec<&str> = rec.notes.iter().map(|n| n.1.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "[agents] background agent np-first hit a credit stop",
+                "[agents] background agent np-second credit stop dropped: child_credit_status_unknown (one already pending)",
+                "[agents] credit stop from background agent np-first applied",
+            ]
+        );
+        assert!(!test_logs().iter().any(|l| l.contains("np-")));
+    }
+
+    /// R1/R2 I2: with a display hook, each run_child diagnostic is a queued `Note` (the
+    /// renderer's note path, above the rows), never raw stderr, while the child is still
+    /// live (before its `Done`); the floor note where main prints it (after the spawn).
+    #[test]
+    fn child_diagnostics_take_the_note_path() {
+        let notes_before_done = |seen: &Seen, needle: &str| {
+            let rec = seen.lock().unwrap();
+            let events = &rec.events;
+            let note = rec
+                .notes
+                .iter()
+                .find(|(_, l)| l.contains(needle))
+                .map(|n| n.0);
+            let done = events.iter().position(|e| matches!(e, ChildEvent::Done(_)));
+            assert!(note.is_some() && done.is_some(), "{events:?}");
+            (
+                note.unwrap(),
+                done.unwrap(),
+                events.iter().position(|e| matches!(e, ChildEvent::Changed)),
+            )
+        };
+        let raw = |needle: &str| test_logs().iter().any(|l| l.contains(needle));
+        // The timeout floor (a unique floor: TEST_LOG is process-global).
+        let f = Fixture::new("note-floor", &writes("fine"));
+        let mut ctx = f.ctx();
+        ctx.caller_timeout_floor = Duration::from_secs(97);
+        let seen = recording(&ctx.background);
+        let mut input: serde_json::Value = serde_json::from_str(CALL).unwrap();
+        input["timeout_secs"] = json!(3);
+        ctx.run_blocking("c", &input.to_string()).expect("ok");
+        let floor = "timeout_secs 3 raised to floor 97";
+        let (note, done, changed) = notes_before_done(&seen, floor);
+        assert!(
+            changed.expect("pinned") < note && note < done,
+            "after the spawn"
+        );
+        assert!(!raw(floor), "not raw stderr");
+        // Default-off parity: a failed spawn prints no floor note, as on main.
+        let mut ctx = f.ctx();
+        ctx.caller_timeout_floor = Duration::from_secs(96);
+        ctx.chela_bin = f.dir.join("does-not-exist");
+        let seen = recording(&ctx.background);
+        input["timeout_secs"] = json!(4);
+        let _ = ctx
+            .run_blocking("c", &input.to_string())
+            .expect_err("no binary");
+        assert!(seen.lock().unwrap().notes.is_empty());
+        let mut ctx = f.ctx();
+        ctx.caller_timeout_floor = Duration::from_secs(95);
+        ctx.chela_bin = f.dir.join("does-not-exist");
+        let _ = ctx
+            .run_blocking("c", &input.to_string())
+            .expect_err("no binary");
+        assert!(!raw("raised to floor 95"), "no hook: nothing raw either");
+        // An unreadable result.json.
+        let f = Fixture::new(
+            "note-unreadable",
+            r#"
+            while [ $# -gt 0 ]; do [ "$1" = --result ] && R="$2"; shift; done
+            mkdir "$R""#,
+        );
+        let ctx = f.ctx();
+        let seen = recording(&ctx.background);
+        let _ = ctx.run_blocking("c", CALL).expect_err("unreadable");
+        let dir = f.dir.display().to_string();
+        let (note, done, _) = notes_before_done(&seen, "unreadable: IsADirectory");
+        assert!(note < done);
+        assert!(!test_logs()
+            .iter()
+            .any(|l| l.contains(&dir) && l.contains("child result")));
+        // No readable exit reason (no result, no events log).
+        let f = Fixture::new("note-noreason", "exit 3");
+        let ctx = f.ctx();
+        let seen = recording(&ctx.background);
+        let error = ctx.run_blocking("c", CALL).expect_err("exit 3");
+        assert!(error.credit_stop().is_some(), "{error}");
+        let (note, done, _) = notes_before_done(&seen, "no readable exit reason");
+        assert!(note < done);
+        // Without a hook the same line is raw stderr, unchanged.
+        let f = Fixture::new("note-nohook", "exit 3");
+        let _ = f.ctx().run_blocking("c", CALL).expect_err("exit 3");
+        assert!(raw("no readable exit reason"));
+    }
+
+    /// R1: a child that logs its tool calls and exits between two scans still finishes with
+    /// its full count (one last scan before `child_end`).
+    #[test]
+    fn finish_line_counts_tools_logged_just_before_exit() {
+        let f = Fixture::new(
+            "final-scan",
+            &logging(&format!(
+                "sleep 0.05\nfor i in 1 2 3; do echo '{{\"type\":\"tool_call\",\"name\":\"grep\"}}' >> \"$L\"; done\n{}",
+                writes("done")
+            )),
+        );
+        let ctx = f.ctx();
+        let seen = recording(&ctx.background);
+        ctx.run_blocking("c", CALL).expect("ok");
+        let done = dones(&seen);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].tools, 3, "{done:?}");
+    }
+
+    /// Children that log `$N` tool calls (by their call id), then wait for `go`; `c` exits 1.
+    fn three_children() -> Fixture {
+        Fixture::new(
+            "three",
+            &logging(&format!(
+                "case \"$CHELA_PARENT_CALL_ID\" in a*) N=2;; b*) N=3;; *) N=4;; esac\n\
+                 i=0; while [ $i -lt $N ]; do echo '{{\"type\":\"tool_call\",\"name\":\"read_file\"}}' >> \"$L\"; i=$((i+1)); done\n\
+                 while [ ! -f \"$(dirname \"$0\")/go\" ]; do sleep 0.05; done\n{}\n\
+                 case \"$CHELA_PARENT_CALL_ID\" in c*) exit 1;; esac",
+                writes("done")
+            )),
+        )
+    }
+
+    fn wait_counts(bg: &Background, want: &[usize]) -> Vec<usize> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut counts: Vec<usize> = bg.children().iter().map(|c| c.tools).collect();
+            counts.sort_unstable();
+            if counts == want || Instant::now() >= deadline {
+                return counts;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn round(f: &Fixture, hook: bool) -> (Vec<String>, Option<Seen>) {
+        let _ = std::fs::remove_file(f.dir.join("go"));
+        let ctx = ctx_arc(f);
+        let seen = hook.then(|| recording(&ctx.background));
+        let go = f.dir.join("go");
+        let counts = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                let counts = wait_counts(&ctx.background, &[2, 3, 4]);
+                std::fs::write(&go, "").expect("go");
+                counts
+            });
+            let calls: Vec<_> = ["a", "b", "c"].iter().map(|id| call_for(id, "")).collect();
+            let results = ctx.dispatch_all(&calls);
+            (watcher.join().expect("watcher"), results)
+        });
+        assert_eq!(counts.0, [2, 3, 4], "all three were live mid-run");
+        let norm = regex::Regex::new(r"· log \S+|\d+(\.\d+)?s\b").unwrap();
+        let results = counts
+            .1
+            .iter()
+            .map(|r| match r {
+                Ok(t) => format!("ok {}", norm.replace_all(t, "")),
+                Err(e) => format!("err {}", norm.replace_all(&e.to_string(), "")),
+            })
+            .collect();
+        assert!(ctx.background.children().is_empty());
+        (results, seen)
+    }
+
+    /// T-A1 (#759 AC1) and T-A2 (AC2): three parallel foreground children are all live
+    /// mid-run, then exactly three `Done` with their counts and statuses; the results are
+    /// identical with the hook installed or not.
+    #[test]
+    fn parallel_children_are_live_and_results_unchanged() {
+        let f = three_children();
+        let (with_hook, seen) = round(&f, true);
+        let (without, _) = round(&f, false);
+        assert_eq!(with_hook, without);
+        let seen = seen.expect("hook");
+        let mut done: Vec<(usize, &str)> =
+            dones(&seen).iter().map(|d| (d.tools, d.status)).collect();
+        done.sort_unstable();
+        assert_eq!(done, [(2, "ok"), (3, "ok"), (4, "error")]);
+        assert!(seen.lock().unwrap().events.len() > 3, "the hook really ran");
+    }
+
+    /// T-A2: a background fan-out round of three gives one notice, with or without the hook.
+    #[test]
+    fn fan_out_round_wakes_once_with_the_hook() {
+        let f = Fixture::new("fanhook", &writes("item"));
+        let run = |hook: bool| {
+            let ctx = ctx_arc(&f);
+            let seen = hook.then(|| recording(&ctx.background));
+            let extra = r#","items":["x","y","z"],"run_in_background":true"#;
+            ctx.dispatch("fan", &call_for("fan", extra).2)
+                .expect("started");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while ctx.background.outstanding()
+                && !ctx.background.has_done()
+                && Instant::now() < deadline
+            {
+                ctx.background.wait(Duration::from_millis(200));
+            }
+            while ctx.background.children().len() + ctx.background.snapshot().len() > 0
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let notices = ctx.background.take();
+            let norm = regex::Regex::new(r"· log \S+|\d+(\.\d+)?s\b").unwrap();
+            let notices: Vec<String> = notices
+                .iter()
+                .map(|n| norm.replace_all(n, "").to_string())
+                .collect();
+            (notices, seen.map(|s| dones(&s).len()))
+        };
+        let (on, done) = run(true);
+        let (off, _) = run(false);
+        assert_eq!(on.len(), 1, "{on:?}");
+        assert_eq!(on, off);
+        assert_eq!(done, Some(3));
     }
 }

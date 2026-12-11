@@ -1,0 +1,16 @@
+► Ship #525  ·  executing  ·  1m  0/12
+  ○ PR  ✓ test  ○ lint  ○ CI
+  · ac1 criterion 1
+  · ac2 criterion 2
+  · ac3 criterion 3
+  · ac4 criterion 4
+  · ac5 criterion 5
+  · ac6 criterion 6
+  · ac7 criterion 7
+  · ac8 criterion 8
+  · ac9 criterion 9
+  · ac10 criterion 10
+  · ac11 criterion 11
+  · ac12 criterion 12
+  ⧗ code-reviewer · 42 tools · read_file · 6m
+  … +2 more agents

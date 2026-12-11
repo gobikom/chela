@@ -23,6 +23,9 @@ const MAX_OUTPUT_TOKENS_ENV: &str = "CHELA_MAX_OUTPUT_TOKENS";
 /// chela#290: operator-only SSRF carve-out for the `http_fetch` tool. When
 /// "1"/"true", `http_fetch` may reach private/loopback/link-local addresses.
 const ALLOW_PRIVATE_FETCH_ENV: &str = "CHELA_ALLOW_PRIVATE_FETCH";
+/// chela#567 / chela#759: the display-only milestone row and live agent rows (opt-in, default off).
+const MILESTONES_ENV: &str = "CHELA_MILESTONES";
+const AGENT_PROGRESS_ENV: &str = "CHELA_AGENT_PROGRESS";
 const VERIFY_BEFORE_DONE_ENV: &str = "CHELA_VERIFY_BEFORE_DONE";
 const VERIFY_COMMANDS_ENV: &str = "CHELA_VERIFY_COMMANDS";
 const TEST_AFTER_EDIT_ENV: &str = "CHELA_TEST_AFTER_EDIT";
@@ -268,6 +271,9 @@ pub struct ChelaConfig {
     /// private/loopback addresses. Never exposed as a tool argument — the model
     /// cannot vote itself past the SSRF policy. Defaults to `false`.
     allow_private_fetch: bool,
+    /// chela#567 / chela#759: opt-in display switches (`milestones`, `agent_progress`), off by default.
+    milestones: bool,
+    agent_progress: bool,
     hooks: serde_json::Value,
     verify: VerifyConfig,
     /// chela#286: budget cap (output tokens). `None` = no cap.
@@ -532,6 +538,8 @@ impl ChelaConfig {
             oauth: None,
             mcp_servers: HashMap::new(),
             allow_private_fetch: false,
+            milestones: false,
+            agent_progress: false,
             hooks: serde_json::Value::Null,
             verify: VerifyConfig::default(),
             budget_max_output_tokens: None,
@@ -705,6 +713,17 @@ impl ChelaConfig {
                 message: "expected a boolean".to_string(),
             })?;
         }
+        for (key, slot) in [
+            ("milestones", &mut self.milestones),
+            ("agent_progress", &mut self.agent_progress),
+        ] {
+            if let Some(value) = object.get(key) {
+                *slot = value.as_bool().ok_or_else(|| ConfigError::Field {
+                    key,
+                    message: "expected a boolean".to_string(),
+                })?;
+            }
+        }
         if let Some(hooks) = object.get("hooks") {
             self.hooks = hooks.clone();
         }
@@ -845,6 +864,23 @@ impl ChelaConfig {
                 }
             };
         }
+        for (key, slot) in [
+            (MILESTONES_ENV, &mut self.milestones),
+            (AGENT_PROGRESS_ENV, &mut self.agent_progress),
+        ] {
+            if let Some(raw) = non_empty_env(key) {
+                *slot = match raw.as_str() {
+                    "1" | "true" | "TRUE" | "True" => true,
+                    "0" | "false" | "FALSE" | "False" => false,
+                    other => {
+                        return Err(ConfigError::Field {
+                            key,
+                            message: format!("expected 1/true/0/false, got {other:?}"),
+                        })
+                    }
+                };
+            }
+        }
         if let Some(raw) = non_empty_env(VERIFY_BEFORE_DONE_ENV) {
             match raw.as_str() {
                 "1" | "true" | "TRUE" | "True" => self.verify.verify_before_done = true,
@@ -974,6 +1010,18 @@ impl ChelaConfig {
     #[must_use]
     pub fn allow_private_fetch(&self) -> bool {
         self.allow_private_fetch
+    }
+
+    /// chela#567: the milestone row on the interactive status block.
+    #[must_use]
+    pub fn milestones(&self) -> bool {
+        self.milestones
+    }
+
+    /// chela#759: live per-subagent rows and finish lines in the interactive pane.
+    #[must_use]
+    pub fn agent_progress(&self) -> bool {
+        self.agent_progress
     }
 
     #[must_use]
@@ -1543,11 +1591,11 @@ mod tests {
 
     use super::{
         default_home, event_log_config_if_enabled, event_log_path, ChelaConfig, ConfigError,
-        LoopConfig, ALLOW_PRIVATE_FETCH_ENV, BUDGET_MAX_OUTPUT_TOKENS_ENV, CHELA_HOME_ENV,
-        DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_VERIFY_ATTEMPTS,
-        DEFAULT_MODEL, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV, MAX_VERIFY_ATTEMPTS_ENV,
-        MEMORY_LEARN_ENV, MEMORY_RECALL_ENV, MODEL_ENV, RECALL_MAX_CHARS_ENV, TEST_AFTER_EDIT_ENV,
-        VERIFY_BEFORE_DONE_ENV, VERIFY_COMMANDS_ENV,
+        LoopConfig, AGENT_PROGRESS_ENV, ALLOW_PRIVATE_FETCH_ENV, BUDGET_MAX_OUTPUT_TOKENS_ENV,
+        CHELA_HOME_ENV, DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OUTPUT_TOKENS,
+        DEFAULT_MAX_VERIFY_ATTEMPTS, DEFAULT_MODEL, MAX_ITERATIONS_ENV, MAX_OUTPUT_TOKENS_ENV,
+        MAX_VERIFY_ATTEMPTS_ENV, MEMORY_LEARN_ENV, MEMORY_RECALL_ENV, MILESTONES_ENV, MODEL_ENV,
+        RECALL_MAX_CHARS_ENV, TEST_AFTER_EDIT_ENV, VERIFY_BEFORE_DONE_ENV, VERIFY_COMMANDS_ENV,
     };
     use serde_json::json;
     use std::path::{Path, PathBuf};
@@ -1590,6 +1638,8 @@ mod tests {
             "CHELA_SESSION_NAME",
             "CHELA_LOG_PROMPTS",
             ALLOW_PRIVATE_FETCH_ENV,
+            MILESTONES_ENV,
+            AGENT_PROGRESS_ENV,
             // Verify vars (chela#287).
             VERIFY_BEFORE_DONE_ENV,
             VERIFY_COMMANDS_ENV,
@@ -1679,6 +1729,60 @@ mod tests {
             config.apply_env().expect("env should apply");
             assert!(!config.allow_private_fetch());
         });
+    }
+
+    /// BUX-4 M-C / B-C: both display switches are opt-in (default off), read the config
+    /// file, and the env overrides the file with the same loud 1/true/0/false parse.
+    #[test]
+    fn display_switches_default_off_and_follow_file_then_env() {
+        let config = ChelaConfig::defaults_in(nowhere());
+        assert!(!config.milestones() && !config.agent_progress());
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        config
+            .apply_file(
+                &json!({"milestones": true, "agent_progress": true}),
+                Path::new("config.json"),
+            )
+            .expect("file");
+        assert!(config.milestones() && config.agent_progress());
+        assert!(ChelaConfig::defaults_in(nowhere())
+            .apply_file(&json!({"milestones": "no"}), Path::new("config.json"))
+            .is_err_and(|e| e.to_string().contains("milestones")));
+        for env in [MILESTONES_ENV, AGENT_PROGRESS_ENV] {
+            with_env(&[(env, Some("0"))], || {
+                let mut config = ChelaConfig::defaults_in(nowhere());
+                config
+                    .apply_file(
+                        &json!({"milestones": true, "agent_progress": true}),
+                        Path::new("config.json"),
+                    )
+                    .expect("file");
+                config.apply_env().expect("env");
+                assert!(
+                    !(config.milestones() && config.agent_progress()),
+                    "env wins: {env}"
+                );
+            });
+            with_env(&[(env, Some("true"))], || {
+                let mut config = ChelaConfig::defaults_in(nowhere());
+                config
+                    .apply_file(
+                        &json!({"milestones": false, "agent_progress": false}),
+                        Path::new("config.json"),
+                    )
+                    .expect("file");
+                config.apply_env().expect("env");
+                assert!(
+                    config.milestones() || config.agent_progress(),
+                    "env wins: {env}"
+                );
+            });
+            with_env(&[(env, Some("maybe"))], || {
+                let mut config = ChelaConfig::defaults_in(nowhere());
+                let error = config.apply_env().expect_err("refused");
+                assert!(matches!(error, ConfigError::Field { key, .. } if key == env));
+            });
+        }
     }
 
     #[test]

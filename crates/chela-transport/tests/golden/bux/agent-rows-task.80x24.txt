@@ -1,0 +1,8 @@
+► Ship #525  ·  executing  ·  1m  0/2
+  ✓ PR  ○ test  ○ lint  ○ CI
+  · ac1 criterion 1
+  · ac2 criterion 2
+  ⧗ code-reviewer · 42 tools · read_file · 6m
+  ⧗ rev-a (bg) · 2 tools · bash · 1m
+⧗ 1 agent (rev-a 1m) · /bg
+↵ type to queue · /steer <text> · STOP cancels

@@ -231,6 +231,322 @@ pub struct BashCommandOutput {
     pub output_truncated: Option<bool>,
 }
 
+/// chela#567 MILESTONE-PROVENANCE: the milestone a bash call proved, from its typed
+/// command, typed exit and fixed evidence lines in the complete output; else `None`.
+/// The command must be one program (after `cd <relative-path> &&` prefixes and one
+/// trailing ` 2>&1`), so the exit code is that program's own. Any shell metacharacter or
+/// quote anywhere rejects it (R1: when in doubt, no tick). R2: so does anything that runs
+/// another program or checks another tree or repo: a leading `NAME=value` assignment, a
+/// `cd` that can leave the workspace, `--manifest-path`, `--config`, `-Z…`,
+/// `gh -R`/`--repo`, and lint levels lowered after `--`. R3: the `cd` target resolved against `cwd` (the bash call's
+/// working directory, the workspace root) must stay inside it (no symlink out; no
+/// `cwd` or an unresolvable target is no tick); `--print` anywhere, and after `--` any
+/// clippy arg that is not a lint level and a lint name, are no tick.
+pub(crate) fn milestone(
+    command: &str,
+    cwd: Option<&std::path::Path>,
+    status: chela_context::ResultStatus,
+    out: &BashCommandOutput,
+) -> Option<chela_context::Milestone> {
+    use chela_context::{Milestone, ResultStatus};
+    if !matches!(status, ResultStatus::Clean | ResultStatus::Exit(0)) || out.interrupted {
+        return None;
+    }
+    let plain = |w: &str| {
+        !w.is_empty()
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_./~+-@,:%".contains(c))
+    };
+    let mut rest = command.trim();
+    // R2: relative, no `..`, not `-` or `~` (OLDPWD, home): it stays under the workspace.
+    let inside = |p: &str| {
+        plain(p) && !p.starts_with(['/', '~', '-']) && !p.split('/').any(|part| part == "..")
+    };
+    let mut target = cwd.map(std::path::Path::to_path_buf);
+    let mut moved = false;
+    while let Some((arg, tail)) = rest.strip_prefix("cd ").and_then(|t| t.split_once("&&")) {
+        // R1: the cd target is one plain path; anything else is not a prefix we strip.
+        if !inside(arg.trim()) {
+            return None;
+        }
+        target = target.map(|t| t.join(arg.trim()));
+        moved = true;
+        rest = tail.trim_start();
+    }
+    // R3: resolved (symlinks followed) the target is still under the root.
+    if moved {
+        let root = cwd?.canonicalize().ok()?;
+        if !target?.canonicalize().ok()?.starts_with(&root) {
+            return None;
+        }
+    }
+    let rest = rest.strip_suffix(" 2>&1").unwrap_or(rest);
+    let bad = [
+        "|", ";", "&", "\n", "\r", "`", "$", ">", "<", "\"", "'", "\\", "(", ")", "{", "}", "*",
+        "?", "!", "#",
+    ];
+    if bad.iter().any(|b| rest.contains(b)) {
+        return None;
+    }
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    // R2: `PATH=…`, `CARGO=…`, `GH_REPO=…`, `RUSTFLAGS=…`: the program or its target is
+    // not the typed one, so any leading assignment is no tick.
+    if words.first().is_some_and(|w| w.contains('=')) {
+        return None;
+    }
+    // A flag, or its `--flag=value` form.
+    let has = |flags: &[&str]| {
+        words.iter().any(|w| {
+            flags
+                .iter()
+                .any(|f| w == f || w.strip_prefix(f).is_some_and(|t| t.starts_with('=')))
+        })
+    };
+    let stdout: Vec<String> = out.stdout.lines().map(evidence_line).collect();
+    let stderr: Vec<String> = out.stderr.lines().map(evidence_line).collect();
+    let both = || stdout.iter().chain(stderr.iter()).map(String::as_str);
+    let pr_url = |l: &String| {
+        l.strip_prefix("https://github.com/").is_some_and(|p| {
+            let parts: Vec<&str> = p.split('/').collect();
+            matches!(parts[..], [o, r, "pull", n] if !o.is_empty() && !r.is_empty()
+                && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    const INFO: &[&str] = &["--help", "-h", "--version", "-V"];
+    // R2: another repo's checks, another tree's tests or lint. R3: `--print` is a query.
+    // #1360: `--config` and `-Z…` can cap lints or change what cargo builds.
+    if has(&["--repo", "--manifest-path", "--print", "--config"])
+        || words
+            .iter()
+            .any(|w| w.starts_with("-R") || w.starts_with("-Z"))
+    {
+        return None;
+    }
+    // R2/R3: after `--` only `-D`/`-W`/`-F` (or `--deny`/`--warn`/`--forbid`) and a lint
+    // name; anything else (`-A`, `--allow`, `--print=cfg`, …) is no tick. No capped lints.
+    let lint_args = lint_levels_only(words.iter().skip_while(|w| **w != "--").skip(1).copied())
+        && !has(&["--cap-lints"]);
+    match words[..] {
+        ["gh", "pr", "create", ..] if !has(INFO) && !has(&["--dry-run", "--web", "-w"]) => {
+            stdout.iter().any(pr_url).then_some(Milestone::Pr)
+        }
+        // R6 I1: gh exits 0 for cancelled (printed `fail`) and skipped checks, so exit 0
+        // is not "all passed": tick only on gh's own table, every row passed or skipped
+        // and at least one passed.
+        ["gh", "pr", "checks", ..]
+            if !has(INFO)
+                && !has(&[
+                    "--web",
+                    "-w",
+                    "--json",
+                    "--jq",
+                    "-q",
+                    "--template",
+                    "-t",
+                    "--required",
+                ]) =>
+        {
+            checks_passed(&out.stdout).then_some(Milestone::Ci)
+        }
+        ["cargo", "test", ..] if !has(INFO) && !has(&["--no-run", "--list"]) => {
+            // R1: cargo's own summary line, with at least one test passed.
+            (stdout
+                .iter()
+                .any(|l| passed_count(l).is_some_and(|n| n > 0))
+                && !both().any(|l| l.starts_with("test result: FAILED")))
+            .then_some(Milestone::Tests)
+        }
+        // R1 I3: a lint run with positive evidence (`Finished`) and no diagnostic. JSON
+        // and short message formats, colour, info flags and `--explain` are unknown.
+        ["cargo", "clippy", ..]
+            if !has(INFO)
+                && lint_args
+                && !has(&["--message-format", "--color", "--explain", "-q", "--quiet"]) =>
+        {
+            let diagnostic = |l: &str| {
+                let l = strip_location(l);
+                l.starts_with("warning") || l.starts_with("error") || l.starts_with('{')
+            };
+            (both().any(finished_line) && !both().any(diagnostic)).then_some(Milestone::Lint)
+        }
+        _ => None,
+    }
+}
+
+/// A trimmed output line with ANSI escapes removed (coloured cargo output). R2: CSI, and
+/// OSC/DCS/PM/APC strings up to BEL or ST (7- and 8-bit forms), so an escape cannot hide
+/// a `warning:`; any other control character is dropped.
+fn evidence_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        let intro = match c {
+            '\x1b' => chars.next(),
+            '\u{9b}' => Some('['),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => Some(']'),
+            c if c.is_control() => continue,
+            c => {
+                out.push(c);
+                continue;
+            }
+        };
+        match intro {
+            Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                while let Some(c) = chars.next() {
+                    if c == '\x07'
+                        || c == '\u{9c}'
+                        || c == '\x1b' && chars.next_if_eq(&'\\').is_some()
+                    {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+/// R6 I1: `gh pr checks` non-TTY output (a pipe): every non-empty line is a table row
+/// `name⇥state⇥elapsed⇥link[⇥…]` with state `pass` or `skipping`, at least one `pass`.
+/// `fail` (which includes cancelled), `pending`, any other state or line, or no row at
+/// all is no evidence.
+fn checks_passed(stdout: &str) -> bool {
+    let mut passed = false;
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        // R7 S1: gh's row shape only (4 or 5 fields, elapsed `0` or a duration, link
+        // empty or https), so a tab inside a check name cannot pose as the state field.
+        let elapsed_ok =
+            |e: &str| !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit() || b"hms".contains(&b));
+        if !(4..=5).contains(&fields.len())
+            || fields[0].trim().is_empty()
+            || line.contains(['\r', '\x1b'])
+            || !elapsed_ok(fields[2])
+            || !(fields[3].is_empty() || fields[3].starts_with("https://"))
+        {
+            return false;
+        }
+        match fields[1] {
+            "pass" => passed = true,
+            "skipping" => {}
+            _ => return false,
+        }
+    }
+    passed
+}
+
+/// `src/a.rs:1:2: warning: x` → `warning: x` (cargo's short message format).
+fn strip_location(line: &str) -> &str {
+    let mut from = 0;
+    while let Some(i) = line[from..].find(": ") {
+        let head = &line[..from + i];
+        let mut parts = head.rsplitn(3, ':');
+        let (col, row) = (parts.next(), parts.next());
+        let digits = |s: Option<&str>| {
+            s.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        };
+        if digits(col) && digits(row) && parts.next().is_some_and(|p| !p.is_empty()) {
+            return &line[from + i + 2..];
+        }
+        from += i + 2;
+    }
+    line
+}
+
+/// `test result: ok. N passed; 0 failed; K ignored; J measured; L filtered out; finished
+/// in Xs` → `N` (QA r2: cargo's whole summary line in its order, nothing trailing; a
+/// failure count other than 0 is no success).
+fn passed_count(line: &str) -> Option<u64> {
+    let rest = line.strip_prefix("test result: ok. ")?;
+    let mut fields = rest.split("; ");
+    let mut count = |suffix: &str| -> Option<u64> {
+        let n = fields.next()?.strip_suffix(suffix)?;
+        digits(n).then(|| n.parse().ok()).flatten()
+    };
+    let passed = count(" passed")?;
+    let counts = [" failed", " ignored", " measured", " filtered out"].map(&mut count);
+    let finished = fields.next()?.strip_prefix("finished in ")?;
+    (counts[0] == Some(0)
+        && counts.iter().all(Option::is_some)
+        && seconds(finished)
+        && fields.next().is_none())
+    .then_some(passed)
+}
+
+/// QA r2: cargo's completion record, exactly: ``Finished `<profile>` profile [<opts>]
+/// target(s) in <dur>``; any other `Finished …` line is no evidence.
+fn finished_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("Finished `") else {
+        return false;
+    };
+    let Some((profile, rest)) = rest.split_once("` profile [") else {
+        return false;
+    };
+    let Some((opts, dur)) = rest.split_once("] target(s) in ") else {
+        return false;
+    };
+    let word = |s: &str| !s.is_empty() && !s.contains(['`', '[', ']']);
+    // R3: cargo's own option words only, ` + ` joined, each at most once.
+    let mut seen = Vec::new();
+    // #1360: `optimized` and `unoptimized` exclude each other.
+    let opts_ok = opts.split(" + ").all(|o| {
+        let rival = match o {
+            "optimized" => "unoptimized",
+            "unoptimized" => "optimized",
+            _ => o,
+        };
+        let known = ["optimized", "unoptimized", "debuginfo"].contains(&o)
+            && !seen.contains(&o)
+            && !seen.contains(&rival);
+        seen.push(o);
+        known
+    });
+    word(profile) && !profile.contains(' ') && opts_ok && seconds(dur)
+}
+
+/// R3: the args after clippy's `--`: only lint levels raised or kept (`-D x`, `-Dx`,
+/// `--deny x`, `--deny=x`, likewise `-W`/`--warn` and `-F`/`--forbid`) with a lint name.
+fn lint_levels_only<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    let lint = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_:-".contains(c))
+    };
+    while let Some(arg) = args.next() {
+        let ok = match arg {
+            "-D" | "-W" | "-F" | "--deny" | "--warn" | "--forbid" => args.next().is_some_and(lint),
+            a => ["-D", "-W", "-F", "--deny=", "--warn=", "--forbid="]
+                .iter()
+                .any(|f| a.strip_prefix(f).is_some_and(lint)),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A cargo duration: `0.10s`, `12s` or `1m 05s`.
+fn seconds(s: &str) -> bool {
+    let s = match s.split_once("m ") {
+        Some((m, rest)) if digits(m) => rest,
+        Some(_) => return false,
+        None => s,
+    };
+    s.strip_suffix('s')
+        .is_some_and(|n| match n.split_once('.') {
+            Some((a, b)) => digits(a) && digits(b),
+            None => digits(n),
+        })
+}
+
 use chela_kernel::config::SandboxGh;
 
 /// Candidate host GitHub CLI stores, in deterministic diagnostic order.

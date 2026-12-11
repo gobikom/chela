@@ -888,3 +888,139 @@ fn a_background_agent_still_running_at_done_does_not_outlive_the_parent() {
     assert!(status.success(), "the parent ended through done: {status}");
     assert!(!survived, "the background subagent outlived its parent");
 }
+
+/// BUX-4: a recording mock. The parent asks for one `agent` call, then ends with text;
+/// the child reports at once. Every parent request body is kept, in order.
+fn recording_mock(parent_bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let bodies = parent_bodies.clone();
+            std::thread::spawn(move || {
+                let Some(body) = read_request(&mut stream) else {
+                    return;
+                };
+                let parent = body.contains(r#""name":"agent""#);
+                let results = body.matches(r#""type":"tool_result""#).count();
+                if parent {
+                    bodies.lock().unwrap().push(body);
+                }
+                let input = json!({"subagent_type": "rev", "description": "d", "prompt": "p"});
+                let reply = match (parent, results) {
+                    (true, 0) => tool_call_sse("agent", &input),
+                    (true, _) => text_sse("parent done"),
+                    (false, _) => text_sse("child report END"),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
+                );
+            });
+        }
+    });
+    url
+}
+
+/// One text-mode run of the real binary with `args` and `progress` as
+/// `CHELA_AGENT_PROGRESS` (`None` = unset): its stdout and the parent's request bodies,
+/// with the sandbox root, pids and `toolu_*`/temp names normalised.
+fn text_run(tag: &str, args: &[&str], progress: Option<&str>) -> (String, Vec<String>) {
+    let root = std::env::temp_dir().join(format!("chela-759-e2e-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for dir in ["home", "chela-home", "tmp", "work/.claude/agents"] {
+        std::fs::create_dir_all(root.join(dir)).expect("sandbox");
+    }
+    std::fs::write(
+        root.join("work/.claude/agents/rev.md"),
+        "---\nname: rev\ndescription: reviews code\ntools: Read\nmodel: sonnet\n---\nYou are a reviewer.",
+    )
+    .expect("definition");
+    let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let url = recording_mock(bodies.clone());
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+    cmd.args(args)
+        .args(["--output-format", "text", "--policy", "allow-all"])
+        .current_dir(root.join("work"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root.join("home"))
+        .env("CHELA_HOME", root.join("chela-home"))
+        .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("CHELA_AGENT_ID", "parent")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(value) = progress {
+        cmd.env("CHELA_AGENT_PROGRESS", value);
+    }
+    let mut child = cmd.spawn().expect("spawn chela");
+    let mut stdin = child.stdin.take().expect("stdin");
+    // A piped stdin: a line, then EOF once the turn has had time (interactive mode only).
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(b"go\n");
+        std::thread::sleep(Duration::from_secs(4));
+    });
+    let deadline = Instant::now() + LIMIT;
+    while child.try_wait().expect("wait").is_none() {
+        assert!(Instant::now() < deadline, "parent did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().expect("output");
+    let norm = |text: &str| {
+        let text = text.replace(&root.display().to_string(), "<ROOT>");
+        // What a terminal keeps of each line: the text after its last `\r` (spinner frames
+        // are timing, not content).
+        let text: Vec<&str> = text
+            .split('\n')
+            .map(|l| l.rsplit('\r').next().unwrap_or(""))
+            .collect();
+        let text = text.join("\n");
+        // Every run of digits (pids, ids, times, costs) is one `#`.
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            if !ch.is_ascii_digit() {
+                out.push(ch);
+            } else if !out.ends_with('#') {
+                out.push('#');
+            }
+        }
+        out
+    };
+    let stdout = norm(&String::from_utf8_lossy(&output.stdout));
+    let bodies: Vec<String> = bodies.lock().unwrap().iter().map(|b| norm(b)).collect();
+    cleanup(&root);
+    (stdout, bodies)
+}
+
+/// T-A3 (#759 AC3): `-p` stdout is byte-identical with the display on, off, or unset.
+#[test]
+fn agent_progress_leaves_print_mode_stdout_unchanged() {
+    let args = ["-p", "go"];
+    let (default, bodies) = text_run("p-default", &args, None);
+    assert!(default.contains("parent done"), "{default}");
+    assert_eq!(bodies.len(), 2, "the parent asked twice");
+    for value in ["1", "0"] {
+        let (stdout, other) = text_run(&format!("p-{value}"), &args, Some(value));
+        assert_eq!(stdout, default, "CHELA_AGENT_PROGRESS={value}");
+        assert_eq!(other, bodies, "CHELA_AGENT_PROGRESS={value}");
+    }
+}
+
+/// T-A4: an interactive text session on a piped stdin (no TTY): the hook is installed
+/// when on, and still the stdout and every parent request body are the same as off.
+#[test]
+fn agent_progress_changes_nothing_the_model_sees_in_an_interactive_session() {
+    let args = ["--interactive"];
+    let (on, on_bodies) = text_run("i-on", &args, Some("1"));
+    let (off, off_bodies) = text_run("i-off", &args, Some("0"));
+    assert!(on.contains("parent done"), "{on}");
+    assert!(!on_bodies.is_empty());
+    assert_eq!(on, off);
+    assert_eq!(on_bodies, off_bodies);
+}

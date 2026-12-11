@@ -1,0 +1,11 @@
+► Ship #525  ·  executing  ·  1m  0/4
+  · ac1 criterion 1
+  · ac2 criterion 2
+  · ac3 criterion 3
+  · ac4 criterion 4
+
+► Ship #525  ·  executing  ·  1m  0/4
+  · ac1 criterion 1
+  · ac2 criterion 2
+  · ac3 criterion 3
+  · ac4 criterion 4

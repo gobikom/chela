@@ -9459,6 +9459,7 @@ mod tests {
                         lines: vec![tool_name.into()],
                         more: 0,
                     },
+                    milestone: None,
                 });
                 Ok("ok".into())
             }

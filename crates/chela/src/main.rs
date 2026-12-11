@@ -3494,7 +3494,12 @@ impl TurnObserver for TextObserver {
             String::new()
         };
         let display = self.displays.remove(id);
-        lock_renderer(&self.renderer).render_tool_result_display(
+        let mut renderer = lock_renderer(&self.renderer);
+        // chela#567: a milestone the executor proved from this call's typed result.
+        if let Some(m) = display.as_ref().and_then(|d| d.milestone) {
+            renderer.note_milestone(m);
+        }
+        renderer.render_tool_result_display(
             id,
             output,
             &shown,
@@ -7293,6 +7298,45 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // keep in step with `should_compact` (chela-context/src/usage.rs:751, above 80.0).
         const AUTO_COMPACT_PCT: u8 = 80;
         lock_renderer(renderer).set_compact_threshold(AUTO_COMPACT_PCT);
+        // chela#567: the milestone row (config `milestones`, `CHELA_MILESTONES`).
+        lock_renderer(renderer).set_milestones(config.milestones());
+        // chela#759 AGENT-PROGRESS-DISPLAY-ONLY: live child rows and finish lines; the
+        // hook only touches the renderer (nothing the model sees). R2 I2: child notes are
+        // queued and written above the rows (a busy renderer keeps them queued); raw
+        // stderr only once the renderer is gone, when nothing can be pinned.
+        if let Some(bg) = background.as_ref().filter(|_| config.agent_progress()) {
+            let (kids, secrets) = (Arc::clone(bg), secret_redactor.clone());
+            lock_renderer(renderer).set_agent_handle(Arc::new(move || {
+                let now = std::time::Instant::now();
+                let views = kids.children().into_iter();
+                views.map(|c| agent_view(c, now, &secrets)).collect()
+            }));
+            let (weak, secrets) = (Arc::downgrade(renderer), secret_redactor.clone());
+            let inbox = lock_renderer(renderer).agent_done_inbox();
+            let notes = lock_renderer(renderer).agent_note_inbox();
+            let queue = Arc::clone(&notes);
+            bg.set_on_display(
+                Arc::new(move |event| {
+                    use chela_tools::subagent::ChildEvent;
+                    match event {
+                        ChildEvent::Done(done) => {
+                            let mut queued = inbox.lock().unwrap_or_else(|e| e.into_inner());
+                            queued.push(agent_done_view(done, &secrets));
+                        }
+                        ChildEvent::Note => {
+                            let renderer = weak.upgrade();
+                            chela_transport::text::deliver_notes(renderer.as_deref(), &queue);
+                            return;
+                        }
+                        ChildEvent::Changed => {}
+                    }
+                    if let Some(renderer) = weak.upgrade() {
+                        chela_transport::text::refresh_shared(&renderer);
+                    }
+                }),
+                notes,
+            );
+        }
     }
     if let Some(ref renderer) = text_renderer {
         let mut r = lock_renderer(renderer);
@@ -7846,7 +7890,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 drop(turn_guard);
                 refresh_status_block(&text_renderer);
                 match report {
-                    Ok(report) => report_manual_compact(&report),
+                    Ok(report) => report_manual_compact(&report, &text_renderer),
                     Err(error) => {
                         report_interactive_billing_error(
                             &emitter,
@@ -8652,8 +8696,17 @@ fn select_retry_task(
 /// stream-json `compact` event already carries the numbers; this is the
 /// operator's terminal line, and in text mode the only surface. B3, B6 and
 /// B10's exact phrasings live here.
-fn report_manual_compact(report: &chela_kernel::conversation::ManualCompactReport) {
+fn report_manual_compact(
+    report: &chela_kernel::conversation::ManualCompactReport,
+    text_renderer: &Option<Arc<Mutex<TextRenderer>>>,
+) {
     use chela_kernel::compact::CompactionOutcome;
+    // chela#759 r4 I1: through the renderer, above any pinned block (raw stderr would
+    // land under it and the next re-pin would erase a line); raw with no renderer.
+    let say = |line: &str| match text_renderer {
+        Some(renderer) => lock_renderer(renderer).write_note(line),
+        None => eprintln!("{line}"),
+    };
     // chela#844 W3-3: a PreCompact hook already printed its own reason
     // (`[chela] PreCompact blocked: {reason}`) at the point of decision —
     // and, chela#936, the `compact_blocked` notice put it in the text pane
@@ -8668,7 +8721,7 @@ fn report_manual_compact(report: &chela_kernel::conversation::ManualCompactRepor
         return;
     }
     if report.interrupted {
-        eprintln!("[chela] /compact: interrupted — history untouched, back at the prompt");
+        say("[chela] /compact: interrupted — history untouched, back at the prompt");
         return;
     }
     match report.outcome {
@@ -8681,26 +8734,26 @@ fn report_manual_compact(report: &chela_kernel::conversation::ManualCompactRepor
             // session that was rewritten. `rewrote_session` is the arm; the
             // true no-op (B3) keeps the old line.
             if report.rewrote_session {
-                eprintln!(
+                say(&format!(
                     "[chela] /compact: nothing summarisable — compacted {} -> {} est. \
                      tokens by fallback",
                     report.tokens_before, report.tokens_after
-                );
+                ));
             } else {
-                eprintln!("[chela] /compact: nothing to compact yet");
+                say("[chela] /compact: nothing to compact yet");
             }
         }
         _ => {
-            eprintln!(
+            say(&format!(
                 "[chela] /compact: {} — {} -> {} est. tokens",
                 report.outcome.label(),
                 report.tokens_before,
                 report.tokens_after
-            );
+            ));
         }
     }
     if report.exhausted {
-        eprintln!("[chela] /compact: still over target after compaction");
+        say("[chela] /compact: still over target after compaction");
     }
 }
 
@@ -9976,6 +10029,40 @@ fn bg_view(
         idle: (e.last_activity != e.started).then(|| since(e.last_activity)),
         id: chela_tools::monitor::display_label(&e.id, Some(secrets)),
         label: chela_tools::monitor::display_label(&e.label, Some(secrets)),
+    }
+}
+
+/// chela#759: a running child as its live row shows it. The label and the last tool name
+/// are model-controlled, so both take `bg_view`'s path (`display_label` with the session's
+/// known secrets); the renderer cuts them after that, never before.
+fn agent_view(
+    c: chela_tools::subagent::ChildProgress,
+    now: std::time::Instant,
+    secrets: &chela_context::redactor::SecretRedactor,
+) -> chela_transport::text::AgentView {
+    chela_transport::text::AgentView {
+        label: chela_tools::monitor::display_label(&c.label, Some(secrets)),
+        background: c.background,
+        tools: c.tools,
+        last_tool: c
+            .last_tool
+            .map(|t| chela_tools::monitor::display_label(&t, Some(secrets))),
+        age: now.saturating_duration_since(c.started),
+    }
+}
+
+/// chela#759: a finished child's line data: the label by the same path, fixed status words.
+fn agent_done_view(
+    d: chela_tools::subagent::ChildDone,
+    secrets: &chela_context::redactor::SecretRedactor,
+) -> chela_transport::text::AgentDoneView {
+    chela_transport::text::AgentDoneView {
+        label: chela_tools::monitor::display_label(&d.label, Some(secrets)),
+        background: d.background,
+        tools: d.tools,
+        took: d.took,
+        cost: d.cost,
+        status: d.status,
     }
 }
 
@@ -12940,6 +13027,126 @@ mod tests {
         assert_eq!(view.label, "[REDACTED:BUX_SECRET]");
     }
 
+    /// BUX-4 M-G: a milestone on a call's display ticks the row when its result arrives.
+    #[test]
+    fn text_observer_notes_a_milestone() {
+        use chela_kernel::TurnObserver;
+        let (renderer, mut obs) = bux3_text_observer(80);
+        {
+            let mut r = renderer.lock().unwrap();
+            r.pin_tty_for_tests();
+            r.set_milestones(true);
+            r.render_task_status(chela_transport::text::TaskStatus {
+                label: "Ship".into(),
+                phase: "executing".into(),
+                phase_step: None,
+                phase_total: None,
+                acs: vec![(
+                    "ac1".into(),
+                    "tests".into(),
+                    chela_transport::text::AcMark::Pending,
+                )],
+            });
+        }
+        obs.on_tool_call("t1", "bash", r#"{"command":"cargo test"}"#);
+        let display = chela_context::ToolDisplay {
+            status: chela_context::ResultStatus::Clean,
+            preview: chela_context::Preview::Unavailable,
+            milestone: Some(chela_context::Milestone::Tests),
+        };
+        obs.on_tool_display("t1", &display);
+        obs.on_tool_result("t1", "{}", false);
+        let block = renderer.lock().unwrap().pin_tty_for_tests().to_vec();
+        assert_eq!(block[1], "  ○ PR  ✓ test  ○ lint  ○ CI", "{block:?}");
+    }
+
+    /// BUX-4 canaries: a child label and a last tool name holding a secret.
+    fn bux4_child(label: &str, last: &str) -> chela_tools::subagent::ChildProgress {
+        chela_tools::subagent::ChildProgress {
+            label: label.into(),
+            background: true,
+            tools: 3,
+            last_tool: Some(last.into()),
+            started: std::time::Instant::now(),
+        }
+    }
+
+    const BUX4_TOKEN: &str = "g\u{FE0F}hp_abcdefghijklmnopqrstuvwxyz0123456789";
+
+    /// §5.4: `agent_view` takes exactly `bg_view`'s label path, so it masks what main masks.
+    #[test]
+    fn agent_view_matches_bg_view_redaction() {
+        let redactor = bux3_redactor();
+        let now = std::time::Instant::now();
+        let canaries = [
+            "sekritvalue123456",
+            "sek\u{FE0F}ritvalue123456",
+            "sek\u{200B}ritvalue123456",
+            "sek\u{200D}ritvalue123456",
+            BUX4_TOKEN,
+            "sektab\tvalue777",
+            "seknl\nvalue888",
+            "sektab\\tvalue777",
+            "x \"sekritvalue123456\" y",
+        ];
+        for text in canaries {
+            let entry = chela_tools::subagent::BgEntry {
+                id: "c".into(),
+                kind: chela_tools::subagent::BgKind::Agent,
+                label: text.into(),
+                started: now,
+                last_activity: now,
+            };
+            let bg = super::bg_view(entry, now, &redactor).label;
+            let view = super::agent_view(bux4_child(text, text), now, &redactor);
+            assert_eq!(view.label, bg, "{text:?}");
+            assert_eq!(view.last_tool.as_deref(), Some(bg.as_str()), "{text:?}");
+        }
+        let view = super::agent_view(bux4_child("sekritvalue123456", BUX4_TOKEN), now, &redactor);
+        assert_eq!(view.label, "[REDACTED:BUX_SECRET]");
+        assert_eq!(view.last_tool.as_deref(), Some("[REDACTED:github-token]"));
+    }
+
+    /// G4-C1: live rows and finish lines of a child named by a secret whose last tool names
+    /// are split or shaped secrets: markers whole, no canary fragment.
+    #[test]
+    fn g4_c1_agent_view_secret() {
+        let redactor = bux3_redactor();
+        let now = std::time::Instant::now();
+        for (w, h) in [(80, 24), (120, 40)] {
+            let lasts = ["sek\u{200D}ritvalue123456", BUX4_TOKEN, "sektab\tvalue777"];
+            let views: Vec<_> = lasts
+                .iter()
+                .map(|last| {
+                    super::agent_view(bux4_child("sekritvalue123456", last), now, &redactor)
+                })
+                .collect();
+            let mut rows = chela_transport::text::agent_rows(&views, w, 4);
+            for status in ["ok", "error"] {
+                let done = chela_tools::subagent::ChildDone {
+                    label: "sekritvalue123456".into(),
+                    background: true,
+                    tools: 3,
+                    took: std::time::Duration::from_secs(42),
+                    cost: Some(0.5),
+                    status,
+                };
+                let view = super::agent_done_view(done, &redactor);
+                rows.extend(chela_transport::text::agent_done_line(&view, w));
+            }
+            let text = rows.join("\n");
+            for marker in [
+                "[REDACTED:BUX_SECRET]",
+                "[REDACTED:github-token]",
+                "[REDACTED:BUX_TAB]",
+            ] {
+                assert!(text.contains(marker), "{marker}: {text}");
+            }
+            bux3_no_canary(&text);
+            bux_golden::assert_golden(&format!("agent-view-secret.{w}x{h}.txt"), &text);
+        }
+    }
+
     /// BUX-2 r1 (C2): an agent id is the provider's `call_id`; a registered secret or a
     /// token-shaped value used as one never reaches the tray or `/bg`.
     #[test]
@@ -13143,6 +13350,7 @@ mod tests {
                 let display = chela_context::ToolDisplay {
                     status: chela_context::ResultStatus::Clean,
                     preview: redactor.preview(source),
+                    milestone: None,
                 };
                 obs.on_tool_display(&id, &display);
                 // Re-stamped right before the result, so the row reads 0.1s (as G-T3).
@@ -13189,6 +13397,7 @@ mod tests {
                 lines: vec!["orphan".into()],
                 more: 0,
             },
+            milestone: None,
         };
         obs.on_tool_display("x1", &display);
         obs.on_turn_start(2);

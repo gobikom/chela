@@ -1866,7 +1866,13 @@ impl ChelaToolExecutor {
     /// chela#1142: what the text renderer may show of `tool`'s COMPLETE output `source`,
     /// by the tool this executor dispatched (typed provenance, never the output's shape).
     /// `None` for a tool with no preview, so its line renders as before.
-    fn build_display(&self, tool: &str, source: &str) -> Option<chela_context::ToolDisplay> {
+    /// chela#567: `input` is the call's own JSON input; only the bash arm reads it.
+    fn build_display(
+        &self,
+        tool: &str,
+        source: &str,
+        input: &str,
+    ) -> Option<chela_context::ToolDisplay> {
         use chela_context::{Preview, ResultStatus, ToolDisplay};
         let redactor = self.redactor.clone().unwrap_or_else(|| {
             chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
@@ -1874,6 +1880,7 @@ impl ChelaToolExecutor {
         let clean = |text: &str| ToolDisplay {
             status: ResultStatus::Clean,
             preview: redactor.preview(text),
+            milestone: None,
         };
         match tool {
             "bash" => {
@@ -1881,6 +1888,7 @@ impl ChelaToolExecutor {
                     return Some(ToolDisplay {
                         status: ResultStatus::Unknown,
                         preview: Preview::Unavailable,
+                        milestone: None,
                     });
                 };
                 let code = out.return_code_interpretation.as_deref();
@@ -1909,7 +1917,18 @@ impl ChelaToolExecutor {
                     }
                     _ => redactor.preview(&format!("{}\n{}", out.stdout, out.stderr)),
                 };
-                Some(ToolDisplay { status, preview })
+                // chela#567 MILESTONE-PROVENANCE: the typed command, exit and output.
+                let milestone = serde_json::from_str::<BashCommandInput>(input)
+                    .ok()
+                    .and_then(|i| {
+                        let cwd = std::env::current_dir().ok();
+                        bash::milestone(&i.command, cwd.as_deref(), status, &out)
+                    });
+                Some(ToolDisplay {
+                    status,
+                    preview,
+                    milestone,
+                })
             }
             "read_file" => serde_json::from_str::<file_ops::ReadFileOutput>(source)
                 .ok()
@@ -2408,7 +2427,7 @@ impl ToolExecutor for ChelaToolExecutor {
                         .map_err(|e| ToolError::new(e.to_string()))?;
                 let raw = self.redact_if_needed(raw);
                 // chela#1142: the preview comes from the complete text, before the cut.
-                self.last_display = self.build_display(tool_name, &raw);
+                self.last_display = self.build_display(tool_name, &raw, "");
                 let max_chars = self.budgets.for_tool(tool_name);
                 let rendered = chela_context::truncate_output(raw, max_chars);
                 return Ok(rendered.text);
@@ -2633,6 +2652,7 @@ impl ToolExecutor for ChelaToolExecutor {
         self.last_display = self.build_display(
             tool_name,
             rendered.source.as_deref().unwrap_or(&rendered.text),
+            input,
         );
         let _ = rendered.source.take();
         Ok(self.redact_if_needed(rendered.text))
@@ -11146,7 +11166,7 @@ mod bux3_display_tests {
     fn mcp_display_is_built_from_the_raw_text() {
         let raw = format!("{}{SECRET}{}", "x".repeat(200), "y".repeat(400));
         let display = executor()
-            .build_display("mcp__x__y", &raw)
+            .build_display("mcp__x__y", &raw, "")
             .expect("display");
         assert_eq!(display.status, ResultStatus::Clean);
         let Preview::Lines { lines, more } = display.preview else {
@@ -11164,7 +11184,7 @@ mod bux3_display_tests {
     fn bash_status_is_typed() {
         let ex = executor();
         let status = |code: Option<&str>, interrupted: bool| {
-            ex.build_display("bash", &bash_json(code, interrupted))
+            ex.build_display("bash", &bash_json(code, interrupted), "")
                 .expect("display")
                 .status
         };
@@ -11187,7 +11207,7 @@ mod bux3_display_tests {
         assert_eq!(status(Some("reap_failed"), true), ResultStatus::ReapFailed);
         for code in ["output_limit", "output_read_error"] {
             let d = ex
-                .build_display("bash", &bash_json(Some(code), true))
+                .build_display("bash", &bash_json(Some(code), true), "")
                 .unwrap();
             assert_eq!(d.preview, Preview::Unavailable, "{code}");
         }
@@ -11195,29 +11215,769 @@ mod bux3_display_tests {
             Preview::Lines { lines, .. } => lines,
             Preview::Unavailable => panic!("unavailable"),
         };
-        let failed = ex.build_display("bash", &bash_json(Some("exit_code:3"), false));
+        let failed = ex.build_display("bash", &bash_json(Some("exit_code:3"), false), "");
         assert_eq!(lines(failed.unwrap()), ["boom", "out"]);
-        let clean = ex.build_display("bash", &bash_json(None, false));
+        let clean = ex.build_display("bash", &bash_json(None, false), "");
         assert_eq!(lines(clean.unwrap()), ["out", "boom"]);
         assert_eq!(
-            ex.build_display("bash", "not json"),
+            ex.build_display("bash", "not json", ""),
             Some(ToolDisplay {
                 status: ResultStatus::Unknown,
-                preview: Preview::Unavailable
+                preview: Preview::Unavailable,
+                milestone: None,
             })
         );
         // Provenance, not shape: bash-shaped JSON from another tool has no display.
         assert_eq!(
-            ex.build_display("web_fetch", &bash_json(Some("exit_code:3"), false)),
+            ex.build_display("web_fetch", &bash_json(Some("exit_code:3"), false), ""),
             None
         );
-        assert_eq!(ex.build_display("read_file", "not json"), None);
+        assert_eq!(ex.build_display("read_file", "not json", ""), None);
         let read = json!({"type": "text", "file": {"filePath": "n.txt", "content": "notes\n",
             "numLines": 1, "startLine": 1, "totalLines": 1}});
-        let d = ex.build_display("read_file", &read.to_string()).unwrap();
+        let d = ex
+            .build_display("read_file", &read.to_string(), "")
+            .unwrap();
         assert_eq!(
             (d.status, lines(d)),
             (ResultStatus::Clean, vec!["notes".to_string()])
         );
+    }
+}
+
+/// BUX-4 chela#567 MILESTONE-PROVENANCE: a milestone comes only from a bash call's typed
+/// command, typed exit and fixed evidence lines in its complete output.
+#[cfg(test)]
+mod bux4_milestone_tests {
+    use super::*;
+    use chela_context::{Milestone, ResultStatus};
+
+    fn out(stdout: &str, stderr: &str, interrupted: bool) -> BashCommandOutput {
+        serde_json::from_value(json!({
+            "stdout": stdout, "stderr": stderr, "interrupted": interrupted,
+        }))
+        .expect("bash output")
+    }
+
+    const PR: &str = "Creating pull request\nhttps://github.com/o/r/pull/7\n";
+    /// Command, typed exit, stdout, stderr, interrupted, the milestone expected.
+    type Row = (
+        &'static str,
+        ResultStatus,
+        &'static str,
+        &'static str,
+        bool,
+        Option<Milestone>,
+    );
+    // R6 I1: gh's non-TTY `pr checks` table (name, state, elapsed, link, description).
+    const CHECKS: &str = "build\tpass\t1m\thttps://github.com/o/r/actions/runs/1/job/2\t\n";
+    const CHECKS_SKIP: &str = "build\tpass\t1m\thttps://x/1\t\ndocs\tskipping\t0\thttps://x/2\t\n";
+    const CHECKS_CANCEL: &str = "build\tfail\t2m3s\thttps://x/1\t\n";
+    const CHECKS_ALL_SKIP: &str =
+        "build\tskipping\t0\thttps://x/1\t\ndocs\tskipping\t0\thttps://x/2\t\n";
+    const CHECKS_MIXED: &str = "build\tpass\t1m\thttps://x/1\t\nlint\tfail\t2m\thttps://x/2\t\n";
+    const CHECKS_PENDING: &str =
+        "build\tpass\t1m\thttps://x/1\t\nlint\tpending\t0\thttps://x/2\t\n";
+    const CHECKS_UNKNOWN: &str =
+        "build\tpass\t1m\thttps://x/1\t\nlint\tneutral\t0\thttps://x/2\t\n";
+    const CHECKS_PROSE: &str = "All checks were successful\nbuild\tpass\t1m\thttps://x/1\t\n";
+    const CHECKS_SHORT: &str = "build\tpass\n";
+    const OK: &str = "running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+    const FIN: &str =
+        "    Checking x v0.1.0\n    Finished `dev` profile [unoptimized] target(s) in 0.1s\n";
+
+    // QA r2 near misses of cargo's summary and completion lines.
+    const SUM_FAILED: &str =
+        "test result: ok. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+    const SUM_TRAILING: &str =
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s; x\n";
+    const SUM_SPACE: &str =
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s x\n";
+    const SUM_MISSING: &str =
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 filtered out; finished in 0.01s\n";
+    const SUM_ORDER: &str =
+        "test result: ok. 1 passed; 0 ignored; 0 failed; 0 measured; 0 filtered out; finished in 0.01s\n";
+    const SUM_NO_TIME: &str =
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+    const SUM_BAD_TIME: &str =
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in soon\n";
+    const SUM_ZERO: &str =
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+    const SUM_PLUS: &str =
+        "test result: ok. +1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+    const FIN_NO_OPTS: &str = "    Finished `dev` profile target(s) in 0.1s\n";
+    const FIN_NO_TIME: &str = "    Finished `dev` profile [unoptimized] target(s)\n";
+    const FIN_TRAILING: &str =
+        "    Finished `dev` profile [unoptimized] target(s) in 0.1s, sort of\n";
+    const FIN_ORDER: &str = "    Finished [unoptimized] `dev` profile target(s) in 0.1s\n";
+    const FIN_OLD: &str = "    Finished dev [unoptimized] target(s) in 0.1s\n";
+    const FIN_EMPTY: &str = "    Finished `` profile [] target(s) in 0.1s\n";
+    const FIN_SPACE_PROFILE: &str = "    Finished `my dev` profile [opt] target(s) in 0.1s\n";
+    // R3 (QA r3): cargo's option words only.
+    const FIN_PROSE: &str =
+        "    Finished `dev` profile [merely reading around] target(s) in 0.10s\n";
+    const FIN_OPT: &str = "    Finished `release` profile [optimized] target(s) in 0.1s\n";
+    const FIN_OPT_DBG: &str =
+        "    Finished `release` profile [optimized + debuginfo] target(s) in 0.1s\n";
+    const FIN_TWICE: &str =
+        "    Finished `dev` profile [debuginfo + debuginfo] target(s) in 0.1s\n";
+    const FIN_NO_SPACES: &str =
+        "    Finished `dev` profile [unoptimized+debuginfo] target(s) in 0.1s\n";
+    // #1360: real cargo never prints both.
+    const FIN_BOTH: &str =
+        "    Finished `dev` profile [optimized + unoptimized] target(s) in 0.1s\n";
+    const FIN_BOTH_REV: &str =
+        "    Finished `dev` profile [unoptimized + debuginfo + optimized] target(s) in 0.1s\n";
+    const FIN_OTHER: &str = "    Finished `dev` profile [unoptimized + fast] target(s) in 0.1s\n";
+
+    /// R3: a workspace root with `x`, `a/b`, `crates/x/y`, a symlink `inlink` to `x`, and a
+    /// symlink `outside` to a crate outside the root (QA r3: a lexical check let it tick).
+    fn milestone_root() -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!("chela-ms-{}", std::process::id()));
+        let (root, ext) = (base.join("root"), base.join("ext"));
+        for d in ["x", "a/b", "crates/x/y"] {
+            std::fs::create_dir_all(root.join(d)).expect("dir");
+        }
+        std::fs::create_dir_all(&ext).expect("ext");
+        #[cfg(unix)]
+        for (link, to) in [("inlink", root.join("x")), ("outside", ext)] {
+            let _ = std::os::unix::fs::symlink(to, root.join(link));
+        }
+        root
+    }
+
+    /// One row per rule; every row fails on main (the function is absent there).
+    #[test]
+    fn milestone_rules() {
+        let clean = ResultStatus::Clean;
+        let rows: Vec<Row> = vec![
+            (
+                "gh pr create --fill",
+                clean,
+                PR,
+                "",
+                false,
+                Some(Milestone::Pr),
+            ),
+            (
+                "gh pr create",
+                ResultStatus::Exit(0),
+                PR,
+                "",
+                false,
+                Some(Milestone::Pr),
+            ),
+            ("cargo test", clean, OK, "", false, Some(Milestone::Tests)),
+            (
+                "cargo test -p x --lib",
+                clean,
+                OK,
+                "",
+                false,
+                Some(Milestone::Tests),
+            ),
+            (
+                "cargo clippy --all-targets -- -D warnings",
+                clean,
+                "",
+                FIN,
+                false,
+                Some(Milestone::Lint),
+            ),
+            ("gh pr checks 7", clean, CHECKS, "", false, Some(Milestone::Ci)),
+            (
+                "gh pr checks 7",
+                ResultStatus::Exit(0),
+                CHECKS_SKIP,
+                "",
+                false,
+                Some(Milestone::Ci),
+            ),
+            (
+                "cd x && cargo test",
+                clean,
+                OK,
+                "",
+                false,
+                Some(Milestone::Tests),
+            ),
+            (
+                "cd a && cd b && gh pr checks 7",
+                clean,
+                CHECKS,
+                "",
+                false,
+                Some(Milestone::Ci),
+            ),
+            (
+                "cargo clippy",
+                clean,
+                "",
+                "\x1b[1m\x1b[32m    Finished\x1b[0m `dev` profile [unoptimized + debuginfo] target(s) in 1m 05s\n",
+                false,
+                Some(Milestone::Lint),
+            ),
+            (
+                "cargo test",
+                clean,
+                "test result: \x1b[32mok\x1b[0m. 3 passed; 0 failed; 1 ignored; 0 measured; 2 filtered out; finished in 12s\n",
+                "",
+                false,
+                Some(Milestone::Tests),
+            ),
+            (
+                "cargo clippy",
+                clean,
+                "",
+                "\x1b]0;title\x07\x1b]8;;http://x\x1b\\    Finished `dev` profile [unoptimized] target(s) in 0.1s\n",
+                false,
+                Some(Milestone::Lint),
+            ),
+            (
+                "cd ./crates/x && cd y && cargo test",
+                clean,
+                OK,
+                "",
+                false,
+                Some(Milestone::Tests),
+            ),
+            (
+                "cargo clippy -- -D warnings -W clippy::pedantic",
+                clean,
+                "",
+                FIN,
+                false,
+                Some(Milestone::Lint),
+            ),
+            (
+                "cargo test 2>&1",
+                clean,
+                OK,
+                "",
+                false,
+                Some(Milestone::Tests),
+            ),
+            (
+                "  cargo test  ",
+                clean,
+                OK,
+                "",
+                false,
+                Some(Milestone::Tests),
+            ),
+            // Negatives.
+            ("cargo test", ResultStatus::Exit(101), OK, "", false, None),
+            ("cargo test", ResultStatus::Signal(9), OK, "", false, None),
+            ("cargo test", ResultStatus::Unknown, OK, "", false, None),
+            ("cargo test", clean, OK, "", true, None),
+            ("cargo test --no-run", clean, OK, "", false, None),
+            ("cargo test -- --list", clean, OK, "", false, None),
+            ("cargo test -h", clean, OK, "", false, None),
+            ("cargo test 2>&1 | tail -3", clean, OK, "", false, None),
+            (
+                "echo \"test result: ok.\"",
+                clean,
+                "test result: ok.\n",
+                "",
+                false,
+                None,
+            ),
+            (
+                "cargo test",
+                clean,
+                "test result: ok. 1 passed\ntest result: FAILED. 1 failed\n",
+                "",
+                false,
+                None,
+            ),
+            ("cargo test", clean, "running 0 tests\n", "", false, None),
+            ("gh pr create --dry-run", clean, PR, "", false, None),
+            ("gh pr create --help", clean, PR, "", false, None),
+            (
+                "gh pr create",
+                clean,
+                "https://example.com/o/r/pull/7\n",
+                "",
+                false,
+                None,
+            ),
+            (
+                "gh pr create",
+                clean,
+                "see https://github.com/o/r/pull/7\n",
+                "",
+                false,
+                None,
+            ),
+            (
+                "gh pr create",
+                clean,
+                "https://github.com/o/r/pull/7x\n",
+                "",
+                false,
+                None,
+            ),
+            ("gh pr create", clean, "", PR, false, None),
+            (
+                "cargo clippy",
+                clean,
+                "",
+                "warning: unused variable\n",
+                false,
+                None,
+            ),
+            (
+                "cargo clippy",
+                clean,
+                "",
+                "error[E0425]: cannot find\n",
+                false,
+                None,
+            ),
+            ("cargo clippy 2>&1", clean, "warning: x\n", "", false, None),
+            ("gh pr checks 7", ResultStatus::Exit(8), CHECKS, "", false, None),
+            ("gh pr checks --help", clean, CHECKS, "", false, None),
+            // R6 I1: exit 0 is not "all passed"; gh's table must show it.
+            ("gh pr checks 7", clean, "", "", false, None),
+            ("gh pr checks 7", ResultStatus::Exit(0), CHECKS_CANCEL, "", false, None),
+            ("gh pr checks 7", clean, CHECKS_ALL_SKIP, "", false, None),
+            ("gh pr checks 7", ResultStatus::Exit(0), CHECKS_MIXED, "", false, None),
+            ("gh pr checks 7", clean, CHECKS_PENDING, "", false, None),
+            ("gh pr checks 7", clean, CHECKS_UNKNOWN, "", false, None),
+            ("gh pr checks 7", clean, CHECKS_PROSE, "", false, None),
+            ("gh pr checks 7", clean, CHECKS_SHORT, "", false, None),
+            ("gh pr checks 7", clean, "\n  \n", "", false, None),
+            // #1360: a cargo config override or unstable flag, and an impossible bracket.
+            ("cargo clippy --config lints.x=1", clean, "", FIN, false, None),
+            ("cargo clippy --config=x", clean, "", FIN, false, None),
+            ("cargo test --config x", clean, OK, "", false, None),
+            ("cargo clippy -Zunstable-options", clean, "", FIN, false, None),
+            ("cargo test -Z x", clean, OK, "", false, None),
+            ("cargo clippy", clean, "", FIN_BOTH, false, None),
+            ("cargo clippy", clean, "", FIN_BOTH_REV, false, None),
+            ("cargo test; true", clean, OK, "", false, None),
+            // R1 I3 / QA r1: false positives that ticked at 382c523d.
+            ("cargo clippy", clean, "", "", false, None),
+            ("cargo clippy --help", clean, "", FIN, false, None),
+            ("cargo clippy -h", clean, "", FIN, false, None),
+            ("cargo clippy --version", clean, "", FIN, false, None),
+            ("cargo clippy -V", clean, "", FIN, false, None),
+            ("cargo clippy --explain E0425", clean, "", FIN, false, None),
+            (
+                "cargo clippy --message-format=json",
+                clean,
+                "{\"reason\":\"compiler-message\"}\n",
+                FIN,
+                false,
+                None,
+            ),
+            (
+                "cargo clippy --message-format short",
+                clean,
+                "",
+                "src/a.rs:1:1: warning: x\n    Finished `dev` profile [unoptimized] target(s) in 0.1s\n",
+                false,
+                None,
+            ),
+            (
+                "cargo clippy --color=always",
+                clean,
+                "",
+                "\x1b[1m\x1b[33mwarning\x1b[0m: x\n    Finished `dev` profile [unoptimized] target(s) in 0.1s\n",
+                false,
+                None,
+            ),
+            (
+                "CARGO_TERM_COLOR=always cargo clippy",
+                clean,
+                "",
+                "\x1b[1m\x1b[33mwarning\x1b[0m\x1b[1m: x\n    Finished `dev` profile [unoptimized] target(s) in 0.1s\n",
+                false,
+                None,
+            ),
+            (
+                "cargo clippy",
+                clean,
+                "",
+                "src/a.rs:1:1: warning: x\n    Finished `dev` profile [unoptimized] target(s) in 0.1s\n",
+                false,
+                None,
+            ),
+            (
+                "cargo clippy",
+                clean,
+                "{\"reason\":\"x\"}\n",
+                FIN,
+                false,
+                None,
+            ),
+            ("gh pr checks -h", clean, CHECKS, "", false, None),
+            ("gh pr checks 7 --web", clean, CHECKS, "", false, None),
+            ("gh pr checks 7 --required", clean, CHECKS, "", false, None),
+            ("gh pr checks --required 7", clean, CHECKS, "", false, None),
+            ("gh pr checks 7", clean, "x\tpass\tfail\t2m\thttps://x/1\t\n", "", false, None),
+            ("gh pr checks 7", clean, "build\tpass\tsoon\thttps://x/1\t\n", "", false, None),
+            ("gh pr checks 7", clean, "build\tpass\t1m\tftp://x/1\t\n", "", false, None),
+            ("gh pr checks 7 -w", clean, CHECKS, "", false, None),
+            ("gh pr checks 7 --json name", clean, "[]\n", "", false, None),
+            ("gh pr checks 7 --jq .", clean, CHECKS, "", false, None),
+            ("gh pr checks --version", clean, CHECKS, "", false, None),
+            (
+                "cd missing||true && cargo test ok",
+                clean,
+                OK,
+                "",
+                false,
+                None,
+            ),
+            ("cd x|y && cargo test", clean, OK, "", false, None),
+            ("cd x;y && cargo test", clean, OK, "", false, None),
+            ("cd 'a b' && cargo test", clean, OK, "", false, None),
+            ("cd x && cargo test || true", clean, OK, "", false, None),
+            (
+                "cd x && cargo test | tail -3 && true",
+                clean,
+                OK,
+                "",
+                false,
+                None,
+            ),
+            ("cargo test 'x;y'", clean, OK, "", false, None),
+            (
+                "cargo test fake",
+                clean,
+                "test result: ok.fake\n",
+                "",
+                false,
+                None,
+            ),
+            (
+                "cargo test",
+                clean,
+                "test result: ok. 0 passed; 0 failed; 3 filtered out\n",
+                "",
+                false,
+                None,
+            ),
+            (
+                "cargo test",
+                clean,
+                "test result: ok. x passed; 0 failed\n",
+                "",
+                false,
+                None,
+            ),
+            (
+                "cargo test",
+                clean,
+                "test result: ok. 3 passed\n",
+                "",
+                false,
+                None,
+            ),
+            ("cargo test", clean, "", OK, false, None),
+            ("cargo test && echo x", clean, OK, "", false, None),
+            ("cargo test > log", clean, OK, "", false, None),
+            ("cargo test `x`", clean, OK, "", false, None),
+            ("cargo test $(x)", clean, OK, "", false, None),
+            ("cargo test\ntrue", clean, OK, "", false, None),
+            ("cd a b && cargo test", clean, OK, "", false, None),
+            // QA r2: cargo's whole summary line, in order, nothing trailing, 0 failed.
+            ("cargo test", clean, "test result: ok. 1 passed;garbage\n", "", false, None),
+            ("cargo test", clean, "test result: ok. 1 passed; 9 failed\n", "", false, None),
+            ("cargo test", clean, SUM_FAILED, "", false, None),
+            ("cargo test", clean, SUM_TRAILING, "", false, None),
+            ("cargo test", clean, SUM_SPACE, "", false, None),
+            ("cargo test", clean, SUM_MISSING, "", false, None),
+            ("cargo test", clean, SUM_ORDER, "", false, None),
+            ("cargo test", clean, SUM_NO_TIME, "", false, None),
+            ("cargo test", clean, SUM_BAD_TIME, "", false, None),
+            ("cargo test", clean, SUM_ZERO, "", false, None),
+            ("cargo test", clean, SUM_PLUS, "", false, None),
+            // QA r2: cargo's exact completion record, nothing else that says `Finished`.
+            ("cargo clippy", clean, "", "Finished reading configuration only\n", false, None),
+            ("cargo clippy", clean, "", FIN_NO_OPTS, false, None),
+            ("cargo clippy", clean, "", FIN_NO_TIME, false, None),
+            ("cargo clippy", clean, "", FIN_TRAILING, false, None),
+            ("cargo clippy", clean, "", FIN_ORDER, false, None),
+            ("cargo clippy", clean, "", FIN_OLD, false, None),
+            ("cargo clippy", clean, "", FIN_EMPTY, false, None),
+            ("cargo clippy", clean, "", FIN_SPACE_PROFILE, false, None),
+            // R3 (QA r3): the bracket holds cargo's option words, ` + ` joined, once each.
+            ("cargo clippy", clean, "", FIN_PROSE, false, None),
+            ("cargo clippy", clean, "", FIN_TWICE, false, None),
+            ("cargo clippy", clean, "", FIN_NO_SPACES, false, None),
+            ("cargo clippy", clean, "", FIN_OTHER, false, None),
+            ("cargo clippy", clean, "", FIN_OPT, false, Some(Milestone::Lint)),
+            ("cargo clippy", clean, "", FIN_OPT_DBG, false, Some(Milestone::Lint)),
+            // R3 (QA r3): `--print` is a query, not a lint run; after `--` only lint levels.
+            ("cargo clippy -- --print=cfg", clean, "", FIN, false, None),
+            ("cargo clippy -- --print cfg", clean, "", FIN, false, None),
+            ("cargo clippy --print=cfg", clean, "", FIN, false, None),
+            ("cargo test --print", clean, OK, "", false, None),
+            ("cargo clippy -- -D warnings --emit=metadata", clean, "", FIN, false, None),
+            ("cargo clippy -- warnings", clean, "", FIN, false, None),
+            ("cargo clippy -- -D", clean, "", FIN, false, None),
+            ("cargo clippy -- -D -W", clean, "", FIN, false, None),
+            ("cargo clippy -- --deny=", clean, "", FIN, false, None),
+            ("cargo clippy -- -Zunstable-options", clean, "", FIN, false, None),
+            ("cargo clippy -- -Dwarnings", clean, "", FIN, false, Some(Milestone::Lint)),
+            ("cargo clippy -- --deny=warnings", clean, "", FIN, false, Some(Milestone::Lint)),
+            ("cargo clippy -- --forbid unsafe_code", clean, "", FIN, false, Some(Milestone::Lint)),
+            ("cargo clippy -- -F unsafe-code -W clippy::all", clean, "", FIN, false, Some(Milestone::Lint)),
+            ("cargo clippy --", clean, "", FIN, false, Some(Milestone::Lint)),
+            // R3 (QA r3): the resolved `cd` target stays under the root.
+            ("cd outside && cargo test", clean, OK, "", false, None),
+            ("cd inlink && cd outside && cargo test", clean, OK, "", false, None),
+            ("cd nope && cargo test", clean, OK, "", false, None),
+            // R2: an env prefix runs another program or targets another tree or repo.
+            ("PATH=.:/usr/bin cargo test", clean, OK, "", false, None),
+            ("CARGO=./fake cargo test", clean, OK, "", false, None),
+            ("RUSTC_WRAPPER=x cargo test", clean, OK, "", false, None),
+            (
+                "RUSTFLAGS=-Dwarnings cargo clippy",
+                clean,
+                "",
+                FIN,
+                false,
+                None,
+            ),
+            (
+                "RUSTFLAGS=--cap-lints=allow cargo clippy",
+                clean,
+                "",
+                FIN,
+                false,
+                None,
+            ),
+            (
+                "CARGO_TERM_COLOR=always cargo test",
+                clean,
+                OK,
+                "",
+                false,
+                None,
+            ),
+            ("GH_REPO=o/other gh pr checks 7", clean, CHECKS, "", false, None),
+            ("cd x && PATH=. cargo test", clean, OK, "", false, None),
+            // R2: another repo's checks.
+            ("gh pr checks 7 -R o/other", clean, CHECKS, "", false, None),
+            ("gh pr checks 7 -Ro/other", clean, CHECKS, "", false, None),
+            ("gh pr checks 7 --repo o/other", clean, CHECKS, "", false, None),
+            ("gh pr checks 7 --repo=o/other", clean, CHECKS, "", false, None),
+            // R2: a cd that can leave the workspace, or another manifest.
+            ("cd /tmp/fake && cargo test", clean, OK, "", false, None),
+            ("cd ~/x && cargo test", clean, OK, "", false, None),
+            ("cd ../other && cargo test", clean, OK, "", false, None),
+            ("cd a/../.. && cargo test", clean, OK, "", false, None),
+            ("cd - && cargo test", clean, OK, "", false, None),
+            (
+                "cargo test --manifest-path /tmp/x/Cargo.toml",
+                clean,
+                OK,
+                "",
+                false,
+                None,
+            ),
+            (
+                "cargo clippy --manifest-path=../x/Cargo.toml",
+                clean,
+                "",
+                FIN,
+                false,
+                None,
+            ),
+            // R2: lints allowed or capped after `--`.
+            ("cargo clippy -- -A warnings", clean, "", FIN, false, None),
+            ("cargo clippy -- -Aclippy::all", clean, "", FIN, false, None),
+            (
+                "cargo clippy -- -D warnings -A dead_code",
+                clean,
+                "",
+                FIN,
+                false,
+                None,
+            ),
+            (
+                "cargo clippy -- --allow warnings",
+                clean,
+                "",
+                FIN,
+                false,
+                None,
+            ),
+            (
+                "cargo clippy -- --allow=warnings",
+                clean,
+                "",
+                FIN,
+                false,
+                None,
+            ),
+            (
+                "cargo clippy -- --cap-lints allow",
+                clean,
+                "",
+                FIN,
+                false,
+                None,
+            ),
+            (
+                "cargo clippy -- --cap-lints=allow",
+                clean,
+                "",
+                FIN,
+                false,
+                None,
+            ),
+            // R2: an OSC (or 8-bit / other control) escape cannot hide a warning.
+            (
+                "cargo clippy",
+                clean,
+                "",
+                "\x1b]0;x\x07warning: y\n    Finished `dev` profile [unoptimized] target(s) in 0.1s\n",
+                false,
+                None,
+            ),
+            (
+                "cargo clippy",
+                clean,
+                "",
+                "\x1b]8;;http://x\x1b\\warning: y\n    Finished `dev` profile [unoptimized] target(s) in 0.1s\n",
+                false,
+                None,
+            ),
+            (
+                "cargo clippy",
+                clean,
+                "",
+                "\u{9d}0;x\u{9c}warning: y\n    Finished `dev` profile [unoptimized] target(s) in 0.1s\n",
+                false,
+                None,
+            ),
+            (
+                "cargo clippy",
+                clean,
+                "",
+                "\x1bPq\x1b\\\x08warning: y\n    Finished `dev` profile [unoptimized] target(s) in 0.1s\n",
+                false,
+                None,
+            ),
+            ("cargo build", clean, OK, "", false, None),
+            ("ls", clean, OK, "", false, None),
+        ];
+        let root = milestone_root();
+        for (cmd, status, stdout, stderr, interrupted, want) in rows {
+            let o = out(stdout, stderr, interrupted);
+            let got = crate::bash::milestone(cmd, Some(&root), status, &o);
+            assert_eq!(
+                got, want,
+                "{cmd:?} {status:?} {stdout:?} {stderr:?} {interrupted}"
+            );
+        }
+        // R3: a symlink inside the root ticks; with no known cwd a `cd` is no tick.
+        let ok = out(OK, "", false);
+        let tests = Some(Milestone::Tests);
+        #[cfg(unix)]
+        assert_eq!(
+            crate::bash::milestone("cd inlink && cargo test", Some(&root), clean, &ok),
+            tests
+        );
+        assert_eq!(
+            crate::bash::milestone("cd x && cargo test", None, clean, &ok),
+            None
+        );
+        assert_eq!(
+            crate::bash::milestone("cargo test", None, clean, &ok),
+            tests
+        );
+    }
+
+    fn bash_out(stdout: &str) -> String {
+        json!({"stdout": stdout, "stderr": "", "interrupted": false}).to_string()
+    }
+
+    /// M-T3: only the bash arm sets a milestone; the same evidence from another tool
+    /// (read_file, MCP) never does, nor a bash call whose input is not typed.
+    #[test]
+    fn milestone_provenance_is_the_bash_tool() {
+        let ex = ChelaToolExecutor::new();
+        let input = r#"{"command":"cargo test"}"#;
+        let bash = ex.build_display("bash", &bash_out(OK), input).unwrap();
+        assert_eq!(bash.milestone, Some(Milestone::Tests));
+        assert_eq!(
+            ex.build_display("bash", &bash_out(OK), "{}")
+                .unwrap()
+                .milestone,
+            None
+        );
+        let read = json!({"type": "text", "file": {"filePath": "n.txt", "content": OK,
+            "numLines": 2, "startLine": 1, "totalLines": 2}});
+        let read = ex.build_display("read_file", &read.to_string(), input);
+        assert_eq!(read.and_then(|d| d.milestone), None);
+        let mcp = ex.build_display("mcp__x__y", "https://github.com/o/r/pull/1", input);
+        assert_eq!(mcp.unwrap().milestone, None);
+        assert_eq!(ex.build_display("web_fetch", &bash_out(OK), input), None);
+    }
+
+    fn files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files_under(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    /// M-T4 (AC "zero false positives"): every golden and fixture in the repo, fed as the
+    /// stdout and as the stderr of a non-milestone command (exit 0) and of every milestone
+    /// command with exit 1, never sets a milestone.
+    #[test]
+    fn milestone_has_no_false_positive_on_repo_outputs() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        for krate in std::fs::read_dir(&crates).expect("crates").flatten() {
+            for sub in ["tests/golden", "tests/fixtures"] {
+                files_under(&krate.path().join(sub), &mut files);
+            }
+        }
+        let mut read = 0;
+        for path in &files {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            read += 1;
+            for (stdout, stderr) in [(text.as_str(), ""), ("", text.as_str())] {
+                let o = out(stdout, stderr, false);
+                for cmd in [
+                    "cat f",
+                    "ls",
+                    "echo x",
+                    "grep -r test",
+                    "cargo clippy --help",
+                    "cargo clippy --message-format=json",
+                    "cargo test --no-run",
+                    "gh pr checks --web",
+                    "cd x||y && cargo test",
+                ] {
+                    assert_eq!(
+                        crate::bash::milestone(cmd, None, ResultStatus::Clean, &o),
+                        None
+                    );
+                }
+                for cmd in [
+                    "gh pr create",
+                    "cargo test",
+                    "cargo clippy",
+                    "gh pr checks 7",
+                ] {
+                    let got = crate::bash::milestone(cmd, None, ResultStatus::Exit(1), &o);
+                    assert_eq!(got, None, "{cmd} {}", path.display());
+                }
+            }
+        }
+        assert!(read >= 50, "read {read} files");
     }
 }

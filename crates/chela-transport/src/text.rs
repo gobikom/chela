@@ -69,6 +69,31 @@ pub enum BgViewKind {
 pub struct ToolDisplay {
     pub status: ResultStatus,
     pub preview: Preview,
+    /// chela#567 MILESTONE-PROVENANCE: set only by the executor from a typed bash result.
+    pub milestone: Option<Milestone>,
+}
+
+/// chela#567: a delivery milestone, ticked on the status block (display only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Milestone {
+    Pr,
+    Tests,
+    Lint,
+    Ci,
+}
+
+impl Milestone {
+    pub const ALL: [Milestone; 4] = [Self::Pr, Self::Tests, Self::Lint, Self::Ci];
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pr => "PR",
+            Self::Tests => "test",
+            Self::Lint => "lint",
+            Self::Ci => "CI",
+        }
+    }
 }
 
 /// chela#1142: typed bash outcome (chela-tools `BashCommandOutput`), fixed labels only.
@@ -137,6 +162,31 @@ pub struct BgView {
     pub idle: Option<Duration>,
 }
 
+/// chela#759 AGENT-PROGRESS-DISPLAY-ONLY: one running subagent (foreground or background),
+/// as plain data built by the binary. Label and tool name are already display-safe.
+#[derive(Debug, Clone)]
+pub struct AgentView {
+    pub label: String,
+    pub background: bool,
+    pub tools: usize,
+    pub last_tool: Option<String>,
+    pub age: Duration,
+}
+
+/// chela#759: a finished subagent; `status` is one of `ok|error|timeout|interrupted`.
+#[derive(Debug, Clone)]
+pub struct AgentDoneView {
+    pub label: String,
+    pub background: bool,
+    pub tools: usize,
+    pub took: Duration,
+    pub cost: Option<f64>,
+    pub status: &'static str,
+}
+
+/// chela#759: returns the running subagents, oldest first; called once per re-pin.
+pub type AgentHandle = Arc<dyn Fn() -> Vec<AgentView> + Send + Sync>;
+
 /// chela#1011 UX4: returns the running background work; called once per re-pin.
 pub type BackgroundHandle = Arc<dyn Fn() -> Vec<BgView> + Send + Sync>;
 
@@ -165,6 +215,16 @@ pub struct TextRenderer {
     background_handle: Option<BackgroundHandle>,
     /// chela#1011 UX6: the busy hint row's source, injected by the binary as plain data.
     input_hint_handle: Option<InputHintHandle>,
+    /// chela#759: the running subagents (`None`: no rows) and the finished ones not yet
+    /// written; the inbox has its own small lock, never the renderer's.
+    agent_handle: Option<AgentHandle>,
+    agent_done: Arc<Mutex<Vec<AgentDoneView>>>,
+    /// R2 I2: subagent diagnostics waiting for the renderer (its own small lock, like
+    /// `agent_done`): written above the pinned block at the next drain, never raw.
+    agent_notes: Arc<Mutex<Vec<String>>>,
+    /// chela#567: milestones fired for this task (`Milestone::ALL` order), shown when on.
+    milestones: [bool; 4],
+    milestones_on: bool,
     /// chela#1086 M3: the intent nudge in a plain interactive text session (`None`
     /// elsewhere, where `/status` says nothing about it).
     intent_nudge: Option<bool>,
@@ -232,6 +292,10 @@ pub struct TextRenderer {
     // cursor positioning; a second render without an intervening turn would
     // corrupt the cursor position.
     prompt_rendered: bool,
+    /// chela#759 D2-A (r4 I1): a turn is running, from `render_turn_start` to its end
+    /// (turn end, error-turn cost, or the prompt). `turn_start` outlives the turn (the
+    /// footer reads it), so the agent rows key on this instead.
+    turn_running: bool,
     /// chela#1345 r4: a newline was echoed at the idle prompt (set lock-free by the stdin
     /// thread, so contention cannot drop it): the cursor left the pinned block's bottom.
     /// Taken once, under the renderer lock, before the next cursor-up ([`Self::take_prompt_left`]).
@@ -327,6 +391,27 @@ pub fn note_shared(
     }
 }
 
+/// R2 I2: deliver the queued subagent notes (`inbox`, the renderer's
+/// [`TextRenderer::agent_note_inbox`]). With a renderer they are written above its pinned
+/// block within the same bounded wait; when it is busy they stay queued for its next
+/// drain (refresh, write, turn start or end), never raw stderr, which would land under
+/// the block and leave a ghost row at the next re-pin. Raw only with no renderer, when
+/// nothing can be pinned.
+pub fn deliver_notes(renderer: Option<&Mutex<TextRenderer>>, inbox: &Mutex<Vec<String>>) {
+    match renderer {
+        Some(renderer) => {
+            with_shared(renderer, TextRenderer::drain_agent_notes);
+        }
+        None => {
+            let notes = std::mem::take(&mut *inbox.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut err = io::stderr();
+            for note in notes {
+                let _ = writeln!(err, "{note}");
+            }
+        }
+    }
+}
+
 /// Run `f` on the shared renderer within ~100 ms; `false` if it was busy or `f` panicked.
 fn with_shared(renderer: &Mutex<TextRenderer>, f: impl FnOnce(&mut TextRenderer)) -> bool {
     use std::sync::TryLockError;
@@ -381,6 +466,11 @@ impl TextRenderer {
             pending_tool_handle: None,
             background_handle: None,
             input_hint_handle: None,
+            agent_handle: None,
+            agent_done: Arc::default(),
+            agent_notes: Arc::default(),
+            milestones: [false; 4],
+            milestones_on: false,
             intent_nudge: None,
             bg_panic_logged: std::sync::atomic::AtomicBool::new(false),
             hint_panic_logged: std::sync::atomic::AtomicBool::new(false),
@@ -419,6 +509,7 @@ impl TextRenderer {
             #[cfg(test)]
             tty: None,
             prompt_rendered: false,
+            turn_running: false,
             prompt_left: Arc::new(AtomicBool::new(false)),
             recorded: None,
             last_bash_filename: None,
@@ -433,6 +524,13 @@ impl TextRenderer {
         self.max_width = max_width;
     }
 
+    /// BUX-4: another crate's tests drive the TTY-only rows and read the pinned block.
+    #[doc(hidden)]
+    pub fn pin_tty_for_tests(&mut self) -> &[String] {
+        self.is_tty = true;
+        &self.last_block
+    }
+
     /// Create a renderer with explicit settings (for testing).
     #[cfg(test)]
     pub fn with_settings(use_color: bool, max_width: usize) -> Self {
@@ -445,6 +543,11 @@ impl TextRenderer {
             pending_tool_handle: None,
             background_handle: None,
             input_hint_handle: None,
+            agent_handle: None,
+            agent_done: Arc::default(),
+            agent_notes: Arc::default(),
+            milestones: [false; 4],
+            milestones_on: false,
             intent_nudge: None,
             bg_panic_logged: std::sync::atomic::AtomicBool::new(false),
             hint_panic_logged: std::sync::atomic::AtomicBool::new(false),
@@ -483,6 +586,7 @@ impl TextRenderer {
             #[cfg(test)]
             tty: None,
             prompt_rendered: false,
+            turn_running: false,
             prompt_left: Arc::new(AtomicBool::new(false)),
             recorded: None,
             last_bash_filename: None,
@@ -529,6 +633,66 @@ impl TextRenderer {
     /// chela#1086 M3: show `intent nudge: on|off` in `/status`.
     pub fn set_intent_nudge(&mut self, on: bool) {
         self.intent_nudge = Some(on);
+    }
+
+    /// chela#567: show the milestone row (the binary's `milestones` config; off by default).
+    pub fn set_milestones(&mut self, on: bool) {
+        self.milestones_on = on;
+    }
+
+    /// chela#567: a milestone fired; no I/O (the result row's own write re-pins).
+    pub fn note_milestone(&mut self, m: Milestone) {
+        if let Some(i) = Milestone::ALL.iter().position(|x| *x == m) {
+            self.milestones[i] = true;
+        }
+    }
+
+    /// chela#759: install the running-subagents snapshot (plain-data injection).
+    pub fn set_agent_handle(&mut self, handle: AgentHandle) {
+        self.agent_handle = Some(handle);
+    }
+
+    /// chela#759: where a finished subagent is queued for its line (drained by the renderer).
+    pub fn agent_done_inbox(&self) -> Arc<Mutex<Vec<AgentDoneView>>> {
+        Arc::clone(&self.agent_done)
+    }
+
+    /// R2 I2: where subagent diagnostics are queued (drained by the renderer).
+    pub fn agent_note_inbox(&self) -> Arc<Mutex<Vec<String>>> {
+        Arc::clone(&self.agent_notes)
+    }
+
+    fn take_agent_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.agent_notes.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// R2 I2: write the queued notes above the block, in order (also at the idle prompt
+    /// and off a TTY: a diagnostic is never dropped).
+    fn drain_agent_notes(&mut self) {
+        let notes = self.take_agent_notes();
+        if !notes.is_empty() {
+            self.write_notes(&notes);
+        }
+    }
+
+    /// chela#759: write the queued finish lines above the block; they wait at the idle
+    /// prompt, and off a TTY they are dropped (the display is TTY-only).
+    fn drain_agent_done(&mut self) {
+        self.drain_agent_notes();
+        if self.is_tty && self.prompt_rendered {
+            return;
+        }
+        let done = std::mem::take(&mut *self.agent_done.lock().unwrap_or_else(|e| e.into_inner()));
+        if !self.is_tty {
+            return;
+        }
+        for line in &done {
+            if let Some(text) = agent_done_line(line, self.max_width) {
+                let (mark, rest) = text.split_at(text.chars().next().map_or(0, char::len_utf8));
+                let code = if line.status == "ok" { "32" } else { "31" };
+                self.write_note(&format!("{}{rest}", self.fmt_color(code, mark)));
+            }
+        }
     }
 
     pub fn set_interactive(&mut self, interactive: bool) {
@@ -579,6 +743,7 @@ impl TextRenderer {
     }
 
     pub fn render_turn_start(&mut self, turn: u32) {
+        self.turn_running = true;
         if turn != self.turn {
             self.turn = turn;
             self.tool_count = 0;
@@ -608,6 +773,11 @@ impl TextRenderer {
                     self.fmt_color("2", &suffix),
                 ));
             }
+        }
+        // chela#759: finish lines that waited at the idle prompt; running agents re-pin.
+        self.drain_agent_done();
+        if self.task_status.is_none() && self.status_height == 0 && self.block().is_some() {
+            self.repin_status_block();
         }
         self.start_spinner(if turn <= 1 {
             "Initializing"
@@ -1084,6 +1254,8 @@ impl TextRenderer {
         iterations: usize,
     ) {
         self.stop_spinner();
+        self.turn_running = false;
+        self.drain_agent_done();
         // chela#1011 UX2: a turn ending closes the run; no result is still owed.
         self.flush_run();
         self.owed.clear();
@@ -1125,6 +1297,8 @@ impl TextRenderer {
     /// an error turn the session survives shows its error only, as before, but `/status`
     /// and the session end still count what it spent.
     pub fn add_turn_cost(&mut self, cost: Option<f64>, usage: Option<&UsageTotals>) {
+        // chela#759 r4 I1: the error turn ends here (no `render_turn_end`).
+        self.turn_running = false;
         self.cost.add(cost, usage);
     }
 
@@ -1164,6 +1338,12 @@ impl TextRenderer {
             if all_passed || status.phase == "done" {
                 self.clear_task_status();
             }
+        }
+        // chela#759 D2: an agent-only block is never left over the idle prompt.
+        self.turn_running = false;
+        if self.task_status.is_none() && self.status_height > 0 {
+            self.stop_spinner();
+            self.clear_status_block();
         }
         let rule: String = "─".repeat(self.max_width.min(80));
         self.write_line(&self.fmt_color("2", &rule));
@@ -1362,6 +1542,7 @@ impl TextRenderer {
         self.task_status = None;
         self.step_since = None;
         self.ac_times.clear();
+        self.milestones = [false; 4];
         self.turn = 0;
         self.tool_count = 0;
         self.last_context_pct = None;
@@ -1610,6 +1791,9 @@ impl TextRenderer {
     fn status_extra_rows(&self) -> Vec<String> {
         let mut rows = Vec::new();
         if self.is_tty {
+            // chela#759: agent rows first; one row (counts) under a tall AC list (R11).
+            let many_acs = self.task_status.as_ref().is_some_and(|t| t.acs.len() > 10);
+            rows = self.agent_block_rows(if many_acs { 1 } else { 4 });
             let tray = match self.background_views() {
                 Ok(views) => tray_line(&views, self.max_width),
                 Err(()) => Some(fit_cols(BG_UNAVAILABLE_TRAY, self.max_width)),
@@ -1624,16 +1808,46 @@ impl TextRenderer {
         rows
     }
 
+    /// chela#759: the dim agent rows (TTY only; a panicking handle shows one fixed row).
+    fn agent_block_rows(&self, budget: usize) -> Vec<String> {
+        let Some(handle) = self.agent_handle.as_ref().filter(|_| self.is_tty) else {
+            return Vec::new();
+        };
+        let rows = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle()))
+            .map(|views| agent_rows(&views, self.max_width, budget))
+            .unwrap_or_else(|_| vec![fit_cols("⧗ agent progress unavailable", self.max_width)]);
+        rows.iter().map(|r| self.fmt_color("2", r)).collect()
+    }
+
+    /// chela#759 D2: the pinned block and its changing rows: the task block when a task is
+    /// set; else, while a turn runs, the agent rows alone; else nothing.
+    fn block(&self) -> Option<(Vec<String>, Vec<String>)> {
+        if let Some(status) = &self.task_status {
+            return Some(self.status_block(status));
+        }
+        let rows = if self.turn_running {
+            self.agent_block_rows(4)
+        } else {
+            Vec::new()
+        };
+        (!rows.is_empty()).then(|| (rows.clone(), rows))
+    }
+
     /// chela#1011 UX6: re-draw a pinned status block (the hint row goes when the turn
     /// ends); nothing when no block is shown, and nothing off a TTY, where printed
     /// blocks are history and there is no hint row.
     pub fn refresh_status_block(&mut self) {
         // chela#1345: not over the idle prompt (drawn below the block); the turn re-pins.
-        if !self.is_tty
-            || self.status_height == 0
-            || self.prompt_rendered
-            || self.status_extra_rows() == self.last_extra
-        {
+        // chela#759: queued finish lines first (they wait at the idle prompt).
+        self.drain_agent_done();
+        if !self.is_tty || self.prompt_rendered {
+            return;
+        }
+        // chela#759 D2: with no task, an agent-only block may appear from nothing.
+        let block = self.block();
+        let unpinned = self.status_height == 0 && (self.task_status.is_some() || block.is_none());
+        let extra = block.map(|b| b.1).unwrap_or_default();
+        if unpinned || self.status_height > 0 && extra == self.last_extra {
             return;
         }
         // chela#1078 r1: a running spinner is resumed (same label, same start), so typing
@@ -1651,6 +1865,11 @@ impl TextRenderer {
     /// the block, so the next re-pin's cursor-up stopped a row short: the old header
     /// stayed pinned and the note was cleared. Not over an idle prompt (drawn below).
     pub fn write_note(&mut self, note: &str) {
+        self.write_notes(&[note]);
+    }
+
+    /// `write_note` for several lines under one lift and re-pin.
+    fn write_notes(&mut self, notes: &[impl AsRef<str>]) {
         let resume = self.running_spinner();
         self.stop_spinner();
         let left = self.take_prompt_left();
@@ -1658,7 +1877,11 @@ impl TextRenderer {
         if pinned {
             self.clear_status_block();
         }
-        let _ = writeln!(self.term(true), "{note}");
+        let mut err = self.term(true);
+        for note in notes {
+            let _ = writeln!(err, "{}", note.as_ref());
+        }
+        drop(err);
         if pinned {
             self.repin_status_block();
         }
@@ -1755,6 +1978,7 @@ impl TextRenderer {
         {
             self.step_since = None;
             self.ac_times.clear();
+            self.milestones = [false; 4];
         }
         let step_changed = match &self.step_since {
             Some((phase, step, _)) => *phase != status.phase || *step != status.phase_step,
@@ -1802,8 +2026,7 @@ impl TextRenderer {
     /// Splits clear+render so `write_line` can reuse the same pair.
     fn repin_status_block(&mut self) {
         self.clear_status_block();
-        if let Some(status) = self.task_status.clone() {
-            let (lines, extra) = self.status_block(&status);
+        if let Some((lines, extra)) = self.block() {
             // chela#554 Item 4 / AC7: the cursor-up escape (`\x1b[NF`) moves
             // by VISUAL rows. A header wider than the terminal wraps and
             // occupies more rows than `lines.len()` — count wrapped rows or
@@ -1815,7 +2038,16 @@ impl TextRenderer {
             for line in lines {
                 self.write_raw(&line);
             }
+        } else {
+            self.forget_block();
         }
+    }
+
+    /// R1 I1: no block is shown any more, so no height or rows are kept for one.
+    fn forget_block(&mut self) {
+        self.status_height = 0;
+        self.last_block.clear();
+        self.last_extra.clear();
     }
 
     /// chela#348 review M3: task-boundary clear — drop the completed task's
@@ -1828,6 +2060,7 @@ impl TextRenderer {
         self.task_status = None;
         self.step_since = None;
         self.ac_times.clear();
+        self.milestones = [false; 4];
     }
 
     /// Remove the rendered block from the terminal/screen position. TTY: move
@@ -1928,6 +2161,19 @@ impl TextRenderer {
         let hidden = status.acs.len().saturating_sub(MAX_AC_ROWS);
         let rows: Vec<&(String, String, AcMark)> = status.acs.iter().take(MAX_AC_ROWS).collect();
         let mut lines = vec![header];
+        // chela#567: the milestone ticks, directly under the header (TTY only, like the tray).
+        let fired = self.milestones;
+        if let Some(row) = (self.is_tty && self.milestones_on && fired.contains(&true))
+            .then(|| milestone_row(&fired, self.max_width))
+            .flatten()
+        {
+            let paint = |c: char| match c {
+                '✓' => self.fmt_color("32", "✓"),
+                '○' => self.fmt_color("2", "○"),
+                c => c.to_string(),
+            };
+            lines.push(row.chars().map(paint).collect());
+        }
         for (raw_id, description, mark) in rows {
             let (icon, color) = match mark {
                 AcMark::Passed => ("✓", "32"),
@@ -2010,14 +2256,25 @@ impl TextRenderer {
                 failed = Some((DeliveryFailure::Write, e));
             }
         }
+        // R2 I2: notes queued while the renderer was busy go above, in this same lift
+        // (not under a running spinner: the next refresh or turn boundary takes them).
+        if failed.is_none() && self.running_spinner().is_none() {
+            let notes = self.take_agent_notes();
+            if !notes.is_empty() {
+                let _ = out.flush();
+                let mut err = self.term(true);
+                for note in notes {
+                    let _ = writeln!(err, "{note}");
+                }
+            }
+        }
         if failed.is_none() {
             failed = Self::write_and_flush(&mut out, format_args!("{line}\n")).err();
         }
         if failed.is_none() && (lifted || left) {
-            if let Some(status) = self.task_status.clone() {
-                // chela#1011 UX4: the tray can appear or go between re-pins, so the
-                // height is what this re-pin writes (the lift above used the old one).
-                let (lines, extra) = self.status_block(&status);
+            // chela#1011 UX4: the tray can appear or go between re-pins, so the
+            // height is what this re-pin writes (the lift above used the old one).
+            if let Some((lines, extra)) = self.block() {
                 self.status_height = self.block_rows(&lines);
                 self.last_block.clone_from(&lines);
                 self.last_extra = extra;
@@ -2031,6 +2288,9 @@ impl TextRenderer {
                         break;
                     }
                 }
+            } else {
+                // R1 I1: an agent-only block emptied; the lift above was its last.
+                self.forget_block();
             }
         }
         if let Some((kind, e)) = failed {
@@ -2682,6 +2942,117 @@ pub fn tray_line(views: &[BgView], cols: usize) -> Option<String> {
         .or_else(|| Some(fit_cols(&total, cols)))
 }
 
+/// chela#567: widest form of the milestone row that fits `cols` (cells and chars); a
+/// mark is never cut, so below 4 columns there is no row.
+#[must_use]
+pub fn milestone_row(fired: &[bool; 4], cols: usize) -> Option<String> {
+    let mark = |i: usize| if fired[i] { '✓' } else { '○' };
+    let part = |sep: &str| -> Vec<String> {
+        (0..4)
+            .map(|i| format!("{}{sep}{}", mark(i), Milestone::ALL[i].label()))
+            .collect()
+    };
+    first_fit(
+        vec![
+            format!("  {}", part(" ").join("  ")),
+            format!("  {}", part("").join(" ")),
+            (0..4).map(mark).collect(),
+        ],
+        cols,
+    )
+}
+
+/// chela#759: widest an agent label or tool name may be in an agent row.
+const AGENT_LABEL_COLS: usize = 32;
+
+/// The first of `forms` that fits `cols` in cells and in chars.
+fn first_fit(forms: Vec<String>, cols: usize) -> Option<String> {
+    forms
+        .into_iter()
+        .find(|f| f.width() <= cols && f.chars().count() <= cols)
+}
+
+/// `head` + the label cut to the room `tail` leaves (at least 4 columns) + `tail`.
+fn cut_label_form(head: &str, label: &str, tail: &str, cols: usize) -> Option<String> {
+    let fixed = head.width().max(head.chars().count()) + tail.width().max(tail.chars().count());
+    let room = cols.checked_sub(fixed).filter(|r| *r >= 4)?;
+    Some(format!("{head}{}{tail}", bg_label(label, room)))
+}
+
+fn tools_count(n: usize) -> String {
+    format!("{n} tool{}", if n == 1 { "" } else { "s" })
+}
+
+/// chela#759: one row per running subagent (at most `budget`, then `… +K more agents`).
+/// Per row the first form that fits wins; a count, `⧗` and ` (bg)` are never cut, only
+/// a label is; a row that cannot fit is omitted.
+#[must_use]
+pub fn agent_rows(views: &[AgentView], cols: usize, budget: usize) -> Vec<String> {
+    let shown = views.len().min(budget);
+    let mut rows: Vec<String> = views[..shown]
+        .iter()
+        .filter_map(|v| {
+            let (n, tools) = (v.tools, tools_count(v.tools));
+            let age = format_status_elapsed(v.age.as_secs());
+            let bg = if v.background { " (bg)" } else { "" };
+            let label = bg_label(&v.label, AGENT_LABEL_COLS);
+            let tail = format!("{bg} · {tools} · {age}");
+            let mut forms: Vec<String> = v
+                .last_tool
+                .iter()
+                .map(|last| {
+                    let last = bg_label(last, AGENT_LABEL_COLS);
+                    format!("  ⧗ {label}{bg} · {tools} · {last} · {age}")
+                })
+                .collect();
+            forms.push(format!("  ⧗ {label}{tail}"));
+            forms.extend(cut_label_form("  ⧗ ", &v.label, &tail, cols));
+            forms.extend([format!("  ⧗ {tools} · {age}"), format!("⧗ {n}")]);
+            first_fit(forms, cols)
+        })
+        .collect();
+    let more = views.len() - shown;
+    if more > 0 {
+        let forms = vec![
+            format!("  … +{more} more agents"),
+            format!("… +{more} more"),
+            format!("+{more}"),
+        ];
+        rows.extend(first_fit(forms, cols));
+    }
+    rows
+}
+
+/// chela#759: a finished subagent's line: `✓` for ok, else `✗` and the fixed status word.
+/// The cost goes first, then the label is cut, then `✓ <n> tools`, `✓ <n>`, else `None`.
+#[must_use]
+pub fn agent_done_line(v: &AgentDoneView, cols: usize) -> Option<String> {
+    let status = match v.status {
+        "ok" => "",
+        s @ ("timeout" | "interrupted") => s,
+        _ => "error",
+    };
+    let mark = if status.is_empty() { "✓" } else { "✗" };
+    let status = if status.is_empty() {
+        String::new()
+    } else {
+        format!(" · {status}")
+    };
+    let (n, tools) = (v.tools, tools_count(v.tools));
+    let took = format_status_elapsed(v.took.as_secs());
+    let bg = if v.background { " (bg)" } else { "" };
+    let cost = v.cost.map(|c| format!(" · ${c:.2}")).unwrap_or_default();
+    let label = bg_label(&v.label, AGENT_LABEL_COLS);
+    let tail = format!("{bg} · {tools} · {took}{status}");
+    let mut forms = vec![
+        format!("{mark} {label}{tail}{cost}"),
+        format!("{mark} {label}{tail}"),
+    ];
+    forms.extend(cut_label_form(&format!("{mark} "), &v.label, &tail, cols));
+    forms.extend([format!("{mark} {tools}"), format!("{mark} {n}")]);
+    first_fit(forms, cols)
+}
+
 /// chela#1011 UX4: the `/bg` listing — one row per entry (kind, id, label, age, idle),
 /// at most `BG_LIST_MAX` rows.
 #[must_use]
@@ -3094,6 +3465,11 @@ impl Default for TextRenderer {
 impl Drop for TextRenderer {
     fn drop(&mut self) {
         self.stop_spinner();
+        // R2 I2: notes still queued are not lost with the renderer.
+        let mut err = self.term(true);
+        for note in self.take_agent_notes() {
+            let _ = writeln!(err, "{note}");
+        }
     }
 }
 
@@ -7067,7 +7443,7 @@ mod note_tests {
 
     /// The visible screen after `bytes`: `\x1b[NF` / `\x1b[NA` go up, `\x1b[J` clears to
     /// the end, `\x1b[2K` clears the row, `\x1b[NC` goes right, colours are dropped.
-    fn screen(bytes: &[u8]) -> Vec<String> {
+    pub(super) fn screen(bytes: &[u8]) -> Vec<String> {
         let text = String::from_utf8_lossy(bytes);
         let mut rows: Vec<Vec<char>> = vec![Vec::new()];
         let (mut row, mut col) = (0usize, 0usize);
@@ -7483,7 +7859,7 @@ mod bux_goldens {
             }
         }
         assert!(
-            dirs.len() >= 3 && files >= 47,
+            dirs.len() >= 3 && files >= 70,
             "found {files} goldens in {dirs:?}"
         );
         assert!(
@@ -7615,7 +7991,11 @@ mod bux_goldens {
     }
 
     fn shown(status: ResultStatus, preview: Preview) -> ToolDisplay {
-        ToolDisplay { status, preview }
+        ToolDisplay {
+            status,
+            preview,
+            milestone: None,
+        }
     }
 
     /// One printed call and its result with a display.
@@ -8277,6 +8657,872 @@ mod bux_goldens {
             screen.push(String::new());
             screen.extend(r.last_block.iter().cloned());
             assert_golden(&format!("busy-hint.{w}x{h}.txt"), &screen.join("\n"));
+        }
+    }
+
+    // --- BUX-4 goldens (chela#567 milestones, chela#759 agent rows) ---
+
+    use super::bux4_tests::{done, task, view, views3};
+
+    /// The G4 task block: `Ship #525`, executing, four ACs, on a TTY.
+    fn g4_renderer(w: usize, milestones: bool) -> TextRenderer {
+        let mut r = renderer(w);
+        r.is_tty = true;
+        r.set_milestones(milestones);
+        r
+    }
+
+    fn g4_m1_frames(w: usize, on: bool) -> String {
+        let mut r = g4_renderer(w, on);
+        r.note_milestone(Milestone::Pr);
+        r.note_milestone(Milestone::Tests);
+        r.render_task_status(task("Ship #525", 4));
+        assert_eq!(r.status_height, r.block_rows(&r.last_block));
+        let mut screen = r.last_block.clone();
+        r.note_milestone(Milestone::Lint);
+        r.note_milestone(Milestone::Ci);
+        r.render_message("Checks passed.");
+        assert_eq!(r.status_height, r.block_rows(&r.last_block));
+        screen.push(String::new());
+        screen.extend(r.last_block.iter().cloned());
+        screen.join("\n")
+    }
+
+    /// G4-M1: the milestone row directly under the header, then all four ticked.
+    #[test]
+    fn g4_m1_milestones() {
+        for (w, h) in SIZES {
+            let text = g4_m1_frames(w, true);
+            let rows: Vec<&str> = text.lines().collect();
+            assert!(
+                rows[0].starts_with("► Ship #525") && rows[1] == "  ✓ PR  ✓ test  ○ lint  ○ CI"
+            );
+            assert!(text.contains("  ✓ PR  ✓ test  ✓ lint  ✓ CI"), "{text}");
+            assert_golden(&format!("milestones.{w}x{h}.txt"), &text);
+        }
+    }
+
+    /// G4-M2: the narrow forms; the four marks are always whole.
+    #[test]
+    fn g4_m2_milestones_narrow() {
+        for w in [12, 21, 27] {
+            let rows: Vec<String> = [[true, false, false, false], [true, true, true, true]]
+                .iter()
+                .filter_map(|fired| milestone_row(fired, w))
+                .collect();
+            for row in &rows {
+                assert!(row.width() <= w);
+                assert_eq!(row.chars().filter(|c| *c == '✓' || *c == '○').count(), 4);
+            }
+            assert_golden(&format!("milestones-narrow.{w}x24.txt"), &rows.join("\n"));
+        }
+    }
+
+    /// G4-M3: milestones off is byte-identical to a block with none fired.
+    #[test]
+    fn g4_m3_milestones_off() {
+        for (w, h) in SIZES {
+            let off = g4_m1_frames(w, false);
+            let mut r = g4_renderer(w, false);
+            r.render_task_status(task("Ship #525", 4));
+            let mut plain = r.last_block.clone();
+            r.render_message("Checks passed.");
+            plain.push(String::new());
+            plain.extend(r.last_block.iter().cloned());
+            assert_eq!(off, plain.join("\n"));
+            assert!(!off.contains("PR"), "{off}");
+            assert_golden(&format!("milestones-off.{w}x{h}.txt"), &off);
+        }
+    }
+
+    /// A TTY renderer at `w` whose agent handle reads `views`, writing into a fake terminal.
+    fn g4_agents(
+        w: usize,
+        views: &Arc<Mutex<Vec<AgentView>>>,
+    ) -> (TextRenderer, Arc<Mutex<Vec<u8>>>) {
+        let tty = Arc::new(Mutex::new(Vec::new()));
+        let mut r = renderer(w);
+        r.is_tty = true;
+        r.tty = Some(Arc::clone(&tty));
+        let v = Arc::clone(views);
+        r.set_agent_handle(Arc::new(move || v.lock().expect("views").clone()));
+        (r, tty)
+    }
+
+    /// G4-A1: no task: three live rows pin; a finish note lands above the rows left; then
+    /// a timed-out child's note.
+    #[test]
+    fn g4_a1_agent_rows_without_a_task() {
+        for (w, h) in SIZES {
+            let views = Arc::new(Mutex::new(views3()));
+            let (mut r, tty) = g4_agents(w, &views);
+            r.refresh_status_block();
+            assert_eq!((r.status_height, r.last_block.len()), (3, 3));
+            let mut text = super::note_tests::screen(&tty.lock().expect("tty")).join("\n");
+            views.lock().unwrap().remove(1);
+            let inbox = r.agent_done_inbox();
+            inbox
+                .lock()
+                .unwrap()
+                .push(done("security-reviewer", 19, 180, Some(0.42), "ok"));
+            r.refresh_status_block();
+            assert_eq!((r.status_height, r.last_block.len()), (2, 2));
+            text.push_str("\n\n");
+            text.push_str(&super::note_tests::screen(&tty.lock().expect("tty")).join("\n"));
+            views.lock().unwrap().remove(1);
+            inbox
+                .lock()
+                .unwrap()
+                .push(done("silent-failure-hunter", 0, 600, None, "timeout"));
+            r.refresh_status_block();
+            r.stop_spinner();
+            assert_eq!(r.status_height, r.block_rows(&r.last_block));
+            let rows = super::note_tests::screen(&tty.lock().expect("tty"));
+            let note = rows
+                .iter()
+                .position(|l| l.starts_with("✓ security"))
+                .expect("note");
+            let pinned = rows
+                .iter()
+                .rposition(|l| l.contains("⧗ code-reviewer"))
+                .expect("row");
+            assert!(note < pinned, "{rows:#?}");
+            text.push_str("\n\n");
+            text.push_str(&rows.join("\n"));
+            assert_golden(&format!("agent-rows-notask.{w}x{h}.txt"), &text);
+        }
+    }
+
+    /// G4-A2: task block with the milestone row, ACs, two agent rows (one `(bg)`), the tray
+    /// and the hint, in that order.
+    #[test]
+    fn g4_a2_agent_rows_with_a_task() {
+        for (w, h) in SIZES {
+            let views = Arc::new(Mutex::new(vec![
+                view("code-reviewer", false, 42, Some("read_file"), 360),
+                view("rev-a", true, 2, Some("bash"), 75),
+            ]));
+            let (mut r, _) = g4_agents(w, &views);
+            r.set_milestones(true);
+            r.note_milestone(Milestone::Pr);
+            r.set_background_handle(Arc::new(|| {
+                vec![BgView {
+                    id: "call_7".into(),
+                    kind: BgViewKind::Agent,
+                    label: "rev-a".into(),
+                    age: Duration::from_secs(75),
+                    idle: None,
+                }]
+            }));
+            r.set_input_hint_handle(Arc::new(|| Some(0)));
+            r.render_task_status(task("Ship #525", 2));
+            r.stop_spinner();
+            assert_eq!(r.status_height, r.block_rows(&r.last_block));
+            assert_golden(
+                &format!("agent-rows-task.{w}x{h}.txt"),
+                &r.last_block.join("\n"),
+            );
+        }
+    }
+
+    /// G4-A3: the narrow forms, and a `budget 2` set with its `more` row.
+    #[test]
+    fn g4_a3_agent_rows_narrow() {
+        let mut all = views3();
+        all.push(view("rev-a", true, 2, Some("bash"), 75));
+        for w in [10, 20, 30, 44] {
+            let mut rows = agent_rows(&all, w, 4);
+            rows.push(String::new());
+            rows.extend(agent_rows(&views3(), w, 2));
+            for row in &rows {
+                assert!(row.width() <= w, "{w}: {row:?}");
+            }
+            assert_golden(&format!("agent-rows-narrow.{w}x24.txt"), &rows.join("\n"));
+        }
+    }
+
+    /// G4-A4: twelve ACs leave one agent row and the `more` row; the block fits 22 rows.
+    #[test]
+    fn g4_a4_agent_rows_many_acs() {
+        for (w, h) in SIZES {
+            let views = Arc::new(Mutex::new(views3()));
+            let (mut r, _) = g4_agents(w, &views);
+            r.set_milestones(true);
+            r.note_milestone(Milestone::Tests);
+            r.render_task_status(task("Ship #525", 12));
+            r.stop_spinner();
+            assert!(r.status_height <= 22, "{}", r.status_height);
+            assert_eq!(r.status_height, r.block_rows(&r.last_block));
+            assert_golden(
+                &format!("agent-rows-many-acs.{w}x{h}.txt"),
+                &r.last_block.join("\n"),
+            );
+        }
+    }
+}
+
+/// BUX-4 chela#567 (milestone row) and chela#759 (live agent rows, finish lines).
+#[cfg(test)]
+mod bux4_tests {
+    use super::note_tests::screen;
+    use super::*;
+
+    pub(super) fn view(
+        label: &str,
+        background: bool,
+        tools: usize,
+        last: Option<&str>,
+        secs: u64,
+    ) -> AgentView {
+        AgentView {
+            label: label.into(),
+            background,
+            tools,
+            last_tool: last.map(str::to_string),
+            age: Duration::from_secs(secs),
+        }
+    }
+
+    pub(super) fn views3() -> Vec<AgentView> {
+        vec![
+            view("code-reviewer", false, 42, Some("read_file"), 360),
+            view("security-reviewer", false, 19, Some("grep"), 180),
+            view("silent-failure-hunter", false, 0, None, 0),
+        ]
+    }
+
+    pub(super) fn done(
+        label: &str,
+        tools: usize,
+        secs: u64,
+        cost: Option<f64>,
+        status: &'static str,
+    ) -> AgentDoneView {
+        AgentDoneView {
+            label: label.into(),
+            background: false,
+            tools,
+            took: Duration::from_secs(secs),
+            cost,
+            status,
+        }
+    }
+
+    pub(super) fn task(label: &str, acs: usize) -> TaskStatus {
+        TaskStatus {
+            label: label.to_string(),
+            phase: "executing".to_string(),
+            phase_step: None,
+            phase_total: None,
+            acs: (1..=acs)
+                .map(|i| (format!("ac{i}"), format!("criterion {i}"), AcMark::Pending))
+                .collect(),
+        }
+    }
+
+    type Tty = Arc<Mutex<Vec<u8>>>;
+
+    /// A TTY renderer writing into a fake terminal, its turn started.
+    fn tty_renderer(views: Option<Vec<AgentView>>) -> (TextRenderer, Tty) {
+        let tty = Arc::new(Mutex::new(Vec::new()));
+        let mut r = TextRenderer::with_settings(false, 80);
+        r.is_tty = true;
+        r.tty = Some(Arc::clone(&tty));
+        if let Some(views) = views {
+            r.set_agent_handle(Arc::new(move || views.clone()));
+        }
+        (r, tty)
+    }
+
+    #[test]
+    fn milestone_row_forms() {
+        let fired = [true, true, false, false];
+        assert_eq!(milestone_row(&fired, 3), None);
+        assert_eq!(milestone_row(&fired, 4).as_deref(), Some("✓✓○○"));
+        assert_eq!(milestone_row(&fired, 20).as_deref(), Some("✓✓○○"));
+        assert_eq!(
+            milestone_row(&fired, 21).as_deref(),
+            Some("  ✓PR ✓test ○lint ○CI")
+        );
+        assert_eq!(
+            milestone_row(&fired, 27).as_deref(),
+            Some("  ✓PR ✓test ○lint ○CI")
+        );
+        let full = "  ✓ PR  ✓ test  ○ lint  ○ CI";
+        assert_eq!(milestone_row(&fired, 28).as_deref(), Some(full));
+        assert_eq!(milestone_row(&fired, 80).as_deref(), Some(full));
+    }
+
+    /// §5.4: a milestone row carries no text, only the fixed alphabet.
+    #[test]
+    fn milestone_row_uses_a_fixed_alphabet() {
+        for bits in 0..16u8 {
+            let fired = [0, 1, 2, 3].map(|i| bits & (1 << i) != 0);
+            for cols in 0..=80 {
+                if let Some(row) = milestone_row(&fired, cols) {
+                    assert!(row.chars().all(|c| "✓○ PRtestlinCI".contains(c)), "{row:?}");
+                }
+            }
+        }
+    }
+
+    /// M-R1: a fired milestone shows under the header, and goes with the task: on
+    /// `clear_task_status`, on a new label, and on `reset_session`.
+    #[test]
+    fn milestones_reset_with_the_task() {
+        let (mut r, _) = tty_renderer(None);
+        r.set_milestones(true);
+        r.note_milestone(Milestone::Tests);
+        r.render_task_status(task("A", 1));
+        assert_eq!(r.last_block[1], "  ○ PR  ✓ test  ○ lint  ○ CI");
+        r.clear_task_status();
+        r.render_task_status(task("A", 1));
+        assert_eq!(r.last_block.len(), 2, "{:?}", r.last_block);
+        r.note_milestone(Milestone::Pr);
+        r.render_message("x");
+        assert!(r.last_block[1].contains("✓ PR"), "{:?}", r.last_block);
+        r.render_task_status(task("B", 1));
+        assert_eq!(
+            r.last_block.len(),
+            2,
+            "a new label resets: {:?}",
+            r.last_block
+        );
+        r.note_milestone(Milestone::Ci);
+        r.reset_session();
+        r.render_task_status(task("B", 1));
+        assert_eq!(r.last_block.len(), 2, "{:?}", r.last_block);
+    }
+
+    /// Off (the default), or off a TTY, there is no row, so every existing screen is unchanged.
+    #[test]
+    fn milestones_off_or_piped_add_no_row() {
+        let (mut r, _) = tty_renderer(None);
+        r.note_milestone(Milestone::Pr);
+        r.render_task_status(task("A", 1));
+        assert_eq!(r.last_block.len(), 2);
+        let mut piped = TextRenderer::with_settings(false, 80);
+        piped.set_milestones(true);
+        piped.note_milestone(Milestone::Pr);
+        assert_eq!(piped.build_task_status_lines(&task("A", 1)).len(), 2);
+    }
+
+    #[test]
+    fn agent_rows_forms() {
+        let one = [view("code-reviewer", false, 42, Some("read_file"), 360)];
+        let rows = |cols| agent_rows(&one, cols, 4);
+        assert_eq!(rows(80), ["  ⧗ code-reviewer · 42 tools · read_file · 6m"]);
+        assert_eq!(rows(45), ["  ⧗ code-reviewer · 42 tools · read_file · 6m"]);
+        assert_eq!(rows(44), ["  ⧗ code-reviewer · 42 tools · 6m"]);
+        assert_eq!(rows(30), ["  ⧗ code-revi… · 42 tools · 6m"]);
+        assert_eq!(rows(20), ["  ⧗ 42 tools · 6m"]);
+        assert_eq!(rows(10), ["⧗ 42"]);
+        assert_eq!(rows(6), ["⧗ 42"]);
+        assert!(rows(3).is_empty());
+        let bg = [view("rev", true, 1, None, 5)];
+        assert_eq!(agent_rows(&bg, 80, 4), ["  ⧗ rev (bg) · 1 tool · 5s"]);
+        let three = agent_rows(&views3(), 80, 2);
+        assert_eq!(
+            three,
+            [
+                "  ⧗ code-reviewer · 42 tools · read_file · 6m",
+                "  ⧗ security-reviewer · 19 tools · grep · 3m",
+                "  … +1 more agents",
+            ]
+        );
+        assert_eq!(
+            agent_rows(&views3(), 80, 4)[2],
+            "  ⧗ silent-failure-hunter · 0 tools · 0s"
+        );
+    }
+
+    #[test]
+    fn agent_done_line_forms() {
+        let ok = done("security-reviewer", 19, 180, Some(0.42), "ok");
+        let line = |v: &AgentDoneView, cols| agent_done_line(v, cols);
+        assert_eq!(
+            line(&ok, 80).as_deref(),
+            Some("✓ security-reviewer · 19 tools · 3m · $0.42")
+        );
+        assert_eq!(
+            line(&ok, 30).as_deref(),
+            Some("✓ security-re… · 19 tools · 3m")
+        );
+        assert_eq!(line(&ok, 12).as_deref(), Some("✓ 19 tools"));
+        assert_eq!(line(&ok, 6).as_deref(), Some("✓ 19"));
+        assert_eq!(line(&ok, 3), None);
+        let t = done("rev", 2, 61, None, "timeout");
+        assert_eq!(
+            line(&t, 80).as_deref(),
+            Some("✗ rev · 2 tools · 1m · timeout")
+        );
+        let odd = done("rev", 1, 1, None, "weird");
+        assert_eq!(
+            line(&odd, 80).as_deref(),
+            Some("✗ rev · 1 tool · 1s · error")
+        );
+    }
+
+    /// B-R3 (D2): with no task, the agent rows pin while a turn runs and are cleared before
+    /// the prompt's rule; the height always matches the rows.
+    #[test]
+    fn agent_rows_pin_without_a_task() {
+        let (mut r, tty) = tty_renderer(Some(views3()));
+        r.render_turn_start(1);
+        r.refresh_status_block();
+        r.stop_spinner();
+        assert_eq!(r.last_block.len(), 3, "{:?}", r.last_block);
+        assert_eq!(r.status_height, 3);
+        assert_eq!(r.status_height, r.block_rows(&r.last_block));
+        r.write_line("● reply");
+        assert_eq!(r.status_height, 3);
+        r.render_prompt_block();
+        assert_eq!(r.status_height, 0);
+        let rows = screen(&tty.lock().expect("tty"));
+        assert!(!rows.iter().any(|row| row.contains('⧗')), "{rows:#?}");
+        assert!(rows.iter().any(|row| row == "● reply"), "{rows:#?}");
+        // At the idle prompt nothing pins, whatever runs.
+        r.refresh_status_block();
+        assert_eq!(r.status_height, 0);
+    }
+
+    /// R4 I1: a bg agent running at the idle prompt and a manual `/compact` (the binary's
+    /// sequence: `render_compact`, the refresh, a multi-line report, the prompt). Nothing
+    /// pins at idle, so a raw report line (stream-json's path) and a routed one
+    /// (`write_note`, text mode) both stay on screen, with no `⧗` row left.
+    #[test]
+    fn idle_compact_with_a_bg_agent_pins_nothing() {
+        let bg = vec![view("bg-agent", true, 3, Some("grep"), 30)];
+        let (mut r, tty) = tty_renderer(Some(bg));
+        r.render_turn_start(1);
+        r.stop_spinner();
+        r.write_line("● reply");
+        assert_eq!(r.status_height, 1, "pinned while the turn runs");
+        r.render_turn_end("done", None, None, false, 1);
+        r.render_prompt_block();
+        assert_eq!(r.status_height, 0);
+        r.render_compact(100, 50);
+        r.stop_spinner();
+        r.refresh_status_block();
+        assert_eq!(r.status_height, 0, "no agent row at idle");
+        tty.lock()
+            .unwrap()
+            .extend_from_slice(b"[chela] /compact: first line\n");
+        r.write_note("[chela] /compact: second line");
+        r.render_prompt_block();
+        let rows = screen(&tty.lock().expect("tty"));
+        assert!(!rows.iter().any(|row| row.contains('⧗')), "{rows:#?}");
+        let report = [
+            "[chela] /compact: first line",
+            "[chela] /compact: second line",
+        ];
+        for line in ["● reply", "Compact: 100 → 50 tokens"]
+            .iter()
+            .chain(&report)
+        {
+            assert!(
+                rows.iter().any(|row| row.ends_with(line)),
+                "{line}: {rows:#?}"
+            );
+        }
+        // An error turn (no `render_turn_end`) ends at its cost line the same way.
+        r.render_turn_start(2);
+        r.add_turn_cost(None, None);
+        r.write_line("✗ [turn_error] x");
+        assert_eq!(r.status_height, 0);
+    }
+
+    /// R4 I1: another idle command (`/model`'s info block, then a raw `/goal` line) with
+    /// a bg agent running: no row pins, every line stays.
+    #[test]
+    fn idle_info_block_with_a_bg_agent_pins_nothing() {
+        let bg = vec![view("bg-agent", true, 3, Some("grep"), 30)];
+        let (mut r, tty) = tty_renderer(Some(bg));
+        r.render_turn_start(1);
+        r.stop_spinner();
+        r.write_line("● reply");
+        r.render_turn_end("done", None, None, false, 1);
+        r.render_prompt_block();
+        r.render_info_block("Model", &["model: m1", "provider: p"]);
+        r.refresh_status_block();
+        assert_eq!(r.status_height, 0);
+        tty.lock().unwrap().extend_from_slice(b"goal: ship it\n");
+        r.render_prompt_block();
+        let rows = screen(&tty.lock().expect("tty"));
+        assert!(!rows.iter().any(|row| row.contains('⧗')), "{rows:#?}");
+        for line in ["model: m1", "provider: p", "goal: ship it"] {
+            assert!(
+                rows.iter().any(|row| row.ends_with(line)),
+                "{line}: {rows:#?}"
+            );
+        }
+    }
+
+    /// R1 I1: an agent-only block that empties (last child left, or the hook gave up) is
+    /// lifted once and forgotten: the next writes erase no real output, and no row is left.
+    #[test]
+    fn emptied_agent_block_erases_no_output() {
+        let views = Arc::new(Mutex::new(views3()));
+        let (mut r, tty) = tty_renderer(None);
+        let shared = Arc::clone(&views);
+        r.set_agent_handle(Arc::new(move || shared.lock().unwrap().clone()));
+        r.render_turn_start(1);
+        r.stop_spinner();
+        r.write_line("● before");
+        assert_eq!(r.status_height, 3);
+        views.lock().unwrap().clear();
+        r.write_line("● one");
+        assert_eq!(r.status_height, 0);
+        assert!(r.last_block.is_empty() && r.last_extra.is_empty());
+        r.write_line("● two");
+        r.refresh_status_block();
+        r.write_note("note");
+        let rows = screen(&tty.lock().expect("tty"));
+        for line in ["● before", "● one", "● two", "note"] {
+            assert!(rows.iter().any(|row| row == line), "{line}: {rows:#?}");
+        }
+        assert!(!rows.iter().any(|row| row.contains('⧗')), "{rows:#?}");
+    }
+
+    /// R1 I2: subagent diagnostics (the `ChildEvent::Note` path, `note_shared`) land above
+    /// pinned agent rows: each note stays on screen and no old row is left as a ghost.
+    #[test]
+    fn agent_notes_land_above_pinned_rows() {
+        let (mut r, tty) = tty_renderer(Some(views3()));
+        r.render_turn_start(1);
+        r.stop_spinner();
+        r.write_line("● work");
+        let left = r.prompt_left_handle();
+        let shared = Mutex::new(r);
+        let notes = [
+            "[agents] timeout_secs 3 raised to floor 97",
+            "[agents] child result /x/result.json unreadable: IsADirectory",
+            "[chela] child 7 (error): no readable exit reason in result.json and events log missing; stopping parent turn",
+            "[chela] WARNING: events log cut line unreadable (boom); credit status unknown",
+        ];
+        for note in notes {
+            assert!(note_shared(&shared, &left, Some(note)));
+            shared.lock().unwrap().write_line("● more");
+        }
+        let r = shared.into_inner().unwrap();
+        let rows = screen(&tty.lock().expect("tty"));
+        for note in notes {
+            let n = rows.iter().filter(|row| row.as_str() == note).count();
+            assert_eq!(n, 1, "{note}: {rows:#?}");
+        }
+        let ghosts = rows
+            .iter()
+            .filter(|row| row.contains("⧗ code-reviewer"))
+            .count();
+        assert_eq!(ghosts, 1, "only the pinned row: {rows:#?}");
+        assert_eq!(r.status_height, 3);
+        let last = rows.iter().rev().find(|row| !row.is_empty());
+        assert!(last.is_some_and(|row| row.contains('⧗')), "{rows:#?}");
+    }
+
+    /// R2 I2 (a): a note while the renderer is held past the bounded wait (rows pinned)
+    /// is queued, not raw stderr (which would land under the rows); the next write and the
+    /// next delivery put it above the rows: no ghost row, each note once, in order.
+    #[test]
+    fn a_note_for_a_busy_renderer_waits_and_leaves_no_ghost() {
+        let (mut r, tty) = tty_renderer(Some(views3()));
+        r.render_turn_start(1);
+        r.stop_spinner();
+        r.write_line("● work");
+        let inbox = r.agent_note_inbox();
+        let shared = Arc::new(Mutex::new(r));
+        let (held, (locked, wait)) = (Arc::clone(&shared), std::sync::mpsc::channel());
+        let holder = thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            locked.send(()).unwrap();
+            thread::sleep(Duration::from_millis(500));
+        });
+        wait.recv().unwrap();
+        for note in ["[agents] busy one", "[agents] busy two"] {
+            inbox.lock().unwrap().push(note.into());
+            deliver_notes(Some(&shared), &inbox);
+        }
+        assert_eq!(inbox.lock().unwrap().len(), 2, "queued, not written raw");
+        holder.join().unwrap();
+        shared.lock().unwrap().write_line("● more");
+        inbox.lock().unwrap().push("[agents] busy three".into());
+        deliver_notes(Some(&shared), &inbox);
+        assert!(inbox.lock().unwrap().is_empty());
+        let r = Arc::into_inner(shared).unwrap().into_inner().unwrap();
+        let rows = screen(&tty.lock().expect("tty"));
+        let at = |line: &str| {
+            let hits: Vec<usize> = (0..rows.len()).filter(|&i| rows[i] == line).collect();
+            assert_eq!(hits.len(), 1, "{line} once: {rows:#?}");
+            hits[0]
+        };
+        let order = ["● work", "[agents] busy one", "[agents] busy two", "● more"];
+        let order = order.map(at);
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{rows:#?}");
+        assert!(order[3] < at("[agents] busy three"), "{rows:#?}");
+        let ghosts = rows.iter().filter(|row| row.contains("⧗ code-reviewer"));
+        assert_eq!(ghosts.count(), 1, "only the pinned row: {rows:#?}");
+        assert_eq!(r.status_height, 3);
+        let last = rows.iter().rev().find(|row| !row.is_empty());
+        assert!(last.is_some_and(|row| row.contains('⧗')), "{rows:#?}");
+    }
+
+    /// R2 I2: with no renderer nothing can be pinned, so the queued notes go raw (and the
+    /// queue empties); a dropped renderer does not lose what it still held.
+    #[test]
+    fn notes_without_a_renderer_are_not_lost() {
+        let inbox = Mutex::new(vec!["[agents] gone".to_string()]);
+        deliver_notes(None, &inbox);
+        assert!(inbox.lock().unwrap().is_empty());
+        let (r, tty) = tty_renderer(None);
+        r.agent_note_inbox()
+            .lock()
+            .unwrap()
+            .push("[agents] at drop".into());
+        drop(r);
+        let rows = screen(&tty.lock().expect("tty"));
+        assert_eq!(
+            rows.iter().filter(|row| *row == "[agents] at drop").count(),
+            1
+        );
+    }
+
+    /// R2 I2 (b): the display hook failed: the one warning is queued and the agent handle
+    /// shows no children; the next refresh writes the warning once above the rows and
+    /// unpins them, so a later raw line cannot leave a ghost row.
+    #[test]
+    fn a_failed_agent_display_warns_once_then_unpins() {
+        let dead = Arc::new(AtomicBool::new(false));
+        let (mut r, tty) = tty_renderer(None);
+        let d = Arc::clone(&dead);
+        r.set_agent_handle(Arc::new(move || {
+            if d.load(Ordering::SeqCst) {
+                Vec::new()
+            } else {
+                views3()
+            }
+        }));
+        r.render_turn_start(1);
+        r.stop_spinner();
+        r.write_line("● work");
+        assert_eq!(r.status_height, 3);
+        let warning = "[agents] live agent progress failed and is off for this session";
+        dead.store(true, Ordering::SeqCst);
+        r.agent_note_inbox().lock().unwrap().push(warning.into());
+        r.refresh_status_block();
+        assert_eq!(r.status_height, 0);
+        r.refresh_status_block();
+        r.write_line("● after");
+        let rows = screen(&tty.lock().expect("tty"));
+        assert_eq!(rows.iter().filter(|row| *row == warning).count(), 1);
+        assert!(!rows.iter().any(|row| row.contains('⧗')), "{rows:#?}");
+        assert!(rows.iter().any(|row| row == "● after"), "{rows:#?}");
+    }
+
+    /// No handle (`-p`, piped, display off): nothing pins and nothing is written.
+    #[test]
+    fn no_agent_handle_pins_nothing() {
+        let (mut r, tty) = tty_renderer(None);
+        r.render_turn_start(1);
+        r.refresh_status_block();
+        r.stop_spinner();
+        assert_eq!(r.status_height, 0);
+        assert!(tty.lock().expect("tty").is_empty());
+    }
+
+    #[test]
+    fn agent_rows_follow_the_tray_order_with_a_task() {
+        let (mut r, _) = tty_renderer(Some(views3()[..2].to_vec()));
+        r.set_milestones(true);
+        r.note_milestone(Milestone::Pr);
+        r.set_background_handle(Arc::new(|| {
+            vec![BgView {
+                id: "c1".into(),
+                kind: BgViewKind::Agent,
+                label: "rev".into(),
+                age: Duration::from_secs(5),
+                idle: None,
+            }]
+        }));
+        r.set_input_hint_handle(Arc::new(|| Some(0)));
+        r.render_task_status(task("Ship", 2));
+        let b = &r.last_block;
+        assert!(b[0].starts_with("► Ship"), "{b:?}");
+        assert!(b[1].contains("✓ PR"), "{b:?}");
+        assert!(b[2].contains("ac1") && b[3].contains("ac2"), "{b:?}");
+        assert!(
+            b[4].contains("⧗ code-reviewer") && b[5].contains("⧗ security"),
+            "{b:?}"
+        );
+        assert!(b[6].starts_with("⧗ 1 agent (rev"), "{b:?}");
+        assert!(b[7].starts_with("↵ type to queue"), "{b:?}");
+        assert_eq!(r.status_height, r.block_rows(b));
+    }
+
+    /// R11: more than 10 AC rows leave one agent row and the `more` row; ≤ 22 rows at 80x24.
+    #[test]
+    fn budget_collapses_with_many_acs() {
+        let (mut r, _) = tty_renderer(Some(views3()));
+        r.set_milestones(true);
+        r.note_milestone(Milestone::Tests);
+        r.set_background_handle(Arc::new(|| {
+            vec![BgView {
+                id: "c1".into(),
+                kind: BgViewKind::Agent,
+                label: "rev".into(),
+                age: Duration::from_secs(5),
+                idle: None,
+            }]
+        }));
+        r.set_input_hint_handle(Arc::new(|| Some(0)));
+        r.render_task_status(task("Ship", 20));
+        let agents: Vec<_> = r
+            .last_block
+            .iter()
+            .filter(|l| l.contains("⧗ code") || l.contains("more agents"))
+            .collect();
+        assert_eq!(agents.len(), 2, "{:?}", r.last_block);
+        assert!(agents[1].contains("… +2 more agents"));
+        assert!(r.status_height <= 22, "{}", r.status_height);
+        assert_eq!(r.status_height, r.block_rows(&r.last_block));
+    }
+
+    /// B-R4: a finish line waits at the idle prompt and is written once, above the block,
+    /// at the next turn; off a TTY it is dropped.
+    #[test]
+    fn agent_done_waits_at_the_idle_prompt() {
+        let (mut r, tty) = tty_renderer(Some(Vec::new()));
+        r.render_task_status(task("Ship", 1));
+        r.render_turn_start(1);
+        r.render_prompt_block();
+        let inbox = r.agent_done_inbox();
+        inbox.lock().unwrap().push(done("rev", 3, 12, None, "ok"));
+        r.refresh_status_block();
+        assert_eq!(inbox.lock().unwrap().len(), 1, "kept at the idle prompt");
+        r.render_turn_start(2);
+        r.stop_spinner();
+        assert!(inbox.lock().unwrap().is_empty());
+        r.refresh_status_block();
+        let rows = screen(&tty.lock().expect("tty"));
+        let notes: Vec<_> = rows.iter().filter(|row| row.starts_with("✓ rev")).collect();
+        assert_eq!(notes, ["✓ rev · 3 tools · 12s"], "{rows:#?}");
+        let note = rows
+            .iter()
+            .position(|row| row.starts_with("✓ rev"))
+            .unwrap();
+        let header = rows
+            .iter()
+            .rposition(|row| row.starts_with("► Ship"))
+            .unwrap();
+        assert!(note < header, "the note sits above the block: {rows:#?}");
+        let mut piped = TextRenderer::with_settings(false, 80);
+        piped
+            .agent_done_inbox()
+            .lock()
+            .unwrap()
+            .push(done("rev", 1, 1, None, "ok"));
+        piped.render_turn_start(1);
+        piped.stop_spinner();
+        assert!(piped.agent_done_inbox().lock().unwrap().is_empty());
+    }
+
+    /// A panicking agent handle never takes the renderer down; one fixed row says so.
+    #[test]
+    fn panicking_agent_handle_shows_a_fixed_row() {
+        let (mut r, _) = tty_renderer(None);
+        r.set_agent_handle(Arc::new(|| panic!("poisoned")));
+        r.render_task_status(task("Ship", 1));
+        assert_eq!(r.last_block[2], "⧗ agent progress unavailable");
+    }
+
+    fn has_count(row: &str, n: usize) -> bool {
+        row.split(|c: char| !c.is_ascii_digit())
+            .any(|t| t == n.to_string())
+    }
+
+    /// §5.2 width and count guard, 1..=200 columns: every new row fits (cells and chars);
+    /// a count, its mark and ` (bg)` are whole or the row is absent. No panic.
+    #[test]
+    fn bux4_rows_fit_every_width() {
+        let long = "a".repeat(256);
+        let labels = [
+            "code-reviewer",
+            "ผู้ตรวจสอบโค้ดที่ละเอียดมาก",
+            "代码审查员代码审查员代码审查员",
+            "❤\u{FE0F}rev❤\u{FE0F}rev❤\u{FE0F}",
+            long.as_str(),
+            "x",
+        ];
+        let sets: Vec<Vec<AgentView>> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                vec![
+                    view(l, i % 2 == 0, [0, 1, 42, 123_456][i % 4], Some(l), 4000),
+                    view(l, i % 2 == 1, 7, None, 59),
+                    view(l, true, 1, Some("read_file"), 61),
+                ]
+            })
+            .collect();
+        let fits = |row: &str, cols: usize| row.width() <= cols && row.chars().count() <= cols;
+        for cols in 1..=200 {
+            for bits in 0..16u8 {
+                let fired = [0, 1, 2, 3].map(|i| bits & (1 << i) != 0);
+                if let Some(row) = milestone_row(&fired, cols) {
+                    assert!(fits(&row, cols), "{cols}: {row:?}");
+                    assert_eq!(row.chars().filter(|c| *c == '✓' || *c == '○').count(), 4);
+                } else {
+                    assert!(cols < 4);
+                }
+            }
+            for set in &sets {
+                for v in set {
+                    let rows = agent_rows(std::slice::from_ref(v), cols, 4);
+                    assert!(!rows.is_empty() || cols < 2 + v.tools.to_string().len());
+                    for row in rows {
+                        assert!(fits(&row, cols), "{cols}: {row:?}");
+                        assert!(
+                            row.contains('⧗') && has_count(&row, v.tools),
+                            "{cols}: {row:?}"
+                        );
+                        let labelled = !row.trim_start().starts_with(&format!("⧗ {}", v.tools));
+                        if v.background && labelled {
+                            assert!(row.contains(" (bg) · "), "{cols}: {row:?}");
+                        }
+                        assert!(!row.contains("(b") || row.contains("(bg)"), "{row:?}");
+                    }
+                }
+                for budget in [1, 4] {
+                    for row in agent_rows(set, cols, budget) {
+                        assert!(fits(&row, cols), "{cols}: {row:?}");
+                        if !row.contains('⧗') {
+                            assert!(has_count(&row, set.len() - budget), "{cols}: {row:?}");
+                        }
+                    }
+                }
+                for status in ["ok", "error", "timeout", "interrupted"] {
+                    for cost in [None, Some(12.345)] {
+                        let mut d = done(&set[0].label, set[0].tools, 3725, cost, status);
+                        d.background = set[0].background;
+                        let Some(row) = agent_done_line(&d, cols) else {
+                            assert!(cols < 2 + d.tools.to_string().len(), "{cols}");
+                            continue;
+                        };
+                        assert!(fits(&row, cols), "{cols}: {row:?}");
+                        let mark = if status == "ok" { '✓' } else { '✗' };
+                        assert!(row.starts_with(mark) && has_count(&row, d.tools), "{row:?}");
+                        assert!(!row.contains("(b") || row.contains("(bg)"), "{row:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// §5.4: the finish line shows only fixed status words: an error text never reaches it.
+    #[test]
+    fn done_line_status_is_a_fixed_word() {
+        for status in ["ok", "error", "timeout", "interrupted", "sekritvalue123456"] {
+            let line = agent_done_line(&done("rev", 1, 1, None, status), 200).unwrap();
+            assert!(!line.contains("sekrit"), "{line}");
         }
     }
 }
