@@ -763,7 +763,9 @@ chela-kernel = 13238
 # 19537 -> 19592 (BUX-4 PR 1359 review r4 S1 and QA r3, loc_bump): exact +55, a LiveRow drop guard ends a child's live row as error when its run unwinds after child_start; the milestone rules resolve the cd target against the bash working directory and require it under that root after symlinks, refuse a print query anywhere and any clippy arg after the separator that is not a lint level with a lint name, and accept only cargo's own option words in the Finished record; build_display passes the working directory. Measured 19537 at cc9d3cf3, 19592 at this head via scripts/loc-gate.sh. No cap lowered.
 # 19592 -> 19626 (BUX-4 PR 1359 review r6 I1 and the 1360 lows, loc_bump): exact +34, the gh pr checks milestone needs gh's own non-TTY table with every row pass or skipping and at least one pass (exit 0 alone no longer ticks, since gh exits 0 for cancelled checks printed as fail and for all-skipped runs), cargo config and unstable -Z flags are refused, and optimized and unoptimized exclude each other in the Finished record. Measured 19592 at eb74a802, 19626 at this head via scripts/loc-gate.sh. No cap lowered.
 # 19626 -> 19645 (BUX-4 PR 1359 review r7 I1 and S1, loc_bump): exact +19, gh pr checks with the required flag never ticks the CI milestone (gh drops non-required checks before printing), and a checks row must have gh row shape (4 or 5 fields, elapsed digits and hms only, link empty or https) so a tab inside a check name cannot pose as the state field. Measured 19626 at 06982563, 19645 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 19645
+# 19645 -> 19684 (B68 chela#1338, loc_bump): exact +39, a raise keeps a non-limit close (failed write, unreadable row, late attach) and reports kept_closed, while a reached limit still reopens. Measured 19645 at origin/main 107b62e9, 19684 at this head via scripts/loc-gate.sh. No cap lowered.
+# 19684 -> 19707 (B68 chela#1338 fix r1, loc_bump): exact +23, a stored limit close is recognised by the exact cap_reason spelling and a spent counter at least that number, so a later cap or a clamp does not hide it. Measured 19684 at f38eadb3, 19707 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 19707
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1790,8 +1792,9 @@ chela-tui = 4500
 # 17662 -> 17678 (BUX-4 PR 1359 review r1 I2, loc_bump): exact +16, the display hook writes a ChildEvent::Note through note_shared above the pinned rows, and raw stderr only when the renderer is gone or busy. Measured 17662 at 382c523d, 17678 at this head via scripts/loc-gate.sh. No cap lowered.
 # 17678 -> 17687 (BUX-4 PR 1359 review r4 I1, loc_bump): exact +9, the manual compact report goes through the renderer write_note above any pinned block, raw stderr only with no renderer. Measured 17678 at cc9d3cf3, 17687 at this head via scripts/loc-gate.sh. No cap lowered.
 # 17725 -> 17756 (B65 review r1 S3a S3b S3c, loc_bump): exact +31, wire_id turns a redacted provider id into a stable placeholder and wire_tool_name shape-scrubs tool names, on tool_call, tool_result, policy events and the subagent call_id and attempt_id. Measured 17725 at 7e05d276, 17756 at this head via scripts/loc-gate.sh. No cap lowered.
+# 17756 -> 17759 (B68 chela#1338, loc_bump): exact +3, log_proactive_restore prints kept_closed the same way it prints a raise. Measured 17756 at origin/main 107b62e9, 17759 at this head via scripts/loc-gate.sh. No cap lowered.
 # 17687 -> 17725 (B65 chela#1352 #1312, loc_bump): exact +38, stream-json tool-call id and name, subagent metadata, JSON keys and policy reason and input_summary go through the JSON-aware redactor, and process_end detail goes through scrub_one_line. Measured 17687 at origin/main e8df0079, 17725 at this head via scripts/loc-gate.sh. No cap lowered.
-chela = 17756
+chela = 17759
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2155,8 +2158,8 @@ chela = 17756
 # 82693 -> 82732 (B49 chela#1288 leftovers, loc_bump): exact +39, the two bumped rows (chela-context +36, chela-hooks +2) plus chela-rpc +1 and chela-policy +1 under their own caps, minus chela-kernel -1 (PostCompact push reflow). Measured 82693 at origin/main ead12880, 82732 at this head via scripts/loc-gate.sh. No cap lowered.
 # 84005 -> 84170 (B54 chela#1192 #1309 #1296 #1120, loc_bump): exact +165, the sum of the bumped rows (chela-kernel +19, chela-providers +80, chela-tools +3, chela-transport +7, chela +56). Measured 84005 at origin/main 4ba68403 (after B53 and release 1.53.0), 84170 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
-# 88957 to 88990 (B65 review r1 I1 I2 S3a S3b S3c S6, loc_bump): exact +33, the bumped rows chela-context +2 and chela +31. Measured 88957 at 7e05d276, 88990 at this head via scripts/loc-gate.sh. No cap lowered.
-max = 88990
+# 89032 to 89055 (B68 chela#1338 fix r1, loc_bump): exact plus 23, the bumped row chela-tools plus 23. Measured 89032 at f38eadb3, 89055 at this head via scripts/loc-gate.sh. No cap lowered.
+max = 89055
 # 88873 -> 88957 (B65 chela#1358 #1312 #1352, loc_bump): exact +84, the bumped rows chela-context +46 and chela +38. Measured 88873 at origin/main e8df0079, 88957 at this head via scripts/loc-gate.sh. No cap lowered.
 # 87897 -> 88873 (BUX-4 chela#567 #759 with PR 1359 review r1 r2 r4 r6 r7 and QA r1 r2 r3, loc_bump): exact +976, the bumped rows chela-kernel +46, chela-tools +501, chela-transport +344 and chela +85. Measured 87897 at 766b2d40, 88451 at 382c523d, 88580 at 479322e4, 88747 at cc9d3cf3, 88820 at eb74a802, 88854 at 06982563, 88873 at this head via scripts/loc-gate.sh. No cap lowered.
 # 87743 -> 87897 (BUX-3 review r11 I1 S2 S3, loc_bump): exact +154, the bumped rows chela-context +21 and chela-transport +133. Measured 87743 at 46bde4fb, 87897 at this head via scripts/loc-gate.sh. No cap lowered.

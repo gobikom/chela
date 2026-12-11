@@ -5977,6 +5977,9 @@ fn log_proactive_restore(
             to: to.into(),
         });
     }
+    if let Some(reason) = &restore.kept_closed {
+        elog!("[proactive] stayed closed: {reason} (a raise lifts only a reached limit)");
+    }
     if restore.resumed {
         if let Some(budget) = budget {
             elog!("[proactive] budget restored: {}", budget.status());

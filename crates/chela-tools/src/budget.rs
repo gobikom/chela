@@ -91,6 +91,8 @@ pub struct Restore {
     pub clamped: Vec<(&'static str, String)>,
     /// `(stored, requested)` when `raise` widened at least one limit.
     pub raised: Option<(Limits, Limits)>,
+    /// A raise stored the new limits but left a non-limit close in place, with this reason.
+    pub kept_closed: Option<String>,
     /// Why the budget was closed instead of restored (unreadable row, late attach, failed write).
     pub problem: Option<String>,
 }
@@ -313,6 +315,55 @@ impl ProactiveBudget {
         None
     }
 
+    /// Whether `reason` is a limit this spend actually reached.
+    ///
+    /// The text must be exactly what [`Self::cap_reason`] or the count refusal writes:
+    /// `max_wakes` / `max_spawns` / `max_forks` / `max_usd` / `max_tokens`, one space, the
+    /// number in that formatter's spelling, then ` reached`. The matching counter must be
+    /// at least that number, so a later cap or a clamped limit does not hide a real close,
+    /// and a string that only looks like one (a write error, a trailing space, a count this
+    /// spend never hit) stays closed.
+    fn is_held_limit_close(spent: &Spent, reason: &str) -> bool {
+        let Some(body) = reason.strip_suffix(" reached") else {
+            return false;
+        };
+        let Some((name, number)) = body.split_once(' ') else {
+            return false;
+        };
+        if number.is_empty() || number.contains(' ') {
+            return false;
+        }
+        let same = |text: &str, shown: &str| text == shown;
+        match name {
+            "max_wakes" => number
+                .parse::<u32>()
+                .ok()
+                .filter(|n| same(number, &format!("{n}")))
+                .is_some_and(|n| spent.wakes >= n),
+            "max_spawns" => number
+                .parse::<u32>()
+                .ok()
+                .filter(|n| same(number, &format!("{n}")))
+                .is_some_and(|n| spent.spawns >= n),
+            "max_forks" => number
+                .parse::<u32>()
+                .ok()
+                .filter(|n| same(number, &format!("{n}")))
+                .is_some_and(|n| spent.forks >= n),
+            "max_tokens" => number
+                .parse::<u64>()
+                .ok()
+                .filter(|n| same(number, &format!("{n}")))
+                .is_some_and(|n| spent.tokens >= n),
+            "max_usd" => number
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && same(number, &format!("{n}")))
+                .is_some_and(|n| spent.usd >= n),
+            _ => false,
+        }
+    }
+
     fn refuse(state: &mut State, reason: String) -> Refusal {
         let first = !state.notified;
         state.notified = true;
@@ -377,8 +428,20 @@ impl ProactiveBudget {
                 state.spent = spent_of(&row);
                 state.closed = row.closed.clone();
                 if raise && any_wider {
+                    // chela#1338: a raise lifts a reached limit only. A close for an
+                    // unreadable row, a late attach or a failed write stays, with its reason.
+                    let kept = row
+                        .closed
+                        .clone()
+                        .filter(|reason| !Self::is_held_limit_close(&state.spent, reason));
                     state.limits = raised_to.clone();
-                    state.closed = Self::cap_reason(&state);
+                    state.closed = match kept {
+                        Some(reason) => {
+                            restore.kept_closed = Some(reason.clone());
+                            Some(reason)
+                        }
+                        None => Self::cap_reason(&state),
+                    };
                     let stored = state.stored();
                     let result = ledger
                         .reopen(&stored)
@@ -992,6 +1055,7 @@ mod tests {
         let restore = again.attach_ledger(store.proactive_ledger().expect("ledger"), true);
         let (from, to) = restore.raised.clone().expect("raised");
         assert_eq!((from.max_wakes, to.max_wakes), (1, 3));
+        assert!(restore.kept_closed.is_none(), "a limit close is lifted");
         assert!(again.exhausted().is_none(), "reopened");
         again.charge(Kind::Wake).expect("second wake");
         assert_eq!(stored(&store).max_wakes, 3);
@@ -1193,6 +1257,161 @@ mod tests {
             .load()
             .expect("load")
             .is_none());
+    }
+
+    /// chela#1338: an open row raised to wider limits stays open, as before.
+    #[test]
+    fn raise_of_an_open_row_stays_open() {
+        let (_p, store, b) = attached("raise-open", limits(2, 5, 5));
+        b.charge(Kind::Wake).expect("wake");
+        assert!(b.exhausted().is_none(), "the row is open");
+        let again = ProactiveBudget::new(limits(5, 5, 5));
+        let restore = again.attach_ledger(store.proactive_ledger().expect("ledger"), true);
+        assert!(restore.raised.is_some());
+        assert!(restore.kept_closed.is_none());
+        assert!(again.exhausted().is_none());
+        again.charge(Kind::Wake).expect("still open");
+        assert_eq!(stored(&store).max_wakes, 5);
+        assert_eq!(stored(&store).closed, None);
+    }
+
+    /// chela#1338: a raise must not clear a close that is not a reached limit.
+    /// The row holds the failed-write reason `charge` records (`record_unsaved` /
+    /// `close_with`); wider limits are asked for and must be stored, but the close stays.
+    #[test]
+    fn raise_keeps_a_non_limit_close() {
+        let reason = "proactive state write failed: disk I/O error";
+        let (_p, store, b) = attached("raise-keeps-close", limits(1, 5, 5));
+        b.charge(Kind::Wake).expect("wake");
+        b.close(reason);
+        assert_eq!(stored(&store).closed.as_deref(), Some(reason));
+        let again = ProactiveBudget::new(limits(4, 5, 5));
+        let restore = again.attach_ledger(store.proactive_ledger().expect("ledger"), true);
+        assert_eq!(restore.kept_closed.as_deref(), Some(reason));
+        assert!(restore.raised.is_some(), "the new limits were asked for");
+        assert_eq!(
+            again.exhausted().as_deref(),
+            Some(reason),
+            "a raise reopened a non-limit close"
+        );
+        assert_eq!(stored(&store).closed.as_deref(), Some(reason));
+        assert_eq!(
+            stored(&store).max_wakes,
+            4,
+            "the new limits are still stored"
+        );
+        let refused = again.charge(Kind::Wake).expect_err("still closed");
+        assert_eq!(refused.reason, reason);
+    }
+
+    /// chela#1338: an unreadable-row close and a late-attach close survive a raise.
+    #[test]
+    fn raise_keeps_unreadable_and_late_attach_closes() {
+        for reason in [
+            "stored proactive state unreadable",
+            "proactive ledger attached late (internal ordering error: restart the session and report it)",
+        ] {
+            let (_p, store, b) = attached("raise-keeps-safety", limits(2, 5, 5));
+            b.charge(Kind::Wake).expect("wake");
+            b.close(reason);
+            let again = ProactiveBudget::new(limits(6, 5, 5));
+            let restore = again.attach_ledger(store.proactive_ledger().expect("ledger"), true);
+            assert_eq!(restore.kept_closed.as_deref(), Some(reason), "{reason}");
+            assert_eq!(again.exhausted().as_deref(), Some(reason), "{reason}");
+            assert_eq!(stored(&store).closed.as_deref(), Some(reason), "{reason}");
+            assert_eq!(stored(&store).max_wakes, 6, "{reason}");
+            assert_eq!(
+                again.charge(Kind::Wake).expect_err("closed").reason,
+                reason,
+                "{reason}"
+            );
+        }
+    }
+
+    /// chela#1338 fix r1: tokens closed the row, then USD passed its cap too. A raise of
+    /// both must reopen. The stored reason is the token one, not the USD one recomputed now.
+    #[test]
+    fn raise_reopens_when_a_later_cap_hides_the_stored_limit() {
+        let (_p, store, b) = attached(
+            "raise-hidden-cap",
+            Limits {
+                max_usd: Some(1.0),
+                max_tokens: Some(1),
+                ..limits(5, 5, 5)
+            },
+        );
+        b.add_cost(Some(0.0), Some(1));
+        assert_eq!(b.exhausted().as_deref(), Some("max_tokens 1 reached"));
+        b.add_cost(Some(1.0), Some(0));
+        assert_eq!(
+            stored(&store).closed.as_deref(),
+            Some("max_tokens 1 reached")
+        );
+        let again = ProactiveBudget::new(Limits {
+            max_usd: Some(9.0),
+            max_tokens: Some(9),
+            ..limits(5, 5, 5)
+        });
+        let restore = again.attach_ledger(store.proactive_ledger().expect("ledger"), true);
+        assert!(
+            restore.kept_closed.is_none(),
+            "a later cap hid the stored limit: {restore:?}"
+        );
+        assert!(again.exhausted().is_none(), "{:?}", again.exhausted());
+        assert_eq!(stored(&store).closed, None);
+        assert_eq!(stored(&store).max_tokens, Some(9));
+    }
+
+    /// chela#1338 fix r1: a count close survives a clamp, then a raise must still lift it.
+    /// The stored reason names the limit that was reached, not the narrower limit now held.
+    #[test]
+    fn raise_reopens_a_count_close_after_a_clamp() {
+        let (_p, store, b) = attached("raise-after-clamp", limits(2, 5, 5));
+        b.charge(Kind::Wake).expect("first");
+        b.charge(Kind::Wake).expect("second");
+        assert_eq!(
+            b.charge(Kind::Wake).expect_err("full").reason,
+            "max_wakes 2 reached"
+        );
+        assert_eq!(
+            stored(&store).closed.as_deref(),
+            Some("max_wakes 2 reached")
+        );
+        let clamped = ProactiveBudget::new(limits(1, 5, 5));
+        let clamped_restore =
+            clamped.attach_ledger(store.proactive_ledger().expect("ledger"), false);
+        assert!(clamped_restore.raised.is_none());
+        assert_eq!(clamped.limits().max_wakes, 1);
+        assert_eq!(stored(&store).max_wakes, 1);
+        assert_eq!(
+            stored(&store).closed.as_deref(),
+            Some("max_wakes 2 reached")
+        );
+        let again = ProactiveBudget::new(limits(9, 5, 5));
+        let restore = again.attach_ledger(store.proactive_ledger().expect("ledger"), true);
+        assert!(
+            restore.kept_closed.is_none(),
+            "the clamp hid the count that was reached: {restore:?}"
+        );
+        assert!(again.exhausted().is_none(), "{:?}", again.exhausted());
+        again.charge(Kind::Wake).expect("reopened");
+        assert_eq!(stored(&store).max_wakes, 9);
+        assert_eq!(stored(&store).closed, None);
+    }
+
+    /// chela#1338 fix r1: `max_wakes 2 reached` is not a limit close when only 1 wake was spent.
+    #[test]
+    fn raise_keeps_a_count_close_the_spend_never_reached() {
+        let reason = "max_wakes 2 reached";
+        let (_p, store, b) = attached("raise-near-miss", limits(5, 5, 5));
+        b.charge(Kind::Wake).expect("one");
+        b.close(reason);
+        let again = ProactiveBudget::new(limits(9, 5, 5));
+        let restore = again.attach_ledger(store.proactive_ledger().expect("ledger"), true);
+        assert_eq!(restore.kept_closed.as_deref(), Some(reason));
+        assert_eq!(again.exhausted().as_deref(), Some(reason));
+        assert_eq!(stored(&store).closed.as_deref(), Some(reason));
+        assert_eq!(again.charge(Kind::Wake).expect_err("closed").reason, reason);
     }
 
     /// T-ATTACH-TWICE: a second ledger is refused and closes the budget.
