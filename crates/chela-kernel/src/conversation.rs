@@ -2870,6 +2870,12 @@ pub struct ConversationRuntime<C, T> {
     /// trait doc for why a credential-aware engine must be able to tell the two apart.
     policy_context: Option<PolicyContext>,
     system_prompt: Vec<String>,
+    /// chela#1346: the intent-nudge text this session may add — `Some` for a
+    /// plain interactive text session that did not opt out, even when the
+    /// session started on an agent model (`None` when the nudge is disabled).
+    /// [`Self::rebuild_model_guidance`] uses it as both the text removed and the
+    /// text added, so a crossing `/model` switch matches a fresh session.
+    intent_nudge_section: Option<String>,
     max_iterations: usize,
     usage_tracker: UsageTracker,
     /// chela#884/#870: the session's spend, call by call at the model active after each
@@ -3146,6 +3152,7 @@ where
             compact_transcript_dir: None,
             policy_context: None,
             system_prompt,
+            intent_nudge_section: None,
             max_iterations: usize::MAX,
             usage_tracker,
             spend,
@@ -3964,6 +3971,27 @@ where
     ) -> Self {
         self.model_table = table;
         self
+    }
+
+    /// chela#1346: name the intent-nudge section this session may add. `None`
+    /// (also the default) makes [`Self::rebuild_model_guidance`] a no-op for the
+    /// nudge, keeping an opted-out session opted out across a model switch.
+    #[must_use]
+    pub fn with_intent_nudge(mut self, section: Option<impl Into<String>>) -> Self {
+        self.intent_nudge_section = section.map(Into::into);
+        self
+    }
+
+    /// chela#1346: rebuild exactly the planning-guidance and intent-nudge
+    /// sections after a `/model` switch that crosses the agent/direct boundary.
+    /// Every other system-prompt section keeps its bytes and relative order.
+    /// A same-mode switch must not call this; callers compare the prefixes.
+    pub fn rebuild_model_guidance(&mut self, is_agent_model: bool) {
+        crate::prompt::rebuild_model_guidance(
+            &mut self.system_prompt,
+            is_agent_model,
+            self.intent_nudge_section.as_deref(),
+        );
     }
 
     /// chela#287: configure verify-before-done gate.
@@ -16721,6 +16749,64 @@ for line in sys.stdin:
         let after = requests[1].task_state.as_deref().expect("second state");
         assert!(before.contains("[ ] AC1"), "{before}");
         assert!(after.contains("[x] AC1"), "{after}");
+    }
+
+    /// chela#1346: a `/model` switch that crosses the agent/direct boundary
+    /// rebuilds the two model-mode sections in the NEXT request's system
+    /// prompt; a same-mode switch sends it byte-identically.
+    #[test]
+    fn a_crossing_model_switch_rebuilds_the_model_guidance_in_the_next_request() {
+        struct Observe(Rc<RefCell<Vec<ApiRequest>>>);
+        impl ApiClient for Observe {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.0.borrow_mut().push(request);
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        let nudge = "Before a batch of tool calls, write one short sentence.";
+        let direct_prompt = vec![
+            "identity".to_string(),
+            "tail".to_string(),
+            crate::prompt::PLANNING_GUIDANCE.to_string(),
+            nudge.to_string(),
+        ];
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Observe(observed.clone()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            direct_prompt.clone(),
+        )
+        .with_intent_nudge(Some(nudge));
+
+        runtime.rebuild_model_guidance(true);
+        runtime.run_turn("to agent").expect("turn");
+        // A same-mode switch must not call this; if it does, it is idempotent.
+        runtime.rebuild_model_guidance(true);
+        runtime.run_turn("still agent").expect("turn");
+        runtime.rebuild_model_guidance(false);
+        runtime.run_turn("back to direct").expect("turn");
+
+        let requests = observed.borrow();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[0].system_prompt,
+            vec!["identity".to_string(), "tail".to_string()]
+        );
+        assert_eq!(
+            requests[0].system_prompt, requests[1].system_prompt,
+            "a same-mode switch is byte-identical"
+        );
+        assert_eq!(requests[2].system_prompt, direct_prompt);
+        assert!(!requests[0]
+            .system_prompt
+            .iter()
+            .any(|s| s == crate::prompt::PLANNING_GUIDANCE));
+        assert!(!requests[0].system_prompt.iter().any(|s| s == nudge));
     }
 
     /// chela#285 review: agent/subprocess bridge-mode regression. The client

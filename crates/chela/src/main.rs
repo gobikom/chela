@@ -4444,6 +4444,22 @@ fn subagent_event_sink(
     })
 }
 
+/// chela#1346: the model-mode guidance sections a session starts with — the
+/// planning guidance for a direct-API model and the intent nudge when this
+/// session enabled it (plain interactive text, not hermetic). Built through the
+/// SAME kernel builder a crossing `/model` switch rebuilds from, so a switched
+/// session matches a fresh one on the new model.
+fn session_model_guidance(
+    is_agent_model: bool,
+    intent_nudge_on: bool,
+    hermetic: bool,
+) -> Vec<String> {
+    chela_kernel::model_guidance_sections(
+        is_agent_model,
+        (intent_nudge_on && !hermetic).then_some(intent_nudge::INTENT_NUDGE),
+    )
+}
+
 fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
     build_runtime_with_emitter(options, None, None)
 }
@@ -4923,17 +4939,15 @@ fn build_runtime_with_emitter(
             chela_kernel::BUILTIN_NAMES.join(", ")
         );
     }
-    // chela#347 (AC6): proactive planning guidance for direct-API models.
-    if !is_agent_model {
-        system_prompt.push(chela_kernel::PLANNING_GUIDANCE.to_string());
-    }
-    // chela#1011 UX5b: the intent-line nudge (plain `--interactive` text sessions only).
-    intent_nudge::apply_intent_nudge(
-        &mut system_prompt,
-        options.intent_nudge,
+    // chela#347 (AC6) + chela#1011 UX5b, one builder since chela#1346: the planning
+    // guidance and the intent nudge a session starts with come from
+    // `model_guidance_sections`, the same builder a crossing `/model` switch rebuilds
+    // from — so a switched session matches a fresh one on the new model.
+    system_prompt.extend(session_model_guidance(
         is_agent_model,
+        options.intent_nudge,
         hermetic,
-    );
+    ));
 
     // chela#750: the `agent` tool. Never offered to a `--tools` child (a subagent
     // cannot spawn subagents), to agent/ parents, or to --self-test.
@@ -5724,6 +5738,9 @@ fn build_runtime_with_emitter(
     .with_max_iterations(config.loop_config().max_iterations)
     .with_max_retries(config.loop_config().max_retries)
     .with_verify_config(config.verify_config().clone())
+    // chela#1346: keep the nudge text the session may add so a crossing `/model`
+    // switch can rebuild the model-mode guidance sections exactly.
+    .with_intent_nudge((options.intent_nudge && !hermetic).then_some(intent_nudge::INTENT_NUDGE))
     .with_model_table(model_table.clone());
 
     // chela#412 Phase 4: apply --recall override BEFORE memory connection.
@@ -9191,30 +9208,6 @@ fn handle_model_command(
     let normalized = chela_providers::fallback::normalize_model_name(
         &registry.map_or(arg.clone(), |r| r.resolve(&arg)),
     );
-    // The startup parser hard-rejects agent/ models for --fallback (they are
-    // subprocess clients outside this switching surface) — the runtime command
-    // enforces the same guard so both entry points agree. chela#639 review: this
-    // checked only chela/, so `/model agent/x` built an unbridged, policy-free
-    // Claude Code client; build_bare_client now refuses both prefixes as well.
-    if normalized.starts_with(chela_providers::AGENT_MODEL_PREFIX)
-        || normalized.starts_with(chela_providers::CHELA_MODEL_PREFIX)
-    {
-        out(&format!(
-            "[model] agent/ models cannot be switched to at runtime — restart with \
-             --model {normalized}"
-        ));
-        return;
-    }
-    let from = runtime
-        .api_client_mut()
-        .active_model()
-        .map(str::to_string)
-        .unwrap_or_else(|| model_for_pricing.clone());
-    if from == normalized {
-        out(&format!("[model] {normalized} is already active"));
-        return;
-    }
-    let in_chain = runtime.api_client_mut().find_model(&normalized).is_some();
     // chela#748: a candidate built for /model must carry the active client's
     // extra_tools (the `skill` tool, MCP server tools) — otherwise they
     // silently vanish on switch. Read + pairing live in
@@ -9226,13 +9219,12 @@ fn handle_model_command(
         use_subscription_auth,
         secret_redactor,
     );
-    match apply_model_switch(
-        runtime.api_client_mut().as_mut(),
-        &from,
-        &normalized,
-        &mut build,
-    ) {
-        Ok(to) => {
+    // chela#1346: ONE resolver for every `/model` success path. It still refuses
+    // to BUILD a new agent/ or chela/ client (chela#639), but allows a switch to
+    // an agent/ candidate already in the chain, and rebuilds the model-mode
+    // guidance on any agent/direct crossing.
+    match switch_model_with_guidance(runtime, &mut build, &normalized, model_for_pricing) {
+        ModelSwitch::Switched { from, to, in_chain } => {
             *model_for_pricing = to.clone();
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).set_model_name(&to);
@@ -9260,7 +9252,10 @@ fn handle_model_command(
                 ));
             }
         }
-        Err(message) => {
+        ModelSwitch::Message(message) => {
+            out(&message);
+        }
+        ModelSwitch::Failed(message) => {
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_error("model", &message, true);
             } else {
@@ -9300,6 +9295,63 @@ fn apply_model_switch(
             Some((gi, mi)) => client.switch_model(gi, mi),
             None => Err(format!("{normalized} not found after adding it")),
         })
+}
+
+/// chela#1346: the outcome of resolving one `/model <name>` request once the name
+/// is normalized. Every successful switch — including a return to an `agent/`
+/// model already in the chain — comes from [`switch_model_with_guidance`], so
+/// exactly ONE crossing check rebuilds the model-mode guidance sections.
+enum ModelSwitch {
+    Switched {
+        from: String,
+        to: String,
+        in_chain: bool,
+    },
+    /// An ordinary refusal; `message` is already the `[model]` line to print.
+    Message(String),
+    /// `apply_model_switch` failed; the caller renders this like an error.
+    Failed(String),
+}
+
+/// chela#1346: apply a `/model <name>` switch and rebuild the model-mode
+/// guidance sections when (and only when) it crosses the agent/direct boundary.
+///
+/// chela#639 still refuses to BUILD a new `agent/` or `chela/` client at runtime,
+/// but a candidate already in the chain may be switched back to — that is the
+/// direct → `agent/` direction the rebuild exists for, and it must not be
+/// skipped by an early return. Both directions share the crossing check here.
+fn switch_model_with_guidance(
+    runtime: &mut ConversationRuntime<Box<dyn chela_kernel::ApiClient>, ChelaToolExecutor>,
+    build: ClientBuilder<'_>,
+    normalized: &str,
+    fallback_model: &str,
+) -> ModelSwitch {
+    let in_chain = runtime.api_client_mut().find_model(normalized).is_some();
+    if normalized.starts_with(chela_providers::CHELA_MODEL_PREFIX)
+        || (normalized.starts_with(chela_providers::AGENT_MODEL_PREFIX) && !in_chain)
+    {
+        return ModelSwitch::Message(format!(
+            "[model] agent/ models cannot be switched to at runtime — restart with --model {normalized}"
+        ));
+    }
+    let from = runtime
+        .api_client_mut()
+        .active_model()
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback_model.to_string());
+    if from == normalized {
+        return ModelSwitch::Message(format!("[model] {normalized} is already active"));
+    }
+    match apply_model_switch(runtime.api_client_mut().as_mut(), &from, normalized, build) {
+        Ok(to) => {
+            let to_agent = to.starts_with(chela_providers::AGENT_MODEL_PREFIX);
+            if from.starts_with(chela_providers::AGENT_MODEL_PREFIX) != to_agent {
+                runtime.rebuild_model_guidance(to_agent);
+            }
+            ModelSwitch::Switched { from, to, in_chain }
+        }
+        Err(message) => ModelSwitch::Failed(message),
+    }
 }
 
 /// chela#347 (AC3): the delegation callback safety net, shared by BOTH CLI
@@ -17488,6 +17540,225 @@ truncated-stream gap"
             "the closure must build candidates carrying the tools it was given"
         );
         assert_eq!(built.extra_tools()[0].name, "skill");
+    }
+
+    // ── chela#1346 review round 1: a crossing /model switch rebuilds guidance ──
+
+    /// The model-mode sections a fresh session starts with, built by the SAME
+    /// function `build_runtime` uses (`session_model_guidance`), so a switched
+    /// prompt can be compared against a genuinely fresh one.
+    fn fresh_prompt(is_agent_model: bool) -> Vec<String> {
+        let mut prompt = vec!["identity".to_string(), "tail".to_string()];
+        prompt.extend(super::session_model_guidance(is_agent_model, true, false));
+        prompt
+    }
+
+    /// A chain-backed mock so the REAL resolver (`switch_model_with_guidance`) can
+    /// move between a direct model and an `agent/` model already in the chain. It
+    /// records every request so a turn's system prompt can be asserted.
+    type SeenRequests = std::rc::Rc<std::cell::RefCell<Vec<chela_kernel::ApiRequest>>>;
+    type TestRuntime = chela_kernel::ConversationRuntime<
+        Box<dyn chela_kernel::ApiClient>,
+        super::ChelaToolExecutor,
+    >;
+
+    struct ChainModelClient {
+        active: String,
+        candidates: Vec<String>,
+        seen: SeenRequests,
+    }
+
+    impl chela_kernel::ApiClient for ChainModelClient {
+        fn stream(
+            &mut self,
+            request: chela_kernel::ApiRequest,
+        ) -> Result<chela_kernel::StreamOutcome, chela_kernel::RuntimeError> {
+            self.seen.borrow_mut().push(request);
+            Ok(chela_kernel::StreamOutcome {
+                events: vec![
+                    chela_kernel::AssistantEvent::TextDelta("ok".to_string()),
+                    chela_kernel::AssistantEvent::MessageStop,
+                ],
+                provider_finished: true,
+            })
+        }
+        fn active_model(&self) -> Option<&str> {
+            Some(&self.active)
+        }
+        fn find_model(&self, name: &str) -> Option<(usize, usize)> {
+            self.candidates
+                .iter()
+                .position(|c| c == name)
+                .map(|i| (0, i))
+        }
+        fn switch_model(&mut self, _group: usize, model: usize) -> Result<String, String> {
+            self.active = self.candidates[model].clone();
+            Ok(self.active.clone())
+        }
+    }
+
+    fn chain_runtime(
+        active: &str,
+        candidates: &[&str],
+        system_prompt: Vec<String>,
+        nudge: Option<&str>,
+    ) -> (TestRuntime, SeenRequests) {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let client: Box<dyn chela_kernel::ApiClient> = Box::new(ChainModelClient {
+            active: active.to_string(),
+            candidates: candidates.iter().map(|c| (*c).to_string()).collect(),
+            seen: seen.clone(),
+        });
+        let runtime = super::ConversationRuntime::new(
+            chela_kernel::Session::new(),
+            client,
+            super::ChelaToolExecutor::new(),
+            chela_kernel::PermissionPolicy::allow_all(),
+            system_prompt,
+        )
+        .with_intent_nudge(nudge);
+        (runtime, seen)
+    }
+
+    /// I1 (review round 1): a `/model` switch across the agent/direct boundary
+    /// rebuilds the model-mode sections in the NEXT request — in BOTH directions,
+    /// through the real resolver. Before the fix the direct → agent direction hit
+    /// the agent guard's early return and never rebuilt.
+    #[test]
+    fn a_crossing_model_switch_rebuilds_guidance_both_directions() {
+        let nudge = super::intent_nudge::INTENT_NUDGE;
+        let direct_prompt = fresh_prompt(false);
+        let (mut runtime, seen) = chain_runtime(
+            "glm-5.2",
+            &["glm-5.2", "agent/claude-opus-4-6"],
+            direct_prompt.clone(),
+            Some(nudge),
+        );
+        let mut build = |_: &str| -> Result<Box<dyn chela_kernel::ApiClient>, String> {
+            Err("must not build an in-chain model".to_string())
+        };
+
+        // direct -> agent
+        match super::switch_model_with_guidance(
+            &mut runtime,
+            &mut build,
+            "agent/claude-opus-4-6",
+            "glm-5.2",
+        ) {
+            super::ModelSwitch::Switched { to, .. } => {
+                assert_eq!(to, "agent/claude-opus-4-6")
+            }
+            _ => panic!("direct -> agent must switch"),
+        }
+        runtime.run_turn("to agent").expect("turn");
+        let agent_prompt = seen
+            .borrow()
+            .last()
+            .expect("a request")
+            .system_prompt
+            .clone();
+        assert_eq!(
+            agent_prompt,
+            fresh_prompt(true),
+            "agent sections, section by section"
+        );
+        assert!(
+            !agent_prompt
+                .iter()
+                .any(|s| s == chela_kernel::PLANNING_GUIDANCE),
+            "an agent/ model gets no planning guidance"
+        );
+        assert!(
+            !agent_prompt.iter().any(|s| s == nudge),
+            "no direct-mode nudge"
+        );
+
+        // agent -> direct
+        match super::switch_model_with_guidance(&mut runtime, &mut build, "glm-5.2", "agent/x") {
+            super::ModelSwitch::Switched { to, .. } => assert_eq!(to, "glm-5.2"),
+            _ => panic!("agent -> direct must switch"),
+        }
+        runtime.run_turn("back to direct").expect("turn");
+        let back_prompt = seen
+            .borrow()
+            .last()
+            .expect("a request")
+            .system_prompt
+            .clone();
+        assert_eq!(back_prompt, direct_prompt, "the direct sections come back");
+        assert_eq!(
+            back_prompt,
+            fresh_prompt(false),
+            "matches a fresh direct session"
+        );
+    }
+
+    /// A `/model` request for an `agent/` model that is NOT in the chain is still
+    /// refused (chela#639) and leaves the prompt untouched.
+    #[test]
+    fn switching_to_an_unbuilt_agent_model_is_still_refused() {
+        let nudge = super::intent_nudge::INTENT_NUDGE;
+        let (mut runtime, _seen) =
+            chain_runtime("glm-5.2", &["glm-5.2"], fresh_prompt(false), Some(nudge));
+        let mut build = |_: &str| -> Result<Box<dyn chela_kernel::ApiClient>, String> {
+            Err("must not build".to_string())
+        };
+        match super::switch_model_with_guidance(
+            &mut runtime,
+            &mut build,
+            "agent/claude-opus-4-6",
+            "glm-5.2",
+        ) {
+            super::ModelSwitch::Message(message) => assert!(
+                message.contains("cannot be switched to at runtime"),
+                "{message}"
+            ),
+            _ => panic!("a new agent/ client must stay refused"),
+        }
+    }
+
+    /// I2 (review round 1): session start and a crossing switch build the
+    /// model-mode sections from the same builder, so "fresh A, switch to B"
+    /// equals "fresh B" section by section — both directions, REAL nudge text.
+    #[test]
+    fn a_switched_session_prompt_matches_a_fresh_session_in_both_directions() {
+        let nudge = super::intent_nudge::INTENT_NUDGE;
+
+        // fresh direct -> switch to agent == fresh agent
+        let mut prompt = fresh_prompt(false);
+        chela_kernel::rebuild_model_guidance(&mut prompt, true, Some(nudge));
+        assert_eq!(prompt, fresh_prompt(true), "direct -> agent");
+
+        // fresh agent -> switch to direct == fresh direct
+        let mut prompt = fresh_prompt(true);
+        chela_kernel::rebuild_model_guidance(&mut prompt, false, Some(nudge));
+        assert_eq!(prompt, fresh_prompt(false), "agent -> direct");
+    }
+
+    /// Session start's exact sections: agent/ gets nothing, a direct model gets
+    /// planning guidance then the real nudge, and opt-out and --self-test drop
+    /// only the nudge. (Moved from the deleted `apply_intent_nudge` tests.)
+    #[test]
+    fn session_model_guidance_has_exact_sections() {
+        let nudge = super::intent_nudge::INTENT_NUDGE;
+        assert!(super::session_model_guidance(true, true, false).is_empty());
+        assert_eq!(
+            super::session_model_guidance(false, true, false),
+            vec![
+                chela_kernel::PLANNING_GUIDANCE.to_string(),
+                nudge.to_string()
+            ]
+        );
+        assert_eq!(
+            super::session_model_guidance(false, false, false),
+            vec![chela_kernel::PLANNING_GUIDANCE.to_string()],
+            "opted out: planning only"
+        );
+        assert_eq!(
+            super::session_model_guidance(false, true, true),
+            vec![chela_kernel::PLANNING_GUIDANCE.to_string()],
+            "hermetic: planning only"
+        );
     }
 
     #[test]

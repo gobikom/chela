@@ -53,9 +53,10 @@ pub use conversation::{
 };
 pub use permissions::{PermissionMode, PermissionOutcome, PermissionPolicy};
 pub use prompt::{
-    load_system_prompt, prepend_bullets, render_goal, render_task_state, strip_boundary_marker,
-    wrap_task_state, ContextFile, InstructionScope, ProjectContext, PromptBuildError,
-    SystemPromptBuilder, PLANNING_GUIDANCE, SPAWN_POLICY, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+    load_system_prompt, model_guidance_sections, prepend_bullets, rebuild_model_guidance,
+    render_goal, render_task_state, strip_boundary_marker, wrap_task_state, ContextFile,
+    InstructionScope, ProjectContext, PromptBuildError, SystemPromptBuilder, PLANNING_GUIDANCE,
+    SPAWN_POLICY, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
 pub use skills::{SkillDef, SkillRegistry};
 

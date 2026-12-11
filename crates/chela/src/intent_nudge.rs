@@ -61,29 +61,13 @@ pub(crate) fn intent_nudge_applies(
     interactive && !framed && text_output && parse_env(env) != Nudge::Off
 }
 
-/// Appends [`INTENT_NUDGE`] for a direct-API, non-hermetic session that has it enabled;
-/// otherwise leaves `prompt` untouched.
-pub(crate) fn apply_intent_nudge(
-    prompt: &mut Vec<String>,
-    enabled: bool,
-    is_agent_model: bool,
-    hermetic: bool,
-) {
-    if enabled && !is_agent_model && !hermetic {
-        prompt.push(INTENT_NUDGE.to_string());
-    }
-}
+// chela#1346: the prompt append moved to `chela_kernel::model_guidance_sections`,
+// the one builder session start and a crossing `/model` switch share. `INTENT_NUDGE`
+// is the text that builder adds when the session may show it.
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn base() -> Vec<String> {
-        vec![
-            "identity".to_string(),
-            chela_kernel::PLANNING_GUIDANCE.to_string(),
-        ]
-    }
 
     /// B1: bounded — at most 3 lines and 320 bytes, no placeholder or template characters.
     #[test]
@@ -167,34 +151,5 @@ mod tests {
         assert!(!warning.contains('\u{1b}'), "{warning:?}");
         assert!(warning.contains("not recognised; the intent nudge stays on"));
         assert!(warning.len() < 160, "value capped at 32 chars: {warning}");
-    }
-
-    /// B10: disabled leaves the Vec byte-identical.
-    #[test]
-    fn disabled_leaves_prompt_unchanged() {
-        let mut prompt = base();
-        apply_intent_nudge(&mut prompt, false, false, false);
-        assert_eq!(prompt, base());
-    }
-
-    /// B11: agent/ models and --self-test never get it.
-    #[test]
-    fn agent_model_and_hermetic_leave_prompt_unchanged() {
-        let mut prompt = base();
-        apply_intent_nudge(&mut prompt, true, true, false);
-        assert_eq!(prompt, base(), "agent/ model");
-        apply_intent_nudge(&mut prompt, true, false, true);
-        assert_eq!(prompt, base(), "hermetic");
-    }
-
-    /// B12: exactly one element, equal to the constant, after the planning guidance.
-    #[test]
-    fn enabled_appends_exactly_the_nudge_after_planning_guidance() {
-        let mut prompt = base();
-        apply_intent_nudge(&mut prompt, true, false, false);
-        assert_eq!(prompt.len(), base().len() + 1);
-        assert_eq!(prompt[..2], base()[..]);
-        assert_eq!(prompt[2], INTENT_NUDGE);
-        assert_eq!(prompt[1], chela_kernel::PLANNING_GUIDANCE);
     }
 }

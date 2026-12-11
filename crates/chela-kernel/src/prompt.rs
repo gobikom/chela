@@ -214,6 +214,40 @@ pub struct SystemPromptBuilder {
 /// alias preserves the `lib.rs` re-export and `main.rs` usage unchanged.
 pub const PLANNING_GUIDANCE: &str = defaults::PLANNING_GUIDANCE;
 
+/// chela#1346: the model-mode guidance sections appended when a session starts —
+/// planning guidance for direct-API models and, when the session enabled it, the
+/// intent nudge. `intent_nudge` is the nudge text the session may add: `Some`
+/// for a plain interactive text session that did not opt out, regardless of the
+/// model the session started on.
+#[must_use]
+pub fn model_guidance_sections(is_agent_model: bool, intent_nudge: Option<&str>) -> Vec<String> {
+    if is_agent_model {
+        return Vec::new();
+    }
+    let mut sections = vec![PLANNING_GUIDANCE.to_string()];
+    if let Some(nudge) = intent_nudge {
+        sections.push(nudge.to_string());
+    }
+    sections
+}
+
+/// chela#1346: rebuild exactly the model-mode sections after a `/model` switch
+/// that crosses the agent/direct boundary, leaving every other section's bytes
+/// and relative order untouched. Sections this function owns are removed by
+/// exact value wherever they sit and re-appended by [`model_guidance_sections`],
+/// so the result matches a fresh session on the new model. `intent_nudge` is
+/// both the text removed and the text added, so switching TO an agent model
+/// drops a nudge the session started with.
+pub fn rebuild_model_guidance(
+    sections: &mut Vec<String>,
+    is_agent_model: bool,
+    intent_nudge: Option<&str>,
+) {
+    sections
+        .retain(|section| section != PLANNING_GUIDANCE && intent_nudge != Some(section.as_str()));
+    sections.extend(model_guidance_sections(is_agent_model, intent_nudge));
+}
+
 /// chela#999 PR-12: the L1 spawn decision table, placed before the dynamic boundary only
 /// when the `agent` tool is offered.
 pub const SPAWN_POLICY: &str = defaults::SPAWN_POLICY;
@@ -732,6 +766,81 @@ mod tests {
             .any(|s| s.contains("# Task Management")));
         restore_chela_home(orig_chela);
         restore_global_claude(orig_claude);
+    }
+
+    /// chela#1346: a direct session that switches to agent/ drops BOTH the
+    /// planning guidance and the intent nudge, matching a fresh agent session.
+    #[test]
+    fn switching_direct_to_agent_drops_planning_and_nudge() {
+        let nudge = "Before a batch of tool calls, write one short sentence.";
+        let mut sections = vec!["identity".to_string()];
+        sections.extend(super::model_guidance_sections(false, Some(nudge)));
+        assert!(sections.iter().any(|s| s == super::PLANNING_GUIDANCE));
+        assert!(sections.iter().any(|s| s == nudge));
+
+        super::rebuild_model_guidance(&mut sections, true, Some(nudge));
+
+        let mut fresh = vec!["identity".to_string()];
+        fresh.extend(super::model_guidance_sections(true, Some(nudge)));
+        assert_eq!(sections, fresh, "must match a fresh agent session");
+        assert_eq!(sections, vec!["identity".to_string()]);
+    }
+
+    /// The reverse switch restores planning guidance first, then the nudge.
+    #[test]
+    fn switching_agent_to_direct_restores_planning_and_nudge() {
+        let nudge = "Before a batch of tool calls, write one short sentence.";
+        let mut sections = vec!["identity".to_string()];
+        super::rebuild_model_guidance(&mut sections, false, Some(nudge));
+        let expected = vec![
+            "identity".to_string(),
+            super::PLANNING_GUIDANCE.to_string(),
+            nudge.to_string(),
+        ];
+        assert_eq!(sections, expected);
+    }
+
+    /// Same-mode switches leave the section bytes and order untouched.
+    #[test]
+    fn same_mode_switches_leave_guidance_byte_identical() {
+        let nudge = "nudge";
+        let direct = vec![
+            "identity".to_string(),
+            "tail".to_string(),
+            super::PLANNING_GUIDANCE.to_string(),
+            nudge.to_string(),
+        ];
+        let mut direct_again = direct.clone();
+        super::rebuild_model_guidance(&mut direct_again, false, Some(nudge));
+        assert_eq!(direct_again, direct, "direct -> direct");
+
+        let agent: Vec<String> = vec!["identity".to_string(), "tail".to_string()];
+        let mut agent_again = agent.clone();
+        super::rebuild_model_guidance(&mut agent_again, true, Some(nudge));
+        assert_eq!(agent_again, agent, "agent -> agent");
+    }
+
+    /// An opted-out session stays nudge-free after a crossing switch.
+    #[test]
+    fn opted_out_nudge_stays_absent_after_switch() {
+        let mut sections = vec!["identity".to_string()];
+        sections.extend(super::model_guidance_sections(false, None));
+        assert_eq!(
+            sections,
+            vec!["identity".to_string(), super::PLANNING_GUIDANCE.to_string()]
+        );
+
+        super::rebuild_model_guidance(&mut sections, true, None);
+        assert_eq!(sections, vec!["identity".to_string()]);
+
+        super::rebuild_model_guidance(&mut sections, false, None);
+        assert_eq!(
+            sections,
+            vec!["identity".to_string(), super::PLANNING_GUIDANCE.to_string()]
+        );
+        assert!(sections
+            .iter()
+            .all(|s| !s.contains("Before a batch of tool calls")));
     }
 
     use super::{

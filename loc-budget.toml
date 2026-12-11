@@ -394,8 +394,11 @@
 # 13154 -> 13181 (B55 chela#1074 #1059, loc_bump): exact +27, validate_goal refuses every Cf range and U+2028/2029 through the GOAL_REFUSED range table, at the edges too (ASCII-only trim) (L5, GOAL-TEXT). Measured 13154 at origin/main 1c2cb9f8 (after B56), 13181 at this head via scripts/loc-gate.sh. No cap lowered.
 # 13181 -> 13192 (BUX-3 chela#1142 #1114 #1347, loc_bump): exact +11, ToolExecutor take_display, TurnObserver on_tool_display, execute_tracked sends the display right before the result. Measured 13181 at be86f77b, 13192 at this head via scripts/loc-gate.sh. No cap lowered.
 # 13192 -> 13238 (BUX-4 chela#567 #759, loc_bump): exact +46, two display switches milestones and agent_progress, opt-in and default off since PR 1359 r1: the ChelaConfig fields, the config.json keys and the CHELA_MILESTONES and CHELA_AGENT_PROGRESS env overrides with the loud 1 true 0 false parse, and their accessors. Measured 13192 at 766b2d40, 13238 at this head via scripts/loc-gate.sh. No cap lowered.
+# 13238 -> 13303 (B70 chela#1346, loc_bump): exact +65, model_guidance_sections and rebuild_model_guidance plus the runtime intent_nudge_section field and rebuild method, with system_prompt_sections. Measured 13238 at origin/main 107b62e9, 13303 at this head via scripts/loc-gate.sh. No cap lowered.
+# B70 fix round 1 measured 13297 at this head: review round 1 removed the unused system_prompt_sections, so the crate sits 6 under its cap. The 13303 cap is kept, not lowered.
 # 13238 to 13243 (B58 fix round 6, loc_bump): exact +5, the shared position-only helper used by both JSON paths. Measured 13238 at 9723207c, 13243 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 13243
+# B70 sync with main: recomputed exactly from the merged tree, 13302.
+chela-kernel = 13302
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1801,10 +1804,13 @@ chela-tui = 4500
 # 17725 -> 17756 (B65 review r1 S3a S3b S3c, loc_bump): exact +31, wire_id turns a redacted provider id into a stable placeholder and wire_tool_name shape-scrubs tool names, on tool_call, tool_result, policy events and the subagent call_id and attempt_id. Measured 17725 at 7e05d276, 17756 at this head via scripts/loc-gate.sh. No cap lowered.
 # 17756 -> 17759 (B68 chela#1338, loc_bump): exact +3, log_proactive_restore prints kept_closed the same way it prints a raise. Measured 17756 at origin/main 107b62e9, 17759 at this head via scripts/loc-gate.sh. No cap lowered.
 # 17687 -> 17725 (B65 chela#1352 #1312, loc_bump): exact +38, stream-json tool-call id and name, subagent metadata, JSON keys and policy reason and input_summary go through the JSON-aware redactor, and process_end detail goes through scrub_one_line. Measured 17687 at origin/main e8df0079, 17725 at this head via scripts/loc-gate.sh. No cap lowered.
+# 17756 -> 17766 (B70 chela#1346, loc_bump): exact +10, the single /model crossing-switch call site and the runtime with_intent_nudge wire-up. Measured 17756 at origin/main 107b62e9, 17766 at this head via scripts/loc-gate.sh. No cap lowered.
+# 17766 -> 17796 (B70 fix round 1 chela#1346, loc_bump): exact +30, switch_model_with_guidance plus the ModelSwitch enum, session_model_guidance replacing the duplicated planning push and nudge call, and the review-round-1 test helpers. Measured 17766 at 9c6af8a2, 17796 at this head via scripts/loc-gate.sh. No cap lowered.
 # 18174 to 18184 (B58 fix round 4, loc_bump): exact +11, the fixed secrets-load warning and the fixed session-store read error. Measured 18174 at b24a4e23, 18184 at this head via scripts/loc-gate.sh. No cap lowered.
 # 18184 to 18189 (B58 fix round 6, loc_bump): exact +5, the startup warning helper for a failed secrets load. Measured 18184 at 9723207c, 18189 at this head via scripts/loc-gate.sh. No cap lowered.
 # 18189 to 18192 (B58 merge with main, loc_bump): recomputed exactly from the merged tree.
-chela = 18192
+# B70 sync with main: recomputed exactly from the merged tree, 18232.
+chela = 18232
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2168,8 +2174,9 @@ chela = 18192
 # 82693 -> 82732 (B49 chela#1288 leftovers, loc_bump): exact +39, the two bumped rows (chela-context +36, chela-hooks +2) plus chela-rpc +1 and chela-policy +1 under their own caps, minus chela-kernel -1 (PostCompact push reflow). Measured 82693 at origin/main ead12880, 82732 at this head via scripts/loc-gate.sh. No cap lowered.
 # 84005 -> 84170 (B54 chela#1192 #1309 #1296 #1120, loc_bump): exact +165, the sum of the bumped rows (chela-kernel +19, chela-providers +80, chela-tools +3, chela-transport +7, chela +56). Measured 84005 at origin/main 4ba68403 (after B53 and release 1.53.0), 84170 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
-# B58 merge with main: recomputed exactly from the merged tree.
-max = 90053
+# B70 sync with main: recomputed exactly from the merged tree, 90152.
+max = 90152
+# 89065 -> 89089 (B70 fix round 1 chela#1346, loc_bump): exact +24, the bumped row chela +30 plus chela-kernel -6 under its own cap. Measured 89065 at 9c6af8a2, 89089 at this head via scripts/loc-gate.sh. No cap lowered.
 # 89961 to 89988 (B58 fix round 6, loc_bump): exact +27, chela-context +15, chela-kernel +5 and chela +5; measured 89988 at this head via scripts/loc-gate.sh. No cap lowered.
 # 89032 to 89055 (B68 chela#1338 fix r1, loc_bump): exact plus 23, the bumped row chela-tools plus 23. Measured 89032 at f38eadb3, 89055 at this head via scripts/loc-gate.sh. No cap lowered.
 # 88957 to 88990 (B65 review r1 I1 I2 S3a S3b S3c S6, loc_bump): exact +33, the bumped rows chela-context +2 and chela +31. Measured 88957 at 7e05d276, 88990 at this head via scripts/loc-gate.sh. No cap lowered.
