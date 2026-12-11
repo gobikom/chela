@@ -41,6 +41,7 @@ use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
+use sha2::{Digest, Sha256};
 
 /// chela#651 P1a (L2 I2): best-effort diagnostics only — never let a failed `eprintln!` turn a
 /// signal-handling bug into a panic (session mode's stderr can be a log file on a full disk).
@@ -2333,12 +2334,38 @@ fn redact_json_leaves(
                     } else {
                         redact_json_leaves(redactor, v)
                     };
-                    (redactor.redact_for_display(k), v)
+                    (redactor.redact_for_display_json(k), v)
                 })
                 .collect(),
         ),
         Value::Null => Value::Null,
     }
+}
+
+/// B65 review r1 S3a: a provider id the redactor changed, as a placeholder unique to
+/// the raw id. The 8 hex digits are the first of SHA-256 over the raw id: a correlation
+/// tag, not a secret (the id was already on the wire as a token shape). The same raw id
+/// maps to the same placeholder on `tool_call`, `tool_result` and the subagent events,
+/// so two different token-shaped ids no longer collapse to one marker. An id the
+/// redactor leaves unchanged is returned as itself.
+fn wire_id(redactor: &chela_context::redactor::SecretRedactor, id: &str) -> String {
+    let redacted = redactor.redact_for_display(id);
+    if redacted == id {
+        return id.to_string();
+    }
+    let digest = Sha256::digest(id.as_bytes());
+    let mut hex = String::with_capacity(8);
+    for byte in &digest[..4] {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    format!("[REDACTED:id-{hex}]")
+}
+
+/// B65 review r1 S3c: a tool name on the wire, credential-SHAPE scrub only. Known-value
+/// redaction stays off, so a registered secret equal to a common word (`bash`) cannot
+/// rewrite the tool name.
+fn wire_tool_name(name: &str) -> String {
+    chela_transport::scrub::scrub_one_line(name)
 }
 
 /// JSON strings and keys through `SecretRedactor::redact_separated` (chela#1261) so
@@ -2684,9 +2711,12 @@ impl TurnObserver for StreamObserver {
     }
 
     fn on_tool_call(&mut self, id: &str, name: &str, input: &str) {
+        // B65 #1352: a provider id or tool name can carry a token. Review r1 S3a: a changed
+        // id becomes a placeholder unique to the raw id, so tool_call and tool_result still
+        // correlate. S3c: the name is shape-scrubbed only, never known-value redacted.
         self.emitter.emit_lossy(&Event::ToolCall {
-            id: id.to_string(),
-            name: name.to_string(),
+            id: wire_id(&self.redactor, id),
+            name: wire_tool_name(name),
             input: redact_tool_input(&self.redactor, input),
         });
     }
@@ -2694,18 +2724,20 @@ impl TurnObserver for StreamObserver {
     fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
         // `output` is already rendered by chela-context; nothing is reformatted here beyond
         // chela#1042: the whole text is redacted for every sink the emitter writes; BUX-3
-        // #1114 item 1: JSON-escaped spellings of a known value included.
+        // #1114 item 1: JSON-escaped spellings of a known value included. B65 #1352: `id`
+        // too, as the same placeholder `on_tool_call` used (review r1 S3a).
         self.emitter.emit_lossy(&Event::ToolResult {
-            id: id.to_string(),
+            id: wire_id(&self.redactor, id),
             output: self.redactor.redact_for_display_json(output),
             is_error,
         });
     }
 
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
+        // B65 #1352: `reason` is JSON-aware, so an escaped spelling of a secret is masked.
         self.emitter.emit_lossy(&Event::PolicyBlock {
             policy_id: policy_id.to_string(),
-            reason: self.redactor.redact_for_display(reason),
+            reason: self.redactor.redact_for_display_json(reason),
         });
     }
     fn on_policy_evaluated(
@@ -2717,11 +2749,12 @@ impl TurnObserver for StreamObserver {
         input_summary: Option<&str>,
     ) {
         self.emitter.emit_lossy(&Event::PolicyEvaluated {
-            tool_name: tool_name.to_string(),
+            // Review r1 S3c: shape scrub only, so a registered `bash` cannot rewrite it.
+            tool_name: wire_tool_name(tool_name),
             verdict: verdict.to_string(),
             policy_id: policy_id.to_string(),
-            reason: reason.map(|s| self.redactor.redact_for_display(s)),
-            input_summary: input_summary.map(|s| self.redactor.redact_for_display(s)),
+            reason: reason.map(|s| self.redactor.redact_for_display_json(s)),
+            input_summary: input_summary.map(|s| self.redactor.redact_for_display_json(s)),
         });
     }
     fn on_policy_override(
@@ -2732,10 +2765,10 @@ impl TurnObserver for StreamObserver {
         override_reason: &str,
     ) {
         self.emitter.emit_lossy(&Event::PolicyOverride {
-            tool_name: tool_name.to_string(),
+            tool_name: wire_tool_name(tool_name),
             original_policy_id: original_policy_id.to_string(),
             override_source: override_source.to_string(),
-            override_reason: self.redactor.redact_for_display(override_reason),
+            override_reason: self.redactor.redact_for_display_json(override_reason),
         });
     }
     fn on_context_usage(&mut self, pct: u8) {
@@ -4305,6 +4338,7 @@ fn with_spawn_policy(
 fn subagent_event_sink(
     emitter: StreamEmitter,
     hub: Option<Arc<chela_kernel::wake::WakeHub>>,
+    redactor: chela_context::redactor::SecretRedactor,
 ) -> chela_tools::subagent::NoteSink {
     use chela_tools::subagent::SubagentNote;
     Arc::new(move |note| {
@@ -4317,7 +4351,8 @@ fn subagent_event_sink(
             } => {
                 use chela_tools::spawn_gate::{Chosen, Down};
                 Event::SpawnDecision {
-                    attempt_id,
+                    // Review r1 S3b: the same placeholder a tool_call id gets.
+                    attempt_id: wire_id(&redactor, &attempt_id),
                     source: source.into(),
                     reason: decision.reason.into(),
                     chosen: match decision.chosen {
@@ -4342,7 +4377,7 @@ fn subagent_event_sink(
                 spent,
                 max,
             } => Event::BudgetCharge {
-                call_id: Some(call_id),
+                call_id: Some(wire_id(&redactor, &call_id)),
                 kind: kind.to_string(),
                 spent,
                 max,
@@ -4356,10 +4391,12 @@ fn subagent_event_sink(
                 model,
                 child_agent_id,
             } => Event::SubagentStart {
-                call_id,
-                subagent_type,
+                // Review r1 S3b: correlates with the parent's tool_call id.
+                call_id: wire_id(&redactor, &call_id),
+                // B65 #1352: model-controlled metadata is redacted before it reaches the wire.
+                subagent_type: redactor.redact_for_display(&subagent_type),
                 model,
-                child_agent_id,
+                child_agent_id: redactor.redact_for_display(&child_agent_id),
             },
             SubagentNote::End {
                 call_id,
@@ -4368,11 +4405,11 @@ fn subagent_event_sink(
                 cost_usd,
                 child_log,
             } => Event::SubagentEnd {
-                call_id,
+                call_id: wire_id(&redactor, &call_id),
                 status: status.to_string(),
                 duration_secs,
                 cost_usd,
-                child_log,
+                child_log: child_log.map(|log| redactor.redact_for_display(&log)),
             },
         };
         if required {
@@ -5239,7 +5276,11 @@ fn build_runtime_with_emitter(
                     ),
                     logs_dir: None,
                     cancel: None,
-                    on_note: Some(subagent_event_sink(emitter.clone(), wake_hub.clone())),
+                    on_note: Some(subagent_event_sink(
+                        emitter.clone(),
+                        wake_hub.clone(),
+                        secret_redactor.clone(),
+                    )),
                     approval_tools,
                     attendance: unattended
                         .as_ref()
@@ -11385,7 +11426,11 @@ mod tests {
             caller_timeout_floor: STALL,
             logs_dir: Some(dir.path().into()),
             cancel: None,
-            on_note: Some(super::subagent_event_sink(emitter.clone(), None)),
+            on_note: Some(super::subagent_event_sink(
+                emitter.clone(),
+                None,
+                chela_context::redactor::SecretRedactor::new(&Default::default()),
+            )),
             background: Arc::default(),
             budget: Some(budget.clone()),
             approval_tools: ["bash".into()].into(),
@@ -11565,7 +11610,11 @@ mod tests {
             caller_timeout_floor: STALL,
             logs_dir: Some(dir.into()),
             cancel: None,
-            on_note: Some(super::subagent_event_sink(emitter.clone(), None)),
+            on_note: Some(super::subagent_event_sink(
+                emitter.clone(),
+                None,
+                chela_context::redactor::SecretRedactor::new(&Default::default()),
+            )),
             // Three run at once, so items 3 and 4 are queued and gated at their start.
             background: Arc::new(Background::with_limits(3, 8)),
             budget: Some(budget.clone()),
@@ -12773,6 +12822,244 @@ mod tests {
         assert_eq!(super::redact_tool_input(&red, clean), clean);
         let out = super::redact_tool_input(&red, &format!("echo {known}"));
         assert!(!out.contains(&known), "{out}");
+    }
+
+    /// B65 S3 (#1352): a `ghp_`-shaped tool-call id is masked on the stream-json wire.
+    #[test]
+    fn stream_json_tool_call_id_and_name_are_redacted() {
+        use chela_kernel::TurnObserver;
+        let ghp = format!("ghp_{}", "L".repeat(36));
+        let (mut observer, recorder) = redacting_stream_observer(&[], None);
+        observer.on_tool_call(&ghp, &format!("bash-{ghp}"), "{}");
+        observer.on_tool_result(&ghp, "ok", false);
+        let wire = recorder
+            .events()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!wire.contains(&ghp), "{wire}");
+        assert!(wire.contains("[REDACTED:github-token]"), "{wire}");
+    }
+
+    /// B65 review r1 S3a: two different token-shaped tool-call ids do not collapse to one
+    /// marker. Each becomes `[REDACTED:id-<8 hex>]`, the first 8 hex of SHA-256 of the raw
+    /// id, and the same raw id maps to the same placeholder on `tool_call` and `tool_result`.
+    /// An id the redactor leaves unchanged stays itself.
+    #[test]
+    fn redacted_tool_call_ids_stay_unique_and_correlate() {
+        use chela_kernel::TurnObserver;
+        let a = format!("ghp_{}", "A".repeat(36));
+        let b = format!("ghp_{}", "B".repeat(36));
+        let (mut observer, recorder) = redacting_stream_observer(&[], None);
+        observer.on_tool_call(&a, "bash", "{}");
+        observer.on_tool_result(&a, "ok", false);
+        observer.on_tool_call(&b, "bash", "{}");
+        observer.on_tool_result(&b, "ok", false);
+        observer.on_tool_call("plain-id", "bash", "{}");
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        let id_of = |n: usize| events[n]["id"].as_str().unwrap().to_string();
+        let (call_a, result_a, call_b, result_b) = (id_of(0), id_of(1), id_of(2), id_of(3));
+        assert_eq!(call_a, result_a, "{events:?}");
+        assert_eq!(call_b, result_b, "{events:?}");
+        assert_ne!(call_a, call_b, "two ids collapsed: {events:?}");
+        for id in [&call_a, &call_b] {
+            assert!(
+                id.starts_with("[REDACTED:id-") && id.ends_with(']') && id.len() == 22,
+                "{id}"
+            );
+            assert!(id[13..21].chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+        }
+        assert!(!events.iter().any(|e| {
+            let line = e.to_string();
+            line.contains(&a) || line.contains(&b)
+        }));
+        assert_eq!(id_of(4), "plain-id");
+        assert_eq!(call_a, super::wire_id(&observer.redactor, &a));
+    }
+
+    /// B65 review r1 S3b: a token-shaped subagent `call_id` and `attempt_id` use the same
+    /// placeholder as the parent's `tool_call` id, so the lifecycle events still correlate.
+    #[test]
+    fn subagent_ids_use_the_tool_call_placeholder() {
+        use chela_kernel::TurnObserver;
+        use chela_tools::spawn_gate::{Chosen, Decision, Down};
+        use chela_tools::subagent::SubagentNote;
+        let id = format!("ghp_{}", "C".repeat(36));
+        let (mut observer, recorder) = redacting_stream_observer(&[], None);
+        observer.on_tool_call(&id, "agent", "{}");
+        let redactor = chela_context::redactor::SecretRedactor::new(&Default::default());
+        let sink = super::subagent_event_sink(observer.emitter.clone(), None, redactor);
+        sink(SubagentNote::Decision {
+            attempt_id: id.clone(),
+            source: "model",
+            decision: Decision {
+                chosen: Chosen::Subagent,
+                downgraded_to: Down::None,
+                reason: "allowed",
+            },
+        })
+        .unwrap();
+        sink(SubagentNote::BudgetCharge {
+            call_id: id.clone(),
+            kind: "spawn",
+            spent: 1,
+            max: 4,
+        })
+        .unwrap();
+        sink(SubagentNote::Start {
+            call_id: id.clone(),
+            subagent_type: "explore".into(),
+            model: "m".into(),
+            child_agent_id: "child".into(),
+        })
+        .unwrap();
+        sink(SubagentNote::End {
+            call_id: id.clone(),
+            status: "ok",
+            duration_secs: 0.1,
+            cost_usd: None,
+            child_log: None,
+        })
+        .unwrap();
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        let parent = events[0]["id"].as_str().unwrap();
+        assert!(parent.starts_with("[REDACTED:id-"), "{events:?}");
+        assert_eq!(events[1]["attempt_id"], parent, "{events:?}");
+        assert_eq!(events[2]["call_id"], parent, "{events:?}");
+        assert_eq!(events[3]["call_id"], parent, "{events:?}");
+        assert_eq!(events[4]["call_id"], parent, "{events:?}");
+        assert!(!events.iter().any(|e| e.to_string().contains(&id)));
+    }
+
+    /// B65 review r1 S3c: a token-shaped tool name is shape-scrubbed, and a registered
+    /// secret equal to the word `bash` does not rewrite the tool name `bash`.
+    #[test]
+    fn tool_names_are_shape_scrubbed_not_known_value_redacted() {
+        use chela_kernel::TurnObserver;
+        let ghp = format!("ghp_{}", "N".repeat(36));
+        let (mut observer, recorder) = redacting_stream_observer(&[("WORD", "bash")], None);
+        observer.on_tool_call("t1", &format!("run-{ghp}"), "{}");
+        observer.on_tool_call("t2", "bash", "{}");
+        observer.on_policy_evaluated("bash", "allow", "P1", None, None);
+        observer.on_policy_override("bash", "P1", "operator", "ok");
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        let name = events[0]["name"].as_str().unwrap();
+        assert!(
+            name.contains("[REDACTED:github-token]") && !name.contains(&ghp),
+            "{events:?}"
+        );
+        for event in events.iter().skip(1) {
+            let field = event
+                .get("name")
+                .or_else(|| event.get("tool_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            assert_eq!(field, "bash", "a registered `bash` rewrote it: {events:?}");
+        }
+    }
+
+    /// B65 S4 (#1352): a registered secret as subagent metadata never reaches the NDJSON.
+    #[test]
+    fn subagent_lifecycle_metadata_is_redacted() {
+        use chela_tools::subagent::SubagentNote;
+        let known = format!("vk{}", "s".repeat(20));
+        let secrets: std::collections::HashMap<String, String> =
+            [("VK".to_string(), known.clone())].into();
+        let redactor = chela_context::redactor::SecretRedactor::new(&secrets);
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let emitter = chela_transport::StreamEmitter::new(
+            Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+            "test-agent",
+        );
+        let sink = super::subagent_event_sink(emitter, None, redactor);
+        sink(SubagentNote::Start {
+            call_id: "c1".into(),
+            subagent_type: known.clone(),
+            model: "m".into(),
+            child_agent_id: known.clone(),
+        })
+        .unwrap();
+        sink(SubagentNote::End {
+            call_id: "c1".into(),
+            status: "ok",
+            duration_secs: 0.1,
+            cost_usd: None,
+            child_log: Some(known.clone()),
+        })
+        .unwrap();
+        let wire = recorder
+            .events()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!wire.contains(&known), "{wire}");
+        assert!(wire.contains("[REDACTED:VK]"), "{wire}");
+    }
+
+    /// B65 S5 (#1352): a registered secret as a JSON key, split by an escaped `\n`,
+    /// is masked in `tool_use.input`.
+    #[test]
+    fn json_key_split_by_an_escaped_newline_is_masked() {
+        let known = format!("vk{}", "k".repeat(20));
+        let red = redactor_knowing(&known);
+        let (head, tail) = known.split_at(4);
+        let input = format!(r#"{{"{head}\n{tail}":"value"}}"#);
+        let out = super::redact_tool_input(&red, &input);
+        assert!(!out.contains(&known[..6]), "{out}");
+        assert!(!out.contains(&known[known.len() - 6..]), "{out}");
+        assert!(out.contains("[REDACTED:"), "{out}");
+    }
+
+    /// B65 S6 (#1352): a bash command holding a registered value with a real TAB, LF or
+    /// quote leaves no fragment in `policy_evaluated.input_summary`.
+    #[test]
+    fn policy_input_summary_masks_a_separator_holding_value() {
+        use chela_kernel::TurnObserver;
+        let tab = "sektab\tvalue777";
+        let nl = "seknl\nvalue888";
+        let quoted = "sek\"quote777";
+        let (mut observer, recorder) =
+            redacting_stream_observer(&[("TAB", tab), ("NL", nl), ("Q", quoted)], None);
+        // The summary carries the JSON spelling (`\t`, `\n`, `\"`), not the raw value.
+        for body in [
+            r#"{"command":"bash -c 'sektab\tvalue777'"}"#,
+            r#"{"command":"bash -c 'seknl\nvalue888'"}"#,
+            r#"{"command":"bash -c 'sek\"quote777'"}"#,
+        ] {
+            observer.on_policy_evaluated("bash", "allow", "P1", Some(body), Some(body));
+            observer.on_policy_block("P1", body);
+            observer.on_policy_override("bash", "P1", "operator", body);
+        }
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        let summaries: Vec<String> = events
+            .iter()
+            .filter(|e| e["type"] == "policy_evaluated")
+            .map(|e| e["input_summary"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(summaries.len(), 3, "{events:?}");
+        // Review r1: `reason` and `override_reason` mask the same fragments.
+        let reasons: Vec<String> = events
+            .iter()
+            .filter(|e| e["type"] == "policy_evaluated" || e["type"] == "policy_block")
+            .map(|e| e["reason"].as_str().unwrap_or_default().to_string())
+            .collect();
+        let overrides: Vec<String> = events
+            .iter()
+            .filter(|e| e["type"] == "policy_override")
+            .map(|e| {
+                e["override_reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!((reasons.len(), overrides.len()), (6, 3), "{events:?}");
+        for field in summaries.iter().chain(&reasons).chain(&overrides) {
+            for frag in ["sektab", "value777", "seknl", "value888", "quote777"] {
+                assert!(!field.contains(frag), "{frag} in {field:?}");
+            }
+            assert!(field.contains("[REDACTED:"), "{field:?}");
+        }
     }
 
     /// Fix round 1 (I2): every free-text field a `StreamObserver` emits is redacted.

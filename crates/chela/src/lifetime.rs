@@ -251,9 +251,10 @@ impl Lifetime {
             _ => EndReason::TaskError,
         };
         let (mut task, mut end, detail) = events;
+        // B65 #1312: credential shapes as well as the control strip (`wire_safe`'s scrub).
         let detail = detail
             .filter(|_| terminal == candidate)
-            .map(chela_transport::text::sanitize_one_line);
+            .map(chela_transport::scrub::scrub_one_line);
         let reason_name = serde_json::to_value(reason)
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))

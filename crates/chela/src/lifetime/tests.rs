@@ -196,6 +196,36 @@ fn finish(l: &Lifetime, e: &StreamEmitter) -> Reply {
     )
 }
 
+/// B65 S7 (#1312): a detail holding a credential shape and a newline is masked and one line.
+#[test]
+fn process_end_detail_scrubs_a_credential_and_stays_one_line() {
+    let l = life();
+    let (e, log) = logged(&l, |_| Ok(()));
+    let token = format!("ghp_{}", "K".repeat(36));
+    let detail = format!("failed with {token}\nsecond");
+    assert_eq!(
+        l.finish(
+            &e,
+            Terminal::DONE,
+            (None, end(), Some(&detail)),
+            true,
+            |_| Ok(()),
+            |_, _| {}
+        ),
+        Reply::Committed {
+            code: Terminal::DONE,
+            pending: None
+        }
+    );
+    let published = l.publication.get().cloned().unwrap();
+    let shown = published.1.unwrap();
+    assert!(!shown.contains(&token), "{shown:?}");
+    assert!(!shown.contains('\n'), "{shown:?}");
+    assert!(shown.contains("[REDACTED:github-token]"), "{shown:?}");
+    let wire = std::fs::read_to_string(log.path()).unwrap();
+    assert!(!wire.contains(&token), "{wire}");
+}
+
 #[test]
 fn i1_write_failure_and_stop_first_wins() {
     for stop_first in [false, true] {

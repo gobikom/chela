@@ -263,16 +263,62 @@ impl SecretRedactor {
 
     /// BUX-3 r1: spans found on the separator- and zero-width-deleted form of `text`
     /// ([`joined_keeps`]; `\n` stays), as ranges of `text`. Empty when nothing is deleted.
+    /// B65 #1358: the known-value half matches each value with the same chars removed
+    /// ([`Self::known_spans_folded`]), so a registered value that itself holds a zero-width
+    /// char or a separator is found. Credential shapes stay on the joined text.
     fn joined_spans(&self, text: &str) -> Vec<Span> {
-        self.spans_on_joined(text, joined_keeps, |joined| self.display_spans(joined))
+        let mut spans = self.spans_on_joined(text, joined_keeps, pattern_spans);
+        spans.extend(self.known_spans_folded(text, joined_keeps));
+        spans
     }
 
     /// BUX-3 tester r2: known values (never credential shapes) found on the [`joined_keeps`]
     /// form with every line break deleted too, so a value a raw tab, CR, VT, FF, `\n` or
-    /// CRLF splits is masked across it.
+    /// CRLF splits is masked across it. B65 #1358: the value is folded the same way.
     fn line_joined_known_spans(&self, text: &str) -> Vec<Span> {
         let keeps = |c: char| c != '\n' && joined_keeps(c);
-        self.spans_on_joined(text, keeps, |joined| self.known_spans(joined))
+        self.known_spans_folded(text, keeps)
+    }
+
+    /// B65 #1358: known-value spans of `text`, matching each registered value with the chars
+    /// `keeps` rejects removed from both the value and `text`. A fold shorter than 4 chars is
+    /// skipped only when folding CHANGED the value (review r1 I1): a short registered value
+    /// that folding leaves as itself (`q7z`) is still matched, so a raw separator splitting it
+    /// does not leak. A char `keeps` drops between the first and last matched char is covered;
+    /// one before or after is not.
+    fn known_spans_folded(&self, text: &str, keeps: impl Fn(char) -> bool) -> Vec<Span> {
+        let (mut folded, mut at) = (String::new(), Vec::new());
+        for (i, c) in text.char_indices().filter(|(_, c)| keeps(*c)) {
+            folded.push(c);
+            at.extend(i..i + c.len_utf8());
+        }
+        if folded.is_empty() {
+            return Vec::new();
+        }
+        let markers = marker_ranges(&folded, |label| {
+            is_pattern_label(label) || self.entries.iter().any(|(k, _)| k == label)
+        });
+        let mut spans = Vec::new();
+        for (key, value) in self.entries.iter() {
+            let form: String = value.chars().filter(|c| keeps(*c)).collect();
+            // Review r1 I1: skip only a fold that CHANGED the value and came out short.
+            // A short value folding did not change is still a known value.
+            if form.chars().count() < 4 && form != *value {
+                continue;
+            }
+            spans.extend(
+                folded
+                    .match_indices(form.as_str())
+                    .map(|(start, _)| start..start + form.len())
+                    .filter(|r| !markers.iter().any(|m| m.start <= r.start && r.end <= m.end))
+                    .map(|range| Span {
+                        range: at[range.start]..at[range.end - 1] + 1,
+                        label: key.clone(),
+                        known: true,
+                    }),
+            );
+        }
+        spans
     }
 
     /// Spans `find` returns on the form of `text` that keeps only the chars `keeps`
@@ -339,7 +385,10 @@ impl SecretRedactor {
         spans.extend(self.json_joined_spans(text));
         // BUX-3 tester r2: a known value a RAW tab, CR, VT, FF, zero-width char or line
         // break splits, found on the raw text before cleaning folds it into a space. Known
-        // values only: a credential shape would run on into the next word.
+        // values only: a credential shape would run on into the next word. Review r1 I2:
+        // `line_joined_known_spans` already deletes `\n` as well as the separators and
+        // zero-width chars `joined_keeps` drops, so a second `known_spans_folded` on the
+        // same text would find nothing more.
         spans.extend(self.line_joined_known_spans(text));
         spans
     }
@@ -1286,6 +1335,98 @@ mod tests {
         assert_eq!(r.display_safe(benign), benign);
     }
 
+    /// B65 S1 (#1358): a registered VALUE that itself holds a zero-width code point
+    /// (Thai marks, an NFD combining mark, VS16, ZWJ) or a separator (`\r\n`, `\t`, `\r`),
+    /// split by TAB, CR, U+2028 or U+2029 at every inner char boundary. The folded value
+    /// is what the joined form keeps, so no 6-char fragment of it may survive.
+    #[test]
+    fn folded_values_split_by_separators_leave_no_fragment() {
+        let values: [(&str, &str); 7] = [
+            ("THAI", "รหัสที่ลับดอกไม้สายฟ้า77"),
+            ("NFD", "se\u{301}kritvalue123"),
+            ("VS16", "\u{2764}\u{FE0F}lovelypass42"),
+            (
+                "ZWJ",
+                "pw\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}secret9",
+            ),
+            ("CRLF", "left13\r\nright13"),
+            ("TAB", "sektab\tvalue777"),
+            ("CR", "sekcr\rvalue999"),
+        ];
+        let r = SecretRedactor::new(&secrets(&values));
+        let seps = ["\t", "\r", "\u{2028}", "\u{2029}"];
+        for (name, value) in values {
+            let folded: String = value.chars().filter(|c| joined_keeps(*c)).collect();
+            assert!(
+                folded.chars().count() >= 4,
+                "{name} folded too short: {folded:?}"
+            );
+            for sep in seps {
+                for (k, _) in value.char_indices().skip(1) {
+                    let input = format!("x {}{sep}{} y", &value[..k], &value[k..]);
+                    for out in [
+                        r.display_safe(&input),
+                        r.one_line_safe(&input),
+                        r.redact_separated(&input),
+                        r.redact_for_display_json(&input),
+                    ] {
+                        assert!(out.contains("[REDACTED:"), "{name} {input:?} -> {out:?}");
+                        assert_no_fragment(&out, &folded, 6);
+                    }
+                    let Preview::Lines { lines, .. } = r.preview(&input) else {
+                        panic!("lines");
+                    };
+                    let shown = lines.join("\n");
+                    assert!(
+                        shown.contains("[REDACTED:"),
+                        "{name} {input:?} -> {shown:?}"
+                    );
+                    assert_no_fragment(&shown, &folded, 6);
+                }
+            }
+        }
+    }
+
+    /// B65 review r1 I1: a registered value under 4 chars that folding does NOT change
+    /// (`q7z`) is still a known value. A raw tab, newline, escaped newline or U+2028
+    /// between its chars must not leak it. The short-fold guard skips only a fold that
+    /// CHANGED the value and came out short.
+    #[test]
+    fn a_short_registered_value_split_by_a_separator_is_masked() {
+        let value = "q7z";
+        let r = SecretRedactor::new(&secrets(&[("Q", value)]));
+        for sep in ["\t", "\n", "\\n", "\u{2028}"] {
+            let input = format!("x q{sep}7z y");
+            let Preview::Lines { lines, .. } = r.preview(&input) else {
+                panic!("lines");
+            };
+            for out in [
+                r.display_safe(&input),
+                lines.join("\n"),
+                r.one_line_safe(&input),
+                r.redact_separated(&input),
+                r.redact_for_display_json(&input),
+            ] {
+                assert!(out.contains("[REDACTED:Q]"), "{input:?} -> {out:?}");
+                assert!(
+                    !out.contains("q7z") && !out.contains("7z"),
+                    "{input:?} -> {out:?}"
+                );
+            }
+        }
+    }
+
+    /// B65 S1: a value whose folded form is under 4 chars must not mask unrelated text.
+    #[test]
+    fn a_short_fold_does_not_mask_unrelated_text() {
+        let r = SecretRedactor::new(&secrets(&[("SHORT", "a\u{200B}b\u{FE0F}")]));
+        let plain = "abcd efgh unrelated text stays";
+        assert_eq!(r.display_safe(plain), plain);
+        assert_eq!(r.redact_for_display_json(plain), plain);
+        assert_eq!(r.one_line_safe(plain), plain);
+        assert_eq!(r.redact_separated(plain), plain);
+    }
+
     /// BUX-3 review r1 I1: a multi-line value whose line break the output spells
     /// differently (CRLF, an escape or a zero-width char before the newline) is masked by
     /// `display_safe` and the preview, as on main.
@@ -1360,6 +1501,29 @@ mod tests {
         let benign = r"sek\nrit value123456 \r\n sekrit";
         assert_eq!(r.redact_for_display_json(benign), benign);
         assert_eq!(r.display_safe(benign), benign);
+    }
+
+    /// B65 S2 (#1352), review r1 I2: the registered VALUE itself holds a zero-width char
+    /// (VS16, ZWJ) and a raw zero-width separator splits it. `line_joined_known_spans`
+    /// covers this; a second `known_spans_folded` pass on the same text is redundant.
+    /// Main (e8df0079) matches values raw, so this leaks there.
+    #[test]
+    fn json_tool_result_masks_a_raw_zero_width_split_value() {
+        let values: [(&str, &str); 2] = [
+            ("VS16", "\u{2764}\u{FE0F}lovelypass42"),
+            ("ZWJ", "pw\u{1F468}\u{200D}\u{1F469}secret9"),
+        ];
+        let r = SecretRedactor::new(&secrets(&values));
+        for (name, value) in values {
+            let folded: String = value.chars().filter(|c| joined_keeps(*c)).collect();
+            for sep in ["\u{200B}", "\u{FE0F}", "\u{200D}"] {
+                let (k, _) = value.char_indices().nth(2).expect("two chars");
+                let output = format!("tool said {}{sep}{} done", &value[..k], &value[k..]);
+                let out = r.redact_for_display_json(&output);
+                assert!(out.contains("[REDACTED:"), "{name} {output:?} -> {out:?}");
+                assert_no_fragment(&out, &folded, 6);
+            }
+        }
     }
 
     /// BUX-3 review r3 I1: a value at the end of a line, contiguous or split, keeps the
@@ -1717,7 +1881,32 @@ mod tests {
         corpus.extend(survival_corpus().into_iter().map(|(input, _)| input));
         corpus.extend(width0_split_corpus());
         corpus.extend(union_pins());
+        // B65 S1 (#1358): registered values that themselves hold a zero-width char or a
+        // separator, split at every inner boundary, so the differential run covers the fold.
+        corpus.extend(folded_value_corpus());
         corpus
+    }
+
+    /// B65 S1: the values of `folded_values_split_by_separators_leave_no_fragment`.
+    fn folded_value_corpus() -> Vec<String> {
+        let values = [
+            "รหัสที่ลับดอกไม้สายฟ้า77",
+            "se\u{301}kritvalue123",
+            "\u{2764}\u{FE0F}lovelypass42",
+            "pw\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}secret9",
+            "left13\r\nright13",
+            "sektab\tvalue777",
+            "sekcr\rvalue999",
+        ];
+        let mut out = Vec::new();
+        for value in values {
+            for sep in ["\t", "\r", "\u{2028}", "\u{2029}"] {
+                for (k, _) in value.char_indices().skip(1) {
+                    out.push(format!("x {}{sep}{} y", &value[..k], &value[k..]));
+                }
+            }
+        }
+        out
     }
 
     /// PR #1353 r11 (I1): known values holding a zero-width char (a combining mark, VS16, a
