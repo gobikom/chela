@@ -204,6 +204,12 @@ mod tests {
             .expect("runtime")
     }
 
+    fn until_gone(group: &TrackedGroup, limit: Duration) {
+        let settle = Instant::now();
+        while group_alive(group) && settle.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     /// A group that ignores SIGTERM gets the full grace, then SIGKILL; the
     /// leader is reaped, no member survives, and the registry forgets it.
     #[test]
@@ -223,6 +229,7 @@ mod tests {
             took >= Duration::from_millis(4_500) && took < Duration::from_secs(6),
             "{took:?}"
         );
+        until_gone(&group, Duration::from_secs(2)); // #1315: 20 ms poll, 2 s deadline
         assert!(!group_alive(&group), "a member survived the teardown");
         assert!(is_tracked_for_tests(pgid));
         drop(group);
@@ -246,11 +253,7 @@ mod tests {
         let start = Instant::now();
         rt.block_on(terminate(&mut child, &group)).expect("reaped");
         let took = start.elapsed();
-        // The SIGKILLed member may need a moment to exit after `terminate` returns.
-        let settle = Instant::now();
-        while group_alive(&group) && settle.elapsed() < Duration::from_millis(500) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        until_gone(&group, Duration::from_millis(500)); // SIGKILL may outlive terminate
         assert!(
             took >= Duration::from_millis(4_500),
             "member SIGKILLed early ({took:?})"
@@ -272,10 +275,7 @@ mod tests {
         assert!(group_alive(&group), "positive control: the group runs");
         kill_all();
         rt.block_on(child.wait()).expect("leader reaped");
-        let settle = Instant::now();
-        while group_alive(&group) && settle.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        until_gone(&group, Duration::from_secs(2));
         assert!(!group_alive(&group), "a member survived kill_all");
     }
 }

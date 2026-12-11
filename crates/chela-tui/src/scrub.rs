@@ -330,24 +330,41 @@ mod tests {
         assert_eq!(scrub_counted(line), (line.to_string(), 0));
     }
 
-    /// B21 round 1: a long adversarial run is scanned in linear time, not once per position.
+    /// B21 round 1 / chela#1318: a long adversarial run is scanned in linear time, not once
+    /// per position. Same ratio as chela-transport `adversarial_shapes_scrub_in_linear_time`
+    /// (#1311): the best of several runs at n and 4n must stay under 8× (quadratic is ~16×),
+    /// plus a generous absolute ceiling so a busy machine cannot fail a linear scan.
     #[test]
     fn scrub_is_linear_on_adversarial_input() {
-        for input in [
-            "sk-".repeat(100_000),
-            "Authorization:".repeat(50_000),
-            "xox".repeat(100_000),
-            "ghp_".repeat(100_000),
-            "Bearer ".repeat(50_000),
-        ] {
-            let started = std::time::Instant::now();
-            let (out, count) = scrub_counted(&input);
+        use std::time::{Duration, Instant};
+        // (unit, n). 4n is the size the old absolute bound timed.
+        let shapes: [(&str, usize); 5] = [
+            ("sk-", 25_000),
+            ("Authorization:", 12_500),
+            ("xox", 25_000),
+            ("ghp_", 25_000),
+            ("Bearer ", 12_500),
+        ];
+        for (unit, n) in shapes {
+            let time = |reps: usize| {
+                let input = unit.repeat(reps);
+                let started = Instant::now();
+                let (out, count) = scrub_counted(&input);
+                let elapsed = started.elapsed();
+                assert!(count <= input.len() / 3 && !out.is_empty());
+                elapsed
+            };
+            // Best of five, so one stalled sample under load does not fail the ratio.
+            let best = |reps: usize| (0..5).map(|_| time(reps)).min().unwrap_or_default();
+            let (small, big) = (best(n), best(n * 4));
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(2),
-                "{:?}",
-                started.elapsed()
+                big < small.saturating_mul(8),
+                "{unit:?} t(n)={small:?} t(4n)={big:?} is not under 8×"
             );
-            assert!(count <= input.len() / 3 && !out.is_empty());
+            assert!(
+                big < Duration::from_secs(10),
+                "{unit:?} t(4n)={big:?} over the absolute ceiling"
+            );
         }
     }
 
