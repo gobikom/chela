@@ -8142,6 +8142,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             if let Some(path) = skill_files.get(skill_name) {
                 match std::fs::read_to_string(path) {
                     Ok(mut content) => {
+                        // chela#763: Claude Code parity — the model reads the
+                        // skill with `$ARGUMENTS` resolved, before the tool
+                        // compatibility suffix is appended.
+                        content = chela_kernel::skill_engine::substitute_arguments_text(
+                            &content, skill_args,
+                        );
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_skill_loaded(skill_name);
                         }

@@ -2136,14 +2136,31 @@ impl SkillPreparer for ChelaToolExecutor {
 /// front of the raw content (text-only path) and as the first instruction step
 /// (step-driven path), ahead of any truncation.
 fn skill_execution(content: &str, args: &str) -> SkillExecution {
-    let mut steps = skill_engine::parse_skill(content);
-    let has_bash_steps = steps
+    let parsed = skill_engine::parse_skill(content);
+    let has_bash_steps = parsed
         .iter()
         .any(|s| matches!(s, skill_engine::SkillStep::Bash { .. }));
+    // chela#763 fix round 1: the step-driven path sends the parsed Instruction
+    // texts to the model, so substitute `$ARGUMENTS` there too. Bash steps stay
+    // raw: they are substituted at run time with shell quoting, so
+    // pre-substituting them here would bypass that quoting.
+    let mut steps: Vec<skill_engine::SkillStep> = parsed
+        .into_iter()
+        .map(|step| match step {
+            skill_engine::SkillStep::Instruction { text, line } => {
+                skill_engine::SkillStep::Instruction {
+                    text: skill_engine::substitute_arguments_text(&text, args),
+                    line,
+                }
+            }
+            other => other,
+        })
+        .collect();
+    let substituted = skill_engine::substitute_arguments_text(content, args);
     let mut raw_content = if args.is_empty() {
-        content.to_string()
+        substituted
     } else {
-        format!("ARGUMENTS: {args}\n\n{content}")
+        format!("ARGUMENTS: {args}\n\n{substituted}")
     };
     if let Some(note) = skill_engine::skill_scan_note(content) {
         raw_content = format!("{note}\n\n{raw_content}");
@@ -5961,6 +5978,93 @@ mod tests {
         let clean = super::skill_execution("```bash run\nreal\n```\n", "");
         assert!(!clean.raw_content.contains("[chela]"));
         assert!(matches!(&clean.steps[0], SkillStep::Bash { .. }));
+    }
+
+    /// B59 (#763): the model-facing prose substitutes `$ARGUMENTS`; the
+    /// `ARGUMENTS:` prefix line is unchanged. Exact whole-output assert (S1).
+    #[test]
+    fn skill_execution_substitutes_arguments_in_raw_content() {
+        let text_only = super::skill_execution("Run gh pr view $ARGUMENTS\n", "761");
+        assert_eq!(
+            text_only.raw_content,
+            "ARGUMENTS: 761\n\nRun gh pr view 761\n"
+        );
+    }
+
+    /// B59 fix round 1 (#763): in the step-driven path the model receives the
+    /// parsed `SkillStep::Instruction` text, so instruction prose must be
+    /// substituted too; a `bash run` step keeps its raw `$ARGUMENTS` for the
+    /// run-time, shell-quoted pass.
+    #[test]
+    fn skill_execution_substitutes_instruction_steps() {
+        use chela_kernel::skill_engine::SkillStep;
+        let content = "gh pr view $ARGUMENTS\nbraced=${ARGUMENTS}\n\n\
+                       ```bash run\necho $ARGUMENTS\n```\n\nAfter=${ARGUMENTS}\n";
+        let exec = super::skill_execution(content, "761");
+        let texts: Vec<&str> = exec
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                SkillStep::Instruction { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["gh pr view 761\nbraced=761", "After=761"]);
+        let codes: Vec<&str> = exec
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                SkillStep::Bash { code, .. } => Some(code.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(codes, vec!["echo $ARGUMENTS"]);
+    }
+
+    /// B59 fix round 1 (#763): an empty args string removes the token from
+    /// instruction prose, while the `bash run` code stays raw.
+    #[test]
+    fn skill_execution_removes_arguments_from_instruction_steps_when_empty() {
+        use chela_kernel::skill_engine::SkillStep;
+        let content = "gh pr view $ARGUMENTS\nbraced=${ARGUMENTS}\n\n\
+                       ```bash run\necho $ARGUMENTS\n```\n\nAfter=${ARGUMENTS}\n";
+        let exec = super::skill_execution(content, "");
+        let texts: Vec<&str> = exec
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                SkillStep::Instruction { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["gh pr view \nbraced=", "After="]);
+        let codes: Vec<&str> = exec
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                SkillStep::Bash { code, .. } => Some(code.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(codes, vec!["echo $ARGUMENTS"]);
+    }
+
+    /// B59 (#763): run-step code stays raw (substitution happens at run time,
+    /// shell-quoted), while the args map still exposes `ARGUMENTS`.
+    #[test]
+    fn skill_execution_leaves_run_step_code_raw() {
+        use chela_kernel::skill_engine::SkillStep;
+        let exec = super::skill_execution("```bash run\ngh pr view $ARGUMENTS\n```\n", "761");
+        let code = exec
+            .steps
+            .iter()
+            .find_map(|step| match step {
+                SkillStep::Bash { code, .. } => Some(code.as_str()),
+                _ => None,
+            })
+            .expect("bash step");
+        assert!(code.contains("$ARGUMENTS"), "{code}");
+        assert_eq!(exec.args.get("ARGUMENTS").map(String::as_str), Some("761"));
     }
 
     /// chela#651 P1c (K3): a user_shell result is stdout+stderr, redacted BEFORE

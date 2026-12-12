@@ -507,6 +507,49 @@ fn is_var_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Substitute `$ARGUMENTS` / `${ARGUMENTS}` in model-facing prose with `args`
+/// verbatim (no shell quoting — this text is read by the model, not executed).
+///
+/// Claude Code parity (chela#763). Only the exact tokens are replaced:
+/// `$ARGUMENTS_X`, `$ARGUMENTSX` and `$ARGUMENTS[0]` stay untouched, as do
+/// `$1`, `$2` and `$ARGS`, because skill prose routinely shows shell such as
+/// `awk '{print $1}'`. Single pass: a substituted value is never rescanned, so
+/// args text that itself holds a token comes out verbatim once. Empty `args`
+/// removes the token. Non-ASCII content is copied byte for byte.
+#[must_use]
+pub fn substitute_arguments_text(content: &str, args: &str) -> String {
+    if content.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(content.len() + args.len());
+    let mut i = 0;
+    while i < content.len() {
+        let rest = &content[i..];
+        if let Some(after) = rest.strip_prefix("$ARGUMENTS") {
+            // `$ARGUMENTS[` is positional indexing, out of scope; an identifier
+            // char means this is a longer name.
+            let boundary = after
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '['));
+            if boundary {
+                out.push_str(args);
+                i += "$ARGUMENTS".len();
+                continue;
+            }
+        } else if let Some(after) = rest.strip_prefix("${ARGUMENTS}") {
+            let _ = after;
+            out.push_str(args);
+            i += "${ARGUMENTS}".len();
+            continue;
+        }
+        let ch_len = rest.chars().next().map_or(1, char::len_utf8);
+        out.push_str(&rest[..ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 /// Map a skill invocation's args string onto the variables skills reference.
 ///
 /// The convention the workspace's skills already use: first token is the
@@ -526,6 +569,10 @@ pub fn args_map_from(args: &str) -> BTreeMap<String, String> {
     }
     if !args.is_empty() {
         map.insert("ARGS".to_string(), args.to_string());
+        // chela#763: Claude Code's placeholder, so `$ARGUMENTS` in a `bash run`
+        // step resolves (through `substitute_args`, shell-quoted) instead of
+        // reaching the shell literally.
+        map.insert("ARGUMENTS".to_string(), args.to_string());
     }
     map
 }
@@ -534,7 +581,7 @@ pub fn args_map_from(args: &str) -> BTreeMap<String, String> {
 mod tests {
     use super::{
         args_map_from, count_unrun_bash_blocks, parse_skill, skill_scan_note, substitute_args,
-        unrun_bash_note, SkillStep,
+        substitute_arguments_text, unrun_bash_note, SkillStep,
     };
 
     #[test]
@@ -632,6 +679,78 @@ mod tests {
         assert_eq!(
             map.get("ARGS").map(String::as_str),
             Some("psak what ships next?")
+        );
+    }
+
+    /// B59 (#763): model-facing prose replaces exactly `$ARGUMENTS` and
+    /// `${ARGUMENTS}`; adjacent identifier chars, positional indexing and other
+    /// shell variables are untouched.
+    #[test]
+    fn arguments_tokens_are_replaced_in_prose() {
+        assert_eq!(
+            substitute_arguments_text("gh pr view $ARGUMENTS now", "1366 --fast"),
+            "gh pr view 1366 --fast now"
+        );
+        assert_eq!(
+            substitute_arguments_text("gh pr view ${ARGUMENTS} now", "1366 --fast"),
+            "gh pr view 1366 --fast now"
+        );
+        for untouched in ["$ARGUMENTS_X", "$ARGUMENTSX", "$ARGUMENTS[0]"] {
+            assert_eq!(
+                substitute_arguments_text(untouched, "12"),
+                untouched,
+                "{untouched}"
+            );
+        }
+        let shell = "awk '{print $1}' $ARGS $1 $2";
+        assert_eq!(substitute_arguments_text(shell, "12"), shell);
+    }
+
+    /// B59 (#763): a substituted value is never rescanned, so an args string
+    /// that itself holds either token comes out verbatim, once.
+    #[test]
+    fn arguments_in_the_args_value_are_not_rescanned() {
+        assert_eq!(
+            substitute_arguments_text("run $ARGUMENTS", "$ARGUMENTS ${ARGUMENTS}"),
+            "run $ARGUMENTS ${ARGUMENTS}"
+        );
+    }
+
+    /// B59 (#763): empty args removes the token; non-ASCII content is kept
+    /// byte for byte around the replacement.
+    #[test]
+    fn empty_arguments_is_removed_and_non_ascii_is_preserved() {
+        assert_eq!(
+            substitute_arguments_text("ก่อน $ARGUMENTS หลัง", ""),
+            "ก่อน  หลัง"
+        );
+        assert_eq!(
+            substitute_arguments_text("ก่อน ${ARGUMENTS} หลัง", "x"),
+            "ก่อน x หลัง"
+        );
+    }
+
+    /// B59 (#763): `ARGUMENTS` mirrors `ARGS` for runtime bash steps, and is
+    /// absent when there are no args.
+    #[test]
+    fn args_map_includes_arguments_only_when_nonempty() {
+        let map = args_map_from("1366 --fast");
+        assert_eq!(
+            map.get("ARGUMENTS").map(String::as_str),
+            Some("1366 --fast")
+        );
+        assert_eq!(map.get("ARGS").map(String::as_str), Some("1366 --fast"));
+        assert!(!args_map_from("").contains_key("ARGUMENTS"));
+    }
+
+    /// B59 (#763): the "no literal placeholder reaches a bash call" proof — a
+    /// run step's `$ARGUMENTS` is shell-quoted through `substitute_args`.
+    #[test]
+    fn substitute_args_shell_quotes_arguments_for_run_steps() {
+        let map = args_map_from("12; rm -rf /");
+        assert_eq!(
+            substitute_args("gh pr view $ARGUMENTS", &map),
+            "gh pr view '12; rm -rf /'"
         );
     }
 
