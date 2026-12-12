@@ -248,6 +248,55 @@ pub fn rebuild_model_guidance(
     sections.extend(model_guidance_sections(is_agent_model, intent_nudge));
 }
 
+/// chela#1373: put the spawn policy right before the dynamic boundary (or at the
+/// end when there is none), matching [`with_spawn_policy`] in the CLI. Any prior
+/// copy is removed first, so it is idempotent.
+pub fn place_spawn_policy(sections: &mut Vec<String>) {
+    sections.retain(|section| section != SPAWN_POLICY);
+    let boundary = sections
+        .iter()
+        .position(|section| section == SYSTEM_PROMPT_DYNAMIC_BOUNDARY);
+    sections.insert(boundary.unwrap_or(sections.len()), SPAWN_POLICY.to_string());
+}
+
+/// chela#1373: rebuild every model-dependent section after a `/model` switch, so
+/// the prompt is byte-identical to a fresh session on `model_name` with the same
+/// flags: the environment `Model:` line, the spawn policy (present iff the agent
+/// tool is offered and the target is a direct model), and B70's planning/intent
+/// sections. Session-history sections are left alone.
+pub fn rebuild_model_sections(
+    sections: &mut Vec<String>,
+    model_name: &str,
+    is_agent_model: bool,
+    intent_nudge: Option<&str>,
+    agent_tool_offered: bool,
+) {
+    rebuild_model_guidance(sections, is_agent_model, intent_nudge);
+    for section in sections.iter_mut() {
+        if section.starts_with("# Environment context") {
+            *section = rewrite_model_line(section, model_name);
+        }
+    }
+    if agent_tool_offered && !is_agent_model {
+        place_spawn_policy(sections);
+    } else {
+        sections.retain(|section| section != SPAWN_POLICY);
+    }
+}
+
+/// Replace the value on the `Model:` line of an environment section, keeping the
+/// surrounding lines and their bullets byte for byte.
+fn rewrite_model_line(section: &str, model_name: &str) -> String {
+    section
+        .split('\n')
+        .map(|line| match line.find("Model: ") {
+            Some(at) => format!("{}Model: {model_name}", &line[..at]),
+            None => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// chela#999 PR-12: the L1 spawn decision table, placed before the dynamic boundary only
 /// when the `agent` tool is offered.
 pub const SPAWN_POLICY: &str = defaults::SPAWN_POLICY;
@@ -1273,6 +1322,85 @@ mod tests {
             "model name must appear in environment section"
         );
         assert!(!prompt.contains("Opus"), "hardcoded Opus must not appear");
+    }
+
+    /// chela#1373: build the sections a fresh session on `model` would get, the
+    /// same way main.rs assembles them (spawn policy before the dynamic boundary
+    /// when the agent tool is offered and the model is direct, then B70's
+    /// model-guidance sections). The switch tests compare against this.
+    fn fresh_prompt(
+        model: &str,
+        is_agent: bool,
+        nudge: Option<&str>,
+        agent_tool: bool,
+    ) -> Vec<String> {
+        let mut sections = SystemPromptBuilder::new()
+            .with_model_name(model)
+            .with_os("linux", "6.8")
+            .build();
+        if agent_tool && !is_agent {
+            super::place_spawn_policy(&mut sections);
+        }
+        sections.extend(super::model_guidance_sections(is_agent, nudge));
+        sections
+    }
+
+    /// chela#1373: after a `/model` switch the prompt is byte-identical to a
+    /// fresh session on the new model, for every crossing direction; a
+    /// direct→direct switch changes only the environment `Model:` line; a
+    /// same-model switch changes nothing.
+    #[test]
+    fn model_switch_rebuild_matches_a_fresh_session() {
+        let _guard = env_lock();
+        let orig_claude = suppress_global_claude();
+        let orig_chela = suppress_chela_home();
+        let nudge = Some("NUDGE-TEXT");
+
+        // (a) agent/… → direct
+        let mut sections = fresh_prompt("agent/claude-haiku-4-5", true, nudge, true);
+        super::rebuild_model_sections(&mut sections, "claude-opus-5", false, nudge, true);
+        assert_eq!(
+            sections,
+            fresh_prompt("claude-opus-5", false, nudge, true),
+            "agent -> direct"
+        );
+
+        // (b) direct → agent/…
+        let mut sections = fresh_prompt("claude-opus-5", false, nudge, true);
+        super::rebuild_model_sections(&mut sections, "agent/claude-haiku-4-5", true, nudge, true);
+        assert_eq!(
+            sections,
+            fresh_prompt("agent/claude-haiku-4-5", true, nudge, true),
+            "direct -> agent"
+        );
+
+        // (c) direct → direct (different id) updates only the Model: line
+        let mut sections = fresh_prompt("glm-5.2", false, nudge, true);
+        let before = sections.clone();
+        super::rebuild_model_sections(&mut sections, "gpt-6-astra", false, nudge, true);
+        assert_eq!(
+            sections,
+            fresh_prompt("gpt-6-astra", false, nudge, true),
+            "direct -> direct"
+        );
+        let changed: Vec<&String> = sections
+            .iter()
+            .zip(&before)
+            .filter(|(a, b)| a != b)
+            .map(|(a, _)| a)
+            .collect();
+        assert_eq!(changed.len(), 1, "only the environment section differs");
+        assert!(changed[0].contains("Model: gpt-6-astra"), "{}", changed[0]);
+        assert!(!changed[0].contains("Model: glm-5.2"), "{}", changed[0]);
+
+        // (d) same-model switch leaves the whole prompt byte-identical
+        let mut sections = fresh_prompt("glm-5.2", false, nudge, true);
+        let unchanged = sections.clone();
+        super::rebuild_model_sections(&mut sections, "glm-5.2", false, nudge, true);
+        assert_eq!(sections, unchanged, "same-model switch");
+
+        restore_chela_home(orig_chela);
+        restore_global_claude(orig_claude);
     }
 
     #[test]

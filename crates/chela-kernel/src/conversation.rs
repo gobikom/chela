@@ -2876,6 +2876,10 @@ pub struct ConversationRuntime<C, T> {
     /// [`Self::rebuild_model_guidance`] uses it as both the text removed and the
     /// text added, so a crossing `/model` switch matches a fresh session.
     intent_nudge_section: Option<String>,
+    /// chela#1373: whether this session offers the `agent` tool, so the spawn
+    /// policy belongs in the prompt for a direct model. A `/model` switch
+    /// rebuilds the spawn policy from this flag (it never changes in a session).
+    agent_tool_offered: bool,
     max_iterations: usize,
     usage_tracker: UsageTracker,
     /// chela#884/#870: the session's spend, call by call at the model active after each
@@ -3153,6 +3157,7 @@ where
             policy_context: None,
             system_prompt,
             intent_nudge_section: None,
+            agent_tool_offered: false,
             max_iterations: usize::MAX,
             usage_tracker,
             spend,
@@ -3982,15 +3987,25 @@ where
         self
     }
 
-    /// chela#1346: rebuild exactly the planning-guidance and intent-nudge
-    /// sections after a `/model` switch that crosses the agent/direct boundary.
-    /// Every other system-prompt section keeps its bytes and relative order.
-    /// A same-mode switch must not call this; callers compare the prefixes.
-    pub fn rebuild_model_guidance(&mut self, is_agent_model: bool) {
-        crate::prompt::rebuild_model_guidance(
+    /// chela#1373: name whether this session offers the `agent` tool, so a
+    /// `/model` switch knows whether the spawn policy belongs for a direct model.
+    #[must_use]
+    pub fn with_agent_tool_offered(mut self, offered: bool) -> Self {
+        self.agent_tool_offered = offered;
+        self
+    }
+
+    /// chela#1346 (chela#1373): rebuild every model-dependent section after a
+    /// `/model` switch — the environment `Model:` line, the spawn policy, and
+    /// the planning/intent sections — so the prompt matches a fresh session on
+    /// the new model. History sections keep their bytes and order.
+    pub fn rebuild_model_guidance(&mut self, model_name: &str, is_agent_model: bool) {
+        crate::prompt::rebuild_model_sections(
             &mut self.system_prompt,
+            model_name,
             is_agent_model,
             self.intent_nudge_section.as_deref(),
+            self.agent_tool_offered,
         );
     }
 
@@ -16783,12 +16798,12 @@ for line in sys.stdin:
         )
         .with_intent_nudge(Some(nudge));
 
-        runtime.rebuild_model_guidance(true);
+        runtime.rebuild_model_guidance("agent/claude-x", true);
         runtime.run_turn("to agent").expect("turn");
         // A same-mode switch must not call this; if it does, it is idempotent.
-        runtime.rebuild_model_guidance(true);
+        runtime.rebuild_model_guidance("agent/claude-x", true);
         runtime.run_turn("still agent").expect("turn");
-        runtime.rebuild_model_guidance(false);
+        runtime.rebuild_model_guidance("gpt-6-astra", false);
         runtime.run_turn("back to direct").expect("turn");
 
         let requests = observed.borrow();

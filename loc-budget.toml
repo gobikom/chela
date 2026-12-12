@@ -399,7 +399,8 @@
 # 13238 to 13243 (B58 fix round 6, loc_bump): exact +5, the shared position-only helper used by both JSON paths. Measured 13238 at 9723207c, 13243 at this head via scripts/loc-gate.sh. No cap lowered.
 # B70 sync with main: recomputed exactly from the merged tree, 13302.
 # 13302 to 13348 (B59 chela#763, loc_bump): exact +46, substitute_arguments_text for model-facing prose. Measured 13302 at origin/main 5c5bf439, 13348 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 13348
+# 13348 to 13409 (B72 chela#1373, loc_bump): exact +61, place_spawn_policy plus rebuild_model_sections so a model switch rebuilds the Model line and spawn policy. Measured 13348 at origin/main 3c2a4972, 13409 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 13409
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1822,7 +1823,8 @@ chela-tui = 4500
 # 18189 to 18192 (B58 merge with main, loc_bump): recomputed exactly from the merged tree.
 # B70 sync with main: recomputed exactly from the merged tree, 18232.
 # 18232 to 18238 (B59 chela#763, loc_bump): exact +6, the interactive slash skill site substitutes ARGUMENTS in loaded content. Measured 18232 at origin/main 5c5bf439, 18238 at this head via scripts/loc-gate.sh. No cap lowered.
-chela = 18238
+# 18238 to 18243 (B72 chela#1373, loc_bump): exact +5, the /model switch rebuilds the Model line and spawn policy on every switch. Measured 18238 at origin/main 3c2a4972, 18243 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 18243
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2186,8 +2188,8 @@ chela = 18238
 # 82693 -> 82732 (B49 chela#1288 leftovers, loc_bump): exact +39, the two bumped rows (chela-context +36, chela-hooks +2) plus chela-rpc +1 and chela-policy +1 under their own caps, minus chela-kernel -1 (PostCompact push reflow). Measured 82693 at origin/main ead12880, 82732 at this head via scripts/loc-gate.sh. No cap lowered.
 # 84005 -> 84170 (B54 chela#1192 #1309 #1296 #1120, loc_bump): exact +165, the sum of the bumped rows (chela-kernel +19, chela-providers +80, chela-tools +3, chela-transport +7, chela +56). Measured 84005 at origin/main 4ba68403 (after B53 and release 1.53.0), 84170 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
-# B59 fix round 1 chela#763: exact plus 13 on the chela-tools row.
-max = 90376
+# B72 chela#1373: exact plus 66, the bumped rows chela-kernel plus 61 and chela plus 5.
+max = 90442
 # B67 and B70 merged with main: recomputed exactly from the merged tree.
 # B67 and B58 merged with main: recomputed exactly from the merged tree.
 # 90152 + 54 -> 90206 (B69 chela#1360 merging origin/main 5e054293, loc_bump): exact plus 54 on the B70 total, measured on the merged tree via scripts/loc-gate.sh.

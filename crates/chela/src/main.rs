@@ -4347,10 +4347,8 @@ fn with_spawn_policy(
     let boundary = sections
         .iter()
         .position(|s| s == chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY);
-    sections.insert(
-        boundary.unwrap_or(sections.len()),
-        chela_kernel::SPAWN_POLICY.to_string(),
-    );
+    // chela#1373: one placement helper, shared with the `/model` rebuild.
+    chela_kernel::place_spawn_policy(&mut sections);
     let notice =
         "[agents] system prompt has no dynamic boundary; the spawn policy is appended at the end";
     (sections, boundary.is_none().then_some(notice))
@@ -4962,7 +4960,9 @@ fn build_runtime_with_emitter(
     } else {
         chela_tools::agent_tool_spec(&agent_registry)
     };
-    let (sections, notice) = with_spawn_policy(system_prompt, agent_spec.is_some());
+    // chela#1373: a `/model` switch rebuilds the spawn policy from this flag.
+    let agent_tool_offered = agent_spec.is_some();
+    let (sections, notice) = with_spawn_policy(system_prompt, agent_tool_offered);
     system_prompt = sections;
     if let Some(notice) = notice {
         eprintln!("{notice}");
@@ -5741,6 +5741,10 @@ fn build_runtime_with_emitter(
     // chela#1346: keep the nudge text the session may add so a crossing `/model`
     // switch can rebuild the model-mode guidance sections exactly.
     .with_intent_nudge((options.intent_nudge && !hermetic).then_some(intent_nudge::INTENT_NUDGE))
+    // chela#1373: a `/model` switch needs to know whether the spawn policy
+    // belongs in the prompt, so a direct model gets it back after an agent
+    // model dropped it.
+    .with_agent_tool_offered(agent_tool_offered)
     .with_model_table(model_table.clone());
 
     // chela#412 Phase 4: apply --recall override BEFORE memory connection.
@@ -9351,9 +9355,10 @@ fn switch_model_with_guidance(
     match apply_model_switch(runtime.api_client_mut().as_mut(), &from, normalized, build) {
         Ok(to) => {
             let to_agent = to.starts_with(chela_providers::AGENT_MODEL_PREFIX);
-            if from.starts_with(chela_providers::AGENT_MODEL_PREFIX) != to_agent {
-                runtime.rebuild_model_guidance(to_agent);
-            }
+            // chela#1373: rebuild on EVERY successful switch, so the environment
+            // `Model:` line and the spawn policy match a fresh session on `to`
+            // (a direct→direct switch used to skip this and keep the old id).
+            runtime.rebuild_model_guidance(&to, to_agent);
             ModelSwitch::Switched { from, to, in_chain }
         }
         Err(message) => ModelSwitch::Failed(message),

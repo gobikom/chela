@@ -220,9 +220,29 @@ fn resolve_store_dir(data_dir: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// chela#1375: bind the store to this test's own temp dir and ignore
+    /// `CHELA_HOME`/`CHELA_STORE_DIR` (which `open()` honours), so parallel
+    /// tests in this module never share one store.
     fn test_store() -> (tempfile::TempDir, ContentStore) {
         let dir = tempfile::tempdir().unwrap();
-        let store = ContentStore::open(dir.path());
+        let store_dir = dir.path().join("store");
+        let blob_dir = store_dir.join("blobs");
+        fs::create_dir_all(&blob_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o700));
+        }
+        let db = Connection::open(store_dir.join("content.db")).unwrap();
+        db::init_store_db(&db).unwrap();
+        let mut store = ContentStore {
+            db: Some(db),
+            store_dir,
+            blob_dir,
+            degraded: false,
+            last_gc_unix: 0,
+        };
+        let _ = store.gc();
         assert!(!store.is_degraded());
         (dir, store)
     }
@@ -405,5 +425,41 @@ mod tests {
             })
             .unwrap();
         assert_eq!(dev_only.len(), 1);
+    }
+
+    /// chela#1375: a test store must be bound to its own temp dir even when the
+    /// workspace run exports CHELA_HOME/CHELA_STORE_DIR. On main `open()` honours
+    /// those vars and every parallel test shares one store, so `list_refs_works`
+    /// saw sibling refs; the helper must ignore them.
+    #[test]
+    fn test_store_is_isolated_from_a_shared_chela_home() {
+        let shared = tempfile::tempdir().unwrap();
+        let prev_home = std::env::var_os("CHELA_HOME");
+        let prev_store = std::env::var_os("CHELA_STORE_DIR");
+        std::env::set_var("CHELA_HOME", shared.path());
+        std::env::remove_var("CHELA_STORE_DIR");
+
+        let (dir, store) = test_store();
+        let temp = dir.path().canonicalize().unwrap();
+        let store_dir = store.store_dir.canonicalize().unwrap();
+        assert!(
+            store_dir.starts_with(&temp),
+            "store escaped the test temp dir: {store_dir:?} is not under {temp:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(shared.path())
+                .map(|entries| entries.count())
+                .unwrap_or(0),
+            0,
+            "the shared CHELA_HOME must not be written"
+        );
+
+        match prev_home {
+            Some(v) => std::env::set_var("CHELA_HOME", v),
+            None => std::env::remove_var("CHELA_HOME"),
+        }
+        if let Some(v) = prev_store {
+            std::env::set_var("CHELA_STORE_DIR", v);
+        }
     }
 }
