@@ -870,6 +870,14 @@ pub trait ToolExecutor {
         None
     }
 
+    /// chela#1378: redact a line for a terminal/stderr display with the registered
+    /// secret set. The default is the identity — executors with no secrets have none.
+    /// The skill-prepare failure line prints a model-supplied name, which can carry a
+    /// registered value, so it must pass through this before `eprintln!`.
+    fn redact_display(&self, text: &str) -> String {
+        text.to_string()
+    }
+
     /// chela#750: background work is running, or finished and not yet reported.
     fn background_outstanding(&self) -> bool {
         false
@@ -2564,6 +2572,13 @@ fn strip_mcp_prefix(name: &str) -> &str {
         }
     }
     name
+}
+
+/// chela#1378: the stderr line for a skill that failed to prepare, redacted with the
+/// executor's registered-secret display redactor. The skill name is model-supplied and
+/// can carry a registered value; this line goes to the terminal/log, so it must not.
+fn skill_prepare_failed_line(executor: &dyn ToolExecutor, error: &str) -> String {
+    executor.redact_display(&format!("[chela] skill prepare failed: {error}"))
 }
 
 /// Map a skill tool invocation to a canonical phase name (chela#311).
@@ -4483,7 +4498,13 @@ where
             // text, so a transient failure would silently skip its bash steps.
             // Still data for the model, not a runtime error.
             Err(error) => {
-                eprintln!("[chela] skill prepare failed: {error}");
+                // chela#1378: the skill name is model-supplied and can carry a
+                // registered secret value. The stderr line is terminal/log output, so
+                // redact it; the model-facing result below is unchanged.
+                eprintln!(
+                    "{}",
+                    skill_prepare_failed_line(&self.tool_executor, &error.to_string())
+                );
                 return Ok(Some(SkillRunOutcome {
                     output: format!("[ERROR skill prepare] {error}"),
                     is_error: true,
@@ -21973,6 +21994,42 @@ mod subagent_batch_tests {
             *wakes.lock().expect("lock"),
             0,
             "an explicit done does not wait"
+        );
+    }
+
+    /// chela#1378: the skill-prepare stderr line masks a registered secret value the
+    /// model put in the skill name, and leaves an ordinary name verbatim.
+    #[test]
+    fn skill_prepare_failed_line_redacts_a_registered_secret_value() {
+        struct RedactingExecutor {
+            redactor: chela_context::redactor::SecretRedactor,
+        }
+        impl ToolExecutor for RedactingExecutor {
+            fn execute(&mut self, _tool: &str, _input: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn redact_display(&self, text: &str) -> String {
+                self.redactor.redact_for_display(text)
+            }
+        }
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::from([(
+                "MY_KEY".to_string(),
+                "QaSyntheticBlueCedar7174".to_string(),
+            )]));
+        let executor = RedactingExecutor { redactor };
+        let line = super::skill_prepare_failed_line(
+            &executor,
+            "unknown skill: qqqqqqqqQaSyntheticBlueCedar7174",
+        );
+        assert_eq!(
+            line,
+            "[chela] skill prepare failed: unknown skill: qqqqqqqq[REDACTED:MY_KEY]"
+        );
+        assert!(!line.contains("QaSyntheticBlueCedar7174"), "{line}");
+        assert_eq!(
+            super::skill_prepare_failed_line(&executor, "unknown skill: not-a-secret"),
+            "[chela] skill prepare failed: unknown skill: not-a-secret"
         );
     }
 }

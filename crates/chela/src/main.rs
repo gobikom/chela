@@ -4538,6 +4538,28 @@ fn secret_config_warning(error: &str) -> String {
     format!("[chela] WARNING: secret config load failed: {error}")
 }
 
+/// chela#1378 fix r1 (F1): the text renderer with the registered-secret display redactor
+/// installed. Built HERE, in the shared constructor, so interactive, one-shot `-p` text
+/// and orchestrator children all redact provider-error text, not only interactive mode.
+fn text_renderer_for(
+    output_format: OutputFormat,
+    life_guard: Option<&lifetime::Lifetime>,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> Option<Arc<Mutex<TextRenderer>>> {
+    if output_format != OutputFormat::Text {
+        return None;
+    }
+    let mut renderer = TextRenderer::new();
+    if let Some(life) = life_guard {
+        renderer = renderer.with_strict_delivery(Arc::new(life.clone()));
+    }
+    let error_secrets = redactor.clone();
+    renderer.set_display_redactor(Arc::new(move |text: &str| {
+        error_secrets.redact_for_display(text)
+    }));
+    Some(Arc::new(Mutex::new(renderer)))
+}
+
 fn build_runtime_with_emitter(
     options: CommonOptions,
     emitter: Option<StreamEmitter>,
@@ -5912,18 +5934,7 @@ fn build_runtime_with_emitter(
 
     // Observer wiring: text mode uses TextObserver (renders to stdout),
     // stream-json mode uses StreamObserver (emits NDJSON to stdout).
-    let text_renderer: Option<Arc<Mutex<TextRenderer>>> =
-        if options.output_format == OutputFormat::Text {
-            let renderer = TextRenderer::new();
-            let renderer = if let Some(life) = lifetime {
-                renderer.with_strict_delivery(Arc::new(life.clone()))
-            } else {
-                renderer
-            };
-            Some(Arc::new(Mutex::new(renderer)))
-        } else {
-            None
-        };
+    let text_renderer = text_renderer_for(options.output_format, lifetime, &secret_redactor);
 
     let stream_observer: Box<dyn TurnObserver> = Box::new(StreamObserver {
         emitter: emitter.clone(),
@@ -6444,9 +6455,9 @@ fn run_one_shot_with_lifetime(
         config: _,
         allowed_tools: _,
         use_subscription_auth: _,
-        // chela#825: one-shot mode never switches models — no candidate is
-        // built here, so the redactor's value is unused.
-        secret_redactor: _,
+        // chela#825/#1378 fix r1: one-shot mode never switches models, but the redactor
+        // is now used to redact provider-error text in the emitted error events.
+        secret_redactor,
         // chela#999 PR-1: --proactive is plain --interactive only.
         wake_hub: _,
         background: _,
@@ -6702,6 +6713,7 @@ fn run_one_shot_with_lifetime(
                             &detail,
                             (usage, cost_usd),
                             Some(turn_error_class(&error)),
+                            &secret_redactor,
                         );
                         (terminal, Some(detail), false)
                     }
@@ -7070,6 +7082,7 @@ fn run_one_shot_with_lifetime(
                 &error.to_string(),
                 usage_ledger.end_turn(),
                 Some(turn_error_class(&error)),
+                &secret_redactor,
             );
             let (task_usage, task_cost) = usage_ledger.end_task();
             let worker_cost = cost_summary(task_usage.as_ref(), task_cost);
@@ -7778,6 +7791,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         &e.to_string(),
                         (None, None),
                         None,
+                        &secret_redactor,
                     );
                     render_end(&text_renderer);
                     break;
@@ -8487,25 +8501,16 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     // policy_waived). The TurnEnd keeps the lifecycle pair
                     // closed (chela#280) with the same stop_reason every
                     // turn error uses.
+                    let message = transient_turn_error_message(&error, &secret_redactor);
                     if output_format == OutputFormat::Text {
                         if let Some(renderer) = text_renderer.as_ref() {
-                            lock_renderer(renderer).render_error(
-                                "turn_error",
-                                &format!(
-                                    "{error} (retryable — your context is preserved; \
-                                     re-send your message to try again)"
-                                ),
-                                true,
-                            );
+                            lock_renderer(renderer).render_error("turn_error", &message, true);
                         }
                     }
                     emitter.emit_lossy(&Event::Error {
                         code: "turn_error".to_string(),
                         fatal: false,
-                        message: format!(
-                            "{error} (retryable — your context is preserved; \
-                             re-send your message to try again)"
-                        ),
+                        message,
                         class: Some(turn_error_class(&error)),
                     });
                     let (turn_usage, cost) = usage_ledger.end_turn();
@@ -8537,12 +8542,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // policy-first precedence lives in exit_outcome_for_turn_error.
                 if code == ExitCode::ProviderAuth {
                     auth_unresolved = true;
-                    let hint = format!(
-                        "{error} — authentication failed on {model_for_pricing} after retries. \
-                         Use /model <name> to switch, then /retry (or re-send). Your context \
-                         is preserved. If the credential expired, run `chela login` in \
-                         another terminal."
-                    );
+                    let hint = auth_failure_hint(&error, &model_for_pricing, &secret_redactor);
                     if output_format == OutputFormat::Text {
                         if let Some(renderer) = text_renderer.as_ref() {
                             lock_renderer(renderer).render_error("turn_error", &hint, true);
@@ -8630,6 +8630,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         &error_message,
                         turn_spend,
                         Some(turn_error_class(&error)),
+                        &secret_redactor,
                     )
                 };
                 let (task_usage, task_cost) = usage_ledger.end_task();
@@ -9720,6 +9721,46 @@ fn stderr_error_line(error_code: &str, message: &str) -> String {
     )
 }
 
+/// chela#1378 fix r2 (S3): [`fail_aware`]'s early stderr fallback — registered secret
+/// values redacted first, then the credential-pattern scrub of [`stderr_error_line`].
+fn fail_aware_stderr_line(
+    error_code: &str,
+    message: &str,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> String {
+    stderr_error_line(error_code, &redactor.redact_for_display(message))
+}
+
+/// chela#1378 fix r2: the interactive transient turn-error message (render and the
+/// non-fatal `Event::Error`), with a provider-echoed registered secret value redacted
+/// for stream-json stdout and the JSONL event log.
+fn transient_turn_error_message(
+    error: &impl std::fmt::Display,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> String {
+    redactor.redact_for_display(&format!(
+        "{error} (retryable — your context is preserved; \
+         re-send your message to try again)"
+    ))
+}
+
+/// chela#1378 fix r1 (F3): the final auth-failure hint, with the provider error text
+/// redacted for the registered-secret display sinks (the terminal render and the
+/// stream-json `Event::Error`). The model-facing turn result is unchanged.
+fn auth_failure_hint(
+    error: &impl std::fmt::Display,
+    model: &str,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> String {
+    let hint = format!(
+        "{error} — authentication failed on {model} after retries. \
+         Use /model <name> to switch, then /retry (or re-send). Your context \
+         is preserved. If the credential expired, run `chela login` in \
+         another terminal."
+    );
+    redactor.redact_for_display(&hint)
+}
+
 /// Format-aware error handler: in text mode, renders errors to stdout via `TextRenderer`;
 /// in stream-json mode, emits structured error events via `StreamEmitter` (chela#226).
 /// chela#1299: `class` is the turn-failure class, `None` for a non-turn error.
@@ -9733,18 +9774,27 @@ fn fail_aware(
     message: &str,
     turn: TurnSpend,
     class: Option<chela_transport::ErrorClass>,
+    redactor: &chela_context::redactor::SecretRedactor,
 ) -> ExitCode {
     if output_format == OutputFormat::Text {
         if let Some(renderer) = text_renderer {
             lock_renderer(renderer).render_error(error_code, message, true);
         } else {
             // TextRenderer not yet built (early error) — fall back to stderr
-            eprintln!("{}", stderr_error_line(error_code, message));
+            eprintln!("{}", fail_aware_stderr_line(error_code, message, redactor));
         }
     }
     // Delivery outranks the reported outcome — same check as run_one_shot / run_interactive.
     let failed_before = delivery_failed_any(emitter, text_renderer);
-    let base = fail_turn(emitter, code, error_code, message, turn, class);
+    let base = fail_turn(
+        emitter,
+        code,
+        error_code,
+        message,
+        turn,
+        class,
+        Some(redactor),
+    );
     if failed_before || emitter.delivery_failed() {
         ExitCode::Internal
     } else {
@@ -10032,7 +10082,7 @@ fn report_interactive_billing_error(
 /// Both are emitted so a consumer keying on `turn_end` still sees the turn close — an error
 /// that ends the stream without one is indistinguishable from a crash.
 fn fail(emitter: &StreamEmitter, code: ExitCode, error_code: &str, message: &str) -> ExitCode {
-    fail_turn(emitter, code, error_code, message, (None, None), None)
+    fail_turn(emitter, code, error_code, message, (None, None), None, None)
 }
 
 /// `fail` for a turn that may have made provider calls: its `turn_end` carries their spend.
@@ -10043,11 +10093,19 @@ fn fail_turn(
     message: &str,
     turn: TurnSpend,
     class: Option<chela_transport::ErrorClass>,
+    redactor: Option<&chela_context::redactor::SecretRedactor>,
 ) -> ExitCode {
+    // chela#1378 fix r1 (F2): a provider HTTP-error body can echo a registered secret
+    // value. Redact the emitted message so stream-json stdout and the JSONL event log
+    // (both formats) never carry it. `None` for early setup paths with no secrets.
+    let message = match redactor {
+        Some(redactor) => redactor.redact_for_display(message),
+        None => message.to_string(),
+    };
     emitter.emit_lossy(&Event::Error {
         code: error_code.to_string(),
         fatal: true,
-        message: message.to_string(),
+        message,
         class,
     });
     emit_failed_turn_end(emitter, turn);
@@ -18650,6 +18708,7 @@ truncated-stream gap"
                 "boom",
                 (None, None),
                 Some(class),
+                None,
             );
         });
         assert_eq!(
@@ -20296,6 +20355,25 @@ mod t1202_tests {
     use chela_policy::{ConfigOverrides, OverrideEntry, PolicyDecision, ToolTier};
     use std::collections::{BTreeSet, HashMap};
 
+    /// chela#1378 fix r1: capture the first wire line an emit closure writes.
+    fn first_wire_line(emit: impl FnOnce(&chela_transport::StreamEmitter)) -> serde_json::Value {
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let emitter = chela_transport::StreamEmitter::new(Box::new(Sink(sink.clone())), "t");
+        emit(&emitter);
+        let out = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        serde_json::from_str(out.lines().next().expect("a line")).expect("json")
+    }
+
     fn parse_cli(args: &[String]) -> Result<Cli, String> {
         Cli::parse_with_arm(args, &mut None, |_, _| Ok(()))
     }
@@ -20641,5 +20719,190 @@ mod t1202_tests {
         let main = approval_tiers_for(None, true, &none).unwrap();
         assert_eq!(main.get("bash"), Some(&ToolTier::RequireApproval));
         assert!(approval_tiers_for(None, false, &none).is_none());
+    }
+
+    /// chela#1378: a provider HTTP-error body that echoes a registered secret value is
+    /// masked on the error line by the redactor the binary installs on the renderer.
+    #[test]
+    fn render_error_redacts_a_registered_secret_value() {
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::from([(
+                "MY_KEY".to_string(),
+                "QaSyntheticBlueCedar7174".to_string(),
+            )]));
+        let mut renderer = chela_transport::text::TextRenderer::new();
+        renderer.pin_display_for_tests(120);
+        renderer.record_lines();
+        let secrets = redactor.clone();
+        renderer.set_display_redactor(std::sync::Arc::new(move |text: &str| {
+            secrets.redact_for_display(text)
+        }));
+        renderer.render_error(
+            "provider",
+            "HTTP 400: invalid key QaSyntheticBlueCedar7174",
+            true,
+        );
+        let line = renderer
+            .recorded_lines()
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        assert!(line.contains("[REDACTED:MY_KEY]"), "{line}");
+        assert!(!line.contains("QaSyntheticBlueCedar7174"), "{line}");
+    }
+
+    /// chela#1378 fix r1 (F1): the renderer built by the shared constructor (used by
+    /// one-shot `-p` text, interactive and orchestrator children) redacts a registered
+    /// secret echoed by a provider error, and leaves a non-secret byte-identical.
+    #[test]
+    fn one_shot_text_renderer_masks_registered_secret_values() {
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::from([(
+                "MY_KEY".to_string(),
+                "QaSyntheticBlueCedar7174".to_string(),
+            )]));
+        let renderer = super::text_renderer_for(super::OutputFormat::Text, None, &redactor)
+            .expect("text mode builds a renderer");
+        let mut r = renderer.lock().expect("lock");
+        r.pin_display_for_tests(120);
+        r.record_lines();
+        r.render_error(
+            "provider",
+            "HTTP 400: invalid key QaSyntheticBlueCedar7174",
+            true,
+        );
+        assert_eq!(
+            r.recorded_lines(),
+            ["✗ [provider] HTTP 400: invalid key [REDACTED:MY_KEY]"]
+        );
+        r.render_error(
+            "provider",
+            "HTTP 400: invalid key QaOrdinaryBlueMaple7174",
+            true,
+        );
+        assert_eq!(
+            r.recorded_lines().last().unwrap(),
+            "✗ [provider] HTTP 400: invalid key QaOrdinaryBlueMaple7174"
+        );
+    }
+
+    /// chela#1378 fix r1 (F2): a turn error's `Event::Error` message is redacted for the
+    /// registered-secret sinks (stream-json stdout and the JSONL event log); a non-secret
+    /// message is byte-identical.
+    #[test]
+    fn fail_turn_redacts_a_registered_secret_value() {
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::from([(
+                "MY_KEY".to_string(),
+                "QaSyntheticBlueCedar7174".to_string(),
+            )]));
+        let v = first_wire_line(|emitter| {
+            super::fail_turn(
+                emitter,
+                super::ExitCode::TaskFailed,
+                "turn_failed",
+                "provider echo: QaSyntheticBlueCedar7174",
+                (None, None),
+                None,
+                Some(&redactor),
+            );
+        });
+        assert_eq!(v["message"], "provider echo: [REDACTED:MY_KEY]");
+        let plain = first_wire_line(|emitter| {
+            super::fail_turn(
+                emitter,
+                super::ExitCode::TaskFailed,
+                "turn_failed",
+                "provider echo: QaOrdinaryBlueMaple7174",
+                (None, None),
+                None,
+                Some(&redactor),
+            );
+        });
+        assert_eq!(plain["message"], "provider echo: QaOrdinaryBlueMaple7174");
+    }
+
+    /// chela#1378 fix r2: the interactive transient turn-error `Event::Error` message
+    /// (stream-json stdout and the JSONL event log) masks a registered secret value and
+    /// leaves non-secret text byte-identical.
+    #[test]
+    fn transient_turn_error_message_redacts_a_registered_secret_value() {
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::from([(
+                "MY_KEY".to_string(),
+                "QaSyntheticBlueCedar7174".to_string(),
+            )]));
+        let v = first_wire_line(|emitter| {
+            emitter.emit_lossy(&chela_transport::Event::Error {
+                code: "turn_error".to_string(),
+                fatal: false,
+                message: super::transient_turn_error_message(
+                    &"HTTP 503 echo: QaSyntheticBlueCedar7174",
+                    &redactor,
+                ),
+                class: None,
+            });
+        });
+        let message = v["message"].as_str().expect("message");
+        assert!(message.contains("[REDACTED:MY_KEY]"), "{message}");
+        assert!(!message.contains("QaSyntheticBlueCedar7174"), "{message}");
+        assert_eq!(
+            super::transient_turn_error_message(
+                &"HTTP 503 echo: QaOrdinaryBlueMaple7174",
+                &redactor
+            ),
+            "HTTP 503 echo: QaOrdinaryBlueMaple7174 (retryable — your context is preserved; \
+             re-send your message to try again)"
+        );
+    }
+
+    /// chela#1378 fix r2 (S3): `fail_aware`'s early stderr fallback masks a registered
+    /// secret value (not only credential patterns) and leaves non-secret text unchanged.
+    #[test]
+    fn fail_aware_stderr_line_redacts_a_registered_secret_value() {
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::from([(
+                "MY_KEY".to_string(),
+                "QaSyntheticBlueCedar7174".to_string(),
+            )]));
+        let line = super::fail_aware_stderr_line(
+            "provider_error",
+            "HTTP 400 echo: QaSyntheticBlueCedar7174",
+            &redactor,
+        );
+        assert!(line.contains("[REDACTED:MY_KEY]"), "{line}");
+        assert!(!line.contains("QaSyntheticBlueCedar7174"), "{line}");
+        assert_eq!(
+            super::fail_aware_stderr_line(
+                "provider_error",
+                "HTTP 400 echo: QaOrdinaryBlueMaple7174",
+                &redactor,
+            ),
+            "❌ [provider_error] HTTP 400 echo: QaOrdinaryBlueMaple7174"
+        );
+    }
+
+    /// chela#1378 fix r1 (F3): the final auth-failure hint redacts the provider error text
+    /// and leaves a non-secret value unchanged.
+    #[test]
+    fn auth_failure_hint_redacts_a_registered_secret_value() {
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::from([(
+                "MY_KEY".to_string(),
+                "QaSyntheticBlueCedar7174".to_string(),
+            )]));
+        let hint = super::auth_failure_hint(
+            &"401 echo: QaSyntheticBlueCedar7174",
+            "claude-opus-5",
+            &redactor,
+        );
+        assert!(hint.contains("[REDACTED:MY_KEY]"), "{hint}");
+        assert!(!hint.contains("QaSyntheticBlueCedar7174"), "{hint}");
+        let plain = super::auth_failure_hint(
+            &"401 echo: QaOrdinaryBlueMaple7174",
+            "claude-opus-5",
+            &redactor,
+        );
+        assert!(plain.contains("QaOrdinaryBlueMaple7174"), "{plain}");
     }
 }

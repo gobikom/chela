@@ -377,6 +377,12 @@ fn build_fallback_client(
     let extra_tools = primary.extra_tools().to_vec();
 
     let fb = FallbackApiClient::new(primary_provider.to_string(), primary, primary_model.clone());
+    // chela#1378 fix r1 (F4): the auth/rate-limit retry diagnostics echo the provider body.
+    // Install the registered-secret display redactor as a plain closure (no new dependency).
+    let redact_secrets = redactor.clone();
+    let fb = fb.with_display_redactor(std::sync::Arc::new(move |text: &str| {
+        redact_secrets.redact_for_display(text)
+    }));
     let (fb, added) = fold_fallback_groups(fb, &groups, |fb_model| {
         build_bare_client(
             fb_model,

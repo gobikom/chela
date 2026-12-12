@@ -73,6 +73,11 @@ impl LiveSink for Tracking<'_> {
 
 use crate::provider::ProviderKind;
 
+/// chela#1378 fix r1 (F4): the registered-secret display redactor, injected as a plain
+/// closure so this crate gains no `chela-context` dependency. Aliased to keep the
+/// `Option<...>` field and helper signatures within clippy's type-complexity bound.
+pub type DisplayRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 /// chela#1014: provider/credential error text is off-process — fold it onto one
 /// control- and bidi-free line before it reaches stderr.
 fn push_note(notes: &Option<Arc<Mutex<Vec<String>>>>, line: String) {
@@ -80,6 +85,15 @@ fn push_note(notes: &Option<Arc<Mutex<Vec<String>>>>, line: String) {
         notes.lock().expect("notes").push(line.clone());
     }
     let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// chela#1378 fix r1 (F4): apply the optional registered-secret display redactor to a
+/// retry diagnostic before it reaches stderr (and the test capture).
+fn apply_redact(redact: &Option<DisplayRedactor>, line: String) -> String {
+    match redact {
+        Some(redact) => redact(&line),
+        None => line,
+    }
 }
 
 fn one_line(text: &impl std::fmt::Display) -> String {
@@ -380,6 +394,10 @@ pub struct FallbackApiClient {
     clock: Box<dyn Clock>,
     /// Test capture of the stderr notes this call prints. `None` in production.
     notes: Option<Arc<Mutex<Vec<String>>>>,
+    /// chela#1378 fix r1 (F4): the registered-secret display redactor, injected by the
+    /// caller as a plain closure (no new crate dependency). Applied to the retry
+    /// diagnostics that echo a provider error body before they reach stderr.
+    redact: Option<DisplayRedactor>,
 }
 
 impl FallbackApiClient {
@@ -418,6 +436,7 @@ impl FallbackApiClient {
             provider_call_budget_secs: DEFAULT_PROVIDER_CALL_BUDGET_SECS,
             clock: Box::new(RealClock),
             notes: None,
+            redact: None,
         }
     }
 
@@ -454,6 +473,14 @@ impl FallbackApiClient {
     #[must_use]
     pub fn with_clock(mut self, clock: Box<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// chela#1378 fix r1 (F4): install the registered-secret display redactor for the
+    /// retry diagnostics. A plain closure, so this crate gains no new dependency.
+    #[must_use]
+    pub fn with_display_redactor(mut self, redact: DisplayRedactor) -> Self {
+        self.redact = Some(redact);
         self
     }
 
@@ -697,6 +724,7 @@ impl FallbackApiClient {
     ) -> Result<StreamOutcome, RuntimeError> {
         let name = self.active_model_name();
         let notes = self.notes.clone();
+        let redact = self.redact.clone();
         let (ping, state) = (self.current_ping.clone(), self.current_task_state.clone());
         let (delegation, spent) = (self.current_delegation.clone(), self.current_budget_spent);
         let client = &mut self.groups[self.active_group].models[self.active_model].client;
@@ -826,8 +854,11 @@ impl FallbackApiClient {
                 if spent + Duration::from_secs(secs) > budget {
                     push_note(
                         &notes,
-                        format!(
-                            "[chela] auth retry skipped on {name}: wait {secs}s exceeds remaining budget"
+                        apply_redact(
+                            &redact,
+                            format!(
+                                "[chela] auth retry skipped on {name}: wait {secs}s exceeds remaining budget"
+                            ),
                         ),
                     );
                     return Err(error);
@@ -835,11 +866,14 @@ impl FallbackApiClient {
                 auth_retry += 1;
                 push_note(
                     &notes,
-                    format!(
-                        "[chela] auth failed on {name} ({}) — retrying same model in {secs}s \
-                         ({auth_retry}/{})",
-                        one_line(&error),
-                        self.auth_backoff_secs.len()
+                    apply_redact(
+                        &redact,
+                        format!(
+                            "[chela] auth failed on {name} ({}) — retrying same model in {secs}s \
+                             ({auth_retry}/{})",
+                            one_line(&error),
+                            self.auth_backoff_secs.len()
+                        ),
                     ),
                 );
                 // chela#927: taken BEFORE the wait, so a refresh by another
@@ -915,13 +949,16 @@ impl FallbackApiClient {
                 if spent + wait <= budget {
                     push_note(
                         &notes,
-                        format!(
-                            "[chela] rate limited on {provider}/{name} ({error}) — retry \
-                             {rate_limit_retries}/{max} in {secs}s ({source})",
-                            provider = provider_name_for_model(&name),
-                            error = one_line(&error),
-                            max = self.rate_limit_max_retries,
-                            secs = wait.as_secs(),
+                        apply_redact(
+                            &redact,
+                            format!(
+                                "[chela] rate limited on {provider}/{name} ({error}) — retry \
+                                 {rate_limit_retries}/{max} in {secs}s ({source})",
+                                provider = provider_name_for_model(&name),
+                                error = one_line(&error),
+                                max = self.rate_limit_max_retries,
+                                secs = wait.as_secs(),
+                            ),
                         ),
                     );
                 }
@@ -2709,6 +2746,70 @@ mod tests {
             vec![30_000, 60_000, 120_000]
         );
         assert_eq!((glm.attempts(), gpt.attempts()), (4, 0));
+    }
+
+    /// chela#1378 fix r1 (F4): the auth-retry stderr diagnostic redacts a registered
+    /// secret echoed by the provider body, and leaves a non-secret value unchanged.
+    #[test]
+    fn auth_retry_note_redacts_a_registered_secret_value() {
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::from([(
+                "MY_KEY".to_string(),
+                "QaSyntheticBlueCedar7174".to_string(),
+            )]));
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let client = ScriptedClient::new(
+            "glm",
+            vec![
+                Err(RuntimeError::auth("401 echo: QaSyntheticBlueCedar7174")),
+                Ok(ok_outcome()),
+            ],
+        );
+        let mut fb = wrapper(vec![client], vec![1], RecordingSleeper::default())
+            .with_auth_backoff(vec![1])
+            .with_display_redactor(Arc::new(move |text: &str| {
+                redactor.redact_for_display(text)
+            }));
+        fb.notes = Some(notes.clone());
+        assert!(fb.stream(request()).is_ok(), "the auth retry recovers");
+        let lines = notes.lock().unwrap();
+        let retry = lines
+            .iter()
+            .find(|line| line.contains("auth failed"))
+            .expect("auth retry note");
+        assert!(retry.contains("[REDACTED:MY_KEY]"), "{retry}");
+        assert!(!retry.contains("QaSyntheticBlueCedar7174"), "{retry}");
+    }
+
+    /// chela#1378 fix r1 (F4): a non-secret provider body stays byte-identical.
+    #[test]
+    fn auth_retry_note_leaves_a_non_secret_value_unchanged() {
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::from([(
+                "MY_KEY".to_string(),
+                "QaSyntheticBlueCedar7174".to_string(),
+            )]));
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let client = ScriptedClient::new(
+            "glm",
+            vec![
+                Err(RuntimeError::auth("401 echo: QaOrdinaryBlueMaple7174")),
+                Ok(ok_outcome()),
+            ],
+        );
+        let mut fb = wrapper(vec![client], vec![1], RecordingSleeper::default())
+            .with_auth_backoff(vec![1])
+            .with_display_redactor(Arc::new(move |text: &str| {
+                redactor.redact_for_display(text)
+            }));
+        fb.notes = Some(notes.clone());
+        assert!(fb.stream(request()).is_ok(), "the auth retry recovers");
+        let lines = notes.lock().unwrap();
+        let retry = lines
+            .iter()
+            .find(|line| line.contains("auth failed"))
+            .expect("auth retry note");
+        assert!(retry.contains("QaOrdinaryBlueMaple7174"), "{retry}");
     }
 
     #[test]

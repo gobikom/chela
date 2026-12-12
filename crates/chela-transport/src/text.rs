@@ -194,6 +194,10 @@ pub type BackgroundHandle = Arc<dyn Fn() -> Vec<BgView> + Send + Sync>;
 /// once per re-pin.
 pub type InputHintHandle = Arc<dyn Fn() -> Option<usize> + Send + Sync>;
 
+/// chela#1378: the registered-secret display redactor, injected by the binary as a plain
+/// closure so this crate keeps no `chela-context` dependency.
+type DisplayRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 /// Human-readable terminal renderer. Thread-safe via `Arc<Mutex<TextRenderer>>` — the
 /// `TextObserver` (inside `run_turn`) and the run loop (after `run_turn` returns) both
 /// access it, but never concurrently.
@@ -305,6 +309,11 @@ pub struct TextRenderer {
     recorded: Option<Vec<String>>,
     // chela#533 B13: cat/grep filename for the next render_tool_result.
     last_bash_filename: Option<String>,
+    /// chela#1378: the display redactor for registered secret values, installed by the
+    /// binary as a plain closure (this crate has no `chela-context` dependency). It is
+    /// applied to error lines so a provider HTTP-error body that echoes a registered
+    /// value cannot reach the terminal. `None` leaves `scrub_one_line` alone.
+    display_redactor: Option<DisplayRedactor>,
 }
 
 /// chela#1011 UX2: one run of consecutive calls to the same tool.
@@ -513,6 +522,7 @@ impl TextRenderer {
             prompt_left: Arc::new(AtomicBool::new(false)),
             recorded: None,
             last_bash_filename: None,
+            display_redactor: None,
         }
     }
 
@@ -590,6 +600,7 @@ impl TextRenderer {
             prompt_left: Arc::new(AtomicBool::new(false)),
             recorded: None,
             last_bash_filename: None,
+            display_redactor: None,
         }
     }
 
@@ -1562,10 +1573,17 @@ impl TextRenderer {
         self.stop_spinner();
         // chela#1011 UX2 v2: the open run's summary comes before the error line.
         self.flush_run();
+        // chela#1378: a provider HTTP-error body can echo a registered secret value.
+        // Apply the display redactor (registered values, plus the pattern scrub it
+        // already includes) before the terminal-only credential scrub below.
+        let (code, message) = match self.display_redactor.clone() {
+            Some(redact) => (redact(code), redact(message)),
+            None => (code.to_string(), message.to_string()),
+        };
         let line = format!(
             "✗ [{}] {}",
-            crate::scrub::scrub_one_line(code),
-            crate::scrub::scrub_one_line(message)
+            crate::scrub::scrub_one_line(&code),
+            crate::scrub::scrub_one_line(&message)
         );
         self.write_line(&self.fmt_color("31", &line));
     }
@@ -1717,6 +1735,11 @@ impl TextRenderer {
     /// `set_pending_tool_handle`).
     pub fn set_background_handle(&mut self, handle: BackgroundHandle) {
         self.background_handle = Some(handle);
+    }
+
+    /// chela#1378: install the registered-secret redactor applied by [`Self::render_error`].
+    pub fn set_display_redactor(&mut self, redact: DisplayRedactor) {
+        self.display_redactor = Some(redact);
     }
 
     /// chela#1011 UX6: install the busy hint source (same plain-data injection).
@@ -4928,6 +4951,26 @@ second line",
         assert_eq!(
             renderer.recorded_lines().last().unwrap(),
             "✗ [e] x [REDACTED:github-token]"
+        );
+    }
+
+    /// chela#1378: an error line passes through the installed display redactor, so a
+    /// registered secret value echoed by a provider body never reaches the terminal.
+    #[test]
+    fn render_error_applies_the_display_redactor() {
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.record_lines();
+        renderer.set_display_redactor(Arc::new(|text: &str| {
+            text.replace("QaSyntheticBlueCedar7174", "[REDACTED:MY_KEY]")
+        }));
+        renderer.render_error(
+            "provider",
+            "HTTP 400: invalid key QaSyntheticBlueCedar7174",
+            true,
+        );
+        assert_eq!(
+            renderer.recorded_lines(),
+            ["✗ [provider] HTTP 400: invalid key [REDACTED:MY_KEY]"]
         );
     }
 

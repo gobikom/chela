@@ -2270,6 +2270,13 @@ impl Drop for ChelaToolExecutor {
 }
 
 impl ToolExecutor for ChelaToolExecutor {
+    fn redact_display(&self, text: &str) -> String {
+        match &self.redactor {
+            Some(redactor) => redactor.redact_for_display(text),
+            None => text.to_string(),
+        }
+    }
+
     fn execute_call(
         &mut self,
         call_id: &str,
