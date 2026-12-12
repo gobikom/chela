@@ -7255,13 +7255,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         });
     }
     let turn_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let signal_thread = match interactive_signals::spawn_plain_signal_thread(
-        interrupt_token.clone(),
-        turn_running.clone(),
-    ) {
-        Ok(thread) => thread,
-        Err(error) => return fail_startup("signal_thread_spawn_failed", error.to_string()),
-    };
     // chela#542: cheap one-shot subprocess probe before the REPL — a stale
     // in-memory binary after a deploy is the #542 confusion source.
     warn_on_binary_version_mismatch();
@@ -7367,6 +7360,16 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#1011 UX6: lines waiting; previews and the hint row need a tty on stdin and stderr.
     let tty_pair = steering_ack && std::io::stdin().is_terminal();
     let input_queue = Arc::new(plain_input::InputQueue::new(tty_pair));
+    // chela#1345: spawned here, after the queue, so an idle Ctrl-C's note reaches the
+    // renderer's note hook (above the pinned block) instead of raw stderr.
+    let signal_thread = match interactive_signals::spawn_plain_signal_thread(
+        interrupt_token.clone(),
+        turn_running.clone(),
+        Arc::clone(&input_queue),
+    ) {
+        Ok(thread) => thread,
+        Err(error) => return fail_startup("signal_thread_spawn_failed", error.to_string()),
+    };
     // chela#827 PR-C (AC-C3): hand the spinner a
     // live handle onto the kernel's pending-tool slot as plain data, so
     // chela-transport does not need a chela-kernel dependency just to show
@@ -7643,6 +7646,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         render_end(text_renderer);
     };
 
+    // chela#1349: lines the REPL received but never dispatched because `/exit` was typed
+    // during the turn; reported once after the loop.
+    let mut not_run: Vec<String> = Vec::new();
     loop {
         // chela#827 PR-A review (round 1): the signal collector dying (sigwait
         // error or panic) would otherwise go undetected, leaving chela
@@ -7654,6 +7660,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             on_signal_thread_dead(&text_renderer);
             end_reason = Some(EndReason::SignalThreadDead);
             final_code = ExitCode::Internal;
+            break;
+        }
+        // chela#1349: `/exit` or `/quit` typed during the turn — dispatch nothing still
+        // queued; the post-loop drain reports each line once.
+        if input_queue.exit_requested() {
             break;
         }
         // Input zone: separator + status + blank + ❯ prompt
@@ -7764,6 +7775,18 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     proactive::AfterWake::Nothing => {}
                 }
             };
+            // chela#1349: the turn ended between the reader's `/exit` and this recv — a
+            // line was already waiting. Dispatch nothing more; a user-queued line just
+            // taken joins the post-loop report. A proactive wake turn synthesized here
+            // (`wake_source` set) was never queued, so it is never reported.
+            if input_queue.exit_requested() {
+                let taken = match received {
+                    Ok(plain_input::PlainInput::Line(text)) => Some(text),
+                    _ => None,
+                };
+                not_run.extend(exit_race_not_run(taken, wake_source.is_some()));
+                break;
+            }
             match received {
                 Ok(plain_input::PlainInput::Line(received)) => {
                     // The queue take is `note_take`'s, after the wake check.
@@ -8692,6 +8715,16 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
             }
         }
+    }
+    // chela#1349: every line still queued when the session ends is reported once, so a
+    // typed line is never dropped silently (the TUI's `closed()` wording, plain prefix).
+    while let Ok(item) = input_rx.try_recv() {
+        if let plain_input::PlainInput::Line(text) = item {
+            not_run.push(text);
+        }
+    }
+    for note in not_run_exit_lines(not_run) {
+        note_above_block(text_renderer.as_deref(), &note);
     }
     // chela#839 (review R1): a steer queued as the next prompt (B3) cannot
     // run once the loop is exiting — say so instead of vanishing.
@@ -9688,6 +9721,31 @@ fn cache_hit_line(usage: &chela_context::TokenUsage, model: &str) -> Option<Stri
         "[cache] model={model} task-cumulative uncached={uncached} creation={creation} read={read} total={total_input} hit_rate={}%",
         cache_hit_pct(usage),
     ))
+}
+
+/// chela#1349 review S2: the line the `/exit` race should report as `not run (exit)`,
+/// or `None` when the line taken is not a user-queued prompt. A proactive wake turn
+/// synthesized during the race (`wake`) was never queued, so it is never reported.
+fn exit_race_not_run(line: Option<String>, wake: bool) -> Option<String> {
+    if wake {
+        None
+    } else {
+        line
+    }
+}
+
+/// chela#1349: queued lines the REPL never ran, each reported once as
+/// `chela: not run (exit): <preview>`. Control lines (commands and STOP) are skipped,
+/// as the TUI's `closed()` skips cancel/STOP lines.
+fn not_run_exit_lines(lines: impl IntoIterator<Item = String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .filter(|text| {
+            !plain_input::is_stop_word(text.trim())
+                && matches!(classify_line(text), LineAction::Send(_))
+        })
+        .map(|text| format!("chela: not run (exit): {}", plain_input::ack_preview(&text)))
+        .collect()
 }
 
 /// chela#1345: a REPL stderr note printed above the pinned status block (raw below
@@ -20719,6 +20777,53 @@ mod t1202_tests {
         let main = approval_tiers_for(None, true, &none).unwrap();
         assert_eq!(main.get("bash"), Some(&ToolTier::RequireApproval));
         assert!(approval_tiers_for(None, false, &none).is_none());
+    }
+
+    /// chela#1349: queued prompts are reported once as not run; control lines (commands
+    /// and STOP) are skipped, and the preview flattens multi-line input.
+    #[test]
+    fn not_run_exit_lines_reports_prompts_and_skips_control_lines() {
+        let lines = vec![
+            "a".to_string(),
+            "b".to_string(),
+            "/exit".to_string(),
+            "STOP".to_string(),
+            "/model glm".to_string(),
+            "one\ntwo".to_string(),
+        ];
+        assert_eq!(
+            super::not_run_exit_lines(lines),
+            [
+                "chela: not run (exit): a",
+                "chela: not run (exit): b",
+                "chela: not run (exit): one two",
+            ]
+        );
+    }
+
+    /// chela#1349: an over-long queued line is reported with the same 80-char preview
+    /// (and `…`) the queued ack uses.
+    #[test]
+    fn not_run_exit_lines_uses_the_ack_preview() {
+        let long = "x".repeat(90);
+        assert_eq!(
+            super::not_run_exit_lines(vec![long]),
+            [format!("chela: not run (exit): {}…", "x".repeat(80))]
+        );
+    }
+
+    /// chela#1349 review S2: the `/exit` race reports only a user-queued line. A
+    /// proactive wake turn synthesized during the race was never queued, so it is
+    /// never reported as `not run (exit)`.
+    #[test]
+    fn exit_race_never_reports_a_synthesized_wake_turn() {
+        let wake = Some("proactive: CI is red".to_string());
+        assert_eq!(super::exit_race_not_run(wake.clone(), true), None);
+        assert_eq!(
+            super::exit_race_not_run(wake, false),
+            Some("proactive: CI is red".to_string())
+        );
+        assert_eq!(super::exit_race_not_run(None, false), None);
     }
 
     /// chela#1378: a provider HTTP-error body that echoes a registered secret value is

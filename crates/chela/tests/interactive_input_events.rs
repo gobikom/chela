@@ -384,15 +384,17 @@ fn t3_stop_keeps_the_queue_and_is_never_a_prompt() {
     assert_eq!(text.matches("\"task_start\"").count(), 3, "STOP never ran");
 }
 
-/// T10 (AC-A4, B10): queued REPL commands, a blank line and `/exit` are taken
-/// with kind `command` / `skip` / `quit`, so the queue always drains.
+/// T10 (AC-A4, B10): queued REPL commands and a blank line are taken with their
+/// kind, in order and at the expected queue depth. chela#1349 makes `/exit` typed
+/// during a turn jump the queue (covered by s15), so the fourth queued line here is
+/// another command; `/exit` at the idle prompt is still enqueued and taken as quit.
 #[test]
 fn t10_commands_blanks_and_quit_are_taken_with_their_kind() {
     let mock = Mock::new(true);
     let mut s = Session::start("t10", &mock.url, Format::StreamJson, Some("1"));
     s.send("go");
     mock.await_first_request();
-    for text in ["/model", "", "/status", "/exit"] {
+    for text in ["/model", "", "/status", "/model"] {
         s.send(text);
     }
     mock.release();
@@ -407,9 +409,13 @@ fn t10_commands_blanks_and_quit_are_taken_with_their_kind() {
             row("input_taken", 2, "command", 3),
             row("input_taken", 3, "skip", 2),
             row("input_taken", 4, "command", 1),
-            row("input_taken", 5, "quit", 0),
+            row("input_taken", 5, "command", 0),
         ]
     );
+    // The idle `/exit` is an ordinary queued line, taken as a quit.
+    s.send("/exit");
+    assert_eq!(s.next_input(), row("input_received", 6, "queue", 1));
+    assert_eq!(s.next_input(), row("input_taken", 6, "quit", 0));
     let (out, _) = s.finish();
     assert_eq!(
         String::from_utf8_lossy(&out)

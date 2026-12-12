@@ -1294,8 +1294,10 @@ chela-policy = 2780
 # 8381 to 8386 (B67 chela#1357, loc_bump): exact +5. marker_safe_cut skips an opener whose label is not a marker, so it cannot cut a later genuine one, and the error_reason special case goes with it. Measured 8381 at origin/main ef4f2c05, 8386 at this head via scripts/loc-gate.sh. No cap lowered.
 # 8386 to 8401 (B67 r2 F1, loc_bump): exact +15. genuine_marker_end now uses the shared is_marker_label predicate, so a genuine marker for a key holding dots slashes spaces or non-ASCII is kept whole. Measured 8386 at branch head 719821ab, 8401 at this head via scripts loc-gate. No cap lowered.
 # 8401 to 8402 (B67 r3 F1, loc_bump): exact +1. is_marker_label now refuses only a label holding the substring opener-redacted-colon, so a key with a bracket yields a genuine marker the cut keeps whole. Measured 8401 at branch head d19a4b16, 8402 at this head via scripts loc-gate. No cap lowered.
+# 8402 -> 8420 (W2-R chela#1355, loc_bump): exact +18, the ToolRun full-input identity key and its hash helper. Measured 8402 at origin/main 3c2a4972, 8420 at this head via scripts/loc-gate.sh. No cap lowered.
 # 8402 to 8424 (B73 chela#1378, loc_bump): exact +22, the display redactor hook and render_error applying it. Measured 8402 at origin/main 3c2a4972, 8424 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-transport = 8424
+# W2-R and B73 both apply on the merged tree; recomputed exactly there via scripts/loc-gate.sh, 8440. No cap lowered.
+chela-transport = 8440
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -1829,12 +1831,14 @@ chela-tui = 4500
 # 18189 to 18192 (B58 merge with main, loc_bump): recomputed exactly from the merged tree.
 # B70 sync with main: recomputed exactly from the merged tree, 18232.
 # 18232 to 18238 (B59 chela#763, loc_bump): exact +6, the interactive slash skill site substitutes ARGUMENTS in loaded content. Measured 18232 at origin/main 5c5bf439, 18238 at this head via scripts/loc-gate.sh. No cap lowered.
+# 18238 -> 18310 (W2-R chela#1345 #1349, loc_bump): exact +72, the note sink threading, the exit-request reader path and the post-loop not-run report. Measured 18238 at origin/main 3c2a4972, 18310 at this head via scripts/loc-gate.sh. No cap lowered.
+# 18310 -> 18326 (W2-R fix round 1 chela#1345 #1349, loc_bump): exact +16, the exit-race wake guard and its helper plus the EOF decision comment. Measured 18310 at 89617807, 18326 at this head via scripts/loc-gate.sh. No cap lowered.
 # 18238 to 18245 (B73 chela#1378, loc_bump): exact +7, the binary installs the display redactor on the text renderer. Measured 18238 at origin/main 3c2a4972, 18245 at this head via scripts/loc-gate.sh. No cap lowered.
 # 18245 -> 18280 (B73 fix round 1 chela#1378, loc_bump): exact +35, text_renderer_for (all modes), fail_turn/fail_aware redaction, auth_failure_hint, and the five new tests. Measured 18245 at origin/main 3c2a4972, 18280 at this head via scripts/loc-gate.sh. No cap lowered.
 # 18280 -> 18292 (B73 fix round 2 chela#1378, loc_bump): exact +12, transient_turn_error_message and fail_aware_stderr_line redact registered secret values. Measured 18280 at 407a6392, 18292 at this head via scripts/loc-gate.sh. No cap lowered.
 # 18238 to 18243 (B72 chela#1373, loc_bump): exact +5, the /model switch rebuilds the Model line and spawn policy on every switch. Measured 18238 at origin/main 3c2a4972, 18243 at this head via scripts/loc-gate.sh. No cap lowered.
-# B73 merged with main: both bumps apply, 18292 plus 5 is 18297, measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
-chela = 18297
+# W2-R and B73 and B72 all apply on the merged tree; recomputed exactly there via scripts/loc-gate.sh. No cap lowered.
+chela = 18385
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2198,8 +2202,8 @@ chela = 18297
 # 82693 -> 82732 (B49 chela#1288 leftovers, loc_bump): exact +39, the two bumped rows (chela-context +36, chela-hooks +2) plus chela-rpc +1 and chela-policy +1 under their own caps, minus chela-kernel -1 (PostCompact push reflow). Measured 82693 at origin/main ead12880, 82732 at this head via scripts/loc-gate.sh. No cap lowered.
 # 84005 -> 84170 (B54 chela#1192 #1309 #1296 #1120, loc_bump): exact +165, the sum of the bumped rows (chela-kernel +19, chela-providers +80, chela-tools +3, chela-transport +7, chela +56). Measured 84005 at origin/main 4ba68403 (after B53 and release 1.53.0), 84170 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
-# B73 chela#1378 merged with main (B72 chela#1373): recomputed exactly from the merged tree, 90515 plus 66 is 90581, measured via scripts/loc-gate.sh. No cap lowered.
-max = 90581
+# W2-R chela#1345 #1349 and B73 chela#1378 both merged; total recomputed exactly on the merged tree via scripts/loc-gate.sh, 90687. No cap lowered.
+max = 90687
 # B67 and B70 merged with main: recomputed exactly from the merged tree.
 # B67 and B58 merged with main: recomputed exactly from the merged tree.
 # 90152 + 54 -> 90206 (B69 chela#1360 merging origin/main 5e054293, loc_bump): exact plus 54 on the B70 total, measured on the merged tree via scripts/loc-gate.sh.

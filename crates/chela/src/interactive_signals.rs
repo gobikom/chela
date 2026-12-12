@@ -283,6 +283,7 @@ impl Drop for TurnGuard<'_> {
 pub(crate) fn spawn_plain_signal_thread(
     token: CancellationToken,
     turn_running: Arc<AtomicBool>,
+    queue: Arc<crate::plain_input::InputQueue>,
 ) -> Result<PlainSignalThread, String> {
     let set = terminal_sigset()?;
     let exited = Arc::new(AtomicBool::new(false));
@@ -292,8 +293,9 @@ pub(crate) fn spawn_plain_signal_thread(
         // chela#950: terminal Ctrl-C (an in-band byte) takes the same decision
         // as an external SIGINT, on the reader, before later bytes are routed.
         let (token, running, last) = (token.clone(), turn_running.clone(), last_int.clone());
+        let interrupt_queue = Arc::clone(&queue);
         crate::plain_input::set_terminal_interrupt(Box::new(move || {
-            if sigint_is_second(&last, &token, &running) {
+            if sigint_is_second(&last, &token, &running, &|line| interrupt_queue.note(line)) {
                 plain_force_exit(130);
             }
         }));
@@ -319,6 +321,7 @@ pub(crate) fn spawn_plain_signal_thread(
                     }
                 },
                 plain_force_exit,
+                &|line| queue.note(line),
             );
         })
         .map_err(|error| format!("spawn signal thread: {error}"))?;
@@ -333,16 +336,17 @@ pub(crate) fn spawn_plain_signal_thread(
 pub(crate) fn cancel_running_turn_or_hint(
     token: &CancellationToken,
     turn_running: &AtomicBool,
+    note: &dyn Fn(&str),
 ) -> bool {
     if turn_running.load(Ordering::SeqCst) {
         token.cancel();
         true
     } else {
         // chela#999 PR-1 (B15): idle Ctrl-C also drops pending wakes.
-        if let Some(note) = crate::proactive::cancel_pending(crate::proactive::installed_hub()) {
-            elog!("{note}");
+        if let Some(line) = crate::proactive::cancel_pending(crate::proactive::installed_hub()) {
+            note(&line);
         }
-        elog!("chela: Ctrl-C again to exit");
+        note("chela: Ctrl-C again to exit");
         false
     }
 }
@@ -361,6 +365,7 @@ fn sigint_is_second(
     last: &std::sync::Mutex<Option<Instant>>,
     token: &CancellationToken,
     turn_running: &AtomicBool,
+    note: &dyn Fn(&str),
 ) -> bool {
     let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
     let now = Instant::now();
@@ -369,7 +374,7 @@ fn sigint_is_second(
         return true;
     }
     *last = Some(now);
-    cancel_running_turn_or_hint(token, turn_running);
+    cancel_running_turn_or_hint(token, turn_running, note);
     false
 }
 
@@ -380,7 +385,14 @@ fn plain_signal_loop(
     wait: impl FnMut() -> Result<libc::c_int, libc::c_int>,
     force_exit: impl Fn(libc::c_int),
 ) {
-    plain_signal_loop_with(&Default::default(), token, turn_running, wait, force_exit);
+    plain_signal_loop_with(
+        &Default::default(),
+        token,
+        turn_running,
+        wait,
+        force_exit,
+        &|_| {},
+    );
 }
 
 /// Generic over the wait and the force-exit so a test can drive it without
@@ -391,11 +403,12 @@ fn plain_signal_loop_with(
     turn_running: &AtomicBool,
     mut wait: impl FnMut() -> Result<libc::c_int, libc::c_int>,
     force_exit: impl Fn(libc::c_int),
+    note: &dyn Fn(&str),
 ) {
     loop {
         match wait() {
             Ok(libc::SIGINT) => {
-                if sigint_is_second(last_int, token, turn_running) {
+                if sigint_is_second(last_int, token, turn_running, note) {
                     force_exit(130);
                     return; // unreachable in production: force_exit always _exits
                 }
@@ -544,6 +557,23 @@ mod tests {
         );
         assert!(!token.is_cancelled(), "idle SIGINT is only a hint");
         assert_eq!(forced.get(), None);
+    }
+
+    /// chela#1345: the idle Ctrl-C hint goes through the caller's note sink (the queue's
+    /// hook), never raw stderr, so it lands above the pinned block.
+    #[test]
+    fn idle_ctrl_c_hint_goes_through_the_note_sink() {
+        let token = token_with(false);
+        let running = AtomicBool::new(false);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        assert!(!cancel_running_turn_or_hint(&token, &running, &|line| {
+            log.lock().expect("log").push(line.to_string())
+        }));
+        assert_eq!(
+            seen.lock().expect("log").clone(),
+            ["chela: Ctrl-C again to exit"]
+        );
     }
 
     #[test]

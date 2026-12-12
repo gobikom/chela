@@ -321,6 +321,10 @@ struct ToolRun {
     /// chela#1011 UX2 v2: generation, so a late result can tell its run is closed.
     gen: u64,
     name: String,
+    /// chela#1355: identity of the first call — a hash of its FULL redacted input, never
+    /// the width-truncated display body. Two calls are "identical" only when these match,
+    /// so a narrow terminal cannot collapse distinct calls into one run.
+    key: u64,
     /// Body of the first call (the printed line).
     summary: String,
     /// Every call in the run.
@@ -339,6 +343,16 @@ struct ToolRun {
     /// BUX-2 review r1: the first hidden error's reason (`error_reason` of the redacted
     /// text), shown on the summary line as the late-error line shows its own.
     first_error: Option<String>,
+}
+
+/// chela#1355: the collapse identity of one call — a hash of the FULL redacted input,
+/// never the width-truncated display body. `input` is already redacted by the caller and
+/// the key is never printed, so no secret outlives the call.
+fn tool_run_key(input: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    input.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// chela#1011 UX2 v2: what an unanswered call showed. `Hidden(gen, tool)` names the
@@ -827,6 +841,9 @@ impl TextRenderer {
         let summary = sanitize_one_line(summary.lines().next().unwrap_or(""));
         let prefix = format!("├─ {name}: ");
         let body = self.truncate(&summary, display_width(&prefix)).into_owned();
+        // chela#1355: identity comes from the full redacted input, so calls that differ
+        // past the width cut stay distinct; `body` is display only.
+        let key = tool_run_key(input);
         // chela#1011 UX2: one collapse rule (`ToolRun`). chela#551: task-state tools
         // always print and never touch the run — each call is a state transition
         // the pinned status block shows. chela#1095: the goal tools are state
@@ -843,7 +860,7 @@ impl TextRenderer {
         let hidden = if task_state {
             None
         } else {
-            self.run_call_hidden(name, &body)
+            self.run_call_hidden(name, &body, key)
         };
         if let Some(gen) = hidden {
             // The latest call owns its id (a provider may reuse one).
@@ -861,12 +878,13 @@ impl TextRenderer {
     }
 
     /// chela#1011 UX2: count a non-task-state call into the run; `Some(gen)` = hide it.
-    /// Same tool as the open run: an identical body hides; a differing body hides
-    /// from the `RUN_THRESHOLD`-th call. Another tool closes the run and opens one.
-    fn run_call_hidden(&mut self, name: &str, body: &str) -> Option<u64> {
+    /// Same tool as the open run: an identical call (same full-input `key`, chela#1355)
+    /// hides; a differing call hides from the `RUN_THRESHOLD`-th call. Another tool closes
+    /// the run and opens one.
+    fn run_call_hidden(&mut self, name: &str, body: &str, key: u64) -> Option<u64> {
         if let Some(run) = self.run.as_mut().filter(|r| r.name == name) {
             run.calls += 1;
-            let hide = if run.identical && run.summary == body {
+            let hide = if run.identical && run.key == key {
                 true
             } else {
                 run.identical = false;
@@ -880,6 +898,7 @@ impl TextRenderer {
         self.run = Some(ToolRun {
             gen: self.run_gen,
             name: name.to_string(),
+            key,
             summary: body.to_string(),
             calls: 1,
             identical: true,
@@ -5652,6 +5671,47 @@ second line",
         assert!(!text.contains("more call"), "{text}");
     }
 
+    /// chela#1355: identity is the FULL redacted input, never the width-truncated body.
+    /// Four calls whose inputs differ only at the end must never print the identical-run
+    /// marker at any width, and must show the distinct form where the line fits.
+    #[test]
+    fn distinct_tail_calls_never_collapse_as_identical() {
+        let name = "mcp__github_enterprise_server__create_pull_request_review_comment";
+        let call =
+            |tail: char| format!(r#"{{"body":"012345678901234567890123456789012345{tail}"}}"#);
+        for cols in 20..=200 {
+            let mut renderer = TextRenderer::with_settings(false, cols);
+            renderer.record_lines();
+            renderer.render_turn_start(1);
+            for tail in ['a', 'b', 'c', 'd'] {
+                renderer.call_t(name, &call(tail));
+            }
+            renderer.render_turn_end("done", None, None, false, 4);
+            let text = recorded_text(&renderer);
+            assert!(!text.contains("[×"), "width {cols} collapsed: {text:?}");
+            if cols >= 120 {
+                assert!(text.contains("+2 more calls"), "width {cols}: {text:?}");
+            }
+        }
+    }
+
+    /// chela#1355 guard: four calls with the SAME full input still collapse as one run.
+    #[test]
+    fn identical_full_inputs_still_collapse() {
+        let name = "mcp__github_enterprise_server__create_pull_request_review_comment";
+        let input = r#"{"body":"012345678901234567890123456789012345a"}"#;
+        let mut renderer = TextRenderer::with_settings(false, 120);
+        renderer.record_lines();
+        renderer.render_turn_start(1);
+        for _ in 0..4 {
+            renderer.call_t(name, input);
+        }
+        renderer.render_turn_end("done", None, None, false, 4);
+        let text = recorded_text(&renderer);
+        assert!(text.contains("[×4, no change]"), "{text:?}");
+        assert!(!text.contains("more call"), "{text:?}");
+    }
+
     #[test]
     fn task_state_tools_exempt_from_batching() {
         let mut renderer = TextRenderer::with_settings(false, 120);
@@ -7944,6 +8004,37 @@ mod note_tests {
         assert_eq!(rows.last().map(String::as_str), Some(""), "{rows:#?}");
     }
 
+    /// chela#1345: a paste-warning note routed through the real hook (`note_shared`)
+    /// stays visible above the block after the next re-pin and is never on the spinner row.
+    #[test]
+    fn routed_paste_warning_stays_visible_after_the_next_repin() {
+        let (mut r, tty, depth) = pinned();
+        r.start_spinner("Thinking");
+        let left = r.prompt_left_handle();
+        let shared = Mutex::new(r);
+        assert!(note_shared(
+            &shared,
+            &left,
+            Some("chela: paste end marker not seen after 2s; press Enter to resume (input until then is discarded)")
+        ));
+        let mut r = shared.into_inner().expect("renderer");
+        *depth.lock().expect("depth") = Some(1);
+        r.refresh_status_block();
+        let rows = screen(&tty.lock().expect("tty"));
+        let note = rows
+            .iter()
+            .position(|row| row.starts_with("chela: paste end marker not seen"));
+        let header = rows.iter().position(|row| row.starts_with("► F1 queue"));
+        assert_eq!(headers(&rows), 1, "{rows:#?}");
+        assert!(note.is_some() && note < header, "{rows:#?}");
+        assert!(
+            !rows
+                .iter()
+                .any(|row| { row.contains("paste end marker") && row.contains("Thinking") }),
+            "the note shared the spinner row: {rows:#?}"
+        );
+    }
+
     /// F4: a block pinned above the idle prompt; the user's line (it leaves the prompt),
     /// then the next turn's
     /// queued and STOP notes. Nothing typed or printed at the prompt is lifted away.
@@ -8654,6 +8745,7 @@ mod bux_goldens {
             r.run = Some(ToolRun {
                 gen: 1,
                 name: name.to_string(),
+                key: 0,
                 summary: "command=\"ls -la\"".into(),
                 calls: 5,
                 identical,

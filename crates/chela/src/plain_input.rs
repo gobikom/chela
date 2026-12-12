@@ -215,7 +215,7 @@ impl InputEvents {
 
 /// Only an exact trimmed `STOP` or `/stop` counts (AC-6); case-insensitive
 /// matching needs PSak's OK first (plan).
-fn is_stop_word(trimmed: &str) -> bool {
+pub(crate) fn is_stop_word(trimmed: &str) -> bool {
     trimmed == "STOP" || trimmed == "/stop"
 }
 
@@ -240,7 +240,7 @@ fn steer_text(trimmed: &str) -> Option<String> {
 /// line, other control bytes (ESC included — a pasted payload must not be
 /// able to drive the terminal through chela's own ack line) dropped, `…`
 /// only when the text was actually cut.
-fn ack_preview(text: &str) -> String {
+pub(crate) fn ack_preview(text: &str) -> String {
     const PREVIEW_CHARS: usize = 80;
     let trimmed = text.trim();
     let mut flat = String::with_capacity(trimmed.len());
@@ -280,6 +280,9 @@ pub(crate) struct InputQueue {
     /// chela#1345: prints a stdin-thread note above the pinned block; `false` = not
     /// printed (the renderer was busy), so `note` writes it to stderr itself.
     on_note: std::sync::OnceLock<NoteHook>,
+    /// chela#1349: an `/exit` or `/quit` typed while a turn ran — the REPL stops
+    /// dispatching queued lines when the turn ends and reports each as not run.
+    exit_requested: AtomicBool,
 }
 
 impl InputQueue {
@@ -305,11 +308,23 @@ impl InputQueue {
         let _ = self.on_note.set(hook);
     }
 
+    /// chela#1345: a stdin-thread note (queued, STOP, paste warning) through the renderer's
+    /// note path. `false` = the hook refused (renderer busy), so the caller writes it itself.
     /// A stdin-thread note: through the renderer when the hook is set, else stderr.
-    fn note(&self, line: &str) {
+    pub(crate) fn note(&self, line: &str) {
         if !self.on_note.get().is_some_and(|hook| hook(Some(line))) {
             elog!("{line}");
         }
+    }
+
+    /// chela#1349: record an `/exit` typed while a turn ran (never enqueued).
+    pub(crate) fn request_exit(&self) {
+        self.exit_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// chela#1349: whether the reader saw `/exit` during the turn.
+    pub(crate) fn exit_requested(&self) -> bool {
+        self.exit_requested.load(Ordering::SeqCst)
     }
 
     /// A newline was echoed at the idle prompt, so the cursor left the prompt row
@@ -809,7 +824,7 @@ fn route_line(
         // The note only fires for a running turn; an idle STOP shows the same hint an
         // idle Ctrl-C does. chela#1345 r4: cancel first — the note may wait on rendering,
         // the cancel never does (it goes above whichever block is pinned when it lands).
-        if cancel_running_turn_or_hint(token, turn_running) {
+        if cancel_running_turn_or_hint(token, turn_running, &|line| queue.note(line)) {
             queue.note("chela: STOP received — cancelling turn");
         }
         report(InputDisposition::Stop);
@@ -866,6 +881,14 @@ fn route_line(
         return true;
     }
     let running = turn_running.load(Ordering::SeqCst);
+    // chela#1349: `/exit`/`/quit` typed while a turn runs jumps the queue — record the
+    // request and wake a REPL already waiting on the channel; the line is never enqueued.
+    // When the turn ends the REPL dispatches nothing more and reports what it skipped.
+    if running && matches!(trimmed, "/exit" | "/quit") {
+        queue.request_exit();
+        let _ = sender.send(PlainInput::Eof);
+        return true;
+    }
     // A failed send: the REPL loop is gone; nothing left to feed.
     if send(text.to_string(), InputDisposition::Queue).is_none() {
         return false;
@@ -1048,6 +1071,7 @@ impl TtyLine {
         line: &mut String,
         on_lone_escape: &impl Fn(),
         echo: &impl Fn(&[u8]),
+        note: &impl Fn(&str),
     ) -> std::io::Result<usize> {
         loop {
             // A paste being discarded waits for its end marker, but not forever:
@@ -1067,7 +1091,7 @@ impl TtyLine {
                         self.in_paste = false;
                         self.interrupted = true;
                         self.idle_dropped = Some(0);
-                        elog!("chela: paste end marker not seen after 2s; press Enter to resume (input until then is discarded)");
+                        note("chela: paste end marker not seen after 2s; press Enter to resume (input until then is discarded)");
                         continue;
                     }
                     other => other?,
@@ -1087,7 +1111,7 @@ impl TtyLine {
                 self.discarding = self.in_paste;
                 self.idle_dropped = None; // a count never outlives its discard
                 if self.discarding {
-                    elog!("chela: discarding the rest of the cancelled paste (through its end, or the Enter after 2s idle)");
+                    note("chela: discarding the rest of the cancelled paste (through its end, or the Enter after 2s idle)");
                 }
                 self.interrupted = true;
                 if let Some(decide) = TERMINAL_INTERRUPT.get() {
@@ -1125,7 +1149,7 @@ impl TtyLine {
                     self.in_paste = false;
                     self.discarding = false;
                     self.interrupted = true; // the assembler drops its partial paste
-                    elog!("{}", recovery_notice(typed.unwrap_or(0)));
+                    note(&recovery_notice(typed.unwrap_or(0)));
                 } else if b != b'\n' && b != b'\r' {
                     if let Some(dropped) = self.idle_dropped.as_mut() {
                         *dropped += 1;
@@ -1292,6 +1316,7 @@ pub(crate) fn spawn_plain_input_thread(
                                 echo_idle(tty, bytes, &turn_running, &queue);
                             }
                         },
+                        &|line: &str| queue.note(line),
                     )
                 } else {
                     stdin.lock().read_line(&mut line)
@@ -1301,11 +1326,14 @@ pub(crate) fn spawn_plain_input_thread(
                 }
                 match read {
                     Ok(0) => {
+                        // chela#1349: EOF keeps main's meaning — every line queued before it
+                        // still runs; only an explicit /exit//quit jumps the queue, so
+                        // `chela --interactive < script.txt` delivers its lines and then exits.
                         // Case 7, EOF arm: an unterminated paste is flushed as
                         // one prompt with a warning, never dropped silently.
                         if let Some(fed) = assembler.flush() {
                             for warning in fed.warnings {
-                                elog!("{warning}");
+                                queue.note(warning);
                             }
                             for text in fed.lines {
                                 if !deliver(&text) {
@@ -1327,7 +1355,7 @@ pub(crate) fn spawn_plain_input_thread(
                             tty_line.idle_dropped = None;
                         }
                         for warning in fed.warnings {
-                            elog!("{warning}");
+                            queue.note(warning);
                         }
                         for text in fed.lines {
                             if !deliver(&text) {
@@ -1343,7 +1371,7 @@ pub(crate) fn spawn_plain_input_thread(
                         // pass).
                         if let Some(fed) = assembler.flush() {
                             for warning in fed.warnings {
-                                elog!("{warning}");
+                                queue.note(warning);
                             }
                             for text in fed.lines {
                                 if !deliver(&text) {
@@ -1390,7 +1418,7 @@ mod tests {
     fn run_script(tty: &mut TtyLine, script: Vec<Option<u8>>) {
         SCRIPT.with(|s| *s.borrow_mut() = Some(script.into()));
         let mut line = String::new();
-        let n = tty.read_line(&mut line, &|| {}, &|_| {});
+        let n = tty.read_line(&mut line, &|| {}, &|_| {}, &|_| {});
         SCRIPT.with(|s| *s.borrow_mut() = None);
         assert_eq!(n.expect("scripted read"), 0, "no line may be delivered");
         assert!(line.is_empty(), "nothing of a discard is delivered");
@@ -2418,6 +2446,90 @@ mod tests {
         assert_eq!(seen[0], "chela: queued (1): second");
         assert!(seen[1].starts_with("chela: "), "{seen:?}");
         assert_eq!(seen[2], "chela: STOP received — cancelling turn");
+    }
+
+    /// chela#1349: `/exit` while a turn runs never enqueues; it records the request and
+    /// wakes the REPL (Eof) so nothing still queued is dispatched.
+    #[test]
+    fn exit_while_busy_records_the_request_without_enqueuing() {
+        let token = CancellationToken::new();
+        let running = AtomicBool::new(true);
+        let steering = SteeringInbox::default();
+        let (sender, receiver) = mpsc::channel();
+        let queue = InputQueue::new(true);
+        assert!(route_line(
+            "/exit", &sender, &token, &running, &steering, true, &queue, None
+        ));
+        assert!(queue.exit_requested());
+        assert_eq!(queue.depth(), 0, "the /exit line was not enqueued");
+        assert!(
+            matches!(receiver.try_recv(), Ok(PlainInput::Eof)),
+            "the REPL must be woken"
+        );
+        assert!(receiver.try_recv().is_err(), "nothing else was sent");
+    }
+
+    /// chela#1349: `/quit` is the same alias, and `/exit` at an idle prompt still goes
+    /// through the normal queue (immediate exit, unchanged).
+    #[test]
+    fn exit_alias_and_idle_exit_are_unchanged() {
+        let token = CancellationToken::new();
+        let steering = SteeringInbox::default();
+        let busy = AtomicBool::new(true);
+        let queue = InputQueue::new(true);
+        let (sender, _receiver) = mpsc::channel();
+        assert!(route_line(
+            "/quit", &sender, &token, &busy, &steering, true, &queue, None
+        ));
+        assert!(queue.exit_requested());
+        let (sender, receiver) = mpsc::channel();
+        let idle = AtomicBool::new(false);
+        let queue = InputQueue::new(true);
+        assert!(route_line(
+            "/exit", &sender, &token, &idle, &steering, true, &queue, None
+        ));
+        assert!(!queue.exit_requested(), "an idle /exit is an ordinary line");
+        assert_eq!(queue.depth(), 1);
+        assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(_))));
+    }
+
+    /// chela#1345: the reader's paste idle-timeout warning reaches the note hook, not
+    /// raw stderr (so it lands above the pinned block).
+    #[test]
+    fn paste_warnings_go_through_the_note_hook() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let note = move |line: &str| log.lock().expect("log").push(line.to_string());
+        let mut tty = discarding_paste();
+        SCRIPT.with(|s| *s.borrow_mut() = Some(vec![None].into()));
+        let mut line = String::new();
+        let read = tty.read_line(&mut line, &|| {}, &|_| {}, &note);
+        SCRIPT.with(|s| *s.borrow_mut() = None);
+        assert!(read.is_ok());
+        let seen = seen.lock().expect("log").clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].contains("paste end marker not seen"), "{seen:?}");
+    }
+
+    /// chela#1345: the discard/recovery notice goes through the hook too.
+    #[test]
+    fn discarded_line_notice_goes_through_the_note_hook() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let note = move |line: &str| log.lock().expect("log").push(line.to_string());
+        let mut tty = TtyLine {
+            discarding: true,
+            ..TtyLine::default()
+        };
+        SCRIPT.with(|s| *s.borrow_mut() = Some(vec![Some(b'x'), Some(b'\n')].into()));
+        let mut line = String::new();
+        let _ = tty.read_line(&mut line, &|| {}, &|_| {}, &note);
+        SCRIPT.with(|s| *s.borrow_mut() = None);
+        let seen = seen.lock().expect("log").clone();
+        assert_eq!(
+            seen,
+            ["chela: input discarded (overlong or cancelled paste)"]
+        );
     }
 
     /// chela#1345 r4: only an echoed newline at the idle prompt marks it left — not a

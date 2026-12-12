@@ -2376,6 +2376,123 @@ fn s14_idle_steer_is_an_ordinary_prompt() {
     assert!(session.is_alive());
 }
 
+/// chela#1349: `/exit` typed while a turn runs dispatches nothing still queued and
+/// reports each queued line once as `not run (exit)`.
+#[test]
+fn s15_exit_while_a_turn_runs_reports_queued_lines_and_runs_none() {
+    let (url, (received, _bodies), gate) = mock_gated(vec![(HOLD, text_sse("done"))]);
+    let mut session = PlainSession::start_stderr_tty("s15", &url);
+    session.send_line("first");
+    wait_for_requests(&received, 1, Duration::from_secs(15));
+    session.send_line("a");
+    session.send_line("b");
+    assert!(
+        session.stderr_contains("chela: queued (1): a", TURN_BOUND),
+        "no queued ack for a: {}",
+        session.stderr.lock().expect("stderr")
+    );
+    assert!(
+        session.stderr_contains("chela: queued (2): b", TURN_BOUND),
+        "no queued ack for b: {}",
+        session.stderr.lock().expect("stderr")
+    );
+    session.send_line("/exit");
+    // The reader must see /exit while the turn is still held; a and b's acks prove it
+    // has read past them, and the reader runs in order.
+    std::thread::sleep(Duration::from_millis(300));
+    gate.release();
+    assert!(
+        session
+            .turn_end_with(TURN_BOUND, "assistant_stopped")
+            .is_some(),
+        "the held turn did not finish: events={:?} stderr={}",
+        session.log.lock().expect("log"),
+        session.stderr.lock().expect("stderr")
+    );
+    assert!(
+        session.stderr_contains("chela: not run (exit): a", TURN_BOUND),
+        "a was not reported: {}",
+        session.stderr.lock().expect("stderr")
+    );
+    assert!(
+        session.stderr_contains("chela: not run (exit): b", TURN_BOUND),
+        "b was not reported: {}",
+        session.stderr.lock().expect("stderr")
+    );
+    assert_eq!(
+        request_count(&received),
+        1,
+        "a queued line reached the model"
+    );
+    let status = session
+        .wait_exit(TURN_BOUND)
+        .expect("the REPL did not exit");
+    assert!(status.success(), "exit status {status:?}");
+}
+
+/// chela#1349 review: EOF keeps main's meaning — the lines queued before it still run,
+/// and only an explicit `/exit`/`/quit` jumps the queue. `chela --interactive < script.txt`
+/// depends on this: it delivers its lines and then EOF.
+#[test]
+fn s16_eof_runs_lines_queued_before_it_and_reports_nothing_not_run() {
+    let (url, (received, _bodies), gate) = mock_gated(vec![
+        (HOLD, text_sse("done")),
+        (Duration::ZERO, text_sse("a done")),
+        (Duration::ZERO, text_sse("b done")),
+    ]);
+    let mut session = PlainSession::start_stderr_tty("s16", &url);
+    session.send_line("first");
+    wait_for_requests(&received, 1, Duration::from_secs(15));
+    assert!(
+        wait_task_start(&session, "first").is_some(),
+        "the first turn never started"
+    );
+    session.send_line("a");
+    session.send_line("b");
+    assert!(
+        session.stderr_contains("chela: queued (1): a", TURN_BOUND),
+        "no queued ack for a: {}",
+        session.stderr.lock().expect("stderr")
+    );
+    assert!(
+        session.stderr_contains("chela: queued (2): b", TURN_BOUND),
+        "no queued ack for b: {}",
+        session.stderr.lock().expect("stderr")
+    );
+    // EOF arrives while the turn is held; the buffered `a` and `b` must still run.
+    session.close_stdin();
+    std::thread::sleep(Duration::from_millis(300));
+    gate.release();
+    assert!(
+        wait_task_start(&session, "a").is_some(),
+        "`a`, queued before EOF, did not run: {}",
+        session.stderr.lock().expect("stderr")
+    );
+    assert!(
+        wait_task_start(&session, "b").is_some(),
+        "`b`, queued before EOF, did not run: {}",
+        session.stderr.lock().expect("stderr")
+    );
+    let status = session
+        .wait_exit(TURN_BOUND)
+        .expect("the REPL did not exit");
+    assert!(status.success(), "exit status {status:?}");
+    assert_eq!(
+        request_count(&received),
+        3,
+        "EOF must run each line queued before it, once"
+    );
+    assert!(
+        !session
+            .stderr
+            .lock()
+            .expect("stderr")
+            .contains("chela: not run (exit)"),
+        "EOF must not report buffered lines as not run: {}",
+        session.stderr.lock().expect("stderr")
+    );
+}
+
 // chela#950: Escape in the plain tty interface. These tests give chela a real
 // PTY as stdin (`start_tty`) and type bytes at it, as a terminal would.
 
