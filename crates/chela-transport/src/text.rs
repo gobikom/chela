@@ -3614,22 +3614,29 @@ fn error_reason(output: &str) -> String {
     }
     // PR #1353 r10 S2: a cut reason ends in `…`, 60 chars in all.
     let at = first.char_indices().nth(59).map_or(first.len(), |(i, _)| i);
-    let mut cut = marker_safe_cut(&first, at);
-    // PR #1353 r11 S3: a `[REDACTED` with no `]` after it (or text, not a label, before its
-    // `]`) is no marker to keep whole; when it starts the line, cut at the cap, not to `…`.
-    let open = &first[cut..];
-    let marker = open
-        .find(']')
-        .is_some_and(|j| !open[..j].contains(char::is_whitespace));
-    if first[..cut].trim().is_empty() && !marker {
-        cut = at;
-    }
+    let cut = marker_safe_cut(&first, at);
     format!("{}…", first[..cut].trim_end())
 }
 
+/// End of a `[REDACTED:label]` at `start`, or `None` when this is not a marker (chela#1357,
+/// chela#1371). The redactor always writes its `[REDACTED:` prefix, so an opener without the
+/// colon (`[REDACTED tail`) is not a marker; the label after it must pass the shared
+/// [`crate::scrub::is_marker_label`] (any key shape, no `[REDACTED:`). An unclosed opener is not a
+/// marker either.
+fn genuine_marker_end(s: &str, start: usize) -> Option<usize> {
+    let body = start + "[REDACTED".len();
+    if s.as_bytes().get(body) != Some(&b':') {
+        return None;
+    }
+    let label_start = body + 1;
+    let close = s[label_start..].find(']')?;
+    crate::scrub::is_marker_label(&s[label_start..label_start + close])
+        .then_some(label_start + close + 1)
+}
+
 /// BUX-1 P1: a cut at byte `at` moved back to the start of a `[REDACTED…]` marker it
-/// would split, so a marker is shown whole or not at all. An unclosed marker runs to
-/// the end of `s`.
+/// would split, so a marker is shown whole or not at all. An opener that is not a marker
+/// (chela#1357) resumes at the next byte.
 fn marker_safe_cut(s: &str, at: usize) -> usize {
     let mut from = 0;
     while let Some(i) = s[from..].find("[REDACTED") {
@@ -3637,7 +3644,10 @@ fn marker_safe_cut(s: &str, at: usize) -> usize {
         if start >= at {
             break;
         }
-        let end = s[start..].find(']').map_or(s.len(), |j| start + j + 1);
+        let Some(end) = genuine_marker_end(s, start) else {
+            from = start + 1;
+            continue;
+        };
         if at < end {
             return start;
         }
@@ -6327,8 +6337,11 @@ mod ux2_tests {
                 .map(|i| start + i + 1)
                 .unwrap_or_else(|| panic!("open marker in {line:?}"));
             let name = &rest[start + "[REDACTED".len()..end - 1];
+            // chela#1371: a label is any key shape (`.`, `/`, space, non-ASCII all legal),
+            // so only a missing `:`/empty label, a `[`, a quote or a cut `…` is a split.
+            let label = name.strip_prefix(':').unwrap_or("");
             assert!(
-                name.is_empty() || name.starts_with(':') && !name.contains(['"', ' ', '…']),
+                crate::scrub::is_marker_label(label) && !label.contains(['"', '…']),
                 "marker cut in {line:?}"
             );
             rest.replace_range(start..end, "");
@@ -6382,24 +6395,188 @@ mod ux2_tests {
         assert!(line.ends_with("[REDACTED:BUX_SECRET] with…\""), "{line:?}");
     }
 
-    /// PR #1353 r11 S3: an unclosed `[REDACTED` (or one with text before its `]`) at the
-    /// start of a long line is cut at the cap, not to a bare `…`; a genuine marker there
-    /// is still never split.
+    /// PR #1353 r11 S3: an unclosed `[REDACTED` with no `]` at the start of a long line is
+    /// cut at the cap, not to a bare `…`. chela#1371: a `[REDACTED:<label>]` carrying the
+    /// redactor's `:` prefix is a genuine marker whatever the label (keys may hold spaces,
+    /// `.`, `/`, non-ASCII), so it is dropped whole, never cut.
     #[test]
     fn error_reason_cuts_an_unclosed_marker_at_the_cap() {
-        for line in [
-            format!("[REDACTED{}", "x".repeat(80)),
-            format!("[REDACTED:K and then {}] end", "y".repeat(70)),
-        ] {
-            let reason = error_reason(&line);
-            assert_eq!(reason.chars().count(), 60, "{reason:?}");
-            assert!(
-                reason.starts_with("[REDACTED") && reason.ends_with('…'),
-                "{reason:?}"
-            );
-        }
+        let unclosed = format!("[REDACTED{}", "x".repeat(80));
+        let reason = error_reason(&unclosed);
+        assert_eq!(reason.chars().count(), 60, "{reason:?}");
+        assert!(
+            reason.starts_with("[REDACTED") && reason.ends_with('…'),
+            "{reason:?}"
+        );
+        // A colon-prefixed label with spaces is a key, so the marker goes whole (fix r2).
+        let spaced = format!("[REDACTED:K and then {}] end", "y".repeat(70));
+        assert_eq!(error_reason(&spaced), "…", "{spaced:?}");
         let genuine = format!("[REDACTED:{}] tail", "K".repeat(60));
         assert_eq!(error_reason(&genuine), "…");
+    }
+
+    /// chela#1357: an unclosed `[REDACTED ` (a space before the next `]`) must not pair with a
+    /// later genuine marker. Every cap is either before that marker or after it.
+    #[test]
+    fn unclosed_opener_cannot_cut_inside_a_later_marker() {
+        let marker = "[REDACTED:SECRET_KEY_NAME]";
+        let line = format!("[REDACTED {} {marker} tail…", "a".repeat(40));
+        let start = line.find(marker).expect("marker");
+        let end = start + marker.len();
+        for at in 0..=line.len() {
+            let cut = marker_safe_cut(&line, at);
+            assert!(
+                cut <= start || cut >= end,
+                "cap {at} cut {cut} inside {start}..{end}"
+            );
+            if (start..end).contains(&at) {
+                assert_eq!(cut, start, "cap {at} should drop the marker whole");
+            }
+            if at >= end {
+                assert!(cut >= end, "cap {at} cut {cut} dropped a finished marker");
+            }
+        }
+        for pad in 0..marker.len() {
+            let padded = format!("[REDACTED {} {marker} {}", "b".repeat(pad), "z".repeat(80));
+            let reason = error_reason(&padded);
+            let body = reason.strip_suffix('…').unwrap_or(&reason);
+            let split = body.rfind("[REDACTED:").is_some_and(|i| {
+                let rest = &body[i..];
+                rest.len() < marker.len() && marker.starts_with(rest)
+            });
+            assert!(!split, "pad {pad}: {reason}");
+        }
+    }
+
+    /// chela#1371 r3: a dotenv key may contain `[` (and a trailing `]`), so the redactor
+    /// emits genuine markers like `[REDACTED:MY[KEY]`, `[REDACTED:[X]` and
+    /// `[REDACTED:k[0]]`. The cut must keep each whole (to its first `]`) at every cap, and
+    /// never leave a partial `[REDACTED:` tail. `is_marker_label` used to reject any `[`,
+    /// which split these: the binary printed `unknown skill: qqqqqqqq[REDACTED:MY[K…`.
+    #[test]
+    fn marker_safe_cut_keeps_bracket_keys_whole() {
+        for key in ["MY[KEY", "k[0]", "[X"] {
+            let marker = format!("[REDACTED:{key}]");
+            let line = format!("unknown skill: {}{marker} tail", "q".repeat(40));
+            let start = line.find(&marker).expect("marker");
+            // The marker ends at the FIRST `]` after the label starts; for `k[0]` that is
+            // the `]` inside the key, leaving the emitted marker's own `]` as plain text.
+            let body = start + "[REDACTED:".len();
+            let end = body + line[body..].find(']').expect("close") + 1;
+            for at in 0..=line.len() {
+                let cut = marker_safe_cut(&line, at);
+                assert!(
+                    cut <= start || cut >= end,
+                    "key {key:?} cap {at} cut {cut} inside {start}..{end}"
+                );
+                if (start..end).contains(&at) {
+                    assert_eq!(
+                        cut, start,
+                        "key {key:?} cap {at} must drop the marker whole"
+                    );
+                }
+            }
+            for pad in 0..marker.len() + 4 {
+                let out = error_reason(&format!(
+                    "unknown skill: {}{marker} tail",
+                    "q".repeat(40 + pad)
+                ));
+                assert!(
+                    out.chars().count() <= 60,
+                    "key {key:?} pad {pad}: {} chars: {out:?}",
+                    out.chars().count()
+                );
+                assert_markers_whole(&out);
+            }
+        }
+    }
+
+    /// chela#1371 r3: the real `unknown skill: qqqqqqqq[REDACTED:MY[K…` line shape.
+    #[test]
+    fn unknown_skill_reason_keeps_a_bracket_key_marker_whole() {
+        for key in ["MY[KEY", "k[0]", "[X"] {
+            let marker = format!("[REDACTED:{key}]");
+            for pad in 0..40 {
+                let output = format!(
+                    "unknown skill: {}{marker}. Available: nope",
+                    "q".repeat(pad)
+                );
+                let reason = error_reason(&output);
+                assert!(
+                    reason.chars().count() <= 60,
+                    "key {key:?} {pad}: {reason:?}"
+                );
+                assert_markers_whole(&reason);
+            }
+        }
+        let mut r = rec();
+        r.render_tool_call("p1", "read_file", r#"{"path":"x"}"#);
+        let output = "unknown skill: qqqqqqqq[REDACTED:MY[KEY]";
+        r.render_tool_result("p1", output, true, Duration::from_millis(100));
+        let printed = r.recorded_lines().last().cloned().unwrap_or_default();
+        assert_markers_whole(&printed);
+    }
+
+    /// chela#1371: a genuine marker for a key with `.`, `/`, non-ASCII or a space must be
+    /// dropped whole — never split — at every cap position, and the reason stays within the
+    /// 60-character cap. The old `genuine_marker_end` allowed only `:`/alnum/`_`/`-`, so a
+    /// key like `MY.KEY` was split: the real binary printed
+    /// `unknown skill: qqqqqqqq[REDACTED:MY.K…`.
+    #[test]
+    fn marker_safe_cut_keeps_every_genuine_label_whole() {
+        for key in ["MY.KEY", "a.b-c", "MY/KEY", "DÉMO", "MY KEY"] {
+            let marker = format!("[REDACTED:{key}]");
+            let line = format!("unknown skill: {}{marker} tail", "q".repeat(40));
+            let start = line.find(&marker).expect("marker");
+            let end = start + marker.len();
+            for at in 0..=line.len() {
+                let cut = marker_safe_cut(&line, at);
+                assert!(
+                    cut <= start || cut >= end,
+                    "key {key:?} cap {at} cut {cut} inside {start}..{end}"
+                );
+                if (start..end).contains(&at) {
+                    assert_eq!(
+                        cut, start,
+                        "key {key:?} cap {at} must drop the marker whole"
+                    );
+                }
+            }
+            for pad in 0..marker.len() + 4 {
+                let out = error_reason(&format!(
+                    "unknown skill: {}{marker} tail",
+                    "q".repeat(40 + pad)
+                ));
+                assert!(
+                    out.chars().count() <= 60,
+                    "key {key:?} pad {pad}: {} chars: {out:?}",
+                    out.chars().count()
+                );
+                assert_markers_whole(&out);
+            }
+        }
+    }
+
+    /// chela#1371: the real `unknown skill: <value>` line shape, with a dotted key redacted
+    /// to a marker, keeps the marker whole through the renderer too.
+    #[test]
+    fn unknown_skill_reason_keeps_a_dotted_key_marker_whole() {
+        let marker = "[REDACTED:MY.KEY]";
+        for pad in 0..40 {
+            let output = format!(
+                "unknown skill: {}{marker}. Available: nope",
+                "q".repeat(pad)
+            );
+            let reason = error_reason(&output);
+            assert!(reason.chars().count() <= 60, "{pad}: {reason:?}");
+            assert_markers_whole(&reason);
+        }
+        let mut r = rec();
+        r.render_tool_call("p1", "read_file", r#"{"path":"x"}"#);
+        let output = format!("unknown skill: qqqqqqqq{marker}");
+        r.render_tool_result("p1", &output, true, Duration::from_millis(100));
+        let printed = r.recorded_lines().last().cloned().unwrap_or_default();
+        assert_markers_whole(&printed);
     }
 
     /// BUX-1 P1: the 60-char reason cap (B3) never cuts through a marker either, on the

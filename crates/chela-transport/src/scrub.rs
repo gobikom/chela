@@ -123,6 +123,19 @@ pub fn is_pattern_label(label: &str) -> bool {
     PATTERNS.iter().any(|(_, l)| *l == label)
 }
 
+/// chela#1371: whether `label` is a shape the redactor can write between `[REDACTED:` and
+/// `]`, so a display cut keeps it whole. A label is a pattern label or a secret key; keys
+/// are not charset-validated (`parse_dotenv_line` trims only), so `.`, `/`, spaces, `[`, a
+/// trailing `]` and non-ASCII are all legitimate. The only thing refused is the substring
+/// `[REDACTED:`: an opener whose label swallowed a later `[REDACTED:` is not a marker, so a
+/// cut can never pair a forged opener with a real one (chela#1357). This is the ONE label
+/// predicate `chela-context`'s redactor and `chela-transport`'s cut share, so the two
+/// cannot drift (chela#1371 r3).
+#[must_use]
+pub fn is_marker_label(label: &str) -> bool {
+    !label.is_empty() && !label.contains("[REDACTED:")
+}
+
 /// Index of the bare glued `sk-` pattern in [`PATTERNS`].
 const GLUED_SK: usize = 5;
 /// Index of the `(?:AKIA|ASIA)` key-id pattern in [`PATTERNS`].

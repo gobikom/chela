@@ -1,7 +1,10 @@
 use chela_transport::main_compat;
 pub use chela_transport::scrub::pattern_scrub;
-use chela_transport::scrub::{is_pattern_label, pattern_spans, replace_spans, Span};
+use chela_transport::scrub::{
+    is_marker_label, is_pattern_label, pattern_spans, replace_spans, Span,
+};
 use chela_transport::text::{joined_keeps, sanitize_one_line, separator_forms, Preview};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -75,6 +78,17 @@ fn json_unescaped(text: &str) -> Option<(String, Vec<usize>)> {
     Some((view, at))
 }
 
+/// chela#1371 r2 S1: the exclusive end in `text` of the char containing byte `last`.
+/// `last` may be a UTF-8 continuation byte (a line that ends in a multibyte char maps its
+/// last byte onto itself), so clamp it down to a char boundary before slicing.
+fn char_end_at(text: &str, last: usize) -> usize {
+    let mut last = last.min(text.len());
+    while !text.is_char_boundary(last) {
+        last -= 1;
+    }
+    last + text[last..].chars().next().map_or(0, char::len_utf8)
+}
+
 /// PR #1353 r10: `spans` found on a view of `text` (`at[i]`: the byte of `text` view byte
 /// `i` came from), as ranges of `text`: the first matched char's start through the last
 /// matched char's end, so a char the view dropped between them is covered too.
@@ -90,21 +104,57 @@ fn spans_back(text: &str, at: &[usize], spans: Vec<Span>) -> Vec<Span> {
         .collect()
 }
 
-/// PR #1353 r11 (I1): `at[i]`, the byte of `text` that byte `i` of `shown` came from, for
-/// `shown` a [`main_compat`] helper's output of `text`: its chars in order, some dropped, a
-/// line break or a separator folded into a space. Each char aligns with the next char of
-/// `text` that it equals or folds from (a dropped char never equals a later kept one).
-fn aligned_at(text: &str, shown: &str) -> Vec<usize> {
-    let mut source = text.char_indices();
-    let mut at = Vec::with_capacity(shown.len());
+thread_local! {
+    static ALIGN_MISMATCH_OK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `at[i]` is the byte of `text` byte `i` of `shown` came from (a [`main_compat`] helper:
+/// chars kept in order, a line break or separator folded to a space). chela#1357: a char
+/// that matches nothing is a bug (`debug_assert`); the `Option` is where the remainder starts,
+/// and callers mask it instead of dropping the span.
+fn align_map(text: &str, shown: &str) -> (Vec<usize>, Option<usize>) {
+    let mut source = text.char_indices().peekable();
+    let (mut at, mut fail) = (Vec::with_capacity(shown.len()), None);
+    let folds = |s: char| matches!(s, '\n' | '\t' | '\r' | '\u{2028}' | '\u{2029}');
     for c in shown.chars() {
-        let folds = |s: char| matches!(s, '\n' | '\t' | '\r' | '\u{2028}' | '\u{2029}');
-        let i = source
-            .find(|&(_, s)| s == c || (c == ' ' && folds(s)))
-            .map_or(text.len(), |(i, _)| i);
+        let start = source.peek().map_or(text.len(), |&(i, _)| i);
+        let hit = fail.is_none().then(|| {
+            source
+                .find(|&(_, s)| s == c || (c == ' ' && folds(s)))
+                .map(|(i, _)| i)
+        });
+        let i = match hit {
+            Some(Some(i)) => i,
+            _ => {
+                if fail.is_none() {
+                    debug_assert!(ALIGN_MISMATCH_OK.with(Cell::get), "aligned_at at {start}");
+                    fail = Some(start);
+                }
+                text.len()
+            }
+        };
         at.extend(std::iter::repeat_n(i, c.len_utf8()));
     }
-    at
+    (at, fail)
+}
+
+#[cfg(test)]
+fn aligned_at(text: &str, shown: &str) -> Vec<usize> {
+    align_map(text, shown).0
+}
+
+/// chela#1357 seam: spans of `shown` on `text`. A mismatch masks the unmatched remainder.
+fn spans_from_aligned(text: &str, shown: &str, spans: Vec<Span>) -> Vec<Span> {
+    let (at, fail) = align_map(text, shown);
+    let mut out = spans_back(text, &at, spans);
+    if let Some(from) = fail.filter(|from| *from < text.len()) {
+        out.push(Span {
+            range: from..text.len(),
+            label: "unaligned".into(),
+            known: false,
+        });
+    }
+    out
 }
 
 /// PR #1353 r10: [`replace_spans`] plus `at[i]`, the byte of `text` output byte `i` came
@@ -145,24 +195,41 @@ pub struct SecretRedactor {
     entries: Arc<Vec<(String, String)>>,
 }
 
-/// Byte ranges of the `[REDACTED:<label>]` markers in `text` whose label `is_label` accepts
-/// (a label this redactor emits). Anything else — a forged prefix, a label holding a known
-/// value, a prefix with no `]` — is not a marker, so it can never shield a value from the
-/// known-value pass (chela#1075 C1).
-fn marker_ranges(text: &str, is_label: impl Fn(&str) -> bool) -> Vec<std::ops::Range<usize>> {
+/// chela#1356: a `]` farther than this is not a marker. Floor 64, else the longest key or
+/// pattern label (`github-token`, 12) plus a little slack.
+const MARKER_LABEL_FLOOR: usize = 64;
+
+fn marker_window(key_max: usize) -> usize {
+    key_max.max(12).saturating_add(16).max(MARKER_LABEL_FLOOR)
+}
+
+/// `[REDACTED:<label>]` ranges `is_label` accepts. A forged prefix, or one whose `]` is
+/// outside `window`, is not a marker and cannot shield a value (chela#1075 C1, chela#1356).
+fn marker_ranges(
+    text: &str,
+    window: usize,
+    is_label: impl Fn(&str) -> bool,
+) -> Vec<std::ops::Range<usize>> {
+    let window = window.max(MARKER_LABEL_FLOOR);
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(at) = text[from..].find(REDACTION_MARKER_PREFIX) {
         let start = from + at;
         let body = start + REDACTION_MARKER_PREFIX.len();
-        from = body;
-        let Some(len) = text[body..].find(REDACTION_MARKER_SUFFIX) else {
-            break;
-        };
-        if is_label(&text[body..body + len]) {
-            let end = body + len + REDACTION_MARKER_SUFFIX.len();
-            out.push(start..end);
-            from = end;
+        // r1 I1: the window end must fall on a char boundary, or slicing `text[body..]`
+        // below panics on multibyte text (chela#1356/#1357). Clamp DOWN, never above
+        // `body + window`; `body` is itself a boundary, so this always terminates.
+        let mut window_end = (body + window).min(text.len());
+        while !text.is_char_boundary(window_end) {
+            window_end -= 1;
+        }
+        match text[body..window_end].find(REDACTION_MARKER_SUFFIX) {
+            Some(len) if is_label(&text[body..body + len]) => {
+                let end = body + len + REDACTION_MARKER_SUFFIX.len();
+                out.push(start..end);
+                from = end;
+            }
+            _ => from = body,
         }
     }
     out
@@ -183,6 +250,16 @@ impl SecretRedactor {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    fn marker_label_window(&self) -> usize {
+        marker_window(
+            self.entries
+                .iter()
+                .map(|(key, _)| key.len())
+                .max()
+                .unwrap_or(0),
+        )
     }
 
     /// Replace every known secret value in `text` with `[REDACTED:<key>]`.
@@ -211,8 +288,9 @@ impl SecretRedactor {
     /// The known-value half of [`Self::display_spans`].
     fn known_spans(&self, text: &str) -> Vec<Span> {
         let mut spans = Vec::new();
-        let markers = marker_ranges(text, |label| {
-            is_pattern_label(label) || self.entries.iter().any(|(k, _)| k == label)
+        let markers = marker_ranges(text, self.marker_label_window(), |label| {
+            is_marker_label(label)
+                && (is_pattern_label(label) || self.entries.iter().any(|(k, _)| k == label))
         });
         for (key, value) in self.entries.iter() {
             spans.extend(
@@ -295,8 +373,9 @@ impl SecretRedactor {
         if folded.is_empty() {
             return Vec::new();
         }
-        let markers = marker_ranges(&folded, |label| {
-            is_pattern_label(label) || self.entries.iter().any(|(k, _)| k == label)
+        let markers = marker_ranges(&folded, self.marker_label_window(), |label| {
+            is_marker_label(label)
+                && (is_pattern_label(label) || self.entries.iter().any(|(k, _)| k == label))
         });
         let mut spans = Vec::new();
         for (key, value) in self.entries.iter() {
@@ -400,7 +479,8 @@ impl SecretRedactor {
     /// are sanitised by main's own [`main_compat::sanitize_one_line`].
     fn main_display_spans(&self, text: &str, first: &[Span]) -> Vec<Span> {
         let (r1, r1_at) = replaced_at(text, first.to_vec());
-        let (mut shown, mut at) = (String::with_capacity(r1.len()), Vec::new());
+        let (mut shown, mut at, mut masked) =
+            (String::with_capacity(r1.len()), Vec::new(), Vec::new());
         for (k, line) in r1.lines().enumerate() {
             let base = line.as_ptr() as usize - r1.as_ptr() as usize;
             if k > 0 {
@@ -408,11 +488,26 @@ impl SecretRedactor {
                 at.push(r1_at[base - 1]);
             }
             let clean = main_compat::sanitize_one_line(line);
-            let clean_at = aligned_at(line, &clean);
+            let (clean_at, fail) = align_map(line, &clean);
+            if let Some(from) = fail.filter(|from| *from < line.len()) {
+                let raw = r1_at[base + from];
+                let last = r1_at[base + line.len() - 1];
+                let end = char_end_at(text, last);
+                if raw < end {
+                    masked.push(Span {
+                        range: raw..end,
+                        label: "unaligned".into(),
+                        known: false,
+                    });
+                }
+            }
             shown.push_str(&clean);
-            at.extend(clean_at.iter().map(|i| r1_at[base + i]));
+            let last = line.len().saturating_sub(1);
+            at.extend(clean_at.iter().map(|i| r1_at[base + (*i).min(last)]));
         }
-        spans_back(text, &at, self.display_spans(&shown))
+        let mut spans = spans_back(text, &at, self.display_spans(&shown));
+        spans.extend(masked);
+        spans
     }
 
     /// Main's `redact_separated` (be86f77b) spans: on the spaced form, and on the
@@ -442,11 +537,7 @@ impl SecretRedactor {
         let main = main_compat::separator_forms(text);
         let main_spans = self.separated_spans(&main.spaced, &main.joined, &main.joined_at);
         let mut spans = self.display_json_spans(text);
-        spans.extend(spans_back(
-            text,
-            &aligned_at(text, &main.spaced),
-            main_spans,
-        ));
+        spans.extend(spans_from_aligned(text, &main.spaced, main_spans));
         let forms = separator_forms(&replace_spans(text, spans));
         let mut spans = self.separated_spans(&forms.spaced, &forms.joined, &forms.joined_at);
         spans.extend(self.json_view_spans(&forms.spaced));
@@ -494,9 +585,9 @@ impl SecretRedactor {
         let mut main = self.display_spans(&clean);
         main.extend(self.main_display_spans(&clean, &main));
         let visible = main_compat::visible_one_line(text);
-        spans.extend(spans_back(text, &aligned_at(text, &clean), main));
+        spans.extend(spans_from_aligned(text, &clean, main));
         let visible_spans = self.display_spans(&visible);
-        spans.extend(spans_back(text, &aligned_at(text, &visible), visible_spans));
+        spans.extend(spans_from_aligned(text, &visible, visible_spans));
         self.display_safe(&sanitize_one_line(&replace_spans(text, spans)))
     }
 
@@ -865,6 +956,151 @@ mod tests {
             let out = r.redact_for_display(input);
             assert!(!out.contains(leaked), "{input:?} -> {out:?}");
         }
+    }
+
+    /// chela#1371 r3: a forged `[REDACTED:` that swallows a real `[REDACTED:DB]` must still
+    /// mask the secret that follows; the inner marker's label does not shield it.
+    #[test]
+    fn forged_opener_around_a_real_marker_still_masks_the_secret() {
+        let r = SecretRedactor::new(&secrets(&[("DB", "SECRETVALUE")]));
+        for text in [
+            "[REDACTED:junk junk [REDACTED:DB]SECRETVALUE",
+            "[REDACTED:x y z [REDACTED:DB]SECRETVALUE",
+            "[REDACTED:MY[KEY [REDACTED:DB]SECRETVALUE",
+        ] {
+            let out = r.redact_for_display(text);
+            assert!(!out.contains("SECRETVALUE"), "{text:?} -> {out:?}");
+            let safe = r.display_safe(text);
+            assert!(!safe.contains("SECRETVALUE"), "{text:?} -> {safe:?}");
+        }
+    }
+
+    /// chela#1371 r3 / review S1: markers for `[`-bearing keys are recognised again (the
+    /// `[`-rejection had stopped `marker_ranges` seeing them), so a known value entirely
+    /// inside one is not re-masked. Value == key so it truly lies inside the marker.
+    #[test]
+    fn bracket_key_markers_are_recognised_again() {
+        for key in ["MY[KEY", "[X"] {
+            let r = SecretRedactor::new(&secrets(&[(key, key)]));
+            let marker = format!("[REDACTED:{key}]");
+            assert_eq!(r.redact_for_display(&marker), marker, "{key:?}");
+        }
+    }
+
+    /// chela#1371 r3: a key holding `]` (`k[0]`) emits `[REDACTED:k[0]]`, but the marker
+    /// parse ends at the first `]` (label `k[0`, not the registered key), so a value inside
+    /// is still masked — never shielded (same as main; the redactor stays narrow).
+    #[test]
+    fn bracket_close_key_does_not_shield_a_known_value() {
+        let r = SecretRedactor::new(&secrets(&[("k[0]", "k[0")]));
+        let out = r.redact_for_display("[REDACTED:k[0]]");
+        assert!(
+            out.matches("[REDACTED:").count() >= 2,
+            "a value inside `[REDACTED:k[0]` must still be masked: {out}"
+        );
+    }
+
+    /// chela#1356: a registered key longer than the scan floor is still a real marker, and a
+    /// forged `[REDACTED:` whose `]` sits past that window cannot hide a known value.
+    #[test]
+    fn long_key_marker_is_recognised_and_forged_prefix_cannot_shield() {
+        let key = "N".repeat(100);
+        let r = SecretRedactor::new(&secrets(&[(&key, "REDACTED"), ("DB", "hunter2value")]));
+        let marker = format!("[REDACTED:{key}]");
+        assert_eq!(r.redact_for_display(&marker), marker, "{marker}");
+        assert_eq!(
+            r.redact_for_display(&format!("{marker} REDACTED")),
+            format!("{marker} [REDACTED:{key}]")
+        );
+        let forged = format!("[REDACTED:{}]hunter2value", "x".repeat(4_000));
+        let out = r.redact_for_display(&forged);
+        assert!(!out.contains("hunter2value"), "{out}");
+    }
+
+    /// chela#1356/#1357 r1 I1: the scan window must end on a char boundary. `[REDACTED:`
+    /// followed by multibyte text whose `body + 64` lands mid-char must not panic in any
+    /// sink, and (no `]`, no secret) every sink returns the text unchanged.
+    #[test]
+    fn multibyte_after_redacted_prefix_does_not_panic_in_any_sink() {
+        let r = SecretRedactor::new(&HashMap::new());
+        // 2-, 3- and 4-byte chars, 40 of each; 0..4 ASCII pad shifts the char phase so
+        // the old `body + 64` byte offset lands mid-char for several variants.
+        for c in ['é', '€', '😀'] {
+            for pad in 0..4usize {
+                let text = format!("[REDACTED:{}{}", "a".repeat(pad), c.to_string().repeat(40));
+                assert_eq!(r.display_safe(&text), text, "{c:?} pad {pad}");
+                assert_eq!(r.redact_for_display(&text), text, "{c:?} pad {pad}");
+                assert_eq!(r.redact_separated(&text), text, "{c:?} pad {pad}");
+                assert_eq!(r.one_line_safe(&text), text, "{c:?} pad {pad}");
+                assert_eq!(r.redact_for_display_json(&text), text, "{c:?} pad {pad}");
+            }
+        }
+    }
+
+    /// chela#1356/#1357 r1 I1: a forged opener whose window end falls inside a multibyte
+    /// char must not panic and must not shield the secret that follows it.
+    #[test]
+    fn forged_opener_with_multibyte_text_still_masks_the_secret() {
+        let r = SecretRedactor::new(&secrets(&[("DB", "SECRETVALUE")]));
+        let run = "€".repeat(40);
+        let text = format!("[REDACTED:{run}SECRETVALUE");
+        let want = format!("[REDACTED:{run}[REDACTED:DB]");
+        assert_eq!(r.redact_for_display(&text), want);
+        let safe = r.display_safe(&text);
+        assert!(!safe.contains("SECRETVALUE"), "{safe}");
+        assert!(safe.contains(&run), "{safe}");
+    }
+
+    /// chela#1356: a megabyte of `[REDACTED:` prefixes is linear in `display_safe`.
+    /// A string with no `]` at all returns after one scan. The unbounded scan is a `]` past
+    /// every label, so each opener walks the whole tail: one trailing `]` makes it quadratic.
+    #[test]
+    fn unclosed_redacted_prefixes_are_linear() {
+        fn prefixes(n: usize) -> String {
+            let unit = "[REDACTED:";
+            let mut out = unit.repeat(n / unit.len());
+            out.push_str(&unit[..n - out.len()]);
+            out.push(']');
+            out
+        }
+        fn best(n: usize) -> std::time::Duration {
+            let text = prefixes(n);
+            let r = SecretRedactor::new(&HashMap::new());
+            let _ = r.display_safe("[REDACTED:");
+            let mut best = std::time::Duration::from_secs(3_600);
+            for _ in 0..5 {
+                let started = std::time::Instant::now();
+                std::hint::black_box(r.display_safe(std::hint::black_box(&text)));
+                best = best.min(started.elapsed());
+            }
+            best
+        }
+        let n = 32 * 1024;
+        let t_n = best(n);
+        let t_8n = best(n * 8);
+        // r1 S1: an 8x larger n. A linear scan grows ~8x; a quadratic one grows ~64x.
+        // A 16x bound leaves a linear implementation headroom and fails the quadratic
+        // scan on main (measured ~62x there, ~8.2x here).
+        assert!(
+            t_8n < t_n.saturating_mul(16),
+            "t({n})={t_n:?} t({})={t_8n:?}",
+            n * 8
+        );
+        let started = std::time::Instant::now();
+        std::hint::black_box(
+            SecretRedactor::new(&HashMap::new())
+                .display_safe(std::hint::black_box(&prefixes(1 << 20))),
+        );
+        let elapsed = started.elapsed();
+        // The scaling ratio above is the real quadratic detector. This absolute ceiling is a
+        // backstop, and must not flake a loaded single-runner debug build: linear code
+        // measures ~2 s per MiB debug locally (5.7 s observed on the loaded goko CI runner),
+        // while main's quadratic scan takes 36-200 s for the same input. 30 s sits far above
+        // every linear run so far and still fails the quadratic code.
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "1 MiB of unclosed prefixes took {elapsed:?}"
+        );
     }
 
     #[test]
@@ -2103,6 +2339,54 @@ mod tests {
             }
         }
         assert!(checked > 300_000, "{checked}");
+    }
+
+    /// chela#1357: a helper output that does not align must mask the unmatched remainder
+    /// (fail closed), not drop the span. The seam is [`spans_from_aligned`].
+    #[test]
+    fn alignment_mismatch_masks_the_remainder() {
+        let text = "keep SECRETVALUE tail";
+        let shown = "keep ???";
+        let _allow = AllowAlignMismatch::enter();
+        let out = replace_spans(text, spans_from_aligned(text, shown, Vec::new()));
+        assert!(!out.contains("SECRETVALUE"), "{out}");
+        assert!(out.starts_with("keep "), "{out}");
+        assert!(out.contains("[REDACTED:"), "{out}");
+    }
+
+    /// chela#1371 r2 S1: `char_end_at` (the seam `main_display_spans`'s aligned-failure path
+    /// uses) must not panic when the line's last byte is inside a multibyte char; the end is
+    /// the boundary after that char.
+    #[test]
+    fn char_end_at_stays_on_a_char_boundary() {
+        for c in ['é', '€', '😀'] {
+            let text = format!("keep the {c}");
+            // The last byte of `text` is a continuation byte for every multibyte `c`.
+            for last in text.len() - c.len_utf8()..text.len() {
+                assert!(!text.is_char_boundary(last) || last == text.len() - c.len_utf8());
+                let end = char_end_at(&text, last);
+                assert_eq!(end, text.len(), "{c:?} last {last}");
+                assert!(text.is_char_boundary(end));
+            }
+            // A boundary index is returned unchanged in the middle of the text.
+            assert_eq!(char_end_at(&text, 0), 'k'.len_utf8());
+            // Past the end clamps, never panics.
+            assert_eq!(char_end_at(&text, text.len()), text.len());
+        }
+    }
+
+    /// Suppresses the alignment `debug_assert` so a test can observe the fail-closed span.
+    struct AllowAlignMismatch;
+    impl AllowAlignMismatch {
+        fn enter() -> Self {
+            ALIGN_MISMATCH_OK.with(|flag| flag.set(true));
+            Self
+        }
+    }
+    impl Drop for AllowAlignMismatch {
+        fn drop(&mut self) {
+            ALIGN_MISMATCH_OK.with(|flag| flag.set(false));
+        }
     }
 
     /// PR #1353 r10 (I1): a PEM or PuTTY key whose header a NUL (a UTF-16LE file) or a ZWSP
