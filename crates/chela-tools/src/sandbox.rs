@@ -377,6 +377,28 @@ mount -t proc proc "$newroot/proc"
 # "$extra", so there is no attacker-influenced path component for a symlink to hide in.
 # The requested target is created for real in `relocate_staged_mounts`, after pivot_root.
 mkdir -p "$newroot/.allow-stage"
+# chela#899 3b.3b: stage the ONE opted-in tmux socket, exactly like an allow-list mount.
+# The socket is bound on the HOST side, before pivot_root, from the path the operator
+# named; the target is created after pivot_root. Only this file is bound — never the
+# whole /tmp/tmux-$UID directory.
+if [ -n "$tmux_socket" ]; then
+    case "$tmux_socket" in
+        /*) ;;
+        *) echo "chela: tmux socket rejected, not absolute: $tmux_socket" >&2; exit 1 ;;
+    esac
+    case "$tmux_socket" in
+        *..*) echo "chela: tmux socket rejected, contains '..': $tmux_socket" >&2; exit 1 ;;
+    esac
+    # S3: re-check at bind time. Validation happened in Rust before the launcher ran; a
+    # TOCTOU swap could otherwise make this bind an attacker-chosen file. Still a socket,
+    # still not a symlink.
+    if [ -L "$tmux_socket" ] || [ ! -S "$tmux_socket" ]; then
+        echo "chela: tmux socket is no longer a socket (or is a symlink): $tmux_socket" >&2
+        exit 1
+    fi
+    : > "$newroot/.allow-stage/.tmux"
+    mount --bind "$tmux_socket" "$newroot/.allow-stage/.tmux"
+fi
 manifest="$newroot/.allow-stage/.manifest"
 i=0
 for extra in "$@"; do
@@ -412,6 +434,26 @@ umount -l /.oldroot
 # system bind — is followed against THIS root, and whatever it names either exists here
 # or does not; either way nothing outside this tree is reachable to create or bind onto.
 relocate_staged_mounts "/.allow-stage/.manifest"
+# chela#899 3b.3b: put the staged tmux socket at its real path. The parent directory is
+# created in the new root, then made read-only in a way that keeps the socket reachable:
+# bind the directory onto itself and remount that copy read-only, THEN bind the socket
+# over the target file. The socket stays connectable; `touch` beside it fails. The
+# self-bind is NOT recursive, so it HIDES anything already mounted beneath that
+# directory (the workspace, an allow-list mount). That is why validate_tmux_socket
+# refuses a socket whose directory is the workspace or one of its parents.
+if [ -n "$tmux_socket" ]; then
+    __chela_tmux_parent="${tmux_socket%/*}"
+    [ -n "$__chela_tmux_parent" ] || {
+        echo "chela: tmux socket rejected, no parent directory: $tmux_socket" >&2
+        exit 1
+    }
+    mkdir -p "$__chela_tmux_parent"
+    : > "$tmux_socket"
+    mount --bind "$__chela_tmux_parent" "$__chela_tmux_parent"
+    mount -o remount,bind,ro "$__chela_tmux_parent"
+    mount --bind /.allow-stage/.tmux "$tmux_socket"
+    umount -l /.allow-stage/.tmux
+fi
 rm -rf /.allow-stage
 # chela#903: everything up to here, and the nested `unshare` below, runs with cwd `/` and the
 # launcher's fixed environment. The carried variables (the model's LD_PRELOAD, GCONV_PATH, ...)
@@ -530,7 +572,7 @@ exec "$__chela_shell" -lc "$__chela_program"
 ///   harness user has open.
 fn confinement_prelude() -> String {
     format!(
-        "set -euf\nnewroot=\"$1\"\nworkspace=\"$2\"\n__chela_program=\"$3\"\nworkspace_ro=\"$4\"\nshift 4\n\
+        "set -euf\nnewroot=\"$1\"\nworkspace=\"$2\"\n__chela_program=\"$3\"\nworkspace_ro=\"$4\"\ntmux_socket=\"$5\"\nshift 5\n\
          __chela_inner='{INNER_SCRIPT}'\n{RECURSIVE_RO_HELPER}\n{MINIMAL_DEV_HELPER}\n{ALLOWLIST_RELOCATE_HELPER}\n\
          {CONFINEMENT_PRELUDE_BODY}"
     )
@@ -1363,6 +1405,7 @@ fn confinement_argv(
     mounts: &[String],
     command: &str,
     workspace_read_only: bool,
+    tmux_socket: Option<&str>,
 ) -> Vec<String> {
     let mut argv = vec![
         sh.display().to_string(),
@@ -1373,6 +1416,9 @@ fn confinement_argv(
         workspace.display().to_string(),
         command.to_string(),
         u8::from(workspace_read_only).to_string(),
+        // chela#899 3b.3b: `$5` in the prelude. Empty when no tmux grant; it is shifted
+        // off before the allow-list mounts are read, so an empty entry is never a mount.
+        tmux_socket.unwrap_or("").to_string(),
     ];
     // One argv entry per mount, so an entry can contain `:` and cannot glob. The previous
     // `:`-joined string was split with an unquoted expansion, which did both.
@@ -1582,13 +1628,118 @@ pub fn resolve_sandbox_status_for_request(request: &SandboxRequest, cwd: &Path) 
     }
 }
 
+/// chela#899 PR-3b.3b: validate the ONE tmux socket bound into confined Bash.
+///
+/// Returns the canonical path to bind, or a refusal. Refused: a relative, missing or
+/// empty path; a symlink; anything that is not a unix socket; a socket inside the
+/// workspace (relocating it would create real directories in the host workspace); and
+/// the agent's OWN tmux server — same canonical path or same device+inode as the socket
+/// named by `$TMUX` (the part before the first comma). `tmux` is passed in rather than
+/// read here so a test can supply it without mutating the process environment.
+///
+/// Off Linux this refuses in the same shape as the gh-token-file grant: the tmux bind
+/// is a Linux filesystem-confinement feature, and macOS Seatbelt has no equivalent.
+#[cfg(target_os = "linux")]
+pub fn validate_tmux_socket(path: &str, tmux: Option<&str>, cwd: &Path) -> Result<String, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let invalid = |reason: String| format!("sandbox.tmux: {reason}");
+    if path.is_empty() {
+        return Err(invalid("socket path must not be empty".to_string()));
+    }
+    let raw = Path::new(path);
+    if !raw.is_absolute() {
+        return Err(invalid(format!("expected an absolute path: {path}")));
+    }
+    // `$tmux_socket` is re-created in the prelude with `mkdir -p "${path%/*}"`, which is
+    // empty for a socket directly under `/`; a `mount --bind` of `/` would be catastrophic,
+    // so a parentless path is refused here (and the prelude refuses it again). The check
+    // runs on the raw path AND on the resolved parent: `/tmp/up/sock` with `up -> /` is the
+    // canonical `/sock` the prelude would receive, so it must fail here, at startup, rather
+    // than at every launch.
+    let directly_under_root = |p: &Path| p.parent().is_none_or(|parent| parent == Path::new("/"));
+    let resolved_parent = raw.parent().and_then(|parent| parent.canonicalize().ok());
+    if directly_under_root(raw) || resolved_parent.as_deref() == Some(Path::new("/")) {
+        return Err(invalid(format!(
+            "must live inside a directory, not directly under /: {path}"
+        )));
+    }
+    let meta = std::fs::symlink_metadata(raw)
+        .map_err(|error| invalid(format!("cannot stat {path}: {error}")))?;
+    if meta.file_type().is_symlink() {
+        return Err(invalid(format!("must not be a symlink: {path}")));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(invalid(format!("not a unix socket: {path}")));
+    }
+    let canonical = raw
+        .canonicalize()
+        .map_err(|error| invalid(format!("cannot resolve {path}: {error}")))?;
+    if directly_under_root(&canonical) {
+        return Err(invalid(format!(
+            "must live inside a directory, not directly under / (resolves to {}): {path}",
+            canonical.display()
+        )));
+    }
+    // A socket inside the workspace is already visible through the workspace bind, and
+    // the prelude's `mkdir -p` on its parent would write real directories into the host
+    // workspace after pivot_root. Refuse it.
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    if cwd != Path::new("/") && canonical.starts_with(&cwd) {
+        return Err(invalid(format!(
+            "socket {path} is inside the workspace; move it out"
+        )));
+    }
+    // S2: the socket's DIRECTORY must not be the workspace or one of its parents. The
+    // prelude makes that directory read-only inside the new root; if it also contained the
+    // workspace it would shadow the workspace mount, and its `mkdir -p` would create real
+    // directories in the host workspace after pivot_root. Refuse the overlap outright.
+    if let Some(dir) = canonical.parent() {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        if dir == cwd || cwd.starts_with(&dir) {
+            return Err(invalid(format!(
+                "socket {path} lives in a directory that contains the workspace; move it elsewhere"
+            )));
+        }
+    }
+    if let Some(tmux) = tmux {
+        let own = tmux.split(',').next().unwrap_or("").trim();
+        if !own.is_empty() {
+            let own_path = Path::new(own);
+            let own_canonical = own_path.canonicalize().ok();
+            let same_path = own_path == raw
+                || own_path == canonical.as_path()
+                || own_canonical.as_deref() == Some(canonical.as_path());
+            let same_inode = std::fs::metadata(own_path)
+                .is_ok_and(|own_meta| own_meta.dev() == meta.dev() && own_meta.ino() == meta.ino());
+            if same_path || same_inode {
+                return Err(invalid(format!(
+                    "refusing this agent's own tmux server at {own} — run workers on a \
+                     separate server (tmux -L <name>)"
+                )));
+            }
+        }
+    }
+    Ok(canonical.display().to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn validate_tmux_socket(
+    _path: &str,
+    _tmux: Option<&str>,
+    _cwd: &Path,
+) -> Result<String, String> {
+    Err("sandbox.tmux: unsupported on this OS".to_string())
+}
+
 #[must_use]
 pub fn build_linux_sandbox_command(
     command: &str,
     cwd: &Path,
     status: &SandboxStatus,
+    tmux_socket: Option<&str>,
 ) -> Option<LinuxSandboxCommand> {
-    build_launcher(command, cwd, status, &TRUSTED_BIN_DIRS)
+    build_launcher(command, cwd, status, &TRUSTED_BIN_DIRS, tmux_socket)
 }
 
 /// chela#1178 T4 PR-2: the one launcher the tools build. Linux calls the function above
@@ -1598,11 +1749,12 @@ pub fn build_os_sandbox_command(
     command: &str,
     cwd: &Path,
     status: &SandboxStatus,
+    tmux_socket: Option<&str>,
 ) -> Option<LinuxSandboxCommand> {
     if cfg!(target_os = "macos") {
         macos::build(command, cwd, status)
     } else {
-        build_linux_sandbox_command(command, cwd, status)
+        build_linux_sandbox_command(command, cwd, status, tmux_socket)
     }
 }
 
@@ -1958,6 +2110,7 @@ fn build_launcher(
     cwd: &Path,
     status: &SandboxStatus,
     dirs: &[&str],
+    tmux_socket: Option<&str>,
 ) -> Option<LinuxSandboxCommand> {
     if !cfg!(target_os = "linux") || !status.enabled {
         return None;
@@ -2010,6 +2163,7 @@ fn build_launcher(
             &bound_mounts,
             command,
             status.filesystem_mode == FilesystemIsolationMode::WorkspaceReadOnly,
+            tmux_socket,
         ));
     } else {
         // chela#903: not the command's shell straight from `unshare` (the model's LD_* would
@@ -2991,8 +3145,9 @@ mod tests {
             status.filesystem_active = false;
             status.network_active = net;
             status.namespace_active = ns;
-            let launcher = build_linux_sandbox_command("echo hi", Path::new("/workspace"), &status)
-                .expect("launcher");
+            let launcher =
+                build_linux_sandbox_command("echo hi", Path::new("/workspace"), &status, None)
+                    .expect("launcher");
             let at = launcher.args.iter().position(|a| a == "-c").expect("-c");
             assert_eq!(launcher.args[at + 1], super::INNER_SCRIPT);
             assert_eq!(launcher.args[at + 2], super::INNER_ARGV0);
@@ -3083,6 +3238,7 @@ mod tests {
             "pwd",
             Path::new("/srv/project"),
             &status_with_filesystem_active(true),
+            None,
         )
         .expect("launcher");
 
@@ -3149,6 +3305,189 @@ mod tests {
         }
     }
 
+    // ---------------------------------------- chela#899 3b.3b: tmux socket validation
+
+    #[cfg(target_os = "linux")]
+    fn tmux_scratch(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "chela-tmux-validation-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bind_unix_socket(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+        // Keep the listener alive for the duration of the test by leaking it: the socket
+        // must exist while `validate_tmux_socket` stats it, and the test process exits soon.
+        std::mem::forget(_listener);
+        path
+    }
+
+    /// chela#899 3b.3b: the validator refuses every shape that is not exactly "an
+    /// existing unix socket, not a symlink, not the agent's own server", and accepts a
+    /// different server's socket.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tmux_socket_validation_refuses_bad_shapes_and_accepts_a_separate_server() {
+        use super::validate_tmux_socket;
+
+        let dir = tmux_scratch("server");
+        let socket = bind_unix_socket(&dir);
+        let socket_s = socket.display().to_string();
+        let workspace = tmux_scratch("workspace");
+
+        // Relative.
+        assert!(validate_tmux_socket("sock", None, &workspace)
+            .unwrap_err()
+            .contains("absolute"));
+        // Missing.
+        let missing = dir.join("missing").display().to_string();
+        assert!(validate_tmux_socket(&missing, None, &workspace)
+            .unwrap_err()
+            .contains("cannot stat"));
+        // A regular file is not a socket.
+        let regular = dir.join("regular");
+        std::fs::write(&regular, b"x").expect("file");
+        assert!(
+            validate_tmux_socket(&regular.display().to_string(), None, &workspace)
+                .unwrap_err()
+                .contains("not a unix socket")
+        );
+        // An existing DIRECTORY is not a socket either (it must not pass as one).
+        let directory = dir.join("subdir");
+        std::fs::create_dir_all(&directory).expect("dir");
+        assert!(
+            validate_tmux_socket(&directory.display().to_string(), None, &workspace)
+                .unwrap_err()
+                .contains("not a unix socket")
+        );
+        // A symlink is refused even when it points at a socket.
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&socket, &link).expect("symlink");
+        assert!(
+            validate_tmux_socket(&link.display().to_string(), None, &workspace)
+                .unwrap_err()
+                .contains("symlink")
+        );
+        // Directly under `/` has no parent directory to bind read-only.
+        assert!(validate_tmux_socket("/x", None, &workspace)
+            .unwrap_err()
+            .contains("directory"));
+
+        // A socket inside the workspace is refused.
+        let inside = workspace.join("inside");
+        let _l = std::os::unix::net::UnixListener::bind(&inside).expect("bind");
+        assert!(
+            validate_tmux_socket(&inside.display().to_string(), None, &workspace)
+                .unwrap_err()
+                .contains("inside the workspace")
+        );
+
+        // The agent's OWN server: exact path and the `$TMUX` "<path>,pid,index" form.
+        let tmux = format!("{socket_s},12345,0");
+        assert!(validate_tmux_socket(&socket_s, Some(&tmux), &workspace)
+            .unwrap_err()
+            .contains("own tmux server"));
+
+        // The SAME socket under another name (a hard link: same device+inode) is the own
+        // server too, even though no canonical path matches — the inode-alias branch.
+        let alias = dir.join("alias");
+        match std::fs::hard_link(&socket, &alias) {
+            Ok(()) => assert!(
+                validate_tmux_socket(&alias.display().to_string(), Some(&tmux), &workspace)
+                    .unwrap_err()
+                    .contains("own tmux server"),
+                "an inode alias of the agent's own socket was accepted"
+            ),
+            // Some filesystems refuse `link()` on a socket; the exact-path and canonical
+            // cases above still cover the own-server rule there.
+            Err(error) => {
+                println!("note: could not hard-link the socket for the alias case: {error}")
+            }
+        }
+
+        // A DIFFERENT server is accepted and canonicalised.
+        let other_dir = tmux_scratch("other");
+        let other = bind_unix_socket(&other_dir);
+        let accepted = validate_tmux_socket(&other.display().to_string(), Some(&tmux), &workspace)
+            .expect("a separate server must be accepted");
+        assert_eq!(
+            accepted,
+            other
+                .canonicalize()
+                .expect("canonical")
+                .display()
+                .to_string()
+        );
+
+        for path in [&dir, &workspace, &other_dir] {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    /// chela#899 3b.3b S2: a socket whose DIRECTORY is a parent of the workspace is
+    /// refused. The prelude's non-recursive read-only self-bind of that directory would
+    /// hide the workspace mount beneath it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tmux_socket_validation_refuses_a_directory_that_contains_the_workspace() {
+        use super::validate_tmux_socket;
+
+        let dir = tmux_scratch("ws-parent");
+        let socket = bind_unix_socket(&dir);
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let error = validate_tmux_socket(&socket.display().to_string(), None, &workspace)
+            .expect_err("a socket beside the workspace's parent must be refused");
+        assert!(error.contains("contains the workspace"), "{error}");
+
+        // A deeper ancestor is refused the same way.
+        let deeper = workspace.join("a").join("b");
+        std::fs::create_dir_all(&deeper).expect("deeper workspace");
+        let error = validate_tmux_socket(&socket.display().to_string(), None, &deeper)
+            .expect_err("a socket in an ancestor of the workspace must be refused");
+        assert!(error.contains("contains the workspace"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#899 3b.3b S4: "directly under /" is judged on the RESOLVED path too. A parent
+    /// that is a symlink to `/` would hand the prelude a parentless canonical path that
+    /// fails at every launch; the validator refuses it at startup instead.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tmux_socket_validation_refuses_a_parent_that_resolves_to_root() {
+        use super::validate_tmux_socket;
+
+        let dir = tmux_scratch("root-link");
+        let up = dir.join("up");
+        std::os::unix::fs::symlink("/", &up).expect("symlink to /");
+        let workspace = tmux_scratch("root-link-ws");
+        let path = up.join("chela-tmux-no-such-socket").display().to_string();
+        let error = validate_tmux_socket(&path, None, &workspace)
+            .expect_err("a parent resolving to / must be refused");
+        assert!(error.contains("not directly under /"), "{error}");
+        for path in [&dir, &workspace] {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    /// Off Linux the grant refuses in the gh-token-file shape instead of pretending to
+    /// bind it.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn tmux_socket_validation_refuses_off_linux() {
+        assert!(
+            super::validate_tmux_socket("/tmp/x", None, Path::new("/workspace"))
+                .unwrap_err()
+                .contains("unsupported on this OS")
+        );
+    }
+
     /// chela#31 item 2, the whole point of it: the status may not claim a control the
     /// built command does not carry.
     ///
@@ -3165,7 +3504,7 @@ mod tests {
         for active in [true, false] {
             let status = status_with_filesystem_active(active);
             let launcher =
-                build_linux_sandbox_command("printf hi", Path::new("/workspace"), &status)
+                build_linux_sandbox_command("printf hi", Path::new("/workspace"), &status, None)
                     .expect("namespace_active is set, so a launcher must be built");
 
             assert_eq!(
@@ -3199,6 +3538,7 @@ mod tests {
             super::CONFINEMENT_ARGV0,
             Path::new("/workspace"),
             &status_with_filesystem_active(false),
+            None,
         )
         .expect("namespace_active is set, so a launcher must be built");
 
@@ -3226,6 +3566,7 @@ mod tests {
             hostile,
             Path::new("/workspace"),
             &status_with_filesystem_active(true),
+            None,
         )
         .expect("launcher");
 
@@ -3254,8 +3595,9 @@ mod tests {
         status.allowed_mounts = vec!["/srv/data".to_string()];
 
         status.filesystem_mode = FilesystemIsolationMode::AllowList;
-        let allow_list = build_linux_sandbox_command("true", Path::new("/workspace"), &status)
-            .expect("launcher");
+        let allow_list =
+            build_linux_sandbox_command("true", Path::new("/workspace"), &status, None)
+                .expect("launcher");
         assert!(allow_list.args.iter().any(|arg| arg == "/srv/data"));
         assert!(allow_list
             .env
@@ -3263,8 +3605,9 @@ mod tests {
             .any(|(key, value)| key == "CHELA_SANDBOX_ALLOWED_MOUNTS" && value == "/srv/data"));
 
         status.filesystem_mode = FilesystemIsolationMode::WorkspaceOnly;
-        let workspace_only = build_linux_sandbox_command("true", Path::new("/workspace"), &status)
-            .expect("launcher");
+        let workspace_only =
+            build_linux_sandbox_command("true", Path::new("/workspace"), &status, None)
+                .expect("launcher");
         assert!(!workspace_only.args.iter().any(|arg| arg == "/srv/data"));
         assert!(workspace_only
             .env
@@ -3279,7 +3622,7 @@ mod tests {
     fn exported_filesystem_mode_reports_off_when_nothing_is_enforced() {
         let mut status = status_with_filesystem_active(false);
         status.filesystem_mode = FilesystemIsolationMode::WorkspaceOnly;
-        let launcher = build_linux_sandbox_command("true", Path::new("/workspace"), &status)
+        let launcher = build_linux_sandbox_command("true", Path::new("/workspace"), &status, None)
             .expect("launcher");
 
         assert!(launcher
@@ -3486,7 +3829,7 @@ mod tests {
         status.allowed_mounts = vec![escape.clone()];
 
         let launcher =
-            build_linux_sandbox_command("printf ran", &workspace, &status).expect("launcher");
+            build_linux_sandbox_command("printf ran", &workspace, &status, None).expect("launcher");
         let output = std::process::Command::new(&launcher.program)
             .args(&launcher.args)
             .output()
@@ -3544,7 +3887,7 @@ mod tests {
         status.allowed_mounts = vec![planted.display().to_string()];
 
         let launcher =
-            build_linux_sandbox_command("printf ran", &workspace, &status).expect("launcher");
+            build_linux_sandbox_command("printf ran", &workspace, &status, None).expect("launcher");
         let output = std::process::Command::new(&launcher.program)
             .args(&launcher.args)
             .output()
@@ -3626,7 +3969,7 @@ mod tests {
         ];
 
         let launcher =
-            build_linux_sandbox_command("printf ran", &workspace, &status).expect("launcher");
+            build_linux_sandbox_command("printf ran", &workspace, &status, None).expect("launcher");
         let output = std::process::Command::new(&launcher.program)
             .args(&launcher.args)
             .output()
@@ -3996,6 +4339,7 @@ mod tests {
              printf DONE",
             &workspace,
             &status_with_filesystem_active(true),
+            None,
         )
         .expect("launcher");
         let output = std::process::Command::new(&launcher.program)
@@ -4196,6 +4540,7 @@ mod tests {
             ),
             &workspace,
             &status_with_filesystem_active(true),
+            None,
         )
         .expect("launcher");
         let output = std::process::Command::new(&launcher.program)
@@ -4238,7 +4583,7 @@ mod tests {
         );
 
         if let Some(launcher) =
-            build_linux_sandbox_command("printf hi", Path::new("/workspace"), &status)
+            build_linux_sandbox_command("printf hi", Path::new("/workspace"), &status, None)
         {
             assert!(
                 launcher.program.ends_with("/unshare")
@@ -4268,7 +4613,7 @@ mod tests {
     #[test]
     fn launcher_binaries_are_absolute_and_path_is_fixed() {
         let launcher =
-            build_linux_sandbox_command("true", Path::new("/workspace"), &confined_status())
+            build_linux_sandbox_command("true", Path::new("/workspace"), &confined_status(), None)
                 .expect("launcher");
         assert!(
             Path::new(&launcher.program).is_absolute(),
@@ -4293,9 +4638,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_launcher_binary_missing_from_the_trusted_list_fails_closed() {
-        let launcher =
-            super::build_launcher("echo ran", Path::new("/workspace"), &confined_status(), &[])
-                .expect("a refusing launcher, never None (None runs unconfined)");
+        let launcher = super::build_launcher(
+            "echo ran",
+            Path::new("/workspace"),
+            &confined_status(),
+            &[],
+            None,
+        )
+        .expect("a refusing launcher, never None (None runs unconfined)");
         assert_eq!(launcher.program, "/bin/false");
         assert!(!launcher.args.iter().any(|a| a.contains("echo ran")));
         // chela#902: the reason reaches the caller, it is not only printed to stderr.
@@ -4349,7 +4699,7 @@ mod tests {
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux-gated tests use it (chela#1008)
     fn launcher_trusted() -> Vec<(String, String)> {
-        build_linux_sandbox_command("true", Path::new("/workspace"), &confined_status())
+        build_linux_sandbox_command("true", Path::new("/workspace"), &confined_status(), None)
             .expect("launcher")
             .env
     }
@@ -4561,6 +4911,7 @@ mod tests {
                 false,
                 Some(&extra),
                 &mut notes,
+                None,
             );
             assert_eq!(
                 command.get_current_dir(),
@@ -4635,8 +4986,9 @@ mod tests {
         let mut network_only = confined_status();
         network_only.filesystem_active = false;
         network_only.network_active = true;
-        let launcher = build_linux_sandbox_command("true", Path::new("/workspace"), &network_only)
-            .expect("launcher");
+        let launcher =
+            build_linux_sandbox_command("true", Path::new("/workspace"), &network_only, None)
+                .expect("launcher");
         assert!(!launcher.restricts_filesystem());
         // The launcher's own PATH is the fixed one; the command's travels as CHELA_INNER_PATH.
         assert!(launcher

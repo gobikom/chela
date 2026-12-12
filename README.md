@@ -69,6 +69,38 @@ setting a token file. The agent can read a token it was granted. Chela refuses t
 launch if the workspace or another baseline mount would expose any existing `gh` store:
 `GH_CONFIG_DIR`, an absolute `$XDG_CONFIG_HOME/gh`, or `$HOME/.config/gh`.
 
+### tmux access in confined Bash (opt-in, high risk)
+
+`--allow-tmux <socket>` (or `sandbox.tmux` in `config.json`; the flag wins) binds one
+named tmux socket file into filesystem-confined Bash and `monitor_start`. It is off by
+default and Linux-only.
+
+> **WARNING — a granted tmux socket is a full escape hatch.** A tmux client that can reach
+> the socket can run arbitrary commands on the HOST, outside chela's sandbox, through
+> `run-shell`, `new-window`, or `send-keys` into a shell pane. It can also talk to other
+> tmux servers over the same socket path or the tmux peer protocol, including the agent's
+> own server. The chela#1307 invariant ("the model cannot type into its own pane") does
+> **not** hold while this grant is active. Grant only a dedicated worker server you are
+> willing to expose.
+
+What the grant does limit: chela binds exactly the one named socket file (not the rest of
+`/tmp/tmux-$UID`), makes the containing directory read-only inside the sandbox, and strips
+`TMUX`/`TMUX_PANE` from the confined command. Those reduce accidental exposure; they do
+not make a granted socket safe.
+
+Validation (at startup when a confining preset is active, and again at launch): the path
+must be absolute, exist, be a unix socket, and not be a symlink; it must not be inside the
+workspace, nor live in a directory that is the workspace or one of its parents; and, only
+when `$TMUX` is set, it must not be the agent's own server (same canonical path or
+device+inode). When Bash runs unconfined (no confining preset) the grant is inert: there
+is no sandbox to bind into, and the model already has host access.
+
+```sh
+tmux -L worker new-session -d -s build   # a dedicated server you are willing to expose
+chela --sandbox workspace-write --allow-tmux /tmp/tmux-$(id -u)/worker ...
+# inside confined bash:  tmux -S /tmp/tmux-$(id -u)/worker ls
+```
+
 ## Providers and model selection
 
 chela routes by model-name prefix (`crates/chela-providers/src/provider.rs`,

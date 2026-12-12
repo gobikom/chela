@@ -27,7 +27,7 @@ use chela_hooks::{
     validate_compact_hooks, validate_hooks, validate_post_compact_hooks, HookEngine,
     HookPolicyEngine, HooksSection, PreCompactOutcome,
 };
-use chela_kernel::config::{SandboxGh, SandboxPreset};
+use chela_kernel::config::{SandboxGh, SandboxPreset, SandboxTmux};
 use chela_kernel::{
     load_system_prompt, AcStatus, ApiClient, ChelaConfig, ConversationRuntime, RuntimeError,
     Session, SkillRegistry, TaskOutcome, TaskState, TurnEnd, TurnObserver, TurnSummary,
@@ -117,6 +117,13 @@ OPTIONS:
                           (e.g. grok-sub/grok-4.7) — see AUTH
         --sandbox <preset>    Operator sandbox: read-only | workspace-write | danger-full-access
                           Operator verify commands run outside the sandbox.
+        --allow-tmux <socket> Grant confined Bash one named tmux socket (Linux only, off by
+                          default). WARNING: a granted socket lets the model run UNCONFINED
+                          commands on the host (tmux run-shell/new-window/send-keys) and
+                          reach other tmux servers, including this agent's own; the #1307
+                          'cannot type into its own pane' invariant does NOT hold while it
+                          is active. Grant only a dedicated worker server you are willing
+                          to expose. Inert when Bash runs unconfined. See README.
         --gh-token-file <path>  Grant confined Bash a GitHub token from an absolute file path
         --no-gh                Keep confined Bash logged out (default; conflicts with a token file)
         --fallback <m[,m]>    Pre-build extra /model candidates (repeatable; no agent/ models).
@@ -744,6 +751,8 @@ struct CommonOptions {
     trusted_paths: Vec<String>,
     sandbox_preset: Option<chela_kernel::config::SandboxPreset>,
     sandbox_gh: SandboxGh,
+    /// chela#899 3b.3b: one named tmux socket, bound only into confined bash.
+    sandbox_tmux: SandboxTmux,
     /// chela#325/#627: extra direct-API candidates pre-built for `/model`;
     /// never switched to automatically. `agent/` models are rejected at parse
     /// time — they are subprocess-based, not a direct `ApiClient`.
@@ -834,6 +843,8 @@ struct OneShotOptions {
     trusted_paths: Vec<String>,
     sandbox_preset: Option<chela_kernel::config::SandboxPreset>,
     sandbox_gh: SandboxGh,
+    /// chela#899 3b.3b: one named tmux socket, bound only into confined bash.
+    sandbox_tmux: SandboxTmux,
     /// chela#325/#627: extra direct-API candidates pre-built for `/model`;
     /// never switched to automatically. `agent/` models are rejected at parse
     /// time — they are subprocess-based, not a direct `ApiClient`.
@@ -1036,6 +1047,7 @@ impl Cli {
         let mut verbose = false;
         let mut sandbox_preset: Option<chela_kernel::config::SandboxPreset> = None;
         let mut sandbox_gh = SandboxGh::default();
+        let mut sandbox_tmux = SandboxTmux::default();
         let mut trusted_paths: Vec<String> = Vec::new();
         let mut fallback_models: Vec<String> = Vec::new();
         let mut result_path: Option<std::path::PathBuf> = None;
@@ -1182,6 +1194,11 @@ impl Cli {
                 }
                 "--gh-token-file" => {
                     sandbox_gh.token_file = Some(value("--gh-token-file")?);
+                    index += 2;
+                }
+                "--allow-tmux" => {
+                    // chela#899 3b.3b: one named socket, validated at startup below.
+                    sandbox_tmux.socket = Some(value("--allow-tmux")?);
                     index += 2;
                 }
                 // chela#301: repeatable, adds to the defaults without replacing them.
@@ -1483,6 +1500,7 @@ impl Cli {
             resolve_format(output_format.as_deref(), std::io::stdout().is_terminal())?;
 
         sandbox_gh.validate()?;
+        sandbox_tmux.validate()?;
         let verbose = verbose
             || std::env::var("CHELA_VERBOSE")
                 .ok()
@@ -1585,6 +1603,7 @@ impl Cli {
                 passthrough.extend(["--sandbox".to_string(), preset.as_str().to_string()]);
             }
             passthrough.extend(sandbox_gh.flags());
+            passthrough.extend(sandbox_tmux.flags());
             for tp in &trusted_paths {
                 passthrough.push("--trusted-path".to_string());
                 passthrough.push(tp.clone());
@@ -1649,6 +1668,7 @@ impl Cli {
                 passthrough.extend(["--sandbox".to_string(), preset.as_str().to_string()]);
             }
             passthrough.extend(sandbox_gh.flags());
+            passthrough.extend(sandbox_tmux.flags());
             for tp in &trusted_paths {
                 passthrough.push("--trusted-path".to_string());
                 passthrough.push(tp.clone());
@@ -1715,6 +1735,7 @@ impl Cli {
                 trusted_paths,
                 sandbox_preset,
                 sandbox_gh,
+                sandbox_tmux,
                 fallback_models,
                 result_path,
                 continue_session_id,
@@ -1832,6 +1853,7 @@ impl Cli {
                 trusted_paths,
                 sandbox_preset,
                 sandbox_gh,
+                sandbox_tmux,
                 fallback_models,
                 resume,
                 continue_session,
@@ -1882,6 +1904,7 @@ impl Cli {
             trusted_paths,
             sandbox_preset,
             sandbox_gh,
+            sandbox_tmux,
             fallback_models,
             result_path,
             continue_session_id: None,
@@ -3760,6 +3783,7 @@ fn agent_child_args(
     auth: Option<AuthChoice>,
     sandbox_preset: Option<SandboxPreset>,
     sandbox_gh: &SandboxGh,
+    sandbox_tmux: &SandboxTmux,
 ) -> Vec<String> {
     let mut args: Vec<String> = trusted_paths
         .iter()
@@ -3769,6 +3793,7 @@ fn agent_child_args(
         args.extend(["--sandbox".to_string(), preset.as_str().to_string()]);
     }
     args.extend(sandbox_gh.flags());
+    args.extend(sandbox_tmux.flags());
     args.append(&mut policy_args);
     if let Some(profile) = profile {
         args.extend(["--profile".to_string(), profile.to_string()]);
@@ -4628,6 +4653,36 @@ fn build_runtime_with_emitter(
         .resolve(config.sandbox_gh())
         .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_gh_conflict", error))?;
 
+    // chela#899 3b.3b: resolve the one tmux grant (flag over config). A granted tmux socket
+    // is NOT a read-only view: a client that reaches it can run UNCONFINED commands on the
+    // host (tmux run-shell/new-window/send-keys) and can reach other servers, including
+    // this agent's own (see README). Validate it only when a confining preset is active: a
+    // grant is meaningful only for a confined run, and unconfined it is inert (there is no
+    // sandbox to bind into, and the model already has host access). Launch re-validates,
+    // so a child that moved into the target server refuses too.
+    let mut sandbox_tmux = options
+        .sandbox_tmux
+        .resolve(config.sandbox_tmux())
+        .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_tmux_invalid", error))?;
+    sandbox_tmux
+        .validate()
+        .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_tmux_invalid", error))?;
+    let tmux_confined = matches!(
+        options.sandbox_preset.or(config.sandbox_preset()),
+        Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite)
+    );
+    if let (Some(path), true) = (&sandbox_tmux.socket, tmux_confined) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let canonical = chela_tools::sandbox::validate_tmux_socket(
+            path,
+            std::env::var("TMUX").ok().as_deref(),
+            &cwd,
+        )
+        .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_tmux", &error))?;
+        // Bind exactly what was validated, not the operator's spelling of it.
+        sandbox_tmux.socket = Some(canonical);
+    }
+
     // chela#286: compose git safety + budget + tier + selected policy into a chain,
     // then wrap with PhasePolicyLayer for plan/act mode. Built after config load
     // because TierPolicy reads tool_tiers from config.
@@ -5224,6 +5279,7 @@ fn build_runtime_with_emitter(
             .with_allow_private_fetch(config.allow_private_fetch())
             .with_sandbox_preset(sandbox_preset)
             .with_sandbox_gh(sandbox_gh.clone())
+            .with_sandbox_tmux(sandbox_tmux.clone())
             .with_confinement(confinement.clone())
             .with_content_store(content_store.clone())
             .with_redactor(secret_redactor.clone())
@@ -5321,6 +5377,7 @@ fn build_runtime_with_emitter(
                     options.auth,
                     sandbox_preset,
                     &sandbox_gh,
+                    &sandbox_tmux,
                 ),
                 options.approval_channel || options.approval_parent_tools.is_some(),
                 &approval_tools,
@@ -6337,6 +6394,7 @@ fn one_shot_common(
         trusted_paths: options.trusted_paths,
         sandbox_preset: options.sandbox_preset,
         sandbox_gh: options.sandbox_gh,
+        sandbox_tmux: options.sandbox_tmux,
         fallback_models: options.fallback_models,
         resume: false,
         continue_session: false,
@@ -15345,6 +15403,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
                 sandbox_gh: Default::default(),
+                sandbox_tmux: Default::default(),
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -15388,6 +15447,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
                 sandbox_gh: Default::default(),
+                sandbox_tmux: Default::default(),
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -15400,6 +15460,59 @@ truncated-stream gap"
                 approval_parent_tools: None,
             })
         );
+    }
+
+    /// chela#899 3b.3b: `--allow-tmux` parses in one-shot, interactive and the
+    /// supervise/orchestrate passthrough (the child re-validates it).
+    #[test]
+    fn allow_tmux_flag_parses_and_reaches_children() {
+        let path = "/tmp/tmux-1000/worker";
+        let has_grant = |args: &[String]| {
+            args.windows(2)
+                .any(|w| w[0] == "--allow-tmux" && w[1] == path)
+        };
+
+        match Cli::parse(&args(&["-p", "x", "--allow-tmux", path])).expect("parse") {
+            Cli::OneShot(options) => {
+                assert_eq!(options.sandbox_tmux.socket.as_deref(), Some(path))
+            }
+            other => panic!("expected one-shot, got {other:?}"),
+        }
+        match Cli::parse(&args(&["--interactive", "--allow-tmux", path])).expect("parse") {
+            Cli::Interactive(options) => {
+                assert_eq!(options.sandbox_tmux.socket.as_deref(), Some(path))
+            }
+            other => panic!("expected interactive, got {other:?}"),
+        }
+
+        let Cli::Supervise(sup) = Cli::parse(&args(&[
+            "-p",
+            "x",
+            "--supervise",
+            "--result",
+            "/tmp/r",
+            "--allow-tmux",
+            path,
+        ]))
+        .expect("parse") else {
+            panic!("expected supervise");
+        };
+        assert!(has_grant(&sup.passthrough), "{:?}", sup.passthrough);
+
+        let tasks = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let Cli::Orchestrate(orch) = Cli::parse(&args(&[
+            "--orchestrate",
+            "--tasks",
+            tasks,
+            "--result",
+            "/tmp/r",
+            "--allow-tmux",
+            path,
+        ]))
+        .expect("parse") else {
+            panic!("expected orchestrate");
+        };
+        assert!(has_grant(&orch.passthrough), "{:?}", orch.passthrough);
     }
 
     // chela#325 AC1: a single --fallback model is parsed and threaded into
@@ -15432,6 +15545,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
                 sandbox_gh: Default::default(),
+                sandbox_tmux: Default::default(),
                 fallback_models: vec!["claude-opus-4-6".to_string()],
                 result_path: None,
                 continue_session_id: None,
@@ -15543,6 +15657,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
                 sandbox_gh: Default::default(),
+                sandbox_tmux: Default::default(),
                 fallback_models: vec!["glm-5.2".to_string(), "gpt-5.5".to_string()],
                 result_path: None,
                 continue_session_id: None,
@@ -15749,6 +15864,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
                 sandbox_gh: Default::default(),
+                sandbox_tmux: Default::default(),
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -15778,6 +15894,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
                 sandbox_gh: Default::default(),
+                sandbox_tmux: Default::default(),
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -16364,6 +16481,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
                 sandbox_gh: Default::default(),
+                sandbox_tmux: Default::default(),
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,
@@ -16410,6 +16528,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
                 sandbox_gh: Default::default(),
+                sandbox_tmux: Default::default(),
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,
@@ -16469,6 +16588,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
                 sandbox_gh: Default::default(),
+                sandbox_tmux: Default::default(),
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,
@@ -18231,7 +18351,15 @@ truncated-stream gap"
         );
         let effective = o.sandbox_preset.or(config.sandbox_preset());
         assert_eq!(
-            super::agent_child_args(&[], vec![], None, None, effective, config.sandbox_gh()),
+            super::agent_child_args(
+                &[],
+                vec![],
+                None,
+                None,
+                effective,
+                config.sandbox_gh(),
+                config.sandbox_tmux()
+            ),
             ["--sandbox", "workspace-write"]
         );
         assert_eq!(
@@ -18241,7 +18369,8 @@ truncated-stream gap"
                 None,
                 None,
                 config.sandbox_preset(),
-                config.sandbox_gh()
+                config.sandbox_gh(),
+                config.sandbox_tmux()
             ),
             ["--sandbox", "read-only"]
         );
@@ -18361,6 +18490,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
                 sandbox_gh: Default::default(),
+                sandbox_tmux: Default::default(),
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -18398,6 +18528,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
                 sandbox_gh: Default::default(),
+                sandbox_tmux: Default::default(),
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -18433,6 +18564,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
                 sandbox_gh: Default::default(),
+                sandbox_tmux: Default::default(),
                 fallback_models: Vec::new(),
                 result_path: None,
                 continue_session_id: None,
@@ -18568,6 +18700,7 @@ truncated-stream gap"
                 trusted_paths: Vec::new(),
                 sandbox_preset: None,
                 sandbox_gh: Default::default(),
+                sandbox_tmux: Default::default(),
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,

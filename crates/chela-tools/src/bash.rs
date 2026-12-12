@@ -78,6 +78,10 @@ const GH_ENV_KEYS: &[&str] = &[
     "XDG_CONFIG_HOME",
 ];
 
+/// chela#899 3b.3b: variables that would point the confined command at the agent's own
+/// tmux server (or one of its panes) instead of the opted-in socket.
+const TMUX_ENV_KEYS: &[&str] = &["TMUX", "TMUX_PANE"];
+
 /// Env vars scrubbed from every `bash` child, by exact name (shared list, chela#1288 F6).
 const SCRUBBED_ENV_KEYS: [&str; 9] = chela_policy::child_env::CREDENTIAL_ENV_KEYS;
 
@@ -601,7 +605,7 @@ fn seconds(s: &str) -> bool {
         })
 }
 
-use chela_kernel::config::SandboxGh;
+use chela_kernel::config::{SandboxGh, SandboxTmux};
 
 /// Candidate host GitHub CLI stores, in deterministic diagnostic order.
 pub fn gh_store_candidates(home: &std::path::Path) -> impl Iterator<Item = std::path::PathBuf> {
@@ -763,7 +767,7 @@ fn gh_token(path: &std::path::Path, cwd: &std::path::Path) -> io::Result<String>
 }
 
 pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
-    execute_bash_with_gh(input, None, &SandboxGh::default())
+    execute_bash_with_gh(input, None, &SandboxGh::default(), &SandboxTmux::default())
 }
 
 #[cfg(test)]
@@ -771,13 +775,19 @@ pub(crate) fn execute_bash_with_preset(
     input: BashCommandInput,
     preset: Option<chela_kernel::config::SandboxPreset>,
 ) -> io::Result<BashCommandOutput> {
-    execute_bash_with_gh(input, preset, &SandboxGh::default())
+    execute_bash_with_gh(
+        input,
+        preset,
+        &SandboxGh::default(),
+        &SandboxTmux::default(),
+    )
 }
 
 pub(crate) fn execute_bash_with_gh(
     input: BashCommandInput,
     preset: Option<chela_kernel::config::SandboxPreset>,
     gh: &SandboxGh,
+    tmux: &SandboxTmux,
 ) -> io::Result<BashCommandOutput> {
     let cwd = env::current_dir()?;
     let config = SandboxConfig::from_preset(preset);
@@ -815,12 +825,30 @@ pub(crate) fn execute_bash_with_gh(
     }
 
     let mut input = input;
+    let mut tmux_socket: Option<String> = None;
     if sandbox_status.filesystem_active {
         gh.validate()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        tmux.validate()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         protect_gh_store(&cwd, &sandbox_status)?;
+        // chela#899 3b.3b: re-validate at launch (a child running inside the target
+        // server must refuse too), and bind only the canonical path.
+        if let Some(path) = &tmux.socket {
+            let tmux_env = env::var("TMUX").ok();
+            tmux_socket = Some(
+                crate::sandbox::validate_tmux_socket(path, tmux_env.as_deref(), &cwd)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
+            );
+        }
         if let Some(extra) = input.extra_env.as_mut() {
             for key in GH_ENV_KEYS {
+                extra.remove(*key);
+            }
+            // chela#899 3b.3b: TMUX names the agent's own server and TMUX_PANE a pane
+            // in it. Neither belongs in the confined command, which reaches tmux only
+            // through the one opt-in socket.
+            for key in TMUX_ENV_KEYS {
                 extra.remove(*key);
             }
         }
@@ -833,7 +861,7 @@ pub(crate) fn execute_bash_with_gh(
         }
     }
     let runtime = Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(execute_bash_async(input, sandbox_status, cwd))
+    runtime.block_on(execute_bash_async(input, sandbox_status, cwd, tmux_socket))
 }
 
 /// The wall-clock bound actually applied to a request.
@@ -912,9 +940,14 @@ async fn run_capped_if(
     // process along. chela#1307: a new SESSION (which also makes a new group, pgid ==
     // pid), so the child has no controlling terminal. No separate `setpgid` first: a
     // group leader cannot call `setsid`, and every spawn would fail with EPERM.
-    // KNOWN GAP (chela#1307, out of scope): a model-run shell can still call
-    // `tmux send-keys` into its own pane through the tmux socket; at the pty those bytes
-    // are identical to typing, so only confinement can close that route.
+    // chela#1307 KNOWN GAP (open again while `--allow-tmux` is granted): a model-run shell
+    // can type into its own pane by reaching the tmux server. A granted socket is NOT a
+    // read-only view — `tmux run-shell`, `new-window` and `send-keys` into a shell pane run
+    // commands on the HOST, outside chela's sandbox, and the client can reach other tmux
+    // servers too, including this agent's own. The own-server refusal only fires when
+    // `$TMUX` was set at startup or launch and the grant matched it. So the #1307 invariant ("the
+    // model cannot type into its own pane") does NOT hold while this opt-in, default-off
+    // grant is active; the operator accepts that risk (see README).
     #[cfg(unix)]
     // SAFETY: `detach_session` makes one async-signal-safe call.
     unsafe {
@@ -1483,6 +1516,7 @@ async fn execute_bash_async(
     input: BashCommandInput,
     sandbox_status: SandboxStatus,
     cwd: std::path::PathBuf,
+    tmux_socket: Option<String>,
 ) -> io::Result<BashCommandOutput> {
     // Secret env vars (`extra_env`) are injected AFTER harden_env scrubbed the dangerous
     // ones, inside `prepare_tokio_command`, so launcher isolation sees the final environment.
@@ -1494,6 +1528,7 @@ async fn execute_bash_async(
         true,
         input.extra_env.as_ref(),
         &mut launch_notes,
+        tmux_socket.as_deref(),
     );
     // chela#910 finding 8: a refused launcher is a typed ERROR, not a command result. The
     // old stand-in ran `/bin/false` and returned `Ok` with exit 1 plus a note, which read
@@ -1793,12 +1828,13 @@ pub(crate) fn prepare_command(
     create_dirs: bool,
     extra_env: Option<&HashMap<String, String>>,
     notes: &mut Vec<String>,
+    tmux_socket: Option<&str>,
 ) -> Command {
     if create_dirs {
         prepare_sandbox_dirs(cwd);
     }
 
-    if let Some(launcher) = build_os_sandbox_command(command, cwd, sandbox_status) {
+    if let Some(launcher) = build_os_sandbox_command(command, cwd, sandbox_status, tmux_socket) {
         notes.extend(launcher.refusal.clone());
         let trusted = launcher.env.clone();
         // The one host-side constructor (chela#903): every launcher mode is cleared and rebuilt
@@ -1820,6 +1856,12 @@ pub(crate) fn prepare_command(
         }
         if sandbox_status.filesystem_active {
             for key in GH_ENV_KEYS {
+                prepared.env_remove(key);
+            }
+            // chela#899 3b.3b: drop the agent's own tmux pointers for the confined
+            // command. `env_remove` also removes them from the effective environment
+            // `isolate_launcher_env` carries, so the child's `env` never shows them.
+            for key in TMUX_ENV_KEYS {
                 prepared.env_remove(key);
             }
             if let Some(token) = extra_env.and_then(|vars| vars.get("GH_TOKEN")) {
@@ -1849,13 +1891,14 @@ pub(crate) fn prepare_command(
     prepared
 }
 
-fn prepare_tokio_command(
+pub(crate) fn prepare_tokio_command(
     command: &str,
     cwd: &std::path::Path,
     sandbox_status: &SandboxStatus,
     create_dirs: bool,
     extra_env: Option<&HashMap<String, String>>,
     notes: &mut Vec<String>,
+    tmux_socket: Option<&str>,
 ) -> TokioCommand {
     if create_dirs {
         prepare_sandbox_dirs(cwd);
@@ -1869,6 +1912,7 @@ fn prepare_tokio_command(
         false,
         extra_env,
         notes,
+        tmux_socket,
     ))
 }
 
@@ -1995,7 +2039,7 @@ mod tests {
         super::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(super::execute_bash_async(input, status, cwd))
+            .block_on(super::execute_bash_async(input, status, cwd, None))
     }
 
     #[test]

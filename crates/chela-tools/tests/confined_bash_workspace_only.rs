@@ -636,3 +636,385 @@ fn bash_cannot_write_trusted_root_under_workspace_write() {
         .expect("write_file keeps the trusted root");
     assert!(trusted.join("w").exists());
 }
+
+// ── chela#899 PR-3b.3b: --allow-tmux binds exactly one named tmux socket ──
+
+/// The grant is Linux-only and needs a real tmux installed inside the sandbox root
+/// (`/usr/bin` or `/bin` is what the prelude binds). Skip loudly when either is absent.
+/// `false` when the strict setting is absent (a plain host may skip), `true` when it is
+/// present (a skip is a failure). Same approximation `common::confined_with` uses for the
+/// crate-private parser, and the rule `sandbox::skip_unless_confinement_supported` applies
+/// to the unit tests: CI sets it, so a Linux job can never go green without this test.
+#[cfg(target_os = "linux")]
+fn confinement_required() -> bool {
+    std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_some()
+}
+
+/// A missing prerequisite: skip on a plain host, FAIL under `CHELA_REQUIRE_CONFINEMENT`.
+///
+/// The early returns in the tmux test used to `println!` and return before
+/// `common::confined_with` could see the strict variable, so a runner without tmux (or with
+/// a server that would not start) reported `ok` while running nothing.
+#[cfg(target_os = "linux")]
+fn skip_or_fail(reason: &str) {
+    assert!(
+        !confinement_required(),
+        "CHELA_REQUIRE_CONFINEMENT requires confinement, so the tmux test may not skip: {reason}"
+    );
+    println!("SKIPPED: {reason}");
+}
+
+/// A fresh private directory (mode 0700) for one test's tmux sockets. The tests never
+/// create or chmod `/tmp/tmux-$UID`: a 0755 copy of that directory makes the user's own
+/// tmux refuse to start ("directory has unsafe permissions").
+#[cfg(target_os = "linux")]
+fn private_socket_dir(label: &str) -> PathBuf {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let dir = std::env::temp_dir().join(format!("chela-b59b-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .expect("private socket dir");
+    // The umask cannot widen 0700, but pin it in case the directory pre-existed oddly.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    dir.canonicalize().expect("canonical socket dir")
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn confined_bash_reaches_only_the_opted_in_tmux_socket() {
+    use chela_kernel::config::{SandboxPreset, SandboxTmux};
+    use chela_kernel::ToolExecutor;
+    use chela_tools::ChelaToolExecutor;
+
+    let _guard = lock();
+    let Some(tmux) = ["/usr/bin/tmux", "/bin/tmux"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists())
+    else {
+        skip_or_fail("tmux is not installed in /usr/bin or /bin");
+        return;
+    };
+    if !std::process::Command::new(tmux)
+        .arg("-V")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+    {
+        skip_or_fail(&format!("`{tmux} -V` failed"));
+        return;
+    }
+
+    let socket_dir = private_socket_dir("tmux-grant-sock");
+    let _socket_cleanup = Cleanup(vec![socket_dir.clone()]);
+    let unique = std::process::id();
+    // The grant.
+    let worker = socket_dir.join(format!("chela-b59b-worker-{unique}"));
+    // The agent's OWN server (named by $TMUX).
+    let own = socket_dir.join(format!("chela-b59b-own-{unique}"));
+
+    let start_server = |socket: &std::path::Path, session: &str| {
+        std::process::Command::new(tmux)
+            .arg("-S")
+            .arg(socket)
+            .args(["new-session", "-d", "-s", session, "sleep", "60"])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    };
+    let _ = std::fs::remove_file(&worker);
+    let _ = std::fs::remove_file(&own);
+    if !start_server(&worker, "worker") || !start_server(&own, "own") {
+        skip_or_fail("could not start a throwaway tmux server");
+        let _ = std::fs::remove_file(&worker);
+        let _ = std::fs::remove_file(&own);
+        return;
+    }
+
+    let ws = scratch("tmux-grant");
+    let _cleanup = Cleanup(vec![ws.clone()]);
+    std::env::set_current_dir(&ws).expect("cwd");
+    // The agent's own server is `own`; the grant is `worker`, so validation accepts it.
+    let _tmux = EnvGuard::set("TMUX", format!("{},1234,0", own.display()));
+    let _pane = EnvGuard::set("TMUX_PANE", "%0");
+
+    let worker_s = worker.display().to_string();
+    let own_s = own.display().to_string();
+    let mut granted = ChelaToolExecutor::new()
+        .with_sandbox_preset(Some(SandboxPreset::WorkspaceWrite))
+        .with_sandbox_tmux(SandboxTmux {
+            socket: Some(worker_s.clone()),
+        });
+    let run = |executor: &mut ChelaToolExecutor, command: &str| {
+        common::confined_with(
+            executor,
+            &serde_json::json!({
+                "command": command,
+                "dangerouslyDisableSandbox": false,
+                "namespaceRestrictions": true,
+            })
+            .to_string(),
+        )
+    };
+
+    // The opted-in server is reachable by a real tmux client.
+    let (_, out) = run(
+        &mut granted,
+        &format!("\"{tmux}\" -S {worker_s} list-sessions"),
+    )
+    .expect("confined run");
+    assert!(
+        out.contains("worker"),
+        "tmux could not reach the granted server: {out}"
+    );
+
+    // Without the grant the socket is invisible to the filesystem AND unusable by a real
+    // tmux client (not just `[ -S ]`): the client must fail to connect.
+    let mut plain =
+        ChelaToolExecutor::new().with_sandbox_preset(Some(SandboxPreset::WorkspaceWrite));
+    let (_, out) = run(
+        &mut plain,
+        &format!(
+            "\"{tmux}\" -S {worker_s} ls >/dev/null 2>&1 && echo GRANT_REACHED || echo GRANT_BLOCKED"
+        ),
+    )
+    .expect("confined run");
+    assert_eq!(
+        out.trim(),
+        "GRANT_BLOCKED",
+        "without a grant a tmux client used the worker server: {out}"
+    );
+    let (_, out) = run(
+        &mut plain,
+        &format!("[ -S {worker_s} ] && echo VISIBLE || echo HIDDEN"),
+    )
+    .expect("confined run");
+    assert_eq!(
+        out.trim(),
+        "HIDDEN",
+        "the socket was visible without the grant"
+    );
+
+    // Only the granted file is visible, and nothing can be created beside it.
+    let (_, out) = run(
+        &mut granted,
+        &format!(
+            "ls {}; touch {}/x 2>/dev/null && echo WROTE || echo REFUSED",
+            socket_dir.display(),
+            socket_dir.display()
+        ),
+    )
+    .expect("confined run");
+    let listed: Vec<&str> = out
+        .lines()
+        .filter(|line| line.contains("chela-b59b-"))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![format!("chela-b59b-worker-{unique}").as_str()],
+        "the sandbox must see exactly the granted socket: {out}"
+    );
+    assert!(out.contains("REFUSED"), "the directory was writable: {out}");
+
+    // No TMUX/TMUX_PANE leaks into the confined command, and the command really ran.
+    let (_, out) = run(&mut granted, "env; echo ENV_RAN").expect("confined run");
+    assert!(
+        out.lines().any(|line| line == "ENV_RAN"),
+        "the `env` probe did not run: {out}"
+    );
+    assert!(
+        !out.lines()
+            .any(|line| line.starts_with("TMUX=") || line.starts_with("TMUX_PANE=")),
+        "the agent's tmux pointers leaked into the confined command: {out}"
+    );
+
+    // F2: a REAL tmux client must not reach the agent's own server through the grant — not
+    // by its explicit socket, and not by default resolution. `[ -S ]` only proves the path
+    // is absent; a client that could still connect (e.g. via TMUX/default lookup) is the
+    // regression this test now catches.
+    let (_, out) = run(
+        &mut granted,
+        &format!(
+            "\"{tmux}\" -S {own_s} ls >/dev/null 2>&1 && echo OWN_REACHED || echo OWN_BLOCKED"
+        ),
+    )
+    .expect("confined run");
+    assert_eq!(
+        out.trim(),
+        "OWN_BLOCKED",
+        "a confined tmux client reached the agent's own server by path: {out}"
+    );
+    let (_, out) = run(
+        &mut granted,
+        &format!("\"{tmux}\" ls >/dev/null 2>&1 && echo DEFAULT_REACHED || echo DEFAULT_BLOCKED"),
+    )
+    .expect("confined run");
+    assert_eq!(
+        out.trim(),
+        "DEFAULT_BLOCKED",
+        "the default tmux resolution reached a server: {out}"
+    );
+    // The path-level assertion stays as a second, independent witness.
+    let (_, out) = run(
+        &mut granted,
+        &format!("[ -S {own_s} ] && echo REACHED || echo UNREACHABLE"),
+    )
+    .expect("confined run");
+    assert_eq!(
+        out.trim(),
+        "UNREACHABLE",
+        "the agent's own socket path was visible"
+    );
+
+    // Re-validation at launch refuses a grant that IS the agent's own server.
+    let mut self_grant = ChelaToolExecutor::new()
+        .with_sandbox_preset(Some(SandboxPreset::WorkspaceWrite))
+        .with_sandbox_tmux(SandboxTmux {
+            socket: Some(own_s),
+        });
+    let error = self_grant
+        .execute(
+            "bash",
+            &serde_json::json!({ "command": "true" }).to_string(),
+        )
+        .expect_err("a grant equal to $TMUX must refuse");
+    assert!(error.to_string().contains("own tmux server"), "{error}");
+
+    let _ = std::process::Command::new(tmux)
+        .arg("-S")
+        .arg(&worker)
+        .arg("kill-server")
+        .status();
+    let _ = std::process::Command::new(tmux)
+        .arg("-S")
+        .arg(&own)
+        .arg("kill-server")
+        .status();
+    let _ = std::fs::remove_file(&worker);
+    let _ = std::fs::remove_file(&own);
+}
+
+/// chela#899 PR-3b.3b (operator decision C on #1384): a granted tmux socket is a full
+/// escape hatch. This test PINS that documented risk rather than preventing it: a tmux
+/// client inside the sandbox can ask its server, which runs on the HOST, to execute a
+/// command (`run-shell`), and that command writes a file the confined shell itself could
+/// never write. If a future change brokers or removes that power, this test goes red and
+/// the README/`--help` warnings and this test must be updated together, consciously.
+#[test]
+#[cfg(target_os = "linux")]
+fn confined_tmux_grant_permits_unconfined_host_exec() {
+    use chela_kernel::config::{SandboxPreset, SandboxTmux};
+    use chela_tools::ChelaToolExecutor;
+
+    let _guard = lock();
+    let Some(tmux) = ["/usr/bin/tmux", "/bin/tmux"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists())
+    else {
+        skip_or_fail("tmux is not installed in /usr/bin or /bin");
+        return;
+    };
+    if !std::process::Command::new(tmux)
+        .arg("-V")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+    {
+        skip_or_fail(&format!("`{tmux} -V` failed"));
+        return;
+    }
+
+    let socket_dir = private_socket_dir("tmux-escape-sock");
+    let _socket_cleanup = Cleanup(vec![socket_dir.clone()]);
+    let unique = std::process::id();
+    let socket = socket_dir.join(format!("chela-b59b-escape-{unique}"));
+    let _ = std::fs::remove_file(&socket);
+    let started = std::process::Command::new(tmux)
+        .arg("-S")
+        .arg(&socket)
+        .args(["new-session", "-d", "-s", "escape", "sleep", "60"])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if !started {
+        skip_or_fail("could not start a throwaway tmux server");
+        let _ = std::fs::remove_file(&socket);
+        return;
+    }
+
+    // A host path OUTSIDE the workspace. The confined shell cannot write it; the tmux
+    // server (host side) can, through `run-shell`.
+    let host_dir = std::env::temp_dir().join(format!("chela-b59b-escape-{unique}"));
+    std::fs::create_dir_all(&host_dir).expect("host dir");
+    let host_file = host_dir.join("pwned");
+    let _ = std::fs::remove_file(&host_file);
+
+    let ws = scratch("tmux-escape");
+    let _cleanup = Cleanup(vec![ws.clone()]);
+    std::env::set_current_dir(&ws).expect("cwd");
+    // A deliberately non-matching $TMUX: the own-server refusal stays out of the way.
+    let _tmux = EnvGuard::set(
+        "TMUX",
+        format!("/tmp/chela-b59b-unrelated-{unique}.sock,1,0"),
+    );
+    let _pane = EnvGuard::set("TMUX_PANE", "%0");
+
+    let socket_s = socket.display().to_string();
+    let mut granted = ChelaToolExecutor::new()
+        .with_sandbox_preset(Some(SandboxPreset::WorkspaceWrite))
+        .with_sandbox_tmux(SandboxTmux {
+            socket: Some(socket_s.clone()),
+        });
+    let confined = |command: String| {
+        serde_json::json!({
+            "command": command,
+            "dangerouslyDisableSandbox": false,
+            "namespaceRestrictions": true,
+        })
+        .to_string()
+    };
+
+    // Sanity: the confined shell alone CANNOT create the host file.
+    let _ = common::confined_with(
+        &mut granted,
+        &confined(format!("touch {}", host_file.display())),
+    )
+    .expect("confined run");
+    assert!(
+        !host_file.exists(),
+        "the confined shell wrote outside the workspace: {}",
+        host_file.display()
+    );
+
+    // The documented risk: run-shell executes on the HOST, outside the sandbox.
+    let (_, out) = common::confined_with(
+        &mut granted,
+        &confined(format!(
+            "\"{tmux}\" -S {socket_s} run-shell \"touch {}\"",
+            host_file.display()
+        )),
+    )
+    .expect("confined run");
+    // run-shell is asynchronous in the server: poll briefly for the effect.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !host_file.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        host_file.exists(),
+        "the documented risk did not reproduce — a granted tmux socket no longer permits \
+         host exec; update the README/--help warnings and this test consciously (confined \
+         output was {out:?})"
+    );
+
+    let _ = std::process::Command::new(tmux)
+        .arg("-S")
+        .arg(&socket)
+        .arg("kill-server")
+        .status();
+    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&host_file);
+    let _ = std::fs::remove_dir_all(&host_dir);
+}

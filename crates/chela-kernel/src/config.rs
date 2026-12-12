@@ -221,6 +221,8 @@ struct SandboxFileConfig {
     preset: Option<SandboxPreset>,
     gh: Option<bool>,
     gh_token_file: Option<String>,
+    /// chela#899 3b.3b: one named tmux socket to bind into confined bash.
+    tmux: Option<String>,
 }
 
 /// Operator-only GitHub access settings for filesystem-confined Bash.
@@ -258,10 +260,48 @@ impl SandboxGh {
     }
 }
 
+/// chela#899 3b.3b: the one tmux socket bound into filesystem-confined Bash.
+///
+/// `None` is the default (off). Unlike [`SandboxGh`] there is no off-switch to
+/// conflict with: the flag simply overrides the config value, and the grant is
+/// bound only for a call that is actually confined. The filesystem checks
+/// (absolute, exists, unix socket, not a symlink, not this agent's own server)
+/// live in `chela_tools::sandbox::validate_tmux_socket`, because they need the
+/// host's `stat`/`unix` types and are re-run at launch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxTmux {
+    pub socket: Option<String>,
+}
+
+impl SandboxTmux {
+    pub fn resolve(self, config: &Self) -> Result<Self, &'static str> {
+        Ok(Self {
+            socket: self.socket.or_else(|| config.socket.clone()),
+        })
+    }
+
+    /// The flag wins over config; an empty value is refused rather than silently
+    /// disabling the grant the operator asked for.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.socket.as_deref().is_some_and(str::is_empty) {
+            return Err("sandbox.tmux / --allow-tmux: socket path must not be empty");
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn flags(&self) -> Vec<String> {
+        self.socket
+            .as_ref()
+            .map_or_else(Vec::new, |path| vec!["--allow-tmux".into(), path.clone()])
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChelaConfig {
     sandbox_preset: Option<SandboxPreset>,
     sandbox_gh: SandboxGh,
+    sandbox_tmux: SandboxTmux,
     home: PathBuf,
     model: String,
     loop_config: LoopConfig,
@@ -533,6 +573,7 @@ impl ChelaConfig {
             home: home.into(),
             sandbox_preset: None,
             sandbox_gh: SandboxGh::default(),
+            sandbox_tmux: SandboxTmux::default(),
             model: DEFAULT_MODEL.to_string(),
             loop_config: LoopConfig::default(),
             oauth: None,
@@ -762,6 +803,9 @@ impl ChelaConfig {
             self.sandbox_gh = SandboxGh {
                 enabled: parsed.gh,
                 token_file: parsed.gh_token_file,
+            };
+            self.sandbox_tmux = SandboxTmux {
+                socket: parsed.tmux,
             };
         }
         if let Some(tiers) = object.get("tool_tiers") {
@@ -1002,6 +1046,11 @@ impl ChelaConfig {
     #[must_use]
     pub fn sandbox_gh(&self) -> &SandboxGh {
         &self.sandbox_gh
+    }
+
+    #[must_use]
+    pub fn sandbox_tmux(&self) -> &SandboxTmux {
+        &self.sandbox_tmux
     }
 
     /// chela#290: whether `http_fetch` may reach private/loopback addresses.
@@ -1587,6 +1636,52 @@ mod tests {
                 .contains("conflicts"));
         }
         assert_eq!(token.clone().resolve(&SandboxGh::default()).unwrap(), token);
+    }
+
+    /// chela#899 3b.3b: `sandbox.tmux` parses, the flag wins over it, and unknown keys
+    /// inside `sandbox` are still rejected (`deny_unknown_fields`).
+    #[test]
+    fn sandbox_tmux_parses_and_the_flag_wins() {
+        use super::SandboxTmux;
+        let mut config =
+            ChelaConfig::defaults_in(std::path::PathBuf::from("/nonexistent-chela-home"));
+        config
+            .apply_file(
+                &serde_json::json!({"sandbox": {"tmux": "/tmp/tmux-1000/worker"}}),
+                std::path::Path::new("config.json"),
+            )
+            .expect("sandbox.tmux parses");
+        assert_eq!(
+            config.sandbox_tmux().socket.as_deref(),
+            Some("/tmp/tmux-1000/worker")
+        );
+
+        // The flag wins; with no flag the config value survives.
+        let from_flag = SandboxTmux {
+            socket: Some("/tmp/from-flag".into()),
+        }
+        .resolve(config.sandbox_tmux())
+        .expect("resolve");
+        assert_eq!(from_flag.socket.as_deref(), Some("/tmp/from-flag"));
+        let from_config = SandboxTmux::default()
+            .resolve(config.sandbox_tmux())
+            .expect("resolve");
+        assert_eq!(from_config.socket.as_deref(), Some("/tmp/tmux-1000/worker"));
+
+        // The child passthrough round-trips.
+        assert_eq!(
+            from_config.flags(),
+            vec!["--allow-tmux", "/tmp/tmux-1000/worker"]
+        );
+        assert!(SandboxTmux::default().flags().is_empty());
+
+        // An unknown key inside `sandbox` is still refused.
+        assert!(config
+            .apply_file(
+                &serde_json::json!({"sandbox": {"tmux_socket": "/tmp/x"}}),
+                std::path::Path::new("config.json"),
+            )
+            .is_err());
     }
 
     use super::{

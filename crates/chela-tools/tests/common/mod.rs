@@ -41,10 +41,19 @@ pub fn confined(command: &str, extra: serde_json::Value) -> Option<(SandboxStatu
         .extend(extra.as_object().expect("object").clone());
     let mut executor =
         ChelaToolExecutor::new().with_sandbox_preset(Some(SandboxPreset::WorkspaceWrite));
+    confined_with(&mut executor, &value.to_string())
+}
+
+/// [`confined`] with a caller-built executor (e.g. one carrying a tmux grant), taking the
+/// already-serialized tool input. Same skip/require semantics as [`confined`].
+pub fn confined_with(
+    executor: &mut ChelaToolExecutor,
+    input_json: &str,
+) -> Option<(SandboxStatus, String)> {
     // Approximation: an unrecognized value is treated as requiring too, matching the
-    // runtime parser's fail-closed default; see the doc comment above.
+    // runtime parser's fail-closed default; see the doc comment on `confined`.
     let required = std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_some();
-    let status = match executor.execute("bash", &value.to_string()) {
+    let status = match executor.execute("bash", input_json) {
         Ok(out) => {
             let out: BashCommandOutput = serde_json::from_str(&out).expect("bash output");
             (out.sandbox_status, out.stdout)

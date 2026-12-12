@@ -31,7 +31,7 @@ use chela_context::{
     ContentBlock, ContentWitness, ConversationMessage, MessageRole, RenderedOutput,
     ToolOutputBudgets, ToolResultCache,
 };
-use chela_kernel::config::SandboxGh;
+use chela_kernel::config::{SandboxGh, SandboxTmux};
 use chela_kernel::skill_engine::{self};
 use chela_kernel::{
     apply_task_tool_call, is_task_state_tool, ApiClient, ApiRequest, AssistantEvent,
@@ -741,7 +741,15 @@ pub(crate) fn execute_tool(
     let ctx = || confinement_or_workspace(confinement);
     match name {
         "bash" => from_value::<BashCommandInput>(input)
-            .and_then(|i| run_bash(i, max_chars, None, &SandboxGh::default()))
+            .and_then(|i| {
+                run_bash(
+                    i,
+                    max_chars,
+                    None,
+                    &SandboxGh::default(),
+                    &SandboxTmux::default(),
+                )
+            })
             .map(not_file_scoped),
         "read_file" => {
             from_value::<ReadFileInput>(input).and_then(|i| run_read_file(i, max_chars, &ctx()?))
@@ -842,9 +850,10 @@ fn run_bash(
     max_chars: usize,
     preset: Option<chela_kernel::config::SandboxPreset>,
     gh: &SandboxGh,
+    tmux: &SandboxTmux,
 ) -> Result<RenderedOutput, String> {
     render(
-        &bash::execute_bash_with_gh(input, preset, gh).map_err(io_to_string)?,
+        &bash::execute_bash_with_gh(input, preset, gh, tmux).map_err(io_to_string)?,
         max_chars,
     )
 }
@@ -1662,6 +1671,8 @@ pub struct ChelaToolExecutor {
     allow_private_fetch: bool,
     sandbox_preset: Option<chela_kernel::config::SandboxPreset>,
     sandbox_gh: SandboxGh,
+    /// chela#899 3b.3b: the one tmux socket bound into confined bash/monitor runs.
+    sandbox_tmux: SandboxTmux,
     /// chela#301: the run's confinement roots (workspace + operator-trusted
     /// paths), built once by the binary. `None` defers to the file primitives'
     /// workspace-only default at call time.
@@ -1806,6 +1817,13 @@ impl ChelaToolExecutor {
     #[must_use]
     pub fn with_sandbox_gh(mut self, settings: SandboxGh) -> Self {
         self.sandbox_gh = settings;
+        self
+    }
+
+    /// chela#899 3b.3b: bind one operator-named tmux socket into confined bash/monitor.
+    #[must_use]
+    pub fn with_sandbox_tmux(mut self, settings: SandboxTmux) -> Self {
+        self.sandbox_tmux = settings;
         self
     }
 
@@ -2401,7 +2419,12 @@ impl ToolExecutor for ChelaToolExecutor {
             let redactor = self.redactor.clone();
             let id = self
                 .monitor_supervisor
-                .start_with_preset(&parsed, redactor, self.sandbox_preset)
+                .start_with_preset(
+                    &parsed,
+                    redactor,
+                    self.sandbox_preset,
+                    self.sandbox_tmux.clone(),
+                )
                 .map_err(ToolError::new)?;
             let max_chars = self.budgets.for_tool(tool_name);
             let rendered = truncate_output(
@@ -2599,6 +2622,7 @@ impl ToolExecutor for ChelaToolExecutor {
                         self.budgets.tightened(self.context_pct).for_tool(tool_name),
                         self.sandbox_preset,
                         &self.sandbox_gh,
+                        &self.sandbox_tmux,
                     )
                 })
                 .map(not_file_scoped)
@@ -2714,7 +2738,12 @@ impl ToolExecutor for ChelaToolExecutor {
         }
         let input: BashCommandInput =
             from_value(&serde_json::json!({ "command": command })).map_err(ToolError::new)?;
-        let out = bash::execute_bash_with_gh(input, self.sandbox_preset, &self.sandbox_gh);
+        let out = bash::execute_bash_with_gh(
+            input,
+            self.sandbox_preset,
+            &self.sandbox_gh,
+            &self.sandbox_tmux,
+        );
         // As the model's `bash`: anything may have moved, whatever the outcome,
         // so no cached result may be served as current after this (review r1).
         self.cache.bump_epoch();

@@ -47,7 +47,7 @@ use crate::subagent::{BgEntry, BgKind};
 use serde::Deserialize;
 
 use crate::bash::{prepare_command, preset_sandbox_status, require_operator_confinement};
-use chela_kernel::config::SandboxPreset;
+use chela_kernel::config::{SandboxPreset, SandboxTmux};
 
 /// Ring-buffer ceiling per stream (stdout and stderr each).
 pub const MAX_BUFFER_BYTES: usize = 256 * 1024;
@@ -783,7 +783,7 @@ impl MonitorSupervisor {
         input: &MonitorStartInput,
         redactor: Option<SecretRedactor>,
     ) -> Result<String, String> {
-        self.start_with_preset(input, redactor, None)
+        self.start_with_preset(input, redactor, None, SandboxTmux::default())
     }
 
     pub(crate) fn start_with_preset(
@@ -791,12 +791,14 @@ impl MonitorSupervisor {
         input: &MonitorStartInput,
         redactor: Option<SecretRedactor>,
         preset: Option<SandboxPreset>,
+        tmux: SandboxTmux,
     ) -> Result<String, String> {
         self.start_with_preset_if(
             chela_policy::process_registry::process_tree_supervision_supported(),
             input,
             redactor,
             preset,
+            tmux,
         )
     }
 
@@ -809,6 +811,7 @@ impl MonitorSupervisor {
         input: &MonitorStartInput,
         redactor: Option<SecretRedactor>,
         preset: Option<SandboxPreset>,
+        tmux: SandboxTmux,
     ) -> Result<String, String> {
         if !supported {
             return Err(
@@ -846,9 +849,31 @@ impl MonitorSupervisor {
         let status = preset_sandbox_status(&cwd, preset);
         require_operator_confinement(preset, &status).map_err(|e| e.to_string())?;
         crate::bash::protect_gh_store(&cwd, &status).map_err(|e| e.to_string())?;
+        // chela#899 3b.3b: the monitor's confined child gets the same one-socket grant as
+        // `bash`, re-validated here (the process may have moved into the target server).
+        let tmux_socket = if status.filesystem_active {
+            tmux.validate().map_err(str::to_string)?;
+            match &tmux.socket {
+                Some(path) => Some(crate::sandbox::validate_tmux_socket(
+                    path,
+                    std::env::var("TMUX").ok().as_deref(),
+                    &cwd,
+                )?),
+                None => None,
+            }
+        } else {
+            None
+        };
         let mut launch_notes = Vec::new();
-        let mut command: Command =
-            prepare_command(&input.command, &cwd, &status, true, None, &mut launch_notes);
+        let mut command: Command = prepare_command(
+            &input.command,
+            &cwd,
+            &status,
+            true,
+            None,
+            &mut launch_notes,
+            tmux_socket.as_deref(),
+        );
         // A refused launcher runs `/bin/false`: say why in the tool result, never start it.
         if let Some(refusal) = crate::sandbox::launcher_refusal(&launch_notes) {
             return Err(format!("monitor_start refused: {refusal}"));
@@ -1854,13 +1879,25 @@ mod tests {
     fn start_refuses_before_spawn_when_unsupported() {
         let mut sup = MonitorSupervisor::new();
         let before = MONITOR_SPAWNS.with(std::cell::Cell::get);
-        let refused = sup.start_with_preset_if(false, &start_input("true", 5), None, None);
+        let refused = sup.start_with_preset_if(
+            false,
+            &start_input("true", 5),
+            None,
+            None,
+            SandboxTmux::default(),
+        );
         assert!(refused.is_err_and(|e| e.contains("unsupported")));
         assert_eq!(MONITOR_SPAWNS.with(std::cell::Cell::get), before);
         #[cfg(unix)]
         {
             let id = sup
-                .start_with_preset_if(true, &start_input("true", 5), None, None)
+                .start_with_preset_if(
+                    true,
+                    &start_input("true", 5),
+                    None,
+                    None,
+                    SandboxTmux::default(),
+                )
                 .expect("positive control: the supported path starts");
             assert_eq!(MONITOR_SPAWNS.with(std::cell::Cell::get), before + 1);
             // The refusal took no slot or id: the first real start is id 1.

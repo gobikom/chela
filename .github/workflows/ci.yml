@@ -136,6 +136,21 @@ jobs:
           pip install --quiet --require-hashes --only-binary :all: --no-deps \
             -r ci/gate-requirements.txt
           python3 -c 'import yaml'
+      # chela#899 3b.3b: the confined tmux integration test needs `tmux` in /usr/bin or /bin,
+      # which is the only place the test looks. Under CHELA_REQUIRE_CONFINEMENT that test
+      # FAILS (does not skip) when tmux is missing, so install it here.
+      # The check is on those two paths, NOT `command -v tmux`: a tmux that exists only in
+      # /usr/local/bin would pass a `command -v` check and then fail the test. On the
+      # self-hosted goko runner this step needs passwordless sudo whenever tmux is absent;
+      # the apt branch also no-ops where apt-get is missing (macOS local runs), so
+      # tools/local-gates.sh stays runnable off Linux.
+      - name: install tmux for the confined-tmux test
+        run: |
+          if [ -x /usr/bin/tmux ] || [ -x /bin/tmux ]; then exit 0; fi
+          if command -v apt-get >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends tmux
+          fi
       # First, and deliberately: this gate protects the workflow file that runs every
       # other gate. If `${{ }}` gets back into a `run:` block, nothing below is trustworthy.
       - name: workflow injection gate

@@ -38,7 +38,7 @@ fn status(mode: FilesystemIsolationMode, mounts: &[&str]) -> SandboxStatus {
 /// replaced by placeholders so the fixture does not depend on which trusted dir holds them.
 fn render(mode: FilesystemIsolationMode, mounts: &[&str]) -> String {
     let launcher =
-        build_linux_sandbox_command("echo golden", Path::new(CWD), &status(mode, mounts))
+        build_linux_sandbox_command("echo golden", Path::new(CWD), &status(mode, mounts), None)
             .expect("launcher built");
     assert_eq!(launcher.refusal, None, "launcher must not be refused");
     let program = launcher.program.clone();
