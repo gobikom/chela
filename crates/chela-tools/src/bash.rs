@@ -274,16 +274,31 @@ pub(crate) fn milestone(
         rest = tail.trim_start();
     }
     // R3: resolved (symlinks followed) the target is still under the root.
+    // #1360: the nearest `.git` above it must be this workspace's own, so a nested
+    // repo or submodule does not tick.
     if moved {
         let root = cwd?.canonicalize().ok()?;
-        if !target?.canonicalize().ok()?.starts_with(&root) {
+        let resolved = target?.canonicalize().ok()?;
+        if !resolved.starts_with(&root) {
+            return None;
+        }
+        let mut dir = Some(resolved.as_path());
+        let git = loop {
+            let at = dir?;
+            let candidate = at.join(".git");
+            if candidate.exists() {
+                break candidate;
+            }
+            dir = at.parent();
+        };
+        if git.canonicalize().ok()? != root.join(".git").canonicalize().ok()? {
             return None;
         }
     }
     let rest = rest.strip_suffix(" 2>&1").unwrap_or(rest);
     let bad = [
         "|", ";", "&", "\n", "\r", "`", "$", ">", "<", "\"", "'", "\\", "(", ")", "{", "}", "*",
-        "?", "!", "#",
+        "?", "!", "#", "[", "]",
     ];
     if bad.iter().any(|b| rest.contains(b)) {
         return None;
@@ -305,12 +320,39 @@ pub(crate) fn milestone(
     let stdout: Vec<String> = out.stdout.lines().map(evidence_line).collect();
     let stderr: Vec<String> = out.stderr.lines().map(evidence_line).collect();
     let both = || stdout.iter().chain(stderr.iter()).map(String::as_str);
+    // #1360: exactly `https://github.com/<owner>/<repo>/pull/<N>`, nothing else on the line.
     let pr_url = |l: &String| {
-        l.strip_prefix("https://github.com/").is_some_and(|p| {
-            let parts: Vec<&str> = p.split('/').collect();
-            matches!(parts[..], [o, r, "pull", n] if !o.is_empty() && !r.is_empty()
-                && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        })
+        let Some(rest) = l.strip_prefix("https://github.com/") else {
+            return false;
+        };
+        let mut parts = rest.split('/');
+        let (Some(owner), Some(repo), Some("pull"), Some(n), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return false;
+        };
+        let owner_ok = {
+            let bytes = owner.as_bytes();
+            !bytes.is_empty()
+                && bytes
+                    .iter()
+                    .all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+                && !owner.starts_with('-')
+                && !owner.ends_with('-')
+        };
+        let repo_ok = !repo.is_empty()
+            && repo
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c));
+        let number_ok = {
+            let bytes = n.as_bytes();
+            !bytes.is_empty() && bytes.iter().all(|c| c.is_ascii_digit()) && bytes[0] != b'0'
+        };
+        owner_ok && repo_ok && number_ok
     };
     const INFO: &[&str] = &["--help", "-h", "--version", "-V"];
     // R2: another repo's checks, another tree's tests or lint. R3: `--print` is a query.
@@ -333,6 +375,8 @@ pub(crate) fn milestone(
         // R6 I1: gh exits 0 for cancelled (printed `fail`) and skipped checks, so exit 0
         // is not "all passed": tick only on gh's own table, every row passed or skipped
         // and at least one passed.
+        // #1360: only this branch (no argument) or a bare PR number. A URL or
+        // `owner/repo#N` names another repository.
         ["gh", "pr", "checks", ..]
             if !has(INFO)
                 && !has(&[
@@ -344,7 +388,17 @@ pub(crate) fn milestone(
                     "--template",
                     "-t",
                     "--required",
-                ]) =>
+                ])
+                && match words.as_slice() {
+                    ["gh", "pr", "checks"] => true,
+                    ["gh", "pr", "checks", n] => {
+                        let bytes = n.as_bytes();
+                        !bytes.is_empty()
+                            && bytes.iter().all(|c| c.is_ascii_digit())
+                            && bytes[0] != b'0'
+                    }
+                    _ => false,
+                } =>
         {
             checks_passed(&out.stdout).then_some(Milestone::Ci)
         }

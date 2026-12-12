@@ -769,7 +769,8 @@ chela-kernel = 13302
 # 19626 -> 19645 (BUX-4 PR 1359 review r7 I1 and S1, loc_bump): exact +19, gh pr checks with the required flag never ticks the CI milestone (gh drops non-required checks before printing), and a checks row must have gh row shape (4 or 5 fields, elapsed digits and hms only, link empty or https) so a tab inside a check name cannot pose as the state field. Measured 19626 at 06982563, 19645 at this head via scripts/loc-gate.sh. No cap lowered.
 # 19645 -> 19684 (B68 chela#1338, loc_bump): exact +39, a raise keeps a non-limit close (failed write, unreadable row, late attach) and reports kept_closed, while a reached limit still reopens. Measured 19645 at origin/main 107b62e9, 19684 at this head via scripts/loc-gate.sh. No cap lowered.
 # 19684 -> 19707 (B68 chela#1338 fix r1, loc_bump): exact +23, a stored limit close is recognised by the exact cap_reason spelling and a spent counter at least that number, so a later cap or a clamp does not hide it. Measured 19684 at f38eadb3, 19707 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 19707
+# 19707 -> 19761 (B69 chela#1360 merging origin/main 82100cb5, loc_bump): exact +54, the milestone parser rejects an unquoted bracket glob, a PR URL that is not exactly owner/repo/pull/N, a checks argument that names another repository, and a cd into a nested git repo; additive with the B68 budget raise above. Measured 19761 on the merged tree via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 19761
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2174,9 +2175,12 @@ chela = 18232
 # 82693 -> 82732 (B49 chela#1288 leftovers, loc_bump): exact +39, the two bumped rows (chela-context +36, chela-hooks +2) plus chela-rpc +1 and chela-policy +1 under their own caps, minus chela-kernel -1 (PostCompact push reflow). Measured 82693 at origin/main ead12880, 82732 at this head via scripts/loc-gate.sh. No cap lowered.
 # 84005 -> 84170 (B54 chela#1192 #1309 #1296 #1120, loc_bump): exact +165, the sum of the bumped rows (chela-kernel +19, chela-providers +80, chela-tools +3, chela-transport +7, chela +56). Measured 84005 at origin/main 4ba68403 (after B53 and release 1.53.0), 84170 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
+# 90152 + 54 -> 90206 (B69 chela#1360 merging origin/main 5e054293, loc_bump): exact plus 54 on the B70 total, measured on the merged tree via scripts/loc-gate.sh.
+max = 90206
+# 90053 + 54 -> 90107 (B69 chela#1360 merging origin/main f3cff5cf, loc_bump): exact plus 54 on the B58 total, measured on the merged tree via scripts/loc-gate.sh.
 # B70 sync with main: recomputed exactly from the merged tree, 90152.
-max = 90152
 # 89065 -> 89089 (B70 fix round 1 chela#1346, loc_bump): exact +24, the bumped row chela +30 plus chela-kernel -6 under its own cap. Measured 89065 at 9c6af8a2, 89089 at this head via scripts/loc-gate.sh. No cap lowered.
+# 89055 + 54 -> 89109 (B69 chela#1360 merging origin/main 82100cb5, loc_bump): exact plus 54, the bumped chela-tools row only. Measured 89109 on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 89961 to 89988 (B58 fix round 6, loc_bump): exact +27, chela-context +15, chela-kernel +5 and chela +5; measured 89988 at this head via scripts/loc-gate.sh. No cap lowered.
 # 89032 to 89055 (B68 chela#1338 fix r1, loc_bump): exact plus 23, the bumped row chela-tools plus 23. Measured 89032 at f38eadb3, 89055 at this head via scripts/loc-gate.sh. No cap lowered.
 # 88957 to 88990 (B65 review r1 I1 I2 S3a S3b S3c S6, loc_bump): exact +33, the bumped rows chela-context +2 and chela +31. Measured 88957 at 7e05d276, 88990 at this head via scripts/loc-gate.sh. No cap lowered.

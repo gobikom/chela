@@ -11339,6 +11339,9 @@ mod bux4_milestone_tests {
             std::fs::create_dir_all(root.join(d)).expect("dir");
         }
         std::fs::create_dir_all(&ext).expect("ext");
+        // #1360: the root is its own git repo; `nested` is a repo inside it.
+        std::fs::create_dir_all(root.join(".git")).expect("root git");
+        std::fs::create_dir_all(root.join("nested/.git")).expect("nested git");
         #[cfg(unix)]
         for (link, to) in [("inlink", root.join("x")), ("outside", ext)] {
             let _ = std::os::unix::fs::symlink(to, root.join(link));
@@ -11865,6 +11868,105 @@ mod bux4_milestone_tests {
             ),
             ("cargo build", clean, OK, "", false, None),
             ("ls", clean, OK, "", false, None),
+            // #1360: an unquoted shell bracket glob is not a real test filter.
+            ("cargo test -- it_passe[s]", clean, OK, "", false, None),
+            ("cargo test -- [filter]", clean, OK, "", false, None),
+            (
+                "cargo test -- it_passes",
+                clean,
+                OK,
+                "",
+                false,
+                Some(Milestone::Tests),
+            ),
+            // #1360: the create URL is exactly https://github.com/<owner>/<repo>/pull/<N>.
+            (
+                "gh pr create",
+                clean,
+                "https://github.com/o-b/r.name/pull/12\n",
+                "",
+                false,
+                Some(Milestone::Pr),
+            ),
+            (
+                "gh pr create",
+                clean,
+                "https://github.com/o o/r/pull/7\n",
+                "",
+                false,
+                None,
+            ),
+            (
+                "gh pr create",
+                clean,
+                "https://github.com/o/r?x/pull/7\n",
+                "",
+                false,
+                None,
+            ),
+            (
+                "gh pr create",
+                clean,
+                "https://github.com/o/r/pull/0\n",
+                "",
+                false,
+                None,
+            ),
+            (
+                "gh pr create",
+                clean,
+                "https://github.com/o/r/pull/01\n",
+                "",
+                false,
+                None,
+            ),
+            (
+                "gh pr create",
+                clean,
+                "https://github.com/o/r/pull/7/files\n",
+                "",
+                false,
+                None,
+            ),
+            (
+                "gh pr create",
+                clean,
+                "https://github.com/o/r/pull/7?x\n",
+                "",
+                false,
+                None,
+            ),
+            (
+                "gh pr create",
+                clean,
+                "https://github.com/-o/r/pull/7\n",
+                "",
+                false,
+                None,
+            ),
+            (
+                "gh pr create",
+                clean,
+                "https://github.com/o-/r/pull/7\n",
+                "",
+                false,
+                None,
+            ),
+            // #1360: checks tick only for this branch, or a bare PR number.
+            ("gh pr checks", clean, CHECKS, "", false, Some(Milestone::Ci)),
+            (
+                "gh pr checks https://github.com/o/r/pull/7",
+                clean,
+                CHECKS,
+                "",
+                false,
+                None,
+            ),
+            ("gh pr checks o/other#7", clean, CHECKS, "", false, None),
+            ("gh pr checks o/other/7", clean, CHECKS, "", false, None),
+            // #1360: a cd into a nested git repo is not this workspace's checks or tests.
+            ("cd nested && cargo test", clean, OK, "", false, None),
+            ("cd nested && gh pr checks 7", clean, CHECKS, "", false, None),
         ];
         let root = milestone_root();
         for (cmd, status, stdout, stderr, interrupted, want) in rows {
