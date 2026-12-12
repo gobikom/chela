@@ -5906,22 +5906,13 @@ fn build_runtime_with_emitter(
         runtime.set_completed_task_count(resumed_completed_count);
     }
     // chela#999 PR-3: bind the budget to the store actually used, before any charge.
-    if let Some(budget) = budget.as_deref().filter(|_| options.proactive) {
-        let ledger = session_store
-            .as_ref()
-            .map(|s| s.proactive_ledger().map_err(|e| e.to_string()));
-        match attach_proactive_ledger(
-            budget,
-            ledger,
-            options.persist,
-            options.proactive_raise_limits,
-        ) {
-            Some(restore) => log_proactive_restore(&restore, Some(budget), &emitter),
-            None => {
-                elog!("[proactive] budget is not persisted (persistence is off)")
-            }
-        }
-    }
+    bind_proactive_budget(
+        budget.as_deref().filter(|_| options.proactive),
+        session_store.as_ref(),
+        options.persist,
+        options.proactive_raise_limits,
+        &emitter,
+    );
     if let Some(u) = &unattended {
         u.attach(session_store.as_ref());
     }
@@ -5981,6 +5972,22 @@ fn build_runtime_with_emitter(
         budget,
         unattended,
     })
+}
+
+/// chela#1079: the start-up call site of the ledger attach, so tests run the real wiring.
+fn bind_proactive_budget(
+    budget: Option<&chela_tools::budget::ProactiveBudget>,
+    store: Option<&chela_context::store::SessionStore>,
+    persist: bool,
+    raise: bool,
+    emitter: &chela_transport::StreamEmitter,
+) {
+    let Some(budget) = budget else { return };
+    let ledger = store.map(|s| s.proactive_ledger().map_err(|e| e.to_string()));
+    match attach_proactive_ledger(budget, ledger, persist, raise) {
+        Some(restore) => log_proactive_restore(&restore, Some(budget), emitter),
+        None => elog!("[proactive] budget is not persisted (persistence is off)"),
+    }
 }
 
 /// chela#999 PR-3 (LEDGER-OR-CLOSED): bind the budget to the store actually used. With
@@ -7674,7 +7681,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         line.clear();
         // chela#999 PR-2: a cost report that passed a cap closes the budget; say so once.
         if let Some(p) = proactive.as_ref() {
-            if let Some(note) = proactive::budget_closed_event(p.budget.as_deref(), &p.hub) {
+            for note in proactive::budget_closed_event(p.budget.as_deref(), &p.hub) {
                 emitter.emit_lossy(&note);
             }
         }
@@ -20102,6 +20109,74 @@ truncated-stream gap"
         assert!(b.exhausted().is_some());
     }
 
+    /// chela#1079 gap (c): the start-up wiring itself (`bind_proactive_budget`, the one
+    /// non-test caller of `attach_proactive_ledger`): it writes the row, restores and raises
+    /// through the store it is given, closes with no store, and leaves a non-proactive row alone.
+    #[test]
+    fn proactive_budget_startup_wiring_attaches_through_the_store() {
+        let events = |f: &dyn Fn(&chela_transport::StreamEmitter)| {
+            let recorder = std::sync::Arc::new(EventRecorder::new());
+            f(&chela_transport::StreamEmitter::new(
+                Box::new(WriteInto(recorder.clone())),
+                "test",
+            ));
+            recorder
+                .events()
+                .map(|e| e["type"].as_str().expect("type").to_string())
+                .collect::<Vec<_>>()
+        };
+        let one_wake = || {
+            chela_tools::budget::ProactiveBudget::new(chela_tools::budget::Limits {
+                max_wakes: 1,
+                ..chela_tools::budget::Limits::default()
+            })
+        };
+        // Not proactive: nothing attached, nothing written.
+        let (_p, store) = pr3_store("wiring-off");
+        assert!(
+            events(&|e| super::bind_proactive_budget(None, Some(&store), true, false, e))
+                .is_empty()
+        );
+        assert_eq!(pr3_row(&store), None);
+        // Proactive with a store: the row is written before any charge, and a charge reaches it.
+        let first = one_wake();
+        assert!(events(&|e| super::bind_proactive_budget(
+            Some(&first),
+            Some(&store),
+            true,
+            false,
+            e
+        ))
+        .is_empty());
+        assert_eq!(pr3_row(&store).expect("row").wakes, 0);
+        first.charge(chela_tools::budget::Kind::Wake).expect("wake");
+        assert!(first.charge(chela_tools::budget::Kind::Wake).is_err());
+        // A resume restores the close; a raise through the same wiring lifts it.
+        let resumed = one_wake();
+        events(&|e| super::bind_proactive_budget(Some(&resumed), Some(&store), true, false, e));
+        assert_eq!(resumed.exhausted().as_deref(), Some("max_wakes 1 reached"));
+        let raised = pr3_budget();
+        let seen =
+            events(&|e| super::bind_proactive_budget(Some(&raised), Some(&store), true, true, e));
+        assert_eq!(seen, ["budget_raised"]);
+        raised
+            .charge(chela_tools::budget::Kind::Wake)
+            .expect("raised");
+        assert_eq!(pr3_row(&store).expect("row").wakes, 2);
+        // Persistence on and no store: closed, reported once.
+        let lone = pr3_budget();
+        let seen = events(&|e| super::bind_proactive_budget(Some(&lone), None, true, false, e));
+        assert_eq!(seen, ["budget_exhausted"]);
+        assert!(lone.charge(chela_tools::budget::Kind::Wake).is_err());
+        // Persistence off and no store: memory only.
+        let free = pr3_budget();
+        assert!(
+            events(&|e| super::bind_proactive_budget(Some(&free), None, false, false, e))
+                .is_empty()
+        );
+        assert!(free.charge(chela_tools::budget::Kind::Wake).is_ok());
+    }
+
     /// T-R1b (B-b): persistence off and no store stays memory-only.
     #[test]
     fn proactive_budget_persist_off_without_store_is_memory_only() {
@@ -20234,8 +20309,8 @@ truncated-stream gap"
         pr3_deny_writes(&path, false);
         b.add_cost(Some(0.1), Some(5));
         assert!(b.status().contains("spend not saved"), "{}", b.status());
-        assert!(b.note_unsaved().is_some());
-        assert!(b.note_unsaved().is_none());
+        assert_eq!(b.note_unsaved().len(), 1);
+        assert!(b.note_unsaved().is_empty());
         assert_eq!(b.spent().tokens, 5);
     }
 
@@ -20267,7 +20342,7 @@ truncated-stream gap"
         b.attach_ledger(store.proactive_ledger().expect("l"), false);
         pr3_deny_writes(&path, false);
         b.close("stop");
-        assert!(b.note_unsaved().is_some());
+        assert_eq!(b.note_unsaved().len(), 1);
         assert!(b.status().contains("spend not saved"), "{}", b.status());
     }
 

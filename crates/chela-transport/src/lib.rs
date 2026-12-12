@@ -624,6 +624,13 @@ pub enum Event {
         from: BudgetLimits,
         to: BudgetLimits,
     },
+    /// chela#1338: a budget ledger write failed; once per unsaved condition. `pending`: the
+    /// stored spend may still be behind (a resume may undercount); false when a later write
+    /// caught it up. `reason` is scrubbed and one line.
+    BudgetUnsaved {
+        reason: String,
+        pending: bool,
+    },
     /// Emitted after turn completion, before runtime.reset() in interactive mode (chela#280).
     TaskEnd {
         task_number: u32,
@@ -793,6 +800,7 @@ impl Event {
             Self::BudgetCharge { .. } => "budget_charge",
             Self::BudgetExhausted { .. } => "budget_exhausted",
             Self::BudgetRaised { .. } => "budget_raised",
+            Self::BudgetUnsaved { .. } => "budget_unsaved",
             Self::TaskEnd { .. } => "task_end",
             Self::PhaseChange { .. } => "phase_change",
             Self::ApprovalRequest { .. } => "approval_request",
@@ -3741,6 +3749,20 @@ mod tests {
             r#"{"type":"budget_raised","from":{"max_wakes":2,"max_spawns":20,"max_forks":20},"to":{"max_wakes":9,"max_spawns":20,"max_forks":20,"max_usd":1.5}}"#
         );
         assert_eq!(raised.type_name(), "budget_raised");
+    }
+
+    /// chela#1338 item 3: the unsaved-spend note is a stream-json event too.
+    #[test]
+    fn budget_unsaved_serializes_its_reason() {
+        let unsaved = Event::BudgetUnsaved {
+            reason: "proactive state write failed: disk I/O error".to_string(),
+            pending: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&unsaved).expect("json"),
+            r#"{"type":"budget_unsaved","reason":"proactive state write failed: disk I/O error","pending":true}"#
+        );
+        assert_eq!(unsaved.type_name(), "budget_unsaved");
     }
 
     #[test]

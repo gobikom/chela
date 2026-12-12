@@ -467,32 +467,70 @@ pass through literally. With no file, existing literal model names remain unchan
 Copy a validated export to another host using `soul-orchestra models export > models.yaml`
 or `scp`; the YAML contains no secrets, but each `key_ref` must exist on that host.
 
-## Bash tool confinement (Linux)
+## Bash tool confinement (Linux, macOS; Windows below)
 
 A `bash` tool call that asks for filesystem confinement probes the host with a
 real capability probe (single-flight; only a `Supported` result is cached for the
 process — anything else is re-checked at most every 30 s). When confinement is
-unavailable the call still runs unconfined, and every such call's tool result carries a
+unavailable and no operator preset (`--sandbox read-only` / `workspace-write`) asked for
+it, the call still runs unconfined, and every such call's tool result carries a
 model-visible note naming the reason (`chela: this command ran WITHOUT filesystem
-confinement: …`) while stderr warns once per reason:
-`chela: WARNING tool call running WITHOUT filesystem confinement: …`. Set
-`CHELA_REQUIRE_CONFINEMENT` to refuse such calls instead — a permission-denied
-error naming the reason, with nothing spawned. Parsed strict (chela#917): unset, or
-`0` / `false` / `no` / `off` (any case, surrounding whitespace ignored) proceeds
+confinement: …`) while stderr warns, skipping a warning whose reason is the same as the
+previous one: `chela: WARNING tool call running WITHOUT filesystem confinement: …`. Set
+`CHELA_REQUIRE_CONFINEMENT` to refuse such calls instead — a permission-denied error
+naming the reason, before the requested command is spawned. Parsed strict (chela#917):
+unset, or `0` / `false` / `no` / `off` (any case, surrounding whitespace ignored) proceeds
 unconfined; `1` / `true` / `yes` / `on` refuses; any other value — a typo included —
 also refuses (fail closed), naming the unrecognized value and the accepted spellings.
+Under an operator preset, unavailable confinement always refuses the call the same way
+(Linux and macOS alike); it never falls back to unconfined.
 
-**macOS** (chela#1008): there is no confinement launcher off Linux, so no `bash` call can
-be confined. By default an allowed command runs unconfined, and stderr warns once per
-process (``chela: WARNING tool call running WITHOUT filesystem confinement: filesystem
-confinement unavailable (requires Linux with `unshare`)``). A `bash` call is refused
-instead, with nothing spawned, in two cases: under an operator preset that asks for
-confinement (`--sandbox read-only`, `--sandbox workspace-write`) — on every call, as on a
-Linux host that cannot confine — or with `CHELA_REQUIRE_CONFINEMENT` set to a refusing
-value such as `1` (parsed as above). A subagent watches its parent (kqueue `NOTE_EXIT`) and exits with its process
-groups when the parent dies by any means, as `PR_SET_PDEATHSIG` does on Linux.
-`chela --interactive --approval-channel` is refused on macOS, because the kernel hardening
-it needs (Yama `ptrace_scope`, `PR_SET_DUMPABLE`) is Linux-only.
+**macOS** (chela#1178, #1228): an operator preset confines `bash` with Seatbelt, through
+the root-owned `/usr/bin/sandbox-exec` (a binary that fails that trust check refuses the
+call; there is no fallback). Both profiles deny by default and add no network rule, so a
+confined command has no network access. It may read the workspace, the system directories
+(`/usr`, `/bin`, `/sbin`, `/System`, `/Library` and `/private/etc`, minus `/usr/local/var`,
+`/usr/local/etc` and `/Library` `Application Support`, `Preferences` and `Keychains`) and
+`/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, and the root directory `/` itself
+(it can be listed; what is under it follows the rules above); nothing else, the home
+directory outside the workspace included (file metadata such as `stat` stays readable
+everywhere, subject to ordinary file permissions). The workspace grant comes last, so a workspace inside one of the excluded
+directories is still readable. `--sandbox workspace-write` may also write the workspace;
+`--sandbox read-only` may write only `/dev/null`. The workspace is resolved first and must
+not be `/`. The backend is used only after a probe shows on this host that both profiles
+confine (a read and a write outside the workspace are denied, the workspace reads and,
+for `workspace-write`, writes); the verdict is cached like the Linux one. The probe itself
+runs `sandbox-exec` with `/bin/sh` (and the `/bin` tools its script calls) on a scratch
+directory. When the probe fails, a call under either preset is refused before the
+requested command is spawned, naming the reason (the probe's own processes may already
+have run). With no preset (or `--sandbox
+danger-full-access`) a call runs unconfined: stderr warns as above (`chela: WARNING tool
+call running WITHOUT filesystem confinement: filesystem confinement not requested for this
+call`), and `CHELA_REQUIRE_CONFINEMENT` set to a refusing value such as `1` refuses it
+instead (parsed as above). A subagent watches its
+parent (kqueue `NOTE_EXIT`) and exits with its process groups when the parent dies by any
+means, as `PR_SET_PDEATHSIG` does on Linux. `chela --interactive --approval-channel` is
+refused on macOS, because the kernel hardening it needs (Yama `ptrace_scope`,
+`PR_SET_DUMPABLE`) is Linux-only.
+
+**Windows** (chela#1178): nothing confines `bash`. A call under `--sandbox read-only` or
+`--sandbox workspace-write` is refused before the requested command is spawned (fail
+closed). Any other call is not confined: if it starts, it runs unconfined, stderr warning as
+above (``filesystem confinement unavailable (requires Linux with `unshare`)``), and
+`CHELA_REQUIRE_CONFINEMENT` refuses it instead. Each `bash` command is created suspended;
+chela then creates a kill-on-close job object, assigns the command to it, and resumes the
+command's one thread only after that assignment succeeded. If any of those steps fails, the
+call fails and chela does not resume the command. Termination is best effort: chela calls
+`TerminateProcess` on it (if the command cannot even be opened, nothing is terminated),
+closes the job if one was created, and then gives the command a short grace period to be
+collected. When the termination failed or was not attempted, or the command was not
+collected in time, the error says the refused command may still exist. On a timeout or
+cancel chela calls `TerminateJobObject`; if that fails, it falls back to closing the job
+handle, relying on kill-on-close to end the members. That fallback counts as done once the
+job is removed from chela's registry, even if closing the handle itself fails (that error
+is only logged to chela's stderr), so the result says the process tree could not be
+terminated and descendants may still exist only when `TerminateJobObject` failed and no job
+was registered for the command (#1235). The job handle is also closed when the call ends.
 
 ## Intent nudge (`CHELA_INTENT_NUDGE`)
 

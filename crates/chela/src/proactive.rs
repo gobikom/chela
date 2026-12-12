@@ -18,7 +18,7 @@ use chela_context::SessionStore;
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::wake::{self, GoalState, Stop, WakeEvent, WakeHub, WakeSource, MIN_WAKE_GAP};
 use chela_kernel::ConversationRuntime;
-use chela_tools::budget::{Kind, ProactiveBudget};
+use chela_tools::budget::{Kind, ProactiveBudget, UnsavedNote};
 use chela_tools::subagent::Background;
 use chela_transport::Event;
 
@@ -855,14 +855,13 @@ where
 /// broken pipe loses this stream line but marks delivery failed (the process then exits
 /// Internal); the elog line below and the `proactive_state` row are the durable record.
 pub(crate) fn on_budget_exhausted(reason: &str, hub: Option<&WakeHub>) -> Event {
+    let reason = chela_transport::scrub::scrub_one_line(reason);
     elog!("[proactive] budget exhausted ({reason}): no new wakes or agents this session");
     if let Some(hub) = hub {
         hub.disarm();
         hub.clear();
     }
-    Event::BudgetExhausted {
-        reason: reason.to_string(),
-    }
+    Event::BudgetExhausted { reason }
 }
 
 /// chela#999 PR-2: charge one wake before its turn. `.0` is true when the turn may run;
@@ -897,19 +896,40 @@ pub(crate) fn charge_wake(
     }
 }
 
-/// The turn-end check: the event when the budget closed since the last look (a cap
-/// passed by a cost report), once.
-pub(crate) fn budget_closed_event(
-    budget: Option<&ProactiveBudget>,
-    hub: &WakeHub,
-) -> Option<Event> {
-    let budget = budget?;
-    if let Some(reason) = budget.note_unsaved() {
-        elog!("[proactive] {reason}: spend not saved, a resume may undercount");
+/// One unsaved condition as its stderr line and `budget_unsaved` event, both scrubbed. Only a
+/// row still behind says a resume may undercount (chela#1386 F3, S1, S2).
+fn unsaved_note(note: &UnsavedNote) -> (String, Event) {
+    let reason = chela_transport::scrub::scrub_one_line(&note.reason);
+    let tail = if note.pending {
+        "spend not saved, a resume may undercount"
+    } else {
+        "spend written again since"
+    };
+    let line = format!("[proactive] {reason}: {tail}");
+    let pending = note.pending;
+    (line, Event::BudgetUnsaved { reason, pending })
+}
+
+/// The turn-end check: first a retry of a write that failed (chela#1338), then a
+/// `budget_unsaved` event once per unsaved condition, and the event when the budget closed
+/// since the last look (a cap passed by a cost report), once.
+pub(crate) fn budget_closed_event(budget: Option<&ProactiveBudget>, hub: &WakeHub) -> Vec<Event> {
+    let Some(budget) = budget else {
+        return Vec::new();
+    };
+    budget.retry_unsaved();
+    let mut events = Vec::new();
+    for note in budget.note_unsaved() {
+        let (line, event) = unsaved_note(&note);
+        elog!("{line}");
+        events.push(event);
     }
-    budget
-        .note_exhausted()
-        .map(|reason| on_budget_exhausted(&reason, Some(hub)))
+    events.extend(
+        budget
+            .note_exhausted()
+            .map(|reason| on_budget_exhausted(&reason, Some(hub))),
+    );
+    events
 }
 
 /// A STOP file held a wake: `hard` also cancels the session token, which
@@ -1099,7 +1119,7 @@ mod tests {
         assert!(hub.status(Instant::now()).starts_with("[proactive] off"));
         let (go, ev) = charge_wake(Some(&budget), &hub);
         assert!(!go && ev.is_none(), "the exhaustion is reported once");
-        assert!(budget_closed_event(Some(&budget), &hub).is_none());
+        assert!(budget_closed_event(Some(&budget), &hub).is_empty());
         assert!(charge_wake(None, &hub).0);
     }
 
@@ -1142,13 +1162,299 @@ mod tests {
             max_usd: Some(0.1),
             ..Default::default()
         });
-        assert!(budget_closed_event(Some(&budget), &hub).is_none());
+        assert!(budget_closed_event(Some(&budget), &hub).is_empty());
         budget.add_cost(Some(0.5), Some(10));
         assert!(matches!(
-            budget_closed_event(Some(&budget), &hub),
-            Some(Event::BudgetExhausted { .. })
+            budget_closed_event(Some(&budget), &hub).as_slice(),
+            [Event::BudgetExhausted { .. }]
         ));
-        assert!(budget_closed_event(Some(&budget), &hub).is_none());
+        assert!(budget_closed_event(Some(&budget), &hub).is_empty());
+    }
+
+    /// A budget on a real session store, and that store's path.
+    fn stored_budget(dir: &Path) -> (PathBuf, chela_context::SessionStore, ProactiveBudget) {
+        let path = dir.join("sessions.db");
+        let store = chela_context::SessionStore::open_or_create(&path, "m", "/tmp/chela-unsaved")
+            .expect("store");
+        let budget = ProactiveBudget::new(chela_tools::budget::Limits::default());
+        budget.attach_ledger(store.proactive_ledger().expect("ledger"), false);
+        (path, store, budget)
+    }
+
+    fn budget_sql(path: &Path, sql: &str) {
+        rusqlite::Connection::open(path)
+            .expect("open")
+            .execute_batch(sql)
+            .expect("sql");
+    }
+
+    /// chela#1338 item 3 (I-2): an unsaved spend is one `budget_unsaved` event, scrubbed and
+    /// one line, next to the stderr note; the close is reported once as before.
+    #[test]
+    fn unsaved_spend_is_one_scrubbed_budget_unsaved_event() {
+        let home = tempfile::tempdir().expect("tmp");
+        let hub = WakeHub::new(MIN_WAKE_GAP);
+        let (path, _store, budget) = stored_budget(home.path());
+        let key = format!("sk-{}", "J".repeat(36));
+        budget_sql(
+            &path,
+            &format!(
+                "CREATE TRIGGER deny_u BEFORE UPDATE ON proactive_state \
+                 BEGIN SELECT RAISE(ABORT,'denied\n{key}'); END;"
+            ),
+        );
+        budget.add_cost(Some(0.1), Some(5));
+        let events = budget_closed_event(Some(&budget), &hub);
+        let unsaved: Vec<&String> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::BudgetUnsaved {
+                    reason,
+                    pending: true,
+                } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(unsaved.len(), 1, "{events:?}");
+        assert!(
+            unsaved[0].starts_with("proactive state write failed: denied")
+                && !unsaved[0].contains('\n')
+                && !unsaved[0].contains(&key)
+                && unsaved[0].contains("[REDACTED:api-key]"),
+            "{unsaved:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::BudgetExhausted { reason }
+                    if !reason.contains(&key) && !reason.contains('\n')
+            )),
+            "the close is reported once, scrubbed too: {events:?}"
+        );
+        assert!(budget_closed_event(Some(&budget), &hub).is_empty(), "once");
+    }
+
+    /// chela#1386 S1, S2: the stderr line uses the scrubbed reason, and only a row still
+    /// behind says a resume may undercount.
+    #[test]
+    fn unsaved_note_line_is_scrubbed_and_says_undercount_only_while_pending() {
+        let key = format!("sk-{}", "Q".repeat(36));
+        let reason = format!("proactive state write failed: denied\n{key}");
+        for pending in [true, false] {
+            let (line, event) = unsaved_note(&UnsavedNote {
+                reason: reason.clone(),
+                pending,
+            });
+            assert!(
+                !line.contains(&key) && !line.contains('\n') && line.contains("[REDACTED:api-key]"),
+                "{line}"
+            );
+            assert_eq!(line.contains("a resume may undercount"), pending, "{line}");
+            assert!(
+                matches!(&event, Event::BudgetUnsaved { reason: r, pending: p }
+                    if *p == pending && line.contains(r.as_str())),
+                "{event:?}"
+            );
+        }
+    }
+
+    /// chela#1338 item 2 (I-1): the turn end retries a failed write, so the close reaches the
+    /// row once writes work again; the unsaved condition is still reported once.
+    #[test]
+    fn turn_end_retries_a_failed_write() {
+        let home = tempfile::tempdir().expect("tmp");
+        let hub = WakeHub::new(MIN_WAKE_GAP);
+        let (path, store, budget) = stored_budget(home.path());
+        budget_sql(
+            &path,
+            "CREATE TRIGGER deny_u BEFORE UPDATE ON proactive_state \
+             BEGIN SELECT RAISE(ABORT,'denied'); END;",
+        );
+        budget.close("operator stop");
+        let row = || {
+            store
+                .proactive_ledger()
+                .expect("ledger")
+                .load()
+                .expect("load")
+                .expect("row")
+        };
+        assert_eq!(row().closed, None, "the close write failed");
+        budget_sql(&path, "DROP TRIGGER deny_u;");
+        let events = budget_closed_event(Some(&budget), &hub);
+        assert_eq!(row().closed.as_deref(), Some("operator stop"), "retried");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::BudgetUnsaved { pending: false, .. }))
+                .count(),
+            1,
+            "reported once, as written again since: {events:?}"
+        );
+        assert!(
+            !budget.status().contains("spend not saved"),
+            "{}",
+            budget.status()
+        );
+    }
+
+    /// chela#1079 gap (b): a lost session owner at the budget level reaches the stream as a
+    /// `budget_unsaved` event naming it, and the budget is closed.
+    #[test]
+    fn a_lost_owner_is_reported_as_budget_unsaved() {
+        let home = tempfile::tempdir().expect("tmp");
+        let hub = WakeHub::new(MIN_WAKE_GAP);
+        let (path, store, budget) = stored_budget(home.path());
+        budget_sql(
+            &path,
+            &format!(
+                "UPDATE sessions SET owner_token='stolen' WHERE id='{}';",
+                store.session_id()
+            ),
+        );
+        let (go, _) = charge_wake(Some(&budget), &hub);
+        assert!(!go, "a lost owner refuses the wake");
+        let events = budget_closed_event(Some(&budget), &hub);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::BudgetUnsaved { reason, pending: true } if reason.contains("session ownership was taken")
+            )),
+            "{events:?}"
+        );
+        assert!(budget.exhausted().is_some());
+        assert!(
+            budget.status().contains("spend not saved"),
+            "{}",
+            budget.status()
+        );
+    }
+
+    /// The `budget_unsaved` events of one turn end, as JSON (reason and pending flag).
+    fn unsaved_events(budget: &ProactiveBudget, hub: &WakeHub) -> Vec<serde_json::Value> {
+        budget_closed_event(Some(budget), hub)
+            .iter()
+            .filter(|e| matches!(e, Event::BudgetUnsaved { .. }))
+            .map(|e| serde_json::to_value(e).expect("json"))
+            .collect()
+    }
+
+    fn row_of(store: &chela_context::SessionStore) -> chela_context::store::StoredProactive {
+        store
+            .proactive_ledger()
+            .expect("ledger")
+            .load()
+            .expect("load")
+            .expect("row")
+    }
+
+    /// chela#1386 F2: the owner is lost while a failed write waits for its retry. The loss is
+    /// reported once (event, status), and nothing is written or retried after it.
+    #[test]
+    fn an_owner_lost_during_a_pending_retry_is_reported_once() {
+        let home = tempfile::tempdir().expect("tmp");
+        let hub = WakeHub::new(MIN_WAKE_GAP);
+        let (path, store, budget) = stored_budget(home.path());
+        budget_sql(
+            &path,
+            "CREATE TRIGGER deny_u BEFORE UPDATE ON proactive_state \
+             BEGIN SELECT RAISE(ABORT,'initial transient denial'); END;",
+        );
+        budget.add_cost(Some(0.1), Some(32));
+        let first = unsaved_events(&budget, &hub);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("initial transient denial")));
+        budget_sql(
+            &path,
+            &format!(
+                "DROP TRIGGER deny_u; UPDATE sessions SET owner_token='qa-stolen' WHERE id='{}';",
+                store.session_id()
+            ),
+        );
+        let lost = unsaved_events(&budget, &hub);
+        assert_eq!(lost.len(), 1, "the lost owner is reported: {lost:?}");
+        assert!(
+            lost[0]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("session ownership was taken")),
+            "{lost:?}"
+        );
+        assert_eq!(lost[0]["pending"], serde_json::Value::Bool(true));
+        assert!(
+            budget.status().contains(
+                "spend not saved (proactive state write failed: session ownership was taken"
+            ),
+            "{}",
+            budget.status()
+        );
+        assert!(unsaved_events(&budget, &hub).is_empty(), "reported once");
+        budget.add_cost(Some(0.1), Some(1));
+        assert!(unsaved_events(&budget, &hub).is_empty(), "never retried");
+        let row = row_of(&store);
+        assert_eq!((row.tokens, row.closed), (0, None), "nothing written");
+        assert!(budget.exhausted().is_some());
+    }
+
+    /// chela#1386 F3: one turn, three cost reports. The first write fails, the second catches
+    /// the row up (the unsaved condition ends), the third fails again: two conditions, two
+    /// events; the first says it was written since, the second that it is still pending.
+    #[test]
+    fn a_caught_up_row_ends_the_unsaved_condition() {
+        let home = tempfile::tempdir().expect("tmp");
+        let hub = WakeHub::new(MIN_WAKE_GAP);
+        let (path, store, budget) = stored_budget(home.path());
+        budget_sql(
+            &path,
+            "CREATE TRIGGER deny_open BEFORE UPDATE ON proactive_state WHEN NEW.closed IS NULL \
+             BEGIN SELECT RAISE(ABORT,'first denial'); END;",
+        );
+        budget.add_cost(Some(0.1), Some(10));
+        budget.add_cost(Some(0.1), Some(22));
+        let row = row_of(&store);
+        assert_eq!(row.tokens, 32);
+        assert!(row.closed.is_some(), "the second write caught the row up");
+        assert!(
+            !budget.status().contains("spend not saved"),
+            "{}",
+            budget.status()
+        );
+        budget_sql(
+            &path,
+            "CREATE TRIGGER deny_all BEFORE UPDATE ON proactive_state \
+             BEGIN SELECT RAISE(ABORT,'second denial'); END;",
+        );
+        budget.add_cost(Some(0.1), Some(5));
+        assert!(
+            budget
+                .status()
+                .ends_with("spend not saved (proactive state write failed: second denial)"),
+            "{}",
+            budget.status()
+        );
+        let events = unsaved_events(&budget, &hub);
+        let got: Vec<(bool, bool, &serde_json::Value)> = events
+            .iter()
+            .map(|e| {
+                let r = e["reason"].as_str().unwrap_or_default();
+                (
+                    r.contains("first denial"),
+                    r.contains("second denial"),
+                    &e["pending"],
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (true, false, &serde_json::Value::Bool(false)),
+                (false, true, &serde_json::Value::Bool(true)),
+            ],
+            "{events:?}"
+        );
+        assert!(unsaved_events(&budget, &hub).is_empty(), "once each");
+        assert_eq!(row_of(&store).tokens, 32);
     }
 
     /// T28 (B28): empty is Soft, `hard\n` is Hard, removed is None.

@@ -310,7 +310,10 @@ resume(session_id) -> session                           # reattach from SQLite s
   `task_end {cost_usd, usage}`, `process_end {total_cost_usd, usage}`,
   `budget_raised {from, to}` (`--proactive-raise-limits`; each a limit object
   `{max_wakes, max_spawns, max_forks, max_usd?, max_tokens?}` with an absent cap omitted,
-  chela#1074), `session_note {kind, path, errno}` (kinds include `identity_record_failed`, and
+  chela#1074), `budget_unsaved {reason, pending}` (a budget ledger write failed; once per
+  unsaved condition, `reason` scrubbed and one line; `pending` true: the stored spend may
+  still be behind, false: a later write caught it up; the write is retried at the next
+  charge or turn end, a lost session owner never, chela#1338), `session_note {kind, path, errno}` (kinds include `identity_record_failed`, and
   `session_store_unavailable` when the session store at `path` cannot be opened; `errno` is
   the OS error, 0 when the failure is not an OS error; chela#1074). Non-fatal `error`
   events (`fatal: false`) are diagnostics: e.g. `bash_unavailable`, `provider_warning`,

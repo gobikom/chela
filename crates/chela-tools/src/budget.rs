@@ -8,7 +8,7 @@
 //! turn-end or restore check through `note_exhausted`) as one `budget_exhausted` event. Spent counters never decrease. With a USD or token cap
 //! set, a cost that cannot be known closes the budget (fail closed).
 
-use chela_context::store::{ProactiveLedger, StoredProactive};
+use chela_context::store::{ProactiveLedger, StoreError, StoredProactive};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
@@ -104,11 +104,40 @@ struct State {
     closed: Option<String>,
     notified: bool,
     ledger: Option<ProactiveLedger>,
-    /// First failed ledger write (sticky): the spend on disk may be behind memory.
+    /// The failed ledger write that started the current unsaved condition, for status.
     unsaved: Option<String>,
-    unsaved_noted: bool,
+    /// Unsaved conditions not yet reported at a turn end, oldest first.
+    unreported: Vec<UnsavedNote>,
+    /// chela#1338: the row on disk may be behind memory; the next retry writes it again.
+    pending: bool,
+    /// Another process took the session: nothing is written after that.
+    lost: bool,
     /// What first made the USD and the token figure unknown (memory only), for the close reason.
     unknown_cause: [Option<&'static str>; 2],
+}
+
+/// One unsaved condition, reported once at a turn end (chela#1338).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsavedNote {
+    /// The failed write that started it, or the lost session owner that ended its retries.
+    pub reason: String,
+    /// The row may still be behind memory; false once a later full write caught it up.
+    pub pending: bool,
+}
+
+/// A failed ledger write, and whether it was a lost session owner (never retried).
+struct WriteFailed {
+    reason: String,
+    lost: bool,
+}
+
+impl From<StoreError> for WriteFailed {
+    fn from(e: StoreError) -> Self {
+        Self {
+            lost: matches!(e, StoreError::OwnershipLost),
+            reason: format!("proactive state write failed: {e}"),
+        }
+    }
 }
 
 impl State {
@@ -116,19 +145,54 @@ impl State {
         stored(&self.limits, &self.spent, self.closed.clone())
     }
 
-    /// Write-through: the next state must be on disk before it is accepted. No ledger: memory only.
-    fn persist(&self, spent: &Spent, closed: &Option<String>) -> Result<(), String> {
-        match &self.ledger {
-            Some(ledger) => ledger
-                .save(&stored(&self.limits, spent, closed.clone()))
-                .map_err(|e| format!("proactive state write failed: {e}")),
-            None => Ok(()),
+    /// Write-through: the next state must be on disk before it is accepted. No ledger: memory
+    /// only. Every caller writes at least the state in memory, so a success catches the row up
+    /// (chela#1386 F3). After a lost owner nothing is written.
+    fn persist(&mut self, spent: &Spent, closed: &Option<String>) -> Result<(), WriteFailed> {
+        let Some(ledger) = &self.ledger else {
+            return Ok(());
+        };
+        if self.lost {
+            return Err(StoreError::OwnershipLost.into());
+        }
+        ledger.save(&stored(&self.limits, spent, closed.clone()))?;
+        self.pending = false;
+        for note in &mut self.unreported {
+            note.pending = false;
+        }
+        Ok(())
+    }
+
+    /// A failed write starts a new unsaved condition unless one is open; a lost owner is a
+    /// condition of its own even then (chela#1386 F2), and is the last one recorded.
+    fn record_unsaved(&mut self, failed: &WriteFailed) {
+        if self.lost {
+            return;
+        }
+        if !self.pending || failed.lost {
+            self.unsaved = Some(failed.reason.clone());
+            self.unreported.push(UnsavedNote {
+                reason: failed.reason.clone(),
+                pending: true,
+            });
+            self.pending = true;
+        }
+        self.lost = failed.lost;
+    }
+
+    /// Write the whole state; success catches up a row left behind by a failed write.
+    fn sync(&mut self) {
+        let (spent, closed) = (self.spent.clone(), self.closed.clone());
+        if let Err(failed) = self.persist(&spent, &closed) {
+            self.record_unsaved(&failed);
         }
     }
 
-    fn record_unsaved(&mut self, reason: &str) {
-        if self.unsaved.is_none() {
-            self.unsaved = Some(reason.to_string());
+    /// chela#1338: write again what a failed write left only in memory (the save is
+    /// monotone, so a repeat is harmless). A lost session owner is never retried.
+    fn retry_unsaved(&mut self) {
+        if self.pending && !self.lost {
+            self.sync();
         }
     }
 
@@ -138,10 +202,7 @@ impl State {
         if self.closed.is_none() {
             self.closed = Some(reason);
         }
-        let saved = self.ledger.as_ref().map(|l| l.save(&self.stored()));
-        if let Some(Err(e)) = saved {
-            self.record_unsaved(&format!("proactive state write failed: {e}"));
-        }
+        self.sync();
     }
 }
 
@@ -247,7 +308,7 @@ impl Drop for Guard<'_> {
             spent: s.spent.clone(),
             closed: s.closed.clone(),
             cap: ProactiveBudget::cap_reason(s),
-            unsaved: s.unsaved.clone(),
+            unsaved: s.unsaved.clone().filter(|_| s.pending),
         };
         *self.view.write().unwrap_or_else(PoisonError::into_inner) = v;
     }
@@ -409,7 +470,8 @@ impl ProactiveBudget {
         let write = match row {
             None => {
                 state.ledger = Some(ledger);
-                state.persist(&state.spent.clone(), &None)
+                let spent = state.spent.clone();
+                state.persist(&spent, &None)
             }
             Some(row) => {
                 restore.resumed = true;
@@ -443,9 +505,7 @@ impl ProactiveBudget {
                         None => Self::cap_reason(&state),
                     };
                     let stored = state.stored();
-                    let result = ledger
-                        .reopen(&stored)
-                        .map_err(|e| format!("proactive state write failed: {e}"));
+                    let result = ledger.reopen(&stored).map_err(WriteFailed::from);
                     if result.is_ok() {
                         restore.raised = Some((held, raised_to));
                     }
@@ -479,14 +539,15 @@ impl ProactiveBudget {
                     }
                     state.limits = l;
                     state.ledger = Some(ledger);
-                    state.persist(&state.spent.clone(), &state.closed.clone())
+                    let (spent, closed) = (state.spent.clone(), state.closed.clone());
+                    state.persist(&spent, &closed)
                 }
             }
         };
-        if let Err(problem) = write {
-            state.record_unsaved(&problem);
-            state.close_with(problem.clone());
-            restore.problem = Some(problem);
+        if let Err(failed) = write {
+            state.record_unsaved(&failed);
+            state.close_with(failed.reason.clone());
+            restore.problem = Some(failed.reason);
         }
         restore
     }
@@ -530,6 +591,7 @@ impl ProactiveBudget {
     #[must_use = "a refused charge must stop the start"]
     pub fn charge(&self, kind: Kind) -> Result<Spent, Refusal> {
         let mut state = self.lock();
+        state.retry_unsaved();
         if let Some(reason) = Self::refusal_reason(&state, kind) {
             if state.closed.is_none() {
                 state.close_with(reason.clone());
@@ -542,10 +604,10 @@ impl ProactiveBudget {
             Kind::Spawn => next.spawns += 1,
             Kind::Fork => next.forks += 1,
         }
-        if let Err(reason) = state.persist(&next, &None) {
-            state.record_unsaved(&reason);
-            state.closed = Some(reason.clone());
-            return Err(Self::refuse(&mut state, reason));
+        if let Err(failed) = state.persist(&next, &None) {
+            state.record_unsaved(&failed);
+            state.closed = Some(failed.reason.clone());
+            return Err(Self::refuse(&mut state, failed.reason));
         }
         state.spent = next;
         Ok(state.spent.clone())
@@ -577,10 +639,11 @@ impl ProactiveBudget {
                 state.unknown_cause[1].get_or_insert(cause);
             }
         }
-        if let Err(reason) = state.persist(&state.spent.clone(), &state.closed.clone()) {
-            state.record_unsaved(&reason);
+        let (spent, closed) = (state.spent.clone(), state.closed.clone());
+        if let Err(failed) = state.persist(&spent, &closed) {
+            state.record_unsaved(&failed);
             if state.closed.is_none() {
-                state.closed = Some(reason);
+                state.closed = Some(failed.reason);
             }
         }
     }
@@ -596,6 +659,7 @@ impl ProactiveBudget {
     #[must_use]
     pub fn exhausted(&self) -> Option<String> {
         let mut state = self.lock();
+        state.retry_unsaved();
         if state.closed.is_none() {
             if let Some(reason) = Self::cap_reason(&state) {
                 state.close_with(reason);
@@ -664,16 +728,17 @@ impl ProactiveBudget {
         )
     }
 
-    /// The reason a ledger write failed, once; the turn-end path reports it.
+    /// chela#1338: write again a state a failed write left only in memory. A no-op when
+    /// nothing is pending or the session owner was lost; the turn-end path calls it.
+    pub fn retry_unsaved(&self) {
+        self.lock().retry_unsaved();
+    }
+
+    /// Each unsaved condition once, oldest first, and whether the row is still behind for it;
+    /// the turn-end path reports them.
     #[must_use]
-    pub fn note_unsaved(&self) -> Option<String> {
-        let mut state = self.lock();
-        if state.unsaved_noted {
-            return None;
-        }
-        let reason = state.unsaved.clone();
-        state.unsaved_noted = reason.is_some();
-        reason
+    pub fn note_unsaved(&self) -> Vec<UnsavedNote> {
+        std::mem::take(&mut self.lock().unreported)
     }
 
     /// The tool error the model sees on a refused start.
@@ -1412,6 +1477,281 @@ mod tests {
         assert_eq!(again.exhausted().as_deref(), Some(reason));
         assert_eq!(stored(&store).closed.as_deref(), Some(reason));
         assert_eq!(again.charge(Kind::Wake).expect_err("closed").reason, reason);
+    }
+
+    /// Make every write to the budget row fail (`deny_writes`) or succeed again (`allow_writes`).
+    fn deny_writes(path: &std::path::Path) {
+        rusqlite::Connection::open(path)
+            .expect("open")
+            .execute_batch(
+                "CREATE TRIGGER deny_u BEFORE UPDATE ON proactive_state BEGIN SELECT RAISE(ABORT,'denied'); END;
+                 CREATE TRIGGER deny_i BEFORE INSERT ON proactive_state BEGIN SELECT RAISE(ABORT,'denied'); END;",
+            )
+            .expect("triggers");
+    }
+
+    fn allow_writes(path: &std::path::Path) {
+        rusqlite::Connection::open(path)
+            .expect("open")
+            .execute_batch("DROP TRIGGER deny_u; DROP TRIGGER deny_i;")
+            .expect("drop triggers");
+    }
+
+    /// chela#1338 item 2 (I-1): a charge whose write failed closed the budget in memory only.
+    /// Once writes work again, the next charge or exhausted check writes that close, so a
+    /// resume never reads an open row for a budget this process closed.
+    #[test]
+    fn a_failed_charge_write_is_retried_and_the_close_reaches_disk() {
+        let (path, store, b) = attached("retry-charge", limits(5, 5, 5));
+        b.charge(Kind::Wake).expect("wake");
+        deny_writes(&path);
+        let refused = b.charge(Kind::Wake).expect_err("write fails");
+        assert!(
+            refused.reason.starts_with("proactive state write failed"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            stored(&store).closed,
+            None,
+            "the failed write left the row open"
+        );
+        assert!(b.status().contains("spend not saved"), "{}", b.status());
+        assert_eq!(
+            b.exhausted().as_deref(),
+            Some(refused.reason.as_str()),
+            "still denied"
+        );
+        assert_eq!(stored(&store).closed, None);
+        allow_writes(&path);
+        assert_eq!(b.exhausted().as_deref(), Some(refused.reason.as_str()));
+        let row = stored(&store);
+        assert_eq!(
+            row.closed.as_deref(),
+            Some(refused.reason.as_str()),
+            "close retried"
+        );
+        assert_eq!(row.wakes, b.spent().wakes);
+        assert!(!b.status().contains("spend not saved"), "{}", b.status());
+        let again = ProactiveBudget::new(limits(5, 5, 5));
+        again.attach_ledger(store.proactive_ledger().expect("ledger"), false);
+        assert_eq!(again.exhausted().as_deref(), Some(refused.reason.as_str()));
+        assert!(again.charge(Kind::Wake).is_err(), "a resume stays closed");
+    }
+
+    /// chela#1338 item 2 (I-1): a cost kept in memory after a failed write is written by the
+    /// next charge, with the close, and the counters on disk are at least the ones in memory.
+    #[test]
+    fn a_failed_cost_write_is_retried_by_the_next_charge() {
+        let (path, store, b) = attached("retry-cost", limits(5, 5, 5));
+        b.charge(Kind::Spawn).expect("spawn");
+        deny_writes(&path);
+        b.add_cost(Some(0.4), Some(30));
+        assert_eq!((stored(&store).usd, stored(&store).tokens), (0.0, 0));
+        allow_writes(&path);
+        let refused = b
+            .charge(Kind::Wake)
+            .expect_err("closed by the failed write");
+        let (row, spent) = (stored(&store), b.spent());
+        assert_eq!(row.closed.as_deref(), Some(refused.reason.as_str()));
+        assert!(
+            row.usd >= spent.usd && row.tokens >= spent.tokens,
+            "{row:?}"
+        );
+        assert!(
+            row.spawns >= spent.spawns && row.wakes >= spent.wakes,
+            "{row:?}"
+        );
+        assert_eq!((row.usd, row.tokens), (0.4, 30));
+    }
+
+    /// chela#1338 item 2: with nothing pending a retry writes nothing (a denied write would
+    /// otherwise be recorded as unsaved).
+    #[test]
+    fn a_retry_with_nothing_pending_writes_nothing() {
+        let (path, _store, b) = attached("retry-noop", limits(5, 5, 5));
+        b.charge(Kind::Wake).expect("wake");
+        deny_writes(&path);
+        b.retry_unsaved();
+        assert!(b.exhausted().is_none());
+        assert_eq!(b.note_unsaved(), [], "no write was tried");
+        assert!(!b.status().contains("spend not saved"), "{}", b.status());
+    }
+
+    /// chela#1079 gap (b) and chela#1338 item 2: another process takes the session. The next
+    /// budget write records the lost owner, the budget fails closed, status says so, and the
+    /// write is never retried, even once the owner token would let it through again.
+    #[test]
+    fn a_lost_owner_closes_the_budget_and_is_never_retried() {
+        let (path, store, b) = attached("owner-lost", limits(5, 5, 5));
+        b.charge(Kind::Wake).expect("wake");
+        let db = rusqlite::Connection::open(&path).expect("second connection");
+        let owner: String = db
+            .query_row(
+                "SELECT owner_token FROM sessions WHERE id=?1",
+                [store.session_id()],
+                |r| r.get(0),
+            )
+            .expect("owner");
+        let set_owner = |token: &str| {
+            db.execute(
+                "UPDATE sessions SET owner_token=?1 WHERE id=?2",
+                [token, store.session_id()],
+            )
+            .expect("owner token")
+        };
+        set_owner("stolen");
+        let refused = b.charge(Kind::Spawn).expect_err("owner lost");
+        assert!(
+            refused.reason.contains("session ownership was taken"),
+            "{refused:?}"
+        );
+        assert_eq!(b.exhausted().as_deref(), Some(refused.reason.as_str()));
+        assert!(
+            b.status().contains(
+                "spend not saved (proactive state write failed: session ownership was taken"
+            ),
+            "{}",
+            b.status()
+        );
+        assert_eq!(
+            b.note_unsaved(),
+            [UnsavedNote {
+                reason: refused.reason.clone(),
+                pending: true
+            }]
+        );
+        set_owner(&owner);
+        b.retry_unsaved();
+        b.add_cost(Some(0.1), Some(3));
+        b.close("operator stop");
+        assert!(b.charge(Kind::Wake).is_err() && b.exhausted().is_some());
+        let row = stored(&store);
+        assert_eq!(
+            (row.wakes, row.spawns, row.tokens, row.closed),
+            (1, 0, 0, None),
+            "nothing written after a lost owner"
+        );
+        assert!(b.status().contains("spend not saved"), "{}", b.status());
+        assert_eq!(b.note_unsaved(), [], "reported once");
+    }
+
+    /// chela#1386 F2: the owner is lost while a failed write waits for its retry. The retry
+    /// records the loss as a condition of its own (status names it), and nothing is retried.
+    #[test]
+    fn an_owner_lost_during_a_pending_retry_is_its_own_condition() {
+        let (path, store, b) = attached("owner-lost-pending", limits(5, 5, 5));
+        b.charge(Kind::Wake).expect("wake");
+        deny_writes(&path);
+        let refused = b.charge(Kind::Wake).expect_err("write fails");
+        assert_eq!(b.note_unsaved().len(), 1);
+        allow_writes(&path);
+        rusqlite::Connection::open(&path)
+            .expect("open")
+            .execute(
+                "UPDATE sessions SET owner_token='stolen' WHERE id=?1",
+                [store.session_id()],
+            )
+            .expect("owner");
+        b.retry_unsaved();
+        let lost = format!(
+            "proactive state write failed: {}",
+            StoreError::OwnershipLost
+        );
+        assert_eq!(
+            b.note_unsaved(),
+            [UnsavedNote {
+                reason: lost.clone(),
+                pending: true
+            }]
+        );
+        assert!(
+            b.status().contains(&format!("spend not saved ({lost})")),
+            "{}",
+            b.status()
+        );
+        b.retry_unsaved();
+        assert_eq!(b.exhausted().as_deref(), Some(refused.reason.as_str()));
+        assert_eq!(b.note_unsaved(), [], "once");
+        assert_eq!(stored(&store).closed, None, "never retried");
+    }
+
+    /// chela#1386 F3: a later full write catches the row up and ends the unsaved condition; a
+    /// failure after that is a new condition. Each is reported once, the first as caught up.
+    #[test]
+    fn a_write_that_catches_the_row_up_ends_the_unsaved_condition() {
+        let (path, store, b) = attached("caught-up", limits(5, 5, 5));
+        deny_writes(&path);
+        b.add_cost(Some(0.1), Some(10));
+        allow_writes(&path);
+        b.add_cost(Some(0.1), Some(22));
+        assert_eq!(stored(&store).tokens, 32);
+        assert!(!b.status().contains("spend not saved"), "{}", b.status());
+        rusqlite::Connection::open(&path)
+            .expect("open")
+            .execute_batch(
+                "CREATE TRIGGER deny_u BEFORE UPDATE ON proactive_state \
+                 BEGIN SELECT RAISE(ABORT,'second denial'); END;",
+            )
+            .expect("trigger");
+        b.add_cost(Some(0.1), Some(5));
+        let notes = b.note_unsaved();
+        assert_eq!(
+            notes
+                .iter()
+                .map(|n| (n.reason.as_str(), n.pending))
+                .collect::<Vec<_>>(),
+            [
+                ("proactive state write failed: denied", false),
+                ("proactive state write failed: second denial", true),
+            ]
+        );
+        assert!(b.status().contains("second denial"), "{}", b.status());
+        assert_eq!(b.note_unsaved(), []);
+    }
+
+    /// chela#1079 gap (a): the `usd_unknown` and `tokens_unknown` flags go through save and
+    /// restore at the budget level, also when the write that carried them failed and was retried.
+    #[test]
+    fn unknown_cost_flags_round_trip_through_save_and_restore() {
+        let caps = Limits {
+            max_usd: Some(1.0),
+            max_tokens: Some(100),
+            ..limits(5, 5, 5)
+        };
+        let (_p, store, b) = attached("unknown-round-trip", caps.clone());
+        b.add_cost(None, Some(1));
+        let row = stored(&store);
+        assert!((row.usd_unknown, row.tokens_unknown, row.cost_unknown) == (true, false, true));
+        let again = ProactiveBudget::new(caps.clone());
+        again.attach_ledger(store.proactive_ledger().expect("ledger"), false);
+        let s = again.spent();
+        assert!((s.usd_unknown, s.tokens_unknown, s.cost_unknown) == (true, false, true));
+        assert_eq!(
+            again.exhausted().as_deref(),
+            Some("cost unknown (a cost report before this resume) with a max_usd cap set")
+        );
+        // The token flag, carried by a write that failed and was retried.
+        let (path, store, c) = attached(
+            "unknown-retried",
+            Limits {
+                max_usd: None,
+                ..caps.clone()
+            },
+        );
+        deny_writes(&path);
+        c.add_cost(Some(0.1), None);
+        allow_writes(&path);
+        assert!(c.exhausted().is_some());
+        let row = stored(&store);
+        assert!((row.usd_unknown, row.tokens_unknown, row.cost_unknown) == (false, true, true));
+        let resumed = ProactiveBudget::new(Limits {
+            max_usd: None,
+            ..caps
+        });
+        resumed.attach_ledger(store.proactive_ledger().expect("ledger"), false);
+        let s = resumed.spent();
+        assert!((s.usd_unknown, s.tokens_unknown) == (false, true));
+        assert!(resumed.exhausted().is_some());
     }
 
     /// T-ATTACH-TWICE: a second ledger is refused and closes the budget.
