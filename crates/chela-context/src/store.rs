@@ -1975,6 +1975,8 @@ CREATE TABLE IF NOT EXISTS proposals (
 );
     "#,
     )?;
+    // chela#1388 P1: task ledger. Tables and triggers install together, in one transaction.
+    install_ledger(db, &LEDGER_TRIGGERS)?;
     // chela#412 Phase 2: continuation columns
     ensure_column(db, "sessions", "parent", "TEXT")?;
     ensure_column(db, "sessions", "chain_depth", "INTEGER DEFAULT 0")?;
@@ -2005,6 +2007,195 @@ fn sync_messages_in_tx(
         ])?;
     }
     Ok(())
+}
+
+/// chela#1388 P1: the ledger tables. Created in the same transaction as the triggers, so a
+/// ledger table is never committed without its guards.
+const LEDGER_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS ledger_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cwd TEXT NOT NULL,
+    queue TEXT NOT NULL,
+    dedupe_key TEXT,
+    batch_id TEXT,
+    spec_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('queued','leased','running','blocked','done','failed','cancelled')),
+    attempt INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3 CHECK(max_attempts >= 1),
+    lease_token TEXT,
+    lease_owner TEXT,
+    lease_expires_ms INTEGER,
+    result_json TEXT,
+    reason TEXT,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    terminal_ms INTEGER,
+    CHECK(attempt <= max_attempts),
+    UNIQUE(cwd, queue, dedupe_key)
+);
+CREATE INDEX IF NOT EXISTS ledger_tasks_sched ON ledger_tasks(cwd, queue, status, lease_expires_ms);
+CREATE INDEX IF NOT EXISTS ledger_tasks_batch ON ledger_tasks(batch_id);
+CREATE TABLE IF NOT EXISTS ledger_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL,
+    from_status TEXT,
+    to_status TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    detail TEXT,
+    at_ms INTEGER NOT NULL
+);
+"#;
+
+/// The ledger guard triggers: the single source for install and for drift detection. SQLite
+/// stores a trigger as `CREATE TRIGGER <text from the name on>`, so each body here is compared
+/// byte for byte with `sqlite_master.sql`. REPLACE conflict resolution deletes the old row
+/// without firing DELETE triggers, so a terminal row is also guarded as a REPLACE victim
+/// (`INSERT OR REPLACE` and `UPDATE OR REPLACE`, by id or by dedupe identity). Every guard
+/// carries its own message so a test can tell which one fired.
+pub(crate) const LEDGER_TRIGGERS: [(&str, &str); 5] = [
+    (
+        "ledger_tasks_terminal_final",
+        "CREATE TRIGGER ledger_tasks_terminal_final BEFORE UPDATE ON ledger_tasks
+WHEN OLD.status IN ('done','failed','cancelled')
+BEGIN SELECT RAISE(ABORT, 'ledger: terminal task is final (update)'); END",
+    ),
+    (
+        "ledger_tasks_terminal_no_delete",
+        "CREATE TRIGGER ledger_tasks_terminal_no_delete BEFORE DELETE ON ledger_tasks
+WHEN OLD.status IN ('done','failed','cancelled')
+BEGIN SELECT RAISE(ABORT, 'ledger: terminal task is final (delete)'); END",
+    ),
+    (
+        "ledger_tasks_born_queued",
+        "CREATE TRIGGER ledger_tasks_born_queued BEFORE INSERT ON ledger_tasks
+WHEN NEW.status <> 'queued' OR NEW.attempt <> 0
+BEGIN SELECT RAISE(ABORT, 'ledger: tasks are born queued'); END",
+    ),
+    (
+        "ledger_tasks_no_replace_terminal",
+        "CREATE TRIGGER ledger_tasks_no_replace_terminal BEFORE INSERT ON ledger_tasks
+WHEN EXISTS (SELECT 1 FROM ledger_tasks t WHERE t.status IN ('done','failed','cancelled')
+  AND (t.id = NEW.id OR (NEW.dedupe_key IS NOT NULL AND t.cwd = NEW.cwd
+       AND t.queue = NEW.queue AND t.dedupe_key = NEW.dedupe_key)))
+BEGIN SELECT RAISE(ABORT, 'ledger: terminal task is final (replace by insert)'); END",
+    ),
+    (
+        "ledger_tasks_no_replace_terminal_upd",
+        "CREATE TRIGGER ledger_tasks_no_replace_terminal_upd BEFORE UPDATE ON ledger_tasks
+WHEN EXISTS (SELECT 1 FROM ledger_tasks t WHERE t.id <> OLD.id
+  AND t.status IN ('done','failed','cancelled')
+  AND (t.id = NEW.id OR (NEW.dedupe_key IS NOT NULL AND t.cwd = NEW.cwd
+       AND t.queue = NEW.queue AND t.dedupe_key = NEW.dedupe_key)))
+BEGIN SELECT RAISE(ABORT, 'ledger: terminal task is final (replace by update)'); END",
+    ),
+];
+
+/// Invariant I1-install: whenever another connection can see a ledger table committed, all of
+/// `triggers` exist with the expected body. Fast path: read `sqlite_master`, return when nothing
+/// drifted, taking no write lock. Slow path: one `BEGIN IMMEDIATE` transaction that re-checks,
+/// creates the tables, and replaces only the drifted triggers. DDL is transactional, so readers
+/// see the old set or the new set, concurrent openers serialize on the lock, and a failure rolls
+/// back to the old triggers.
+pub(crate) fn install_ledger(db: &Connection, triggers: &[(&str, &str)]) -> Result<()> {
+    if ledger_drift(db, triggers)?.is_none() {
+        return Ok(());
+    }
+    db.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| ledger_err("begin", &e))?;
+    let r = install_ledger_locked(db, triggers).and_then(|notes| {
+        db.execute_batch("COMMIT")
+            .map_err(|e| ledger_err("commit", &e))?;
+        Ok(notes)
+    });
+    let notes = match r {
+        Ok(n) => n,
+        Err(e) => {
+            if let Err(re) = db.execute_batch("ROLLBACK") {
+                if !db.is_autocommit() {
+                    return Err(ledger_err(&format!("rollback failed after {e}"), &re));
+                }
+            }
+            return Err(e);
+        }
+    };
+    // Reported only after COMMIT, so the log never describes a rolled-back repair.
+    for n in notes {
+        let _ = writeln!(stderr(), "chela: {n}");
+    }
+    Ok(())
+}
+
+fn ledger_err(what: &str, e: &rusqlite::Error) -> StoreError {
+    let code = match e {
+        rusqlite::Error::SqliteFailure(c, _) => *c,
+        _ => rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+    };
+    let why = format!("ledger install {what}, terminal rows may be unguarded: {e}");
+    StoreError::Sql(rusqlite::Error::SqliteFailure(code, Some(why)))
+}
+
+fn install_ledger_locked(db: &Connection, triggers: &[(&str, &str)]) -> Result<Vec<String>> {
+    let Some(stale) = ledger_drift(db, triggers)? else {
+        return Ok(Vec::new()); // another opener fixed it while this one waited for the lock
+    };
+    let existed = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_tasks'")
+        .and_then(|mut q| q.exists([]))
+        .map_err(|e| ledger_err("table lookup", &e))?;
+    let mut notes = Vec::new();
+    db.execute_batch(LEDGER_TABLES)
+        .map_err(|e| ledger_err("create tables", &e))?;
+    for i in stale {
+        let (name, sql) = triggers[i];
+        let stale_body = db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?1")
+            .and_then(|mut q| q.exists([name]))
+            .map_err(|e| ledger_err(&format!("trigger {name} lookup"), &e))?;
+        if stale_body {
+            notes.push(format!("ledger trigger {name} had a stale body, replaced"));
+        } else if existed {
+            notes.push(format!("ledger trigger {name} was missing, recreated"));
+        }
+        let failed = |e: rusqlite::Error| ledger_err(&format!("trigger {name}"), &e);
+        db.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}"))
+            .map_err(failed)?;
+        db.execute_batch(sql).map_err(failed)?;
+    }
+    Ok(notes)
+}
+
+/// `None` when every ledger table, index and trigger is present and every trigger body equals
+/// its expected text; otherwise the indexes into `triggers` that are missing or stale (empty
+/// when only a table or index is missing).
+fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Vec<usize>>> {
+    let drift_err = |e: rusqlite::Error| ledger_err("drift check", &e);
+    let mut stmt = db
+        .prepare("SELECT name, sql FROM sqlite_master WHERE name LIKE 'ledger!_%' ESCAPE '!'")
+        .map_err(drift_err)?;
+    let found: std::collections::HashMap<String, String> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            ))
+        })
+        .map_err(drift_err)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(drift_err)?;
+    let objects = [
+        "ledger_tasks",
+        "ledger_events",
+        "ledger_tasks_sched",
+        "ledger_tasks_batch",
+    ];
+    let missing_object = objects.iter().any(|n| !found.contains_key(*n));
+    let stale: Vec<usize> = (0..triggers.len())
+        .filter(|&i| {
+            found.get(triggers[i].0).map(|s| s.trim_end()) != Some(triggers[i].1.trim_end())
+        })
+        .collect();
+    Ok((missing_object || !stale.is_empty()).then_some(stale))
 }
 
 /// A transaction that takes the write lock at `BEGIN IMMEDIATE`, under the busy timeout.

@@ -104,7 +104,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> i32 {
         if let Err(e) = chela_context::store::ensure_schema(&conn) {
             let _ = writeln!(
                 std::io::stderr(),
-                "[chela-supervise] WARNING: could not init DB schema: {e}"
+                "[chela-supervise] WARNING: could not init DB schema, run tracking is disabled for this run: {e}"
             );
             return None;
         }

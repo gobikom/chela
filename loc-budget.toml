@@ -1089,7 +1089,8 @@ chela-providers = 12490
 # 6775 to 6781 (B67 r1 I1, loc_bump): exact +6. marker_ranges clamps the scan window end down to a char boundary, so a multibyte char after a REDACTED prefix cannot make the suffix slice panic. Measured 6775 at branch head ebff2460, 6781 at this head via scripts/loc-gate.sh. No cap lowered.
 # 6781 to 6795 (B67 r2 F1 S1, loc_bump): exact +14. the shared is_marker_label predicate in chela-transport scrub, the redactor importing it for marker_ranges, and the char_end_at clamp on the aligned-failure path. Measured 6781 at branch head 719821ab, 6795 at this head via scripts loc-gate. No cap lowered.
 # B58 and B67 merged: recomputed exactly from the merged tree.
-chela-context = 7355
+# 7355 -> 7761 (chela#1388 P1-a1a, loc_bump): exact +406, the ledger schema in store.rs (tables, five guard triggers with their own messages, and the transactional install_ledger with fast-path drift detection) and the ledger.rs types, errors and clock. Measured 7355 at origin/main 865dd75, 7761 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-context = 7761
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2215,9 +2216,10 @@ chela = 18468
 # 82522 -> 82564 (B47 chela#1275 #1269 #1265, loc_bump): exact +42, the sum of the bumped rows (chela-kernel +6, chela-context +36). Measured 82522 at origin/main 88d8765, 82564 at this head via scripts/loc-gate.sh. No cap lowered.
 # 82693 -> 82732 (B49 chela#1288 leftovers, loc_bump): exact +39, the two bumped rows (chela-context +36, chela-hooks +2) plus chela-rpc +1 and chela-policy +1 under their own caps, minus chela-kernel -1 (PostCompact push reflow). Measured 82693 at origin/main ead12880, 82732 at this head via scripts/loc-gate.sh. No cap lowered.
 # 84005 -> 84170 (B54 chela#1192 #1309 #1296 #1120, loc_bump): exact +165, the sum of the bumped rows (chela-kernel +19, chela-providers +80, chela-tools +3, chela-transport +7, chela +56). Measured 84005 at origin/main 4ba68403 (after B53 and release 1.53.0), 84170 at this head via scripts/loc-gate.sh. No cap lowered.
+# 91123 -> 91529 (chela#1388 P1-a1a, loc_bump): the chela-context raise above, +406. Measured 91123 at origin/main d8bf466 and 91529 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # W2-B, W2-R, B73 and B59b all merged; total recomputed exactly on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 91123
+max = 91529
 # W2-B, W2-R and B73 all merged; total recomputed exactly on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # W2-B merged with main (B73 chela#1378): exact plus 92 on the W2-B rows plus the B73 bumps, 90673 measured exactly on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # W2-B chela#1338 and fix round 1: exact plus 92, the bumped rows chela-tools plus 59, chela-transport plus 8 and chela plus 25.
