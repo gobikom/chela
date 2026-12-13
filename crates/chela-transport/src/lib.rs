@@ -150,6 +150,23 @@ pub struct ErrorClass {
     pub retryable: bool,
 }
 
+/// A discovered skill's public name and source category, without file metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SkillEntry {
+    pub name: String,
+    pub source: String,
+}
+
+/// An instruction layer's load summary, without file paths or contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InstructionLayer {
+    pub kind: String,
+    pub loaded: bool,
+    pub file_count: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deduplicated: bool,
+}
+
 /// ARI stream events.
 ///
 /// `#[non_exhaustive]`: additive variants must not break consumers (binding requirement
@@ -521,6 +538,12 @@ pub enum Event {
         version: String,
         interactive: bool,
         skill_count: usize,
+        /// Discovered skills with public, allowlisted names.
+        #[serde(skip_serializing_if = "Vec::is_empty", default)]
+        skills: Vec<SkillEntry>,
+        /// Load summaries for the instruction layers.
+        #[serde(skip_serializing_if = "Vec::is_empty", default)]
+        instructions: Vec<InstructionLayer>,
         mcp_server_count: usize,
         /// chela#750: the parent's `agent` tool_use id when this process is a subagent.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -2060,6 +2083,8 @@ mod tests {
                 version: "0.0.0-test".to_string(),
                 interactive: true,
                 skill_count: 0,
+                skills: Vec::new(),
+                instructions: Vec::new(),
                 mcp_server_count: 0,
                 parent_call_id: None,
                 input_events: false,
@@ -2246,6 +2271,8 @@ mod tests {
             version: "0".to_string(),
             interactive: true,
             skill_count: 0,
+            skills: Vec::new(),
+            instructions: Vec::new(),
             mcp_server_count: 0,
             parent_call_id: None,
             input_events: false,
@@ -3571,6 +3598,8 @@ mod tests {
                 version: "1.7.0".to_string(),
                 interactive: true,
                 skill_count: 5,
+                skills: Vec::new(),
+                instructions: Vec::new(),
                 mcp_server_count: 2,
                 parent_call_id: None,
                 input_events: false,
@@ -4530,6 +4559,87 @@ mod subagent_event_tests {
         serde_json::to_value(event).expect("serialize")
     }
 
+    fn process_start(input_events: bool) -> Event {
+        Event::ProcessStart {
+            model: "m".to_string(),
+            cwd: "/".to_string(),
+            version: "0".to_string(),
+            interactive: true,
+            skill_count: 0,
+            skills: Vec::new(),
+            instructions: Vec::new(),
+            mcp_server_count: 0,
+            parent_call_id: None,
+            input_events,
+        }
+    }
+
+    // S4: entries contain only the skill name and source; an empty list is omitted.
+    #[test]
+    fn process_start_serializes_skills_only_when_present() {
+        let mut start = process_start(false);
+        assert!(json_of(&start).get("skills").is_none());
+        let Event::ProcessStart {
+            skills,
+            skill_count,
+            ..
+        } = &mut start
+        else {
+            unreachable!("process_start() returns process_start")
+        };
+        *skill_count = 3;
+        *skills = vec![
+            SkillEntry {
+                name: "review:quick".into(),
+                source: "project_commands".into(),
+            },
+            SkillEntry {
+                name: "format".into(),
+                source: "project_skills".into(),
+            },
+        ];
+        let value = json_of(&start);
+        assert_eq!(value["skill_count"], 3);
+        assert_eq!(
+            value["skills"],
+            serde_json::json!([
+                {"name": "review:quick", "source": "project_commands"},
+                {"name": "format", "source": "project_skills"}
+            ])
+        );
+    }
+
+    // I-T: report only layer metadata, including layers that were not loaded.
+    #[test]
+    fn process_start_serializes_instruction_summary_only_when_present() {
+        let mut start = process_start(false);
+        assert!(json_of(&start).get("instructions").is_none());
+        let Event::ProcessStart { instructions, .. } = &mut start else {
+            unreachable!("process_start() returns process_start")
+        };
+        *instructions = vec![
+            InstructionLayer {
+                kind: "codex".into(),
+                loaded: false,
+                file_count: 0,
+                deduplicated: true,
+            },
+            InstructionLayer {
+                kind: "folder".into(),
+                loaded: true,
+                file_count: 2,
+                deduplicated: false,
+            },
+        ];
+        assert_eq!(
+            json_of(&start)["instructions"],
+            serde_json::json!([
+                {"kind": "codex", "loaded": false, "file_count": 0, "deduplicated": true},
+                {"kind": "folder", "loaded": true, "file_count": 2}
+            ])
+        );
+    }
+
     /// chela#1013 AC-A6: each input event serializes with its snake_case names and no
     /// text, and `process_start` names `input_events` only when it is on.
     #[test]
@@ -4568,18 +4678,8 @@ mod subagent_event_tests {
         assert_eq!(serde_json::to_value(InputKind::Turn).unwrap(), "turn");
         assert_eq!(serde_json::to_value(InputKind::Skip).unwrap(), "skip");
         assert_eq!(serde_json::to_value(InputKind::Quit).unwrap(), "quit");
-        let start = |input_events| Event::ProcessStart {
-            model: "m".to_string(),
-            cwd: "/".to_string(),
-            version: "0".to_string(),
-            interactive: true,
-            skill_count: 0,
-            mcp_server_count: 0,
-            parent_call_id: None,
-            input_events,
-        };
-        assert!(json_of(&start(false)).get("input_events").is_none());
-        assert_eq!(json_of(&start(true))["input_events"], true);
+        assert!(json_of(&process_start(false)).get("input_events").is_none());
+        assert_eq!(json_of(&process_start(true))["input_events"], true);
     }
 
     #[test]
@@ -4610,6 +4710,8 @@ mod subagent_event_tests {
             version: "0".to_string(),
             interactive: false,
             skill_count: 0,
+            skills: Vec::new(),
+            instructions: Vec::new(),
             mcp_server_count: 0,
             parent_call_id: Some("toolu_1".to_string()),
             input_events: false,
@@ -4623,6 +4725,8 @@ mod subagent_event_tests {
             version: "0".to_string(),
             interactive: false,
             skill_count: 0,
+            skills: Vec::new(),
+            instructions: Vec::new(),
             mcp_server_count: 0,
         };
         assert!(json_of(&plain).get("parent_call_id").is_none());

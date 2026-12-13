@@ -288,13 +288,29 @@ resume(session_id) -> session                           # reattach from SQLite s
   flight, events streaming; `stuck` = busy AND no event emitted for `stall_timeout`
   (default 600s) — kernel self-reports stuck via heartbeat, pool doesn't have to infer
   from pane-scraping.
-- **Instruction files (chela#1192 K6):** by default the system prompt reads
-  `~/.claude/CLAUDE.md` (or `$CLAUDE_CONFIG_HOME/CLAUDE.md`), the instruction files of the cwd
-  and of every parent directory, and a git status snapshot. `--no-user-instructions` (or
-  `CHELA_NO_USER_INSTRUCTIONS` set to `1` or `true`, any case) skips the global file and the
-  parent walk: only cwd files and the git snapshot remain. Subagent children inherit the env
-  variable, not the flag; `--orchestrate` / `--supervise` children get the flag. An `agent/` model
-  runs Claude Code, which reads its own instruction files: the flag does not reach it. `--self-test` reads cwd files only, with no global file and no snapshot.
+- **Instruction files (chela#1192 K6, chela#1322):** by default chela joins instruction layers
+  in this order, from least to most specific (later text takes precedence on conflicts):
+  1. `claude`: `~/.claude/CLAUDE.md` (or `$CLAUDE_CONFIG_HOME/CLAUDE.md`).
+  2. `codex`: `$CODEX_HOME/AGENTS.md` if `CODEX_HOME` is absolute; otherwise `~/.codex/AGENTS.md`.
+  3. `chela`: `$CHELA_HOME/instructions.md`.
+  4. `folder`: folder instruction files, from ancestors down to the cwd.
+
+  The Codex and chela global files must be regular files, not symlinks. Unreadable or
+  invalid UTF-8 files in these two layers are skipped with a one-line stderr warning.
+  The existing size limits apply: Claude and folder files get their legacy share of the
+  budget before Codex and chela use what remains. Budget allocation does not change the
+  display order. Identical normalized text is kept once, preferring Claude and folder files
+  over the two new globals. To skip an individual global layer,
+  set `instructions.load_claude`, `instructions.load_codex`, or `instructions.load_chela`
+  to `false` in `config.json`, for example `{"instructions":{"load_codex":false}}`.
+  All three default to `true`; these switches do not affect folder files.
+
+  `--no-user-instructions` (or `CHELA_NO_USER_INSTRUCTIONS` set to `1` or `true`, any case)
+  skips all global layers and the parent walk: only cwd files and the git status snapshot
+  remain. Subagent children inherit the env variable, not the flag; `--orchestrate` /
+  `--supervise` children get the flag. An `agent/` model runs Claude Code, which reads its
+  own instruction files: the flag does not reach it. `--self-test` reads cwd files only,
+  with no global layers and no git status snapshot.
 - **Event schema (stream-json, one JSON object per line):** `turn_start`, `thinking`,
   `tool_call {id, name, input}`, `tool_result {id, output, is_error}`,
   `policy_block {policy_id, reason}`, `policy_evaluated {tool_name, verdict:
@@ -324,6 +340,21 @@ resume(session_id) -> session                           # reattach from SQLite s
   `context_exhausted`, a budget or credit code, or `model_unavailable` from a typed provider
   signal only: Anthropic 404 `not_found_error`, an error `code` of `model_not_found`, z.ai
   code `1211`; chela#1309) and `retryable`; both are absent elsewhere (chela#1299).
+  - **`process_start` discovery metadata (chela#1392, chela#1322).** `skill_count` still
+    counts all discovered filesystem skills, including names omitted from `skills`.
+    `skills` is an array of `{name, source}` in `/skills` order, restricted to names matching
+    `^[a-z0-9][a-z0-9:_-]{0,63}$`. Sources are `project_commands` for flat or namespaced
+    `.claude/commands` and `project_skills` for `.claude/skills/*/SKILL.md`. Built-ins are
+    neither listed nor counted; `/skills` itself is unchanged and may show rejected names.
+    `instructions` is an array of `{kind, loaded, file_count}`, with optional
+    `deduplicated: true` when at least one file in that layer was suppressed as a duplicate.
+    `file_count` counts only files that contributed text, including partially truncated files;
+    `loaded` is true exactly when this count is positive. An absent, refused, unreadable, or
+    wholly budget-omitted file does not count. When any file contributes text, is deduplicated,
+    or could not be read in the Codex or chela global layer, the array reports all four kinds
+    (`claude`, `codex`, `chela`, `folder`) in prompt order.
+    Each array is omitted when empty. Neither array includes file paths, skill descriptions,
+    or file contents. The pre-existing `cwd` field is unchanged.
   - **(chela#1013) Plain-REPL input queue, opt-in.** With `CHELA_INPUT_EVENTS=1` and
     `--output-format stream-json`, plain `--interactive` adds `process_start.input_events:
     true` and two events that carry no text: `input_received {input_seq, disposition, waiting}`,

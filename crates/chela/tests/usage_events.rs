@@ -331,6 +331,27 @@ fn run_raw(
     args: &[&str],
     stdin: &str,
 ) -> (String, String, Option<i32>) {
+    if !args.contains(&"--resume") {
+        let _ = std::fs::remove_dir_all(root);
+    }
+    for sub in ["home", "chela-home", "tmp", "cwd"] {
+        std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
+    }
+    if let Some(config) = config {
+        std::fs::write(root.join("chela-home/config.json"), config).expect("write config");
+    }
+    run_prepared(root, model, tag, script, args, stdin)
+}
+
+/// Like `run_raw`, but leaves the caller's sandbox fixtures intact.
+fn run_prepared(
+    root: &std::path::Path,
+    model: &str,
+    tag: &str,
+    script: Vec<String>,
+    args: &[&str],
+    stdin: &str,
+) -> (String, String, Option<i32>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     // A6.32: startup always writes stderr, so the closed-stderr run closes it only once the
@@ -391,15 +412,6 @@ fn run_raw(
             };
         }
     });
-    if !args.contains(&"--resume") {
-        let _ = std::fs::remove_dir_all(root);
-    }
-    for sub in ["home", "chela-home", "tmp", "cwd"] {
-        std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
-    }
-    if let Some(config) = config {
-        std::fs::write(root.join("chela-home/config.json"), config).expect("write config");
-    }
     if tag == "proactive-preset-stop" {
         std::fs::create_dir(root.join("chela-home/proactive")).unwrap();
         std::fs::write(root.join("chela-home/proactive/STOP-chela"), "hard\n").unwrap();
@@ -1940,6 +1952,154 @@ fn version_names_the_commit_and_process_start_agrees() {
             .unwrap_or_else(|| panic!("no process_start: {evs:?}\nstderr:\n{err}"));
         assert_eq!(start["version"], version, "process_start vs --version");
     }
+}
+
+/// W3-F S5: one-shot startup metadata is a safe subset of the unchanged `/skills` output.
+#[test]
+fn one_shot_process_start_lists_public_skills_and_instruction_layers() {
+    const DESCRIPTION: &str = "w3f-skill-description-canary";
+    const INSTRUCTIONS: &str = "w3f-instruction-text-canary";
+    let sandbox = tempfile::tempdir().expect("create sandbox");
+    let root = sandbox.path().canonicalize().expect("resolve sandbox");
+    let cwd = root.join("cwd");
+    for dir in [
+        "home",
+        "chela-home",
+        "tmp",
+        "cwd/.claude/commands/team",
+        "cwd/.claude/skills/zebra",
+    ] {
+        std::fs::create_dir_all(root.join(dir)).expect("create fixture directory");
+    }
+    for file in [
+        ".claude/commands/Bad Name.md",
+        ".claude/commands/alpha.md",
+        ".claude/commands/team/check.md",
+        ".claude/skills/zebra/SKILL.md",
+    ] {
+        std::fs::write(
+            cwd.join(file),
+            format!("---\ndescription: {DESCRIPTION}\n---\nSkill body\n"),
+        )
+        .expect("write skill fixture");
+    }
+    std::fs::write(cwd.join("AGENTS.md"), INSTRUCTIONS).expect("write folder instructions");
+
+    let (stdout, stderr, code) = run_prepared(
+        &root,
+        MODEL,
+        "w3f-skills-text",
+        vec![text(CACHED)],
+        &["--interactive", "--output-format", "text"],
+        "/skills\n",
+    );
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    let listing = format!("{stdout}\n{stderr}");
+    let names: Vec<_> = listing
+        .lines()
+        .filter_map(|line| {
+            line.trim_start()
+                .strip_prefix('/')?
+                .strip_suffix(DESCRIPTION)
+                .map(str::trim_end)
+        })
+        .collect();
+    assert_eq!(
+        names,
+        ["Bad Name", "alpha", "team:check", "zebra"],
+        "{listing}"
+    );
+
+    // Project scope accepts only the cwd instructions, independent of ancestor files.
+    let (stdout, stderr, code) = run_prepared(
+        &root,
+        MODEL,
+        "w3f-skills-json",
+        vec![text(CACHED)],
+        &["--no-user-instructions", "-p", "hi"],
+        "",
+    );
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    let start = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("stream-json event"))
+        .find(|event| event["type"] == "process_start")
+        .unwrap_or_else(|| panic!("missing process_start: {stdout}\n{stderr}"));
+    assert_eq!(start["interactive"], false);
+    assert_eq!(start["cwd"], cwd.to_str().expect("UTF-8 cwd"));
+    assert_eq!(start["skill_count"], names.len());
+    assert_eq!(
+        start["skills"],
+        serde_json::json!([
+            {"name": names[1], "source": "project_commands"},
+            {"name": names[2], "source": "project_commands"},
+            {"name": names[3], "source": "project_skills"},
+        ]),
+        "expected the allowlisted /skills entries in order: {start}"
+    );
+    assert_eq!(
+        start["instructions"],
+        serde_json::json!([
+            {"kind": "claude", "loaded": false, "file_count": 0},
+            {"kind": "codex", "loaded": false, "file_count": 0},
+            {"kind": "chela", "loaded": false, "file_count": 0},
+            {"kind": "folder", "loaded": true, "file_count": 1},
+        ])
+    );
+    let wire = start.to_string();
+    for private in [
+        "Bad Name",
+        DESCRIPTION,
+        INSTRUCTIONS,
+        ".claude",
+        "AGENTS.md",
+    ] {
+        assert!(!wire.contains(private), "leaked {private:?}: {wire}");
+    }
+}
+
+#[test]
+fn one_shot_skips_malformed_global_instruction_layers() {
+    const CANARY: &str = "w3f-private-instruction-text";
+    let sandbox = tempfile::tempdir().expect("create sandbox");
+    let root = sandbox.path().canonicalize().expect("resolve sandbox");
+    for dir in ["home/.codex", "chela-home", "tmp", "cwd"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let malformed = [CANARY.as_bytes(), &[0xff]].concat();
+    for file in ["home/.codex/AGENTS.md", "chela-home/instructions.md"] {
+        std::fs::write(root.join(file), &malformed).unwrap();
+    }
+
+    let (stdout, stderr, code) = run_prepared(
+        &root,
+        MODEL,
+        "w3f-malformed-globals",
+        vec![text(CACHED)],
+        &["-p", "hi"],
+        "",
+    );
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    let start = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("stream-json event"))
+        .find(|event| event["type"] == "process_start")
+        .expect("process_start");
+    let layers = start["instructions"]
+        .as_array()
+        .expect("instruction layers");
+    for kind in ["codex", "chela"] {
+        let layer = layers.iter().find(|layer| layer["kind"] == kind).unwrap();
+        assert_eq!(layer["loaded"], false);
+        assert_eq!(layer["file_count"], 0);
+        let warning = format!("[prompt] WARNING: skipping unreadable {kind} global instructions");
+        assert_eq!(
+            stderr.lines().filter(|line| *line == warning).count(),
+            1,
+            "{stderr}"
+        );
+    }
+    assert!(!stdout.contains(CANARY) && !stderr.contains(CANARY));
 }
 
 /// The saved spend of the session a run in `root` left behind.

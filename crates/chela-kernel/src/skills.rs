@@ -15,9 +15,27 @@ fn dirs_next_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
+/// Where a filesystem skill was discovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillSource {
+    ProjectCommands,
+    ProjectSkills,
+}
+
+impl SkillSource {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ProjectCommands => "project_commands",
+            Self::ProjectSkills => "project_skills",
+        }
+    }
+}
+
 /// A single discovered skill definition.
 #[derive(Debug, Clone)]
 pub struct SkillDef {
+    pub source: SkillSource,
     /// Skill name, e.g. `"prp-core:prp-plan"` or `"recap"`.
     pub name: String,
     /// Description extracted from YAML frontmatter, or a default.
@@ -79,6 +97,24 @@ impl SkillRegistry {
         let mut names: Vec<&str> = self.skills.keys().map(String::as_str).collect();
         names.sort_unstable();
         names
+    }
+
+    /// Total discovered count and the syntax-checked names and sources safe for startup metadata.
+    #[must_use]
+    pub fn listing(&self) -> (usize, Vec<(String, SkillSource)>) {
+        let entries = self
+            .skill_names()
+            .into_iter()
+            .filter(|name| {
+                let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+                let mut bytes = name.bytes();
+                name.len() <= 64
+                    && bytes.next().is_some_and(alnum)
+                    && bytes.all(|b| alnum(b) || matches!(b, b':' | b'_' | b'-'))
+            })
+            .map(|name| (name.to_owned(), self.skills[name].source))
+            .collect();
+        (self.len(), entries)
     }
 
     /// Sorted list of `(name, first_line_of_description)` pairs.
@@ -165,6 +201,7 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                                     name,
                                     description: fm.description,
                                     file_path: path,
+                                    source: SkillSource::ProjectCommands,
                                     argument_hint: fm.argument_hint,
                                 }
                             });
@@ -193,6 +230,7 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                                                     name,
                                                     description: fm.description,
                                                     file_path: sub_path,
+                                                    source: SkillSource::ProjectCommands,
                                                     argument_hint: fm.argument_hint,
                                                 }
                                             });
@@ -237,6 +275,7 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                                         name,
                                         description: fm.description,
                                         file_path: skill_file,
+                                        source: SkillSource::ProjectSkills,
                                         argument_hint: fm.argument_hint,
                                     }
                                 });
@@ -355,6 +394,40 @@ mod tests {
         fs::create_dir_all(&dir).expect("create temp dir");
         fs::write(dir.join(".git"), "gitdir-marker-for-tests\n").expect("write .git marker");
         dir
+    }
+
+    #[test]
+    fn listing_reports_sources_and_only_safe_names() {
+        let dir = test_dir("listing");
+        let commands = dir.join(".claude/commands");
+        let package = dir.join(".claude/skills/z-package");
+        fs::create_dir_all(commands.join("ns")).unwrap();
+        fs::create_dir_all(&package).unwrap();
+        let description = "---\ndescription: /private/credential-marker\n---\n";
+        for name in ["a", "ns/check", "Bad Name", "-flag", "name..secret"] {
+            fs::write(commands.join(format!("{name}.md")), description).unwrap();
+        }
+        fs::write(commands.join(format!("{}.md", "b".repeat(65))), description).unwrap();
+        fs::write(package.join("SKILL.md"), description).unwrap();
+        // Slash is not a filesystem basename; test that boundary directly.
+        let mut registry = SkillRegistry::discover(&dir);
+        registry
+            .skills
+            .insert("../x".into(), registry.skills["a"].clone());
+        let (count, entries) = registry.listing();
+        assert_eq!(count, 8);
+        assert_eq!(
+            entries
+                .into_iter()
+                .map(|(name, source)| (name, source.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a".to_owned(), "project_commands"),
+                ("ns:check".to_owned(), "project_commands"),
+                ("z-package".to_owned(), "project_skills")
+            ]
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

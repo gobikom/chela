@@ -297,8 +297,27 @@ impl SandboxTmux {
     }
 }
 
+/// Controls which global instruction layers are read in Full scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstructionsConfig {
+    pub load_claude: bool,
+    pub load_codex: bool,
+    pub load_chela: bool,
+}
+
+impl Default for InstructionsConfig {
+    fn default() -> Self {
+        Self {
+            load_claude: true,
+            load_codex: true,
+            load_chela: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChelaConfig {
+    instructions: InstructionsConfig,
     sandbox_preset: Option<SandboxPreset>,
     sandbox_gh: SandboxGh,
     sandbox_tmux: SandboxTmux,
@@ -581,6 +600,7 @@ impl ChelaConfig {
             allow_private_fetch: false,
             milestones: false,
             agent_progress: false,
+            instructions: InstructionsConfig::default(),
             hooks: serde_json::Value::Null,
             verify: VerifyConfig::default(),
             budget_max_output_tokens: None,
@@ -764,6 +784,9 @@ impl ChelaConfig {
                     message: "expected a boolean".to_string(),
                 })?;
             }
+        }
+        if let Some(instructions) = object.get("instructions") {
+            self.instructions = parse_instructions_config(instructions, self.instructions)?;
         }
         if let Some(hooks) = object.get("hooks") {
             self.hooks = hooks.clone();
@@ -1076,6 +1099,11 @@ impl ChelaConfig {
     #[must_use]
     pub fn hooks(&self) -> &serde_json::Value {
         &self.hooks
+    }
+
+    #[must_use]
+    pub fn instructions(&self) -> InstructionsConfig {
+        self.instructions
     }
 
     #[must_use]
@@ -1421,6 +1449,41 @@ fn parse_oauth(value: &Value) -> Result<OAuthConfig, ConfigError> {
     })
 }
 
+fn parse_instructions_config(
+    value: &Value,
+    mut config: InstructionsConfig,
+) -> Result<InstructionsConfig, ConfigError> {
+    let object = value.as_object().ok_or_else(|| ConfigError::Field {
+        key: "instructions",
+        message: "expected an object".to_string(),
+    })?;
+    for (key, qualified, slot) in [
+        (
+            "load_claude",
+            "instructions.load_claude",
+            &mut config.load_claude,
+        ),
+        (
+            "load_codex",
+            "instructions.load_codex",
+            &mut config.load_codex,
+        ),
+        (
+            "load_chela",
+            "instructions.load_chela",
+            &mut config.load_chela,
+        ),
+    ] {
+        if let Some(value) = object.get(key) {
+            *slot = value.as_bool().ok_or_else(|| ConfigError::Field {
+                key: qualified,
+                message: "expected a boolean".to_string(),
+            })?;
+        }
+    }
+    Ok(config)
+}
+
 fn parse_verify_config(value: &Value) -> Result<VerifyConfig, ConfigError> {
     let object = value.as_object().ok_or_else(|| ConfigError::Field {
         key: "verify",
@@ -1699,6 +1762,29 @@ mod tests {
     /// Home value for tests that do not care where it points.
     fn nowhere() -> PathBuf {
         PathBuf::from("/nonexistent-chela-home")
+    }
+
+    #[test]
+    fn instructions_config_defaults_and_independent_opt_out() {
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        let defaults = config.instructions();
+        assert!(defaults.load_claude && defaults.load_codex && defaults.load_chela);
+        for key in ["load_codex", "load_chela", "load_claude"] {
+            config
+                .apply_file(
+                    &serde_json::json!({"instructions": {(key): false}}),
+                    Path::new("config.json"),
+                )
+                .unwrap();
+        }
+        let settings = config.instructions();
+        assert!(!settings.load_claude && !settings.load_codex && !settings.load_chela);
+        assert!(config
+            .apply_file(
+                &serde_json::json!({"instructions": {"load_codex": "false"}}),
+                Path::new("config.json")
+            )
+            .is_err());
     }
 
     fn temp_home(label: &str) -> PathBuf {

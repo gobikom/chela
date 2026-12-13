@@ -392,13 +392,17 @@ env -u CHELA_TRUSTED_PATHS chela -p "<review prompt>" --cwd <bundle> \
   `env -u` above. Never point `--cwd` at `$HOME` or at any directory that contains a credential or
   secrets store (`~/.config/chela`, `~/.codex`, `~/.claude`).
 - `--sandbox read-only` also refuses `write_file`/`edit_file` if a tool list ever widens.
-- The model's prompt also carries inputs chela loads itself, outside the file tools and not
-  switchable by any flag: instruction files from `--cwd` and every parent directory (`CLAUDE.md`,
-  `AGENTS.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `.claude/AGENTS.md`,
-  `.claude/instructions.md`), the global `CLAUDE.md` (`$CLAUDE_CONFIG_HOME` or `~/.claude`), prompt
-  overrides in `<cwd>/.chela/prompt/` and `$CHELA_HOME/prompt/`, the names of skills found under
+- The model's prompt also carries inputs chela loads itself, outside the file tools: instruction
+  files from `--cwd` and every parent directory (`CLAUDE.md`, `AGENTS.md`, `CLAUDE.local.md`,
+  `.claude/CLAUDE.md`, `.claude/AGENTS.md`, `.claude/instructions.md`), global instructions from
+  `$CLAUDE_CONFIG_HOME/CLAUDE.md` (or `~/.claude/CLAUDE.md`), `$CODEX_HOME/AGENTS.md` (or
+  `~/.codex/AGENTS.md`), and `$CHELA_HOME/instructions.md`, prompt overrides in
+  `<cwd>/.chela/prompt/` and `$CHELA_HOME/prompt/`, the names of skills found under
   `.claude/commands` and `.claude/skills`, and the branch line and changed-file count of the
-  enclosing repository's `git status`. Treat the bundle as untrusted input: stage it in a directory
+  enclosing repository's `git status`. Disable individual global files with
+  `instructions.load_claude`, `instructions.load_codex`, or `instructions.load_chela` in
+  `config.json`; `--no-user-instructions` skips the globals and parent instructions.
+  Treat the bundle as untrusted input: stage it in a directory
   outside any git repository, with no `.chela/`, `.claude/`, `CLAUDE*.md` or `AGENTS.md` of the
   PR under review, and none of your own above it.
 - The default trusted root is `.task-state` in the PARENT of `$CHELA_HOME` (`~/.task-state` for

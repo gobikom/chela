@@ -6,6 +6,7 @@
 //! 1K-LOC upstream config loader. Instruction-file discovery, the git snapshot,
 //! and the prompt-budget truncation are kept verbatim. See PATCHES.md.
 
+use crate::config::{default_home, InstructionsConfig};
 use chela_context::{AcStatus, TaskState};
 
 use std::fs;
@@ -166,21 +167,78 @@ pub enum InstructionScope {
     Hermetic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstructionLayerKind {
+    Claude,
+    Codex,
+    Chela,
+    Folder,
+}
+
+impl InstructionLayerKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Chela => "chela",
+            Self::Folder => "folder",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionLayerSummary {
+    pub kind: InstructionLayerKind,
+    pub loaded: bool,
+    pub file_count: usize,
+    pub read_failed: bool,
+    pub deduplicated: bool,
+}
+
 impl ProjectContext {
+    /// `Full` reads the enabled global layers (all on by default); use `Project` or
+    /// `Hermetic` to avoid reading user-level instructions.
     pub fn discover(
         cwd: impl Into<PathBuf>,
         current_date: impl Into<String>,
         scope: InstructionScope,
     ) -> std::io::Result<Self> {
-        let cwd = cwd.into();
-        let instruction_files = discover_instruction_files(&cwd, scope)?;
-        Ok(Self {
-            cwd,
-            current_date: current_date.into(),
-            git_status: None,
-            git_diff: None,
-            instruction_files,
-        })
+        Ok(Self::discover_layers(
+            cwd.into(),
+            current_date.into(),
+            scope,
+            InstructionsConfig::default(),
+            default_home().ok().as_deref(),
+        )?
+        .0)
+    }
+
+    fn discover_layers(
+        cwd: PathBuf,
+        current_date: String,
+        scope: InstructionScope,
+        settings: InstructionsConfig,
+        chela_home: Option<&Path>,
+    ) -> std::io::Result<(Self, Vec<InstructionLayerSummary>, Option<String>)> {
+        let home = std::env::var_os("HOME");
+        let claude = std::env::var_os("CLAUDE_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| PathBuf::from(h).join(".claude")));
+        let codex = codex_config_home(std::env::var_os("CODEX_HOME"), home);
+        let (instruction_files, summary, rendered) =
+            discover_instruction_files(&cwd, scope, settings, claude, codex, chela_home)?;
+        Ok((
+            Self {
+                cwd,
+                current_date,
+                git_status: None,
+                git_diff: None,
+                instruction_files,
+            },
+            summary,
+            rendered,
+        ))
     }
 
     pub fn discover_with_git(
@@ -189,12 +247,16 @@ impl ProjectContext {
         scope: InstructionScope,
     ) -> std::io::Result<Self> {
         let mut context = Self::discover(cwd, current_date, scope)?;
+        context.load_git(scope);
+        Ok(context)
+    }
+
+    fn load_git(&mut self, scope: InstructionScope) {
         // chela#418: git < 2.40 cannot be hardened — no snapshot beats an unhardened one.
         if scope != InstructionScope::Hermetic && chela_context::attr_source_supported() {
-            context.git_status = read_git_status(&context.cwd);
-            context.git_diff = read_git_diff(&context.cwd);
+            self.git_status = read_git_status(&self.cwd);
+            self.git_diff = read_git_diff(&self.cwd);
         }
-        Ok(context)
     }
 }
 
@@ -341,6 +403,14 @@ impl SystemPromptBuilder {
 
     #[must_use]
     pub fn build(&self) -> Vec<String> {
+        let instructions = self.project_context.as_ref().and_then(|context| {
+            (!context.instruction_files.is_empty())
+                .then(|| render_instruction_files(&context.instruction_files))
+        });
+        self.build_with_instructions(instructions)
+    }
+
+    fn build_with_instructions(&self, instructions: Option<String>) -> Vec<String> {
         // chela#577 (R3): override resolution uses the builder's explicit cwd,
         // falling back to the process cwd only when no project context is set.
         let project_root = self.project_context.as_ref().map(|ctx| ctx.cwd.as_path());
@@ -354,10 +424,8 @@ impl SystemPromptBuilder {
         ];
         if let Some(project_context) = &self.project_context {
             sections.push(render_project_context(project_context));
-            if !project_context.instruction_files.is_empty() {
-                sections.push(render_instruction_files(&project_context.instruction_files));
-            }
         }
+        sections.extend(instructions);
         sections.extend(self.append_sections.iter().cloned());
         sections
     }
@@ -472,9 +540,33 @@ fn is_oversized_instruction(content: &str) -> bool {
     content.chars().count() > MAX_INSTRUCTION_FILE_CHARS
 }
 
-type Found = std::io::Result<Vec<ContextFile>>;
+type Found = std::io::Result<(
+    Vec<ContextFile>,
+    Vec<InstructionLayerSummary>,
+    Option<String>,
+)>;
 
-fn discover_instruction_files(cwd: &Path, scope: InstructionScope) -> Found {
+fn codex_config_home(
+    explicit: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    explicit
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            home.filter(|path| !path.is_empty())
+                .map(|path| PathBuf::from(path).join(".codex"))
+        })
+}
+
+fn discover_instruction_files(
+    cwd: &Path,
+    scope: InstructionScope,
+    settings: InstructionsConfig,
+    claude_home: Option<PathBuf>,
+    codex_home: Option<PathBuf>,
+    chela_home: Option<&Path>,
+) -> Found {
     // chela#1192 K6: only `Full` walks the parents and reads the global file.
     let full = scope == InstructionScope::Full;
     let mut directories = Vec::new();
@@ -485,19 +577,46 @@ fn discover_instruction_files(cwd: &Path, scope: InstructionScope) -> Found {
     }
     directories.reverse();
 
-    let mut files = Vec::new();
-
-    // Global user instructions: ~/.claude/CLAUDE.md (parity with claude CLI).
-    // CLAUDE_CONFIG_HOME overrides the default $HOME/.claude location.
-    // Inserted first so global rules appear before project-level overrides.
-    let claude_config_home = std::env::var_os("CLAUDE_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))
-        .filter(|_| full);
-    if let Some(config_home) = claude_config_home {
-        push_context_file(&mut files, config_home.join("CLAUDE.md"))?;
+    use InstructionLayerKind::{Chela, Claude, Codex, Folder};
+    let mut summary = [Claude, Codex, Chela, Folder].map(|kind| InstructionLayerSummary {
+        kind,
+        loaded: false,
+        file_count: 0,
+        read_failed: false,
+        deduplicated: false,
+    });
+    let mut tagged = Vec::new();
+    for (layer, (enabled, path)) in summary.iter_mut().zip([
+        (
+            settings.load_claude,
+            claude_home.map(|h| h.join("CLAUDE.md")),
+        ),
+        (settings.load_codex, codex_home.map(|h| h.join("AGENTS.md"))),
+        (
+            settings.load_chela,
+            chela_home.map(|h| h.join("instructions.md")),
+        ),
+    ]) {
+        if let Some(path) = path.filter(|_| full && enabled) {
+            let kind = layer.kind;
+            match read_context_file(path, kind != Claude) {
+                Ok(Some(file)) => tagged.push((kind, file)),
+                Ok(None) => {}
+                Err(error) if kind == Claude => return Err(error),
+                Err(_) => {
+                    use std::io::Write as _;
+                    layer.read_failed = true;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "[prompt] WARNING: skipping unreadable {} global instructions",
+                        kind.as_str()
+                    );
+                }
+            }
+        }
     }
 
+    let mut files = Vec::new();
     for dir in directories {
         let mut has_baseline = false;
 
@@ -520,12 +639,53 @@ fn discover_instruction_files(cwd: &Path, scope: InstructionScope) -> Found {
             }
         }
     }
-    Ok(dedupe_instruction_files(files))
+    tagged.extend(files.into_iter().map(|file| (Folder, file)));
+    let (rendered, files) = render_layered_instructions(tagged, &mut summary);
+    Ok((files, summary.to_vec(), rendered))
 }
 
 fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf) -> std::io::Result<bool> {
-    match fs::read_to_string(&path) {
-        Ok(content) if !content.trim().is_empty() => {
+    let Some(file) = read_context_file(path, false)? else {
+        return Ok(false);
+    };
+    files.push(file);
+    Ok(true)
+}
+
+fn read_regular_instruction(path: &Path) -> std::io::Result<Option<String>> {
+    use std::io::Read as _;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    let mut file = match options.open(path) {
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        result => result?,
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(Some(content))
+}
+
+fn read_context_file(path: PathBuf, regular_only: bool) -> std::io::Result<Option<ContextFile>> {
+    let content = if regular_only {
+        read_regular_instruction(&path)
+    } else {
+        fs::read_to_string(&path).map(Some)
+    };
+    match content {
+        Ok(Some(content)) if !content.trim().is_empty() => {
             if is_oversized_instruction(&content) {
                 eprintln!(
                     "[prompt] WARNING: {} is {} chars — only the first {} will be included. Consider trimming this file.",
@@ -534,11 +694,10 @@ fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf) -> std::io::Re
                     MAX_INSTRUCTION_FILE_CHARS,
                 );
             }
-            files.push(ContextFile { path, content });
-            Ok(true)
+            Ok(Some(ContextFile { path, content }))
         }
-        Ok(_) => Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -627,40 +786,84 @@ fn render_instruction_files(files: &[ContextFile]) -> String {
     let mut sections = vec!["# Claude instructions".to_string()];
     let mut remaining_chars = MAX_TOTAL_INSTRUCTION_CHARS;
     for file in files {
-        if remaining_chars == 0 {
-            sections.push(
-                "_Additional instruction content omitted after reaching the prompt budget._"
-                    .to_string(),
-            );
+        let Some(body) = take_instruction_body(file, &mut remaining_chars) else {
+            sections.push(INSTRUCTION_BUDGET_OMISSION.to_string());
             break;
-        }
-
-        let raw_content = truncate_instruction_content(&file.content, remaining_chars);
-        let rendered_content = render_instruction_content(&raw_content);
-        let consumed = rendered_content.chars().count().min(remaining_chars);
-        remaining_chars = remaining_chars.saturating_sub(consumed);
-
+        };
         sections.push(format!("## {}", describe_instruction_file(file, files)));
-        sections.push(rendered_content);
+        sections.push(body);
     }
     sections.join("\n\n")
 }
 
-fn dedupe_instruction_files(files: Vec<ContextFile>) -> Vec<ContextFile> {
-    let mut deduped = Vec::new();
-    let mut seen_hashes = Vec::new();
-
-    for file in files {
-        let normalized = normalize_instruction_content(&file.content);
-        let hash = stable_content_hash(&normalized);
-        if seen_hashes.contains(&hash) {
-            continue;
+fn render_layered_instructions(
+    tagged: Vec<(InstructionLayerKind, ContextFile)>,
+    summary: &mut [InstructionLayerSummary],
+) -> (Option<String>, Vec<ContextFile>) {
+    use InstructionLayerKind::{Chela, Codex};
+    let mut remaining = MAX_TOTAL_INSTRUCTION_CHARS;
+    let mut seen = std::collections::HashSet::new();
+    let mut bodies = vec![None; tagged.len()];
+    let mut omitted = false;
+    let mut kept = vec![false; tagged.len()];
+    // Allocate to the legacy files first so the two new layers cannot displace them.
+    // Keep output in discovery order, independent of allocation order.
+    for new_global in [false, true] {
+        for (index, (kind, file)) in tagged.iter().enumerate() {
+            if matches!(kind, Codex | Chela) != new_global {
+                continue;
+            }
+            let layer = summary
+                .iter_mut()
+                .find(|entry| entry.kind == *kind)
+                .unwrap();
+            if !seen.insert(stable_content_hash(&normalize_instruction_content(
+                &file.content,
+            ))) {
+                layer.deduplicated = true;
+                continue;
+            }
+            kept[index] = true;
+            if let Some(body) = take_instruction_body(file, &mut remaining) {
+                layer.loaded = true;
+                layer.file_count += 1;
+                bodies[index] = Some(body);
+            } else {
+                omitted = true;
+            }
         }
-        seen_hashes.push(hash);
-        deduped.push(file);
     }
+    let (files, bodies): (Vec<_>, Vec<_>) = tagged
+        .into_iter()
+        .zip(kept.into_iter().zip(bodies))
+        .filter_map(|((_, file), (keep, body))| keep.then_some((file, body)))
+        .unzip();
+    let rendered = (!files.is_empty()).then(|| {
+        let mut sections = vec!["# Claude instructions".to_string()];
+        for (file, body) in files.iter().zip(bodies) {
+            if let Some(body) = body {
+                sections.push(format!("## {}", describe_instruction_file(file, &files)));
+                sections.push(body);
+            }
+        }
+        if omitted {
+            sections.push(INSTRUCTION_BUDGET_OMISSION.to_string());
+        }
+        sections.join("\n\n")
+    });
+    (rendered, files)
+}
 
-    deduped
+const INSTRUCTION_BUDGET_OMISSION: &str =
+    "_Additional instruction content omitted after reaching the prompt budget._";
+
+fn take_instruction_body(file: &ContextFile, remaining: &mut usize) -> Option<String> {
+    if *remaining == 0 {
+        return None;
+    }
+    let body = render_instruction_content(&truncate_instruction_content(&file.content, *remaining));
+    *remaining = remaining.saturating_sub(body.chars().count());
+    Some(body)
 }
 
 fn normalize_instruction_content(content: &str) -> String {
@@ -732,13 +935,41 @@ pub fn load_system_prompt(
     model_name: impl Into<String>,
     scope: InstructionScope,
 ) -> Result<Vec<String>, PromptBuildError> {
-    let cwd = cwd.into();
-    let project_context = ProjectContext::discover_with_git(&cwd, current_date.into(), scope)?;
+    load_system_prompt_with_layers(
+        cwd,
+        current_date,
+        os_name,
+        os_version,
+        model_name,
+        scope,
+        None,
+    )
+    .map(|(sections, _)| sections)
+}
+
+/// Build the prompt and report layer metadata from the same discovery pass.
+pub fn load_system_prompt_with_layers(
+    cwd: impl Into<PathBuf>,
+    current_date: impl Into<String>,
+    os_name: impl Into<String>,
+    os_version: impl Into<String>,
+    model_name: impl Into<String>,
+    scope: InstructionScope,
+    config: Option<&crate::config::ChelaConfig>,
+) -> Result<(Vec<String>, Vec<InstructionLayerSummary>), PromptBuildError> {
+    let fallback_home = config.is_none().then(|| default_home().ok()).flatten();
+    let (settings, home) = config.map_or(
+        (InstructionsConfig::default(), fallback_home.as_deref()),
+        |config| (config.instructions(), Some(config.home())),
+    );
+    let (mut project_context, layers, rendered) =
+        ProjectContext::discover_layers(cwd.into(), current_date.into(), scope, settings, home)?;
+    project_context.load_git(scope);
     let sections = SystemPromptBuilder::new()
         .with_model_name(model_name)
         .with_os(os_name, os_version)
         .with_project_context(project_context)
-        .build();
+        .build_with_instructions(rendered);
 
     let effective = strip_boundary_marker(&sections);
     let effective_chars: usize = effective.iter().map(|s| s.len()).sum();
@@ -758,7 +989,7 @@ pub fn load_system_prompt(
         }
     }
 
-    Ok(sections)
+    Ok((sections, layers))
 }
 
 fn get_simple_intro_section(project_root: Option<&Path>) -> String {
@@ -972,6 +1203,191 @@ mod tests {
             Some(v) => std::env::set_var("CHELA_HOME", v),
             None => std::env::remove_var("CHELA_HOME"),
         }
+    }
+
+    #[test]
+    fn layered_instructions_order_missing_scope_and_limits() {
+        use super::{discover_instruction_files, InstructionLayerKind::*};
+        use crate::config::InstructionsConfig;
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let fixture = tempfile::tempdir_in(root).unwrap();
+        let home = fixture.path().join("home");
+        let codex = home.join(".codex");
+        let claude = home.join(".claude");
+        let chela = home.join(".chela");
+        let cwd = fixture.path().join("project/child");
+        for dir in [&codex, &claude, &chela, &cwd] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let settings = InstructionsConfig::default();
+        let discover = |scope, settings, codex: &Path| {
+            discover_instruction_files(
+                &cwd,
+                scope,
+                settings,
+                Some(claude.clone()),
+                Some(codex.to_owned()),
+                Some(&chela),
+            )
+            .unwrap()
+        };
+        let full = InstructionScope::Full;
+        let codex_file = codex.join("AGENTS.md");
+        let chela_file = chela.join("instructions.md");
+        let claude_file = claude.join("CLAUDE.md");
+        let (_, missing, _) = discover(full, settings, &codex);
+        assert_eq!(missing.len(), 4);
+        assert!(missing
+            .iter()
+            .all(|entry| !entry.loaded && entry.file_count == 0));
+        fs::write(&claude_file, "claude-marker").unwrap();
+        fs::write(&codex_file, "codex-marker").unwrap();
+        fs::write(&chela_file, "chela-marker").unwrap();
+        fs::write(cwd.parent().unwrap().join("AGENTS.md"), "parent-marker").unwrap();
+        fs::write(cwd.join("AGENTS.md"), "cwd-marker").unwrap();
+        let (_, layers, rendered) = discover(full, settings, &codex);
+        let rendered = rendered.unwrap();
+        let markers = [
+            "claude-marker",
+            "codex-marker",
+            "chela-marker",
+            "parent-marker",
+            "cwd-marker",
+        ];
+        assert!(markers
+            .windows(2)
+            .all(|pair| rendered.find(pair[0]).unwrap() < rendered.find(pair[1]).unwrap()));
+        assert_eq!(
+            layers
+                .iter()
+                .map(|entry| (entry.kind, entry.loaded, entry.file_count))
+                .collect::<Vec<_>>(),
+            [
+                (Claude, true, 1),
+                (Codex, true, 1),
+                (Chela, true, 1),
+                (Folder, true, 2)
+            ]
+        );
+        for scope in [InstructionScope::Project, InstructionScope::Hermetic] {
+            let (files, layers, _) = discover(scope, settings, &codex);
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].content, "cwd-marker");
+            assert!(layers[..3].iter().all(|entry| !entry.loaded));
+        }
+        for disabled in [Claude, Codex, Chela] {
+            let opt_out = InstructionsConfig {
+                load_claude: disabled != Claude,
+                load_codex: disabled != Codex,
+                load_chela: disabled != Chela,
+            };
+            let (_, layers, _) = discover(full, opt_out, &codex);
+            assert_eq!(
+                layers
+                    .iter()
+                    .filter(|entry| !entry.loaded)
+                    .map(|entry| entry.kind)
+                    .collect::<Vec<_>>(),
+                [disabled]
+            );
+        }
+        let override_dir = fixture.path().join("override");
+        fs::create_dir(&override_dir).unwrap();
+        fs::write(override_dir.join("AGENTS.md"), "override-marker").unwrap();
+        let resolved = super::codex_config_home(
+            Some(override_dir.clone().into_os_string()),
+            Some(home.clone().into_os_string()),
+        )
+        .unwrap();
+        let (files, _, _) = discover(full, settings, &resolved);
+        assert!(files.iter().any(|file| file.content == "override-marker"));
+        assert_eq!(
+            super::codex_config_home(Some(Default::default()), Some(home.into_os_string())),
+            Some(codex.clone())
+        );
+        fs::write(&codex_file, "claude-marker").unwrap();
+        fs::write(
+            &chela_file,
+            format!(
+                "{}end-marker",
+                "z".repeat(super::MAX_INSTRUCTION_FILE_CHARS)
+            ),
+        )
+        .unwrap();
+        let (_, layers, rendered) = discover(full, settings, &codex);
+        assert!(!layers[1].loaded);
+        assert!(layers[1].deduplicated);
+        let rendered = rendered.unwrap();
+        assert_eq!(rendered.matches("claude-marker").count(), 1);
+        assert!(rendered.contains("[truncated]") && !rendered.contains("end-marker"));
+        fs::remove_file(&codex_file).unwrap();
+        fs::remove_file(&chela_file).unwrap();
+        fs::create_dir(&codex_file).unwrap();
+        fs::create_dir(&chela_file).unwrap();
+        let (_, layers, _) = discover(full, settings, &codex);
+        assert!(!layers[1].loaded && !layers[2].loaded);
+        #[cfg(unix)]
+        for file in [codex_file, chela_file] {
+            fs::remove_dir(&file).unwrap();
+            std::os::unix::fs::symlink(&claude_file, file).unwrap();
+        }
+        let (_, layers, _) = discover(full, settings, &codex);
+        assert!(!layers[1].loaded && !layers[2].loaded);
+    }
+
+    #[test]
+    fn instruction_budget_preserves_folder_text_and_counts_only_contributors() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("project");
+        let claude = root.path().join("claude");
+        let codex = root.path().join("codex");
+        let chela = root.path().join("chela");
+        for dir in [&cwd, &claude, &codex, &chela] {
+            fs::create_dir(dir).unwrap();
+        }
+        for (path, ch) in [
+            (claude.join("CLAUDE.md"), "a"),
+            (codex.join("AGENTS.md"), "b"),
+            (chela.join("instructions.md"), "c"),
+        ] {
+            fs::write(path, ch.repeat(4500)).unwrap();
+        }
+        fs::write(
+            cwd.join("AGENTS.md"),
+            format!("folder-canary{}", "d".repeat(4500)),
+        )
+        .unwrap();
+        let (_, layers, rendered) = super::discover_instruction_files(
+            &cwd,
+            InstructionScope::Full,
+            crate::config::InstructionsConfig::default(),
+            Some(claude),
+            Some(codex),
+            Some(&chela),
+        )
+        .unwrap();
+        let rendered = rendered.unwrap();
+        assert!(rendered.contains("folder-canary"));
+        assert!(rendered.contains("[truncated]"));
+        assert!(rendered.contains(super::INSTRUCTION_BUDGET_OMISSION));
+        assert_eq!(layers[2].file_count, 0);
+        assert_eq!(layers[3].file_count, 1);
+        for (layer, text) in layers[..3].iter().zip(["aaaa", "bbbb", "cccc"]) {
+            assert_eq!(layer.file_count, usize::from(rendered.contains(text)));
+            assert_eq!(layer.loaded, rendered.contains(text));
+        }
+    }
+
+    #[test]
+    fn relative_codex_home_falls_back_to_default() {
+        assert_eq!(
+            super::codex_config_home(Some("repo/codex".into()), Some("/home/operator".into())),
+            Some(PathBuf::from("/home/operator/.codex"))
+        );
+        assert_eq!(
+            super::codex_config_home(Some("repo/codex".into()), None),
+            None
+        );
     }
 
     #[test]

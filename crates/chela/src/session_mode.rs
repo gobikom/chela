@@ -796,7 +796,10 @@ fn run_framed_loop(
         Err(code) => {
             // The runtime never came up, so only what was asked for is known.
             // This ends the hold: the held cause follows at seq 1.
-            emitter.emit_lossy(&process_start(requested_model, 0, 0));
+            emitter.emit_lossy(&process_start(ProcessStartInfo {
+                model: requested_model,
+                ..Default::default()
+            }));
             // The build's fail() only QUEUED its error during the hold, so it
             // could not see a delivery failure; the writes happened just now.
             // Delivery and the spool outrank the startup code, as on every
@@ -837,11 +840,13 @@ fn run_framed_loop(
     // holds — so a spool whose first line is this process_start proves the
     // kernel's turn events share the session spool (ci/test-session-dir.sh).
     // It also ends the chela#678 hold: events the build emitted follow it.
-    bundle.emitter.emit_lossy(&process_start(
-        bundle.model_for_pricing.clone(),
-        bundle.skill_summaries.len(),
-        bundle.mcp_server_count,
-    ));
+    bundle.emitter.emit_lossy(&process_start(ProcessStartInfo {
+        model: bundle.model_for_pricing.clone(),
+        skill_count: bundle.skill_count,
+        skills: std::mem::take(&mut bundle.skills),
+        instructions: std::mem::take(&mut bundle.instructions),
+        mcp_server_count: bundle.mcp_server_count,
+    }));
     // chela#758: the observer fills it per response; each turn_end and process_end drains it.
     let usage_ledger = bundle.usage_ledger.clone();
     let runtime = &mut bundle.runtime;
@@ -1119,16 +1124,27 @@ where
     }
 }
 
-fn process_start(model: String, skill_count: usize, mcp_server_count: usize) -> Event {
+#[derive(Default)]
+struct ProcessStartInfo {
+    model: String,
+    skill_count: usize,
+    mcp_server_count: usize,
+    skills: Vec<chela_transport::SkillEntry>,
+    instructions: Vec<chela_transport::InstructionLayer>,
+}
+
+fn process_start(info: ProcessStartInfo) -> Event {
     Event::ProcessStart {
-        model,
+        model: info.model,
         cwd: std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
         version: chela_policy::BUILD_VERSION.to_string(),
         interactive: true,
-        skill_count,
-        mcp_server_count,
+        skill_count: info.skill_count,
+        mcp_server_count: info.mcp_server_count,
+        skills: info.skills,
+        instructions: info.instructions,
         parent_call_id: None,
         input_events: false,
     }

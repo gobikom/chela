@@ -29,8 +29,8 @@ use chela_hooks::{
 };
 use chela_kernel::config::{SandboxGh, SandboxPreset, SandboxTmux};
 use chela_kernel::{
-    load_system_prompt, AcStatus, ApiClient, ChelaConfig, ConversationRuntime, RuntimeError,
-    Session, SkillRegistry, TaskOutcome, TaskState, TurnEnd, TurnObserver, TurnSummary,
+    AcStatus, ApiClient, ChelaConfig, ConversationRuntime, RuntimeError, Session, SkillRegistry,
+    TaskOutcome, TaskState, TurnEnd, TurnObserver, TurnSummary,
 };
 use chela_policy::{
     AllowAllPolicy, BudgetPolicy, GitSafetyPolicy, HeadlessPolicy, PhasePolicyLayer, PolicyChain,
@@ -4268,6 +4268,9 @@ struct RuntimeBundle {
     background_view: chela_transport::text::BackgroundHandle,
     _mcp_runtime_guard: Option<tokio::runtime::Runtime>,
     skill_summaries: Vec<(String, String)>,
+    skill_count: usize,
+    skills: Vec<chela_transport::SkillEntry>,
+    instructions: Vec<chela_transport::InstructionLayer>,
     skill_files: std::collections::HashMap<String, std::path::PathBuf>,
     is_agent_model: bool,
     mcp_server_count: usize,
@@ -4945,23 +4948,30 @@ fn build_runtime_with_emitter(
     };
     let hermetic = options.hermetic.is_some(); // chela#629: --self-test never looks above its scratch dir
     let scope = instruction_scope(hermetic, options.no_user_instructions);
-    let mut system_prompt =
-        match load_system_prompt(&cwd, today(), std::env::consts::OS, "", &model, scope) {
-            Ok(prompt) => {
-                match subagent_system_prompt(prompt, options.system_prompt_file.as_deref()) {
-                    Ok(prompt) => prompt,
-                    Err(error) => return Err(fail(&emitter, ExitCode::Internal, "prompt", &error)),
-                }
+    let (mut system_prompt, layers) = match chela_kernel::prompt::load_system_prompt_with_layers(
+        &cwd,
+        today(),
+        std::env::consts::OS,
+        "",
+        &model,
+        scope,
+        Some(&config),
+    ) {
+        Ok((prompt, layers)) => {
+            match subagent_system_prompt(prompt, options.system_prompt_file.as_deref()) {
+                Ok(prompt) => (prompt, layers),
+                Err(error) => return Err(fail(&emitter, ExitCode::Internal, "prompt", &error)),
             }
-            Err(error) => {
-                return Err(fail(
-                    &emitter,
-                    ExitCode::Internal,
-                    "prompt",
-                    &error.to_string(),
-                ))
-            }
-        };
+        }
+        Err(error) => {
+            return Err(fail(
+                &emitter,
+                ExitCode::Internal,
+                "prompt",
+                &error.to_string(),
+            ))
+        }
+    };
 
     // Skill/slash-command discovery (chela#187).
     // agent/ models handle skills via the Claude Code subprocess — only inject
@@ -5318,6 +5328,31 @@ fn build_runtime_with_emitter(
     _mcp_runtime_guard = mcp_runtime;
     // Capture summaries + file paths before the registry is moved into the executor.
     let skill_summaries = skill_registry.summaries();
+    let (skill_count, entries) = skill_registry.listing();
+    let skills = entries
+        .into_iter()
+        .map(|(name, source)| chela_transport::SkillEntry {
+            name,
+            source: source.as_str().into(),
+        })
+        .collect();
+    // A duplicate can be present without contributing any text of its own.
+    let instructions = if layers
+        .iter()
+        .any(|layer| layer.loaded || layer.read_failed || layer.deduplicated)
+    {
+        layers
+            .into_iter()
+            .map(|layer| chela_transport::InstructionLayer {
+                kind: layer.kind.as_str().into(),
+                loaded: layer.loaded,
+                file_count: layer.file_count,
+                deduplicated: layer.deduplicated,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let skill_files: std::collections::HashMap<String, std::path::PathBuf> = skill_registry
         .skill_names()
         .iter()
@@ -6017,6 +6052,9 @@ fn build_runtime_with_emitter(
         background_view,
         _mcp_runtime_guard,
         skill_summaries,
+        skill_count,
+        skills,
+        instructions,
         skill_files,
         is_agent_model,
         mcp_server_count,
@@ -6512,7 +6550,10 @@ fn run_one_shot_with_lifetime(
         // chela#1011 UX4: one-shot mode has no `/bg` and no pinned block to tray.
         background_view: _,
         _mcp_runtime_guard,
-        skill_summaries,
+        skill_summaries: _,
+        skill_count,
+        skills,
+        instructions,
         skill_files: _,
         is_agent_model: _,
         mcp_server_count,
@@ -6529,7 +6570,6 @@ fn run_one_shot_with_lifetime(
         budget: _,
         unattended: _,
     } = bundle;
-    let skill_count = skill_summaries.len();
     if let Some(life) = lifetime {
         if let Some(end) = life.checkpoint() {
             return finish_one_shot(life, &emitter, end, output_format, None, move || {
@@ -6698,6 +6738,8 @@ fn run_one_shot_with_lifetime(
         version: chela_policy::BUILD_VERSION.to_string(),
         interactive: false,
         skill_count,
+        skills,
+        instructions,
         mcp_server_count,
         parent_call_id: parent_call_id(),
         input_events: false,
@@ -7354,6 +7396,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         background_view,
         _mcp_runtime_guard,
         skill_summaries,
+        skill_count,
+        skills,
+        instructions,
         skill_files,
         is_agent_model,
         mcp_server_count,
@@ -7639,7 +7684,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             .unwrap_or_default(),
         version: chela_policy::BUILD_VERSION.to_string(),
         interactive: true,
-        skill_count: skill_summaries.len(),
+        skill_count,
+        skills,
+        instructions,
         mcp_server_count,
         parent_call_id: None,
         input_events: input_events.is_some(),

@@ -404,7 +404,10 @@
 # 13409 to 13453 (B59b chela#899, loc_bump): exact +44, the SandboxTmux settings type and the sandbox.tmux config key. Measured 13409 at origin/main ec9f4a60, 13453 at this merged head via scripts/loc-gate.sh. No cap lowered.
 # B73 merged with main: both bumps apply, 13348 plus 61 plus 19 is 13428, measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 13472 to 13882 (P3-a1a chela#1388, loc_bump): exact +410, the capability ceiling core (capability.rs: Ceiling::admit, sealed Granted, inert PreparedSpawn data, no spawn path). Measured 13472 at origin/main 43b8e63 and 13882 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 13882
+# chela#1322 and chela#1392: layered instruction loading, config, and safe skill metadata; measured 13882 before, 14122 after.
+# chela#1322 A2: fail-soft reads for new global layers; measured 14122 before, 14130 after.
+# chela#1322 review round 1: preserve folder budget, summarize rendered files, and harden global reads (14130 -> 14201).
+chela-kernel = 14201
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1330,7 +1333,9 @@ chela-policy = 2780
 # 8402 to 8408 (W2-B chela#1338, loc_bump): exact +6, the budget_unsaved stream-json event. Measured 8402 at origin/main ec9f4a60, 8408 at this head via scripts/loc-gate.sh. No cap lowered.
 # 8408 to 8410 (W2-B fix round 1 chela#1386, loc_bump): exact +2, budget_unsaved carries pending. Measured 8408 at branch head f6149e3b, 8410 at this head via scripts/loc-gate.sh. No cap lowered.
 # W2-B, W2-R and B73 all apply on the merged tree; recomputed exactly there via scripts/loc-gate.sh. No cap lowered.
-chela-transport = 8826
+# chela#1322 and chela#1392: process_start summary wire types; measured 8826 before, 8845 after.
+# chela#1322 review round 1: optional deduplicated flag (8845 -> 8847).
+chela-transport = 8847
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -1877,7 +1882,9 @@ chela-tui = 4500
 # W2-B merged with main (B73 chela#1378): both bumps apply, 18322 measured exactly on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # W2-R and B73 and B72 all apply on the merged tree; recomputed exactly there via scripts/loc-gate.sh. No cap lowered.
 # B59b, W2-R, W2-B and B73 all merged; recomputed exactly on the merged tree via scripts/loc-gate.sh. No cap lowered.
-chela = 18468
+# chela#1322 and chela#1392: summary wiring in one-shot and interactive startup; measured 18468 before, 18526 after.
+# chela#1322 review round 1: emit the deduplicated flag (18526 -> 18530).
+chela = 18530
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2243,9 +2250,12 @@ chela = 18468
 # 91123 -> 91529 (chela#1388 P1-a1a, loc_bump): the chela-context raise above, +406. Measured 91123 at origin/main d8bf466 and 91529 at this head via scripts/loc-gate.sh. No cap lowered.
 # 91907 to 92031 (chela#1388 P3-a2a, loc_bump): exact +124, chela-context +112, chela-providers +12. Measured 91907 at origin/main 5ddedc0, 92031 at this head via scripts/loc-gate.sh. No cap lowered.
 # 92230 to 92640 (P3-a1a chela#1388, loc_bump): exact +410, all chela-kernel (see its row). Measured 92230 at origin/main 43b8e63 and 92640 at this head via scripts/loc-gate.sh. No cap lowered.
+# chela#1322 and chela#1392: measured 92640 before, 92957 after; exact +317 from the three startup metadata bumps above.
+# chela#1322 A2: measured 92957 before, 92965 after; exact +8 in chela-kernel.
+# chela#1322 review round 1: exact +77 across chela-kernel, chela-transport, and chela.
 [total]
 # W2-A chela#1374 merged with origin/main 2ef6b862: exact, recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 92640
+max = 93042
 # B71 chela#1317 merged with origin/main ff17bf6e: exact, recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # W2-A chela#1374 merged with origin/main 5ddedc0b: exact, recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # B71 chela#1317 merged with origin/main 865dd759: exact, recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
