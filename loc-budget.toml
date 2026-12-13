@@ -1301,12 +1301,28 @@ chela-policy = 2780
 # 8381 to 8386 (B67 chela#1357, loc_bump): exact +5. marker_safe_cut skips an opener whose label is not a marker, so it cannot cut a later genuine one, and the error_reason special case goes with it. Measured 8381 at origin/main ef4f2c05, 8386 at this head via scripts/loc-gate.sh. No cap lowered.
 # 8386 to 8401 (B67 r2 F1, loc_bump): exact +15. genuine_marker_end now uses the shared is_marker_label predicate, so a genuine marker for a key holding dots slashes spaces or non-ASCII is kept whole. Measured 8386 at branch head 719821ab, 8401 at this head via scripts loc-gate. No cap lowered.
 # 8401 to 8402 (B67 r3 F1, loc_bump): exact +1. is_marker_label now refuses only a label holding the substring opener-redacted-colon, so a key with a bracket yields a genuine marker the cut keeps whole. Measured 8401 at branch head d19a4b16, 8402 at this head via scripts loc-gate. No cap lowered.
-# 8402 to 8408 (W2-B chela#1338, loc_bump): exact +6, the budget_unsaved stream-json event. Measured 8402 at origin/main ec9f4a60, 8408 at this head via scripts/loc-gate.sh. No cap lowered.
-# 8408 to 8410 (W2-B fix round 1 chela#1386, loc_bump): exact +2, budget_unsaved carries pending. Measured 8408 at branch head f6149e3b, 8410 at this head via scripts/loc-gate.sh. No cap lowered.
+# 8381 -> 8461 (B71 chela#1317, loc_bump): exact +80, aws4-/goog4-/PrivateToken scheme recognition, unrecognised and scheme-less credential parameter lists, Signature after Credential, and short password-type values. Measured 8381 at origin/main 107b62e9, 8461 at this head via scripts/loc-gate.sh. No cap lowered.
+# 8461 -> 8513 (B71 fix round 1 chela#1317, loc_bump): exact +52, unknown-scheme list masked after any credential item, fail-closed parse cap, token key in auth-param, bounded header scan. Measured 8461 at d0df72bd, 8513 at this head via scripts/loc-gate.sh. No cap lowered.
+# 8513 -> 8559 (B71 fix round 2 chela#1317, loc_bump): exact +46, bounded quoted value extended to its true end, scheme-less and unknown-scheme lists fail closed at the cap. Measured 8513 at 0fd838f0, 8559 at this head via scripts/loc-gate.sh. No cap lowered.
+# 8559 -> 8603 (B71 fix round 3 chela#1317, loc_bump): exact +44, quoted-value and cut-item ends ignore an internal semicolon, the 1024 margin is gone so a complete list before the cap is not extended, and scanned extents keep repeated headers linear. Measured 8559 at 84993dc4, 8603 at this head via scripts/loc-gate.sh. No cap lowered.
+# 8603 -> 8692 (B71 fix round 4 chela#1317, loc_bump): exact +89, keyword-bounded skip and list stop at a new auth header, trailing-blank guard that still fails closed before a credential, mid-name cap cut, and a stronger linear-time test. Measured 8603 at f01dbc5a, 8692 at this head via scripts/loc-gate.sh. No cap lowered.
+# 8692 -> 8759 (B71 fix round 5 chela#1317, loc_bump): exact +67, space-delimited partial-name cut, quote-aware cut end, and an auth-keyword item no longer breaks a known-scheme list. Measured 8692 at c764beb3, 8759 at this head via scripts/loc-gate.sh. No cap lowered.
+# 8759 -> 8775 (B71 fix round 6 chela#1317, loc_bump): exact +16, a non-cap keyword break ends the mask at the keyword item and a credential-bearing list parses through instead of breaking. Measured 8759 at 908df624, 8775 at this head via scripts/loc-gate.sh. No cap lowered.
+# 8775 -> 8781 (B71 fix round 7 chela#1317, loc_bump): exact +6, a non-cap keyword break keeps parsing to the list end so the caller masks the keyword item and its value (and following items) instead of leaving them visible. Measured 8775 at 737edb39, 8781 at this head via scripts/loc-gate.sh. No cap lowered.
+# 8781 -> 8864 (B71 fix round 8 chela#1317, loc_bump): exact +83, a cap cut no longer ends the fail-closed mask at a list separator (a semicolon run, a line break after a separator, a folded line, or blanks) that the parser steps over to another item, so a later item credential stays masked through the true list end. Measured 8781 at e69803ee, 8864 at this head via scripts/loc-gate.sh. No cap lowered.
+# 8864 -> 8740 (B71 fix round 9 chela#1317, loc_bump): exact -124, one capped-value rule (reached_cap, capped_end: a capped value masks to the end of its physical line) replaces the per-shape cut heuristics, which are removed. Measured 8864 at 91debaa3, 8740 at c8550a24 via scripts/loc-gate.sh.
+# 8740 + 21 -> 8761 (B71 chela#1317 merging origin/main ec9f4a60, loc_bump): exact plus 21, main's B67 rows (8381 to 8402) on top of the B71 row. Measured 8761 on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# 8761 -> 8781 (B71 chela#1317 fix round 10, loc_bump): exact +20, gap_scan / blank_run / line_break, the one gap reading shared by the list parser gap() and every cap check (ends_in_partial_name, capped_end fold). Measured 8761 at e7a95f4d, 8781 at this head via scripts/loc-gate.sh. No cap lowered.
+# 8781 -> 8798 (B71 chela#1317 fix round 11, loc_bump): exact +17, a bare auth-param value that is itself a key and its equals sign now masks that key's quoted value when the scan cannot find that key on its own (review 15 C1). Measured 8781 at 4706e41c, 8798 with the fix on the pre-merge tree via scripts/loc-gate.sh. No cap lowered.
 # 8402 -> 8420 (W2-R chela#1355, loc_bump): exact +18, the ToolRun full-input identity key and its hash helper. Measured 8402 at origin/main 3c2a4972, 8420 at this head via scripts/loc-gate.sh. No cap lowered.
 # 8402 to 8424 (B73 chela#1378, loc_bump): exact +22, the display redactor hook and render_error applying it. Measured 8402 at origin/main 3c2a4972, 8424 at this head via scripts/loc-gate.sh. No cap lowered.
+# W2-R and B73 both apply on the merged tree; recomputed exactly there via scripts/loc-gate.sh, 8440. No cap lowered.
+# 8798 + 38 -> 8836 (B71 chela#1317 fix round 11 merging origin/main 2800104b, loc_bump): exact plus 38, main's W2-R and B73 rows (8402 to 8440) on top of the B71 row. Measured 8836 on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# 8836 -> 8818 (B71 chela#1317 fix round 12, loc_bump): exact -18, operator decision option A reverts the fix round 1 token pwd secret api_key apikey auth-param keys and the fix round 11 chained-key extension, so those keys behave as on main (follow-up chela#1391). Measured 8836 at 66298a30, 8818 at this head via scripts/loc-gate.sh. No cap raised.
+# 8402 to 8408 (W2-B chela#1338, loc_bump): exact +6, the budget_unsaved stream-json event. Measured 8402 at origin/main ec9f4a60, 8408 at this head via scripts/loc-gate.sh. No cap lowered.
+# 8408 to 8410 (W2-B fix round 1 chela#1386, loc_bump): exact +2, budget_unsaved carries pending. Measured 8408 at branch head f6149e3b, 8410 at this head via scripts/loc-gate.sh. No cap lowered.
 # W2-B, W2-R and B73 all apply on the merged tree; recomputed exactly there via scripts/loc-gate.sh. No cap lowered.
-chela-transport = 8448
+chela-transport = 8826
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -2218,8 +2234,24 @@ chela = 18468
 # 84005 -> 84170 (B54 chela#1192 #1309 #1296 #1120, loc_bump): exact +165, the sum of the bumped rows (chela-kernel +19, chela-providers +80, chela-tools +3, chela-transport +7, chela +56). Measured 84005 at origin/main 4ba68403 (after B53 and release 1.53.0), 84170 at this head via scripts/loc-gate.sh. No cap lowered.
 # 91123 -> 91529 (chela#1388 P1-a1a, loc_bump): the chela-context raise above, +406. Measured 91123 at origin/main d8bf466 and 91529 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
+# B71 chela#1317 merged with origin/main ff17bf6e: exact, recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 91907
+# B71 chela#1317 merged with origin/main 865dd759: exact, recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# 91083 -> 91065 (B71 chela#1317 fix round 12, loc_bump): exact -18, the chela-transport row (8836 -> 8818, token-family auth-param keys and the chained-key extension reverted to main). Measured 91083 at 66298a30, 91065 at this head via scripts/loc-gate.sh.
+# 90838 + 245 -> 91083 (B71 chela#1317 fix round 11 merging origin/main 2800104b, loc_bump): exact, the B71 total 90838 with fix round 11 plus main's 245 over the shared base ec9f4a60 (90442 to main 90687). Measured 91083 on the merged tree via scripts/loc-gate.sh.
+# 90821 -> 90838 (B71 chela#1317 fix round 11, loc_bump): exact +17, the chela-transport row (8781 -> 8798, a chained key masks its quoted value). Measured 90821 at 4706e41c, 90838 with the fix on the pre-merge tree via scripts/loc-gate.sh.
+# 90801 -> 90821 (B71 chela#1317 fix round 10, loc_bump): exact +20, the chela-transport row (8761 -> 8781, the shared gap reading for the cap checks). Measured 90801 at e7a95f4d, 90821 at this head via scripts/loc-gate.sh.
+# 89349 + 1452 -> 90801 (B71 chela#1317 fix round 9 merging origin/main ec9f4a60, loc_bump): exact, the B71 total 89349 at c8550a24 (fix round 9: -124 in chela-transport from 89473) plus main's 1452 over the shared base 88990 (main 90442). Measured 90801 on the merged tree via scripts/loc-gate.sh.
+# 89390 -> 89473 (B71 fix round 8 chela#1317, loc_bump): exact +83, all in chela-transport. Measured 89390 at e69803ee, 89473 at this head via scripts/loc-gate.sh. No cap lowered.
+# 89368 -> 89384 (B71 fix round 6 chela#1317, loc_bump): exact +16, all in chela-transport. Measured 89368 at 908df624, 89384 at this head via scripts/loc-gate.sh. No cap lowered.
+# 89301 -> 89368 (B71 fix round 5 chela#1317, loc_bump): exact +67, all in chela-transport. Measured 89301 at c764beb3, 89368 at this head via scripts/loc-gate.sh. No cap lowered.
+# 89212 -> 89301 (B71 fix round 4 chela#1317, loc_bump): exact +89, all in chela-transport. Measured 89212 at f01dbc5a, 89301 at this head via scripts/loc-gate.sh. No cap lowered.
+# 89168 -> 89212 (B71 fix round 3 chela#1317, loc_bump): exact +44, all in chela-transport. Measured 89168 at 84993dc4, 89212 at this head via scripts/loc-gate.sh. No cap lowered.
+# 89122 -> 89168 (B71 fix round 2 chela#1317, loc_bump): exact +46, all in chela-transport. Measured 89122 at 0fd838f0, 89168 at this head via scripts/loc-gate.sh. No cap lowered.
+# 89070 -> 89122 (B71 fix round 1 chela#1317, loc_bump): exact +52, all in chela-transport. Measured 89070 at d0df72bd, 89122 at this head via scripts/loc-gate.sh. No cap lowered.
+# 88990 -> 89070 (B71 chela#1317, loc_bump): exact +80, all in chela-transport. Measured 88990 at origin/main 107b62e9, 89070 at this head via scripts/loc-gate.sh. No cap lowered.
+# B72 chela#1373: exact plus 66, the bumped rows chela-kernel plus 61 and chela plus 5.
 # W2-B, W2-R, B73 and B59b all merged; total recomputed exactly on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 91529
 # W2-B, W2-R and B73 all merged; total recomputed exactly on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # W2-B merged with main (B73 chela#1378): exact plus 92 on the W2-B rows plus the B73 bumps, 90673 measured exactly on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # W2-B chela#1338 and fix round 1: exact plus 92, the bumped rows chela-tools plus 59, chela-transport plus 8 and chela plus 25.
