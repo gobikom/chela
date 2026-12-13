@@ -669,8 +669,10 @@ pub fn scrub_one_line(text: &str) -> String {
 mod tests {
     use super::*;
 
-    // chela#1295 (tester round 3, F4): every adversarial shape scrubs in linear time: 256 KiB
-    // stays under a generous debug bound, and 4x the input costs well under 16x the time.
+    // chela#1295 (tester round 3, F4): every adversarial shape scrubs in linear time. The
+    // ratio check below is the guard: 4x the input must cost well under 16x the time. The 30 s
+    // bound only catches a hang, because a shared loaded runner can make a linear debug scrub
+    // take over 2 s (chela#1401).
     #[test]
     fn adversarial_shapes_scrub_in_linear_time() {
         use std::time::{Duration, Instant};
@@ -696,7 +698,7 @@ mod tests {
             // The best of three runs, so one stalled sample under a loaded test run does not fail.
             let best = |bytes: usize| (0..3).map(|_| time(bytes)).min().unwrap_or_default();
             let (small, big) = (best(64 * 1024), best(256 * 1024));
-            if big > Duration::from_secs(2) || big > small * 10 + Duration::from_millis(100) {
+            if big > Duration::from_secs(30) || big > small * 10 + Duration::from_millis(100) {
                 slow.push((head, unit, small, big));
             }
         }
