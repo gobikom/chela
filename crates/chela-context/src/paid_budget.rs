@@ -20,6 +20,9 @@ pub enum BudgetError {
     Clock,
     ForeignReservation,
     TaskExhausted,
+    /// `TaskGuard::reset` refused: a carve is still outstanding (chela#1388 R3.2, narrowed by the
+    /// P3-a2a R1 decision: reservations never veto a reset, the generation makes them inert).
+    ResetWhileOutstanding,
     Storage(rusqlite::Error),
 }
 
@@ -28,6 +31,9 @@ impl std::fmt::Display for BudgetError {
         match self {
             Self::Exhausted => f.write_str("period cap exhausted"),
             Self::TaskExhausted => f.write_str("task cap exhausted"),
+            Self::ResetWhileOutstanding => {
+                f.write_str("task budget reset refused: a carve is outstanding")
+            }
             Self::UnknownPricing => f.write_str("unknown model pricing"),
             Self::InvalidAmount => f.write_str("invalid amount"),
             Self::MissingInput(input) => write!(f, "missing estimate input: {input}"),
@@ -170,6 +176,8 @@ pub struct Reservation {
     path: PathBuf,
     estimate: i64,
     notice: BudgetNotice,
+    /// Set only by `TaskGuard::reserve`; the ledger ignores it.
+    task_generation: Option<u64>,
 }
 
 impl Reservation {
@@ -212,13 +220,23 @@ pub trait SendGuard: Send + Sync {
 
 type BudgetWarning = Box<dyn Fn(&'static str, &str) + Send + Sync>;
 
+/// The one task balance (chela#1388 R3). I-budget (admission): every `reserve` and `carve` is
+/// admitted only if `spent + carved + e <= cap` at admission. Settlement records actuals
+/// truthfully, so `spent` may exceed the cap; an in-flight call can overrun by `actual - estimate`.
+#[derive(Debug, Default)]
+struct Balance {
+    spent: i64,
+    carved: i64,
+    generation: u64,
+}
+
 pub struct TaskGuard {
     ledger: BudgetLedger,
     pricing: Option<std::sync::Arc<ModelTable>>,
     cap: Option<i64>,
     // Held across the ledger call on purpose: cap check, reservation and `spent` bump are
     // one atomic step. Narrowing the lock lets two threads pass the check (over-admission).
-    spent: std::sync::Mutex<i64>,
+    balance: std::sync::Mutex<Balance>,
     warning: Option<BudgetWarning>,
 }
 
@@ -232,7 +250,7 @@ impl TaskGuard {
             ledger,
             pricing,
             cap,
-            spent: std::sync::Mutex::new(0),
+            balance: std::sync::Mutex::new(Balance::default()),
             warning: None,
         }
     }
@@ -243,20 +261,89 @@ impl TaskGuard {
         self.warning = Some(Box::new(emit));
         self
     }
-    pub fn reset(&self) {
-        *self.spent.lock().unwrap() = 0;
+    /// Start a new task period, atomically under the balance lock. Refused (no state change)
+    /// only while a carve is outstanding; a zero-value carve holds nothing and does not count.
+    /// Unsettled reservations never block it and are not released or refunded here: their holds
+    /// stay in the period ledger, and a later settle of one is generation-gated away from the
+    /// new balance.
+    pub fn reset(&self) -> Result<(), BudgetError> {
+        let mut balance = self.balance.lock().unwrap();
+        if balance.carved > 0 {
+            return Err(BudgetError::ResetWhileOutstanding);
+        }
+        balance.spent = 0;
+        balance.generation += 1;
+        Ok(())
+    }
+
+    /// Take part of the remaining task allowance for a child. `Some(m)` needs
+    /// `spent + carved + m <= cap`; `None` takes the whole remainder (`TaskExhausted` at 0).
+    /// With no task cap, `Some(m)` is recorded unchecked and `None` yields a zero carve.
+    pub fn carve(self: &std::sync::Arc<Self>, want: Option<i64>) -> Result<Carve, BudgetError> {
+        let mut balance = self.balance.lock().unwrap();
+        let used = balance.spent.saturating_add(balance.carved);
+        let micros = match (self.cap, want) {
+            (_, Some(m)) if m <= 0 => return Err(BudgetError::InvalidAmount),
+            (Some(cap), _) if used >= cap => return Err(BudgetError::TaskExhausted),
+            (Some(cap), Some(m)) if used.saturating_add(m) > cap => {
+                return Err(BudgetError::TaskExhausted)
+            }
+            (Some(cap), None) => cap - used,
+            (None, None) => 0,
+            (_, Some(m)) => m,
+        };
+        balance.carved = balance.carved.saturating_add(micros);
+        Ok(Carve {
+            guard: self.clone(),
+            micros,
+            done: false,
+        })
+    }
+}
+
+/// A child's share of the task balance. Exactly one of `charge` (spawned) or drop (refund).
+#[must_use]
+pub struct Carve {
+    guard: std::sync::Arc<TaskGuard>,
+    micros: i64,
+    done: bool,
+}
+
+impl Carve {
+    pub fn micros(&self) -> i64 {
+        self.micros
+    }
+    pub fn charge(mut self) {
+        let mut balance = self.guard.balance.lock().unwrap();
+        balance.carved = (balance.carved - self.micros).max(0);
+        balance.spent = balance.spent.saturating_add(self.micros);
+        self.done = true;
+    }
+}
+
+impl Drop for Carve {
+    fn drop(&mut self) {
+        if !self.done {
+            let mut balance = self.guard.balance.lock().unwrap();
+            balance.carved = (balance.carved - self.micros).max(0);
+        }
     }
 }
 
 impl SendGuard for TaskGuard {
     fn reserve(&self, estimate: i64) -> Result<Reservation, BudgetError> {
-        let mut spent = self.spent.lock().unwrap();
-        let next = spent.saturating_add(estimate);
-        if self.cap.is_some_and(|cap| next > cap) {
+        let mut balance = self.balance.lock().unwrap();
+        let used = balance.spent.saturating_add(balance.carved);
+        // Explicit `>= cap` first: once the allowance is gone even a zero estimate is refused.
+        if self
+            .cap
+            .is_some_and(|cap| used >= cap || used.saturating_add(estimate) > cap)
+        {
             return Err(BudgetError::TaskExhausted);
         }
-        let hold = self.ledger.reserve(estimate)?;
-        *spent = next;
+        let mut hold = self.ledger.reserve(estimate)?;
+        balance.spent = balance.spent.saturating_add(estimate);
+        hold.task_generation = Some(balance.generation);
         Ok(hold)
     }
     fn settle(
@@ -265,17 +352,46 @@ impl SendGuard for TaskGuard {
         settlement: Settlement,
     ) -> Result<bool, BudgetError> {
         let estimate = reservation.estimate;
+        let generation = reservation.task_generation;
         let actual = match settlement {
             Settlement::ActualMicros(n) => n,
             Settlement::KnownUnbilled => 0,
             Settlement::Ambiguous => estimate,
         };
-        let mut spent = self.spent.lock().unwrap();
+        let mut balance = self.balance.lock().unwrap();
         let changed = self.ledger.settle(reservation, settlement)?;
-        if changed {
-            *spent = spent.saturating_sub(estimate).saturating_add(actual);
+        if generation != Some(balance.generation) {
+            // The period ledger already recorded this settle above and stays truthful; a
+            // reservation from before a reset never touches the new generation's balance.
+            drop(balance);
+            self.warning(
+                "budget_stale_settle",
+                "settle of a pre-reset reservation ignored",
+            );
+            return Ok(changed);
         }
-        Ok(changed)
+        if !changed {
+            // The ledger kept the estimate charged (expired or replaced row): `spent` already
+            // holds that estimate, so the task balance is left as it is.
+            return Ok(false);
+        }
+        balance.spent = balance
+            .spent
+            .saturating_sub(estimate)
+            .saturating_add(actual)
+            .max(0);
+        let overrun = actual > estimate
+            && self
+                .cap
+                .is_some_and(|cap| balance.spent.saturating_add(balance.carved) > cap);
+        drop(balance);
+        if overrun {
+            self.warning(
+                "budget_overrun",
+                "settled spend pushed the task past its cap",
+            );
+        }
+        Ok(true)
     }
     fn pricing(&self) -> Option<&ModelTable> {
         self.pricing.as_deref()
@@ -522,6 +638,7 @@ impl BudgetLedger {
             nonce,
             path: self.path.clone(),
             estimate,
+            task_generation: None,
             notice: BudgetNotice {
                 period,
                 cap: self.cap,
@@ -1029,9 +1146,10 @@ mod tests {
         let first = guard.reserve(25).unwrap();
         guard.settle(first, Settlement::ActualMicros(20)).unwrap();
         assert!(matches!(guard.reserve(11), Err(BudgetError::TaskExhausted)));
-        guard.reset();
-        let _reservation = guard.reserve(30).unwrap();
-        guard.reset();
+        guard.reset().unwrap();
+        let second = guard.reserve(30).unwrap();
+        guard.reset().unwrap();
+        guard.settle(second, Settlement::Ambiguous).unwrap();
         assert!(matches!(guard.reserve(1), Err(BudgetError::Exhausted)));
     }
 
@@ -1107,7 +1225,10 @@ mod tests {
                 .count(),
             5
         );
-        guard.reset();
+        for hold in results.into_iter().flatten() {
+            guard.settle(hold, Settlement::Ambiguous).unwrap();
+        }
+        guard.reset().unwrap();
         assert!(matches!(guard.reserve(1), Err(BudgetError::Exhausted)));
     }
 
@@ -1441,5 +1562,194 @@ mod tests {
             estimate_micros("opencode/deepseek-v4.1-flash-free", None, 1000, 1000).unwrap(),
             0
         );
+    }
+
+    // ---- chela#1388 P3-a2a: task balance (admission + generation) ----
+
+    fn guard10(db: &Db) -> std::sync::Arc<TaskGuard> {
+        let ledger = BudgetLedger::new(db.0.join("budget.db"), 1_000_000);
+        std::sync::Arc::new(TaskGuard::new(ledger, None, Some(10)))
+    }
+
+    fn with_warnings(
+        db: &Db,
+    ) -> (
+        std::sync::Arc<TaskGuard>,
+        std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+    ) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let ledger = BudgetLedger::new(db.0.join("budget.db"), 1_000_000);
+        let guard = TaskGuard::new(ledger, None, Some(10))
+            .with_warning(move |code, _| sink.lock().unwrap().push(code));
+        (std::sync::Arc::new(guard), seen)
+    }
+
+    /// C42: an upward settle is recorded truthfully; once `spent + carved >= cap` nothing is
+    /// admitted, not even an estimate of 0.
+    #[test]
+    fn c42_upward_settle_recorded_then_admission_closed() {
+        let db = Db::new();
+        let (guard, seen) = with_warnings(&db);
+        let parent = guard.reserve(6).unwrap();
+        let child = guard.carve(Some(4)).unwrap();
+        guard.settle(parent, Settlement::ActualMicros(7)).unwrap();
+        {
+            let b = guard.balance.lock().unwrap();
+            assert_eq!((b.spent, b.carved), (7, 4));
+        }
+        assert_eq!(*seen.lock().unwrap(), ["budget_overrun"]);
+        assert!(matches!(guard.reserve(1), Err(BudgetError::TaskExhausted)));
+        assert!(matches!(guard.reserve(0), Err(BudgetError::TaskExhausted)));
+        assert!(matches!(
+            guard.carve(Some(1)),
+            Err(BudgetError::TaskExhausted)
+        ));
+        drop(child);
+    }
+
+    /// C42b: at exactly `spent + carved == cap` a zero estimate is still refused (`>= cap`).
+    #[test]
+    fn c42b_zero_estimate_refused_at_exactly_the_cap() {
+        let db = Db::new();
+        let guard = guard10(&db);
+        let _parent = guard.reserve(6).unwrap();
+        let _child = guard.carve(Some(4)).unwrap();
+        assert!(matches!(guard.reserve(0), Err(BudgetError::TaskExhausted)));
+        assert!(matches!(guard.carve(None), Err(BudgetError::TaskExhausted)));
+    }
+
+    /// C44: a downward settle frees exactly the difference for admission.
+    #[test]
+    fn c44_downward_settle_frees_exactly_the_difference() {
+        let db = Db::new();
+        let guard = guard10(&db);
+        let hold = guard.reserve(8).unwrap();
+        guard.settle(hold, Settlement::ActualMicros(3)).unwrap();
+        assert_eq!(guard.carve(None).unwrap().micros(), 7);
+    }
+
+    fn period_now() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    /// C45: an abandoned (never settled) reservation does not block reset. The next task gets a
+    /// clean allowance and the period ledger still accounts for the old hold.
+    #[test]
+    fn c45_abandoned_reservation_does_not_block_reset() {
+        let db = Db::new();
+        let guard = guard10(&db);
+        let abandoned = guard.reserve(8).unwrap();
+        assert!(guard.reset().is_ok());
+        {
+            let b = guard.balance.lock().unwrap();
+            assert_eq!((b.spent, b.carved, b.generation), (0, 0, 1));
+        }
+        assert_eq!(guard.carve(None).unwrap().micros(), 10);
+        let snap = guard.ledger.snapshot(period_now()).unwrap().unwrap();
+        assert_eq!(snap.reserved_live, 8);
+        drop(abandoned);
+        let snap = guard.ledger.snapshot(period_now()).unwrap().unwrap();
+        assert_eq!(snap.reserved_live, 8);
+    }
+
+    /// C45b: a zero-value carve (uncapped guard) is inert and does not veto reset.
+    #[test]
+    fn c45b_zero_carve_does_not_veto_reset() {
+        let db = Db::new();
+        let ledger = BudgetLedger::new(db.0.join("budget.db"), 1_000_000);
+        let guard = std::sync::Arc::new(TaskGuard::new(ledger, None, None));
+        let zero = guard.carve(None).unwrap();
+        assert_eq!(zero.micros(), 0);
+        assert!(guard.reset().is_ok());
+        drop(zero);
+    }
+
+    #[test]
+    fn c46_reset_refused_while_carve_outstanding() {
+        let db = Db::new();
+        let guard = guard10(&db);
+        let child = guard.carve(Some(5)).unwrap();
+        assert!(matches!(
+            guard.reset(),
+            Err(BudgetError::ResetWhileOutstanding)
+        ));
+        child.charge();
+        assert_eq!(guard.balance.lock().unwrap().spent, 5);
+        assert!(guard.reset().is_ok());
+    }
+
+    /// C47: the first (changed == true) late settle of a pre-reset reservation reaches the
+    /// period ledger with its actual, and never touches the new task's balance.
+    #[test]
+    fn c47_late_settle_after_reset_is_ledgered_not_balanced() {
+        let db = Db::new();
+        let (guard, seen) = with_warnings(&db);
+        let old = guard.reserve(8).unwrap();
+        guard.reset().unwrap();
+        let fresh = guard.reserve(3).unwrap();
+        assert!(guard.settle(old, Settlement::ActualMicros(6)).unwrap());
+        {
+            let b = guard.balance.lock().unwrap();
+            assert_eq!((b.spent, b.carved, b.generation), (3, 0, 1));
+        }
+        let snap = guard.ledger.snapshot(period_now()).unwrap().unwrap();
+        assert_eq!((snap.settled, snap.reserved_live), (6, 3));
+        assert_eq!(*seen.lock().unwrap(), ["budget_stale_settle"]);
+        assert_eq!(guard.carve(None).unwrap().micros(), 7);
+        guard.settle(fresh, Settlement::KnownUnbilled).unwrap();
+    }
+
+    /// C48: a late old-generation settle (even above its estimate) leaves a new-generation
+    /// reserve's remaining allowance unchanged; a duplicate settle is refused by the ledger.
+    #[test]
+    fn c48_new_generation_reserve_survives_late_old_settle() {
+        let db = Db::new();
+        let guard = guard10(&db);
+        let old = guard.reserve(5).unwrap();
+        let duplicate = Reservation {
+            notice: old.notice.clone(),
+            path: old.path.clone(),
+            ..old
+        };
+        guard.reset().unwrap();
+        let fresh = guard.reserve(3).unwrap();
+        assert!(guard.settle(old, Settlement::ActualMicros(9)).unwrap());
+        assert!(!guard
+            .settle(duplicate, Settlement::ActualMicros(9))
+            .unwrap());
+        assert_eq!(guard.carve(None).unwrap().micros(), 7);
+        let snap = guard.ledger.snapshot(period_now()).unwrap().unwrap();
+        assert_eq!(snap.settled, 9);
+        guard.settle(fresh, Settlement::KnownUnbilled).unwrap();
+    }
+
+    /// C48b: a current-generation settle the ledger rejects leaves `spent` at the estimate and
+    /// does not block the following reset.
+    #[test]
+    fn c48b_failed_current_settle_keeps_estimate_and_reset_succeeds() {
+        let db = Db::new();
+        let guard = guard10(&db);
+        let hold = guard.reserve(6).unwrap();
+        let err = guard.settle(hold, Settlement::ActualMicros(-1));
+        assert!(matches!(err, Err(BudgetError::InvalidAmount)));
+        assert_eq!(guard.balance.lock().unwrap().spent, 6);
+        guard.reset().unwrap();
+        assert_eq!(guard.carve(None).unwrap().micros(), 10);
+    }
+
+    #[test]
+    fn carve_drop_refunds_and_charge_is_exactly_once() {
+        let db = Db::new();
+        let guard = guard10(&db);
+        drop(guard.carve(Some(4)).unwrap());
+        assert_eq!(guard.carve(None).unwrap().micros(), 10);
+        let child = guard.carve(Some(4)).unwrap();
+        child.charge();
+        let b = guard.balance.lock().unwrap();
+        assert_eq!((b.spent, b.carved), (4, 0));
     }
 }

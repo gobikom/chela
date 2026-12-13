@@ -982,7 +982,8 @@ chela-tools = 20091
 # 12330 -> 12410 (B54 chela#1309 #1296 #1120, loc_bump): exact +80, ApiError::is_model_unavailable (typed fields only: Anthropic 404 not_found_error, code model_not_found, z.ai 1211), the per-call D4 malformed SSE chunk count with one ProviderWarning, is_malformed_chunk, and the D8 residual note on acquire_lock; review round 1 keeps a 5xx carrying the code a server error (+4); tester round 1 limits not_found_error to provider anthropic and never reads a non-object payload as a chunk (+9); tester round 2 gives the stream loop one finish point that warns through the sink before a stream error returns, and the fallback Tracking sink forwards it (+18). Measured 12330 at origin/main 4ba68403 (after B53 and release 1.53.0), 12410 at this head via scripts/loc-gate.sh. No cap lowered.
 # 12410 -> 12454 (B56 chela#1298, loc_bump): exact +44, the credit_demotion helper and its stderr warning in read_error_body_with_hold, low_credit lifted out of is_credit_refusal, and the explicit Hold::settle arm messages. Measured 12410 at origin/main 5ffa100c, 12454 at this head via scripts/loc-gate.sh. No cap lowered.
 # 12454 -> 12490 (B73 fix round 1 chela#1378, loc_bump): exact +36, the FallbackApiClient display-redactor hook (field, builder, apply_redact) and the auth/rate-limit retry notes wrapped. Measured 12454 at origin/main 3c2a4972, 12490 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-providers = 12490
+# 12490 to 12500 (chela#1388 P3-a2a, loc_bump): exact +12, fallback try_reset_task_budget propagates ResetWhileOutstanding. Measured 12488 at origin/main 5ddedc0 (cap 12490), 12500 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-providers = 12500
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1090,7 +1091,8 @@ chela-providers = 12490
 # 6781 to 6795 (B67 r2 F1 S1, loc_bump): exact +14. the shared is_marker_label predicate in chela-transport scrub, the redactor importing it for marker_ranges, and the char_end_at clamp on the aligned-failure path. Measured 6781 at branch head 719821ab, 6795 at this head via scripts loc-gate. No cap lowered.
 # B58 and B67 merged: recomputed exactly from the merged tree.
 # 7355 -> 7761 (chela#1388 P1-a1a, loc_bump): exact +406, the ledger schema in store.rs (tables, five guard triggers with their own messages, and the transactional install_ledger with fast-path drift detection) and the ledger.rs types, errors and clock. Measured 7355 at origin/main 865dd75, 7761 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-context = 7761
+# 7761 to 7873 (chela#1388 P3-a2a, loc_bump): exact +112, TaskGuard balance (spent/carved/generation), admission pre-check, Carve, generation-gated settle, reset returns Result. Measured 7761 at origin/main 5ddedc0, 7873 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-context = 7873
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2233,9 +2235,10 @@ chela = 18468
 # 82693 -> 82732 (B49 chela#1288 leftovers, loc_bump): exact +39, the two bumped rows (chela-context +36, chela-hooks +2) plus chela-rpc +1 and chela-policy +1 under their own caps, minus chela-kernel -1 (PostCompact push reflow). Measured 82693 at origin/main ead12880, 82732 at this head via scripts/loc-gate.sh. No cap lowered.
 # 84005 -> 84170 (B54 chela#1192 #1309 #1296 #1120, loc_bump): exact +165, the sum of the bumped rows (chela-kernel +19, chela-providers +80, chela-tools +3, chela-transport +7, chela +56). Measured 84005 at origin/main 4ba68403 (after B53 and release 1.53.0), 84170 at this head via scripts/loc-gate.sh. No cap lowered.
 # 91123 -> 91529 (chela#1388 P1-a1a, loc_bump): the chela-context raise above, +406. Measured 91123 at origin/main d8bf466 and 91529 at this head via scripts/loc-gate.sh. No cap lowered.
+# 91907 to 92031 (chela#1388 P3-a2a, loc_bump): exact +124, chela-context +112, chela-providers +12. Measured 91907 at origin/main 5ddedc0, 92031 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # B71 chela#1317 merged with origin/main ff17bf6e: exact, recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 91907
+max = 92031
 # B71 chela#1317 merged with origin/main 865dd759: exact, recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 91083 -> 91065 (B71 chela#1317 fix round 12, loc_bump): exact -18, the chela-transport row (8836 -> 8818, token-family auth-param keys and the chained-key extension reverted to main). Measured 91083 at 66298a30, 91065 at this head via scripts/loc-gate.sh.
 # 90838 + 245 -> 91083 (B71 chela#1317 fix round 11 merging origin/main 2800104b, loc_bump): exact, the B71 total 90838 with fix round 11 plus main's 245 over the shared base ec9f4a60 (90442 to main 90687). Measured 91083 on the merged tree via scripts/loc-gate.sh.

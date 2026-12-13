@@ -401,6 +401,19 @@ pub struct FallbackApiClient {
 }
 
 impl FallbackApiClient {
+    /// chela#1388 R3.2: a refused reset (carve outstanding) fails loudly.
+    fn try_reset_task_budget(&self) -> Result<(), RuntimeError> {
+        match &self.paid_budget {
+            Some(guard) => guard.reset().map_err(|error| {
+                RuntimeError::of_known_kind(
+                    format!("budget_reset_while_outstanding: {error}"),
+                    "budget_reset_while_outstanding",
+                )
+            }),
+            None => Ok(()),
+        }
+    }
+
     pub fn with_paid_budget(
         mut self,
         guard: Option<Arc<chela_context::paid_budget::TaskGuard>>,
@@ -1018,13 +1031,13 @@ impl ApiClient for FallbackApiClient {
     }
 
     fn reset_task_budget(&mut self) {
-        if let Some(guard) = &self.paid_budget {
-            guard.reset();
+        if let Err(error) = self.try_reset_task_budget() {
+            let _ = writeln!(std::io::stderr(), "[chela] WARNING: {error}");
         }
     }
 
     fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
-        self.reset_task_budget();
+        self.try_reset_task_budget()?;
         for group in &mut self.groups {
             for model in &mut group.models {
                 model.client.reset_conversation()?;
@@ -1807,6 +1820,29 @@ mod tests {
         assert!(!fb.flat_rate());
         fb.switch_model(0, 0).expect("switch back");
         assert!(fb.flat_rate());
+    }
+
+    /// chela#1388 R3.2: a conversation reset fails loudly while a carve is outstanding, and an
+    /// unsettled reservation does not block it.
+    #[test]
+    fn reset_conversation_fails_while_a_budget_carve_is_outstanding() {
+        use chela_context::paid_budget::{BudgetLedger, SendGuard, TaskGuard};
+
+        let ledger = BudgetLedger::new(
+            std::env::temp_dir().join(format!("reset-outstanding-{}.db", std::process::id())),
+            1_000_000,
+        );
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(10)));
+        let client = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(vec![client], vec![1], RecordingSleeper::default())
+            .with_paid_budget(Some(guard.clone()));
+        let _abandoned = guard.reserve(5).unwrap();
+        let child = guard.carve(Some(5)).unwrap();
+        let error = fb.reset_conversation().expect_err("reset must be refused");
+        assert_eq!(error.kind(), "budget_reset_while_outstanding");
+        child.charge();
+        fb.reset_conversation()
+            .expect("reset with only an abandoned reservation");
     }
 
     #[test]
