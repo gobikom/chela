@@ -403,7 +403,8 @@
 # 13348 to 13409 (B72 chela#1373, loc_bump): exact +61, place_spawn_policy plus rebuild_model_sections so a model switch rebuilds the Model line and spawn policy. Measured 13348 at origin/main 3c2a4972, 13409 at this head via scripts/loc-gate.sh. No cap lowered.
 # 13409 to 13453 (B59b chela#899, loc_bump): exact +44, the SandboxTmux settings type and the sandbox.tmux config key. Measured 13409 at origin/main ec9f4a60, 13453 at this merged head via scripts/loc-gate.sh. No cap lowered.
 # B73 merged with main: both bumps apply, 13348 plus 61 plus 19 is 13428, measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 13472
+# 13472 to 13882 (P3-a1a chela#1388, loc_bump): exact +410, the capability ceiling core (capability.rs: Ceiling::admit, sealed Granted, inert PreparedSpawn data, no spawn path). Measured 13472 at origin/main 43b8e63 and 13882 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 13882
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -2241,9 +2242,10 @@ chela = 18468
 # 84005 -> 84170 (B54 chela#1192 #1309 #1296 #1120, loc_bump): exact +165, the sum of the bumped rows (chela-kernel +19, chela-providers +80, chela-tools +3, chela-transport +7, chela +56). Measured 84005 at origin/main 4ba68403 (after B53 and release 1.53.0), 84170 at this head via scripts/loc-gate.sh. No cap lowered.
 # 91123 -> 91529 (chela#1388 P1-a1a, loc_bump): the chela-context raise above, +406. Measured 91123 at origin/main d8bf466 and 91529 at this head via scripts/loc-gate.sh. No cap lowered.
 # 91907 to 92031 (chela#1388 P3-a2a, loc_bump): exact +124, chela-context +112, chela-providers +12. Measured 91907 at origin/main 5ddedc0, 92031 at this head via scripts/loc-gate.sh. No cap lowered.
+# 92230 to 92640 (P3-a1a chela#1388, loc_bump): exact +410, all chela-kernel (see its row). Measured 92230 at origin/main 43b8e63 and 92640 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # W2-A chela#1374 merged with origin/main 2ef6b862: exact, recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 92230
+max = 92640
 # B71 chela#1317 merged with origin/main ff17bf6e: exact, recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # W2-A chela#1374 merged with origin/main 5ddedc0b: exact, recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # B71 chela#1317 merged with origin/main 865dd759: exact, recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
