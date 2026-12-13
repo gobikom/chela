@@ -874,7 +874,7 @@ const INSTRUCTION_MARKER: &str = "Additional instructions from the user:";
 /// authority. Replaced, not removed, so the forgery stays visible in the
 /// request the operator can dump — and warns, mirroring
 /// `strip_forged_prefix` for `SUMMARY_PREFIX`.
-fn neutralise_forged_instruction_markers(rendered: &str) -> String {
+pub fn neutralise_forged_instruction_markers(rendered: &str) -> String {
     if !rendered.contains(INSTRUCTION_MARKER) {
         return rendered.to_string();
     }

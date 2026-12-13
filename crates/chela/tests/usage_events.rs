@@ -2128,3 +2128,96 @@ fn agent_result_only_turn_with_several_models_sums_or_is_usage_missing() {
         "stderr:\n{err}"
     );
 }
+
+/// chela#1374: a fake `claude` that records each user frame it is handed (one JSON line per
+/// frame) to `log`, and answers every turn with one assistant message + a result so the
+/// `agent/` turn completes and advances the replay high-water mark.
+fn write_recording_claude(dir: &std::path::Path, log: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*) echo '{"type":"control_response","success":true}' ;;
+    *'"type":"user"'*) printf '%s\n' "$line" >> __LOG__; echo '{"type":"assistant","message":{"id":"a1","model":"claude-sonnet-5-5","content":[{"type":"text","text":"agent reply"}]}}'; echo '{"type":"result","session_id":"qa","num_turns":1}' ;;
+  esac
+done
+"#
+    .replace("__LOG__", &format!("'{}'", log.display()));
+    let path = dir.join("claude");
+    std::fs::write(&path, script).expect("write fake claude");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path
+}
+
+/// chela#1374: switching to a direct model and back — plus a live consecutive agent turn —
+/// must hand the respawned subprocess the turns it never saw, exactly once. Fails on main,
+/// where the switch-back frame carries only `three`.
+#[test]
+fn agent_switch_back_replays_unseen_turns_without_double_replay() {
+    let root = std::env::temp_dir().join(format!("chela-1374-switch-{}", std::process::id()));
+    let fake_dir = std::env::temp_dir().join(format!("chela-1374-fake-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&fake_dir);
+    std::fs::create_dir_all(&fake_dir).expect("fake dir");
+    let log = fake_dir.join("frames.log");
+    let fake = write_recording_claude(&fake_dir, &log);
+    CLAUDE_BIN.with(|b| *b.borrow_mut() = Some(fake));
+
+    // End on EOF, not /exit: since chela#1349 an /exit read while a turn runs skips the
+    // queued lines, and EOF arrives in order after them (W2-A fix 2).
+    let stdin = "one\n/model claude-sonnet-5-5\ntwo\n/model agent/claude-sonnet-5-5\nthree\nfour\n";
+    let (evs, err, code) = run_in(
+        &root,
+        "agent/claude-sonnet-5-5",
+        "replay",
+        vec![text("")],
+        &[
+            "--interactive",
+            "--fallback",
+            "claude-sonnet-5-5",
+            "--output-format",
+            "stream-json",
+        ],
+        stdin,
+    );
+    CLAUDE_BIN.with(|b| *b.borrow_mut() = None);
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&fake_dir);
+
+    assert_eq!(code, Some(0), "stderr:\n{err}\nevents:\n{evs:?}");
+    let frames: Vec<String> = log_text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|v| {
+            v.pointer("/message/content")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(
+        frames.len(),
+        3,
+        "agent user frames: {frames:?}\nstderr:\n{err}"
+    );
+    assert_eq!(frames[0], "one", "first agent turn must be unchanged");
+    // Switch-back: one, the direct turn's two (and both answers), then three — the exact
+    // frame, so a reordering, a dropped answer or a second block cannot pass.
+    assert_eq!(
+        frames[1],
+        "<prior_conversation>\n\
+         User:\n  one\n\n\
+         Assistant:\n  agent reply\n\n\
+         User:\n  two\n\n\
+         Assistant:\n  done\n\
+         </prior_conversation>\n\n\
+         three",
+        "switch-back frame lacks the exact replay block"
+    );
+    // A live consecutive turn must not replay the subprocess's own last exchange.
+    assert_eq!(
+        frames[2], "four",
+        "live turn replayed context: {}",
+        frames[2]
+    );
+}

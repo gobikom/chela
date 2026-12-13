@@ -1317,6 +1317,7 @@ impl AgentSession {
         &mut self,
         request: &chela_kernel::ApiRequest,
         bridge: &mut dyn chela_kernel::BridgeToolHandler,
+        preamble: Option<&str>,
     ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
         let user_text = request
             .messages
@@ -1342,7 +1343,7 @@ impl AgentSession {
             ));
         }
 
-        self.send_turn_text(&user_text, bridge).await
+        self.send_turn_text(&user_text, bridge, preamble).await
     }
 
     /// chela#651 P1a-int: tear the subprocess's process group down on interrupt
@@ -1376,6 +1377,7 @@ impl AgentSession {
         &mut self,
         user_text: &str,
         bridge: &mut dyn chela_kernel::BridgeToolHandler,
+        preamble: Option<&str>,
     ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
         let mut line_buf = String::new();
         (self.turn_sent, self.turn_model_output, self.turn_rejected) = (false, false, false);
@@ -1461,10 +1463,16 @@ impl AgentSession {
             self.initialized = true;
         }
 
+        // chela#1374: prepend the replay preamble to the same user frame. Absent an empty
+        // preamble the content is byte-identical to before, so a first turn is unchanged.
+        let content = match preamble {
+            Some(block) if !block.is_empty() => format!("{block}\n\n{user_text}"),
+            _ => user_text.to_string(),
+        };
         let user_msg = json!({
             "type": "user",
             "session_id": self.session_id,
-            "message": { "role": "user", "content": user_text },
+            "message": { "role": "user", "content": content },
             "parent_tool_use_id": null,
         });
         self.stdin
