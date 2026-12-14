@@ -1,0 +1,444 @@
+//! Binary-level status contracts. All credentials are synthetic; provider URLs are loopback.
+
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{json, Value};
+
+const PROVIDERS: [&str; 7] = [
+    "anthropic",
+    "openai",
+    "zai",
+    "codex",
+    "grok",
+    "deepseek",
+    "opencode",
+];
+const KEY_ENVS: [&str; 8] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GLM_API_KEY",
+    "CHATGPT_CODEX_TOKEN",
+    "GROK_SUB_TOKEN",
+    "DEEPSEEK_API_KEY",
+    "OPENCODE_API_KEY",
+];
+const BASE_ENVS: [&str; 7] = [
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
+    "GLM_BASE_URL",
+    "CHATGPT_CODEX_BASE_URL",
+    "GROK_SUB_BASE_URL",
+    "DEEPSEEK_BASE_URL",
+    "OPENCODE_BASE_URL",
+];
+const CLOSED_URL: &str = "http://127.0.0.1:9/status-base-canary";
+const FUTURE: i64 = 4_102_444_800;
+
+struct Sandbox {
+    root: tempfile::TempDir,
+    home: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        for dir in ["home", "chela-home", "cwd", "tmp"] {
+            fs::create_dir(path.join(dir)).unwrap();
+        }
+        let home = path.join("chela-home");
+        #[cfg(unix)]
+        set_mode(&home, 0o700);
+        Self { root, home }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let root = self.home.parent().unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+        cmd.args(args)
+            .current_dir(root.join("cwd"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", root.join("home"))
+            .env("CHELA_HOME", &self.home)
+            .env("TMPDIR", root.join("tmp"))
+            .env("CHELA_GROK_CLIENT_VERSION", "1.2.3");
+        for name in BASE_ENVS {
+            cmd.env(name, CLOSED_URL);
+        }
+        cmd
+    }
+
+    fn write(&self, relative: &str, value: Value) {
+        let path = self.home.join(relative);
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        #[cfg(unix)]
+        set_mode(parent, 0o700);
+        fs::write(&path, value.to_string()).unwrap();
+        #[cfg(unix)]
+        set_mode(&path, 0o600);
+    }
+
+    fn device_auth(&self, provider: &str, expires: i64) {
+        self.write(
+            &format!("{provider}-auth/default.json"),
+            json!({
+                "access_token": format!("fake-{provider}-access-canary"),
+                "refresh_token": format!("fake-{provider}-refresh-canary"),
+                "account_id": format!("fake-{provider}-account-canary"),
+                "expires_at": expires,
+            }),
+        );
+    }
+
+    fn oauth(&self) {
+        self.write(
+            "credentials.json",
+            json!({"oauth": {
+                "accessToken": "fake-anthropic-access-canary",
+                "refreshToken": "fake-anthropic-refresh-canary",
+                "expiresAt": FUTURE,
+            }}),
+        );
+    }
+
+    fn run(&self, args: &[&str], code: i32) -> Output {
+        run(self.command(args), code)
+    }
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn run(mut cmd: Command, code: i32) -> Output {
+    let out = cmd.output().expect("run chela");
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "{cmd:?}\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn object(out: &Output) -> Value {
+    let text = std::str::from_utf8(&out.stdout).unwrap();
+    let line = text.strip_suffix('\n').expect("stdout ends in a newline");
+    assert!(
+        !line.contains(['\r', '\n']),
+        "expected one stdout line: {text:?}"
+    );
+    let value: Value = serde_json::from_str(line).expect("stdout is JSON");
+    assert!(value.is_object(), "expected a JSON object: {value}");
+    value
+}
+
+fn provider<'a>(value: &'a Value, name: &str) -> &'a Value {
+    value["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["provider"] == name)
+        .unwrap_or_else(|| panic!("missing {name} provider in {value}"))
+}
+
+fn assert_hidden(out: &Output, home: &Path, canaries: &[&str]) {
+    let home = home.to_str().unwrap();
+    for stream in [&out.stdout, &out.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        for needle in canaries.iter().copied().chain([home]) {
+            assert!(
+                !text.contains(needle),
+                "status leaked synthetic credential material or its store path"
+            );
+        }
+    }
+}
+
+#[test] // T1
+fn status_commands_accept_supported_forms_and_reject_extras() {
+    let s = Sandbox::new();
+    for args in [
+        &["models", "--json"][..],
+        &["auth", "status", "--json"],
+        &["usage", "--json"],
+    ] {
+        object(&s.run(args, 0));
+    }
+    assert!(!s.run(&["auth", "status"], 0).stdout.is_empty());
+    let grok = object(&s.run(&["usage", "grok", "--json"], 3));
+    assert_eq!(grok["provider"], "grok");
+    assert_eq!(grok["status"], "signed_out");
+    for args in [
+        &["models", "--json", "extra"][..],
+        &["auth"],
+        &["auth", "foo"],
+        &["auth", "status", "--bogus"],
+        &["usage", "--json", "grok"],
+        &["usage", "grok", "--json", "extra"],
+    ] {
+        assert!(s.run(args, 2).stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test] // T2
+fn models_uses_config_and_groups_the_deduplicated_fallback_chain() {
+    let s = Sandbox::new();
+    s.write("config.json", json!({"model": "chatgpt-codex/gpt-x"}));
+    let value = object(&s.run(
+        &[
+            "models",
+            "--fallback",
+            "grok-sub/y,chatgpt-codex/gpt-x,grok-sub/y",
+            "--json",
+        ],
+        0,
+    ));
+    assert_eq!(
+        value,
+        json!({"registry":"missing", "providers":[
+            {"provider":"codex", "models":[{"model":"chatgpt-codex/gpt-x", "active":true}]},
+            {"provider":"grok", "models":[{"model":"grok-sub/y", "active":false}]},
+        ]})
+    );
+}
+
+#[test] // T2b, T2c
+fn models_reports_registry_state_and_keeps_unknown_model_under_anthropic() {
+    let s = Sandbox::new();
+    s.write("config.json", json!({"model":"unknown-status-model"}));
+    let registry = s.root.path().join("test-registry.yaml");
+    for state in ["missing", "invalid"] {
+        if state == "invalid" {
+            fs::write(&registry, "version: [").unwrap();
+        }
+        let mut cmd = s.command(&["models", "--json"]);
+        cmd.env("CHELA_MODEL_REGISTRY", &registry);
+        assert_eq!(
+            object(&run(cmd, 0)),
+            json!({"registry":state, "providers":[
+                {"provider":"anthropic", "models":[{"model":"unknown-status-model", "active":true}]},
+            ]})
+        );
+    }
+}
+
+#[test] // T3, T3b, T3c
+fn auth_distinguishes_signed_out_expired_and_nonempty_env() {
+    let s = Sandbox::new();
+    let args = ["auth", "status", "--json"];
+    let signed_out: Vec<_> = PROVIDERS
+        .iter()
+        .map(|name| {
+            json!({
+                "provider": name, "signed_in":false, "source":"none",
+            })
+        })
+        .collect();
+    assert_eq!(object(&s.run(&args, 0)), json!({"providers":signed_out}));
+
+    s.device_auth("codex", 1);
+    for (key, signed_in, source) in [("", false, "none"), ("fake-openai-key", true, "env")] {
+        let mut cmd = s.command(&args);
+        cmd.env("OPENAI_API_KEY", key);
+        let value = object(&run(cmd, 0));
+        assert_eq!(
+            provider(&value, "codex"),
+            &json!({"provider":"codex", "signed_in":false, "source":"device_auth_expired"})
+        );
+        assert_eq!(
+            provider(&value, "openai"),
+            &json!({"provider":"openai", "signed_in":signed_in, "source":source})
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test] // T3d (r1)
+fn auth_and_models_do_not_repair_or_write_the_credential_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new();
+    s.oauth();
+    set_mode(&s.home, 0o755);
+    let listing = || {
+        let mut files: Vec<_> = fs::read_dir(&s.home)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        files.sort();
+        files
+    };
+    let before = listing();
+    let credential = s.home.join("credentials.json");
+    let contents = fs::read(&credential).unwrap();
+    for args in [&["auth", "status", "--json"][..], &["models", "--json"]] {
+        object(&s.run(args, 0));
+        assert_eq!(
+            fs::metadata(&s.home).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(listing(), before);
+        assert_eq!(fs::read(&credential).unwrap(), contents);
+    }
+}
+
+#[test] // T4 (r1/r2)
+fn status_outputs_hide_store_and_environment_canaries() {
+    let s = Sandbox::new();
+    s.oauth();
+    s.device_auth("codex", FUTURE);
+    s.device_auth("grok", FUTURE);
+    let canaries = [
+        "fake-anthropic-access-canary",
+        "fake-anthropic-refresh-canary",
+        "fake-codex-access-canary",
+        "fake-codex-refresh-canary",
+        "fake-codex-account-canary",
+        "fake-grok-access-canary",
+        "fake-grok-refresh-canary",
+        "fake-grok-account-canary",
+        "fake-credential-env-canary",
+        "status-base-canary",
+    ];
+    for args in [
+        &["auth", "status"][..],
+        &["auth", "status", "--json"],
+        &["models", "--json"],
+        &["usage", "--json"],
+    ] {
+        let mut cmd = s.command(args);
+        for name in KEY_ENVS {
+            cmd.env(name, "fake-credential-env-canary");
+        }
+        let out = run(cmd, 0);
+        assert_hidden(&out, &s.home, &canaries);
+        if args == ["usage", "--json"] {
+            assert_eq!(provider(&object(&out), "grok")["status"], "error");
+        }
+        if args == ["auth", "status", "--json"] {
+            let value = object(&out);
+            for (name, source) in [
+                ("anthropic", "oauth"),
+                ("codex", "device_auth"),
+                ("grok", "device_auth"),
+            ] {
+                assert_eq!(provider(&value, name)["source"], source);
+                assert_eq!(provider(&value, name)["signed_in"], true);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test] // T6
+fn one_shot_process_start_names_its_provider() {
+    let s = Sandbox::new();
+    s.write("config.json", json!({"max_retries":0}));
+    let out = s
+        .command(&[
+            "-p",
+            "hi",
+            "--model",
+            "claude-opus-5",
+            "--output-format",
+            "stream-json",
+            "--policy",
+            "allow-all",
+        ])
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .output()
+        .expect("run chela");
+    assert!(
+        !out.status.success(),
+        "the loopback provider is unreachable"
+    );
+    let stdout = std::str::from_utf8(&out.stdout).unwrap();
+    let start = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("stream-json event"))
+        .find(|event| event["type"] == "process_start")
+        .unwrap_or_else(|| {
+            panic!(
+                "missing process_start: {stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+    assert_eq!(start["model"], "claude-opus-5");
+    assert_eq!(start["provider"], "anthropic");
+}
+
+#[test] // T7
+fn signed_out_usage_lists_all_providers_without_connecting() {
+    let s = Sandbox::new();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut cmd = s.command(&["usage", "--json"]);
+    cmd.env(
+        "GROK_SUB_BASE_URL",
+        format!("http://{}/v1/responses", listener.local_addr().unwrap()),
+    );
+    let out = run(cmd, 0);
+    let value = object(&out);
+    let expected: Vec<_> = PROVIDERS
+        .iter()
+        .map(|&name| {
+            json!({
+                "provider":name, "status":if name == "grok" { "signed_out" } else { "unsupported" },
+            })
+        })
+        .collect();
+    assert_eq!(value["providers"].as_array().unwrap().len(), expected.len());
+    for row in expected {
+        assert_eq!(provider(&value, row["provider"].as_str().unwrap()), &row);
+    }
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("signed-out usage must not connect")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test] // T7b
+fn signed_in_usage_network_error_is_a_fixed_enum_not_display_text() {
+    let s = Sandbox::new();
+    s.device_auth("grok", FUTURE);
+    let expected = json!({"provider":"grok", "status":"error", "error_kind":"network"});
+    for (args, code) in [
+        (&["usage", "--json"][..], 0),
+        (&["usage", "grok", "--json"][..], 1),
+    ] {
+        let out = s.run(args, code);
+        assert_hidden(
+            &out,
+            &s.home,
+            &[
+                "fake-grok-access-canary",
+                "fake-grok-refresh-canary",
+                "fake-grok-account-canary",
+                "status-base-canary",
+            ],
+        );
+        let value = object(&out);
+        if code == 0 {
+            assert_eq!(provider(&value, "grok"), &expected);
+        } else {
+            assert_eq!(value, expected);
+        }
+    }
+}

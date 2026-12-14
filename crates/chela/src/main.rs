@@ -88,7 +88,10 @@ USAGE:
     chela login               # writes a credential v1 does NOT consume — see AUTH
     chela login codex         # ChatGPT/Codex subscription device-code login
     chela login grok          # xAI Grok subscription device-code login
-    chela usage grok          # Grok subscription credit usage (no account identity)
+    chela models [--json]      # Configured models and registry aliases
+    chela auth status [--json] # Local sign-in status; no credential values
+    chela usage --json         # Usage status across providers
+    chela usage grok [--json]  # Grok subscription credit usage (no account identity)
     chela usage budget        # current host paid-API budget (read-only)
     chela sessions search <q> [--all-cwd] [--raw] [--limit N]
     chela sessions show <id> [--all-cwd] [--full]
@@ -414,7 +417,15 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             Ok(()) => ProcessExitCode::SUCCESS,
             Err(code) => exit(code),
         },
-        Ok(Cli::UsageGrok) => match run_usage_grok_command() {
+        Ok(Cli::Models {
+            json,
+            model,
+            fallbacks,
+        }) => status_exit(run_models_status(json, model, fallbacks)),
+        Ok(Cli::AuthStatus { json }) => status_exit(run_auth_status(json)),
+        Ok(Cli::UsageAll) => status_exit(run_usage_status(true)),
+        Ok(Cli::UsageGrok { json: true }) => status_exit(run_usage_status(false)),
+        Ok(Cli::UsageGrok { json: false }) => match run_usage_grok_command() {
             Ok(()) => ProcessExitCode::SUCCESS,
             Err(code) => exit(code),
         },
@@ -509,6 +520,15 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             )
         }
         Err(message) => {
+            if matches!(args.first().map(String::as_str), Some("models" | "auth"))
+                || (args.first().is_some_and(|arg| arg == "usage")
+                    && matches!(args.get(1).map(String::as_str), Some("grok" | "--json"))
+                    && args.iter().any(|arg| arg == "--json"))
+            {
+                // Status parsing never starts a session or opens an event log.
+                eprintln!("chela: {message}");
+                return exit(ExitCode::PolicyBlock);
+            }
             if let Some((life, format)) = recovery.armed.get() {
                 life.latch(Terminal::USAGE);
                 let emitter = recovery
@@ -631,17 +651,24 @@ fn warn_model_registry(message: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr(), "[chela] {message}");
 }
 
+fn model_registry_home() -> std::path::PathBuf {
+    non_empty_env("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| non_empty_env("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/.config"))
+}
+
 /// Resolve the registry once, before provider construction and fallback validation.
 fn resolve_models(
     model: &mut Option<String>,
     fallbacks: &mut Vec<String>,
     flag: Option<&std::path::Path>,
 ) -> Result<Option<Registry>, String> {
-    let config_home = non_empty_env("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| non_empty_env("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/.config"));
-    let lookup = model_registry::locate(flag, non_empty_env("CHELA_MODEL_REGISTRY"), config_home);
+    let lookup = model_registry::locate(
+        flag,
+        non_empty_env("CHELA_MODEL_REGISTRY"),
+        model_registry_home(),
+    );
     let missing = matches!(lookup, Lookup::Missing);
     let registry = match lookup {
         Lookup::ExplicitMissing(path) => {
@@ -888,8 +915,19 @@ enum Cli {
     LoginCodex,
     /// chela#1240: xAI Grok subscription device-code login.
     LoginGrok,
+    Models {
+        json: bool,
+        model: Option<String>,
+        fallbacks: Vec<String>,
+    },
+    AuthStatus {
+        json: bool,
+    },
+    UsageAll,
     /// chela#1240 PR-3: Grok subscription credit usage.
-    UsageGrok,
+    UsageGrok {
+        json: bool,
+    },
     UsageBudget,
     /// chela#545: post-deploy smoke test.
     SelfTest,
@@ -991,14 +1029,39 @@ impl Cli {
             }
             return Ok(Self::Login);
         }
+        if args[0] == "models" {
+            return parse_models_status(&args[1..]);
+        }
+        if args[0] == "auth" {
+            return match &args[1..] {
+                [target] if target == "status" => Ok(Self::AuthStatus { json: false }),
+                [target, flag] if target == "status" && flag == "--json" => {
+                    Ok(Self::AuthStatus { json: true })
+                }
+                _ => Err("supported: `auth status [--json]`".into()),
+            };
+        }
         if args[0] == "usage" {
+            if args.len() == 2 && args[1] == "--json" {
+                return Ok(Self::UsageAll);
+            }
+            if args.len() == 3 && args[1] == "grok" && args[2] == "--json" {
+                return Ok(Self::UsageGrok { json: true });
+            }
+            if args
+                .get(1)
+                .is_some_and(|target| target == "--json" || target == "grok")
+                && args.iter().any(|arg| arg == "--json")
+            {
+                return Err("supported: `usage --json` or `usage grok --json`".into());
+            }
             const TARGETS: &str = "supported: `grok`, `budget`";
             let target = args
                 .get(1)
                 .filter(|target| !target.is_empty())
                 .ok_or_else(|| format!("usage requires a target — {TARGETS}"))?;
             let command = match target.as_str() {
-                "grok" => Self::UsageGrok,
+                "grok" => Self::UsageGrok { json: false },
                 "budget" => Self::UsageBudget,
                 _ => return Err(format!("unknown usage target {target:?} — {TARGETS}")),
             };
@@ -2260,6 +2323,260 @@ fn run_login_grok_command() -> Result<(), ExitCode> {
     Ok(())
 }
 
+fn parse_models_status(args: &[String]) -> Result<Cli, String> {
+    const USAGE: &str = "supported: `models [--model <id>] [--fallback <id[,id]>] [--json]`";
+    let (json, args) = match args.split_last() {
+        Some((last, rest)) if last == "--json" => (true, rest),
+        _ => (false, args),
+    };
+    let mut model = None;
+    let mut fallbacks = Vec::new();
+    let (pairs, remainder) = args.as_chunks::<2>();
+    for pair in pairs {
+        if pair[1].is_empty() || pair[1].starts_with('-') {
+            return Err(USAGE.into());
+        }
+        match pair[0].as_str() {
+            "--model" if model.is_none() => model = Some(pair[1].clone()),
+            "--fallback" => fallbacks.extend(
+                pair[1]
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            ),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    if !remainder.is_empty() {
+        return Err(USAGE.into());
+    }
+    Ok(Cli::Models {
+        json,
+        model,
+        fallbacks,
+    })
+}
+
+fn status_exit(code: i32) -> ProcessExitCode {
+    ProcessExitCode::from(u8::try_from(code).unwrap_or(10))
+}
+
+fn write_status_json(value: &serde_json::Value) -> i32 {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    if serde_json::to_writer(&mut out, value).is_err()
+        || writeln!(out).is_err()
+        || out.flush().is_err()
+    {
+        eprintln!("chela: could not write status JSON");
+        return 1;
+    }
+    0
+}
+
+fn run_models_status(json: bool, model: Option<String>, fallbacks: Vec<String>) -> i32 {
+    use chela_providers::{provider_name_for_model, ProviderKind};
+    let Ok(config) = ChelaConfig::load() else {
+        eprintln!("chela: could not load model configuration");
+        return 10;
+    };
+    let (registry, registry_status) = match model_registry::locate(
+        None,
+        non_empty_env("CHELA_MODEL_REGISTRY"),
+        model_registry_home(),
+    ) {
+        Lookup::Missing | Lookup::ExplicitMissing(_) => (None, "missing"),
+        Lookup::Found(path) => match model_registry::load(&path) {
+            Ok(registry) => (Some(registry), "ok"),
+            Err(_) => (None, "invalid"),
+        },
+    };
+    let strip_prefix = |id: String| match id.strip_prefix(chela_providers::CHELA_MODEL_PREFIX) {
+        Some(id) => id.to_owned(),
+        None => id,
+    };
+    let resolve = |name: &str| {
+        strip_prefix(
+            registry
+                .as_ref()
+                .map_or_else(|| name.to_owned(), |r| r.resolve(name)),
+        )
+    };
+    let active = resolve(model.as_deref().unwrap_or_else(|| config.model()));
+    let mut models = vec![active.clone()];
+    for name in fallbacks {
+        match registry.as_ref().and_then(|r| r.fallback(&name)) {
+            Some(chain) => models.extend(chain.into_iter().map(strip_prefix)),
+            None => models.push(resolve(&name)),
+        }
+    }
+    if let Some(registry) = &registry {
+        models.extend(registry.aliases.keys().map(|name| resolve(name)));
+    }
+    let mut seen = std::collections::HashSet::new();
+    models.retain(|id| seen.insert(id.clone()));
+    let mut groups = Vec::new();
+    for provider in ProviderKind::ALL {
+        let label = provider.label();
+        let items: Vec<_> = models
+            .iter()
+            .filter(|id| provider_name_for_model(id) == label)
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        if json {
+            let rows: Vec<_> = items
+                .iter()
+                .map(|id| serde_json::json!({"model": id, "active": **id == active}))
+                .collect();
+            groups.push(serde_json::json!({"provider": label, "models": rows}));
+        } else {
+            println!("{label}:");
+            for id in items {
+                let tag = if *id == active { " [active]" } else { "" };
+                println!("  {}{tag}", chela_transport::scrub::scrub_one_line(id));
+            }
+        }
+    }
+    if json {
+        write_status_json(&serde_json::json!({"providers": groups, "registry": registry_status}))
+    } else {
+        0
+    }
+}
+
+struct AuthRow {
+    provider: &'static str,
+    signed_in: Option<bool>,
+    source: &'static str,
+}
+
+fn provider_auth_rows() -> Vec<AuthRow> {
+    use chela_providers::codex_auth_store::{load_in, AuthStore};
+    use chela_providers::ProviderKind;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    ProviderKind::ALL
+        .into_iter()
+        .map(|provider| {
+            let env = || {
+                if std::env::var_os(provider.api_key_env()).is_some_and(|value| !value.is_empty()) {
+                    (Some(true), "env")
+                } else {
+                    (Some(false), "none")
+                }
+            };
+            let (signed_in, source) = match provider {
+                ProviderKind::Anthropic => match chela_providers::oauth::peek_oauth_expiry() {
+                    Ok(Some(expiry)) if expiry.is_none_or(|expiry| expiry > now) => {
+                        (Some(true), "oauth")
+                    }
+                    Ok(Some(_)) => (Some(false), "oauth_expired"),
+                    Ok(None) => env(),
+                    Err(_) => (None, "unknown"),
+                },
+                ProviderKind::ChatGptCodex | ProviderKind::Grok => {
+                    let store = if provider == ProviderKind::Grok {
+                        AuthStore::Grok
+                    } else {
+                        AuthStore::Codex
+                    };
+                    match load_in(store, "default") {
+                        Ok(Some(auth)) if auth.is_expired(30) => {
+                            (Some(false), "device_auth_expired")
+                        }
+                        Ok(Some(_)) => (Some(true), "device_auth"),
+                        Ok(None) => (Some(false), "none"),
+                        Err(_) => (None, "unknown"),
+                    }
+                }
+                _ => env(),
+            };
+            AuthRow {
+                provider: provider.label(),
+                signed_in,
+                source,
+            }
+        })
+        .collect()
+}
+
+fn run_auth_status(json: bool) -> i32 {
+    let rows = provider_auth_rows();
+    if json {
+        let providers: Vec<_> = rows
+            .into_iter()
+            .map(|row| {
+                serde_json::json!({
+                    "provider": row.provider, "signed_in": row.signed_in, "source": row.source
+                })
+            })
+            .collect();
+        return write_status_json(&serde_json::json!({"providers": providers}));
+    }
+    for row in rows {
+        let status = match row.signed_in {
+            Some(true) => "signed in",
+            Some(false) => "signed out",
+            None => "unknown",
+        };
+        println!("{}: {} ({})", row.provider, status, row.source);
+    }
+    0
+}
+
+fn run_usage_status(all: bool) -> i32 {
+    use chela_providers::{
+        codex_auth_store::{load_in, AuthStore},
+        grok_usage, ProviderKind,
+    };
+    let error =
+        |kind| serde_json::json!({"provider": "grok", "status": "error", "error_kind": kind});
+    let (grok, code) = match load_in(AuthStore::Grok, "default") {
+        Ok(None) => (
+            serde_json::json!({"provider": "grok", "status": "signed_out"}),
+            3,
+        ),
+        Err(_) => (error("parse"), 1),
+        Ok(Some(_)) => match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Err(_) => (error("network"), 1),
+            Ok(runtime) => match runtime.block_on(grok_usage::fetch_usage()) {
+                Ok(report) => match serde_json::to_value(report) {
+                    Ok(serde_json::Value::Object(mut fields)) => {
+                        fields.insert("provider".into(), "grok".into());
+                        fields.insert("status".into(), "ok".into());
+                        (serde_json::Value::Object(fields), 0)
+                    }
+                    _ => (error("parse"), 1),
+                },
+                Err(err) => (error(err.kind()), err.exit_status()),
+            },
+        },
+    };
+    if !all {
+        let write = write_status_json(&grok);
+        return if write == 0 { code } else { write };
+    }
+    let providers: Vec<_> = ProviderKind::ALL
+        .into_iter()
+        .map(|provider| {
+            if provider == ProviderKind::Grok {
+                grok.clone()
+            } else {
+                serde_json::json!({"provider": provider.label(), "status": "unsupported"})
+            }
+        })
+        .collect();
+    write_status_json(&serde_json::json!({"providers": providers}))
+}
+
 /// `chela usage grok` — credit figures only. Exit 3 is auth, exit 1 is any other failure.
 fn run_usage_grok_command() -> Result<(), ExitCode> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2278,7 +2595,7 @@ fn usage_grok_exit(result: Result<String, chela_providers::grok_usage::GrokUsage
         Ok(text) => { println!("{text}"); Ok(()) }
         // No usable fields stays that sentence, on stdout, with a failed status.
         Err(error) if error.to_string() == chela_providers::grok_usage::EMPTY_REPORT => { println!("{error}"); Err(ExitCode::TaskFailed) }
-        Err(error) => { eprintln!("chela: {error}"); Err(match error { chela_providers::grok_usage::GrokUsageError::Auth(_) => ExitCode::ProviderAuth, chela_providers::grok_usage::GrokUsageError::Failed(_) => ExitCode::TaskFailed }) }
+        Err(error) => { eprintln!("chela: {error}"); Err(match error { chela_providers::grok_usage::GrokUsageError::Auth(_) => ExitCode::ProviderAuth, chela_providers::grok_usage::GrokUsageError::Failed(_) | chela_providers::grok_usage::GrokUsageError::Parse(_) => ExitCode::TaskFailed }) }
     }
 }
 
@@ -6729,6 +7046,7 @@ fn run_one_shot_with_lifetime(
     let process_start = std::time::Instant::now();
     // Process-level lifecycle: once per chela process (chela#280).
     emitter.emit_lossy(&Event::ProcessStart {
+        provider: Some(chela_providers::provider_name_for_model(&model_for_pricing).into()),
         model: model_for_pricing.clone(),
         cwd: std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
@@ -7676,6 +7994,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // is auth-only — other failed turns keep the REPL's exit 0, as before.
     let mut auth_unresolved = false;
     emitter.emit_lossy(&Event::ProcessStart {
+        provider: Some(chela_providers::provider_name_for_model(&model_for_pricing).into()),
         model: model_for_pricing.clone(),
         cwd: std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
@@ -16271,7 +16590,10 @@ truncated-stream gap"
 
     #[test]
     fn usage_grok_parses_and_rejects_extras() {
-        assert_eq!(Cli::parse(&args(&["usage", "grok"])), Ok(Cli::UsageGrok));
+        assert_eq!(
+            Cli::parse(&args(&["usage", "grok"])),
+            Ok(Cli::UsageGrok { json: false })
+        );
         let missing = Cli::parse(&args(&["usage"])).expect_err("missing");
         assert!(missing.contains("`grok`"), "{missing}");
         let unknown = Cli::parse(&args(&["usage", "codex"])).expect_err("unknown");

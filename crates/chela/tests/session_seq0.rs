@@ -75,6 +75,7 @@ fn policy_waived_follows_process_start_at_seq_0() {
         Some(&(0, "process_start".to_string())),
         "events: {shape:?}"
     );
+    assert_eq!(events[0]["provider"], "anthropic");
     assert_eq!(
         shape.get(1),
         Some(&(1, "policy_waived".to_string())),
@@ -94,7 +95,8 @@ fn startup_failure_still_starts_with_process_start() {
     let root = sandbox("badcwd");
     let missing = root.join("does-not-exist");
     let missing = missing.to_str().expect("utf-8 temp path").to_string();
-    let events = framed_session(&root, &["--model", "claude-opus-5", "--cwd", &missing]);
+    let requested_model = "chatgpt-codex/gpt-5.5";
+    let events = framed_session(&root, &["--model", requested_model, "--cwd", &missing]);
     let shape = seq_and_kind(&events);
     assert_eq!(
         shape.first(),
@@ -106,7 +108,8 @@ fn startup_failure_still_starts_with_process_start() {
         Some(&(1, "bad_cwd".to_string())),
         "the held fatal cause follows process_start: {shape:?}"
     );
-    assert_eq!(events[0]["model"], "claude-opus-5", "events: {events:?}");
+    assert_eq!(events[0]["model"], requested_model, "events: {events:?}");
+    assert_eq!(events[0]["provider"], "codex", "events: {events:?}");
     let last = events.last().expect("events");
     assert_eq!(last["type"], "process_end", "events: {shape:?}");
     assert_eq!(last["reason"], "startup_failed", "events: {shape:?}");

@@ -48,6 +48,7 @@ pub use fallback::{
     is_provider_error, is_retryable_error, normalize_model_name, plan_provider_groups,
     provider_name_for_model, FallbackApiClient, RealSleeper, Sleeper,
 };
+pub use grok_usage::{fetch_usage, GrokUsageError, UsageReport};
 pub use login::{
     constant_time_eq, open_browser, run_login, sanitize_for_terminal, wait_for_verified_callback,
     LoginError, CALLBACK_TIMEOUT,
@@ -57,9 +58,9 @@ pub use oauth::{
     codex_credential_paths, credentials_path, generate_pkce_pair, generate_state,
     grok_credential_paths, load_oauth_credentials, load_oauth_credentials_with_source,
     loopback_redirect_uri, parse_oauth_callback_query, parse_oauth_callback_request_target,
-    save_oauth_credentials, CredentialSource, CredentialStore, OAuthAuthorizationRequest,
-    OAuthCallbackParams, OAuthRefreshRequest, OAuthTokenExchangeRequest, OAuthTokenSet,
-    PkceChallengeMethod, PkceCodePair,
+    peek_oauth_expiry, save_oauth_credentials, CredentialSource, CredentialStore,
+    OAuthAuthorizationRequest, OAuthCallbackParams, OAuthRefreshRequest, OAuthTokenExchangeRequest,
+    OAuthTokenSet, PkceChallengeMethod, PkceCodePair,
 };
 pub use provider::{
     grok_proxy_root, resolve_provider_auth, ProviderAuth, ProviderError, ProviderErrorKind,

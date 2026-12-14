@@ -797,6 +797,7 @@ fn run_framed_loop(
             // The runtime never came up, so only what was asked for is known.
             // This ends the hold: the held cause follows at seq 1.
             emitter.emit_lossy(&process_start(ProcessStartInfo {
+                provider: Some(chela_providers::provider_name_for_model(&requested_model).into()),
                 model: requested_model,
                 ..Default::default()
             }));
@@ -841,6 +842,7 @@ fn run_framed_loop(
     // kernel's turn events share the session spool (ci/test-session-dir.sh).
     // It also ends the chela#678 hold: events the build emitted follow it.
     bundle.emitter.emit_lossy(&process_start(ProcessStartInfo {
+        provider: Some(chela_providers::provider_name_for_model(&bundle.model_for_pricing).into()),
         model: bundle.model_for_pricing.clone(),
         skill_count: bundle.skill_count,
         skills: std::mem::take(&mut bundle.skills),
@@ -1127,6 +1129,7 @@ where
 #[derive(Default)]
 struct ProcessStartInfo {
     model: String,
+    provider: Option<String>,
     skill_count: usize,
     mcp_server_count: usize,
     skills: Vec<chela_transport::SkillEntry>,
@@ -1136,6 +1139,7 @@ struct ProcessStartInfo {
 fn process_start(info: ProcessStartInfo) -> Event {
     Event::ProcessStart {
         model: info.model,
+        provider: info.provider,
         cwd: std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),

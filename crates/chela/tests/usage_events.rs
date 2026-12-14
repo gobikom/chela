@@ -2026,6 +2026,7 @@ fn one_shot_process_start_lists_public_skills_and_instruction_layers() {
         .find(|event| event["type"] == "process_start")
         .unwrap_or_else(|| panic!("missing process_start: {stdout}\n{stderr}"));
     assert_eq!(start["interactive"], false);
+    assert_eq!(start["provider"], "anthropic");
     assert_eq!(start["cwd"], cwd.to_str().expect("UTF-8 cwd"));
     assert_eq!(start["skill_count"], names.len());
     assert_eq!(

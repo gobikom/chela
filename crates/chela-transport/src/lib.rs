@@ -534,6 +534,9 @@ pub enum Event {
     /// Emitted once per chela process, before the first task (chela#280).
     ProcessStart {
         model: String,
+        /// Stable provider label for the startup model.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        provider: Option<String>,
         cwd: String,
         version: String,
         interactive: bool,
@@ -2079,6 +2082,7 @@ mod tests {
         emitter
             .emit(&Event::ProcessStart {
                 model: "test-model".to_string(),
+                provider: None,
                 cwd: "/tmp".to_string(),
                 version: "0.0.0-test".to_string(),
                 interactive: true,
@@ -2267,6 +2271,7 @@ mod tests {
     fn started() -> Event {
         Event::ProcessStart {
             model: "m".to_string(),
+            provider: None,
             cwd: "/".to_string(),
             version: "0".to_string(),
             interactive: true,
@@ -3594,6 +3599,7 @@ mod tests {
         emitter
             .emit(&Event::ProcessStart {
                 model: "claude-sonnet-5".to_string(),
+                provider: Some("anthropic".to_string()),
                 cwd: "/tmp/work".to_string(),
                 version: "1.7.0".to_string(),
                 interactive: true,
@@ -3610,6 +3616,7 @@ mod tests {
             serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
         assert_eq!(value["type"], "process_start");
         assert_eq!(value["model"], "claude-sonnet-5");
+        assert_eq!(value["provider"], "anthropic");
         assert_eq!(value["cwd"], "/tmp/work");
         assert_eq!(value["version"], "1.7.0");
         assert_eq!(value["interactive"], true);
@@ -4562,6 +4569,7 @@ mod subagent_event_tests {
     fn process_start(input_events: bool) -> Event {
         Event::ProcessStart {
             model: "m".to_string(),
+            provider: None,
             cwd: "/".to_string(),
             version: "0".to_string(),
             interactive: true,
@@ -4572,6 +4580,25 @@ mod subagent_event_tests {
             parent_call_id: None,
             input_events,
         }
+    }
+
+    // Older records omit the provider; new records use the stable provider label.
+    #[test]
+    fn process_start_provider_is_optional() {
+        let mut start = process_start(false);
+        assert!(json_of(&start).get("provider").is_none());
+
+        let Event::ProcessStart {
+            model, provider, ..
+        } = &mut start
+        else {
+            unreachable!("process_start() returns process_start")
+        };
+        *model = "chatgpt-codex/gpt-5.5".to_string();
+        *provider = Some("codex".to_string());
+        let wire = serde_json::to_string(&start).expect("serialize process_start");
+        let decoded: serde_json::Value = serde_json::from_str(&wire).expect("decode process_start");
+        assert_eq!(decoded["provider"], "codex");
     }
 
     // S4: entries contain only the skill name and source; an empty list is omitted.
@@ -4706,6 +4733,7 @@ mod subagent_event_tests {
     fn subagent_events_serialize_and_process_start_links_parent() {
         let start = Event::ProcessStart {
             model: "m".to_string(),
+            provider: None,
             cwd: "/".to_string(),
             version: "0".to_string(),
             interactive: false,
@@ -4721,6 +4749,7 @@ mod subagent_event_tests {
             parent_call_id: None,
             input_events: false,
             model: "m".to_string(),
+            provider: None,
             cwd: "/".to_string(),
             version: "0".to_string(),
             interactive: false,

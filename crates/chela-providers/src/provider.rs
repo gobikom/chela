@@ -26,6 +26,17 @@ pub enum ProviderKind {
 pub const OPENCODE_PREFIX: &str = "opencode/";
 
 impl ProviderKind {
+    /// All known providers in declaration order.
+    pub const ALL: [Self; 7] = [
+        Self::Anthropic,
+        Self::OpenAI,
+        Self::GLM,
+        Self::ChatGptCodex,
+        Self::Grok,
+        Self::DeepSeek,
+        Self::OpenCode,
+    ];
+
     /// Canonical short name, as in error labels (`"zai returned 502"`) and
     /// [`provider_name_for_model`](crate::provider_name_for_model).
     #[must_use]
@@ -431,6 +442,23 @@ impl ProviderError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn provider_inventory_is_exhaustive_and_ordered() {
+        use super::ProviderKind;
+        assert_eq!(ProviderKind::ALL.len(), 7);
+        for (index, provider) in ProviderKind::ALL.into_iter().enumerate() {
+            let expected_index = match provider {
+                ProviderKind::Anthropic => 0,
+                ProviderKind::OpenAI => 1,
+                ProviderKind::GLM => 2,
+                ProviderKind::ChatGptCodex => 3,
+                ProviderKind::Grok => 4,
+                ProviderKind::DeepSeek => 5,
+                ProviderKind::OpenCode => 6,
+            };
+            assert_eq!(index, expected_index);
+        }
+    }
     use super::*;
 
     #[test]

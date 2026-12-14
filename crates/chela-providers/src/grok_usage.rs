@@ -22,16 +22,31 @@ pub const EMPTY_REPORT: &str = "No Grok usage figures in the response.";
 /// Auth is exit 3 (no login, or 401). Everything else is exit 1.
 #[derive(Debug)]
 pub enum GrokUsageError {
+    /// Unauthorized or login required.
     Auth(String),
+    /// Request or transport failure, or the legacy empty-report error.
     Failed(String),
+    /// A response or credential could not be interpreted.
+    Parse(String),
 }
 
 impl GrokUsageError {
+    /// Stable, secret-free machine-readable category.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Auth(_) => "auth",
+            Self::Failed(message) if message == EMPTY_REPORT => "parse",
+            Self::Failed(_) => "network",
+            Self::Parse(_) => "parse",
+        }
+    }
+
     #[must_use]
     pub fn exit_status(&self) -> i32 {
         match self {
             Self::Auth(_) => 3,
-            Self::Failed(_) => 1,
+            Self::Failed(_) | Self::Parse(_) => 1,
         }
     }
 }
@@ -39,12 +54,16 @@ impl GrokUsageError {
 impl std::fmt::Display for GrokUsageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Auth(message) | Self::Failed(message) => f.write_str(message),
+            Self::Auth(message) | Self::Failed(message) | Self::Parse(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
 
-struct Report {
+/// Credit usage with redacted, single-line billing fields.
+#[derive(Debug, serde::Serialize)]
+pub struct UsageReport {
     period: Option<Period>,
     credit_percent: Option<i64>,
     products: Vec<(String, i64)>,
@@ -52,12 +71,14 @@ struct Report {
     prepaid_cents: Option<i64>,
 }
 
+#[derive(Debug, serde::Serialize)]
 struct Period {
     kind: String,
     start: String,
     end: String,
 }
 
+#[derive(Debug, serde::Serialize)]
 struct Additional {
     state: String,
     limit_cents: i64,
@@ -71,42 +92,68 @@ pub async fn fetch_report() -> Result<String, GrokUsageError> {
     fetch_report_at(crate::grok_auth::GROK_ISSUER).await
 }
 
+/// Fetch structured credit usage. Like [`fetch_report`], this may refresh and save credentials.
+pub async fn fetch_usage() -> Result<UsageReport, GrokUsageError> {
+    fetch_usage_at(crate::grok_auth::GROK_ISSUER, |report, _| report).await
+}
+
 /// [`fetch_report`] against `issuer` (tests point a refresh at a local listener).
 async fn fetch_report_at(issuer: &str) -> Result<String, GrokUsageError> {
-    let token = match crate::login_grok::resolve_grok_at(issuer, "default").await {
-        Ok(Some(auth)) => auth.access_token,
+    fetch_usage_at(issuer, |report, secrets| {
+        // Keep the legacy final pass for values spanning text-format boundaries.
+        redact(&format_report(&report), &[secrets[0], secrets[3]])
+    })
+    .await
+}
+
+async fn fetch_usage_at<T>(
+    issuer: &str,
+    output: impl FnOnce(UsageReport, &[&str]) -> T,
+) -> Result<T, GrokUsageError> {
+    let auth = match crate::login_grok::resolve_grok_at(issuer, "default").await {
+        Ok(Some(auth)) => auth,
         Ok(None) => return Err(GrokUsageError::Auth(NO_LOGIN.to_string())),
         Err(error) => return Err(usage_error(error)),
     };
+    // Grok retains the access and refresh tokens and the JWT subject, but no ID token.
+    let secrets = [
+        auth.access_token.as_str(),
+        auth.refresh_token.as_str(),
+        auth.account_id.as_str(),
+    ];
     let version = crate::grok_auth::client_version_for_build().await;
-    let headers =
-        crate::responses_api::grok_proxy_headers(&token, &version, None).map_err(|_| {
-            GrokUsageError::Failed("usage grok failed: request headers rejected".into())
-        })?;
+    let headers = crate::responses_api::grok_proxy_headers(&auth.access_token, &version, None)
+        .map_err(|_| failed("request headers rejected"))?;
     let client = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(GET_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
-        .map_err(|error| failed(&redact(&error.without_url().to_string(), &token)))?;
+        .map_err(|error| failed(&redact(&error.without_url().to_string(), &secrets)))?;
     let root = crate::grok_proxy_root().map_err(|error| failed(&error.to_string()))?;
-    let user = get_json(&client, headers.clone(), &format!("{root}/user"), &token).await?;
+    let user = get_json(&client, headers.clone(), &format!("{root}/user"), &secrets).await?;
     let user_id = user_id_from(&user)?;
+    let secrets = [secrets[0], secrets[1], secrets[2], &user_id];
     let mut billing_headers = headers;
     billing_headers.insert("x-userid", userid_header(&user_id)?);
     let billing = get_json(
         &client,
         billing_headers,
         &format!("{root}/billing?format=credits"),
-        &token,
+        &secrets,
     )
     .await?;
-    publish(
-        &token,
-        &user_id,
-        billing.get("config").unwrap_or(&Value::Null),
-    )
+    let report = parse_report(billing.get("config").unwrap_or(&Value::Null), &secrets);
+    if report.period.is_none()
+        && report.credit_percent.is_none()
+        && report.products.is_empty()
+        && report.additional.is_none()
+        && report.prepaid_cents.is_none()
+    {
+        return Err(GrokUsageError::Failed(EMPTY_REPORT.into()));
+    }
+    Ok(output(report, &secrets))
 }
 
 fn resolve_failure(error: &crate::ApiError) -> GrokUsageError {
@@ -141,20 +188,14 @@ fn usage_error(error: crate::ApiError) -> GrokUsageError {
 }
 #[rustfmt::skip] // one line: LOC budget
 fn userid_header(user_id: &str) -> Result<reqwest::header::HeaderValue, GrokUsageError> {
-    let mut header = reqwest::header::HeaderValue::from_str(user_id).map_err(|_| GrokUsageError::Failed(BAD_USER.to_string()))?;
+    let mut header = reqwest::header::HeaderValue::from_str(user_id).map_err(|_| GrokUsageError::Parse(BAD_USER.to_string()))?;
     header.set_sensitive(true);
     Ok(header)
 }
-#[rustfmt::skip] // one line: LOC budget
-fn publish(token: &str, user_id: &str, config: &Value) -> Result<String, GrokUsageError> {
-    let text = redact(&redact(&format_report(&parse_report(config)), token), user_id);
-    if text == EMPTY_REPORT { Err(GrokUsageError::Failed(text)) } else { Ok(text) }
-}
-
 fn user_id_from(body: &Value) -> Result<String, GrokUsageError> {
     match body.get("userId").and_then(Value::as_str) {
         Some(id) if acceptable_user_id(id) => Ok(id.to_string()),
-        _ => Err(GrokUsageError::Failed(BAD_USER.to_string())),
+        _ => Err(GrokUsageError::Parse(BAD_USER.to_string())),
     }
 }
 
@@ -166,14 +207,14 @@ async fn get_json(
     client: &reqwest::Client,
     headers: reqwest::header::HeaderMap,
     url: &str,
-    token: &str,
+    secrets: &[&str],
 ) -> Result<Value, GrokUsageError> {
     let response = client
         .get(url)
         .headers(headers)
         .send()
         .await
-        .map_err(|error| failed(&redact(&error.without_url().to_string(), token)))?;
+        .map_err(|error| failed(&redact(&error.without_url().to_string(), secrets)))?;
     let status = response.status().as_u16();
     if status == 401 {
         let _ = read_body(response).await;
@@ -187,11 +228,14 @@ async fn get_json(
     }
     let (bytes, truncated) = read_body(response)
         .await
-        .map_err(|message| failed(&redact(&message, token)))?;
+        .map_err(|message| failed(&redact(&message, secrets)))?;
     if truncated {
-        return Err(failed("response too large"));
+        return Err(GrokUsageError::Parse(
+            "usage grok failed: response too large".into(),
+        ));
     }
-    serde_json::from_slice(&bytes).map_err(|_| failed("unreadable response"))
+    serde_json::from_slice(&bytes)
+        .map_err(|_| GrokUsageError::Parse("usage grok failed: unreadable response".into()))
 }
 
 async fn read_body(response: reqwest::Response) -> Result<(Vec<u8>, bool), String> {
@@ -215,20 +259,35 @@ fn failed(message: &str) -> GrokUsageError {
     GrokUsageError::Failed(format!("usage grok failed: {message}"))
 }
 
-fn redact(message: &str, secret: &str) -> String {
-    if secret.is_empty() {
-        message.to_string()
-    } else {
-        message.replace(secret, "[REDACTED]")
+fn redact(message: &str, secrets: &[&str]) -> String {
+    // Match against the original input so one replacement never hides another match.
+    let mut out = String::new();
+    let mut covered_until = 0;
+    for (index, ch) in message.char_indices() {
+        let end = secrets
+            .iter()
+            .filter(|secret| !secret.is_empty() && message[index..].starts_with(**secret))
+            .map(|secret| index + secret.len())
+            .max();
+        if let Some(end) = end {
+            if index >= covered_until {
+                out.push_str("[REDACTED]");
+            }
+            covered_until = covered_until.max(end);
+        } else if index >= covered_until {
+            out.push(ch);
+        }
     }
+    out
 }
 
-fn parse_report(config: &Value) -> Report {
-    Report {
-        period: period_from(config.get("currentPeriod")),
+fn parse_report(config: &Value, secrets: &[&str]) -> UsageReport {
+    let clean = |value: &str| one_line(value, secrets);
+    UsageReport {
+        period: period_from(config.get("currentPeriod"), clean),
         credit_percent: config.get("creditUsagePercent").and_then(whole_percent),
-        products: products_from(config.get("productUsage")),
-        additional: additional_from(config.get("additionalUsageLimit")),
+        products: products_from(config.get("productUsage"), clean),
+        additional: additional_from(config.get("additionalUsageLimit"), clean),
         prepaid_cents: config
             .get("prepaidBalance")
             .and_then(|value| value.get("val"))
@@ -236,18 +295,18 @@ fn parse_report(config: &Value) -> Report {
     }
 }
 
-fn period_from(value: Option<&Value>) -> Option<Period> {
+fn period_from(value: Option<&Value>, clean: impl Fn(&str) -> String) -> Option<Period> {
     let value = value?;
-    let kind = one_line(value.get("type")?.as_str()?);
-    let start = one_line(value.get("start")?.as_str()?);
-    let end = one_line(value.get("end")?.as_str()?);
+    let kind = clean(value.get("type")?.as_str()?);
+    let start = clean(value.get("start")?.as_str()?);
+    let end = clean(value.get("end")?.as_str()?);
     if kind.is_empty() || start.is_empty() || end.is_empty() {
         return None;
     }
     Some(Period { kind, start, end })
 }
 
-fn products_from(value: Option<&Value>) -> Vec<(String, i64)> {
+fn products_from(value: Option<&Value>, clean: impl Fn(&str) -> String) -> Vec<(String, i64)> {
     let mut products = Vec::new();
     let Some(items) = value.and_then(Value::as_array) else {
         return products;
@@ -259,7 +318,7 @@ fn products_from(value: Option<&Value>) -> Vec<(String, i64)> {
         let Some(name) = item.get("product").and_then(Value::as_str) else {
             continue;
         };
-        let name = one_line(name);
+        let name = clean(name);
         let Some(percent) = item.get("usagePercent").and_then(whole_percent) else {
             continue;
         };
@@ -271,12 +330,12 @@ fn products_from(value: Option<&Value>) -> Vec<(String, i64)> {
     products
 }
 
-fn additional_from(value: Option<&Value>) -> Option<Additional> {
+fn additional_from(value: Option<&Value>, clean: impl Fn(&str) -> String) -> Option<Additional> {
     let value = value?;
-    let state = one_line(value.get("state")?.as_str()?);
+    let state = clean(value.get("state")?.as_str()?);
     let limit_cents = json_i64(value.get("limit")?.get("val")?)?;
     let spent_cents = json_i64(value.get("spent")?.get("val")?)?;
-    let resets_at = one_line(value.get("resetsAt")?.as_str()?);
+    let resets_at = clean(value.get("resetsAt")?.as_str()?);
     if state.is_empty() || resets_at.is_empty() {
         return None;
     }
@@ -289,7 +348,7 @@ fn additional_from(value: Option<&Value>) -> Option<Additional> {
     })
 }
 
-fn format_report(report: &Report) -> String {
+fn format_report(report: &UsageReport) -> String {
     let mut lines = Vec::new();
     if let Some(period) = &report.period {
         lines.push(format!(
@@ -350,18 +409,14 @@ fn money(cents: i64) -> String {
     format!("{sign}${}.{:02}", cents / 100, cents % 100)
 }
 
-fn one_line(value: &str) -> String {
-    let mut out = String::new();
-    for ch in value.chars() {
-        if ch.is_ascii_control() {
-            continue;
-        }
-        out.push(ch);
-        if out.chars().count() >= 200 {
-            break;
-        }
+fn one_line(value: &str, secrets: &[&str]) -> String {
+    let mut redacted = redact(value, secrets);
+    if redacted.bytes().any(|byte| byte.is_ascii_control()) {
+        redacted.retain(|ch| !ch.is_ascii_control());
+        // Normalization can join fragments into an exact match. Mask again before the cap.
+        redacted = redact(&redacted, secrets);
     }
-    out
+    redacted.chars().take(200).collect()
 }
 
 #[cfg(test)]
@@ -1010,6 +1065,55 @@ mod tests {
         assert!(!text.contains(FAKE_USER), "{text}");
         assert!(text.contains("[REDACTED]"), "{text}");
         assert!(text.contains("Credits used: 9%"), "{text}");
+    }
+
+    #[test]
+    fn billing_names_are_redacted_before_the_display_cap() {
+        let _lock = crate::test_env_lock();
+        let _home = Isolated::new("redact-cap");
+        stage();
+        let billing = serde_json::json!({"config": {
+            "currentPeriod": {"type": FAKE_BEARER, "start": FAKE_USER, "end": "2027-01-01"},
+            "additionalUsageLimit": {"state": FAKE_USER, "resetsAt": FAKE_BEARER,
+                "limit": {"val": 200}, "spent": {"val": 0}},
+            "productUsage": [
+                {"product": format!("{}{FAKE_BEARER}-plan", "x".repeat(190)), "usagePercent": 8},
+                {"product": format!("{}fake-usage-refresh-not-real-plan", "y".repeat(190)), "usagePercent": 9}
+            ]
+        }});
+        let mock = Mock::start((200, user_body()), (200, billing.to_string()));
+        let _base = Env::set("GROK_SUB_BASE_URL", &mock.url);
+        let _version = Env::set("CHELA_GROK_CLIENT_VERSION", "1.2.3");
+        let text = run().expect("report");
+        let report = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(fetch_usage())
+            .expect("usage");
+        let json = serde_json::to_value(report).expect("serialize usage");
+        assert_eq!(json["period"]["kind"], "[REDACTED]");
+        assert_eq!(json["period"]["start"], "[REDACTED]");
+        assert_eq!(json["additional"]["state"], "[REDACTED]");
+        assert_eq!(json["additional"]["resets_at"], "[REDACTED]");
+        assert_eq!(
+            json["products"][0][0].as_str().unwrap().chars().count(),
+            200
+        );
+        assert_eq!(json["products"][0][1], 8);
+        for shown in [text, json.to_string()] {
+            for token in [FAKE_BEARER, "fake-usage-refresh-not-real", FAKE_USER] {
+                assert!(
+                    token.as_bytes().windows(8).all(|part| {
+                        !shown
+                            .as_bytes()
+                            .windows(part.len())
+                            .any(|window| window == part)
+                    }),
+                    "a synthetic token fragment survived display sanitization"
+                );
+            }
+        }
     }
 
     #[test]

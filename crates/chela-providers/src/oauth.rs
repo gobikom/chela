@@ -486,6 +486,34 @@ const CLAUDE_CODE_OAUTH_KEYS: [&str; 2] = ["claudeAiOauth", "oauth"];
 /// The key chela writes, and the only one accepted in its own store.
 const CHELA_OAUTH_KEY: &str = "oauth";
 
+/// Inspect the first OAuth credential in the normal search order without repairing directories,
+/// refreshing credentials, or returning token data. `Ok(None)` means absent; `Ok(Some(None))`
+/// means present without an expiry timestamp.
+///
+/// # Errors
+/// Returns only the I/O error kind on unreadable or invalid stores, not the path or contents.
+pub fn peek_oauth_expiry() -> io::Result<Option<Option<u64>>> {
+    fn peek() -> io::Result<Option<Option<u64>>> {
+        let own = credentials_path()?;
+        if let Some(parent) = own.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            ensure_not_substitutable(parent)?;
+        }
+        let candidates = std::iter::once((own, [CHELA_OAUTH_KEY].as_slice())).chain(
+            claude_code_credential_paths()
+                .into_iter()
+                .map(|path| (path, CLAUDE_CODE_OAUTH_KEYS.as_slice())),
+        );
+        for (path, keys) in candidates {
+            ensure_not_substitutable(&path)?;
+            if let Some((stored, _)) = read_oauth_credentials_at(&path, keys)? {
+                return Ok(Some(stored.expires_at));
+            }
+        }
+        Ok(None)
+    }
+    peek().map_err(|error| error.kind().into())
+}
+
 /// Load the OAuth credential and say where it came from.
 ///
 /// # Errors
@@ -513,9 +541,9 @@ pub fn load_oauth_credentials_with_source() -> io::Result<Option<(OAuthTokenSet,
     }
     ensure_not_substitutable(&own)?;
 
-    if let Some((token_set, key)) = read_oauth_credentials_at(&own, &[CHELA_OAUTH_KEY])? {
+    if let Some((stored, key)) = read_oauth_credentials_at(&own, &[CHELA_OAUTH_KEY])? {
         return Ok(Some((
-            token_set,
+            stored.into(),
             CredentialSource {
                 store: CredentialStore::Chela,
                 path: own,
@@ -533,9 +561,9 @@ pub fn load_oauth_credentials_with_source() -> io::Result<Option<(OAuthTokenSet,
         // outright, which is what keeps the search inside `~/.claude`.
         ensure_not_substitutable(&fallback)?;
         match read_oauth_credentials_at(&fallback, &CLAUDE_CODE_OAUTH_KEYS) {
-            Ok(Some((token_set, key))) => {
+            Ok(Some((stored, key))) => {
                 return Ok(Some((
-                    token_set,
+                    stored.into(),
                     CredentialSource {
                         store: CredentialStore::ClaudeCode,
                         path: fallback,
@@ -566,7 +594,7 @@ pub fn load_oauth_credentials_with_source() -> io::Result<Option<(OAuthTokenSet,
 fn read_oauth_credentials_at(
     path: &PathBuf,
     keys: &[&'static str],
-) -> io::Result<Option<(OAuthTokenSet, &'static str)>> {
+) -> io::Result<Option<(StoredOAuthCredentials, &'static str)>> {
     let root = read_credentials_root(path)?;
     for key in keys {
         let Some(oauth) = root.get(*key) else {
@@ -580,7 +608,7 @@ fn read_oauth_credentials_at(
         // and MALFORMED is still an error — a credential that exists and cannot be understood.
         let stored = serde_json::from_value::<StoredOAuthCredentials>(oauth.clone())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        return Ok(Some((stored.into(), key)));
+        return Ok(Some((stored, key)));
     }
     Ok(None)
 }
@@ -1073,6 +1101,60 @@ mod tests {
                 .expect("time")
                 .as_nanos()
         ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oauth_expiry_peek_is_read_only_and_prefers_the_first_credential() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::{env, fs, io};
+
+        let _guard = env_lock();
+        let root = temp_config_home();
+        let own = root.join("chela");
+        let claude = root.join("claude");
+        let previous = ["CHELA_HOME", "CLAUDE_CONFIG_HOME"].map(|key| (key, env::var_os(key)));
+        env::set_var("CHELA_HOME", &own);
+        env::set_var("CLAUDE_CONFIG_HOME", &claude);
+        let absent = super::peek_oauth_expiry();
+        assert!(!root.exists());
+        fs::create_dir_all(&claude).unwrap();
+        // Match the production store's permissions even under a group-writable umask.
+        let write_credential = |path: &std::path::Path, contents: &str| {
+            fs::write(path, contents).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write_credential(
+            &claude.join("credentials.json"),
+            r#"{"oauth":{"accessToken":"fake","expiresAt":30}}"#,
+        );
+        write_credential(
+            &claude.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"fake","expiresAt":20}}"#,
+        );
+        let fallback = super::peek_oauth_expiry();
+        fs::create_dir(&own).unwrap();
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o755)).unwrap();
+        let credential = own.join("credentials.json");
+        write_credential(&credential, r#"{"oauth":{"accessToken":"fake"}}"#);
+        let present = super::peek_oauth_expiry();
+        let mode = fs::metadata(&own).unwrap().permissions().mode() & 0o777;
+        let file_count = fs::read_dir(&own).unwrap().count();
+        write_credential(&credential, r#"{"oauth":{"accessToken":42}}"#);
+        let invalid = super::peek_oauth_expiry();
+        for (key, value) in previous {
+            match value {
+                Some(value) => env::set_var(key, value),
+                None => env::remove_var(key),
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(absent.unwrap(), None);
+        assert_eq!(fallback.unwrap(), Some(Some(20)));
+        assert_eq!(present.unwrap(), Some(None));
+        assert_eq!(mode, 0o755);
+        assert_eq!(file_count, 1);
+        assert_eq!(invalid.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

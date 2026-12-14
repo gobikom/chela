@@ -194,6 +194,32 @@ human interactive sessions stay on Claude Code until the final migration phase, 
 built early has no users. Because transport is stream-json from day one, the TUI is an
 add-on client, not a kernel change.
 
+### Machine-readable service status
+
+Each `--json` status command prints one JSON object followed by a newline.
+
+- `chela models [--model <id>] [--fallback <id[,id]>] [--json]` lists the
+  configured model, explicit fallback candidates (repeatable), and registry alias
+  targets without starting a session. JSON has `providers`, grouped by provider;
+  each group contains `provider` and `models` rows with `model` and `active`.
+  `registry` is `ok`, `missing`, or `invalid`.
+- `chela auth status [--json]` checks local sign-in state without network activity
+  or changes to the stores. JSON has `providers` rows with `provider`, `signed_in`
+  (`true`, `false`, or `null` for an unreadable credential), and `source`
+  (`oauth`, `oauth_expired`, `device_auth`, `device_auth_expired`, `env`, `none`,
+  or `unknown`). Claude subscription OAuth is reported under `anthropic`.
+  Empty API-key variables count as unset here; the legacy `/model --list` tags
+  are unchanged (including GLM's treatment of an empty key as set).
+- `chela usage --json` returns `providers`; `chela usage grok --json` returns just
+  the Grok row. Rows include `provider` and `status`: `unsupported`, `signed_out`,
+  `error` (with `error_kind`: `auth`, `network`, or `parse`), or `ok` (with Grok
+  credit figures including `period`, `credit_percent`, `products`, and
+  `prepaid_cents`). Grok usage can refresh and save an existing sign-in, as the text
+  command does. No usage request is made when signed out. All-provider usage exits
+  zero when it writes JSON; Grok-only usage retains the text command's exit codes.
+- Stream JSON `process_start` includes an optional `provider` giving the short
+  provider label for the starting model. Readers must accept older events without it.
+
 ### 5.1 MCP connector management (chela#1333)
 
 - `chela mcp list --json` returns one `{"servers":[...]}` object. Rows are sorted by
