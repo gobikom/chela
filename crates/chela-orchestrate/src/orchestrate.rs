@@ -16,7 +16,7 @@ use std::process::Command;
 use sha2::{Digest, Sha256};
 
 use crate::run_log::{RunEvent, RunLog};
-use crate::supervise::{run_supervise, SuperviseArgs};
+use crate::supervise::{run_supervise_outcome, SuperviseArgs, SuperviseOutcome};
 
 // ---- Task file parser (AC-V) ----
 
@@ -422,31 +422,14 @@ fn passthrough_without(passthrough: &[String], strip: &[&str]) -> Vec<String> {
     result
 }
 
-// ---- Read final result from task result directory (R2-3 fix) ----
+// ---- Read the terminal result of one supervise invocation (chela#1422) ----
 
-fn read_final_result(result_dir: &Path) -> Option<chela_context::worker_result::WorkerResult> {
-    let mut entries: Vec<_> = std::fs::read_dir(result_dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            name.starts_with("result-") && name.ends_with(".json")
-        })
-        .collect();
-    entries.sort_by_key(|e| {
-        e.file_name()
-            .to_string_lossy()
-            .strip_prefix("result-")
-            .unwrap_or("0")
-            .strip_suffix(".json")
-            .unwrap_or("0")
-            .parse::<u32>()
-            .unwrap_or(0)
-    });
-    entries.last().and_then(|e| {
-        let content = std::fs::read_to_string(e.path()).ok()?;
-        serde_json::from_str(&content).ok()
-    })
+/// Parse the worker result file at `path`. The path is the one the invocation that
+/// just ran reported, never a directory scan, so a stale `result-N.json` in a
+/// reused task directory can never be read as this attempt's outcome.
+fn read_result_file(path: &Path) -> Option<chela_context::worker_result::WorkerResult> {
+    let content = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&content).ok()
 }
 
 // ---- Parallel profile enforcement (AC-W) ----
@@ -598,8 +581,10 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                         budget_max_tokens: None,
                         db_path: args.db_path.clone(),
                         chela_home: args.chela_home.clone(),
+                        continue_from: None,
                     };
-                    let exit = run_with_timeout(supervise_args, args.timeout_secs);
+                    let outcome = run_with_timeout(supervise_args, args.timeout_secs);
+                    let exit = outcome.exit;
 
                     if let Some(ref db) = db {
                         if let Err(e) = chela_context::store::mark_task_completed(
@@ -622,7 +607,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                         continue;
                     }
 
-                    let result = read_final_result(&task_result_dir);
+                    let result = outcome.result_path.as_deref().and_then(read_result_file);
                     match llm_decide(&args.chela_bin, result.as_ref(), task, &args.passthrough) {
                         Decision::Skip => {
                             eprintln!("[orchestrate] LLM decided SKIP for task {}", task.dedupe_id);
@@ -663,29 +648,40 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                             }
 
                             // Find the session ID from the worker result.
-                            let session_id = result.as_ref().and_then(|r| r.session_id.as_deref());
+                            let session_id = result
+                                .as_ref()
+                                .and_then(|r| r.session_id.as_deref())
+                                .filter(|s| !s.is_empty());
                             match session_id {
                                 Some(sid) => {
                                     eprintln!(
                                         "[orchestrate] LLM decided RETRY for task {} — re-spawning with --continue {sid}",
                                         task.dedupe_id
                                     );
+                                    // chela#1398: attempt 1's result files stay in place; the
+                                    // retry writes into its own retry-1/ subdirectory.
+                                    let retry_result_dir = task_result_dir.join("retry-1");
+                                    if let Err(e) = std::fs::create_dir_all(&retry_result_dir) {
+                                        eprintln!(
+                                            "[orchestrate] ERROR: could not create retry result dir {}: {e} — skipping retry for {}",
+                                            retry_result_dir.display(),
+                                            task.dedupe_id,
+                                        );
+                                        continue;
+                                    }
                                     let supervise_args = SuperviseArgs {
                                         chela_bin: args.chela_bin.clone(),
                                         prompt: task.prompt.clone(),
-                                        result_dir: task_result_dir.clone(),
-                                        passthrough: {
-                                            let mut p = args.passthrough.clone();
-                                            p.push("--continue".to_string());
-                                            p.push(sid.to_string());
-                                            p
-                                        },
+                                        result_dir: retry_result_dir.clone(),
+                                        passthrough: args.passthrough.clone(),
                                         budget_max_tokens: None,
                                         db_path: args.db_path.clone(),
                                         chela_home: args.chela_home.clone(),
+                                        continue_from: Some(sid.to_string()),
                                     };
-                                    let retry_exit =
+                                    let retry_outcome =
                                         run_with_timeout(supervise_args, args.timeout_secs);
+                                    let retry_exit = retry_outcome.exit;
                                     if let Some(ref db) = db {
                                         if let Err(e) = chela_context::store::mark_task_completed(
                                             db,
@@ -693,7 +689,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                             &task.worker_task_id,
                                             &run_id,
                                             retry_exit,
-                                            task_result_dir.to_str(),
+                                            retry_result_dir.to_str(),
                                         ) {
                                             eprintln!(
                                                 "[orchestrate] ERROR: failed to record retry completion: {e}"
@@ -759,8 +755,9 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                     break 'groups;
                 }
                 for chunk in pending.chunks(args.max_parallel) {
-                    let results: Vec<(String, String, i32, PathBuf)> = std::thread::scope(|s| {
-                        let handles: Vec<_> = chunk
+                    let results: Vec<(String, String, i32, PathBuf, Option<PathBuf>)> =
+                        std::thread::scope(|s| {
+                            let handles: Vec<_> = chunk
                             .iter()
                             .map(|task| {
                                 let chela_bin = &args.chela_bin;
@@ -789,6 +786,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                                     task.worker_task_id.clone(),
                                                     10,
                                                     task_result_dir,
+                                                    None,
                                                 );
                                             }
 
@@ -806,14 +804,16 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                                 budget_max_tokens: None,
                                                 db_path: db_path.clone(),
                                                 chela_home: chela_home.clone(),
+                                                continue_from: None,
                                             };
-                                            let exit = run_with_timeout(sa, timeout_secs);
+                                            let outcome = run_with_timeout(sa, timeout_secs);
 
                                             (
                                                 task.dedupe_id.clone(),
                                                 task.worker_task_id.clone(),
-                                                exit,
+                                                outcome.exit,
                                                 task_result_dir,
+                                                outcome.result_path,
                                             )
                                         }),
                                     );
@@ -824,19 +824,19 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                                 "[orchestrate] ERROR: parallel worker panicked for dedupe_id={did}"
                                             );
                                             let fallback_dir = result_base.join(&did);
-                                            (did, wid, 10, fallback_dir)
+                                            (did, wid, 10, fallback_dir, None)
                                         }
                                     }
                                 })
                             })
                             .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().expect("catch_unwind should prevent panics"))
-                            .collect()
-                    });
+                            handles
+                                .into_iter()
+                                .map(|h| h.join().expect("catch_unwind should prevent panics"))
+                                .collect()
+                        });
 
-                    for (did, wid, exit, result_dir_path) in &results {
+                    for (did, wid, exit, result_dir_path, _result_path) in &results {
                         if let Some(ref db) = db {
                             if let Err(e) = chela_context::store::mark_task_completed(
                                 db,
@@ -856,11 +856,12 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                         }
                     }
 
-                    let failures: Vec<_> = results.iter().filter(|(_, _, e, _)| *e != 0).collect();
-                    for (did, _, exit, result_dir_path) in failures {
+                    let failures: Vec<_> =
+                        results.iter().filter(|(_, _, e, _, _)| *e != 0).collect();
+                    for (did, _, exit, _result_dir_path, result_path) in failures {
                         let task = group.tasks.iter().find(|t| &t.dedupe_id == did);
                         if let Some(task) = task {
-                            let result = read_final_result(result_dir_path);
+                            let result = result_path.as_deref().and_then(read_result_file);
                             match llm_decide(
                                 &args.chela_bin,
                                 result.as_ref(),
@@ -1008,11 +1009,11 @@ fn current_dir_string() -> String {
 }
 
 /// Run supervise with an optional wall-clock timeout per task.
-/// On timeout: returns exit 3 with reason=timeout. Does NOT enter kill-9 recovery
-/// (timeout is an intentional abort, not a signal death).
-fn run_with_timeout(args: SuperviseArgs, timeout_secs: Option<u64>) -> i32 {
+/// On timeout: returns exit 3 with reason=timeout and no result path. Does NOT
+/// enter kill-9 recovery (timeout is an intentional abort, not a signal death).
+fn run_with_timeout(args: SuperviseArgs, timeout_secs: Option<u64>) -> SuperviseOutcome {
     let start = std::time::Instant::now();
-    let exit = run_supervise(args);
+    let outcome = run_supervise_outcome(args);
     if let Some(secs) = timeout_secs {
         if secs > 0 && start.elapsed().as_secs() > secs {
             eprintln!(
@@ -1020,10 +1021,13 @@ fn run_with_timeout(args: SuperviseArgs, timeout_secs: Option<u64>) -> i32 {
                 start.elapsed().as_secs(),
                 secs
             );
-            return 3;
+            return SuperviseOutcome {
+                exit: 3,
+                result_path: None,
+            };
         }
     }
-    exit
+    outcome
 }
 
 fn truncate_prompt(s: &str, max: usize) -> String {
@@ -1510,5 +1514,557 @@ printf '%s' "$dir" > SEEN
             );
             assert_eq!(LLM_SPAWNS.with(std::cell::Cell::get), before + 1);
         }
+    }
+
+    // ---- chela#1398: orchestrate RETRY continues the failed session ----
+
+    #[cfg(unix)]
+    use crate::test_support::{argv_calls, fresh_root};
+
+    /// Fake chela for the orchestrate loop: it answers the RETRY decision
+    /// (`--prompt-file` invocation) and records every argv line. As a worker it
+    /// writes `first_result` and exits `first_exit` on the first spawn, then
+    /// succeeds. Returns the binary path and the argv log.
+    #[cfg(unix)]
+    fn retry_fake_chela(
+        root: &std::path::Path,
+        first_result: &str,
+        first_exit: i32,
+    ) -> (PathBuf, PathBuf) {
+        retry_fake_chela_exits(root, first_result, first_exit, 0)
+    }
+
+    /// [`retry_fake_chela`] with the retry worker's own exit code (chela#1398 O3).
+    #[cfg(unix)]
+    fn retry_fake_chela_exits(
+        root: &std::path::Path,
+        first_result: &str,
+        first_exit: i32,
+        later_exit: i32,
+    ) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let argv = root.join("argv");
+        let count = root.join("count");
+        let fake = root.join("fake-chela");
+        let script = r#"#!/bin/sh
+for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
+printf '\n' >> ARGV
+result=""; prev=""; promptfile=""
+for a in "$@"; do
+  case "$prev" in
+    --result) result="$a" ;;
+    --prompt-file) promptfile="$a" ;;
+  esac
+  prev="$a"
+done
+if [ -n "$promptfile" ]; then
+  nonce=$(LC_ALL=C grep -ao 'DECISION:[0-9a-f]*:SKIP' "$promptfile" | head -1 | cut -d: -f2)
+  printf '{"summary":"DECISION:%s:RETRY"}' "$nonce" > "$result"
+  exit 0
+fi
+n=$(cat COUNT 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > COUNT
+if [ "$n" -eq 1 ]; then
+  printf '%s' 'FIRST_RESULT' > "$result"
+  exit FIRST_EXIT
+fi
+printf '{"session_id":"sess-retry","cost":{"output_tokens":1}}' > "$result"
+exit LATER_EXIT
+"#
+        .replace("ARGV", &argv.display().to_string())
+        .replace("COUNT", &count.display().to_string())
+        .replace("FIRST_RESULT", first_result)
+        .replace("FIRST_EXIT", &first_exit.to_string())
+        .replace("LATER_EXIT", &later_exit.to_string());
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (fake, argv)
+    }
+
+    /// O1 (B7, B10) + O2 (B13): an orchestrate RETRY continues attempt 1's session
+    /// in `retry-1/`, forwards the task prompt on `-p`, and records the retry
+    /// bookkeeping. Mutation: drop `-p` from the seeded argv / the retry's record.
+    #[cfg(unix)]
+    #[test]
+    fn orchestrate_retry_forwards_the_prompt_and_records_the_bookkeeping() {
+        let root = fresh_root("o1");
+        let first_result = r#"{"schema":1,"task_id":"w","session_id":"sess-1","status":"failed","exit_reason":"turn_failed","exit_code":1,"summary":"failed","artifacts":[],"decisions":[],"pending":[],"git":null,"chain_depth":0,"context_pct_at_exit":0,"cost":{"input_tokens":0,"output_tokens":1,"usd":0.0},"duration_secs":0.0,"truncated":false,"persisted":false}"#;
+        let (fake, argv) = retry_fake_chela(&root, first_result, 1);
+        let tasks = root.join("tasks.md");
+        std::fs::write(&tasks, "# Tasks\n\n- [ ] do the thing\n").unwrap();
+        let result_dir = root.join("results");
+        let db_path = root.join("runs.db");
+        let args = OrchestrateArgs {
+            chela_bin: fake,
+            tasks_path: tasks.clone(),
+            result_dir: result_dir.clone(),
+            passthrough: vec!["--profile".into(), "plan".into()],
+            max_parallel: 1,
+            db_path: Some(db_path.clone()),
+            chela_home: None,
+            timeout_secs: None,
+        };
+
+        assert_eq!(run_orchestrate(args), 0, "the retry succeeded");
+
+        let task_dir = std::fs::read_dir(&result_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.path().is_dir())
+            .map(|e| e.path())
+            .expect("task result dir");
+        assert_eq!(
+            std::fs::read_to_string(task_dir.join("result-0.json")).unwrap(),
+            first_result,
+            "attempt 1 result preserved"
+        );
+        assert!(
+            task_dir.join("retry-1").join("result-0.json").exists(),
+            "retry writes under retry-1/"
+        );
+
+        let calls = argv_calls(&argv);
+        let retry: Vec<&Vec<String>> = calls
+            .iter()
+            .filter(|c| c.iter().any(|a| a == "--continue"))
+            .collect();
+        assert_eq!(retry.len(), 1, "exactly one retry spawn: {calls:?}");
+        // Exact arguments: the multi-word prompt is ONE argument and the result
+        // path is this retry's own retry-1/result-0.json.
+        let want = vec![
+            "--continue".to_string(),
+            "sess-1".to_string(),
+            "-p".to_string(),
+            "do the thing".to_string(),
+            "--result".to_string(),
+            task_dir
+                .join("retry-1")
+                .join("result-0.json")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            "--profile".to_string(),
+            "plan".to_string(),
+        ];
+        assert_eq!(retry[0], &want, "exact retry argv");
+
+        // O2: the bookkeeping names this retry.
+        let db = rusqlite::Connection::open(&db_path).expect("db");
+        let (exit, path, retries): (i32, Option<String>, u32) = db
+            .query_row(
+                "SELECT exit_code, result_path, retries FROM orchestrate_tasks LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("task row");
+        assert_eq!(exit, 0, "the retry's exit");
+        assert!(
+            path.expect("result path").ends_with("retry-1"),
+            "the retry directory is recorded"
+        );
+        assert_eq!(retries, 1, "one retry claimed");
+        let checkbox = std::fs::read_to_string(&tasks).unwrap();
+        assert!(checkbox.contains("- [x] do the thing"), "{checkbox}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// O3 (B14): a retry that fails records its own exit and directory, leaves the
+    /// task unchecked, and never retries twice.
+    #[cfg(unix)]
+    #[test]
+    fn orchestrate_failed_retry_records_itself_and_leaves_the_task_unchecked() {
+        let root = fresh_root("o3");
+        let first_result = r#"{"schema":1,"task_id":"w","session_id":"sess-1","status":"failed","exit_reason":"turn_failed","exit_code":1,"summary":"failed","artifacts":[],"decisions":[],"pending":[],"git":null,"chain_depth":0,"context_pct_at_exit":0,"cost":{"input_tokens":0,"output_tokens":1,"usd":0.0},"duration_secs":0.0,"truncated":false,"persisted":false}"#;
+        let (fake, argv) = retry_fake_chela_exits(&root, first_result, 1, 4);
+        let tasks = root.join("tasks.md");
+        std::fs::write(&tasks, "# Tasks\n\n- [ ] do the thing\n").unwrap();
+        let result_dir = root.join("results");
+        let db_path = root.join("runs.db");
+        let args = OrchestrateArgs {
+            chela_bin: fake,
+            tasks_path: tasks.clone(),
+            result_dir: result_dir.clone(),
+            passthrough: vec!["--profile".into(), "plan".into()],
+            max_parallel: 1,
+            db_path: Some(db_path.clone()),
+            chela_home: None,
+            timeout_secs: None,
+        };
+
+        assert_eq!(run_orchestrate(args), 0, "a failed retry falls through");
+
+        let calls = argv_calls(&argv);
+        let retries: Vec<&Vec<String>> = calls
+            .iter()
+            .filter(|c| c.iter().any(|a| a == "--continue"))
+            .collect();
+        assert_eq!(retries.len(), 1, "only one retry: {calls:?}");
+        let db = rusqlite::Connection::open(&db_path).expect("db");
+        let (exit, path, claimed): (i32, Option<String>, u32) = db
+            .query_row(
+                "SELECT exit_code, result_path, retries FROM orchestrate_tasks LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("task row");
+        assert_eq!(exit, 4, "the retry's own exit (not the first attempt's 1)");
+        assert!(path.expect("result path").ends_with("retry-1"));
+        assert_eq!(claimed, 1);
+        let checkbox = std::fs::read_to_string(&tasks).unwrap();
+        assert!(
+            checkbox.contains("- [ ] do the thing"),
+            "a failed retry must not check the task: {checkbox}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// O4 (#1422, B11): a stale `result-3.json` left in a reused task directory is
+    /// never read; the retry uses this attempt's `sess-1`. Mutation: restore the
+    /// highest-numbered scan.
+    #[cfg(unix)]
+    #[test]
+    fn orchestrate_retry_ignores_a_stale_higher_numbered_result() {
+        let root = fresh_root("o4");
+        let first_result = r#"{"schema":1,"task_id":"w","session_id":"sess-1","status":"failed","exit_reason":"turn_failed","exit_code":1,"summary":"failed","artifacts":[],"decisions":[],"pending":[],"git":null,"chain_depth":0,"context_pct_at_exit":0,"cost":{"input_tokens":0,"output_tokens":1,"usd":0.0},"duration_secs":0.0,"truncated":false,"persisted":false}"#;
+        let (fake, argv) = retry_fake_chela(&root, first_result, 1);
+        let tasks = root.join("tasks.md");
+        std::fs::write(&tasks, "# Tasks\n\n- [ ] do the thing\n").unwrap();
+        let result_dir = root.join("results");
+        // The task directory a previous run would have left behind.
+        let parsed = parse_task_file(&tasks, &current_dir_string()).expect("tasks");
+        let dedupe = parsed.groups[0].tasks[0].dedupe_id.clone();
+        let stale_dir = result_dir.join(&dedupe);
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(
+            stale_dir.join("result-3.json"),
+            r#"{"schema":1,"task_id":"w","session_id":"stale","status":"failed","exit_reason":"turn_failed","exit_code":1,"summary":"failed","artifacts":[],"decisions":[],"pending":[],"git":null,"chain_depth":0,"context_pct_at_exit":0,"cost":{"input_tokens":0,"output_tokens":1,"usd":0.0},"duration_secs":0.0,"truncated":false,"persisted":false}"#,
+        )
+        .unwrap();
+        let args = OrchestrateArgs {
+            chela_bin: fake,
+            tasks_path: tasks,
+            result_dir: result_dir.clone(),
+            passthrough: vec!["--profile".into(), "plan".into()],
+            max_parallel: 1,
+            db_path: Some(root.join("runs.db")),
+            chela_home: None,
+            timeout_secs: None,
+        };
+
+        assert_eq!(run_orchestrate(args), 0);
+        let calls = argv_calls(&argv);
+        let retry: Vec<&Vec<String>> = calls
+            .iter()
+            .filter(|c| c.iter().any(|a| a == "--continue"))
+            .collect();
+        assert_eq!(retry.len(), 1, "{calls:?}");
+        assert_eq!(retry[0][0], "--continue");
+        assert_eq!(
+            retry[0][1], "sess-1",
+            "the retry must use this attempt's session, not the stale file"
+        );
+        assert!(
+            calls.iter().flatten().all(|a| !a.contains("stale")),
+            "the stale session id was used: {calls:?}"
+        );
+        assert!(
+            stale_dir.join("result-3.json").exists(),
+            "the stale file is left untouched"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// O5 (B12): when this invocation writes no result, a stale result file in the
+    /// task directory is not treated as this attempt's outcome, so no retry spawns.
+    #[cfg(unix)]
+    #[test]
+    fn orchestrate_no_terminal_result_never_retries_from_a_stale_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fresh_root("o5");
+        let argv = root.join("argv");
+        // Answers the decision call with RETRY, writes no worker result at all.
+        let fake = root.join("fake-chela");
+        let script = r#"#!/bin/sh
+for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
+printf '\n' >> ARGV
+result=""; prev=""; promptfile=""
+for a in "$@"; do
+  case "$prev" in
+    --result) result="$a" ;;
+    --prompt-file) promptfile="$a" ;;
+  esac
+  prev="$a"
+done
+if [ -n "$promptfile" ]; then
+  nonce=$(LC_ALL=C grep -ao 'DECISION:[0-9a-f]*:SKIP' "$promptfile" | head -1 | cut -d: -f2)
+  printf '{"summary":"DECISION:%s:RETRY"}' "$nonce" > "$result"
+  exit 0
+fi
+exit 1
+"#
+        .replace("ARGV", &argv.display().to_string());
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tasks = root.join("tasks.md");
+        std::fs::write(
+            &tasks,
+            "# Tasks
+
+- [ ] do the thing
+",
+        )
+        .unwrap();
+        let result_dir = root.join("results");
+        let parsed = parse_task_file(&tasks, &current_dir_string()).expect("tasks");
+        let dedupe = parsed.groups[0].tasks[0].dedupe_id.clone();
+        let stale_dir = result_dir.join(&dedupe);
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(
+            stale_dir.join("result-3.json"),
+            r#"{"schema":1,"task_id":"w","session_id":"stale","status":"failed","exit_reason":"turn_failed","exit_code":1,"summary":"failed","artifacts":[],"decisions":[],"pending":[],"git":null,"chain_depth":0,"context_pct_at_exit":0,"cost":{"input_tokens":0,"output_tokens":1,"usd":0.0},"duration_secs":0.0,"truncated":false,"persisted":false}"#,
+        )
+        .unwrap();
+        let args = OrchestrateArgs {
+            chela_bin: fake,
+            tasks_path: tasks,
+            result_dir,
+            passthrough: vec!["--profile".into(), "plan".into()],
+            max_parallel: 1,
+            db_path: Some(root.join("runs.db")),
+            chela_home: None,
+            timeout_secs: None,
+        };
+
+        // No result for this attempt: the decision cannot name a session, so it
+        // aborts and the run reports the failed exit instead of retrying.
+        assert_eq!(run_orchestrate(args), 1, "the failed attempt's exit");
+        let calls = argv_calls(&argv);
+        assert!(
+            calls.iter().all(|c| !c.iter().any(|a| a == "--continue")),
+            "no retry may spawn without this attempt's result: {calls:?}"
+        );
+        assert!(
+            calls.iter().flatten().all(|a| !a.contains("stale")),
+            "{calls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// T4: RETRY with no session_id keeps the existing fall-through and never
+    /// spawns a `--continue` link.
+    #[cfg(unix)]
+    #[test]
+    fn orchestrate_retry_without_session_id_does_not_spawn_continue() {
+        let root = fresh_root("t4");
+        let first_result = r#"{"schema":1,"task_id":"w","session_id":null,"status":"failed","exit_reason":"turn_failed","exit_code":1,"summary":"failed","artifacts":[],"decisions":[],"pending":[],"git":null,"chain_depth":0,"context_pct_at_exit":0,"cost":{"input_tokens":0,"output_tokens":1,"usd":0.0},"duration_secs":0.0,"truncated":false,"persisted":false}"#;
+        let (fake, argv) = retry_fake_chela(&root, first_result, 1);
+        let tasks = root.join("tasks.md");
+        std::fs::write(&tasks, "# Tasks\n\n- [ ] do the thing\n").unwrap();
+        let result_dir = root.join("results");
+        let args = OrchestrateArgs {
+            chela_bin: fake,
+            tasks_path: tasks,
+            result_dir: result_dir.clone(),
+            passthrough: vec!["--profile".into(), "plan".into()],
+            max_parallel: 1,
+            db_path: Some(root.join("runs.db")),
+            chela_home: None,
+            timeout_secs: None,
+        };
+
+        // Pre-existing behaviour: the failed task falls through (no final_exit).
+        assert_eq!(run_orchestrate(args), 0);
+        let calls = argv_calls(&argv);
+        assert_eq!(calls.len(), 2, "worker + decision only: {calls:?}");
+        assert!(
+            calls.iter().all(|c| !c.iter().any(|a| a == "--continue")),
+            "no --continue spawn: {calls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// chela#1398: an empty `session_id` takes the same no-continue path as `null`,
+    /// so no `--continue ""` spawn is attempted.
+    #[cfg(unix)]
+    #[test]
+    fn orchestrate_retry_with_empty_session_id_does_not_spawn_continue() {
+        let root = fresh_root("t4-empty");
+        let first_result = r#"{"schema":1,"task_id":"w","session_id":"","status":"failed","exit_reason":"turn_failed","exit_code":1,"summary":"failed","artifacts":[],"decisions":[],"pending":[],"git":null,"chain_depth":0,"context_pct_at_exit":0,"cost":{"input_tokens":0,"output_tokens":1,"usd":0.0},"duration_secs":0.0,"truncated":false,"persisted":false}"#;
+        let (fake, argv) = retry_fake_chela(&root, first_result, 1);
+        let tasks = root.join("tasks.md");
+        std::fs::write(&tasks, "# Tasks\n\n- [ ] do the thing\n").unwrap();
+        let result_dir = root.join("results");
+        let args = OrchestrateArgs {
+            chela_bin: fake,
+            tasks_path: tasks,
+            result_dir: result_dir.clone(),
+            passthrough: vec!["--profile".into(), "plan".into()],
+            max_parallel: 1,
+            db_path: Some(root.join("runs.db")),
+            chela_home: None,
+            timeout_secs: None,
+        };
+
+        assert_eq!(run_orchestrate(args), 0);
+        let calls = argv_calls(&argv);
+        assert_eq!(calls.len(), 2, "worker + decision only: {calls:?}");
+        assert!(
+            calls.iter().all(|c| !c.iter().any(|a| a == "--continue")),
+            "no --continue spawn: {calls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// O6 (#1422, B12): a stale result at THIS run's exact terminal name
+    /// (`result-0.json`) must not be read when the worker writes nothing, so no
+    /// retry spawns and the stale session id is never used. Mutation: drop the
+    /// remove before the spawn.
+    #[cfg(unix)]
+    #[test]
+    fn orchestrate_ignores_a_stale_result_at_the_terminals_exact_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fresh_root("o6");
+        let argv = root.join("argv");
+        // Answers the decision with RETRY and writes no worker result at all.
+        let fake = root.join("fake-chela");
+        let script = r#"#!/bin/sh
+for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
+printf '\n' >> ARGV
+result=""; prev=""; promptfile=""
+for a in "$@"; do
+  case "$prev" in
+    --result) result="$a" ;;
+    --prompt-file) promptfile="$a" ;;
+  esac
+  prev="$a"
+done
+if [ -n "$promptfile" ]; then
+  nonce=$(LC_ALL=C grep -ao 'DECISION:[0-9a-f]*:SKIP' "$promptfile" | head -1 | cut -d: -f2)
+  printf '{"summary":"DECISION:%s:RETRY"}' "$nonce" > "$result"
+  exit 0
+fi
+exit 1
+"#
+        .replace("ARGV", &argv.display().to_string());
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tasks = root.join("tasks.md");
+        std::fs::write(&tasks, "# Tasks\n\n- [ ] do the thing\n").unwrap();
+        let result_dir = root.join("results");
+        let parsed = parse_task_file(&tasks, &current_dir_string()).expect("tasks");
+        let dedupe = parsed.groups[0].tasks[0].dedupe_id.clone();
+        let task_dir = result_dir.join(&dedupe);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        // Stale at THIS run's exact terminal name, as a previous run leaves it.
+        std::fs::write(
+            task_dir.join("result-0.json"),
+            r#"{"schema":1,"task_id":"w","session_id":"stale","status":"failed","exit_reason":"turn_failed","exit_code":1,"summary":"failed","artifacts":[],"decisions":[],"pending":[],"git":null,"chain_depth":0,"context_pct_at_exit":0,"cost":{"input_tokens":0,"output_tokens":1,"usd":0.0},"duration_secs":0.0,"truncated":false,"persisted":false}"#,
+        )
+        .unwrap();
+        let args = OrchestrateArgs {
+            chela_bin: fake,
+            tasks_path: tasks,
+            result_dir,
+            passthrough: vec!["--profile".into(), "plan".into()],
+            max_parallel: 1,
+            db_path: Some(root.join("runs.db")),
+            chela_home: None,
+            timeout_secs: None,
+        };
+
+        assert_eq!(
+            run_orchestrate(args),
+            1,
+            "no result for this attempt: abort"
+        );
+        let calls = argv_calls(&argv);
+        assert!(
+            calls.iter().all(|c| !c.iter().any(|a| a == "--continue")),
+            "no retry may spawn from a stale same-name file: {calls:?}"
+        );
+        assert!(
+            calls.iter().flatten().all(|a| !a.contains("stale")),
+            "the stale session id was used: {calls:?}"
+        );
+        assert!(
+            !task_dir.join("result-0.json").exists(),
+            "the stale file is removed before the worker spawns"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// O7 (B15): the parallel path reads this invocation's terminal result too. A
+    /// stale same-name file plus a worker that writes nothing leaves the decision
+    /// with no result, so it ABORTS before any LLM call and RETRY never runs.
+    #[cfg(unix)]
+    #[test]
+    fn orchestrate_parallel_does_not_read_a_stale_result() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fresh_root("o7");
+        let argv = root.join("argv");
+        let fake = root.join("fake-chela");
+        let script = r#"#!/bin/sh
+for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
+printf '\n' >> ARGV
+result=""; prev=""; promptfile=""
+for a in "$@"; do
+  case "$prev" in
+    --result) result="$a" ;;
+    --prompt-file) promptfile="$a" ;;
+  esac
+  prev="$a"
+done
+if [ -n "$promptfile" ]; then
+  nonce=$(LC_ALL=C grep -ao 'DECISION:[0-9a-f]*:SKIP' "$promptfile" | head -1 | cut -d: -f2)
+  printf '{"summary":"DECISION:%s:RETRY"}' "$nonce" > "$result"
+  exit 0
+fi
+exit 1
+"#
+        .replace("ARGV", &argv.display().to_string());
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tasks = root.join("tasks.md");
+        std::fs::write(&tasks, "## Parallel\n\n- [ ] do the thing\n").unwrap();
+        let result_dir = root.join("results");
+        let parsed = parse_task_file(&tasks, &current_dir_string()).expect("tasks");
+        let dedupe = parsed.groups[0].tasks[0].dedupe_id.clone();
+        let task_dir = result_dir.join(&dedupe);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(
+            task_dir.join("result-0.json"),
+            r#"{"schema":1,"task_id":"w","session_id":"stale","status":"failed","exit_reason":"turn_failed","exit_code":1,"summary":"failed","artifacts":[],"decisions":[],"pending":[],"git":null,"chain_depth":0,"context_pct_at_exit":0,"cost":{"input_tokens":0,"output_tokens":1,"usd":0.0},"duration_secs":0.0,"truncated":false,"persisted":false}"#,
+        )
+        .unwrap();
+        let args = OrchestrateArgs {
+            chela_bin: fake,
+            tasks_path: tasks,
+            result_dir,
+            passthrough: vec!["--profile".into(), "plan".into()],
+            max_parallel: 2,
+            db_path: Some(root.join("runs.db")),
+            chela_home: None,
+            timeout_secs: None,
+        };
+
+        // No result for this attempt -> the decision aborts before spawning, so the
+        // run reports the worker's exit; a stale read would yield RETRY (SKIP, 0).
+        assert_eq!(run_orchestrate(args), 1);
+        let calls = argv_calls(&argv);
+        assert_eq!(
+            calls.len(),
+            1,
+            "the worker only: a stale read would spawn the decision call: {calls:?}"
+        );
+        assert!(
+            calls.iter().all(|c| !c.iter().any(|a| a == "--continue")),
+            "parallel RETRY must not spawn a continuation: {calls:?}"
+        );
+        assert!(
+            calls.iter().flatten().all(|a| !a.contains("stale")),
+            "the stale session id was used: {calls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

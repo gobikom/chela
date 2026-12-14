@@ -224,6 +224,7 @@ traceability.
 | crates/chela-orchestrate/src/supervise.rs | Thin Rust supervise loop — spawn worker, on exit 5 spawn --continue, repeat (chela#412 Phase 2). Written fresh. No claw-code counterpart |
 | crates/chela-orchestrate/src/run_log.rs | JSONL run log writer — RunEvent enum + RunLog struct for structured supervise observability (chela#412 Phase 2b). Written fresh. No claw-code counterpart |
 | crates/chela-orchestrate/src/orchestrate.rs | Native task orchestration: parser, sequential/parallel loop, LLM decision subprocess, untrusted-data rendering (chela#412 Phase 3). Written fresh. No claw-code counterpart |
+| crates/chela-orchestrate/src/test_support.rs | Shared unit-test helpers for the supervise/orchestrate retry tests — fake-chela argv parsing, token assertions, temp dirs; test-only via `#![cfg(test)]` so it is not production LOC (chela#1398). Written fresh. No claw-code counterpart |
 | crates/chela-store/src/lib.rs | Content store kernel primitive — ContentStore struct, open/degraded, put/peek/load/delete/gc (chela#440). Written fresh. No claw-code counterpart |
 | crates/chela-store/src/blob.rs | Blob I/O — TOCTOU-safe tmp→fsync→rename write, SHA-256 hash, verify-on-load (chela#440). Written fresh. No claw-code counterpart |
 | crates/chela-store/src/db.rs | SQLite schema + migrations — blobs/refs tables, WAL mode, busy_timeout, 2-step GC queries (chela#440). Written fresh. No claw-code counterpart |

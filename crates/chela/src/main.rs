@@ -113,7 +113,8 @@ OPTIONS:
                           running turn at its next step boundary; while idle
                           it runs as an ordinary prompt.
         --continue [<id>]     Resume the latest session interactively; with <id> and --result,
-                          continue that session one-shot
+                          continue that session one-shot (optionally with -p/--prompt-file
+                          as the next instruction)
         --output-format <f>   Output format: stream-json | text (default: text if TTY, stream-json if piped)
         --model <model>       Override the configured model. Prefix agent/ to use
                           Claude Code subscription auth (e.g. agent/claude-sonnet-5),
@@ -514,6 +515,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 chela_home: chela_context::store::SessionStore::default_path()
                     .parent()
                     .map(|p| p.to_path_buf()),
+                continue_from: None,
             };
             ProcessExitCode::from(
                 u8::try_from(chela_orchestrate::supervise::run_supervise(args)).unwrap_or(10),
@@ -1786,18 +1788,28 @@ impl Cli {
 
         // chela#412: --continue <id> with --result routes to one-shot (not interactive).
         if continue_session_id.is_some() && result_path.is_some() {
-            // One-shot continuation: the prompt is synthesized from the prior
-            // session's context, so -p is not required (and is an error if present).
-            if prompt.is_some() {
+            // chela#1398 amendment 1: an explicit --interactive with a named
+            // continuation and a prompt is still refused, with the same text the
+            // interactive/prompt rule below uses. Without this the early OneShot
+            // return would silently ignore the operator's --interactive.
+            if interactive && prompt.is_some() {
                 return Err(
-                    "--continue <id> with --result is mutually exclusive with -p/--prompt or --prompt-file"
+                    "--interactive and -p/--prompt (or --prompt-file) are mutually exclusive"
                         .to_string(),
                 );
             }
-            // Use a placeholder prompt — the actual task context comes from
-            // seed_from_prior's system_context.
+            // chela#1398 amendment 1: -p/--prompt-file is the continuation's next
+            // instruction. Absent, the turn stays `[continuation]` and the task
+            // context comes from seed_from_prior's system_context.
+            let prompt = match prompt {
+                Some(text) if text.trim().is_empty() => {
+                    return Err("-p/--prompt or --prompt-file must not be empty".to_string())
+                }
+                Some(text) => text,
+                None => "[continuation]".to_string(),
+            };
             return Ok(Self::OneShot(OneShotOptions {
-                prompt: "[continuation]".to_string(),
+                prompt,
                 model,
                 model_registry_path,
                 registry: registry.clone(),
@@ -17423,6 +17435,158 @@ truncated-stream gap"
             matches!(&parsed, Ok(Cli::OneShot(o)) if o.continue_session_id.as_deref() == Some("abc")),
             "{parsed:?}"
         );
+    }
+
+    fn temp_prompt(text: &str, tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "chela-w3a-p-{tag}-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::write(&path, text).expect("prompt file");
+        path
+    }
+
+    /// P1 (B1): `-p` text with `--continue <id> --result` becomes the continuation's
+    /// prompt. Mutation: restore the mutual-exclusion rejection.
+    #[test]
+    fn continuation_accepts_a_prompt() {
+        let parsed = Cli::parse(&args(&[
+            "--continue",
+            "abc",
+            "--result",
+            "/tmp/r",
+            "-p",
+            "task",
+        ]));
+        let Ok(Cli::OneShot(o)) = parsed else {
+            panic!("expected a one-shot continuation: {parsed:?}");
+        };
+        assert_eq!(o.prompt, "task");
+        assert_eq!(o.continue_session_id.as_deref(), Some("abc"));
+    }
+
+    /// P2 (B2): `--prompt-file` text becomes the continuation's prompt.
+    #[test]
+    fn continuation_accepts_a_prompt_file() {
+        let file = temp_prompt("from the file\nsecond line", "file");
+        let parsed = Cli::parse(&args(&[
+            "--continue",
+            "abc",
+            "--result",
+            "/tmp/r",
+            "--prompt-file",
+            file.to_str().expect("utf8"),
+        ]));
+        let Ok(Cli::OneShot(o)) = parsed else {
+            panic!("expected a one-shot continuation: {parsed:?}");
+        };
+        assert_eq!(o.prompt, "from the file\nsecond line");
+        assert_eq!(o.continue_session_id.as_deref(), Some("abc"));
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// P3 (B3): no prompt keeps the `[continuation]` placeholder.
+    #[test]
+    fn continuation_without_a_prompt_stays_the_placeholder() {
+        let parsed = Cli::parse(&args(&["--continue", "abc", "--result", "/tmp/r"]));
+        let Ok(Cli::OneShot(o)) = parsed else {
+            panic!("expected a one-shot continuation: {parsed:?}");
+        };
+        assert_eq!(o.prompt, "[continuation]");
+    }
+
+    /// P4 (B4): a blank prompt is refused exactly as an ordinary one-shot refuses it.
+    #[test]
+    fn continuation_refuses_a_blank_prompt() {
+        let want = "-p/--prompt or --prompt-file must not be empty";
+        for argv in [
+            &["--continue", "abc", "--result", "/tmp/r", "-p", "   "][..],
+            &["--continue", "abc", "--result", "/tmp/r", "-p", ""][..],
+        ] {
+            assert_eq!(Cli::parse(&args(argv)), Err(want.to_string()), "{argv:?}");
+        }
+        let blank = temp_prompt("  \n\t ", "blank");
+        let parsed = Cli::parse(&args(&[
+            "--continue",
+            "abc",
+            "--result",
+            "/tmp/r",
+            "--prompt-file",
+            blank.to_str().expect("utf8"),
+        ]));
+        assert_eq!(parsed, Err(want.to_string()));
+        let _ = std::fs::remove_file(&blank);
+    }
+
+    /// P7: an explicit `--interactive` with a named continuation, `--result` and a
+    /// prompt is still refused with the interactive/prompt text — the early OneShot
+    /// arm must not swallow it. Mutation: drop the guard inside the continuation arm.
+    #[test]
+    fn interactive_with_a_named_continuation_and_prompt_is_refused() {
+        let want = "--interactive and -p/--prompt (or --prompt-file) are mutually exclusive";
+        assert_eq!(
+            Cli::parse(&args(&[
+                "--interactive",
+                "--continue",
+                "abc",
+                "--result",
+                "/tmp/r",
+                "-p",
+                "x",
+            ])),
+            Err(want.to_string())
+        );
+        let file = temp_prompt("x", "p7");
+        assert_eq!(
+            Cli::parse(&args(&[
+                "--interactive",
+                "--continue",
+                "abc",
+                "--result",
+                "/tmp/r",
+                "--prompt-file",
+                file.to_str().expect("utf8"),
+            ])),
+            Err(want.to_string())
+        );
+        let _ = std::fs::remove_file(&file);
+        // The unambiguous one-shot still parses.
+        let parsed = Cli::parse(&args(&[
+            "--continue",
+            "abc",
+            "--result",
+            "/tmp/r",
+            "-p",
+            "x",
+        ]));
+        assert!(
+            matches!(&parsed, Ok(Cli::OneShot(o)) if o.prompt == "x"),
+            "{parsed:?}"
+        );
+    }
+
+    /// P5 (B5): `--continue` without an id stays interactive, so `-p` is still
+    /// refused there (the new prompt acceptance is one-shot only).
+    #[test]
+    fn continue_without_an_id_still_refuses_a_prompt() {
+        let want = "--interactive and -p/--prompt (or --prompt-file) are mutually exclusive";
+        assert_eq!(
+            Cli::parse(&args(&["--continue", "-p", "x"])),
+            Err(want.to_string())
+        );
+        let file = temp_prompt("x", "p5");
+        assert_eq!(
+            Cli::parse(&args(&[
+                "--continue",
+                "--prompt-file",
+                file.to_str().expect("utf8"),
+            ])),
+            Err(want.to_string())
+        );
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

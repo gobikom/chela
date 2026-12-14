@@ -27,6 +27,31 @@ pub struct SuperviseArgs {
     pub db_path: Option<PathBuf>,
     /// CHELA_HOME for run log directory. None = no JSONL log.
     pub chela_home: Option<PathBuf>,
+    /// Session to continue from on the first link (chela#1398). When set, link 0
+    /// runs `chela --continue <id> -p <prompt> --result <r>`, forwarding the task
+    /// prompt as the continuation's instruction; migration and kill-recovery links
+    /// never carry `-p`. An empty string is treated as `None`.
+    pub continue_from: Option<String>,
+}
+
+/// The exit code and the terminal result path of one supervise invocation
+/// (chela#1398 / #1422). `result_path` is the final link's `result-{n}.json`
+/// when that file exists on return, so a caller never has to scan the directory.
+#[derive(Debug, Clone)]
+pub struct SuperviseOutcome {
+    /// The final link's exit code.
+    pub exit: i32,
+    /// The final link's result file, when it exists on return.
+    pub result_path: Option<PathBuf>,
+}
+
+/// The outcome for a return: the exit code plus the terminal result path when it
+/// exists on disk.
+fn outcome_at(exit: i32, result_path: &std::path::Path) -> SuperviseOutcome {
+    SuperviseOutcome {
+        exit,
+        result_path: result_path.exists().then(|| result_path.to_path_buf()),
+    }
 }
 
 /// Exit code for `Migrated` — the worker wants to be continued.
@@ -38,6 +63,12 @@ const EXIT_BUDGET: i32 = 6;
 ///
 /// Returns the exit code of the final worker (or 10 on internal error).
 pub fn run_supervise(args: SuperviseArgs) -> i32 {
+    run_supervise_outcome(args).exit
+}
+
+/// Run the supervise loop and report the terminal result path as well as the exit
+/// code, so a caller reads only this invocation's result (chela#1422).
+pub fn run_supervise_outcome(args: SuperviseArgs) -> SuperviseOutcome {
     run_supervise_if(
         chela_policy::process_registry::process_tree_supervision_supported(),
         args,
@@ -54,16 +85,23 @@ thread_local! {
 /// worker is spawned and no run row is created (fail closed); the exit is 10, the code a
 /// failed worker spawn already returns. `supported` is a parameter so a test can drive
 /// the refusal on Linux.
-fn run_supervise_if(supported: bool, args: SuperviseArgs) -> i32 {
+fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
     if !supported {
         let _ = writeln!(
             std::io::stderr(),
             "[chela-supervise] ERROR: refused: process-tree supervision is unsupported on this OS"
         );
-        return 10; // ExitCode::Internal
+        return SuperviseOutcome {
+            exit: 10, // ExitCode::Internal
+            result_path: None,
+        };
     }
     let mut chain_link: u32 = 0;
-    let mut continue_session_id: Option<String> = None;
+    // chela#1398: link 0 may continue an existing session. A seeded link 0 also
+    // carries the task prompt; later links (migration, kill recovery) never do.
+    let seeded_link0 = args.continue_from.as_deref().is_some_and(|s| !s.is_empty());
+    let mut continue_session_id: Option<String> =
+        args.continue_from.clone().filter(|s| !s.is_empty());
     let mut total_cost_tokens: u64 = 0;
     let mut kill_recoveries: u32 = 0;
     const MAX_KILL_RECOVERIES: u32 = 3;
@@ -116,11 +154,41 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> i32 {
 
     loop {
         let result_path = args.result_dir.join(format!("result-{chain_link}.json"));
+        // chela#1422: a file left at this link's exact name by an earlier run must
+        // never be read as this invocation's result. Remove it before spawning, so
+        // `outcome_at`'s existence check proves THIS link wrote the file. A remove
+        // error other than NotFound is fail-closed: no spawn and no result path.
+        if let Err(e) = std::fs::remove_file(&result_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela-supervise] ERROR: could not clear the previous result {}: {e} — refusing to spawn link {chain_link}",
+                    result_path.display()
+                );
+                finalize_run(
+                    &db,
+                    &mut run_log,
+                    &run_id,
+                    chain_link + 1,
+                    total_cost_tokens,
+                    10,
+                    "error",
+                );
+                return SuperviseOutcome {
+                    exit: 10,
+                    result_path: None,
+                };
+            }
+        }
         let mut cmd = Command::new(&args.chela_bin);
 
-        // First link gets the prompt; subsequent links use --continue.
+        // A seeded first link continues the session and carries the task prompt;
+        // migration and kill-recovery links continue without one (chela#1398).
         if let Some(ref session_id) = continue_session_id {
             cmd.arg("--continue").arg(session_id);
+            if chain_link == 0 && seeded_link0 {
+                cmd.arg("-p").arg(&args.prompt);
+            }
         } else {
             cmd.arg("-p").arg(&args.prompt);
         }
@@ -171,7 +239,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> i32 {
                     10,
                     "error",
                 );
-                return 10; // ExitCode::Internal
+                return outcome_at(10, &result_path);
             }
         };
 
@@ -249,7 +317,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> i32 {
                     exit_code,
                     "killed",
                 );
-                return exit_code;
+                return outcome_at(exit_code, &result_path);
             }
 
             let _ = writeln!(
@@ -306,7 +374,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> i32 {
                         EXIT_BUDGET,
                         "budget_exhausted",
                     );
-                    return EXIT_BUDGET;
+                    return outcome_at(EXIT_BUDGET, &result_path);
                 }
                 continue_session_id = Some(session_id);
                 kill_recoveries += 1;
@@ -335,7 +403,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> i32 {
                 exit_code,
                 "killed",
             );
-            return exit_code;
+            return outcome_at(exit_code, &result_path);
         }
 
         if exit_code != EXIT_MIGRATED {
@@ -353,7 +421,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> i32 {
                 exit_code,
                 status_str,
             );
-            return exit_code;
+            return outcome_at(exit_code, &result_path);
         }
 
         // Check run budget before spawning next worker (fail-closed on DB error).
@@ -386,7 +454,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> i32 {
                 EXIT_BUDGET,
                 "budget_exhausted",
             );
-            return EXIT_BUDGET;
+            return outcome_at(EXIT_BUDGET, &result_path);
         }
 
         // Read the result file to extract session_id for --continue.
@@ -407,7 +475,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> i32 {
                     10,
                     "error",
                 );
-                return 10;
+                return outcome_at(10, &result_path);
             }
         };
 
@@ -467,18 +535,7 @@ fn read_cost_from_result(path: &std::path::Path) -> (Option<u64>, bool) {
 #[cfg(all(test, unix))]
 mod gate_tests {
     use super::*;
-
-    fn args(bin: &str, dir: &std::path::Path) -> SuperviseArgs {
-        SuperviseArgs {
-            chela_bin: PathBuf::from(bin),
-            prompt: "p".to_string(),
-            result_dir: dir.to_path_buf(),
-            passthrough: Vec::new(),
-            budget_max_tokens: None,
-            db_path: None,
-            chela_home: None,
-        }
-    }
+    use crate::test_support::args;
 
     /// chela#1178 T4: an unsupported OS refuses before any worker spawn; the positive
     /// control shows the same call spawns when supported, so zero is not a dead counter.
@@ -492,11 +549,341 @@ mod gate_tests {
             ..args(bin, &dir)
         };
         let before = WORKER_SPAWNS.with(std::cell::Cell::get);
-        assert_eq!(run_supervise_if(false, with_db("true")), 10);
+        assert_eq!(run_supervise_if(false, with_db("true")).exit, 10);
         assert_eq!(WORKER_SPAWNS.with(std::cell::Cell::get), before);
         assert!(!db.exists(), "a refusal must not create the run database");
         let _ = run_supervise_if(true, with_db("true"));
         assert!(WORKER_SPAWNS.with(std::cell::Cell::get) > before);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// chela#1398: link 0 may continue an existing session (RETRY). A plain
+// `#[cfg(test)]` module — not `cfg(all(test, unix))` — so `scripts/loc-count.py`
+// excludes it; every item is `#[cfg(unix)]` because the fake worker is a shell
+// script. Shared argv/assertion helpers live in `crate::test_support`.
+#[cfg(test)]
+mod retry_tests {
+    #[cfg(unix)]
+    use super::*;
+    #[cfg(unix)]
+    use crate::test_support::{args, argv_calls, fresh_root};
+
+    /// Fake chela: appends its argv (one line per spawn), writes a result with
+    /// `first_sid` and exits `first_exit` on the first spawn, then writes
+    /// `later_sid` and exits 0. Paths are embedded so the script needs no env.
+    #[cfg(unix)]
+    fn fake_chela(
+        root: &std::path::Path,
+        argv: &std::path::Path,
+        count: &std::path::Path,
+        first_sid: &str,
+        later_sid: &str,
+        first_exit: i32,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("fake-chela");
+        let script = r#"#!/bin/sh
+for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
+printf '\n' >> ARGV
+result=""; prev=""
+for a in "$@"; do
+  [ "$prev" = "--result" ] && result="$a"
+  prev="$a"
+done
+n=$(cat COUNT 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > COUNT
+if [ "$n" -eq 1 ]; then
+  printf '{"session_id":"%s","cost":{"output_tokens":1}}' 'FIRST_SID' > "$result"
+  exit FIRST_EXIT
+fi
+printf '{"session_id":"%s","cost":{"output_tokens":1}}' 'LATER_SID' > "$result"
+exit 0
+"#
+        .replace("ARGV", &argv.display().to_string())
+        .replace("COUNT", &count.display().to_string())
+        .replace("FIRST_SID", first_sid)
+        .replace("LATER_SID", later_sid)
+        .replace("FIRST_EXIT", &first_exit.to_string());
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// S1 (B7): a seeded link 0 carries the session id AND the task prompt exactly
+    /// once. The prompt is multi-word, so the exact argv line is asserted.
+    #[cfg(unix)]
+    #[test]
+    fn supervise_seeded_link_zero_carries_the_prompt_exactly_once() {
+        let root = fresh_root("s1");
+        let (argv, count) = (root.join("argv"), root.join("count"));
+        let bin = fake_chela(&root, &argv, &count, "s1", "s1", 0);
+        let mut a = args(bin.to_str().unwrap(), &root);
+        a.prompt = "fix the build now".to_string();
+        a.passthrough = vec!["--profile".into(), "plan".into()];
+        a.continue_from = Some("s1".to_string());
+
+        assert_eq!(run_supervise_if(true, a).exit, 0);
+        let calls = argv_calls(&argv);
+        assert_eq!(calls.len(), 1, "one link only: {calls:?}");
+        // Exact arguments: the multi-word prompt is ONE argument, and `--result`
+        // points at THIS run's result-0.json.
+        let want = vec![
+            "--continue".to_string(),
+            "s1".to_string(),
+            "-p".to_string(),
+            "fix the build now".to_string(),
+            "--result".to_string(),
+            root.join("result-0.json").to_str().unwrap().to_string(),
+            "--profile".to_string(),
+            "plan".to_string(),
+        ];
+        assert_eq!(calls[0], want, "exact link-0 argv");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// S2 (B8): with a real seed (`continue_from` set, link 0 exits 5), link 0 is
+    /// `--continue s1 -p <prompt>` and the migration link is `--continue s2` with no
+    /// prompt; the seeded id appears once in the whole run.
+    #[cfg(unix)]
+    #[test]
+    fn supervise_seeded_link_zero_then_migration_drops_the_prompt() {
+        let root = fresh_root("s2");
+        let (argv, count) = (root.join("argv"), root.join("count"));
+        let bin = fake_chela(&root, &argv, &count, "s2", "s9", 5);
+        let mut a = args(bin.to_str().unwrap(), &root);
+        a.prompt = "write the tests".to_string();
+        a.continue_from = Some("s1".to_string());
+
+        assert_eq!(run_supervise_if(true, a).exit, 0);
+        let calls = argv_calls(&argv);
+        assert_eq!(calls.len(), 2, "link 0 then migration: {calls:?}");
+        let result = |n: u32| {
+            root.join(format!("result-{n}.json"))
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            calls[0],
+            vec![
+                "--continue",
+                "s1",
+                "-p",
+                "write the tests",
+                "--result",
+                result(0).as_str()
+            ],
+            "link 0 must be the seeded continuation with the prompt"
+        );
+        assert_eq!(
+            calls[1],
+            vec!["--continue", "s2", "--result", result(1).as_str()],
+            "link 1 must continue without a prompt"
+        );
+        assert_eq!(
+            calls.iter().flatten().filter(|a| *a == "s1").count(),
+            1,
+            "the seeded id appears only on link 0: {calls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// T3: without a seed, link 0 keeps taking the prompt (regression guard).
+    #[cfg(unix)]
+    #[test]
+    fn supervise_without_continue_from_starts_with_prompt() {
+        let root = fresh_root("t3");
+        let (argv, count) = (root.join("argv"), root.join("count"));
+        let bin = fake_chela(&root, &argv, &count, "s1", "s1", 0);
+        let mut a = args(bin.to_str().unwrap(), &root);
+        a.prompt = "p".to_string();
+        a.passthrough = vec!["--profile".into(), "plan".into()];
+
+        assert_eq!(run_supervise_if(true, a).exit, 0);
+        let calls = argv_calls(&argv);
+        assert_eq!(calls.len(), 1, "one link only: {calls:?}");
+        assert_eq!(
+            calls[0],
+            vec![
+                "-p",
+                "p",
+                "--result",
+                root.join("result-0.json").to_str().unwrap(),
+                "--profile",
+                "plan"
+            ],
+            "unseeded link 0"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// chela#1398: an empty `continue_from` is treated as `None`, so link 0 keeps
+    /// `-p` and no empty `--continue ""` reaches the child.
+    #[cfg(unix)]
+    #[test]
+    fn supervise_empty_continue_from_behaves_like_none() {
+        let root = fresh_root("t-empty");
+        let (argv, count) = (root.join("argv"), root.join("count"));
+        let bin = fake_chela(&root, &argv, &count, "s1", "s1", 0);
+        let mut a = args(bin.to_str().unwrap(), &root);
+        a.prompt = "p".to_string();
+        a.continue_from = Some(String::new());
+
+        assert_eq!(run_supervise_if(true, a).exit, 0);
+        let calls = argv_calls(&argv);
+        assert_eq!(calls.len(), 1, "one link only: {calls:?}");
+        assert_eq!(
+            calls[0],
+            vec![
+                "-p",
+                "p",
+                "--result",
+                root.join("result-0.json").to_str().unwrap()
+            ],
+            "an empty seed is None"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// S3 (B11): the outcome's `result_path` is the FINAL link's file, after a
+    /// migration chain, so a caller reads one file instead of scanning.
+    #[cfg(unix)]
+    #[test]
+    fn supervise_outcome_reports_the_final_links_result_file() {
+        let root = fresh_root("s3");
+        let (argv, count) = (root.join("argv"), root.join("count"));
+        let bin = fake_chela(&root, &argv, &count, "s1", "s2", 5);
+        let mut a = args(bin.to_str().unwrap(), &root);
+        a.prompt = "p".to_string();
+        a.continue_from = Some("s0".to_string());
+
+        let outcome = run_supervise_if(true, a);
+        assert_eq!(outcome.exit, 0);
+        assert_eq!(
+            outcome.result_path,
+            Some(root.join("result-1.json")),
+            "the terminal link's file"
+        );
+        assert!(root.join("result-1.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// S4 (B12): when the final link writes no result file, `result_path` is None,
+    /// so no stale session id can be read as this attempt's outcome.
+    #[cfg(unix)]
+    #[test]
+    fn supervise_outcome_is_none_without_a_result_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fresh_root("s4");
+        let bin = root.join("fake-chela");
+        // Exits 0 and writes no result file at all.
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut a = args(bin.to_str().unwrap(), &root);
+        a.prompt = "p".to_string();
+
+        let outcome = run_supervise_if(true, a);
+        assert_eq!(outcome.exit, 0);
+        assert_eq!(outcome.result_path, None, "no file, no path");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// S5 (B12, #1422): a stale `result-1.json` at the migration link's EXACT name
+    /// is removed before that link spawns, so a migration link that writes nothing
+    /// yields no result path instead of reporting the earlier run's file.
+    #[cfg(unix)]
+    #[test]
+    fn supervise_ignores_a_stale_result_at_the_migration_links_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fresh_root("s5");
+        let (argv, count) = (root.join("argv"), root.join("count"));
+        let bin = root.join("fake-chela");
+        // Link 0 writes result-0 and exits 5; link 1 writes NOTHING and exits 0.
+        let script = r#"#!/bin/sh
+for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
+printf '\n' >> ARGV
+result=""; prev=""
+for a in "$@"; do
+  [ "$prev" = "--result" ] && result="$a"
+  prev="$a"
+done
+n=$(cat COUNT 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > COUNT
+if [ "$n" -eq 1 ]; then
+  printf '{"session_id":"s2"}' > "$result"
+  exit 5
+fi
+exit 0
+"#
+        .replace("ARGV", &argv.display().to_string())
+        .replace("COUNT", &count.display().to_string());
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The stale file at link 1's exact name, as an earlier run would leave it.
+        std::fs::write(root.join("result-1.json"), r#"{"session_id":"stale"}"#).unwrap();
+        let mut a = args(bin.to_str().unwrap(), &root);
+        a.prompt = "p".to_string();
+
+        let outcome = run_supervise_if(true, a);
+        assert_eq!(outcome.exit, 0);
+        assert_eq!(
+            outcome.result_path, None,
+            "the stale result-1 must never be reported as this run's result"
+        );
+        assert!(
+            !root.join("result-1.json").exists(),
+            "the stale file is removed before the migration link spawns"
+        );
+        let calls = argv_calls(&argv);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(
+            calls[1],
+            vec![
+                "--continue",
+                "s2",
+                "--result",
+                root.join("result-1.json").to_str().unwrap()
+            ],
+            "migration link argv"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// S6 (#1422): a remove error other than NotFound is fail-closed — no worker is
+    /// spawned and the outcome reports no result path, so nothing stale can be read.
+    #[cfg(unix)]
+    #[test]
+    fn supervise_fails_closed_when_the_result_path_cannot_be_cleared() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fresh_root("s6");
+        let argv = root.join("argv");
+        let (count, bin) = (root.join("count"), root.join("fake-chela"));
+        let script = r#"#!/bin/sh
+for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
+printf '\n' >> ARGV
+exit 0
+"#
+        .replace("ARGV", &argv.display().to_string());
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // `remove_file` on a directory fails with a non-NotFound error.
+        std::fs::create_dir(root.join("result-0.json")).unwrap();
+        let mut a = args(bin.to_str().unwrap(), &root);
+        a.prompt = "p".to_string();
+
+        let outcome = run_supervise_if(true, a);
+        assert_eq!(outcome.exit, 10, "a remove error is an internal refusal");
+        assert_eq!(
+            outcome.result_path, None,
+            "no result path when the old file could not be cleared"
+        );
+        assert!(
+            !argv.exists() && !count.exists(),
+            "no worker may spawn after the remove failed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

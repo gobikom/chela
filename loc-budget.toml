@@ -1171,7 +1171,8 @@ chela-hooks = 706
 # 1841 -> 1857 (chela#1178 T4 PR-1d2, loc_bump, 2026-12-01): exact +16, the wip_commit_if pre-spawn gate that spawns no git where the OS cannot supervise the process tree. Measured 1841 at origin/main c037ceb, 1857 at this head via scripts/loc-gate.sh. No cap lowered.
 # 1857 -> 1858 (chela#1240 PR-3, loc_bump, 2026-12-04): exact +1, the decision-spawn status is no longer a block scrutinee (clippy::block_scrutinee on rustc 1.99). Measured 1857 at origin/main, 1858 at this head via python3 scripts/loc-count.py. No cap lowered.
 # 1858 -> 1879 (B50 chela#1223, loc_bump): exact +21, verify_handoff_head and ContinueError::HeadUnreadable, the one fail-closed HEAD check every continuation runs. Measured 1858 at origin/main ab513a2, 1879 at this head via scripts/loc-gate.sh. No MCP alternative: this is the continuation path. No cap lowered.
-chela-orchestrate = 1879
+# chela#1398 fix round 3: exact +26 more, the result-path clear before each spawn and its fail-closed error; 1916 to 1942.
+chela-orchestrate = 1942
 # NEW (chela#440): content-addressable blob store with SQLite metadata.
 # SHA256-keyed blobs, random ref_id, TTL, 2-step GC, degraded mode.
 # Approved: นุด 2026-09-09.
@@ -1903,8 +1904,10 @@ chela-tui = 4500
 # chela#1333: connector management and probe CLI (18530 -> 18729).
 # W3-G2 merged with origin/main b32c0185: both bumps apply, 18555 plus 199 is 18754, measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # W3-G1 merged with origin/main 710faada: both bumps apply, 18754 plus 314 is 19068, measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# chela#1398 fix round 3: exact +10 more, the interactive refusal inside the one-shot continuation arm; 19080 to 19090.
 # 19120 -> 19121 (chela#1399): set the forced-exit flush wait.
-chela = 19121
+# W3-A merged with origin/main 631deb86: both bumps apply, 19121 plus 12 is 19133, measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
+chela = 19133
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2276,9 +2279,12 @@ chela = 19121
 # chela#1322 and chela#1392: measured 92640 before, 92957 after; exact +317 from the three startup metadata bumps above.
 # chela#1322 A2: measured 92957 before, 92965 after; exact +8 in chela-kernel.
 # chela#1322 review round 1: exact +77 across chela-kernel, chela-transport, and chela.
+# chela#1398 merged with origin/main 68a0d539: the chela-orchestrate and chela rows above apply on the merged tree, measured via scripts/loc-gate.sh. No cap lowered.
 [total]
+# W3-A (#1421) merged with origin/main 631deb86: total 94012 to 94087, this PR adds 75 over its base 93809. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 94087
+# chela#1398 fix round 3: exact +36 more from the chela-orchestrate and chela rows above; 93848 to 93884 via scripts/loc-gate.sh. No cap lowered.
 # 93947 -> 94012 (chela#1399 chela#1400 chela#1409): bound exit flushing, route diagnostics, and fence panics.
-max = 94012
 # W2-C1 chela#1360 merged with origin/main daf2ddbb: total 92640 to 92778, this PR adds 138 over its base 92230. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # chela#1427 main 8f67c4de merged with origin/main 8f67c4de: total 93790 to 93809, this PR adds 19 over its base 93382. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # chela#1428 main 710faada merged with origin/main 710faada: total 93382 to 93401, this PR adds 19 over its base 93090. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

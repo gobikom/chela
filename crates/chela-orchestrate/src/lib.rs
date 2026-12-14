@@ -7,3 +7,6 @@ pub mod migrate;
 pub mod orchestrate;
 pub mod run_log;
 pub mod supervise;
+
+#[cfg(test)]
+mod test_support;
