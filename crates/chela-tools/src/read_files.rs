@@ -42,6 +42,7 @@ fn floor_char_boundary(s: &str, index: usize) -> usize {
 pub(crate) fn run_read_files(
     input: ReadFilesInput,
     ctx: &ConfinementContext,
+    background: Option<&crate::subagent::Background>,
 ) -> Result<String, String> {
     if input.files.is_empty() {
         return Err("read_files: files array must not be empty".to_string());
@@ -86,7 +87,10 @@ pub(crate) fn run_read_files(
                 }));
             }
             Err(err) => {
-                eprintln!("[read_files] {}: {}", entry.path, err);
+                crate::emit_tool_path_note(
+                    background,
+                    format!("[read_files] {}: {}", entry.path, err),
+                );
                 results.push(json!({
                     "path": entry.path,
                     "error": err.to_string(),

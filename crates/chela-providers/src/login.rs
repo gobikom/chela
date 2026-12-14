@@ -680,14 +680,36 @@ mod tests {
     #[test]
     fn accepts_a_callback_whose_state_matches() {
         let (listener, port) = listener();
+        let deadline = Instant::now() + Duration::from_secs(30);
         let sender = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            send_callback(port, &format!("/callback?code=abc123&state={STATE}"));
+            let address = ([127, 0, 0, 1], port).into();
+            loop {
+                let attempt = || -> std::io::Result<()> {
+                    let remaining = || {
+                        deadline
+                            .checked_duration_since(Instant::now())
+                            .filter(|left| !left.is_zero())
+                            .ok_or(std::io::ErrorKind::TimedOut)
+                    };
+                    let mut stream = TcpStream::connect_timeout(&address, remaining()?)?;
+                    stream.set_write_timeout(Some(remaining()?))?;
+                    write!(stream, "GET /callback?code=abc123&state={STATE} HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n")?;
+                    stream.set_read_timeout(Some(remaining()?))?;
+                    let mut response = [0];
+                    stream.read_exact(&mut response)
+                };
+                match attempt() {
+                    Ok(()) => break,
+                    Err(error) if Instant::now() >= deadline => panic!("callback sender: {error}"),
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
         });
 
         let callback =
-            wait_for_verified_callback(std::slice::from_ref(&listener), STATE).expect("callback");
+            wait_for_verified_callback_until(std::slice::from_ref(&listener), STATE, deadline);
         sender.join().expect("sender");
+        let callback = callback.expect("callback");
 
         assert_eq!(callback.code.as_deref(), Some("abc123"));
         assert_eq!(callback.state.as_deref(), Some(STATE));

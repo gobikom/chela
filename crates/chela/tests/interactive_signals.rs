@@ -1807,6 +1807,7 @@ fn stop_during_manual_compact_interrupts_and_leaves_history_untouched() {
         (Duration::ZERO, text_sse("done")),
     ]);
     let mut session = PlainSession::start("c844stop", &url, false);
+    session.await_process_start(&received);
     for seed in ["hello one", "hello two", "hello three"] {
         session.send_line(seed);
         assert!(
@@ -1935,6 +1936,7 @@ fn compact_idle_emits_one_event_and_the_next_request_carries_the_summary() {
         (Duration::ZERO, text_sse("done")),
     ]);
     let mut session = PlainSession::start("c844c", &url, false);
+    session.await_process_start(&received);
     // Three seed turns: 6 messages, so a manual compaction has a pre-window
     // (the preserved 4) to summarise — the auto path would decline this
     // session as under target, which is exactly the epic AC-2 case.

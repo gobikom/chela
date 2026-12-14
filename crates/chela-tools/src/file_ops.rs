@@ -528,7 +528,7 @@ pub fn grep_search_with_ctx(
 /// reports `truncated`.
 #[cfg(test)]
 pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOutput> {
-    glob_search_with_ctx(pattern, path, &ConfinementContext::workspace_only()?)
+    glob_search_with_ctx(pattern, path, &ConfinementContext::workspace_only()?, None)
 }
 
 /// chela#934: the `glob_search` contract above, against the executor's confinement
@@ -537,8 +537,9 @@ pub fn glob_search_with_ctx(
     pattern: &str,
     path: Option<&str>,
     ctx: &ConfinementContext,
+    background: Option<&crate::subagent::Background>,
 ) -> io::Result<GlobSearchOutput> {
-    glob_search_budgeted(pattern, path, ctx, GLOB_VISIT_BUDGET)
+    glob_search_budgeted(pattern, path, ctx, GLOB_VISIT_BUDGET, background)
 }
 
 /// chela#997: directories entered, entries listed and candidates tested in one
@@ -552,6 +553,7 @@ fn glob_search_budgeted(
     path: Option<&str>,
     ctx: &ConfinementContext,
     budget: usize,
+    background: Option<&crate::subagent::Background>,
 ) -> io::Result<GlobSearchOutput> {
     let started = Instant::now();
     let base_dir = path
@@ -694,12 +696,15 @@ fn glob_search_budgeted(
     // The cut's own count is not a candidate.
     let dropped = skipped - usize::from(cut);
     if dropped > 0 {
-        eprintln!(
+        crate::emit_tool_path_note(background, format!(
             "[glob_search] {dropped} candidate(s) skipped: unreadable, outside the workspace, or not UTF-8"
-        );
+        ));
     }
     if cut {
-        eprintln!("[glob_search] walk stopped at the visit budget; results are partial");
+        crate::emit_tool_path_note(
+            background,
+            "[glob_search] walk stopped at the visit budget; results are partial".into(),
+        );
     }
 
     matches.sort_by_key(|matched| {
@@ -4008,16 +4013,18 @@ mod tests {
             let ctx = ConfinementContext::workspace_only().expect("ctx");
             diamond(root, 14);
             let output =
-                super::glob_search_budgeted("d0/**/*.rs", None, &ctx, 500).expect("budgeted");
+                super::glob_search_budgeted("d0/**/*.rs", None, &ctx, 500, None).expect("budgeted");
             assert_eq!(output.skipped, 1, "the budget is counted once");
             assert!(output.num_files <= 100 && output.num_files > 0);
             link(".", root.join("l1"));
             link(".", root.join("l2"));
             seed(root, "a.rs", "x");
             // `l1/a.rs`, `l2/a.rs` and the diamond's `d14/f.rs`.
-            let output = super::glob_search_budgeted("*/*.rs", None, &ctx, 500).expect("cycle");
+            let output =
+                super::glob_search_budgeted("*/*.rs", None, &ctx, 500, None).expect("cycle");
             assert_eq!((output.num_files, output.skipped), (3, 0));
-            let output = super::glob_search_budgeted("**/a.rs", None, &ctx, 500).expect("cycle");
+            let output =
+                super::glob_search_budgeted("**/a.rs", None, &ctx, 500, None).expect("cycle");
             assert_eq!(output.num_files, 1);
         });
     }
@@ -4036,10 +4043,12 @@ mod tests {
             assert!(output.filenames.iter().all(|name| *name == file));
             // 15 directory visits (1 + 2 + 4 + 8), 22 listed entries (2 + 4 + 8 links and
             // the file 8 times) and 8 candidates.
-            let exact = super::glob_search_budgeted("d0/**/*.rs", None, &ctx, 45).expect("exact");
+            let exact =
+                super::glob_search_budgeted("d0/**/*.rs", None, &ctx, 45, None).expect("exact");
             assert_eq!((exact.num_files, exact.skipped), (8, 0));
             assert!(!exact.truncated);
-            let short = super::glob_search_budgeted("d0/**/*.rs", None, &ctx, 44).expect("short");
+            let short =
+                super::glob_search_budgeted("d0/**/*.rs", None, &ctx, 44, None).expect("short");
             assert_eq!(short.skipped, 1);
         });
     }
@@ -4126,7 +4135,7 @@ mod tests {
             let ctx = ConfinementContext::workspace_only().expect("ctx");
             diamond(root, 10);
             let output =
-                super::glob_search_budgeted("d0/**/*.rs", None, &ctx, 50).expect("budgeted");
+                super::glob_search_budgeted("d0/**/*.rs", None, &ctx, 50, None).expect("budgeted");
             assert!(output.truncated, "{output:?}");
             assert_eq!(output.skipped, 1);
             assert!(output.num_files < 50);
@@ -4148,7 +4157,8 @@ mod tests {
             // 127 directory visits, but 64 listings of the 301 files in `d6`.
             // A bound on runaway work, not a benchmark.
             let started = std::time::Instant::now();
-            let cut = super::glob_search_budgeted("d0/**/nomatch", None, &ctx, 2_000).expect("cut");
+            let cut =
+                super::glob_search_budgeted("d0/**/nomatch", None, &ctx, 2_000, None).expect("cut");
             assert!(
                 started.elapsed() < std::time::Duration::from_secs(10),
                 "budgeted walk took {:?}",

@@ -362,6 +362,8 @@ pub(crate) fn set_force_exit_flush(renderer: Option<Weak<Mutex<TextRenderer>>>) 
     *FORCE_EXIT_FLUSH.lock().unwrap_or_else(|p| p.into_inner()) = renderer;
 }
 
+const FORCE_EXIT_FLUSH_WAIT: Duration = Duration::from_millis(200);
+
 /// S2: flush the installed renderer's queued notes. Bounded and panic-safe; a renderer
 /// already dropped is a no-op.
 fn flush_force_exit_notes() {
@@ -371,7 +373,7 @@ fn flush_force_exit_notes() {
         .as_ref()
         .and_then(Weak::upgrade);
     if let Some(renderer) = renderer {
-        chela_transport::text::flush_notes_shared(&renderer);
+        chela_transport::text::flush_notes_shared_bounded(&renderer, FORCE_EXIT_FLUSH_WAIT);
     }
 }
 

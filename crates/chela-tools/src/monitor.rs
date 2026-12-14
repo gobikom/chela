@@ -873,6 +873,7 @@ impl MonitorSupervisor {
             None,
             &mut launch_notes,
             tmux_socket.as_deref(),
+            None,
         );
         // A refused launcher runs `/bin/false`: say why in the tool result, never start it.
         if let Some(refusal) = crate::sandbox::launcher_refusal(&launch_notes) {

@@ -1235,10 +1235,18 @@ impl SubagentContext {
     }
 
     fn foreground(&self, id: &str, input: AgentInput, approved: bool) -> Result<String, ToolError> {
-        match self.gate(id, &input, approved)? {
-            None => self.run_parsed(id, input, approved, &mut None),
-            Some(id) => Ok(proposal_notice(id)),
-        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match self.gate(id, &input, approved)? {
+                None => self.run_parsed(id, input, approved, &mut None),
+                Some(id) => Ok(proposal_notice(id)),
+            }
+        }))
+        .unwrap_or_else(|_| {
+            self.cost_lost();
+            self.background
+                .log(format!("[agents] subagent {id} worker panicked"));
+            Err(ToolError::child_credit_status_unknown())
+        })
     }
 
     /// Dispatch a foreground or background request.
@@ -4388,6 +4396,131 @@ mod tests {
                 .any(|l| l.contains("[tool_result] truncated")),
             "with no display the line still goes through agents_log: {:?}",
             &after[before..]
+        );
+    }
+
+    fn w3d_assert_tool_path_note(
+        f: &Fixture,
+        tool: &str,
+        input: serde_json::Value,
+        expected: &str,
+    ) {
+        use chela_kernel::ToolExecutor as _;
+        let _guard = S9_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let ctx = f.ctx();
+        let seen = recording(&ctx.background);
+        let confinement = crate::file_ops::ConfinementContext {
+            root: f.dir.canonicalize().unwrap(),
+            trusted_paths: Vec::new(),
+            paid_budget_dir: None,
+        };
+        let before = test_logs().len();
+        let mut ex = crate::ChelaToolExecutor::new()
+            .with_subagents(ctx)
+            .with_confinement(confinement.clone());
+        let _ = ex.execute(tool, &input.to_string());
+        let queued = seen.lock().unwrap().notes.iter().any(|n| n.1 == expected);
+        let leaked = test_logs()[before..].iter().any(|line| line == expected);
+        let before = test_logs().len();
+        let mut ex = crate::ChelaToolExecutor::new()
+            .with_subagents(f.ctx())
+            .with_confinement(confinement);
+        let _ = ex.execute(tool, &input.to_string());
+        let raw = test_logs()[before..].iter().any(|line| line == expected);
+        assert!(queued, "the display must receive {expected:?}");
+        assert!(!leaked, "with a display, the line must not be logged raw");
+        assert!(
+            raw,
+            "without a display, expected unchanged log line {expected:?}"
+        );
+    }
+
+    #[test]
+    fn w3d_read_files_missing_entry_uses_tool_path_note() {
+        let f = Fixture::new("w3d-read-note", "exit 0");
+        let path = f.dir.canonicalize().unwrap().join("w3d-missing");
+        let ctx = crate::file_ops::ConfinementContext {
+            root: path.parent().unwrap().to_path_buf(),
+            trusted_paths: Vec::new(),
+            paid_budget_dir: None,
+        };
+        let path = path.to_str().unwrap();
+        let error =
+            crate::file_ops::read_file_fingerprinted_with_ctx(path, None, None, &ctx).unwrap_err();
+        w3d_assert_tool_path_note(
+            &f,
+            "read_files",
+            json!({"files":[{"path":path}]}),
+            &format!("[read_files] {path}: {error}"),
+        );
+    }
+
+    #[test]
+    fn w3d_glob_visit_budget_uses_tool_path_note() {
+        let f = Fixture::new("w3d-glob-note", "exit 0");
+        let root = f.dir.canonicalize().unwrap();
+        for level in 0..17 {
+            let dir = root.join(format!("d{level}"));
+            std::fs::create_dir(&dir).unwrap();
+            if level < 16 {
+                for name in ["a", "b"] {
+                    std::os::unix::fs::symlink(format!("../d{}", level + 1), dir.join(name))
+                        .unwrap();
+                }
+            }
+        }
+        w3d_assert_tool_path_note(
+            &f,
+            "glob_search",
+            json!({"path":root.join("d0"), "pattern":"**/w3d-nomatch"}),
+            "[glob_search] walk stopped at the visit budget; results are partial",
+        );
+    }
+
+    #[test]
+    fn w3d_bash_sandbox_directory_failure_uses_tool_path_note() {
+        let f = Fixture::new("w3d-bash-note", "exit 0");
+        let root = f.dir.canonicalize().unwrap();
+        let blocked = root.join(".sandbox-home");
+        std::fs::write(&blocked, b"file in place of a directory").unwrap();
+        let error = std::fs::create_dir_all(&blocked).unwrap_err();
+        let expected = format!("chela: could not create {}: {error} — HOME/TMPDIR for the tool child may point at a missing directory", blocked.display());
+        let _guard = crate::test_env_lock();
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&root).unwrap();
+        let outcome = std::panic::catch_unwind(|| {
+            w3d_assert_tool_path_note(&f, "bash", json!({"command":"true"}), &expected);
+        });
+        std::env::set_current_dir(previous).unwrap();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn w3d_foreground_panic_closes_a_capped_budget_as_cost_unknown() {
+        let f = Fixture::new("w3d-foreground-panic", &writes("x"));
+        let mut ctx = f.ctx();
+        ctx.on_note = Some(Arc::new(|_| panic!("fixture audit sink panicked")));
+        let budget = Arc::new(ProactiveBudget::new(Limits {
+            max_usd: Some(1.0),
+            ..Limits::default()
+        }));
+        ctx.budget = Some(Arc::clone(&budget));
+        let ctx = Arc::new(ctx);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.dispatch("w3d-foreground-panic", CALL)
+        }));
+        assert_eq!(
+            budget.cost_closed().as_deref(),
+            Some("cost unknown (a subagent panicked) with a max_usd cap set"),
+            "foreground panic escaped: {}",
+            outcome.is_err()
+        );
+        let err = outcome.expect("foreground catches panics").unwrap_err();
+        assert_eq!(
+            err.credit_stop().unwrap().kind(),
+            "child_credit_status_unknown"
         );
     }
 

@@ -735,6 +735,7 @@ pub(crate) fn execute_tool(
     budgets: &ToolOutputBudgets,
     allow_private_fetch: bool,
     confinement: Option<&ConfinementContext>,
+    background: Option<&subagent::Background>,
 ) -> Result<(RenderedOutput, ContentWitness), String> {
     let max_chars = budgets.for_tool(name);
     // chela#934: every file tool resolves against this one context (bash never sees it).
@@ -748,6 +749,7 @@ pub(crate) fn execute_tool(
                     None,
                     &SandboxGh::default(),
                     &SandboxTmux::default(),
+                    background,
                 )
             })
             .map(not_file_scoped),
@@ -755,7 +757,7 @@ pub(crate) fn execute_tool(
             from_value::<ReadFileInput>(input).and_then(|i| run_read_file(i, max_chars, &ctx()?))
         }
         "read_files" => from_value::<read_files::ReadFilesInput>(input)
-            .and_then(|i| read_files::run_read_files(i, &ctx()?))
+            .and_then(|i| read_files::run_read_files(i, &ctx()?, background))
             .map(|text| {
                 (
                     truncate_output(text, max_chars),
@@ -772,7 +774,7 @@ pub(crate) fn execute_tool(
             .and_then(|i| run_write_file(i, max_chars, &ctx()?))
             .map(not_file_scoped),
         "glob_search" => from_value::<GlobSearchInput>(input)
-            .and_then(|i| run_glob_search(i, max_chars, &ctx()?))
+            .and_then(|i| run_glob_search(i, max_chars, &ctx()?, background))
             .map(not_file_scoped),
         "http_fetch" => from_value::<HttpFetchInput>(input)
             .and_then(|i| run_http_fetch(i, max_chars, allow_private_fetch))
@@ -851,9 +853,10 @@ fn run_bash(
     preset: Option<chela_kernel::config::SandboxPreset>,
     gh: &SandboxGh,
     tmux: &SandboxTmux,
+    background: Option<&subagent::Background>,
 ) -> Result<RenderedOutput, String> {
     render(
-        &bash::execute_bash_with_gh(input, preset, gh, tmux).map_err(io_to_string)?,
+        &bash::execute_bash_with_gh(input, preset, gh, tmux, background).map_err(io_to_string)?,
         max_chars,
     )
 }
@@ -1527,9 +1530,11 @@ fn run_glob_search(
     input: GlobSearchInput,
     max_chars: usize,
     ctx: &ConfinementContext,
+    background: Option<&subagent::Background>,
 ) -> Result<RenderedOutput, String> {
     render(
-        &glob_search_with_ctx(&input.pattern, input.path.as_deref(), ctx).map_err(io_to_string)?,
+        &glob_search_with_ctx(&input.pattern, input.path.as_deref(), ctx, background)
+            .map_err(io_to_string)?,
         max_chars,
     )
 }
@@ -2624,7 +2629,9 @@ impl ToolExecutor for ChelaToolExecutor {
                 .map_err(|error| ToolError::new(error.to_string()))?;
             let ctx =
                 confinement_or_workspace(self.confinement.as_ref()).map_err(ToolError::new)?;
-            let result = read_files::run_read_files(parsed, &ctx).map_err(ToolError::new)?;
+            let background = self.subagents.as_ref().map(|c| c.background.as_ref());
+            let result =
+                read_files::run_read_files(parsed, &ctx, background).map_err(ToolError::new)?;
             let result = self.redact_if_needed(result);
             let max_chars = self.budgets.for_tool(tool_name);
             let rendered = truncate_output(result, max_chars);
@@ -2650,6 +2657,7 @@ impl ToolExecutor for ChelaToolExecutor {
             return Ok(stub);
         }
 
+        let background = self.subagents.as_ref().map(|c| c.background.as_ref());
         let outcome = if tool_name == "bash" && self.sandbox_preset.is_some() {
             from_value::<BashCommandInput>(&value)
                 .and_then(|i| {
@@ -2659,6 +2667,7 @@ impl ToolExecutor for ChelaToolExecutor {
                         self.sandbox_preset,
                         &self.sandbox_gh,
                         &self.sandbox_tmux,
+                        background,
                     )
                 })
                 .map(not_file_scoped)
@@ -2671,6 +2680,7 @@ impl ToolExecutor for ChelaToolExecutor {
                 &self.budgets.tightened(self.context_pct),
                 self.allow_private_fetch,
                 self.confinement.as_ref(),
+                background,
             )
         };
 
@@ -2779,6 +2789,7 @@ impl ToolExecutor for ChelaToolExecutor {
             self.sandbox_preset,
             &self.sandbox_gh,
             &self.sandbox_tmux,
+            self.subagents.as_ref().map(|c| c.background.as_ref()),
         );
         // As the model's `bash`: anything may have moved, whatever the outcome,
         // so no cached result may be served as current after this (review r1).
@@ -7596,6 +7607,7 @@ mod tests {
                 &ToolOutputBudgets::default(),
                 false,
                 None,
+                None,
             )
             .expect_err("dropped tools must not be dispatchable");
             assert!(error.contains("unsupported tool"), "{dropped}: {error}");
@@ -7609,6 +7621,7 @@ mod tests {
             &json!({ "summary": "fixed the parser" }),
             &ToolOutputBudgets::default(),
             false,
+            None,
             None,
         )
         .expect("done should succeed");
@@ -7625,6 +7638,7 @@ mod tests {
             &ToolOutputBudgets::default(),
             false,
             None,
+            None,
         )
         .expect_err("missing path must be rejected");
         assert!(error.contains("path"), "{error}");
@@ -7637,6 +7651,7 @@ mod tests {
             &json!({ "path": "/tmp/x", "bogus": true }),
             &ToolOutputBudgets::default(),
             false,
+            None,
             None,
         )
         .expect_err("unknown field must be rejected");
@@ -7651,6 +7666,7 @@ mod tests {
             &ToolOutputBudgets::default(),
             false,
             None,
+            None,
         )
         .expect_err("unknown field must be rejected");
         assert!(error.contains("unknown field"), "{error}");
@@ -7663,6 +7679,7 @@ mod tests {
             &json!({ "pattern": "x", "bogus": 1 }),
             &ToolOutputBudgets::default(),
             false,
+            None,
             None,
         )
         .expect_err("unknown field must be rejected");

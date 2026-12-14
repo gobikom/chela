@@ -292,6 +292,8 @@ pub struct TextRenderer {
     /// Test fake terminal: stdout and stderr bytes, in write order (`None` = the real ones).
     #[cfg(test)]
     tty: Option<Arc<Mutex<Vec<u8>>>>,
+    #[cfg(test)]
+    block_writes: Option<Duration>,
     // chela#517 B7: double-prompt guard. `render_prompt_block` does raw
     // cursor positioning; a second render without an intervening turn would
     // corrupt the cursor position.
@@ -444,6 +446,17 @@ pub fn flush_notes_shared(renderer: &Mutex<TextRenderer>) {
     with_shared(renderer, TextRenderer::drain_agent_notes);
 }
 
+/// Best-effort forced-exit flush: bound the caller's wait even if the terminal stalls.
+pub fn flush_notes_shared_bounded(renderer: &Arc<Mutex<TextRenderer>>, wait: Duration) -> bool {
+    let renderer = Arc::clone(renderer);
+    let (done, finished) = std::sync::mpsc::channel();
+    let spawned = thread::Builder::new().spawn(move || {
+        flush_notes_shared(&renderer);
+        let _ = done.send(());
+    });
+    spawned.is_ok() && finished.recv_timeout(wait).is_ok()
+}
+
 /// Run `f` on the shared renderer within ~100 ms; `false` if it was busy or `f` panicked.
 fn with_shared(renderer: &Mutex<TextRenderer>, f: impl FnOnce(&mut TextRenderer)) -> bool {
     use std::sync::TryLockError;
@@ -467,11 +480,14 @@ fn with_shared(renderer: &Mutex<TextRenderer>, f: impl FnOnce(&mut TextRenderer)
 
 /// Test fake terminal: stdout and stderr land in one byte log, in write order.
 #[cfg(test)]
-struct TtyTap(Arc<Mutex<Vec<u8>>>);
+struct TtyTap(Arc<Mutex<Vec<u8>>>, Option<Duration>);
 
 #[cfg(test)]
 impl Write for TtyTap {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(delay) = self.1 {
+            thread::sleep(delay);
+        }
         self.0.lock().expect("tty").extend_from_slice(buf);
         Ok(buf.len())
     }
@@ -540,6 +556,8 @@ impl TextRenderer {
             status_clock: None,
             #[cfg(test)]
             tty: None,
+            #[cfg(test)]
+            block_writes: None,
             prompt_rendered: false,
             turn_running: false,
             prompt_left: Arc::new(AtomicBool::new(false)),
@@ -618,6 +636,8 @@ impl TextRenderer {
             status_clock: None,
             #[cfg(test)]
             tty: None,
+            #[cfg(test)]
+            block_writes: None,
             prompt_rendered: false,
             turn_running: false,
             prompt_left: Arc::new(AtomicBool::new(false)),
@@ -1974,7 +1994,7 @@ impl TextRenderer {
     fn term(&self, stderr: bool) -> Box<dyn Write> {
         #[cfg(test)]
         if let Some(tty) = &self.tty {
-            return Box::new(TtyTap(Arc::clone(tty)));
+            return Box::new(TtyTap(Arc::clone(tty), self.block_writes));
         }
         if stderr {
             Box::new(io::stderr())
@@ -9255,6 +9275,56 @@ mod bux4_tests {
             r.set_agent_handle(Arc::new(move || views.clone()));
         }
         (r, tty)
+    }
+
+    #[test]
+    fn w3d_blocked_terminal_flush_returns_before_the_write() {
+        let (mut r, _) = tty_renderer(None);
+        r.block_writes = Some(Duration::from_secs(3));
+        r.agent_note_inbox()
+            .lock()
+            .unwrap()
+            .push("blocked note".into());
+        let renderer = Arc::new(Mutex::new(r));
+        let (done, result) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let started = Instant::now();
+            let completed = flush_notes_shared_bounded(&renderer, Duration::from_millis(100));
+            let _ = done.send((completed, started.elapsed()));
+        });
+        let (completed, elapsed) = result
+            .recv_timeout(Duration::from_secs(2))
+            .expect("flush stalled on the terminal write");
+        assert!(!completed);
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "flush took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn w3d_normal_terminal_flush_reports_completion_and_writes_once() {
+        let (r, tty) = tty_renderer(None);
+        r.agent_note_inbox()
+            .lock()
+            .unwrap()
+            .push("normal bounded note".into());
+        let renderer = Arc::new(Mutex::new(r));
+        assert!(flush_notes_shared_bounded(
+            &renderer,
+            Duration::from_millis(200)
+        ));
+        assert!(flush_notes_shared_bounded(
+            &renderer,
+            Duration::from_millis(200)
+        ));
+        let bytes = tty.lock().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&bytes)
+                .matches("normal bounded note")
+                .count(),
+            1
+        );
     }
 
     /// S2 (chela#1360): a forced/idle exit flushes the queued agent notes through the

@@ -139,12 +139,12 @@ fn env_keys_to_scrub() -> Vec<std::ffi::OsString> {
 /// This is a scrub-list, not an allowlist: `PATH` and friends still pass through because
 /// `sh -lc` needs them. A full allowlist belongs with the v1 policy engine.
 macro_rules! harden_env {
-    ($command:expr, $cwd:expr) => {{
+    ($command:expr, $cwd:expr, $background:expr) => {{
         let real_home = std::env::var("HOME").unwrap_or_default();
         for key in env_keys_to_scrub() {
             $command.env_remove(key);
         }
-        prepare_sandbox_dirs($cwd);
+        prepare_sandbox_dirs($cwd, $background);
         $command.env("HOME", $cwd.join(".sandbox-home"));
         $command.env("TMPDIR", $cwd.join(".sandbox-tmp"));
         // chela#564: gh CLI needs its config dir for auth after HOME redirect.
@@ -767,7 +767,13 @@ fn gh_token(path: &std::path::Path, cwd: &std::path::Path) -> io::Result<String>
 }
 
 pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
-    execute_bash_with_gh(input, None, &SandboxGh::default(), &SandboxTmux::default())
+    execute_bash_with_gh(
+        input,
+        None,
+        &SandboxGh::default(),
+        &SandboxTmux::default(),
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -780,6 +786,7 @@ pub(crate) fn execute_bash_with_preset(
         preset,
         &SandboxGh::default(),
         &SandboxTmux::default(),
+        None,
     )
 }
 
@@ -788,6 +795,7 @@ pub(crate) fn execute_bash_with_gh(
     preset: Option<chela_kernel::config::SandboxPreset>,
     gh: &SandboxGh,
     tmux: &SandboxTmux,
+    background: Option<&crate::subagent::Background>,
 ) -> io::Result<BashCommandOutput> {
     let cwd = env::current_dir()?;
     let config = SandboxConfig::from_preset(preset);
@@ -861,7 +869,13 @@ pub(crate) fn execute_bash_with_gh(
         }
     }
     let runtime = Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(execute_bash_async(input, sandbox_status, cwd, tmux_socket))
+    runtime.block_on(execute_bash_async(
+        input,
+        sandbox_status,
+        cwd,
+        tmux_socket,
+        background,
+    ))
 }
 
 /// The wall-clock bound actually applied to a request.
@@ -1517,6 +1531,7 @@ async fn execute_bash_async(
     sandbox_status: SandboxStatus,
     cwd: std::path::PathBuf,
     tmux_socket: Option<String>,
+    background: Option<&crate::subagent::Background>,
 ) -> io::Result<BashCommandOutput> {
     // Secret env vars (`extra_env`) are injected AFTER harden_env scrubbed the dangerous
     // ones, inside `prepare_tokio_command`, so launcher isolation sees the final environment.
@@ -1529,6 +1544,7 @@ async fn execute_bash_async(
         input.extra_env.as_ref(),
         &mut launch_notes,
         tmux_socket.as_deref(),
+        background,
     );
     // chela#910 finding 8: a refused launcher is a typed ERROR, not a command result. The
     // old stand-in ran `/bin/false` and returned `Ok` with exit 1 plus a note, which read
@@ -1821,6 +1837,7 @@ pub(crate) fn sandbox_status_for_test(
 /// `extra_env` (operator secrets) is applied here, after `harden_env!`, so the launcher
 /// isolation sees the final environment. `notes` collects what the caller must show the
 /// user: a refused launcher, an ignored launcher-reserved variable (chela#902).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_command(
     command: &str,
     cwd: &std::path::Path,
@@ -1829,9 +1846,10 @@ pub(crate) fn prepare_command(
     extra_env: Option<&HashMap<String, String>>,
     notes: &mut Vec<String>,
     tmux_socket: Option<&str>,
+    background: Option<&crate::subagent::Background>,
 ) -> Command {
     if create_dirs {
-        prepare_sandbox_dirs(cwd);
+        prepare_sandbox_dirs(cwd, background);
     }
 
     if let Some(launcher) = build_os_sandbox_command(command, cwd, sandbox_status, tmux_socket) {
@@ -1850,7 +1868,7 @@ pub(crate) fn prepare_command(
                 .filter(|(key, _)| key != "PATH")
                 .map(|(key, value)| (key, value)),
         );
-        harden_env!(prepared, cwd);
+        harden_env!(prepared, cwd, background);
         if let Some(extra) = extra_env {
             prepared.envs(extra);
         }
@@ -1879,7 +1897,7 @@ pub(crate) fn prepare_command(
 
     let mut prepared = Command::new(crate::sandbox::user_shell());
     prepared.arg("-lc").arg(command).current_dir(cwd);
-    harden_env!(prepared, cwd);
+    harden_env!(prepared, cwd, background);
     if let Some(extra) = extra_env {
         prepared.envs(extra);
     }
@@ -1891,6 +1909,7 @@ pub(crate) fn prepare_command(
     prepared
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_tokio_command(
     command: &str,
     cwd: &std::path::Path,
@@ -1899,9 +1918,10 @@ pub(crate) fn prepare_tokio_command(
     extra_env: Option<&HashMap<String, String>>,
     notes: &mut Vec<String>,
     tmux_socket: Option<&str>,
+    background: Option<&crate::subagent::Background>,
 ) -> TokioCommand {
     if create_dirs {
-        prepare_sandbox_dirs(cwd);
+        prepare_sandbox_dirs(cwd, background);
     }
 
     // One construction path for the launcher: the std command, converted (pre_exec carries).
@@ -1913,6 +1933,7 @@ pub(crate) fn prepare_tokio_command(
         extra_env,
         notes,
         tmux_socket,
+        background,
     ))
 }
 
@@ -1922,16 +1943,19 @@ pub(crate) fn prepare_tokio_command(
 /// two of these unconditionally, so a silent creation failure hands the child an environment
 /// naming directories that do not exist — and every downstream tool then fails with a
 /// "no such file or directory" that traces back to nothing.
-fn prepare_sandbox_dirs(cwd: &std::path::Path) {
+fn prepare_sandbox_dirs(cwd: &std::path::Path, background: Option<&crate::subagent::Background>) {
     // Mount point for the confined root is included: empty on the host, the child's tmpfs
     // is mounted over it inside the namespace and dies with it.
     for dir in [".sandbox-home", ".sandbox-tmp", ".sandbox-root"] {
         let path = cwd.join(dir);
         if let Err(error) = std::fs::create_dir_all(&path) {
-            eprintln!(
-                "chela: could not create {}: {error} — HOME/TMPDIR for the tool child may \
+            crate::emit_tool_path_note(
+                background,
+                format!(
+                    "chela: could not create {}: {error} — HOME/TMPDIR for the tool child may \
                  point at a missing directory",
-                path.display()
+                    path.display()
+                ),
             );
         }
     }
@@ -2039,7 +2063,7 @@ mod tests {
         super::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(super::execute_bash_async(input, status, cwd, None))
+            .block_on(super::execute_bash_async(input, status, cwd, None, None))
     }
 
     #[test]
