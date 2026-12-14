@@ -1236,7 +1236,7 @@ pub fn event_log_path(
 /// malformed `CHELA_SESSION_NAME`. The whitelist alone already rejects `.`/`..`/`/`/`\`
 /// (none of those bytes are in the allowed set), so there is no separate case to special
 /// case for them.
-fn sanitize_session_name(session: &str) -> &str {
+pub fn sanitize_session_name(session: &str) -> &str {
     let is_safe = !session.is_empty()
         && session
             .bytes()

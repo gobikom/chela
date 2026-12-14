@@ -1289,7 +1289,8 @@ mod tests {
             list.is_err_and(|e| e == TMUX_REFUSED),
             "list refuses explicitly"
         );
-        let status = crate::run_agent_status(&serde_json::json!({"target": "peer"}), 4096, None);
+        let status =
+            crate::run_agent_status(&serde_json::json!({"target": "peer"}), 4096, None, None);
         assert!(
             status.is_err_and(|e| e == TMUX_REFUSED),
             "status refuses explicitly, not resolved:false"

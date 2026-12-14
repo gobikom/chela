@@ -793,8 +793,9 @@ chela-kernel = 14218
 # W2-B chela#1338 rows also apply on this merged tree; recomputed exactly there via scripts/loc-gate.sh, 20040. No cap lowered.
 # B59b, W2-B and B73 all merged; recomputed exactly on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # B59b, W2-A, W2-B, W2-R and B73 all apply on this merged tree; recomputed exactly there via scripts/loc-gate.sh, 20282. No cap lowered.
+# 20282 -> 20368 (W2-C1 chela#1360, loc_bump): exact +86, this PR's change to the row, unchanged from the reviewed head. Measured 20282 at origin/main 43b8e63c, 20368 at this head via scripts/loc-gate.sh. No cap lowered.
 # 20282 -> 20291 (W2-C3 chela#1059, loc_bump): exact +9, this PR's change to the row, unchanged from the reviewed head. Measured 20282 at origin/main 43b8e63c, 20291 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 20291
+chela-tools = 20377
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1337,10 +1338,11 @@ chela-policy = 2780
 # 8402 to 8408 (W2-B chela#1338, loc_bump): exact +6, the budget_unsaved stream-json event. Measured 8402 at origin/main ec9f4a60, 8408 at this head via scripts/loc-gate.sh. No cap lowered.
 # 8408 to 8410 (W2-B fix round 1 chela#1386, loc_bump): exact +2, budget_unsaved carries pending. Measured 8408 at branch head f6149e3b, 8410 at this head via scripts/loc-gate.sh. No cap lowered.
 # W2-B, W2-R and B73 all apply on the merged tree; recomputed exactly there via scripts/loc-gate.sh. No cap lowered.
+# 8826 -> 8836 (W2-C1 chela#1360, loc_bump): exact +10, this PR's change to the row, unchanged from the reviewed head. Measured 8826 at origin/main 43b8e63c, 8836 at this head via scripts/loc-gate.sh. No cap lowered.
 # chela#1322 and chela#1392: process_start summary wire types; measured 8826 before, 8845 after.
 # chela#1322 review round 1: optional deduplicated flag (8845 -> 8847).
 # chela#1316 loc_bump: optional process-start provider label; 8847 to 8850.
-chela-transport = 8850
+chela-transport = 8860
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -1888,6 +1890,7 @@ chela-tui = 4500
 # W2-B merged with main (B73 chela#1378): both bumps apply, 18322 measured exactly on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # W2-R and B73 and B72 all apply on the merged tree; recomputed exactly there via scripts/loc-gate.sh. No cap lowered.
 # B59b, W2-R, W2-B and B73 all merged; recomputed exactly on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# 18468 -> 18510 (W2-C1 chela#1360, loc_bump): exact +42, flush queued notes on every REPL loop break and before a forced exit, and the delivery watchdog holds a Weak so Drop can run (S2). Measured 18468 at origin/main d8bf466, 18510 at this head via scripts/loc-gate.sh. No cap lowered.
 # 18468 -> 18478 (W2-C3 chela#1059 item 9b, loc_bump): exact +10, the wake_gate extraction
 # from the REPL loop. Measured 18468 at origin/main d8bf466, 18478 at this head via
 # scripts/loc-gate.sh. No cap lowered.
@@ -1898,7 +1901,7 @@ chela-tui = 4500
 # chela#1333: connector management and probe CLI (18530 -> 18729).
 # W3-G2 merged with origin/main b32c0185: both bumps apply, 18555 plus 199 is 18754, measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # W3-G1 merged with origin/main 710faada: both bumps apply, 18754 plus 314 is 19068, measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
-chela = 19078
+chela = 19120
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2263,6 +2266,7 @@ chela = 19078
 # 84005 -> 84170 (B54 chela#1192 #1309 #1296 #1120, loc_bump): exact +165, the sum of the bumped rows (chela-kernel +19, chela-providers +80, chela-tools +3, chela-transport +7, chela +56). Measured 84005 at origin/main 4ba68403 (after B53 and release 1.53.0), 84170 at this head via scripts/loc-gate.sh. No cap lowered.
 # 91123 -> 91529 (chela#1388 P1-a1a, loc_bump): the chela-context raise above, +406. Measured 91123 at origin/main d8bf466 and 91529 at this head via scripts/loc-gate.sh. No cap lowered.
 # 91907 to 92031 (chela#1388 P3-a2a, loc_bump): exact +124, chela-context +112, chela-providers +12. Measured 91907 at origin/main 5ddedc0, 92031 at this head via scripts/loc-gate.sh. No cap lowered.
+# 92230 -> 92368 (W2-C1 chela#1360 merging origin/main 43b8e63c, loc_bump): exact +138, the sum of this PR's bumped rows. Measured 92230 at origin/main 43b8e63c, 92368 at this head via scripts/loc-gate.sh. No cap lowered.
 # 92230 -> 92249 (W2-C3 chela#1059 merging origin/main 43b8e63c, loc_bump): exact +19, the sum of this PR's bumped rows. Measured 92230 at origin/main 43b8e63c, 92249 at this head via scripts/loc-gate.sh. No cap lowered.
 # 92230 -> 92278 (W2-C2 chela#1074 merging origin/main 43b8e63c, loc_bump): exact +48, the sum of the bumped rows (chela +25, chela-kernel +17, chela-context +6). Measured 92230 at origin/main 43b8e63c, 92278 at this head via scripts/loc-gate.sh. No cap lowered.
 # 92230 to 92640 (P3-a1a chela#1388, loc_bump): exact +410, all chela-kernel (see its row). Measured 92230 at origin/main 43b8e63 and 92640 at this head via scripts/loc-gate.sh. No cap lowered.
@@ -2270,8 +2274,10 @@ chela = 19078
 # chela#1322 A2: measured 92957 before, 92965 after; exact +8 in chela-kernel.
 # chela#1322 review round 1: exact +77 across chela-kernel, chela-transport, and chela.
 [total]
+# chela#1408 main 68a0d539 merged with origin/main 68a0d539: total 93809 to 93947, this PR adds 138 over its base 92640. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 93947
+# W2-C1 chela#1360 merged with origin/main daf2ddbb: total 92640 to 92778, this PR adds 138 over its base 92230. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # chela#1427 main 8f67c4de merged with origin/main 8f67c4de: total 93790 to 93809, this PR adds 19 over its base 93382. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 93809
 # chela#1428 main 710faada merged with origin/main 710faada: total 93382 to 93401, this PR adds 19 over its base 93090. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # chela#1395 main b32c0185 merged with origin/main b32c0185: total 93090 to 93109, this PR adds 19 over its base 92640. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # W2-C3 chela#1059 merged with origin/main daf2ddbb: total 92640 to 92659, this PR adds 19 over its base 92230. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

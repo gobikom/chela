@@ -417,9 +417,9 @@ pub fn note_shared(
 /// R2 I2: deliver the queued subagent notes (`inbox`, the renderer's
 /// [`TextRenderer::agent_note_inbox`]). With a renderer they are written above its pinned
 /// block within the same bounded wait; when it is busy they stay queued for its next
-/// drain (refresh, write, turn start or end), never raw stderr, which would land under
-/// the block and leave a ghost row at the next re-pin. Raw only with no renderer, when
-/// nothing can be pinned.
+/// drain (refresh, write, turn start or end, or the exit flush [`flush_notes_shared`]),
+/// never raw stderr, which would land under the block and leave a ghost row at the next
+/// re-pin. Raw only with no renderer, when nothing can be pinned.
 pub fn deliver_notes(renderer: Option<&Mutex<TextRenderer>>, inbox: &Mutex<Vec<String>>) {
     match renderer {
         Some(renderer) => {
@@ -433,6 +433,15 @@ pub fn deliver_notes(renderer: Option<&Mutex<TextRenderer>>, inbox: &Mutex<Vec<S
             }
         }
     }
+}
+
+/// S2 (chela#1360): flush the queued agent notes on an exit path that cannot rely on
+/// `Drop for TextRenderer` — the delivery watchdog used to pin the renderer forever, so
+/// notes queued by `/exit`, an `Internal` break or a forced `_exit` were lost. Same
+/// bounded try-lock as [`deliver_notes`]: on a busy renderer the notes stay queued and
+/// the caller exits anyway; a forced exit never blocks on the lock.
+pub fn flush_notes_shared(renderer: &Mutex<TextRenderer>) {
+    with_shared(renderer, TextRenderer::drain_agent_notes);
 }
 
 /// Run `f` on the shared renderer within ~100 ms; `false` if it was busy or `f` panicked.
@@ -3507,7 +3516,9 @@ impl Default for TextRenderer {
 impl Drop for TextRenderer {
     fn drop(&mut self) {
         self.stop_spinner();
-        // R2 I2: notes still queued are not lost with the renderer.
+        // R2 I2: notes still queued are written if Drop runs. It does NOT run on a
+        // forced `_exit` (or while a strong handle is pinned), so the exit paths flush
+        // explicitly with `flush_notes_shared` (S2, chela#1360).
         let mut err = self.term(true);
         for note in self.take_agent_notes() {
             let _ = writeln!(err, "{note}");
@@ -9244,6 +9255,52 @@ mod bux4_tests {
             r.set_agent_handle(Arc::new(move || views.clone()));
         }
         (r, tty)
+    }
+
+    /// S2 (chela#1360): a forced/idle exit flushes the queued agent notes through the
+    /// shared renderer, once, in order.
+    #[test]
+    fn flush_writes_queued_notes_once() {
+        let (r, tty) = tty_renderer(None);
+        let inbox = r.agent_note_inbox();
+        inbox.lock().unwrap().push("first flush note".into());
+        inbox.lock().unwrap().push("second flush note".into());
+        let renderer = Mutex::new(r);
+        flush_notes_shared(&renderer);
+        flush_notes_shared(&renderer); // idempotent: nothing left to write
+        let bytes = tty.lock().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.matches("first flush note").count(), 1, "{text}");
+        assert_eq!(text.matches("second flush note").count(), 1, "{text}");
+        assert!(
+            text.find("first flush note") < text.find("second flush note"),
+            "in queue order: {text}"
+        );
+        assert!(inbox.lock().unwrap().is_empty(), "drained");
+    }
+
+    /// S2 (chela#1360): the forced-exit flush is bounded — a renderer lock held by another
+    /// thread makes it give up (notes stay queued), never block `_exit`.
+    #[test]
+    fn flush_with_a_held_lock_returns_within_bound() {
+        let (r, _tty) = tty_renderer(None);
+        let inbox = r.agent_note_inbox();
+        inbox.lock().unwrap().push("held lock note".into());
+        let renderer = Mutex::new(r);
+        let guard = renderer.lock().unwrap();
+        let start = Instant::now();
+        flush_notes_shared(&renderer);
+        assert!(
+            start.elapsed() < Duration::from_millis(150),
+            "bounded try-lock, took {:?}",
+            start.elapsed()
+        );
+        drop(guard);
+        assert_eq!(
+            inbox.lock().unwrap().as_slice(),
+            ["held lock note".to_string()],
+            "the note stays queued when the lock is held"
+        );
     }
 
     #[test]

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chela_kernel::interrupt::CancellationToken;
 #[cfg(unix)]
@@ -330,15 +330,25 @@ impl Background {
         live
     }
 
-    /// `true` when the hook took the event (installed, not failed, did not panic).
-    /// R2 I2: on the first panic one warning is queued (the safe path) and the rows stop.
+    /// `true` when the hook took the event (installed and did not panic). R2 I2: on
+    /// the first panic one warning is queued (the safe path) and the rows stop.
+    /// S1 (chela#1360): a `Note` still reaches the hook after a failure — its arm only
+    /// drains the queue (panic-safe), and leaving it queued until an unrelated drain can
+    /// drop it on Ctrl-C or exit — and the failure note itself is delivered at once.
     fn emit(&self, event: ChildEvent) -> bool {
-        let Some((hook, notes)) = self.on_display.get().filter(|_| !self.display_failed()) else {
+        let Some((hook, notes)) = self.on_display.get() else {
             return false;
         };
+        // Only a Note survives a failed display: a row update would re-pin a broken block.
+        if self.display_failed() && !matches!(event, ChildEvent::Note) {
+            return false;
+        }
         let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(event)));
         if call.is_err() && !self.display_failed.swap(true, Ordering::SeqCst) {
             push_note(notes, DISPLAY_FAILED_NOTE.to_string());
+            // Deliver it now. The Note arm only drains the queue, so this cannot recurse
+            // into the panic path: a panic here leaves the note queued.
+            let _ = self.emit(ChildEvent::Note);
         }
         call.is_ok()
     }
@@ -346,7 +356,7 @@ impl Background {
     /// R1/R2 I2: a stderr diagnostic while agent rows may be pinned. With a display it is
     /// queued for the renderer (written above the rows, even after the hook failed); raw
     /// stderr only with no display, where nothing is pinned (as on main).
-    fn log(&self, line: String) {
+    pub(crate) fn log(&self, line: String) {
         match self.on_display.get() {
             Some((_, notes)) => {
                 push_note(notes, line);
@@ -890,16 +900,29 @@ fn effective_caller_cap(
 /// Incremental reader of the child's events log: `Some((tool calls so far, last tool name))`
 /// when a NEW progress event appeared. Only tool_call, tool_result, turn_end and message
 /// count; heartbeats are liveness, not work. chela#759: every line is read (no short-circuit).
-#[derive(Default)]
 struct Progress {
     path: Option<PathBuf>,
     offset: u64,
     partial: Vec<u8>,
     tools: usize,
     last_tool: Option<String>,
+    child_agent_id: String,
+    spawned_at: SystemTime,
 }
 
 impl Progress {
+    fn new(child_agent_id: &str, spawned_at: SystemTime) -> Self {
+        Self {
+            path: None,
+            offset: 0,
+            partial: Vec::new(),
+            tools: 0,
+            last_tool: None,
+            child_agent_id: child_agent_id.to_string(),
+            spawned_at,
+        }
+    }
+
     fn advance(&mut self, logs: &Path, pid: u32) -> Option<(usize, Option<String>)> {
         #[derive(Deserialize)]
         struct Ev {
@@ -908,7 +931,8 @@ impl Progress {
             name: Option<String>,
         }
         if self.path.is_none() {
-            self.path = find_log_in(logs, pid).map(PathBuf::from);
+            self.path =
+                find_child_log(logs, &self.child_agent_id, pid, self.spawned_at).map(PathBuf::from);
         }
         let mut file = self
             .path
@@ -1568,6 +1592,7 @@ impl SubagentContext {
         self.background
             .child_start(call_id, &def.name, input.run_in_background);
         let started = Instant::now();
+        let spawned_at = SystemTime::now();
         // R4 S1: a panic from here on still unpins the row (a no-op after `end`).
         let _live = LiveRow(&self.background, call_id, started);
         // One closing note for every path, spawn failure included: a start with no end
@@ -1639,10 +1664,10 @@ impl SubagentContext {
                 ));
             },
         );
-        let outcome = self.wait(call_id, &mut child, cap, group);
+        let outcome = self.wait(call_id, &mut child, cap, group, &child_agent_id, spawned_at);
         // After the wait: the child creates its log during startup, so a lookup right
         // after spawn would usually find nothing.
-        let child_log = find_log_in(&self.logs(), pid);
+        let child_log = find_child_log(&self.logs(), &child_agent_id, pid, spawned_at);
         let result_read = std::fs::read_to_string(&result_path);
         let result: Option<ChildResult> = match &result_read {
             Ok(text) => match serde_json::from_str(text) {
@@ -1886,11 +1911,14 @@ impl SubagentContext {
         child: &mut Child,
         cap: Option<Duration>,
         group: TrackedGroup,
+        child_agent_id: &str,
+        spawned_at: SystemTime,
     ) -> Wait {
         let pid = child.id();
         let pgid = pid as i32;
         let (logs, began) = (self.logs(), Instant::now());
-        let (mut progress, mut last_progress, mut tick) = (Progress::default(), began, 0u32);
+        let (mut progress, mut last_progress, mut tick) =
+            (Progress::new(child_agent_id, spawned_at), began, 0u32);
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -2490,16 +2518,38 @@ fn exit_detail(tail: &str, fatal: Result<Option<String>, String>) -> String {
     }
 }
 
-/// The child's events file, named `events-<agent>-<session>-<ts>-<pid>.jsonl`.
-fn find_log_in(logs: &Path, pid: u32) -> Option<String> {
+/// The child's OWN events file, `events-<agent>-<session>-<ts>-<pid>.jsonl`, where the
+/// child sets `CHELA_AGENT_ID` and `CHELA_SESSION_NAME` to the same id (chela-kernel
+/// config.rs). Binding by the id prefix, not just the pid suffix, keeps a recycled pid
+/// from picking up an older session's file; the mtime floor rejects a stale name a
+/// concurrent run left behind.
+fn find_child_log(
+    logs: &Path,
+    child_agent_id: &str,
+    pid: u32,
+    spawned_at: SystemTime,
+) -> Option<String> {
+    let id = chela_kernel::config::sanitize_session_name(child_agent_id);
+    let prefix = format!("events-{id}-{id}-");
     let suffix = format!("-{pid}.jsonl");
+    let floor = spawned_at.checked_sub(Duration::from_secs(2));
     std::fs::read_dir(logs)
         .ok()?
         .filter_map(Result::ok)
         .map(|e| e.path())
         .find(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy().ends_with(&suffix))
+            let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                return false;
+            };
+            if !name.starts_with(&prefix) || !name.ends_with(&suffix) {
+                return false;
+            }
+            let Some(floor) = floor else {
+                return true;
+            };
+            p.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|m| m >= floor)
         })
         .map(|p| p.display().to_string())
 }
@@ -2680,15 +2730,52 @@ mod tests {
         let f = Fixture::new("logs", "exit 0");
         let logs = f.dir.join("logs");
         std::fs::create_dir_all(&logs).expect("logs");
-        std::fs::write(logs.join("events-a-b-20261030T000000-4242.jsonl"), "").expect("w");
-        std::fs::write(logs.join("events-a-b-20261030T000000-14242.jsonl"), "").expect("w");
-        let found = find_log_in(&logs, 4242).expect("found");
+        std::fs::write(logs.join("events-a-a-20261030T000000-4242.jsonl"), "").expect("w");
+        std::fs::write(logs.join("events-a-a-20261030T000000-14242.jsonl"), "").expect("w");
+        let started = std::time::SystemTime::now();
+        let found = find_child_log(&logs, "a", 4242, started).expect("found");
         assert!(
             found.ends_with("-4242.jsonl") && !found.contains("14242"),
             "{found}"
         );
-        assert!(find_log_in(&logs, 99).is_none());
-        assert!(find_log_in(&f.dir.join("nope"), 4242).is_none());
+        assert!(find_child_log(&logs, "a", 99, started).is_none());
+        assert!(find_child_log(&f.dir.join("nope"), "a", 4242, started).is_none());
+    }
+
+    #[test]
+    fn child_log_binds_to_its_own_id() {
+        let dir = std::env::temp_dir().join(format!("chela-1360-pid-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("events-x-x-20260101T000000-4242.jsonl"), "").expect("w");
+        std::fs::write(dir.join("events-a-a-20260101T000000-4242.jsonl"), "").expect("w");
+        let started = std::time::SystemTime::now();
+        let found = find_child_log(&dir, "a", 4242, started).expect("own id");
+        assert!(found.contains("events-a-a-"), "{found}");
+        assert!(!found.contains("events-x-x-"), "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn child_log_ignores_files_older_than_spawn() {
+        let dir = std::env::temp_dir().join(format!("chela-1360-pid-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("events-a-a-20260101T000000-4242.jsonl");
+        std::fs::write(&path, "").expect("w");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(old)
+            .expect("mtime");
+        let started = std::time::SystemTime::now();
+        assert!(
+            find_child_log(&dir, "a", 4242, started).is_none(),
+            "a file from before the spawn is not bound"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3796,11 +3883,13 @@ mod tests {
         assert_eq!(exit_detail("tail", Ok(None)), "tail");
     }
 
-    /// A fake child that writes its events log (`events-fake-s-0-<pid>.jsonl`) the way the real
-    /// one does: `$$` is the pid the runner sees, because the script is not exec'd.
+    /// A fake child that writes its events log the way the real one does: from the
+    /// `CHELA_AGENT_ID` / `CHELA_SESSION_NAME` the runner passes (both the child id), so the
+    /// `find_child_log` id binding sees the production name. `$$` is the pid the runner
+    /// sees, because the script is not exec'd.
     fn logging(body: &str) -> String {
         format!(
-            "mkdir -p \"{d}/logs\"; L=\"{d}/logs/events-fake-s-0-$$.jsonl\"\n{body}",
+            "mkdir -p \"{d}/logs\"; L=\"{d}/logs/events-$CHELA_AGENT_ID-$CHELA_SESSION_NAME-0-$$.jsonl\"\n{body}",
             d = "$(dirname \"$0\")"
         )
     }
@@ -4242,6 +4331,64 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// S9 (chela#1360): `TEST_LOG` is process-global, so the two tool-path tests that
+    /// assert its contents must not run against each other.
+    static S9_LOCK: Mutex<()> = Mutex::new(());
+
+    fn huge_bash_command() -> String {
+        json!({ "command": format!("printf '%s' '{}'", "z".repeat(400)) }).to_string()
+    }
+
+    /// S9 (chela#1360): with a display installed a truncated tool_result is a queued
+    /// `Note` (printed above the rows), never a raw stderr line that leaves a ghost row.
+    #[test]
+    fn tool_path_note_goes_through_the_queue() {
+        use chela_kernel::ToolExecutor as _;
+        let _guard = S9_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let f = Fixture::new("s9on", "exit 0");
+        let ctx = f.ctx();
+        let seen = recording(&ctx.background);
+        let mut ex = crate::ChelaToolExecutor::new()
+            .with_subagents(ctx)
+            .with_budgets(chela_context::ToolOutputBudgets::default().with_budget("bash", 16));
+        let _ = ex.execute("bash", &huge_bash_command());
+        let rec = seen.lock().unwrap();
+        let notes: Vec<&str> = rec.notes.iter().map(|n| n.1.as_str()).collect();
+        assert!(
+            notes.iter().any(|n| n.contains("[tool_result] truncated")),
+            "the truncated tool_result is a queued Note: {notes:?}"
+        );
+        drop(rec);
+        assert!(
+            !test_logs()
+                .iter()
+                .any(|l| l.contains("[tool_result] truncated")),
+            "with a display the note is queued, never raw stderr"
+        );
+    }
+
+    /// S9 (chela#1360) pin: with no display installed the line falls back to `agents_log`,
+    /// i.e. the same raw stderr bytes as main (captured here through `TEST_LOG`).
+    #[test]
+    fn tool_path_note_without_display_is_unchanged() {
+        use chela_kernel::ToolExecutor as _;
+        let _guard = S9_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let f = Fixture::new("s9off", "exit 0");
+        let mut ex = crate::ChelaToolExecutor::new()
+            .with_subagents(f.ctx())
+            .with_budgets(chela_context::ToolOutputBudgets::default().with_budget("bash", 16));
+        let before = test_logs().len();
+        let _ = ex.execute("bash", &huge_bash_command());
+        let after = test_logs();
+        assert!(
+            after[before..]
+                .iter()
+                .any(|l| l.contains("[tool_result] truncated")),
+            "with no display the line still goes through agents_log: {:?}",
+            &after[before..]
+        );
     }
 
     fn assert_result_logged(f: &Fixture, diagnostic: &str) {
@@ -6459,7 +6606,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("chela-759-progress-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
-        let log = dir.join("events-a-b-20261211T000000-77.jsonl");
+        let log = dir.join("events-a-a-20261211T000000-77.jsonl");
         let lines = [
             r#"{"type":"tool_call","name":"bash"}"#,
             r#"{"type":"tool_call","name":"grep"}"#,
@@ -6467,7 +6614,7 @@ mod tests {
             r#"{"type":"message","text":"x"}"#,
         ];
         std::fs::write(&log, format!("{}\n", lines.join("\n"))).expect("log");
-        let mut progress = Progress::default();
+        let mut progress = Progress::new("a", std::time::SystemTime::now());
         assert_eq!(
             progress.advance(&dir, 77),
             Some((3, Some("read_file".to_string())))
@@ -6596,8 +6743,9 @@ mod tests {
         assert_eq!(dones(&seen).len(), 2);
     }
 
-    /// B-S2: a panicking hook is caught: the child still ends, its result is unchanged, and
-    /// the hook is not called again.
+    /// B-S2: a panicking hook is caught: the child still ends, its result is unchanged,
+    /// and row updates stop. S1 (chela#1360): the failure note is delivered at once, so
+    /// the hook sees one extra Note before it is permanently disabled.
     #[test]
     fn a_panicking_display_hook_changes_nothing() {
         let f = Fixture::new("hookpanic", &writes("fine"));
@@ -6619,7 +6767,8 @@ mod tests {
                 .to_string()
         };
         assert_eq!(norm(&out), norm(&plain));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // S1: Changed panics, then the immediate Note delivery panics too; nothing after.
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(ctx.background.display_failed() && ctx.background.children().is_empty());
         assert_eq!(*inbox.lock().unwrap(), [DISPLAY_FAILED_NOTE]);
     }
@@ -6642,7 +6791,14 @@ mod tests {
         bg.log("[agents] hp later one".into());
         bg.child_tools("hp-a", 2, Some("grep".into()));
         bg.log("[agents] hp later two".into());
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "not called again");
+        // S1 (chela#1360): the first Changed panic sets display_failed; the Note arm
+        // must still reach the hook (it only drains the queue), so the failure note
+        // and each later logged note call it too. Row updates stay dropped.
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "Changed stops; each Note still reaches the hook"
+        );
         assert!(bg.display_failed());
         assert!(bg.children().is_empty(), "no rows once failed");
         let want = [
@@ -6652,6 +6808,46 @@ mod tests {
         ];
         assert_eq!(*inbox.lock().unwrap(), want);
         assert!(!test_logs().iter().any(|l| l.contains("hp later")));
+    }
+
+    /// S1 (chela#1360): a note queued after the display hook failed is delivered on the
+    /// spot, not left for an unrelated renderer drain (which may never come on Ctrl-C or
+    /// exit). The Note arm is panic-safe; only row updates stop.
+    #[test]
+    fn a_note_after_a_failed_hook_is_delivered_now() {
+        let bg = Background::default();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let d = Arc::clone(&delivered);
+        let hook: ChildHook = Arc::new(move |e| {
+            if matches!(e, ChildEvent::Note) {
+                d.lock().unwrap().push("note");
+            } else {
+                panic!("display broke on a row update");
+            }
+        });
+        let inbox = NoteInbox::default();
+        bg.set_on_display(hook, Arc::clone(&inbox));
+        // A row update panics: display_failed is set and the failure note is delivered now.
+        bg.child_start("n1", "rev", false);
+        assert!(bg.display_failed());
+        assert_eq!(
+            delivered.lock().unwrap().len(),
+            1,
+            "the failure note reached the hook now"
+        );
+        // A later note is delivered as it is queued, with no separate drain.
+        bg.log("[agents] n1 after failure".into());
+        assert_eq!(
+            delivered.lock().unwrap().len(),
+            2,
+            "the later note reached the hook now"
+        );
+        let want = [DISPLAY_FAILED_NOTE, "[agents] n1 after failure"];
+        assert_eq!(
+            *inbox.lock().unwrap(),
+            want,
+            "exactly one failure note, then the log"
+        );
     }
 
     /// R2 I2 (c): with a display, the credit-stop lines (logged after the state lock is

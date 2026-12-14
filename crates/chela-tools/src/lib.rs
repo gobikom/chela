@@ -1346,6 +1346,7 @@ fn run_agent_status(
     input_value: &Value,
     max_chars: usize,
     agents_dir: Option<&std::path::Path>,
+    background: Option<&subagent::Background>,
 ) -> Result<RenderedOutput, String> {
     let input: AgentStatusInput =
         serde_json::from_value(input_value.clone()).map_err(|e| e.to_string())?;
@@ -1378,7 +1379,7 @@ fn run_agent_status(
     // is keyed by agent_id. On a host that cannot supervise tmux the whole tool
     // has already refused (`tmux_gate` at the top), so no phase data is served
     // there either (chela#1216).
-    let last_phase = read_last_phase_from_log(target);
+    let last_phase = read_last_phase_from_log(target, background);
 
     let status = serde_json::json!({
         "agent": target,
@@ -1404,15 +1405,32 @@ struct AgentStatusInput {
     target: String,
 }
 
+/// S9 (chela#1360): a tool-path diagnostic goes through the display note queue when a
+/// display-capable subagent context exists, so it prints above the pinned rows instead of
+/// leaving a ghost one. With no display `Background::log` falls back to `agents_log` (the
+/// same raw stderr bytes as before); with no subagent context it is a bare `eprintln!`.
+fn emit_tool_path_note(background: Option<&subagent::Background>, line: String) {
+    match background {
+        Some(background) => background.log(line),
+        None => eprintln!("{line}"),
+    }
+}
+
 /// Read the last PhaseChange event from an agent's event log.
 /// Matches log files by checking the `agent` field inside the JSONL
 /// envelope, not by filename substring (review: substring matching
 /// collides on agents whose names are substrings of each other).
-fn read_last_phase_from_log(agent_id: &str) -> Option<PhaseInfo> {
+fn read_last_phase_from_log(
+    agent_id: &str,
+    background: Option<&subagent::Background>,
+) -> Option<PhaseInfo> {
     let home = match std::env::var("HOME") {
         Ok(h) => h,
         Err(_) => {
-            eprintln!("chela: agent_status: HOME not set, cannot read event logs");
+            emit_tool_path_note(
+                background,
+                "chela: agent_status: HOME not set, cannot read event logs".to_string(),
+            );
             return None;
         }
     };
@@ -1423,7 +1441,10 @@ fn read_last_phase_from_log(agent_id: &str) -> Option<PhaseInfo> {
     let entries = match std::fs::read_dir(&log_dir) {
         Ok(rd) => rd,
         Err(e) => {
-            eprintln!("chela: agent_status: cannot read log dir: {e}");
+            emit_tool_path_note(
+                background,
+                format!("chela: agent_status: cannot read log dir: {e}"),
+            );
             return None;
         }
     };
@@ -1466,9 +1487,12 @@ fn read_last_phase_from_log(agent_id: &str) -> Option<PhaseInfo> {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
                 if val.get("type").and_then(Value::as_str) == Some("phase_change") {
                     let Some(phase_str) = val.get("to").and_then(Value::as_str) else {
-                        eprintln!(
-                            "chela: agent_status: malformed phase_change in {}: missing \"to\"",
-                            path.display()
+                        emit_tool_path_note(
+                            background,
+                            format!(
+                                "chela: agent_status: malformed phase_change in {}: missing \"to\"",
+                                path.display()
+                            ),
                         );
                         continue;
                     };
@@ -1756,6 +1780,12 @@ impl ChelaToolExecutor {
     pub fn with_subagents(mut self, ctx: subagent::SubagentContext) -> Self {
         self.subagents = Some(Arc::new(ctx));
         self
+    }
+
+    /// S9 (chela#1360): a tool-path diagnostic through the display note queue when a
+    /// display-capable subagent context exists, else raw stderr (byte-identical to main).
+    fn note_tool_path(&self, line: String) {
+        emit_tool_path_note(self.subagents.as_ref().map(|c| c.background.as_ref()), line);
     }
 
     /// chela#999 PR-1: route `wake_after` to the session's wake hub.
@@ -2563,10 +2593,16 @@ impl ToolExecutor for ChelaToolExecutor {
             let input_value: Value = serde_json::from_str(input)
                 .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
             let max_chars = self.budgets.for_tool(tool_name);
+            let background = self.subagents.as_ref().map(|c| c.background.as_ref());
             let outcome = if tool_name == "agent_send" {
                 run_agent_send(&input_value, max_chars, self.agents_dir.as_deref())
             } else if tool_name == "agent_status" {
-                run_agent_status(&input_value, max_chars, self.agents_dir.as_deref())
+                run_agent_status(
+                    &input_value,
+                    max_chars,
+                    self.agents_dir.as_deref(),
+                    background,
+                )
             } else {
                 run_agent_list(&input_value, max_chars, self.agents_dir.as_deref())
             };
@@ -2685,11 +2721,11 @@ impl ToolExecutor for ChelaToolExecutor {
         // not retrievable by scrolling back because it was never there.
         if rendered.was_truncated() {
             let kept = rendered.text.chars().count();
-            eprintln!(
+            self.note_tool_path(format!(
                 "[tool_result] truncated: tool={tool_name} original_chars={} kept_chars={kept} dropped_chars={}",
                 kept + rendered.truncated_chars,
                 rendered.truncated_chars,
-            );
+            ));
         } else {
             self.cache
                 .remember(tool_name, &value, rendered.text.chars().count(), witness);
@@ -3160,16 +3196,18 @@ impl PolicyAwareBridge {
                 }
             });
             if !found {
-                eprintln!(
+                self.executor.note_tool_path(
                     "chela: ping_matches_delegation was true but no 'callback' AC found \
                      in task state — credit skipped"
+                        .to_string(),
                 );
             }
             self.task_state_update = Some(state.clone());
         } else {
-            eprintln!(
+            self.executor.note_tool_path(
                 "chela: ping_matches_delegation was true but no task state available \
                  — callback AC credit skipped"
+                    .to_string(),
             );
         }
     }
@@ -3339,10 +3377,10 @@ impl PolicyAwareBridge {
         // Bridge has no observer, so we log to stderr (same pattern as policy
         // blocks — see PolicyAwareBridge doc comment at struct def).
         if let Some(info) = chela_policy::take_last_override() {
-            eprintln!(
+            self.executor.note_tool_path(format!(
                 "[policy-override] tool={} original_policy={} source={} reason={}",
                 info.tool_name, info.original_policy_id, info.override_source, info.override_reason
-            );
+            ));
         }
         let result = match decision {
             chela_policy::PolicyDecision::Allow if is_task_tool => {
@@ -3378,10 +3416,11 @@ impl PolicyAwareBridge {
                             if self.ping_matches_delegation() {
                                 self.credit_callback_ac();
                             } else if self.delegation_info.is_some() {
-                                eprintln!(
+                                self.executor.note_tool_path(
                                     "chela: bridge ping_reply succeeded but did not match \
                                      delegation (caller or reply_path mismatch) — \
                                      callback AC not credited"
+                                        .to_string(),
                                 );
                             }
                         }

@@ -11,7 +11,7 @@
 //! "any first terminal signal ends the session" rule.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use chela_kernel::interrupt::CancellationToken;
@@ -320,6 +320,7 @@ pub(crate) fn spawn_plain_signal_thread(
                         error => Err(error),
                     }
                 },
+                &flush_force_exit_notes,
                 plain_force_exit,
                 &|line| queue.note(line),
             );
@@ -351,7 +352,33 @@ pub(crate) fn cancel_running_turn_or_hint(
     }
 }
 
+/// S2 (chela#1360): the renderer whose queued agent notes a forced exit flushes before
+/// `_exit` (which runs no destructors). `None` in session mode, whose forced exit owns no
+/// plain renderer. Installed by the plain REPL the way the terminal-interrupt hook is.
+static FORCE_EXIT_FLUSH: Mutex<Option<Weak<Mutex<TextRenderer>>>> = Mutex::new(None);
+
+/// S2: install (or clear) the renderer a forced exit must flush first.
+pub(crate) fn set_force_exit_flush(renderer: Option<Weak<Mutex<TextRenderer>>>) {
+    *FORCE_EXIT_FLUSH.lock().unwrap_or_else(|p| p.into_inner()) = renderer;
+}
+
+/// S2: flush the installed renderer's queued notes. Bounded and panic-safe; a renderer
+/// already dropped is a no-op.
+fn flush_force_exit_notes() {
+    let renderer = FORCE_EXIT_FLUSH
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(Weak::upgrade);
+    if let Some(renderer) = renderer {
+        chela_transport::text::flush_notes_shared(&renderer);
+    }
+}
+
 fn plain_force_exit(code: libc::c_int) {
+    // S2: drain queued notes while the tty is still valid. The signal loop flushes too;
+    // this is the direct (terminal Ctrl-C) path's only flush, and a second drain is a no-op.
+    flush_force_exit_notes();
     chela_providers::process_group::kill_all();
     // chela#876 PR-A: put the tty back before `_exit` — destructors never run.
     crate::plain_input::restore_tty_best_effort();
@@ -390,6 +417,7 @@ fn plain_signal_loop(
         token,
         turn_running,
         wait,
+        &|| {},
         force_exit,
         &|_| {},
     );
@@ -402,6 +430,7 @@ fn plain_signal_loop_with(
     token: &CancellationToken,
     turn_running: &AtomicBool,
     mut wait: impl FnMut() -> Result<libc::c_int, libc::c_int>,
+    flush: &dyn Fn(),
     force_exit: impl Fn(libc::c_int),
     note: &dyn Fn(&str),
 ) {
@@ -409,12 +438,14 @@ fn plain_signal_loop_with(
         match wait() {
             Ok(libc::SIGINT) => {
                 if sigint_is_second(last_int, token, turn_running, note) {
+                    flush();
                     force_exit(130);
                     return; // unreachable in production: force_exit always _exits
                 }
             }
             Ok(signal) => {
                 elog!("chela: received signal {signal}; exiting");
+                flush();
                 force_exit(128 + signal);
                 return; // unreachable in production: force_exit always _exits
             }
@@ -451,6 +482,9 @@ pub(crate) fn spawn_delivery_watchdog(
     text_renderer: Option<Arc<Mutex<TextRenderer>>>,
     token: CancellationToken,
 ) -> Result<std::thread::JoinHandle<()>, String> {
+    // S2 (chela#1360): hold only a Weak, so the REPL's renderer can drop (its `Drop`
+    // flushes queued notes) instead of being pinned by this thread for the whole session.
+    let renderer = text_renderer.map(|r| Arc::downgrade(&r));
     std::thread::Builder::new()
         .name("chela-delivery-watchdog".to_string())
         .spawn(move || {
@@ -462,12 +496,15 @@ pub(crate) fn spawn_delivery_watchdog(
             // detected delivery failure: cancel and report it.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
                 let failed = emitter.delivery_failed()
-                    || text_renderer.as_ref().is_some_and(|renderer| {
-                        renderer.lock().map_or_else(
-                            |poison| poison.into_inner().delivery_failed(),
-                            |guard| guard.delivery_failed(),
-                        )
-                    });
+                    || renderer
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|renderer| {
+                            renderer.lock().map_or_else(
+                                |poison| poison.into_inner().delivery_failed(),
+                                |guard| guard.delivery_failed(),
+                            )
+                        });
                 if failed {
                     return;
                 }
@@ -980,5 +1017,80 @@ mod tests {
             captured.contains("delivery_watchdog_panicked"),
             "expected an emitted Event::Error with code delivery_watchdog_panicked, got: {captured}"
         );
+    }
+
+    /// S2 (chela#1360): the signal loop flushes queued notes BEFORE the forced exit, so a
+    /// second SIGINT cannot drop them.
+    #[test]
+    fn force_exit_flushes_before_exit() {
+        let token = token_with(false);
+        let turn_running = AtomicBool::new(true);
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let (fl, ex) = (Arc::clone(&order), Arc::clone(&order));
+        let forced = Cell::new(None);
+        let mut signals = vec![Ok(libc::SIGINT), Ok(libc::SIGINT)].into_iter();
+        plain_signal_loop_with(
+            &Default::default(),
+            &token,
+            &turn_running,
+            || signals.next().unwrap(),
+            &|| fl.lock().unwrap().push("flush"),
+            |code| {
+                ex.lock().unwrap().push("exit");
+                forced.set(Some(code));
+            },
+            &|_| {},
+        );
+        assert_eq!(forced.get(), Some(130));
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["flush", "exit"],
+            "the flush hook runs before the forced exit"
+        );
+    }
+
+    /// S2 (chela#1360): the installed forced-exit flush drains the renderer's queued notes.
+    #[test]
+    fn force_exit_flush_notes_drains_the_renderer() {
+        let renderer = Arc::new(Mutex::new(TextRenderer::new()));
+        renderer
+            .lock()
+            .unwrap()
+            .agent_note_inbox()
+            .lock()
+            .unwrap()
+            .push("exit note".into());
+        set_force_exit_flush(Some(Arc::downgrade(&renderer)));
+        flush_force_exit_notes();
+        assert!(
+            renderer
+                .lock()
+                .unwrap()
+                .agent_note_inbox()
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "the forced-exit flush drains queued notes"
+        );
+        set_force_exit_flush(None);
+    }
+
+    /// S2 (chela#1360): the delivery watchdog holds only a `Weak`, so it cannot pin the
+    /// renderer forever and starve `Drop` (which flushes queued notes).
+    #[test]
+    fn watchdog_does_not_pin_the_renderer() {
+        let emitter = StreamEmitter::new(Box::new(std::io::sink()), "test-agent");
+        let renderer = Arc::new(Mutex::new(TextRenderer::new()));
+        let token = CancellationToken::new();
+        let handle =
+            spawn_delivery_watchdog(emitter.clone(), Some(Arc::clone(&renderer)), token.clone())
+                .expect("spawn delivery watchdog");
+        assert_eq!(
+            Arc::strong_count(&renderer),
+            1,
+            "the watchdog must hold only a Weak, not a strong Arc"
+        );
+        emitter.note_delivery_failure();
+        handle.join().expect("watchdog thread panicked");
     }
 }

@@ -7783,6 +7783,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         });
     }
 
+    // S2 (chela#1360): a forced exit (second Ctrl-C / SIGTERM) flushes queued agent notes
+    // before `_exit`; installed before the signal thread's terminal-interrupt hook can fire.
+    interactive_signals::set_force_exit_flush(text_renderer.as_ref().map(Arc::downgrade));
     // chela#1011 UX6: lines waiting; previews and the hint row need a tty on stdin and stderr.
     let tty_pair = steering_ack && std::io::stdin().is_terminal();
     let input_queue = Arc::new(plain_input::InputQueue::new(tty_pair));
@@ -7836,8 +7839,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         lock_renderer(renderer).set_milestones(config.milestones());
         // chela#759 AGENT-PROGRESS-DISPLAY-ONLY: live child rows and finish lines; the
         // hook only touches the renderer (nothing the model sees). R2 I2: child notes are
-        // queued and written above the rows (a busy renderer keeps them queued); raw
-        // stderr only once the renderer is gone, when nothing can be pinned.
+        // queued and written above the rows (a busy renderer keeps them queued); S2
+        // (chela#1360) drains them on every exit (post-loop and forced), so a busy
+        // renderer no longer loses them. Raw stderr only once the renderer is gone.
         if let Some(bg) = background.as_ref().filter(|_| config.agent_progress()) {
             let (kids, secrets) = (Arc::clone(bg), secret_redactor.clone());
             lock_renderer(renderer).set_agent_handle(Arc::new(move || {
@@ -9150,6 +9154,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     }
     for note in not_run_exit_lines(not_run) {
         note_above_block(text_renderer.as_deref(), &note);
+    }
+    // S2 (chela#1360): every loop break lands here; drain notes the renderer still holds
+    // before the process ends (a forced `_exit` has its own flush hook).
+    if let Some(ref renderer) = text_renderer {
+        chela_transport::text::flush_notes_shared(renderer);
     }
     // chela#839 (review R1): a steer queued as the next prompt (B3) cannot
     // run once the loop is exiting — say so instead of vanishing.
