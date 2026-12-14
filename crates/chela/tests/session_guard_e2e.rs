@@ -6,6 +6,7 @@
 //! case that got past its guard fails with a provider error instead (the E0 positive control).
 #![cfg(unix)]
 
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -60,12 +61,17 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> Run {
+        self.run_input(args, None)
+    }
+
+    /// `run` with `input` written to the child's stdin (then closed).
+    fn run_input(&self, args: &[&str], input: Option<&str>) -> Run {
         // A port that was just free and now has no listener: a provider call fails at once.
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .expect("ephemeral port")
             .port();
-        let child = Command::new(env!("CARGO_BIN_EXE_chela"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
             .args(args)
             .args(["--output-format", "stream-json"])
             .current_dir(self.0.join("cwd"))
@@ -78,11 +84,19 @@ impl Sandbox {
             .env("DEEPSEEK_API_KEY", "x")
             .env("DEEPSEEK_BASE_URL", format!("http://127.0.0.1:{port}"))
             .env("NO_PROXY", "127.0.0.1")
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn chela");
+        if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+            // A refused run may exit before reading; a broken pipe is not a test failure.
+            let _ = stdin.write_all(text.as_bytes());
+        }
         // A hung child must fail the test, not stall the suite.
         let pid = child.id();
         let done = Arc::new(AtomicBool::new(false));
@@ -113,6 +127,19 @@ impl Sandbox {
     fn continue_id(&self, id: &str) -> Run {
         let r = self.result().display().to_string();
         self.run(&["--continue", id, "--result", &r])
+    }
+
+    /// The `set_by` of the goal row of the session continued from `parent`.
+    fn child_goal_set_by(&self, parent: &str) -> String {
+        rusqlite::Connection::open(self.db())
+            .expect("open db")
+            .query_row(
+                "SELECT g.set_by FROM goals g JOIN sessions s ON s.id = g.session_id \
+                 WHERE s.parent = ?1",
+                [parent],
+                |r| r.get(0),
+            )
+            .expect("the child session row carries the parent goal")
     }
 
     fn result_json(&self) -> serde_json::Value {
@@ -339,4 +366,106 @@ fn e7_resume_with_an_unreadable_goal_refuses() {
     );
     let run = s.run(&["--resume"]);
     run.assert_refused("goal-load-failed");
+}
+
+/// E10 (chela#1074 G2, T3): a goal the MODEL set in the parent stays a model goal in the
+/// child; carrying it over must not upgrade it to `continued` (protected from the model).
+#[test]
+fn e10_continue_keeps_a_model_goal_a_model_goal() {
+    let s = Sandbox::new("e10");
+    let id = s.seed(|st| st.set_goal("mine", "model").expect("goal"));
+    let run = s.continue_id(&id);
+    assert!(
+        run.stderr.contains(&format!("continued from session {id}")),
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(s.child_goal_set_by(&id), "model");
+}
+
+/// E11 (chela#1074 G2, T4 pin): an operator goal is carried over as `continued`, never `model`.
+#[test]
+fn e11_continue_carries_an_operator_goal_as_continued() {
+    let s = Sandbox::new("e11");
+    let id = s.seed(set_goal);
+    let run = s.continue_id(&id);
+    assert!(
+        run.stderr.contains(&format!("continued from session {id}")),
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(s.child_goal_set_by(&id), "continued");
+}
+
+/// E12 (chela#1074 G3, T5): a stored goal that `validate_goal` refuses (a bidi override
+/// written straight to the row) is not loaded on resume: the run exits `goal-load-failed`
+/// before the typed line reaches the provider (a provider attempt would add its own error).
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "interactive --resume wiring: run on Linux CI (orchestrator Q2 = A)"
+)]
+fn e12_resume_with_an_invalid_stored_goal_refuses() {
+    let s = Sandbox::new("e12");
+    let id = s.seed(set_goal);
+    s.sql(
+        "UPDATE goals SET goal='keep\u{202E}evil' WHERE session_id=?1",
+        &id,
+    );
+    let run = s.run_input(&["--resume"], Some("hello\n"));
+    run.assert_refused("goal-load-failed");
+    assert!(
+        run.stdout.contains(
+            "(stored goal is not valid: goal must not contain control or invisible characters); \
+             repair the session database or start a new session"
+        ),
+        "{}",
+        run.stdout
+    );
+}
+
+/// E13 (chela#1074 G4, T7): `--continue <id>` without `--result` is refused at parse time
+/// instead of silently resuming the latest session interactively.
+#[test]
+fn e13_continue_id_without_result_is_a_usage_error() {
+    let s = Sandbox::new("e13");
+    let run = s.run_input(&["--continue", "abc"], Some("hello\n"));
+    assert_eq!(
+        (run.code, run.error_codes()),
+        (Some(10), vec!["usage".to_string()]),
+        "stdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains(
+            "--continue <id> requires --result <path> (one-shot continuation); use --continue \
+             without an id to resume the latest session interactively"
+        ),
+        "{}",
+        run.stderr
+    );
+}
+
+/// E14 (chela#1074 L-hint, T9): the chain-depth refusal names its own remedy; continuing the
+/// session's goal is exactly what the depth limit forbids.
+#[test]
+fn e14_chain_depth_refusal_names_the_depth_limit() {
+    let s = Sandbox::new("e14");
+    let id = s.seed(set_goal);
+    s.sql("UPDATE sessions SET chain_depth=4 WHERE id=?1", &id);
+    let run = s.continue_id(&id);
+    run.assert_refused("session-select-failed");
+    let v = s.result_json();
+    let summary = v["summary"].as_str().expect("summary");
+    assert!(
+        summary.contains("the chain depth limit was reached"),
+        "{summary}"
+    );
+    assert!(
+        !summary.contains("continue that session's goal"),
+        "{summary}"
+    );
 }

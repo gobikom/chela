@@ -109,6 +109,8 @@ OPTIONS:
                           `/steer <text>` mid-turn injects <text> into the
                           running turn at its next step boundary; while idle
                           it runs as an ordinary prompt.
+        --continue [<id>]     Resume the latest session interactively; with <id> and --result,
+                          continue that session one-shot
         --output-format <f>   Output format: stream-json | text (default: text if TTY, stream-json if piped)
         --model <model>       Override the configured model. Prefix agent/ to use
                           Claude Code subscription auth (e.g. agent/claude-sonnet-5),
@@ -1551,6 +1553,15 @@ impl Cli {
             );
         }
 
+        // `--continue <id>` is a one-shot continuation; --orchestrate/--supervise would
+        // drop it (and its goal-bearing session guards) on their early returns.
+        if continue_session_id.is_some() && (orchestrate || supervise) {
+            return Err(
+                "--continue <id> cannot be combined with --orchestrate or --supervise; continue that session one-shot with --continue <id> --result <path>, or drop the <id>"
+                    .to_string(),
+            );
+        }
+
         // --orchestrate/--supervise spawn children via a hand-built passthrough list that
         // does not carry --model-registry/CHELA_MODEL_REGISTRY (same drop-prone shape the
         // session_flag guard above exists for): reject rather than silently never resolve it.
@@ -1749,9 +1760,15 @@ impl Cli {
             }));
         }
 
-        // --continue without an id falls through to interactive (set above).
-        if continue_session_id.is_some() && !interactive {
-            interactive = true;
+        // chela#1074 G4: a named session is continued only one-shot (above); never silently
+        // resume a different (the latest) session instead. --continue without an id stays
+        // interactive (set above).
+        if continue_session_id.is_some() && result_path.is_none() {
+            return Err(
+                "--continue <id> requires --result <path> (one-shot continuation); use \
+                 --continue without an id to resume the latest session interactively"
+                    .to_string(),
+            );
         }
 
         if interactive && (tools.is_some() || system_prompt_file.is_some()) {
@@ -6639,9 +6656,7 @@ fn run_one_shot_with_lifetime(
                     let migrate_config = chela_orchestrate::migrate::MigrateConfig::default();
                     let new_depth = ctx.chain_depth + 1;
                     if new_depth >= migrate_config.max_chain_depth {
-                        if let Err(m) =
-                            fresh_allowed("--continue <id>: chain depth", Ok(ctx.goal.is_some()))
-                        {
+                        if let Err(m) = chain_depth_fresh_allowed(ctx.goal.is_some()) {
                             return refuse(ExitCode::PolicyBlock, "session-select-failed", &m);
                         }
                         eprintln!(
@@ -6679,7 +6694,8 @@ fn run_one_shot_with_lifetime(
                         }
                         // chela#888 P3a: the child session inherits the parent's durable goal.
                         if let Some(goal) = ctx.goal {
-                            if let Err(e) = runtime.adopt_goal(&goal) {
+                            let by = ctx.goal_set_by.as_deref().unwrap_or_default();
+                            if let Err(e) = runtime.adopt_goal(&goal, by) {
                                 let msg = format!(
                                     "--continue {prior_id}: goal not carried over: {e} — aborting"
                                 );
@@ -10107,6 +10123,17 @@ fn fresh_allowed(site: &str, named_goal: Result<bool, String>) -> Result<(), Str
     }
 }
 
+/// chela#1074 L-hint: at the chain-depth limit the named session cannot be continued, so the
+/// generic "continue that session's goal" remedy does not apply; same decision as `fresh_allowed`.
+fn chain_depth_fresh_allowed(named_has_goal: bool) -> Result<(), String> {
+    fresh_allowed("--continue <id>: chain depth", Ok(named_has_goal)).map_err(|_| {
+        "--continue <id>: the chain depth limit was reached, so the named session cannot be \
+         continued, and it has a goal that a fresh session would drop; start a new session \
+         without --continue and set the goal again"
+            .to_string()
+    })
+}
+
 /// F7: only "no such session" proves there is no goal to drop; any other load error does not.
 fn missing_session_proof(e: &chela_context::StoreError) -> Result<bool, String> {
     match e {
@@ -10139,9 +10166,6 @@ fn open_fresh_session_store(
         })
 }
 
-/// Pick the session store (F0-F4). Returns `(store, resumed)`; `--resume` wins over `--continue`.
-/// SESSION-SELECT-PROOF: the store selects, claims or proves-and-replaces in ONE transaction;
-/// `proactive` also requires that the replaced session has no proactive budget row.
 /// chela#1223 M3: the one fail-closed HEAD check for every resume of a session that recorded a
 /// handoff commit (`--continue <id> --result`, and `--continue`/`--resume` selection).
 fn handoff_head_check(
@@ -10176,6 +10200,9 @@ fn resumed_handoff_head_check(
     }
 }
 
+/// Pick the session store (F0-F4). Returns `(store, resumed)`; `--resume` wins over `--continue`.
+/// SESSION-SELECT-PROOF: the store selects, claims or proves-and-replaces in ONE transaction;
+/// `proactive` also requires that the replaced session has no proactive budget row.
 #[allow(clippy::too_many_arguments)]
 fn select_session_store(
     persist: bool,
@@ -16984,6 +17011,85 @@ truncated-stream gap"
         }
     }
 
+    /// chela#1074 G4 (T7): `--continue <id>` names a session, so without `--result` (the only
+    /// way to continue a named session) it is refused instead of resuming the latest one.
+    #[test]
+    fn continue_with_an_id_requires_result() {
+        let want = "--continue <id> requires --result <path> (one-shot continuation); use \
+                    --continue without an id to resume the latest session interactively";
+        for argv in [
+            &["--continue", "abc"][..],
+            &["--interactive", "--continue", "abc"][..],
+            &["--continue", "abc", "--model", "m"][..],
+        ] {
+            assert_eq!(Cli::parse(&args(argv)), Err(want.to_string()), "{argv:?}");
+        }
+        // The one-shot continuation is unchanged.
+        let parsed = Cli::parse(&args(&["--continue", "abc", "--result", "/tmp/r"]));
+        assert!(
+            matches!(&parsed, Ok(Cli::OneShot(o)) if o.continue_session_id.as_deref() == Some("abc")),
+            "{parsed:?}"
+        );
+    }
+
+    #[test]
+    fn continue_with_an_id_refuses_orchestrate_and_supervise() {
+        let want = "--continue <id> cannot be combined with --orchestrate or --supervise; continue that session one-shot with --continue <id> --result <path>, or drop the <id>";
+        for flag in ["--orchestrate", "--supervise"] {
+            let argv = [
+                "--continue",
+                "abc",
+                "--result",
+                "/tmp/r",
+                flag,
+                "--tasks",
+                "/tmp/t",
+            ];
+            assert_eq!(Cli::parse(&args(&argv)), Err(want.to_string()), "{argv:?}");
+        }
+    }
+
+    /// chela#1074 L-hint (T9): the chain-depth refusal names the depth limit, not "continue
+    /// that session's goal"; with no goal a fresh run is still allowed.
+    #[test]
+    fn chain_depth_refusal_names_its_own_remedy() {
+        assert_eq!(super::chain_depth_fresh_allowed(false), Ok(()));
+        let m = super::chain_depth_fresh_allowed(true).unwrap_err();
+        assert!(m.contains("the chain depth limit was reached"), "{m}");
+        assert!(m.contains("has a goal"), "{m}");
+        assert!(!m.contains("continue that session's goal"), "{m}");
+        assert!(super::USAGE.contains("--continue [<id>]"));
+    }
+
+    /// chela#1074 G4 (T8 pin): `--continue` without an id still resumes the latest session
+    /// interactively, also when the next argument is a flag.
+    #[test]
+    fn continue_without_an_id_stays_interactive() {
+        for argv in [&["--continue"][..], &["--continue", "--model", "m"][..]] {
+            let parsed = Cli::parse(&args(argv));
+            assert!(
+                matches!(&parsed, Ok(Cli::Interactive(o)) if o.continue_session),
+                "{argv:?}: {parsed:?}"
+            );
+        }
+    }
+
+    /// chela#1074 invariant arm (1): a proactive one-shot never resumes a session, so the
+    /// resume load-error fallback (which may leave no store) is unreachable with a lifetime.
+    #[test]
+    fn proactive_one_shot_cannot_resume_or_continue() {
+        for extra in [
+            &["--resume"][..],
+            &["--continue"][..],
+            &["--continue", "abc", "--result", "/tmp/r"][..],
+        ] {
+            let mut argv = vec!["--proactive", "--proactive-max-wall", "5m", "-p", "x"];
+            argv.extend_from_slice(extra);
+            let parsed = Cli::parse(&args(&argv));
+            assert!(parsed.is_err(), "{argv:?}: {parsed:?}");
+        }
+    }
+
     /// chela#999 PR-2 T-BAD: the five limit flags, their values and their precondition.
     #[test]
     fn proactive_limit_flags_parse_and_reject_bad_values() {
@@ -17570,7 +17676,7 @@ truncated-stream gap"
             .unwrap_err()
             .contains("not overwriting"));
         assert!(runtime
-            .adopt_goal("x")
+            .adopt_goal("x", "operator")
             .unwrap_err()
             .contains("not overwriting"));
         assert_eq!(runtime.goal(), None);

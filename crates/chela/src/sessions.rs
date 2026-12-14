@@ -265,7 +265,7 @@ fn run_search(
         if writeln!(out, "{line}").is_err() {
             return ExitCode::Internal;
         }
-        if writeln!(out, "resume: chela --continue {id}").is_err() {
+        if writeln!(out, "resume: chela --continue {id} --result result.json").is_err() {
             return ExitCode::Internal;
         }
     }
@@ -524,10 +524,10 @@ mod tests {
     ) -> String {
         match cwd {
             Some(cwd) => format!(
-                "{session_id}  msg {message_id}  turn 1  {at}  {cwd}  {snippet}\nresume: chela --continue {session_id}\n"
+                "{session_id}  msg {message_id}  turn 1  {at}  {cwd}  {snippet}\nresume: chela --continue {session_id} --result result.json\n"
             ),
             None => format!(
-                "{session_id}  msg {message_id}  turn 1  {at}  {snippet}\nresume: chela --continue {session_id}\n"
+                "{session_id}  msg {message_id}  turn 1  {at}  {snippet}\nresume: chela --continue {session_id} --result result.json\n"
             ),
         }
     }

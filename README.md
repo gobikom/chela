@@ -646,7 +646,8 @@ printed line is at most 240 bytes. `show` prints each message up to 2 KiB unless
 `--full`. Printed ids, cwd,
 snippets and messages go through the display redactor (control and bidi characters,
 credential shapes, registered secrets). Continue with the printed
-`chela --continue <id>`.
+`chela --continue <id> --result result.json` (any writable path; one-shot continuation; plain `chela --continue`
+resumes the latest session interactively).
 
 ภาษาไทย — `chela sessions` ค้นเซสชันเก่าผ่านดัชนี FTS5 ที่มีอยู่แล้วบน
 `messages.plain_text` โดยเปิดฐานข้อมูลแบบอ่านอย่างเดียว และไม่สร้างเซสชัน ไฟล์ล็อก
@@ -663,7 +664,7 @@ chela sessions show <id> [--all-cwd] [--full]
 `invalid search query` และไม่พิมพ์ SQL ตัวอย่างข้อความไม่เกิน 24 โทเคน `show`
 แสดงแต่ละข้อความไม่เกิน 2 KiB เว้นแต่ใส่ `--full` id, cwd, ตัวอย่าง และข้อความที่พิมพ์
 ผ่านตัวกรองแสดงผล (อักขระควบคุม, bidi, รูปแบบรหัสลับ และความลับที่ลงทะเบียนไว้)
-ทำต่อด้วย `chela --continue <id>` ที่พิมพ์ไว้
+ทำต่อด้วย `chela --continue <id> --result result.json` ที่พิมพ์ไว้ (ใช้ path ที่เขียนได้ก็ได้) (`chela --continue` เฉยๆ จะต่อเซสชันล่าสุดแบบ interactive)
 
 ## License
 

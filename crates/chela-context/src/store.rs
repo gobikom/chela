@@ -673,17 +673,19 @@ impl SessionStore {
         });
 
         // GOAL-LOAD-FAILCLOSED: a read error is reported, never treated as "no goal".
-        let (goal, goal_error): (Option<String>, Option<String>) = match self
+        // chela#1074 G2: the provenance is read in the same row read as the text.
+        let (goal, goal_set_by, goal_error) = match self
             .db
             .query_row(
-                "SELECT goal FROM goals WHERE session_id=?1",
+                "SELECT goal, set_by FROM goals WHERE session_id=?1",
                 [session_id],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()
         {
-            Ok(g) => (g, None),
-            Err(e) => (None, Some(e.to_string())),
+            Ok(Some((g, by))) => (Some(g), Some(by), None),
+            Ok(None) => (None, None, None),
+            Err(e) => (None, None, Some(e.to_string())),
         };
 
         Ok(ContinueContext {
@@ -693,6 +695,7 @@ impl SessionStore {
             handoff_commit_sha,
             chain_depth,
             goal,
+            goal_set_by,
             goal_error,
         })
     }
@@ -1745,6 +1748,9 @@ pub struct ContinueContext {
     pub chain_depth: u32,
     /// chela#888 P3a: the prior session's durable goal text, copied into the child session.
     pub goal: Option<String>,
+    /// chela#1074 G2: who set the prior goal (`operator`, `model` or `continued`); `Some`
+    /// exactly when `goal` is.
+    pub goal_set_by: Option<String>,
     /// chela#888 P3a v2: the goal row could not be read; `goal` is None and the caller must
     /// not start the child session.
     pub goal_error: Option<String>,
@@ -2832,6 +2838,24 @@ mod tests {
         );
     }
 
+    /// chela#1074 G2: the parent goal's provenance is read with its text, in one row read.
+    #[test]
+    fn load_for_continue_carries_the_goal_provenance() {
+        let path = temp_db("goal-continue-by");
+        let mut parent =
+            SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-continue-by").unwrap();
+        let ctx = parent.load_for_continue(parent.session_id()).unwrap();
+        assert_eq!((ctx.goal, ctx.goal_set_by), (None, None));
+        for by in ["model", "operator", "continued"] {
+            parent.set_goal("g", by).unwrap();
+            let ctx = parent.load_for_continue(parent.session_id()).unwrap();
+            assert_eq!(
+                (ctx.goal.as_deref(), ctx.goal_set_by.as_deref()),
+                (Some("g"), Some(by))
+            );
+        }
+    }
+
     // ---- chela#999 PR-4a: SESSION-SELECT-PROOF ----
 
     /// Two live-owned-by-this-process rows for `cwd` with identical `updated_at`.
@@ -3117,6 +3141,7 @@ mod tests {
             handoff_commit_sha: None,
             chain_depth: 0,
             goal: goal.map(Into::into),
+            goal_set_by: goal.map(|_| "operator".into()),
             goal_error: e.map(Into::into),
         };
         assert!(c(None, None).require_no_goal().is_ok());

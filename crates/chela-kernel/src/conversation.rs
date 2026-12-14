@@ -3220,7 +3220,16 @@ where
     #[must_use]
     pub fn with_session_store(mut self, store: SessionStore) -> Self {
         // chela#888 P3a: the single load point of the durable goal (--resume / --continue).
-        match store.load_goal() {
+        // chela#1074 G3: a row from an older binary or edited by hand can hold text the
+        // validator now refuses; it fails closed like an unreadable goal.
+        let loaded = store
+            .load_goal()
+            .map_err(|e| e.to_string())
+            .and_then(|row| match row.as_ref().map(|r| validate_goal(&r.goal)) {
+                Some(Err(e)) => Err(format!("stored goal is not valid: {e}")),
+                _ => Ok(row),
+            });
+        match loaded {
             Ok(row) => {
                 self.goal_set_by = row.as_ref().map(|r| r.set_by.clone());
                 self.goal_state = row.as_ref().and_then(|r| parse_goal_state(&r.status));
@@ -3231,7 +3240,7 @@ where
                     "[chela] ERROR: goal not loaded: {e} — turns are refused and /goal changes \
                      are refused in this session"
                 );
-                self.goal_load_error = Some(e.to_string());
+                self.goal_load_error = Some(e);
             }
         }
         self.session_store = Some(store);
@@ -3460,8 +3469,15 @@ where
     }
 
     /// chela#888 P3a: carry a prior session's goal into this (continued) session.
-    pub fn adopt_goal(&mut self, text: &str) -> Result<bool, String> {
-        self.set_goal(text, "continued")
+    /// chela#1074 G2: never more privileged than in the parent (`model` < `continued` <
+    /// `operator`): a model goal stays `model`; any other provenance becomes `continued`.
+    pub fn adopt_goal(&mut self, text: &str, parent_set_by: &str) -> Result<bool, String> {
+        let set_by = if parent_set_by == "model" {
+            "model"
+        } else {
+            "continued"
+        };
+        self.set_goal(text, set_by)
     }
 
     /// chela#888 P3a: the request tail block — goal block, then task-state block, joined by a
@@ -7624,7 +7640,8 @@ const GOAL_REFUSED: &[(char, char)] = &[
     ('\u{E0020}', '\u{E007F}'),
 ];
 
-/// chela#888 P3a (B11): trim; reject empty, over-long, or NUL-bearing text.
+/// chela#888 P3a (B11): trim ASCII whitespace; reject empty or over-long text, and any control
+/// character other than newline and tab or any `GOAL_REFUSED` character (chela#1074 L5).
 fn validate_goal(text: &str) -> Result<String, String> {
     // ASCII whitespace (and VT) only: `trim` would drop U+2028/U+2029/U+0085 at the edges unchecked.
     let text = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{000B}');
@@ -17455,13 +17472,96 @@ for line in sys.stdin:
                 SessionStore::open_or_create(&path, "m", "/tmp/chela-goal-adopt-c").unwrap();
             let (rt, _) = runtime_with(Session::new(), None);
             let mut rt = rt.with_session_store(child);
-            assert_eq!(rt.adopt_goal(&ctx.goal.unwrap()), Ok(true));
+            let by = ctx.goal_set_by.unwrap();
+            assert_eq!(rt.adopt_goal(&ctx.goal.unwrap(), &by), Ok(true));
             let row = rt.session_store().unwrap().load_goal().unwrap().unwrap();
             assert_eq!(
                 (row.goal.as_str(), row.set_by.as_str()),
                 ("inherit me", "continued")
             );
             assert_eq!(parent.load_goal().unwrap().unwrap().set_by, "operator");
+        }
+
+        /// chela#1074 G2 (T3/T4): a carried goal is never more privileged than its source —
+        /// a model goal stays the model's; an operator or continued goal becomes `continued`.
+        #[test]
+        fn adopt_goal_keeps_the_parent_provenance_without_upgrading_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_in(&dir);
+            for (parent_by, child_by, model_may_replace) in [
+                ("model", "model", true),
+                ("operator", "continued", false),
+                ("continued", "continued", false),
+            ] {
+                let child = SessionStore::open_or_create(
+                    &path,
+                    "m",
+                    &format!("/tmp/chela-goal-adopt-{parent_by}"),
+                )
+                .unwrap();
+                let (rt, _) = runtime_with(Session::new(), None);
+                let mut rt = rt.with_session_store(child);
+                assert_eq!(rt.adopt_goal("carried", parent_by), Ok(true), "{parent_by}");
+                let row = rt.session_store().unwrap().load_goal().unwrap().unwrap();
+                assert_eq!(row.set_by, child_by, "{parent_by}");
+                let (text, is_err) = rt.handle_goal_tool("set_goal", r#"{"goal":"mine now"}"#);
+                assert_eq!(!is_err, model_may_replace, "{parent_by}: {text}");
+                let want = if model_may_replace {
+                    "mine now"
+                } else {
+                    "carried"
+                };
+                assert_eq!(rt.goal(), Some(want), "{parent_by}");
+                let row = rt.session_store().unwrap().load_goal().unwrap().unwrap();
+                assert_eq!(row.goal, want, "{parent_by}");
+            }
+        }
+
+        /// chela#1074 G3 (T5): a stored goal that `validate_goal` refuses (written by an older
+        /// binary or by hand) is not loaded on resume; the runtime fails closed.
+        #[test]
+        fn with_session_store_refuses_a_stored_goal_that_fails_validation() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_in(&dir);
+            let cwd = "/tmp/chela-goal-invalid";
+            let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+            // The store does not validate; only the runtime does.
+            store.set_goal("keep\u{202E}evil", "operator").unwrap();
+            drop(store);
+            let resumed = SessionStore::resume_latest(&path, cwd)
+                .unwrap()
+                .expect("resumable");
+            let (rt, _) = runtime_with(Session::new(), None);
+            let mut rt = rt.with_session_store(resumed);
+            assert_eq!(
+                rt.goal_load_error(),
+                Some("stored goal is not valid: goal must not contain control or invisible characters")
+            );
+            assert_eq!(rt.goal(), None);
+            let err = rt.run_turn("go").unwrap_err();
+            assert_eq!(err.policy_id(), Some("goal-load-failed"));
+            // The bad row is kept for repair, not overwritten.
+            let row = rt.session_store().unwrap().load_goal().unwrap().unwrap();
+            assert_eq!(row.goal, "keep\u{202E}evil");
+        }
+
+        /// chela#1074 G3 (T6 pin): a valid stored goal (newline and tab are allowed) loads
+        /// unchanged, with its provenance.
+        #[test]
+        fn with_session_store_loads_a_valid_stored_goal_unchanged() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_in(&dir);
+            let cwd = "/tmp/chela-goal-valid";
+            let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+            store.set_goal("line one\n\tline two", "model").unwrap();
+            drop(store);
+            let resumed = SessionStore::resume_latest(&path, cwd)
+                .unwrap()
+                .expect("resumable");
+            let (rt, _) = runtime_with(Session::new(), None);
+            let rt = rt.with_session_store(resumed);
+            assert_eq!(rt.goal_load_error(), None);
+            assert_eq!(rt.goal(), Some("line one\n\tline two"));
         }
 
         /// B13 (persisted): a model `set_goal` over an operator/continued goal is a tool error and
