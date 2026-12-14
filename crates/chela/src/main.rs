@@ -8188,11 +8188,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     }
                     proactive::AfterWake::Turn(event) => {
                         // chela#999 PR-2: charge the wake before its turn.
-                        let (go, note) = proactive::charge_wake(p.budget.as_deref(), &p.hub);
-                        if let Some(note) = note {
-                            emitter.emit_lossy(&note);
-                        }
-                        if !go {
+                        if !wake_gate(p.budget.as_deref(), &p.hub, &emitter) {
                             continue;
                         }
                         eprintln!("{}", proactive::announce(&event));
@@ -10756,6 +10752,21 @@ fn agent_done_view(
     }
 }
 
+/// chela#1059 item 9b: the wake arm's one decision — charge, emit the note, and say
+/// whether the turn may run. Extracted from the REPL loop so the refusing path is
+/// testable; behaviour is unchanged.
+fn wake_gate(
+    budget: Option<&chela_tools::budget::ProactiveBudget>,
+    hub: &chela_kernel::wake::WakeHub,
+    emitter: &StreamEmitter,
+) -> bool {
+    let (go, note) = proactive::charge_wake(budget, hub);
+    if let Some(note) = note {
+        emitter.emit_lossy(&note);
+    }
+    go
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -10790,6 +10801,75 @@ mod tests {
             line.contains("https://x.example/\\x1b]0;evil\\x07"),
             "{line}"
         );
+    }
+
+    /// chela#1059 item 9b: the wake arm's decision is one function; a refused charge
+    /// emits its note once, disarms the hub, and returns false so the arm `continue`s.
+    #[test]
+    fn wake_gate_refuses_and_notes() {
+        use std::sync::{Arc, Mutex};
+
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let emitter =
+            chela_transport::StreamEmitter::new(Box::new(Sink(Arc::clone(&out))), "test-agent");
+        let hub = chela_kernel::wake::WakeHub::new(chela_kernel::wake::MIN_WAKE_GAP);
+        hub.arm();
+        let budget = chela_tools::budget::ProactiveBudget::new(chela_tools::budget::Limits {
+            max_wakes: 0,
+            ..Default::default()
+        });
+        assert!(!super::wake_gate(Some(&budget), &hub, &emitter));
+        assert!(!hub.armed(), "a refused wake disarms the hub");
+        let written = String::from_utf8(out.lock().expect("lock").clone()).expect("utf8");
+        assert!(written.contains("budget_exhausted"), "{written}");
+        assert!(written.contains("max_wakes 0 reached"), "{written}");
+
+        // A budget that admits the wake: true, and exactly one charge event for it.
+        let charged_out = Arc::new(Mutex::new(Vec::new()));
+        let charged_emitter = chela_transport::StreamEmitter::new(
+            Box::new(Sink(Arc::clone(&charged_out))),
+            "test-agent",
+        );
+        let charged = chela_tools::budget::ProactiveBudget::new(chela_tools::budget::Limits {
+            max_wakes: 2,
+            ..Default::default()
+        });
+        let charged_hub = chela_kernel::wake::WakeHub::new(chela_kernel::wake::MIN_WAKE_GAP);
+        charged_hub.arm();
+        assert!(super::wake_gate(
+            Some(&charged),
+            &charged_hub,
+            &charged_emitter
+        ));
+        let charged_written =
+            String::from_utf8(charged_out.lock().expect("lock").clone()).expect("utf8");
+        let charges: Vec<serde_json::Value> = charged_written
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one JSON event per line"))
+            .filter(|event: &serde_json::Value| event["type"] == "budget_charge")
+            .collect();
+        assert_eq!(charges.len(), 1, "{charged_written}");
+        assert_eq!(charges[0]["kind"], "wake");
+        assert_eq!(charges[0]["spent"], 1);
+        assert_eq!(charges[0]["max"], 2);
+
+        // No budget: free, and nothing is emitted.
+        let free = Arc::new(Mutex::new(Vec::new()));
+        let free_emitter =
+            chela_transport::StreamEmitter::new(Box::new(Sink(Arc::clone(&free))), "test-agent");
+        assert!(super::wake_gate(None, &hub, &free_emitter));
+        assert!(free.lock().expect("lock").is_empty());
     }
 
     impl super::Cli {

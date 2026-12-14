@@ -747,6 +747,12 @@ impl ProactiveBudget {
         // Raising limits is the remedy only for a reached limit, not for a write failure or an unknown cost.
         let hint = if reason.starts_with("max_") {
             ": they can resume with --proactive-raise-limits and higher --proactive-max-* limits"
+        } else if reason.starts_with("cost unknown") {
+            ": they must start a new session (raising the limits does not reopen an unknown-cost close)"
+        } else if reason.starts_with("proactive state write failed")
+            || reason.starts_with("stored proactive state unreadable")
+        {
+            ": they must fix the session database and start a new session"
         } else {
             "."
         };
@@ -988,13 +994,29 @@ mod tests {
             "proactive_budget_exhausted: max_spawns 20 reached; no new agent can start in this session. Tell the operator: they can resume with --proactive-raise-limits and higher --proactive-max-* limits"
         );
         // Only a reached limit names the raise; raising limits is not the remedy for other closes.
+        // chela#1059 item 7: an unknown cost and a write failure each name an action the
+        // operator can take.
         assert_eq!(
             ProactiveBudget::limit_error("proactive state write failed: disk I/O error"),
-            "proactive_budget_exhausted: proactive state write failed: disk I/O error; no new agent can start in this session. Tell the operator."
+            "proactive_budget_exhausted: proactive state write failed: disk I/O error; no new agent can start in this session. Tell the operator: they must fix the session database and start a new session"
         );
         assert_eq!(
             ProactiveBudget::limit_error("cost unknown (a child call had no price) with a max_usd cap set"),
-            "proactive_budget_exhausted: cost unknown (a child call had no price) with a max_usd cap set; no new agent can start in this session. Tell the operator."
+            "proactive_budget_exhausted: cost unknown (a child call had no price) with a max_usd cap set; no new agent can start in this session. Tell the operator: they must start a new session (raising the limits does not reopen an unknown-cost close)"
+        );
+    }
+
+    /// chela#1059 item 7: the refusal text names the action an operator can take, not
+    /// only "Tell the operator". Pinned exactly: the model reads this string.
+    #[test]
+    fn refusal_for_unknown_cost_names_an_action() {
+        assert_eq!(
+            ProactiveBudget::limit_error("cost unknown (a child was stopped before it exited) with a max_usd cap set"),
+            "proactive_budget_exhausted: cost unknown (a child was stopped before it exited) with a max_usd cap set; no new agent can start in this session. Tell the operator: they must start a new session (raising the limits does not reopen an unknown-cost close)"
+        );
+        assert_eq!(
+            ProactiveBudget::limit_error("stored proactive state unreadable"),
+            "proactive_budget_exhausted: stored proactive state unreadable; no new agent can start in this session. Tell the operator: they must fix the session database and start a new session"
         );
     }
 
@@ -1367,6 +1389,44 @@ mod tests {
         );
         let refused = again.charge(Kind::Wake).expect_err("still closed");
         assert_eq!(refused.reason, reason);
+    }
+
+    /// chela#1059 item 7 / plan r2: the cost-unknown hint says a raise does not reopen that
+    /// close, so this pins the behaviour to the text: a raise keeps it (`kept_closed`), the
+    /// budget is closed again from the stored unknown flags, and the next charge is refused
+    /// with the same reason.
+    #[test]
+    fn raise_keeps_a_cost_unknown_close() {
+        let (_p, store, b) = attached(
+            "raise-keeps-cost-unknown",
+            Limits {
+                max_usd: Some(1.0),
+                ..limits(1, 5, 5)
+            },
+        );
+        b.charge(Kind::Wake).expect("wake");
+        b.add_cost_from(None, None, "a child was stopped before it exited");
+        let reason = "cost unknown (a child was stopped before it exited) with a max_usd cap set";
+        assert_eq!(b.exhausted().as_deref(), Some(reason));
+        assert_eq!(stored(&store).closed.as_deref(), Some(reason));
+        let again = ProactiveBudget::new(Limits {
+            max_usd: Some(5.0),
+            ..limits(4, 5, 5)
+        });
+        let restore = again.attach_ledger(store.proactive_ledger().expect("ledger"), true);
+        assert_eq!(restore.kept_closed.as_deref(), Some(reason));
+        assert!(restore.raised.is_some(), "the new limits were asked for");
+        assert_eq!(
+            again.exhausted().as_deref(),
+            Some(reason),
+            "a raise reopened a cost-unknown close, but the refusal text says it cannot"
+        );
+        assert_eq!(stored(&store).closed.as_deref(), Some(reason));
+        assert_eq!(stored(&store).max_usd, Some(5.0), "the raise is stored");
+        assert_eq!(
+            again.charge(Kind::Wake).expect_err("still closed").reason,
+            reason
+        );
     }
 
     /// chela#1338: an unreadable-row close and a late-attach close survive a raise.

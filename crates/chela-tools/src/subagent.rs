@@ -1668,16 +1668,19 @@ impl SubagentContext {
                 None
             }
         };
-        let cost = result
+        let reported = result
             .as_ref()
             .and_then(|r| r.cost.as_ref())
             .and_then(ChildCost::exact_usd);
-        *spent = cost;
         // chela#999 PR-2: every end after a start reports its cost once, here. No result, no
         // cost object, or a partial one is an unknown cost (fail closed under a cap).
         // chela#1059 L3: a child that did not exit by itself may have left a forged report: its
         // figure still counts (spend never goes down) and the cost is also unknown.
         let exited_itself = matches!(&outcome, Wait::Exited(exit) if exit.code().is_some());
+        // chela#1059 item 3: the forged figure must not flow upward either. The budget
+        // charge below still counts it, but `spent` and the End note report unknown.
+        let cost = reported.filter(|_| exited_itself);
+        *spent = cost;
         let finish = |status: &'static str| {
             if let Some(budget) = &self.budget {
                 match result.as_ref().and_then(|r| r.cost.as_ref()) {
@@ -4368,6 +4371,34 @@ mod tests {
         assert_parent_outcome(parent, "bgpanic", 0, Some("child_credit_status_unknown"));
     }
 
+    /// chela#1059 item 9a: the background worker's `catch_unwind` arm is a budget close,
+    /// not only a credit stop — a panic may have spent what nobody saw.
+    #[test]
+    fn a_background_panic_closes_a_capped_budget() {
+        let f = Fixture::new("bgpanic-budget", &writes("x"));
+        let mut ctx = f.ctx();
+        ctx.on_note = Some(Arc::new(|note| {
+            assert!(!matches!(note, SubagentNote::Start { .. }), "sink exploded");
+            Ok(())
+        }));
+        let budget = Arc::new(ProactiveBudget::new(Limits {
+            max_usd: Some(1.0),
+            ..Limits::default()
+        }));
+        ctx.budget = Some(Arc::clone(&budget));
+        let ctx = Arc::new(ctx);
+        ctx.dispatch("bgpb", &call_for("bgpb", r#","run_in_background":true"#).2)
+            .expect("started");
+        assert!(
+            ctx.background.wait(Duration::from_secs(10)),
+            "a panicked background agent was never reported"
+        );
+        assert_eq!(
+            budget.cost_closed().as_deref(),
+            Some("cost unknown (a subagent panicked) with a max_usd cap set")
+        );
+    }
+
     /// chela#1011 UX4 T21: `snapshot()` lists each running background agent by its
     /// registry name and empties as they finish; `outstanding()` is unchanged.
     #[test]
@@ -5621,6 +5652,40 @@ mod tests {
         ctx.run_blocking("a", CALL).expect("ok");
         assert_eq!(budget.exhausted(), None);
         assert_eq!(budget.spent().usd, 0.0);
+    }
+
+    /// chela#1059 item 3: a child stopped before it exited may leave a forged result.json.
+    /// Its figure still counts (spend never goes down) but the cost reported upward is
+    /// unknown: `*spent` and the End note's `cost_usd` are `None`, not the forged figure.
+    #[test]
+    fn a_stopped_childs_forged_cost_is_not_reported() {
+        let f = Fixture::new("l3-forged", &format!("{}\nkill -9 $$", writes("x")));
+        let (ctx, budget, seen) = budgeted(
+            &f,
+            Limits {
+                max_usd: Some(100.0),
+                ..Limits::default()
+            },
+        );
+        let parsed = ctx.parse("a", CALL).expect("parse");
+        let mut spent = Some(1.0);
+        let _ = ctx.run_parsed("a", parsed, false, &mut spent);
+        assert_eq!(spent, None, "a stopped child's cost is unknown upward");
+        assert_eq!(
+            budget.spent().usd,
+            0.5,
+            "the forged figure still counts in the budget"
+        );
+        let end = seen
+            .lock()
+            .expect("lock")
+            .iter()
+            .find_map(|note| match note {
+                SubagentNote::End { cost_usd, .. } => Some(*cost_usd),
+                _ => None,
+            })
+            .expect("an End note");
+        assert_eq!(end, None, "a stopped child's End cost is unknown");
     }
 
     /// chela#1059 L3/L9: a child the runner stopped for a stall: its cost is unknown too.
