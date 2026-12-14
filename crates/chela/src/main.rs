@@ -93,7 +93,7 @@ USAGE:
     chela sessions search <q> [--all-cwd] [--raw] [--limit N]
     chela sessions show <id> [--all-cwd] [--full]
     chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
-    chela mcp list|add|remove|check\n    chela --help | --version
+    chela mcp list|add|remove|check|enable|disable|test\n    chela --help | --version
 
 OPTIONS:
     -p, --prompt <task>       Task to run (required for a one-shot run)
@@ -4547,9 +4547,23 @@ fn base_url_or_fail(
     })
 }
 
-/// chela#651 P1a: `emitter = Some(..)` makes the runtime's observer write to
-/// THAT emitter (the session spool), so every kernel event shares its seq
-/// counter and fail-closed latch; `None` builds the usual stdout/log emitter.
+fn mcp_server_config(
+    entry: &chela_kernel::config::McpServerEntry,
+    verbose: bool,
+) -> chela_rpc::McpServerConfig {
+    chela_rpc::McpServerConfig {
+        command: entry.command.clone(),
+        url: entry.url.clone(),
+        auth_token: entry.auth_token.clone(),
+        args: entry.args.clone(),
+        env: entry.env.clone(),
+        cwd: entry.cwd.clone(),
+        timeout_secs: entry.timeout_secs,
+        verbose,
+    }
+}
+
+/// chela#651 P1a: map runtime construction failures through the session emitter.
 fn build_mcp_runtime(
     life: Option<&lifetime::Lifetime>,
     emitter: &StreamEmitter,
@@ -5108,23 +5122,7 @@ fn build_runtime_with_emitter(
         let mcp_configs: std::collections::HashMap<String, chela_rpc::McpServerConfig> =
             mcp_servers
                 .iter()
-                .map(|(name, entry)| {
-                    (
-                        name.clone(),
-                        chela_rpc::McpServerConfig {
-                            command: entry.command.clone(),
-                            url: entry.url.clone(),
-                            auth_token: entry.auth_token.clone(),
-                            args: entry.args.clone(),
-                            env: entry.env.clone(),
-                            cwd: entry.cwd.clone(),
-                            timeout_secs: entry.timeout_secs,
-                            // chela#517 B5: --verbose streams MCP stderr live;
-                            // default holds a bounded tail for failure dumps.
-                            verbose: options.verbose,
-                        },
-                    )
-                })
+                .map(|(name, entry)| (name.clone(), mcp_server_config(entry, options.verbose)))
                 .collect();
         let rt = build_mcp_runtime(lifetime, &emitter)?;
         match rt.block_on(chela_rpc::McpRegistry::from_config_while(
@@ -5955,23 +5953,7 @@ fn build_runtime_with_emitter(
             all_mcp_servers
                 .iter()
                 .filter(|(name, _)| admitted_names.contains(name.as_str()))
-                .map(|(name, entry)| {
-                    (
-                        name.clone(),
-                        chela_rpc::McpServerConfig {
-                            command: entry.command.clone(),
-                            url: entry.url.clone(),
-                            auth_token: entry.auth_token.clone(),
-                            args: entry.args.clone(),
-                            env: entry.env.clone(),
-                            cwd: entry.cwd.clone(),
-                            timeout_secs: entry.timeout_secs,
-                            // chela#517 B5: --verbose streams MCP stderr live;
-                            // default holds a bounded tail for failure dumps.
-                            verbose: options.verbose,
-                        },
-                    )
-                })
+                .map(|(name, entry)| (name.clone(), mcp_server_config(entry, options.verbose)))
                 .collect();
         if !memory_mcp_configs.is_empty() {
             let memory_rt = if lifetime.is_some() {

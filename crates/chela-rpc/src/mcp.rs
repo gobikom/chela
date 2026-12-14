@@ -121,13 +121,58 @@ pub struct McpServerConfig {
     pub verbose: bool,
 }
 
+/// Controls whether the client emits or retains server diagnostics.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum McpDiagnostics {
+    #[default]
+    Normal,
+    /// Discard child stderr and suppress client diagnostics. Returned errors
+    /// are not redacted; callers must not display them in a secret-free UI.
+    Silent,
+}
+
+impl McpDiagnostics {
+    fn enabled(self) -> bool {
+        self == Self::Normal
+    }
+
+    fn log(self, args: std::fmt::Arguments<'_>) {
+        self.diag(args, false);
+    }
+
+    fn diag(self, args: std::fmt::Arguments<'_>, best_effort: bool) {
+        if !self.enabled() {
+            return;
+        }
+        #[cfg(test)]
+        TEST_DIAGNOSTICS.with(|lines| lines.borrow_mut().push(args.to_string()));
+        if best_effort {
+            // A drop may run while unwinding: never panic on a write error.
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "{args}");
+        } else {
+            eprintln!("{args}");
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DIAGNOSTICS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn take_test_diagnostics() -> Vec<String> {
+    TEST_DIAGNOSTICS.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
+}
+
 /// Stdio transport state: the spawned child and its piped streams.
 struct StdioIo {
     child: Child,
     stdin: tokio::io::BufWriter<tokio::process::ChildStdin>,
     stdout: BufReader<tokio::process::ChildStdout>,
     #[allow(dead_code)]
-    stderr_task: JoinHandle<()>,
+    stderr_task: Option<JoinHandle<()>>,
     /// chela#1126: registers the server's process group with the forced-exit sweep until
     /// the connection is dropped.
     _group: chela_policy::process_registry::TrackedGroup,
@@ -157,19 +202,28 @@ pub struct McpClient {
     request_id: u64,
     timeout: Duration,
     broken: bool,
+    diagnostics: McpDiagnostics,
 }
 
 impl McpClient {
-    /// Connect to an MCP server (spawning stdio or opening Streamable HTTP),
-    /// run the initialize handshake, and discover tools.
+    /// Connect to an MCP server with normal diagnostics.
     pub async fn connect(name: &str, config: &McpServerConfig) -> Result<Self, McpError> {
+        Self::connect_with(name, config, McpDiagnostics::default()).await
+    }
+
+    /// Connect with the given diagnostics policy, initialize, and discover tools.
+    pub async fn connect_with(
+        name: &str,
+        config: &McpServerConfig,
+        diagnostics: McpDiagnostics,
+    ) -> Result<Self, McpError> {
         let transport = match (&config.url, &config.command) {
             (Some(url), None) => {
                 Transport::Http(HttpIo::new(url.clone(), config.auth_token.clone())?)
             }
-            (None, Some(command)) => {
-                Transport::Stdio(Box::new(StdioIo::spawn(name, config, command).await?))
-            }
+            (None, Some(command)) => Transport::Stdio(Box::new(
+                StdioIo::spawn(name, config, command, diagnostics).await?,
+            )),
             _ => {
                 return Err(McpError::Protocol(
                     "exactly one of url or command must be set".into(),
@@ -188,6 +242,7 @@ impl McpClient {
             request_id: 0,
             timeout,
             broken: false,
+            diagnostics,
         };
 
         client.handshake().await?;
@@ -205,12 +260,18 @@ thread_local! {
 
 impl StdioIo {
     /// Spawn the child process and take its piped streams.
-    async fn spawn(name: &str, config: &McpServerConfig, command: &str) -> Result<Self, McpError> {
+    async fn spawn(
+        name: &str,
+        config: &McpServerConfig,
+        command: &str,
+        diagnostics: McpDiagnostics,
+    ) -> Result<Self, McpError> {
         Self::spawn_if(
             chela_policy::process_registry::process_tree_supervision_supported(),
             name,
             config,
             command,
+            diagnostics,
         )
         .await
     }
@@ -222,6 +283,7 @@ impl StdioIo {
         name: &str,
         config: &McpServerConfig,
         command: &str,
+        diagnostics: McpDiagnostics,
     ) -> Result<Self, McpError> {
         if !supported {
             return Err(McpError::Spawn(format!(
@@ -232,7 +294,11 @@ impl StdioIo {
         cmd.args(&config.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(if diagnostics.enabled() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .kill_on_drop(true);
 
         if let Some(cwd) = &config.cwd {
@@ -281,16 +347,39 @@ impl StdioIo {
             .stdout
             .take()
             .ok_or_else(|| McpError::Spawn("stdout not captured".into()))?;
-        let child_stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| McpError::Spawn("stderr not captured".into()))?;
+        let stderr_task = if diagnostics.enabled() {
+            let child_stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| McpError::Spawn("stderr not captured".into()))?;
+            Some(Self::capture_stderr(
+                name.to_string(),
+                config.verbose,
+                child_stderr,
+                diagnostics,
+            ))
+        } else {
+            None
+        };
 
-        let server_name = name.to_string();
+        Ok(Self {
+            child,
+            stdin: tokio::io::BufWriter::new(child_stdin),
+            stdout: BufReader::new(child_stdout),
+            stderr_task,
+            _group: group,
+        })
+    }
+
+    fn capture_stderr(
+        server_name: String,
+        verbose: bool,
+        child_stderr: tokio::process::ChildStderr,
+        diagnostics: McpDiagnostics,
+    ) -> JoinHandle<()> {
         // chela#517 B5: verbose streams live; quiet holds a bounded tail for
         // the failure path.
-        let verbose = config.verbose;
-        let stderr_task = tokio::spawn(async move {
+        tokio::spawn(async move {
             let reader = BufReader::new(child_stderr);
             let mut lines = reader.lines();
             let mut held: std::collections::VecDeque<String> =
@@ -301,7 +390,7 @@ impl StdioIo {
                         if line.len() > MAX_LINE_BYTES {
                             let note = format!("line too long ({} bytes), truncated", line.len());
                             if verbose {
-                                eprintln!("[mcp:{server_name}:stderr] {note}");
+                                diagnostics.log(format_args!("[mcp:{server_name}:stderr] {note}"));
                             } else {
                                 held.push_back(note);
                                 if held.len() > STDERR_HELD_LINES {
@@ -311,7 +400,7 @@ impl StdioIo {
                             continue;
                         }
                         if verbose {
-                            eprintln!("[mcp:{server_name}:stderr] {line}");
+                            diagnostics.log(format_args!("[mcp:{server_name}:stderr] {line}"));
                         } else {
                             held.push_back(line);
                             if held.len() > STDERR_HELD_LINES {
@@ -338,14 +427,6 @@ impl StdioIo {
                     tails.push_back((server_name.clone(), held));
                 }
             }
-        });
-
-        Ok(Self {
-            child,
-            stdin: tokio::io::BufWriter::new(child_stdin),
-            stdout: BufReader::new(child_stdout),
-            stderr_task,
-            _group: group,
         })
     }
 }
@@ -499,6 +580,7 @@ impl McpClient {
         self.request_id += 1;
         let id = self.request_id;
         let req = jsonrpc::Request::new(id, method, params);
+        let diagnostics = self.diagnostics;
 
         let outcome = match &mut self.transport {
             Transport::Stdio(io) => {
@@ -509,14 +591,14 @@ impl McpClient {
                 tokio::time::timeout(self.timeout, async move {
                     io.stdin.write_all(line.as_bytes()).await?;
                     io.stdin.flush().await?;
-                    read_stdio_response(&name, &mut io.stdout, id).await
+                    read_stdio_response(&name, &mut io.stdout, id, diagnostics).await
                 })
                 .await
             }
             Transport::Http(io) => {
                 let name = self.name.clone();
                 let timeout = self.timeout;
-                tokio::time::timeout(timeout, io.send_request(&name, &req)).await
+                tokio::time::timeout(timeout, io.send_request(&name, &req, diagnostics)).await
             }
         };
 
@@ -526,7 +608,11 @@ impl McpClient {
                 self.broken = true;
                 // chela#517 B5: failure path — surface whatever the server
                 // said on stderr before failing (quiet mode held it back).
-                Err(annotate_with_stderr_tail(&self.name, e))
+                if diagnostics.enabled() && matches!(&self.transport, Transport::Stdio(_)) {
+                    Err(annotate_with_stderr_tail(&self.name, e))
+                } else {
+                    Err(e)
+                }
             }
             Err(_) => {
                 self.broken = true;
@@ -578,7 +664,10 @@ impl McpClient {
     /// Send shutdown notification. Called before drop.
     pub async fn shutdown(&mut self) {
         if let Err(e) = self.send_notification("shutdown", None).await {
-            eprintln!("[mcp:{}:shutdown] failed to notify: {e}", self.name);
+            self.diagnostics.log(format_args!(
+                "[mcp:{}:shutdown] failed to notify: {e}",
+                self.name
+            ));
         }
     }
 }
@@ -593,6 +682,7 @@ async fn read_stdio_response(
     server_name: &str,
     stdout: &mut BufReader<tokio::process::ChildStdout>,
     expected_id: u64,
+    diagnostics: McpDiagnostics,
 ) -> Result<jsonrpc::Response, McpError> {
     let mut buf = String::new();
     loop {
@@ -618,13 +708,15 @@ async fn read_stdio_response(
         let resp: jsonrpc::Response = match serde_json::from_str(trimmed) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("[mcp:{server_name}:parse-error] {e}: {trimmed}");
+                diagnostics.log(format_args!(
+                    "[mcp:{server_name}:parse-error] {e}: {trimmed}"
+                ));
                 continue;
             }
         };
 
         if resp.is_notification() {
-            eprintln!("[mcp:{server_name}:notification] {trimmed}");
+            diagnostics.log(format_args!("[mcp:{server_name}:notification] {trimmed}"));
             continue;
         }
 
@@ -632,10 +724,10 @@ async fn read_stdio_response(
             return Ok(resp);
         }
 
-        eprintln!(
+        diagnostics.log(format_args!(
             "[mcp:{server_name}:stale-response] expected id {expected_id}, got {:?}",
             resp.id
-        );
+        ));
     }
 }
 
@@ -659,6 +751,7 @@ impl HttpIo {
         &mut self,
         server_name: &str,
         req: &jsonrpc::Request,
+        diagnostics: McpDiagnostics,
     ) -> Result<jsonrpc::Response, McpError> {
         let mut request = self
             .client
@@ -676,7 +769,7 @@ impl HttpIo {
         let response = request
             .send()
             .await
-            .map_err(|e| McpError::Protocol(format!("POST {} failed: {e}", self.url)))?;
+            .map_err(|e| http_post_error(&self.url, e))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -701,7 +794,7 @@ impl HttpIo {
             .to_ascii_lowercase();
 
         if content_type.contains("text/event-stream") {
-            read_sse_response(server_name, response, req.id).await
+            read_sse_response(server_name, response.bytes_stream(), req.id, diagnostics).await
         } else {
             let body = response
                 .text()
@@ -742,13 +835,26 @@ impl HttpIo {
         let response = request
             .send()
             .await
-            .map_err(|e| McpError::Protocol(format!("POST {} failed: {e}", self.url)))?;
+            .map_err(|e| http_post_error(&self.url, e))?;
 
         let status = response.status();
         if !status.is_success() {
             return Err(http_status_error(status, &self.url));
         }
         Ok(())
+    }
+}
+
+fn http_post_error(url: &str, error: reqwest::Error) -> McpError {
+    if error.is_timeout() {
+        McpError::Timeout
+    } else if error.is_connect() {
+        McpError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            format!("POST {url} failed: {error}"),
+        ))
+    } else {
+        McpError::Protocol(format!("POST {url} failed: {error}"))
     }
 }
 
@@ -769,12 +875,13 @@ fn http_status_error(status: reqwest::StatusCode, url: &str) -> McpError {
 /// keepalive comments are skipped, mirroring the stdio id-matching loop.
 async fn read_sse_response(
     server_name: &str,
-    response: reqwest::Response,
+    stream: impl futures_util::Stream<Item = Result<impl AsRef<[u8]>, reqwest::Error>>,
     expected_id: u64,
+    diagnostics: McpDiagnostics,
 ) -> Result<jsonrpc::Response, McpError> {
     use futures_util::StreamExt;
 
-    let mut stream = response.bytes_stream();
+    tokio::pin!(stream);
     let mut buf: Vec<u8> = Vec::new();
     let mut data = String::new();
     loop {
@@ -790,7 +897,7 @@ async fn read_sse_response(
                 ));
             }
             Some(bytes) => {
-                buf.extend_from_slice(&bytes);
+                buf.extend_from_slice(bytes.as_ref());
                 if buf.len() > MAX_LINE_BYTES {
                     return Err(McpError::Protocol(format!(
                         "SSE frame exceeded {MAX_LINE_BYTES} bytes without a newline"
@@ -814,16 +921,20 @@ async fn read_sse_response(
                             match serde_json::from_str::<jsonrpc::Response>(&data) {
                                 Ok(resp) if resp.id == Some(expected_id) => return Ok(resp),
                                 Ok(resp) if resp.is_notification() => {
-                                    eprintln!("[mcp:{server_name}:notification] {data}");
+                                    diagnostics.log(format_args!(
+                                        "[mcp:{server_name}:notification] {data}"
+                                    ));
                                 }
                                 Ok(resp) => {
-                                    eprintln!(
+                                    diagnostics.log(format_args!(
                                         "[mcp:{server_name}:stale-response] expected id {expected_id}, got {:?}",
                                         resp.id
-                                    );
+                                    ));
                                 }
                                 Err(e) => {
-                                    eprintln!("[mcp:{server_name}:parse-error] {e}: {data}");
+                                    diagnostics.log(format_args!(
+                                        "[mcp:{server_name}:parse-error] {e}: {data}"
+                                    ));
                                 }
                             }
                             data.clear();
@@ -850,14 +961,13 @@ impl Drop for McpClient {
         #[cfg(unix)]
         {
             use chela_policy::process_registry::{signal, term_then_kill};
-            use std::io::Write as _;
+            let diagnostics = self.diagnostics;
             if let Transport::Stdio(io) = &mut self.transport {
                 if let Some(pid) = io.child.id().map(|p| p as i32).filter(|p| *p > 1) {
                     let child = &mut io.child;
-                    // stderr writes here never panic (a drop may run while unwinding).
                     let name = &self.name;
                     let note = |line: String| {
-                        let _ = writeln!(std::io::stderr(), "[mcp:{name}] {line}");
+                        diagnostics.diag(format_args!("[mcp:{name}] {line}"), true);
                     };
                     // Reap an already-exited leader before the first signal, so a server that
                     // exited on its own gets ESRCH (gone), not a spurious EPERM failure line.
@@ -944,13 +1054,80 @@ def respond(obj):
         }
     }
 
+    #[tokio::test]
+    async fn silent_sse_does_not_emit_event_payloads() {
+        let chunks = futures_util::stream::iter([Ok(
+            &b"data: CANARY-SSE\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n"[..],
+        )]);
+        let response = read_sse_response("sse", chunks, 1, McpDiagnostics::Silent)
+            .await
+            .unwrap();
+        assert_eq!(response.id, Some(1));
+        assert!(take_test_diagnostics().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_diagnostics_respect_policy_and_shutdown_is_silent() {
+        let script = mock_server_script(
+            r#"
+for line in sys.stdin:
+    req = json.loads(line)
+    if req['method'] == 'initialize':
+        sys.stderr.write('CANARY-SERR\n')
+        sys.stderr.flush()
+        print('CANARY-RAW', flush=True)
+        respond({'jsonrpc': '2.0', 'method': 'notifications/message', 'params': 'CANARY-NOTE'})
+        respond({'jsonrpc': '2.0', 'id': req['id'], 'result': {}})
+    elif req['method'] == 'tools/list':
+        respond({'jsonrpc': '2.0', 'id': req['id'], 'result': {'tools': []}})
+        break
+"#,
+        );
+        let path = write_script(&script);
+        let cfg = mock_config(&path, Some(5));
+        let mut normal = McpClient::connect("normal-diag", &cfg).await.unwrap();
+        let Transport::Stdio(io) = &mut normal.transport else {
+            unreachable!()
+        };
+        io.child.wait().await.unwrap();
+        io.stderr_task.as_mut().unwrap().await.unwrap();
+        drop(normal);
+        assert_eq!(take_stderr_tail("normal-diag"), ["CANARY-SERR"]);
+        assert_eq!(
+            take_test_diagnostics(),
+            [
+                "[mcp:normal-diag:parse-error] expected value at line 1 column 1: CANARY-RAW",
+                r#"[mcp:normal-diag:notification] {"jsonrpc": "2.0", "method": "notifications/message", "params": "CANARY-NOTE"}"#,
+            ]
+        );
+
+        let mut silent = McpClient::connect_with("silent-diag", &cfg, McpDiagnostics::Silent)
+            .await
+            .unwrap();
+        let Transport::Stdio(io) = &mut silent.transport else {
+            unreachable!()
+        };
+        assert!(io.stderr_task.is_none());
+        io.child.wait().await.unwrap();
+        silent.shutdown().await;
+        assert!(
+            silent.broken,
+            "shutdown must have attempted the write to the dead child"
+        );
+        drop(silent);
+        assert!(take_stderr_tail("silent-diag").is_empty());
+        assert!(take_test_diagnostics().is_empty());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
     /// chela#1178 T4: with process-tree supervision unsupported the server is refused
     /// before any spawn.
     #[tokio::test]
     async fn stdio_spawn_is_refused_with_zero_spawns_when_supervision_is_unsupported() {
         let config = mock_config(std::path::Path::new("/nonexistent"), None);
         let before = MCP_SPAWNS.with(std::cell::Cell::get);
-        let err = StdioIo::spawn_if(false, "srv", &config, "python3").await;
+        let err = StdioIo::spawn_if(false, "srv", &config, "python3", McpDiagnostics::Normal).await;
         assert!(matches!(err, Err(McpError::Spawn(_))));
         assert_eq!(MCP_SPAWNS.with(std::cell::Cell::get), before);
     }
@@ -1585,18 +1762,23 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn http_transport_connection_refused_is_error() {
+    async fn http_transport_connection_refused_is_io_error() {
         // Bind then immediately drop the listener so the port refuses connections.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
 
-        let config = http_config(format!("http://{addr}/mcp"));
+        let url = format!("http://{addr}/");
+        let config = http_config(url.clone());
         let err = match McpClient::connect("http-mock-refused", &config).await {
             Err(e) => e,
             Ok(_) => panic!("connection refused must fail connect"),
         };
-        assert!(!err.to_string().is_empty());
+        let McpError::Io(err) = err else {
+            panic!("expected I/O error, got {err:?}");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert!(err.to_string().starts_with(&format!("POST {url} failed: ")));
     }
 
     #[tokio::test]
@@ -1680,7 +1862,7 @@ for line in sys.stdin:
             timeout_secs: Some(5),
             verbose: false,
         };
-        let io = StdioIo::spawn("tracked", &config, "bash")
+        let io = StdioIo::spawn("tracked", &config, "bash", McpDiagnostics::Normal)
             .await
             .expect("spawn");
         let pgid = io.child.id().expect("pid") as i32;
@@ -1732,7 +1914,7 @@ for line in sys.stdin:
                         .build()
                         .expect("runtime");
                     rt.block_on(async {
-                        let _io = StdioIo::spawn("probe", &config, "bash")
+                        let _io = StdioIo::spawn("probe", &config, "bash", McpDiagnostics::Normal)
                             .await
                             .expect("spawn");
                         for _ in 0..100 {

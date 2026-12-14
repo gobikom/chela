@@ -1341,6 +1341,7 @@ chela-transport = 8847
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
+# chela#1333: silent diagnostics and typed HTTP errors (1084 -> 1177 measured); existing cap covers it.
 chela-rpc = 1540
 # 0 -> 4500 (epic chela#651 Phase 2 T1, a NEW crate, loc_bump measured from zero): chela-tui, the Rich
 # TUI client. 4500 is the whole-crate cap for T1-T6, fixed in the approved plan (N1/D2 option A, นุด
@@ -1887,7 +1888,9 @@ chela-tui = 4500
 # 18468 to 18493 (W2-C2 chela#1074, loc_bump): exact +25, --continue <id> without --result refused at parse, the chain-depth remedy, provenance passed to adopt_goal, the --continue help line, the refusal of --continue <id> with --orchestrate or --supervise (+7), and its remedy wording (+1). Measured 18468 at origin/main d8bf466, 18493 at this head via scripts/loc-gate.sh. No cap lowered.
 # chela#1322 and chela#1392: summary wiring in one-shot and interactive startup; measured 18468 before, 18526 after.
 # chela#1322 review round 1: emit the deduplicated flag (18526 -> 18530).
-chela = 18555
+# chela#1333: connector management and probe CLI (18530 -> 18729).
+# W3-G2 merged with origin/main b32c0185: both bumps apply, 18555 plus 199 is 18754, measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
+chela = 18754
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2258,8 +2261,9 @@ chela = 18555
 # chela#1322 A2: measured 92957 before, 92965 after; exact +8 in chela-kernel.
 # chela#1322 review round 1: exact +77 across chela-kernel, chela-transport, and chela.
 [total]
+# W3-G2 #1333 merged with origin/main b32c0185: total 93090 to 93382, this PR adds 292 over its base 93042. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 93382
 # chela#1423 main 4314b908 merged with origin/main 4314b908: total 93042 to 93090, this PR adds 48 over its base 92640. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 93090
 # W2-C2 chela#1074 merged with origin/main daf2ddbb: total 92640 to 92688, this PR adds 48 over its base 92230. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # W2-A chela#1374 merged with origin/main 2ef6b862: exact, recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # B71 chela#1317 merged with origin/main ff17bf6e: exact, recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

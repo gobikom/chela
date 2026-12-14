@@ -194,6 +194,33 @@ human interactive sessions stay on Claude Code until the final migration phase, 
 built early has no users. Because transport is stream-json from day one, the TUI is an
 add-on client, not a kernel change.
 
+### 5.1 MCP connector management (chela#1333)
+
+- `chela mcp list --json` returns one `{"servers":[...]}` object. Rows are sorted by
+  configured name and contain `name`, `valid`, `transport`, `target`, `enabled`,
+  `auth_token` (a boolean), `env_keys`, `invalid_env_keys`, and `timeout_secs`.
+  Invalid names and invalid targets are `null`. HTTP targets are origins; stdio targets
+  are command basenames matching `[A-Za-z0-9._+-]{1,64}`. Environment keys must match
+  `[A-Za-z_][A-Za-z0-9_]{0,63}`; other keys are counted, not shown. Text `list` shows
+  the argument count instead of the argument contents.
+- `chela mcp add NAME --command COMMAND --env-file FILE` imports `KEY=VALUE` lines
+  without putting values in argv. Blank and comment lines are ignored, duplicate or
+  invalid keys are rejected, and values may contain `=`. No env values are echoed.
+- `chela mcp enable|disable NAME [--json]` updates `autoload`, which controls loading
+  in future sessions. An already-matching setting does not rewrite config or create a backup.
+  JSON reports `name`, `enabled`, and `changed`.
+- `chela mcp test NAME [--json]` connects and discovers tools without invoking any.
+  Disabled connectors can be tested. JSON reports `name`, `status`, `tool_count`, and
+  `elapsed_ms`. Status is one of `ok`, `not_found`, `invalid_config`, `spawn_failed`,
+  `timeout`, `protocol_error`, or `io_error`; `tool_count` is null on failure.
+  The connect budget defaults to 10 seconds and is capped at 30 seconds. Exit codes
+  are 0 for OK, 1 for a failed probe, and 2 for usage errors.
+
+The CLI does not serialize secret fields or forward raw probe diagnostics. A
+well-shaped public label that happens to equal a secret stored elsewhere is out of
+scope. Testing a stdio connector executes the configured command; only test connectors
+whose configuration and executable you trust.
+
 ## 6. Steal Map (survey 2026-07-24)
 
 | Source | Take | Leave |

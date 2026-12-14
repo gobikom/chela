@@ -1,27 +1,66 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-fn cli(home: &Path, args: &[&str], code: i32) -> String {
+fn streams(home: &Path, args: &[&str], code: i32) -> (String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_chela"))
         .env("CHELA_HOME", home)
+        .env("NO_PROXY", "127.0.0.1")
+        .env_remove("no_proxy")
         .arg("mcp")
         .args(args)
         .output()
         .unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.status.code(), Some(code), "{text}");
-    assert!(!text.contains("CANARY-TOK-929") && !text.contains("CANARY-ENV-929"));
-    text
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    for stream in [&stdout, &stderr] {
+        assert!(
+            !stream.contains("CANARY-") && !stream.contains("SYNTHETIC_CANARY"),
+            "mcp {} exposed a secret canary",
+            args[0]
+        );
+    }
+    assert_eq!(output.status.code(), Some(code), "{stdout}{stderr}");
+    (stdout, stderr)
+}
+
+fn cli(home: &Path, args: &[&str], code: i32) -> String {
+    let (stdout, stderr) = streams(home, args, code);
+    stdout + &stderr
+}
+
+fn cli_json(home: &Path, args: &[&str], code: i32) -> Value {
+    let (stdout, _) = streams(home, args, code);
+    assert_eq!(stdout.lines().count(), 1, "{stdout:?}");
+    serde_json::from_str(&stdout).unwrap_or_else(|err| panic!("{args:?}: {err}: {stdout:?}"))
+}
+
+fn config(home: &Path, servers: Value) {
+    fs::write(
+        home.join("config.json"),
+        json!({"mcp_servers": servers}).to_string(),
+    )
+    .unwrap();
+}
+
+fn backup_count(home: &Path) -> usize {
+    fs::read_dir(home)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("config.json.bak-")
+        })
+        .count()
 }
 
 #[test]
@@ -39,7 +78,8 @@ fn round_trip_preserves_values_and_hides_secrets() {
     );
     assert!(add.contains("running sessions are unaffected"));
     let listed = cli(home, &["list"], 0);
-    assert!(listed.contains("new stdio sh --help") && listed.contains("auth_token=set env=[A,Z]"));
+    assert!(listed.contains("new stdio sh args=1") && listed.contains("auth_token=set env=[A,Z]"));
+    assert!(!listed.contains("--help"));
     assert!(!listed.contains("secret-path") && !listed.contains("hidden"));
     cli(
         home,
@@ -308,4 +348,354 @@ fn token_file_and_dash_prefix_diagnostics() {
     assert_eq!(cli(home, &["check"], 0).trim(), "remote: ok");
     assert!(cli(home, &add, 2).contains("server already exists"));
     assert!(!home.join("logs").exists());
+}
+
+#[test]
+fn management_commands_parse_only_their_documented_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    config(home, json!({"x": {"command": "/usr/bin/true"}}));
+    cli_json(home, &["list", "--json"], 0);
+    cli(home, &["enable", "x"], 0);
+    cli(home, &["disable", "x"], 0);
+    cli(home, &["test", "missing"], 1);
+    cli_json(home, &["test", "missing", "--json"], 1);
+    for args in [
+        &["test"][..],
+        &["enable", "a", "b"],
+        &["list", "--json", "extra"],
+        &["disable", "--json", "x"],
+        &["test", "missing", "--json", "extra"],
+    ] {
+        let (stdout, _) = streams(home, args, 2);
+        assert!(stdout.is_empty());
+    }
+}
+
+#[test]
+fn list_json_round_trips_sorted_servers_with_stable_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    assert_eq!(
+        cli_json(home, &["list", "--json"], 0),
+        json!({"servers": []})
+    );
+    cli(
+        home,
+        &["add", "z-http", "--url", "https://example.test/path"],
+        0,
+    );
+    cli(
+        home,
+        &[
+            "add",
+            "a-stdio",
+            "--command",
+            "/usr/bin/true",
+            "--timeout-secs",
+            "4",
+        ],
+        0,
+    );
+    assert_eq!(
+        cli_json(home, &["list", "--json"], 0),
+        json!({"servers": [
+            {"name":"a-stdio", "valid":true, "transport":"stdio", "target":"true", "enabled":true,
+             "auth_token":false, "env_keys":[], "invalid_env_keys":0, "timeout_secs":4},
+            {"name":"z-http", "valid":true, "transport":"http", "target":"https://example.test", "enabled":true,
+             "auth_token":false, "env_keys":[], "invalid_env_keys":0, "timeout_secs":null}
+        ]})
+    );
+}
+
+#[test]
+fn list_text_and_json_emit_only_public_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    config(
+        home,
+        json!({
+            "a-stdio": {"command":"/tmp/CANARY-DIR-1333/srv", "args":["--key", "CANARY-ARG-1333"],
+                "cwd":"/tmp/CANARY-CWD-1333", "env":{"Z":"CANARY-ENV-1333", "A":"CANARY-ENV-1333",
+                "TOKEN=SYNTHETIC_CANARY":"hidden"}, "auth_token":"CANARY-TOK-1333"},
+            "b-http": {"url":"https://CANARY-USER:CANARY-PW@h.example/CANARY-PATH?k=CANARY-Q#CANARY-FRAG"},
+            "c CANARY-NAME": {"command":"/usr/bin/true"},
+            "d-command": {"command":"/x/y/sk-CANARY-CMD?bad"},
+            "e-url": {"url":"CANARY-BAD-URL"}
+        }),
+    );
+    let text = cli(home, &["list"], 0);
+    assert!(text.contains("a-stdio stdio srv args=2"));
+    assert!(text.contains("auth_token=set env=[A,Z] (+1 invalid)"));
+    assert!(text.contains("b-http http https://h.example"));
+    assert!(text.contains("<server> stdio"));
+    assert!(text.contains("d-command stdio <command>"));
+    assert!(!text.contains("--key"));
+
+    let result = cli_json(home, &["list", "--json"], 0);
+    let rows = result["servers"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(
+        rows[0],
+        json!({"name":"a-stdio", "valid":true, "transport":"stdio", "target":"srv",
+        "enabled":true, "auth_token":true, "env_keys":["A", "Z"], "invalid_env_keys":1,
+        "timeout_secs":null})
+    );
+    assert_eq!(rows[1]["target"], "https://h.example");
+    assert_eq!(rows[2]["name"], Value::Null);
+    assert_eq!(rows[2]["valid"], false);
+    for row in &rows[3..] {
+        assert_eq!(row.get("target"), Some(&Value::Null));
+    }
+}
+
+#[test]
+fn toggles_persist_autoload_without_rewriting_on_noop() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let path = home.join("config.json");
+    config(
+        home,
+        json!({"x": {"command":"/usr/bin/true", "future":42, "env":{"A":"CANARY-TOGGLE"}}}),
+    );
+    assert_eq!(cli(home, &["disable", "x"], 0).trim(), "disabled x");
+    let disabled = fs::read(&path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&disabled).unwrap()["mcp_servers"]["x"],
+        json!({"command":"/usr/bin/true", "future":42, "env":{"A":"CANARY-TOGGLE"}, "autoload":false})
+    );
+    assert_eq!(
+        cli_json(home, &["list", "--json"], 0)["servers"][0]["enabled"],
+        false
+    );
+    assert_eq!(backup_count(home), 1);
+    assert_eq!(
+        cli_json(home, &["disable", "x", "--json"], 0),
+        json!({"name":"x", "enabled":false, "changed":false})
+    );
+    assert_eq!(fs::read(&path).unwrap(), disabled);
+    assert_eq!(backup_count(home), 1);
+    assert_eq!(
+        cli_json(home, &["enable", "x", "--json"], 0),
+        json!({"name":"x", "enabled":true, "changed":true})
+    );
+    assert_eq!(
+        cli_json(home, &["list", "--json"], 0)["servers"][0]["enabled"],
+        true
+    );
+    assert_eq!(backup_count(home), 2);
+}
+
+#[test]
+fn unknown_toggle_leaves_config_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let original = b"{ \"mcp_servers\": {} }\n";
+    let path = home.join("config.json");
+    fs::write(&path, original).unwrap();
+    for action in ["enable", "disable"] {
+        assert!(cli(home, &[action, "nosuch"], 1).contains("error: unknown server"));
+    }
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert_eq!(backup_count(home), 0);
+}
+
+#[test]
+fn add_env_file_preserves_values_without_echoing_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let env = home.join("env");
+    fs::write(
+        &env,
+        "# CANARY-COMMENT\r\n\r\nA=CANARY-ENV-2\r\nB=x=y\r\n_C=  CANARY-SPACES  \r\nEMPTY=\r\n",
+    )
+    .unwrap();
+    let (stdout, stderr) = streams(
+        home,
+        &[
+            "add",
+            "s",
+            "--command",
+            "/usr/bin/true",
+            "--env-file",
+            env.to_str().unwrap(),
+        ],
+        0,
+    );
+    assert_eq!(stdout.trim_end(), "added s");
+    assert!(stderr.is_empty());
+    assert!(!stdout.contains("x=y") && !stderr.contains("x=y"));
+    let value: Value =
+        serde_json::from_slice(&fs::read(home.join("config.json")).unwrap()).unwrap();
+    assert_eq!(
+        value["mcp_servers"]["s"]["env"],
+        json!({"A":"CANARY-ENV-2", "B":"x=y", "_C":"  CANARY-SPACES  ", "EMPTY":""})
+    );
+}
+
+#[test]
+fn bad_env_files_fail_without_disclosing_contents_or_editing_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let path = home.join("config.json");
+    let original = b"{ \"mcp_servers\": {} }\n";
+    fs::write(&path, original).unwrap();
+    let env = home.join("CANARY-ENV-FILE");
+    let args = [
+        "add",
+        "s",
+        "--command",
+        "/usr/bin/true",
+        "--env-file",
+        env.to_str().unwrap(),
+    ];
+    let check_unchanged = || {
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(backup_count(home), 0);
+    };
+    // Missing and symlink inputs are deterministic even when the test runs as root.
+    assert!(cli(home, &args, 1).contains("error: cannot read --env-file"));
+    check_unchanged();
+    let real = home.join("real-env");
+    fs::write(&real, "A=CANARY-SYMLINK").unwrap();
+    std::os::unix::fs::symlink(real, &env).unwrap();
+    assert!(cli(home, &args, 1).contains("error: cannot read --env-file"));
+    check_unchanged();
+    fs::remove_file(&env).unwrap();
+    fs::create_dir(&env).unwrap();
+    assert!(cli(home, &args, 1).contains("error: cannot read --env-file"));
+    check_unchanged();
+    fs::remove_dir(&env).unwrap();
+    for contents in [
+        "# comment\nCANARY-MISSING-EQUALS\n",
+        "A=first\nA=CANARY-DUPLICATE\n",
+        "\n1A=CANARY-INVALID-KEY\n",
+    ] {
+        fs::write(&env, contents).unwrap();
+        assert!(cli(home, &args, 1).contains("line 2"));
+        check_unchanged();
+    }
+}
+
+fn probe(home: &Path, name: &str, status: &str, tools: Option<usize>) {
+    let result = cli_json(home, &["test", name, "--json"], i32::from(status != "ok"));
+    assert_eq!(result["name"], name);
+    assert_eq!(result["status"], status);
+    assert_eq!(result.get("tool_count"), Some(&json!(tools)));
+    assert!(result["elapsed_ms"].is_u64(), "{result}");
+    assert_eq!(result.as_object().unwrap().len(), 4);
+}
+
+#[test]
+fn probe_missing_and_invalid_config_have_fixed_statuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    probe(home, "nosuch", "not_found", None);
+    fs::write(home.join("config.json"), "{ CANARY-BROKEN-CONFIG").unwrap();
+    probe(home, "x", "invalid_config", None);
+}
+
+#[test]
+fn probe_missing_command_reports_spawn_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    config(
+        home,
+        json!({"x": {"command":home.join("CANARY-MISSING-DIR/server")}}),
+    );
+    probe(home, "x", "spawn_failed", None);
+    assert_eq!(cli(home, &["test", "x"], 1).trim(), "x: spawn_failed");
+}
+
+#[test]
+fn probe_honors_configured_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    // Wait for EOF without replying or spawning a descendant that could keep a pipe open.
+    config(
+        home,
+        json!({"x": {"command":"/bin/sh", "args":["-c", "while IFS= read -r line; do :; done"], "timeout_secs":1}}),
+    );
+    let start = Instant::now();
+    probe(home, "x", "timeout", None);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "elapsed: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn probe_closed_loopback_port_reports_io_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    config(
+        home,
+        json!({"x": {"url":format!("http://{addr}/CANARY-HTTP-PATH"), "timeout_secs":2}}),
+    );
+    drop(listener);
+    probe(home, "x", "io_error", None);
+}
+
+// The fixture uses only POSIX sh and newline-delimited JSON-RPC. Echo request IDs
+// from the compact client messages so the fixture need not know their sequence.
+const STDIO_SERVER: &str = r#"
+mode=$1
+while IFS= read -r line; do
+    id=${line#*'"id":'}
+    id=${id%%[!0-9]*}
+    case $line in
+        *'"method":"initialize"'*)
+            case $mode in
+                error)
+                    printf '%s\n' 'CANARY-SERR' >&2
+                    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"CANARY-ERR"}}\n' "$id"
+                    continue ;;
+                noisy)
+                    printf '%s\n' 'CANARY-RAW' '{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"CANARY-NOTE"}}' ;;
+            esac
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id" ;;
+        *'"method":"tools/list"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"one","inputSchema":{"type":"object"}},{"name":"two","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+        *'"method":"shutdown"'*) exit 0 ;;
+    esac
+ done
+"#;
+
+fn fake_server(home: &Path, mode: &str) {
+    let script = home.join("fixture.sh");
+    fs::write(&script, STDIO_SERVER).unwrap();
+    config(
+        home,
+        json!({"x": {"command":"/bin/sh", "args":[json!(script), json!(mode)],
+        "timeout_secs":2, "autoload":false}}),
+    );
+}
+
+#[test]
+fn probe_protocol_error_does_not_leak_server_stderr_or_error_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fake_server(home, "error");
+    probe(home, "x", "protocol_error", None);
+    assert_eq!(cli(home, &["test", "x"], 1).trim(), "x: protocol_error");
+}
+
+#[test]
+fn probe_suppresses_malformed_lines_and_notifications() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fake_server(home, "noisy");
+    probe(home, "x", "ok", Some(2));
+}
+
+#[test]
+fn probe_counts_tools_even_for_disabled_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fake_server(home, "quiet");
+    probe(home, "x", "ok", Some(2));
+    assert_eq!(cli(home, &["test", "x"], 0).trim(), "x: ok (2 tools)");
 }

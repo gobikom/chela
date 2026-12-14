@@ -1,4 +1,5 @@
 use chela_kernel::config::{default_home, ChelaConfig, ConfigError};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -7,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "Usage: chela mcp list|add|remove|check";
+const USAGE: &str = "Usage: chela mcp list [--json] | add NAME [options] | remove NAME | check | enable NAME [--json] | disable NAME [--json] | test NAME [--json]";
 type Failure = (u8, String);
 
 fn usage(message: &str) -> Failure {
@@ -62,7 +63,15 @@ fn run_command(args: &[String]) -> Result<u8, Failure> {
         .as_slice()
     {
         ["--help" | "-h"] => println!("{USAGE}"),
-        ["list"] => list(&default_home().map_err(|_| usage("cannot resolve CHELA_HOME"))?)?,
+        ["list"] | ["list", "--json"] => list(&config_home()?, args.len() == 2)?,
+        ["enable" | "disable", name] | ["enable" | "disable", name, "--json"]
+            if valid_name(name) =>
+        {
+            toggle(name, args[0] == "enable", args.len() == 3)?
+        }
+        ["test", name] | ["test", name, "--json"] if valid_name(name) => {
+            return Ok(test_server(name, args.len() == 3));
+        }
         ["check"] => {
             return check(&default_home().map_err(|_| usage("cannot resolve CHELA_HOME"))?)
         }
@@ -96,13 +105,14 @@ fn http_url(value: &str) -> Option<url::Url> {
 
 fn parse_add(flags: &[&str]) -> Result<(Value, bool), Failure> {
     let mut entry = serde_json::Map::new();
-    let (mut args, mut token_file, mut replace) = (Vec::new(), None, false);
+    let (mut args, mut token_file, mut env_file, mut replace) = (Vec::new(), None, None, false);
     let mut iter = flags.iter().copied().enumerate();
     while let Some((index, flag)) = iter.next() {
         let (key, expected) = match flag {
             "--command" => ("command", "non-empty command"),
             "--url" => ("url", "http(s) URL"),
             "--auth-token-file" => ("auth_token", "non-empty file path"),
+            "--env-file" => ("env", "non-empty file path"),
             "--arg" => ("args", "argument string"),
             "--autoload" => ("autoload", "true or false"),
             "--timeout-secs" => ("timeout_secs", "integer 1..=86400"),
@@ -113,7 +123,10 @@ fn parse_add(flags: &[&str]) -> Result<(Value, bool), Failure> {
             "--replace" => return Err(usage("--replace given more than once")),
             _ => return Err(usage(&format!("unknown option (argument {})", index + 1))),
         };
-        if entry.contains_key(key) || (flag == "--auth-token-file" && token_file.is_some()) {
+        if entry.contains_key(key)
+            || (flag == "--auth-token-file" && token_file.is_some())
+            || (flag == "--env-file" && env_file.is_some())
+        {
             return Err(usage(&format!("{flag} given more than once")));
         }
         let invalid = || usage(&format!("invalid value for {flag}: expected {expected}"));
@@ -124,6 +137,10 @@ fn parse_add(flags: &[&str]) -> Result<(Value, bool), Failure> {
         let value = match flag {
             "--auth-token-file" if !value.is_empty() => {
                 token_file = Some(Path::new(value));
+                continue;
+            }
+            "--env-file" if !value.is_empty() && !value.starts_with('-') => {
+                env_file = Some(Path::new(value));
                 continue;
             }
             "--command" if !value.is_empty() => json!(value),
@@ -157,7 +174,47 @@ fn parse_add(flags: &[&str]) -> Result<(Value, bool), Failure> {
     if let Some(path) = token_file {
         entry.insert("auth_token".into(), json!(read_token(path)?));
     }
+    if let Some(path) = env_file {
+        entry.insert("env".into(), Value::Object(read_env(path)?));
+    }
     Ok((Value::Object(entry), replace))
+}
+
+fn read_env(path: &Path) -> Result<serde_json::Map<String, Value>, Failure> {
+    let unreadable = |_| (1, "error: cannot read --env-file".into());
+    let mut file = open_read(path).map_err(unreadable)?;
+    if !file.metadata().map_err(unreadable)?.is_file() {
+        return Err(unreadable(io::Error::other("not a regular file")));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(unreadable)?;
+    let mut env = serde_json::Map::new();
+    for (index, line) in text.split('\n').enumerate() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let invalid = || (1, format!("error: invalid --env-file line {}", index + 1));
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let (key, value) = line.split_once('=').ok_or_else(invalid)?;
+        if !env_key(key) || value.contains('\0') || env.contains_key(key) {
+            return Err(invalid());
+        }
+        env.insert(key.into(), json!(value));
+    }
+    Ok(env)
+}
+
+fn env_key(key: &str) -> bool {
+    key.len() <= 64
+        && key
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn config_home() -> Result<PathBuf, Failure> {
+    default_home().map_err(|_| usage("cannot resolve CHELA_HOME"))
 }
 
 fn read_token(path: &Path) -> Result<String, Failure> {
@@ -322,60 +379,174 @@ fn check_command(command: &str) -> Result<(), String> {
     ))
 }
 
-fn list(home: &Path) -> Result<(), Failure> {
+#[derive(Serialize)]
+struct ListRow<'a> {
+    name: Option<&'a str>,
+    valid: bool,
+    transport: &'static str,
+    target: Option<String>,
+    enabled: bool,
+    auth_token: bool,
+    env_keys: Vec<&'a str>,
+    invalid_env_keys: usize,
+    timeout_secs: Option<u64>,
+    #[serde(skip)]
+    arg_count: usize,
+}
+
+fn list(home: &Path, as_json: bool) -> Result<(), Failure> {
     let config = read_config(home)?;
     let mut entries: Vec<_> = config.mcp_servers().iter().collect();
     entries.sort_unstable_by_key(|(name, _)| *name);
-    if entries.is_empty() {
-        println!("no MCP servers configured");
-    }
-    for (name, entry) in entries {
-        let parsed_url = entry.url.as_deref().and_then(http_url);
-        if entry.command.is_none() && parsed_url.is_none() {
-            let label = if valid_name(name) {
-                name.as_str()
-            } else {
-                "<server>"
-            };
-            eprintln!("warning: server {label}: url is not http(s); review its config.json entry");
-        }
-        let (transport, target) = match &entry.command {
-            Some(command) => (
-                "stdio",
-                std::iter::once(command.as_str())
-                    .chain(entry.args.iter().map(String::as_str))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ),
-            None => (
+    let rows = entries.into_iter().map(|(name, entry)| {
+        let (transport, target) = if let Some(command) = &entry.command {
+            let target = Path::new(command)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| {
+                    (1..=64).contains(&name.len())
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+                })
+                .map(str::to_owned);
+            ("stdio", target)
+        } else {
+            (
                 "http",
-                parsed_url.map_or_else(
-                    || "<invalid URL>".into(),
-                    |url| url.origin().ascii_serialization(),
-                ),
-            ),
+                entry
+                    .url
+                    .as_deref()
+                    .and_then(http_url)
+                    .map(|url| url.origin().ascii_serialization()),
+            )
         };
-        let timeout = entry
-            .timeout_secs
-            .map_or_else(|| "default".into(), |n| n.to_string());
-        let token = if entry.auth_token.is_some() {
-            " auth_token=set"
-        } else {
-            ""
-        };
-        let mut keys: Vec<_> = entry.env.keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        let env = if keys.is_empty() {
-            String::new()
-        } else {
-            format!(" env=[{}]", keys.join(","))
-        };
-        println!(
-            "{name} {transport} {target} autoload={} timeout_secs={timeout}{token}{env}",
-            entry.autoload
-        );
+        let mut env_keys: Vec<_> = entry
+            .env
+            .keys()
+            .map(String::as_str)
+            .filter(|key| env_key(key))
+            .collect();
+        env_keys.sort_unstable();
+        ListRow {
+            name: valid_name(name).then_some(name.as_str()),
+            valid: valid_name(name),
+            transport,
+            target,
+            enabled: entry.autoload,
+            auth_token: entry.auth_token.is_some(),
+            invalid_env_keys: entry.env.len() - env_keys.len(),
+            env_keys,
+            timeout_secs: entry.timeout_secs,
+            arg_count: entry.args.len(),
+        }
+    });
+    if as_json {
+        println!("{}", json!({"servers": rows.collect::<Vec<_>>() }));
+    } else {
+        let mut rows = rows.peekable();
+        if rows.peek().is_none() {
+            println!("no MCP servers configured");
+        }
+        for row in rows {
+            let name = row.name.unwrap_or("<server>");
+            let transport = row.transport;
+            let target = row.target.as_deref().unwrap_or(if transport == "stdio" {
+                "<command>"
+            } else {
+                "<invalid URL>"
+            });
+            if transport == "http" && row.target.is_none() {
+                eprintln!(
+                    "warning: server {name}: url is not http(s); review its config.json entry"
+                );
+            }
+            let args = if transport == "stdio" {
+                format!(" args={}", row.arg_count)
+            } else {
+                String::new()
+            };
+            let timeout = row
+                .timeout_secs
+                .map_or_else(|| "default".into(), |n| n.to_string());
+            let token = if row.auth_token {
+                " auth_token=set"
+            } else {
+                ""
+            };
+            let env = if row.env_keys.is_empty() && row.invalid_env_keys == 0 {
+                String::new()
+            } else {
+                format!(" env=[{}]", row.env_keys.join(","))
+            };
+            let invalid = if row.invalid_env_keys == 0 {
+                String::new()
+            } else {
+                format!(" (+{} invalid)", row.invalid_env_keys)
+            };
+            println!("{name} {transport} {target}{args} autoload={} timeout_secs={timeout}{token}{env}{invalid}", row.enabled);
+        }
     }
     Ok(())
+}
+
+fn test_server(name: &str, as_json: bool) -> u8 {
+    let start = Instant::now();
+    let result = probe(name);
+    let status = result.as_ref().map_or_else(|status| *status, |_| "ok");
+    let tool_count = result.ok();
+    let elapsed_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    if as_json {
+        println!(
+            "{}",
+            json!({"name": name, "status": status, "tool_count": tool_count, "elapsed_ms": elapsed_ms})
+        );
+    } else if let Some(count) = tool_count {
+        println!("{name}: ok ({count} tools)");
+    } else {
+        println!("{name}: {status}");
+    }
+    u8::from(tool_count.is_none())
+}
+
+fn probe(name: &str) -> Result<usize, &'static str> {
+    use chela_rpc::{McpClient, McpDiagnostics, McpError};
+    let config = config_home()
+        .and_then(|home| read_config(&home))
+        .map_err(|_| "invalid_config")?;
+    let entry = config.mcp_servers().get(name).ok_or("not_found")?;
+    if entry
+        .url
+        .as_deref()
+        .is_some_and(|url| http_url(url).is_none())
+        || entry.command.as_deref().is_some_and(str::is_empty)
+    {
+        return Err("invalid_config");
+    }
+    let timeout_secs = entry.timeout_secs.unwrap_or(10).min(30);
+    let mut config = super::mcp_server_config(entry, false);
+    config.timeout_secs = Some(timeout_secs);
+    let runtime = tokio::runtime::Runtime::new().map_err(|_| "io_error")?;
+    runtime.block_on(async {
+        let budget = Duration::from_secs(timeout_secs);
+        let mut client = tokio::time::timeout(
+            budget,
+            McpClient::connect_with(name, &config, McpDiagnostics::Silent),
+        )
+        .await
+        .map_err(|_| "timeout")?
+        .map_err(|err| match err {
+            McpError::Spawn(_) => "spawn_failed",
+            McpError::Timeout => "timeout",
+            McpError::Io(_) => "io_error",
+            McpError::Protocol(_) | McpError::ToolCall(_) | McpError::ToolName(_) => {
+                "protocol_error"
+            }
+        })?;
+        let count = client.tools().len();
+        let _ = tokio::time::timeout(Duration::from_secs(1), client.shutdown()).await;
+        Ok(count)
+    })
 }
 
 struct Snapshot {
@@ -407,21 +578,50 @@ fn snapshot(path: &Path) -> Result<Option<Snapshot>, (&'static str, io::Error)> 
     Ok(Some(Snapshot { bytes, stamp }))
 }
 
+enum Edit {
+    Add(Value, bool),
+    Remove,
+    Toggle(bool),
+}
+
+fn toggle(name: &str, enabled: bool, as_json: bool) -> Result<(), Failure> {
+    let changed = edit_in(&config_home()?, name, Edit::Toggle(enabled), || {})?;
+    if as_json {
+        println!(
+            "{}",
+            json!({"name": name, "enabled": enabled, "changed": changed})
+        );
+    } else {
+        println!("{} {name}", if enabled { "enabled" } else { "disabled" });
+    }
+    Ok(())
+}
+
 fn edit(name: &str, entry: Option<Value>, replace: bool) -> Result<(), Failure> {
-    let home = default_home().map_err(|_| usage("cannot resolve CHELA_HOME"))?;
-    edit_in(&home, name, entry, replace, || {})?;
-    println!("applies to sessions started after this change; running sessions are unaffected");
+    let home = config_home()?;
+    let env_import = matches!(&entry, Some(entry) if entry.get("env").is_some());
+    edit_in(
+        &home,
+        name,
+        entry.map_or(Edit::Remove, |entry| Edit::Add(entry, replace)),
+        || {},
+    )?;
+    if env_import {
+        println!("added {name}");
+    } else {
+        println!("applies to sessions started after this change; running sessions are unaffected");
+    }
     Ok(())
 }
 
 fn edit_in(
     home: &Path,
     name: &str,
-    entry: Option<Value>,
-    replace: bool,
+    action: Edit,
     before_compare: impl FnOnce(),
-) -> Result<(), Failure> {
-    let add = entry.is_some();
+) -> Result<bool, Failure> {
+    let unknown = || (1, "error: unknown server".into());
+    let add = matches!(action, Edit::Add(..));
     let unchanged = |op, e: io::Error| before_rename(op, &e, None);
     if add {
         fs::create_dir_all(home).map_err(|e| unchanged("create config directory", e))?;
@@ -429,7 +629,11 @@ fn edit_in(
         .try_exists()
         .map_err(|e| unchanged("stat config directory", e))?
     {
-        return Err(usage("server does not exist"));
+        return Err(if matches!(action, Edit::Toggle(_)) {
+            unknown()
+        } else {
+            usage("server does not exist")
+        });
     }
     let _lock = lock(home)?;
     let path = home.join("config.json");
@@ -443,13 +647,34 @@ fn edit_in(
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or_else(|| usage("mcp_servers must be an object"))?;
-    if let Some(entry) = entry {
-        if !replace && servers.contains_key(name) {
-            return Err(usage("server already exists; pass --replace"));
+    match action {
+        Edit::Add(entry, replace) => {
+            if !replace && servers.contains_key(name) {
+                return Err(usage("server already exists; pass --replace"));
+            }
+            servers.insert(name.into(), entry);
         }
-        servers.insert(name.into(), entry);
-    } else if servers.remove(name).is_none() {
-        return Err(usage("server does not exist"));
+        Edit::Remove => {
+            if servers.remove(name).is_none() {
+                return Err(usage("server does not exist"));
+            }
+        }
+        Edit::Toggle(enabled) => {
+            let entry = servers.get_mut(name).ok_or_else(unknown)?;
+            let entry = entry
+                .as_object_mut()
+                .ok_or_else(|| (1, "error: invalid server config".into()))?;
+            let current = match entry.get("autoload") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(state)) => *state,
+                Some(_) => return Err((1, "error: invalid server config".into())),
+            };
+            if current == enabled {
+                validate(home, &value)?;
+                return Ok(false);
+            }
+            entry.insert("autoload".into(), json!(enabled));
+        }
     }
     validate(home, &value)?;
     let backup = old
@@ -479,7 +704,8 @@ fn edit_in(
     }
     temp.persist(path)
         .map_err(|e| failed("rename temporary file", e.error))?;
-    sync_directory(File::open(home).and_then(|dir| dir.sync_all()))
+    sync_directory(File::open(home).and_then(|dir| dir.sync_all()))?;
+    Ok(true)
 }
 
 fn sync_directory(result: io::Result<()>) -> Result<(), Failure> {
@@ -596,8 +822,8 @@ mod tests {
                     _ => fs::create_dir(&path).unwrap(),
                 }
             };
-            let entry = Some(json!({"command":"sh"}));
-            let (code, message) = edit_in(home, "srv", entry, false, swap_file).unwrap_err();
+            let entry = Edit::Add(json!({"command":"sh"}), false);
+            let (code, message) = edit_in(home, "srv", entry, swap_file).unwrap_err();
             assert_eq!(code, 3);
             let meta = fs::symlink_metadata(&path).unwrap();
             match swap {
@@ -642,8 +868,13 @@ mod tests {
         let home = dir.path();
         let _held = lock(home).unwrap();
         let start = Instant::now();
-        let error =
-            edit_in(home, "server", Some(json!({"command":"sh"})), false, || {}).unwrap_err();
+        let error = edit_in(
+            home,
+            "server",
+            Edit::Add(json!({"command":"sh"}), false),
+            || {},
+        )
+        .unwrap_err();
         assert_eq!(error, (3, "config.json is locked".into()));
         assert!(start.elapsed() >= Duration::from_secs(5));
         assert_eq!(fs::read_dir(home).unwrap().count(), 1);
