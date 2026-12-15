@@ -7486,6 +7486,9 @@ mod tests {
     /// returns the finished envelope. A denied-by-operator tool is covered by AC31.
     #[test]
     fn ac28_native_executor_routes_monitor_start() {
+        // chela#61 item 9: monitor_start reads the process cwd, which other tests in this
+        // binary change under this lock (the AC17 pairing, chela#1444 M3).
+        let _env = crate::test_env_lock();
         let mut executor = ChelaToolExecutor::new();
         let out = executor
             .execute(
@@ -7573,6 +7576,9 @@ mod tests {
     /// same as the native path, and a denied tool never reaches the executor.
     #[test]
     fn ac29_bridge_routes_monitor_tools() {
+        // chela#61 item 9: monitor_start reads the process cwd, which other tests in this
+        // binary change under this lock (the AC17 pairing, chela#1444 M3).
+        let _env = crate::test_env_lock();
         use crate::PolicyAwareBridge;
         use chela_kernel::BridgeToolHandler;
         use chela_policy::AllowAllPolicy;
