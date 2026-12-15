@@ -102,7 +102,9 @@ pub(crate) fn collect_signals<F: Fn()>(
                 drop(guard.take()); // publish + cancel
             }
             Ok(signal) => {
-                elog!("chela: second signal {signal}; exiting without waiting for the turn");
+                force_exit_line(&format!(
+                    "chela: second signal {signal}; exiting without waiting for the turn"
+                ));
                 exit(128 + signal);
                 return;
             }
@@ -155,7 +157,7 @@ impl SignalThread {
                         chela_providers::process_group::kill_all();
                         // chela#876 PR-A: put the tty back before `_exit` —
                         // destructors never run on this path.
-                        crate::plain_input::restore_tty_best_effort();
+                        crate::plain_input::restore_tty_forced();
                         // SAFETY: immediate process exit; no Rust state is relied on after it.
                         unsafe { libc::_exit(code) }
                     },
@@ -320,9 +322,8 @@ pub(crate) fn spawn_plain_signal_thread(
                         error => Err(error),
                     }
                 },
-                &flush_force_exit_notes,
                 plain_force_exit,
-                &|line| queue.note(line),
+                signal_hint_sink(queue),
             );
         })
         .map_err(|error| format!("spawn signal thread: {error}"))?;
@@ -387,9 +388,16 @@ fn plain_force_exit_sequence() {
 
 /// The sequence with the group sweep and the tty restore injectable: a test must not mark
 /// the process-wide registry as shutting down, nor reach the real terminal.
+///
+/// Worst case from the forced-exit decision to `_exit` (chela#60 M1), each step bounded:
+/// the signal line 200 ms (written by the caller), then here the renderer flush 200 ms,
+/// the restore 600 ms (TTY_LOCK wait 100 + escape write 200 + TTY_LOCK wait 100 +
+/// failed-apply line 200) and the sweep report 200 ms: 1.4 s in all, with a stalled
+/// stderr, a busy renderer, a held TTY_LOCK and a failed tcsetattr together. A stalled
+/// stderr alone costs 800 ms. The sweep itself sends signals only and does not wait.
 fn plain_force_exit_sequence_with(sweep: &dyn Fn() -> Vec<String>, restore: &dyn Fn()) {
-    // S2: drain queued notes while the tty is still valid. The signal loop flushes too;
-    // this is the direct (terminal Ctrl-C) path's only flush, and a second drain is a no-op.
+    // S2: drain queued notes while the tty is still valid; the only flush on every
+    // forced-exit path (signal loop and terminal Ctrl-C).
     flush_force_exit_notes();
     let failures = sweep();
     // chela#876 PR-A: put the tty back before `_exit` — destructors never run. chela#60:
@@ -447,35 +455,49 @@ fn plain_signal_loop(
         token,
         turn_running,
         wait,
-        &|| {},
         force_exit,
-        &|_| {},
+        Arc::new(|_| {}),
     );
 }
 
+/// The signal thread's idle-hint sink: the queue's note hook, else the bounded writer,
+/// never an unbounded stderr write (chela#60 item 3).
+fn signal_hint_sink(queue: Arc<crate::plain_input::InputQueue>) -> Arc<dyn Fn(&str) + Send + Sync> {
+    Arc::new(move |line| queue.note_or(line, &force_exit_line))
+}
+
 /// Generic over the wait and the force-exit so a test can drive it without
-/// real signals or ending the test process.
+/// real signals or ending the test process. The forced exit flushes the renderer itself
+/// (once, in [`plain_force_exit_sequence_with`]).
 fn plain_signal_loop_with(
     last_int: &std::sync::Mutex<Option<Instant>>,
     token: &CancellationToken,
     turn_running: &AtomicBool,
     mut wait: impl FnMut() -> Result<libc::c_int, libc::c_int>,
-    flush: &dyn Fn(),
     force_exit: impl Fn(libc::c_int),
-    note: &dyn Fn(&str),
+    note: Arc<dyn Fn(&str) + Send + Sync>,
 ) {
+    // chela#60 item 3: idle hints go, in order, to a helper thread, so a stalled one never
+    // keeps this (the only signal) thread from its next sigwait and the forced exit.
+    let (hints, queued) = std::sync::mpsc::channel::<String>();
+    let _ = std::thread::Builder::new()
+        .name("chela-hint".to_string())
+        .spawn(move || queued.iter().for_each(|line| note(&line)));
+    let hint = |line: &str| {
+        if hints.send(line.to_owned()).is_err() {
+            force_exit_line(line); // the helper did not spawn
+        }
+    };
     loop {
         match wait() {
             Ok(libc::SIGINT) => {
-                if sigint_is_second(last_int, token, turn_running, note) {
-                    flush();
+                if sigint_is_second(last_int, token, turn_running, &hint) {
                     force_exit(130);
                     return; // unreachable in production: force_exit always _exits
                 }
             }
             Ok(signal) => {
                 force_exit_line(&format!("chela: received signal {signal}; exiting"));
-                flush();
                 force_exit(128 + signal);
                 return; // unreachable in production: force_exit always _exits
             }
@@ -670,20 +692,20 @@ mod tests {
                 &token,
                 &turn_running,
                 || signals.next().unwrap_or(Err(libc::EINVAL)),
-                &|| {},
                 |code| {
                     forced.set(Some(code));
                     plain_force_exit_sequence_with(&|| vec!["group 7: EPERM".to_string()], &|| {
                         crate::plain_input::restore_tty_with(&|_| false, true)
                     });
                 },
-                &|_| {},
+                Arc::new(|_| {}),
             );
             let elapsed = started.elapsed();
             chela_policy::bounded_stderr::set_stderr_for_tests(None);
             crate::plain_input::test_reset_tty();
             assert!(forced.get().is_some(), "{signal_line}: no forced exit");
-            // Four bounded writes of 200 ms each; the invariant allows about 1 s in all.
+            // Four bounded writes of 200 ms each (800 ms); see the worst case stated on
+            // `plain_force_exit_sequence_with`.
             assert!(
                 elapsed < Duration::from_millis(1000),
                 "{signal_line}: forced exit took {elapsed:?} on a stalled stderr"
@@ -736,9 +758,8 @@ mod tests {
                     &token,
                     &running,
                     || signals.next().unwrap_or(Err(libc::EINVAL)),
-                    &|| {},
                     |code| forced.set(Some(code)),
-                    &|_| {},
+                    Arc::new(|_| {}),
                 );
                 let _ = done.send(forced.get());
             });
@@ -1215,33 +1236,122 @@ mod tests {
         );
     }
 
-    /// S2 (chela#1360): the signal loop flushes queued notes BEFORE the forced exit, so a
-    /// second SIGINT cannot drop them.
+    /// S2 (chela#1360): the forced-exit sequence flushes queued notes BEFORE it restores
+    /// the tty and exits, so a second SIGINT cannot drop them. chela#60 M1: it is the only
+    /// flush on the path (the signal loop no longer flushes first).
     #[test]
-    fn force_exit_flushes_before_exit() {
-        let token = token_with(false);
-        let turn_running = AtomicBool::new(true);
-        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-        let (fl, ex) = (Arc::clone(&order), Arc::clone(&order));
-        let forced = Cell::new(None);
-        let mut signals = vec![Ok(libc::SIGINT), Ok(libc::SIGINT)].into_iter();
-        plain_signal_loop_with(
-            &Default::default(),
-            &token,
-            &turn_running,
-            || signals.next().unwrap(),
-            &|| fl.lock().unwrap().push("flush"),
-            |code| {
-                ex.lock().unwrap().push("exit");
-                forced.set(Some(code));
-            },
-            &|_| {},
-        );
-        assert_eq!(forced.get(), Some(130));
+    fn force_exit_sequence_flushes_before_restore() {
+        let _lock = crate::plain_input::tty_test_lock();
+        let renderer = Arc::new(Mutex::new(TextRenderer::new()));
+        let inbox = renderer.lock().unwrap().agent_note_inbox();
+        inbox.lock().unwrap().push("exit note".into());
+        let _flush = ForceExitFlushReset::install(Some(Arc::downgrade(&renderer)));
+        let drained_at_restore = Cell::new(None);
+        plain_force_exit_sequence_with(&Vec::new, &|| {
+            drained_at_restore.set(Some(inbox.lock().unwrap().is_empty()));
+        });
         assert_eq!(
-            *order.lock().unwrap(),
-            ["flush", "exit"],
-            "the flush hook runs before the forced exit"
+            drained_at_restore.get(),
+            Some(true),
+            "the queued notes are flushed before the restore"
+        );
+    }
+
+    /// chela#60 item 3 (I1): production has ONE signal thread. Its first (idle) SIGINT's
+    /// hint stalls on a wedged terminal; the same loop still takes the second SIGINT and
+    /// forces the exit (130) within the bound.
+    #[test]
+    fn one_signal_thread_forces_exit_while_its_idle_hint_stalls() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let token = token_with(false);
+            let turn_running = AtomicBool::new(false);
+            let forced = Cell::new(None);
+            let mut signals = vec![Ok(libc::SIGINT), Ok(libc::SIGINT)].into_iter();
+            plain_signal_loop_with(
+                &Default::default(),
+                &token,
+                &turn_running,
+                || signals.next().unwrap_or(Err(libc::EINVAL)),
+                |code| forced.set(Some(code)),
+                Arc::new(move |_| {
+                    let _ = released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                }),
+            );
+            let _ = done.send(forced.get());
+        });
+        let forced = result.recv_timeout(Duration::from_millis(800));
+        drop(release);
+        assert_eq!(
+            forced,
+            Ok(Some(130)),
+            "the stalled idle hint kept the signal thread from the second SIGINT"
+        );
+    }
+
+    /// chela#60 item 3 (I1): with no note hook, the signal thread's hint falls back to the
+    /// bounded writer, never a synchronous write to the real stderr.
+    #[test]
+    fn signal_hint_sink_falls_back_to_the_bounded_writer() {
+        let recorder = StalledRecorder::default();
+        recorder.install();
+        let sink = signal_hint_sink(Arc::new(crate::plain_input::InputQueue::new(false)));
+        let started = Instant::now();
+        sink("chela: Ctrl-C again to exit");
+        let elapsed = started.elapsed();
+        chela_policy::bounded_stderr::set_stderr_for_tests(None);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "the fallback took {elapsed:?}"
+        );
+        assert!(
+            recorder.text().contains("chela: Ctrl-C again to exit"),
+            "the bounded override never saw the hint: {:?}",
+            recorder.text()
+        );
+    }
+
+    /// chela#60 M3: session mode's second terminal signal (its forced exit) writes its line
+    /// through the bounded writer and returns within the bound on a stalled stderr.
+    #[test]
+    fn session_second_signal_line_is_bounded() {
+        let recorder = StalledRecorder::default();
+        let exited = Arc::new(AtomicBool::new(false));
+        let guard = TerminalGuard {
+            flag: Arc::clone(&exited),
+            cancel: || {},
+        };
+        let seen = AtomicBool::new(false);
+        let mut signals = vec![Ok(libc::SIGTERM), Ok(libc::SIGTERM)].into_iter();
+        let code = Cell::new(None);
+        recorder.install();
+        let started = Instant::now();
+        collect_signals(
+            guard,
+            &seen,
+            || signals.next().unwrap_or(Err(libc::EINVAL)),
+            |c| code.set(Some(c)),
+        );
+        let elapsed = started.elapsed();
+        chela_policy::bounded_stderr::set_stderr_for_tests(None);
+        assert_eq!(code.get(), Some(128 + libc::SIGTERM));
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "the first signal ended the session"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "the second signal took {elapsed:?}"
+        );
+        assert!(
+            recorder.text().contains("chela: second signal 15"),
+            "the bounded override never saw the line: {:?}",
+            recorder.text()
         );
     }
 

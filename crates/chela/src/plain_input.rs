@@ -313,8 +313,14 @@ impl InputQueue {
     /// note path. `false` = the hook refused (renderer busy), so the caller writes it itself.
     /// A stdin-thread note: through the renderer when the hook is set, else stderr.
     pub(crate) fn note(&self, line: &str) {
+        self.note_or(line, &|line| elog!("{line}"));
+    }
+
+    /// [`note`](Self::note) with the caller's fallback for a refused or missing hook: the
+    /// signal thread's hint uses the bounded writer (chela#60 item 3).
+    pub(crate) fn note_or(&self, line: &str, fallback: &dyn Fn(&str)) {
         if !self.on_note.get().is_some_and(|hook| hook(Some(line))) {
-            elog!("{line}");
+            fallback(line);
         }
     }
 
@@ -749,9 +755,10 @@ fn restore_sequence_bounded<W: Write + Send + 'static>(mut w: W, wait: Duration)
     let spawned = std::thread::Builder::new().spawn(move || {
         // chela#876 review R2 (silent-failure pass): a failed restore write leaves the
         // terminal in mode 2004 — the user's shell then receives bracket markers around
-        // every future paste. Same errno-style warning as the tcsetattr failure.
+        // every future paste. Same errno-style warning as the tcsetattr failure, on the
+        // same caller-resolved writer, never the real stderr directly (chela#60 M2).
         if let Err(error) = write_restore_sequence(&mut w) {
-            elog!("chela: could not restore bracketed-paste mode ({error}); run `reset` if pastes echo escape text");
+            let _ = writeln!(w, "chela: could not restore bracketed-paste mode ({error}); run `reset` if pastes echo escape text");
         }
         let _ = w.flush();
         let _ = done.send(());
@@ -2446,6 +2453,35 @@ mod tests {
             TTY_STATE.load(Ordering::SeqCst),
             TTY_RESTORED,
             "the first restore publishes once its apply returns"
+        );
+    }
+
+    /// chela#60 M2: a failed escape write reports through the same (caller-resolved,
+    /// bounded) writer, not the real stderr.
+    #[test]
+    fn restore_escape_error_goes_to_the_bounded_writer() {
+        struct FailsEscape(Arc<Mutex<Vec<u8>>>);
+        impl Write for FailsEscape {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if buf.starts_with(b"\x1b[") {
+                    return Err(std::io::Error::other("wedged"));
+                }
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        assert!(restore_sequence_bounded(
+            FailsEscape(Arc::clone(&seen)),
+            Duration::from_millis(500)
+        ));
+        let text = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+        assert!(
+            text.contains("chela: could not restore bracketed-paste mode (wedged)"),
+            "the writer never saw the error line: {text:?}"
         );
     }
 
