@@ -380,18 +380,23 @@ fn flush_force_exit_notes() {
 /// Everything the plain forced exit does before `_exit`; each step is bounded, so the whole
 /// sequence is too (chela#1438, chela#1444 I1). Separate so a test can run it for real.
 fn plain_force_exit_sequence() {
-    plain_force_exit_sequence_with(&chela_providers::process_group::kill_all);
+    plain_force_exit_sequence_with(
+        &chela_policy::process_registry::kill_all_failures,
+        &crate::plain_input::restore_tty_best_effort,
+    );
 }
 
-/// The sequence with the group sweep injectable: a test must not mark the process-wide
-/// registry as shutting down.
-fn plain_force_exit_sequence_with(sweep: &dyn Fn()) {
+/// The sequence with the group sweep and the tty restore injectable: a test must not mark
+/// the process-wide registry as shutting down, nor reach the real terminal.
+fn plain_force_exit_sequence_with(sweep: &dyn Fn() -> Vec<String>, restore: &dyn Fn()) {
     // S2: drain queued notes while the tty is still valid. The signal loop flushes too;
     // this is the direct (terminal Ctrl-C) path's only flush, and a second drain is a no-op.
     flush_force_exit_notes();
-    sweep();
-    // chela#876 PR-A: put the tty back before `_exit` — destructors never run.
-    crate::plain_input::restore_tty_best_effort();
+    let failures = sweep();
+    // chela#876 PR-A: put the tty back before `_exit` — destructors never run. chela#60:
+    // before the sweep report, so the restore never waits on diagnostic delivery.
+    restore();
+    chela_policy::process_registry::report_sweep_failures(&failures);
 }
 
 /// chela#1444 I1: a forced-exit diagnostic, written with a bounded wait.
@@ -586,37 +591,113 @@ mod tests {
         token
     }
 
-    /// chela#1444 I1: the real forced-exit sequence (log line, flush, sweep, tty restore)
-    /// returns within its bounds while "stderr" is stalled for seconds.
+    /// A "stderr" that records each write, then stalls like a wedged terminal: a write that
+    /// bypasses the override (real stderr) is missing from the record (chela#58 M-1).
+    #[derive(Clone, Default)]
+    struct StalledRecorder(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for StalledRecorder {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl StalledRecorder {
+        fn install(&self) {
+            let me = self.clone();
+            chela_policy::bounded_stderr::set_stderr_for_tests(Some(std::rc::Rc::new(move || {
+                Box::new(me.clone())
+            })));
+        }
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// chela#61 item 10: puts the forced-exit renderer back to `None` when a test ends,
+    /// panic included, so no other test flushes a renderer it did not install.
+    struct ForceExitFlushReset;
+
+    impl ForceExitFlushReset {
+        fn install(renderer: Option<Weak<Mutex<TextRenderer>>>) -> Self {
+            set_force_exit_flush(renderer);
+            Self
+        }
+    }
+
+    impl Drop for ForceExitFlushReset {
+        fn drop(&mut self) {
+            set_force_exit_flush(None);
+        }
+    }
+
+    /// chela#1444 I1, chela#58 M-1, chela#61 item 7: the real forced-exit sequence, driven by
+    /// a SIGINT pair and by a SIGTERM, returns within its bound while "stderr" is stalled, and
+    /// every diagnostic on the way (the signal line, the 2004l escape, the failed-apply
+    /// message, the sweep failure) reaches the bounded override, not the real stderr.
     #[test]
     fn the_whole_forced_exit_sequence_is_bounded_on_a_stalled_stderr() {
         let _lock = crate::plain_input::tty_test_lock();
-        chela_policy::bounded_stderr::set_stderr_for_tests(Some(std::rc::Rc::new(|| {
-            Box::new(crate::plain_input::StalledWriter(Duration::from_secs(3)))
-        })));
-        crate::plain_input::test_claim_tty(true);
-        let token = token_with(false);
-        let turn_running = AtomicBool::new(false);
-        let mut signals = vec![Ok(libc::SIGTERM)].into_iter();
-        let started = Instant::now();
-        plain_signal_loop_with(
-            &Default::default(),
-            &token,
-            &turn_running,
-            || signals.next().unwrap(),
-            &|| {},
-            |_| plain_force_exit_sequence_with(&|| {}),
-            &|_| {},
-        );
-        let elapsed = started.elapsed();
-        chela_policy::bounded_stderr::set_stderr_for_tests(None);
-        let restored = crate::plain_input::test_tty_restored();
-        crate::plain_input::test_claim_tty(false);
-        assert!(restored, "the restore step ran");
-        assert!(
-            elapsed < Duration::from_millis(900),
-            "forced exit took {elapsed:?} on a stalled stderr"
-        );
+        let _flush = ForceExitFlushReset::install(None);
+        for (signals, signal_line) in [
+            (
+                vec![Ok(libc::SIGINT), Ok(libc::SIGINT)],
+                "chela: second SIGINT; exiting",
+            ),
+            (
+                vec![Ok(libc::SIGTERM)],
+                "chela: received signal 15; exiting",
+            ),
+        ] {
+            let recorder = StalledRecorder::default();
+            recorder.install();
+            crate::plain_input::test_seed_tty(0o17);
+            let token = token_with(false);
+            let turn_running = AtomicBool::new(false);
+            let mut signals = signals.into_iter();
+            let forced = Cell::new(None);
+            let started = Instant::now();
+            plain_signal_loop_with(
+                &Default::default(),
+                &token,
+                &turn_running,
+                || signals.next().unwrap_or(Err(libc::EINVAL)),
+                &|| {},
+                |code| {
+                    forced.set(Some(code));
+                    plain_force_exit_sequence_with(&|| vec!["group 7: EPERM".to_string()], &|| {
+                        crate::plain_input::restore_tty_with(&|_| false)
+                    });
+                },
+                &|_| {},
+            );
+            let elapsed = started.elapsed();
+            chela_policy::bounded_stderr::set_stderr_for_tests(None);
+            crate::plain_input::test_reset_tty();
+            assert!(forced.get().is_some(), "{signal_line}: no forced exit");
+            // Four bounded writes of 200 ms each; the invariant allows about 1 s in all.
+            assert!(
+                elapsed < Duration::from_millis(1000),
+                "{signal_line}: forced exit took {elapsed:?} on a stalled stderr"
+            );
+            let text = recorder.text();
+            for expected in [
+                signal_line,
+                "\x1b[?2004l",
+                "chela: could not restore terminal settings",
+                "[chela] exit sweep, group 7: EPERM",
+            ] {
+                assert!(
+                    text.contains(expected),
+                    "{signal_line}: the override never saw {expected:?}; it saw {text:?}"
+                );
+            }
+        }
     }
 
     #[test]

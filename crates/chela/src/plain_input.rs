@@ -707,7 +707,7 @@ pub(crate) fn restore_tty_best_effort() {
 /// [`restore_tty_best_effort`] with the termios apply injectable. Every stderr write is
 /// bounded (chela#1444 I1); a restore that finds another one RESTORING (chela#1444 M4)
 /// still does its own bounded escape write and idempotent apply from the kept copy.
-fn restore_tty_with(apply: &dyn Fn(&libc::termios) -> bool) {
+pub(crate) fn restore_tty_with(apply: &dyn Fn(&libc::termios) -> bool) {
     if let Some(t) = *SAVED_TERMIOS.lock().unwrap_or_else(|p| p.into_inner()) {
         *RESTORE_COPY.lock().unwrap_or_else(|p| p.into_inner()) = Some(t);
     }
@@ -761,19 +761,23 @@ pub(crate) fn tty_test_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Test support: pretend `enable_paste_mode` ran (no saved termios, so only the escape
-/// write is exercised); `release` puts the state back.
+/// Test support: pretend `enable_paste_mode` ran and saved a termios whose `c_lflag` is
+/// `lflag`, so a restore reaches its apply (chela#61 item 7). Call under [`tty_test_lock`].
 #[cfg(test)]
-pub(crate) fn test_claim_tty(claim: bool) {
-    TTY_STATE.store(
-        if claim { TTY_OWNED } else { TTY_NOT_OWNED },
-        Ordering::SeqCst,
-    );
+pub(crate) fn test_seed_tty(lflag: libc::tcflag_t) {
+    // SAFETY: a zeroed termios is a plain value; nothing applies it to a real tty.
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    t.c_lflag = lflag;
+    *SAVED_TERMIOS.lock().unwrap_or_else(|p| p.into_inner()) = Some(t);
+    TTY_STATE.store(TTY_OWNED, Ordering::SeqCst);
 }
 
+/// Test support: no saved termios, no kept copy, not owned.
 #[cfg(test)]
-pub(crate) fn test_tty_restored() -> bool {
-    TTY_STATE.load(Ordering::SeqCst) == TTY_RESTORED
+pub(crate) fn test_reset_tty() {
+    *SAVED_TERMIOS.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    *RESTORE_COPY.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    TTY_STATE.store(TTY_NOT_OWNED, Ordering::SeqCst);
 }
 
 #[cfg(test)]
@@ -2302,29 +2306,73 @@ mod tests {
         ));
     }
 
-    /// chela#1444 M4: a forced exit that finds a restore RESTORING still applies the saved
-    /// termios itself (idempotent), and leaves the first restore's state alone.
+    /// Test support: the bounded writers of this thread go to a sink, and the tty state is
+    /// reset when the test ends, panic included.
+    struct TtyFixture;
+
+    impl TtyFixture {
+        fn new() -> Self {
+            quiet_stderr();
+            test_reset_tty();
+            Self
+        }
+    }
+
+    impl Drop for TtyFixture {
+        fn drop(&mut self) {
+            chela_policy::bounded_stderr::set_stderr_for_tests(None);
+            test_reset_tty();
+        }
+    }
+
+    fn quiet_stderr() {
+        chela_policy::bounded_stderr::set_stderr_for_tests(Some(std::rc::Rc::new(|| {
+            Box::new(std::io::sink())
+        })));
+    }
+
+    /// chela#1444 M4, chela#61 item 7: the first restore is paused inside its apply (state
+    /// published as RESTORING through the real path); a forced restore that finds it still
+    /// applies the saved termios itself, from the known snapshot, and leaves the first
+    /// restore's state alone.
     #[test]
     fn a_forced_restore_that_finds_restoring_still_applies_its_own_tcsetattr() {
         let _lock = tty_test_lock();
-        TTY_STATE.store(TTY_RESTORING, Ordering::SeqCst);
-        // SAFETY: a zeroed termios is a plain value; nothing applies it to a real tty.
-        *RESTORE_COPY.lock().unwrap() = Some(unsafe { std::mem::zeroed() });
-        chela_policy::bounded_stderr::set_stderr_for_tests(Some(std::rc::Rc::new(|| {
-            Box::new(Vec::new())
-        })));
+        let _tty = TtyFixture::new();
+        test_seed_tty(0o17);
+        let (in_apply, applying) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let first = std::thread::spawn(move || {
+            quiet_stderr();
+            restore_tty_with(&|_| {
+                let _ = in_apply.send(());
+                let _ = released.recv_timeout(Duration::from_secs(5));
+                true
+            });
+        });
+        applying
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the first restore reached its apply");
         let calls = std::cell::Cell::new(0);
-        restore_tty_with(&|_| {
+        let seen = std::cell::Cell::new(None);
+        restore_tty_with(&|t| {
             calls.set(calls.get() + 1);
+            seen.set(Some(t.c_lflag));
             true
         });
-        chela_policy::bounded_stderr::set_stderr_for_tests(None);
-        *RESTORE_COPY.lock().unwrap() = None;
-        let state = TTY_STATE.swap(TTY_NOT_OWNED, Ordering::SeqCst);
+        let state = TTY_STATE.load(Ordering::SeqCst);
+        drop(release);
+        first.join().expect("first restore");
         assert_eq!(calls.get(), 1, "the second restorer must apply its own");
+        assert_eq!(seen.get(), Some(0o17), "from the known snapshot");
         assert_eq!(
             state, TTY_RESTORING,
             "the first restore's state is untouched"
+        );
+        assert_eq!(
+            TTY_STATE.load(Ordering::SeqCst),
+            TTY_RESTORED,
+            "the first restore publishes once its apply returns"
         );
     }
 
