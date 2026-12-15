@@ -16,8 +16,8 @@ sys.path.insert(0, str(BENCH))
 
 import report  # noqa: E402
 import run  # noqa: E402
-from test_run import (CC_INIT, CC_RESULT, TRAILER, _jsonl, _trailer, ctx, rec, run_main,  # noqa: E402,F401
-                      sandbox_on, write_task)
+from test_run import (CC_INIT, CC_RESULT, TRAILER, _fake_homes, _jsonl, _trailer, ctx, rec,  # noqa: E402,F401
+                      run_main, sandbox_on, write_task)
 
 
 # --- S4: one arm without a counted run is a non-zero exit ---------------------------------------------
@@ -56,6 +56,11 @@ def test_an_arm_with_no_counted_run_exits_5_when_another_arm_counted(tmp_path, m
 
 
 def test_an_arm_stopped_after_a_counted_run_exits_5_with_an_incomplete_trailer(tmp_path, monkeypatch, capsys):
+    # codex-sol is a paired arm: its preflight reads the login. A fake one, beside the task root,
+    # never the operator's real ~/.codex.
+    homes = tmp_path.parent / (tmp_path.name + "-homes")
+    homes.mkdir()
+    _fake_homes(homes, monkeypatch)
     write_task(tmp_path, "t1")
     monkeypatch.setattr(run, "sandbox_available", lambda: True)
     monkeypatch.setattr(run, "read_load1", lambda: 0.5)

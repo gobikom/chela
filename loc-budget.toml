@@ -2286,8 +2286,9 @@ chela = 19160
 # chela#1322 review round 1: exact +77 across chela-kernel, chela-transport, and chela.
 # chela#1398 merged with origin/main 68a0d539: the chela-orchestrate and chela rows above apply on the merged tree, measured via scripts/loc-gate.sh. No cap lowered.
 [total]
-# 94139 -> 94154 (CI-HOSTED, loc_bump): exact +15, the chela-orchestrate row above. Measured 94139 at origin/main 70660f5a, 94154 at this head via scripts/loc-gate.sh. No cap lowered.
+# bench/hermetic-auth-store resync onto main b53c828c merged with origin/main b53c828c: total 94154 to 94154, this PR adds 0 over its base 94139. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 max = 94154
+# 94139 -> 94154 (CI-HOSTED, loc_bump): exact +15, the chela-orchestrate row above. Measured 94139 at origin/main 70660f5a, 94154 at this head via scripts/loc-gate.sh. No cap lowered.
 # 94113 -> 94139 (g3 fix round 1 chela#1412 chela#1416 chela#1429): exact +26, the chela and chela-context rows above. Measured 94113 at cc7946da, 94139 at this head via scripts/loc-gate.sh. No cap lowered.
 # 94087 -> 94113 (g3 chela#1412 chela#1416 chela#1429): exact +26, the chela and chela-context rows above. Measured 94087 at base 903b213e, 94113 at this head via scripts/loc-gate.sh. No cap lowered.
 # W3-A (#1421) merged with origin/main 631deb86: total 94012 to 94087, this PR adds 75 over its base 93809. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

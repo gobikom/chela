@@ -3152,6 +3152,12 @@ _ARM_STATE_DIRS = [("chela-native", ".sandbox-home"), ("chela-native", ".sandbox
 def _arm_script_run(tmp_path, monkeypatch, ctx, arm, tail):
     for n in ("ANTHROPIC_API_KEY", "GLM_API_KEY", "GLM_BASE_URL"):
         monkeypatch.setenv(n, "x")
+    if arm in run.AUTH_KIND:
+        # A paired arm stages its login: give it a fake one, never the operator's real store.
+        # Beside tmp_path, not in it: tmp_path is the task root whose tree is scope-checked.
+        homes = tmp_path.parent / (tmp_path.name + "-homes")
+        homes.mkdir()
+        _fake_homes(homes, monkeypatch)
     monkeypatch.setattr(run, "NO_SANDBOX", True)
     end = CHELA_END if arm.startswith("chela") else CC_RESULT
     script = (tail + "echo dummy-harness-ran > harness-output.txt; echo '"
