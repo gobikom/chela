@@ -413,20 +413,24 @@ fn plain_force_exit(code: libc::c_int) {
 }
 
 /// The one first/second SIGINT decision (external or terminal Ctrl-C): true
-/// when this is the second inside the window; else cancel or hint.
+/// when this is the second inside the window; else cancel or hint. The decision is taken
+/// under `last`, the hint after releasing it: a stalled idle notice must not keep the next
+/// SIGINT, or the terminal Ctrl-C entry, from the forced exit (chela#60 item 3).
 fn sigint_is_second(
     last: &std::sync::Mutex<Option<Instant>>,
     token: &CancellationToken,
     turn_running: &AtomicBool,
     note: &dyn Fn(&str),
 ) -> bool {
-    let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
     let now = Instant::now();
+    let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
     if last.is_some_and(|prev| now.duration_since(prev) < DOUBLE_SIGNAL_WINDOW) {
+        drop(last);
         force_exit_line("chela: second SIGINT; exiting");
         return true;
     }
     *last = Some(now);
+    drop(last);
     cancel_running_turn_or_hint(token, turn_running, note);
     false
 }
@@ -697,6 +701,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// chela#60 item 3: the first (idle) SIGINT's hint stalls on a wedged terminal; a second
+    /// SIGINT from another thread still reaches the forced exit (130) within the bound, and
+    /// the terminal Ctrl-C entry can take the shared mutex meanwhile.
+    #[test]
+    fn stalled_idle_hint_does_not_block_second_sigint() {
+        let last = Arc::new(std::sync::Mutex::new(None));
+        let token = token_with(false);
+        let turn_running = Arc::new(AtomicBool::new(false));
+        let (in_note, noting) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let first = {
+            let (last, token, running) = (last.clone(), token.clone(), turn_running.clone());
+            std::thread::spawn(move || {
+                sigint_is_second(&last, &token, &running, &|_| {
+                    let _ = in_note.send(());
+                    let _ = released.recv_timeout(Duration::from_secs(5));
+                })
+            })
+        };
+        noting
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the first SIGINT reached its idle hint");
+        let (done, result) = std::sync::mpsc::channel();
+        {
+            let (last, token, running) = (last.clone(), token.clone(), turn_running.clone());
+            std::thread::spawn(move || {
+                let forced = Cell::new(None);
+                let mut signals = vec![Ok(libc::SIGINT)].into_iter();
+                plain_signal_loop_with(
+                    &last,
+                    &token,
+                    &running,
+                    || signals.next().unwrap_or(Err(libc::EINVAL)),
+                    &|| {},
+                    |code| forced.set(Some(code)),
+                    &|_| {},
+                );
+                let _ = done.send(forced.get());
+            });
+        }
+        let second = result.recv_timeout(Duration::from_millis(500));
+        let started = Instant::now();
+        let mut free = last.try_lock().is_ok();
+        while !free && started.elapsed() < Duration::from_millis(100) {
+            std::thread::sleep(Duration::from_millis(5));
+            free = last.try_lock().is_ok();
+        }
+        drop(release);
+        assert!(!first.join().expect("first SIGINT"), "the first only hints");
+        assert_eq!(
+            second,
+            Ok(Some(130)),
+            "the second SIGINT must force the exit while the first hint stalls"
+        );
+        assert!(free, "the terminal Ctrl-C entry waited on the stalled hint");
     }
 
     #[test]
