@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -446,12 +446,15 @@ pub fn flush_notes_shared(renderer: &Mutex<TextRenderer>) {
     with_shared(renderer, TextRenderer::drain_agent_notes);
 }
 
-/// Best-effort forced-exit flush: bound the caller's wait even if the terminal stalls.
-pub fn flush_notes_shared_bounded(renderer: &Arc<Mutex<TextRenderer>>, wait: Duration) -> bool {
-    let renderer = Arc::clone(renderer);
+/// Best-effort forced-exit flush: bound the caller's wait even if the terminal stalls. The
+/// helper upgrades, flushes and releases the renderer, so its destructor (a spinner join,
+/// stderr writes) never runs on the caller (chela#60 item 2).
+pub fn flush_notes_weak_bounded(renderer: Weak<Mutex<TextRenderer>>, wait: Duration) -> bool {
     let (done, finished) = std::sync::mpsc::channel();
     let spawned = thread::Builder::new().spawn(move || {
-        flush_notes_shared(&renderer);
+        if let Some(renderer) = renderer.upgrade() {
+            flush_notes_shared(&renderer);
+        }
         let _ = done.send(());
     });
     spawned.is_ok() && finished.recv_timeout(wait).is_ok()
@@ -9289,7 +9292,8 @@ mod bux4_tests {
         let (done, result) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let started = Instant::now();
-            let completed = flush_notes_shared_bounded(&renderer, Duration::from_millis(100));
+            let completed =
+                flush_notes_weak_bounded(Arc::downgrade(&renderer), Duration::from_millis(100));
             let _ = done.send((completed, started.elapsed()));
         });
         let (completed, elapsed) = result
@@ -9310,12 +9314,12 @@ mod bux4_tests {
             .unwrap()
             .push("normal bounded note".into());
         let renderer = Arc::new(Mutex::new(r));
-        assert!(flush_notes_shared_bounded(
-            &renderer,
+        assert!(flush_notes_weak_bounded(
+            Arc::downgrade(&renderer),
             Duration::from_millis(200)
         ));
-        assert!(flush_notes_shared_bounded(
-            &renderer,
+        assert!(flush_notes_weak_bounded(
+            Arc::downgrade(&renderer),
             Duration::from_millis(200)
         ));
         let bytes = tty.lock().unwrap();

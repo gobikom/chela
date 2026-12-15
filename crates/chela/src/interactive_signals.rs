@@ -365,15 +365,14 @@ pub(crate) fn set_force_exit_flush(renderer: Option<Weak<Mutex<TextRenderer>>>) 
 const FORCE_EXIT_FLUSH_WAIT: Duration = Duration::from_millis(200);
 
 /// S2: flush the installed renderer's queued notes. Bounded and panic-safe; a renderer
-/// already dropped is a no-op.
+/// already dropped is a no-op. The caller never holds a strong reference (chela#60 item 2).
 fn flush_force_exit_notes() {
     let renderer = FORCE_EXIT_FLUSH
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-        .and_then(Weak::upgrade);
+        .clone();
     if let Some(renderer) = renderer {
-        chela_transport::text::flush_notes_shared_bounded(&renderer, FORCE_EXIT_FLUSH_WAIT);
+        chela_transport::text::flush_notes_weak_bounded(renderer, FORCE_EXIT_FLUSH_WAIT);
     }
 }
 
@@ -1183,6 +1182,64 @@ mod tests {
             ["flush", "exit"],
             "the flush hook runs before the forced exit"
         );
+    }
+
+    /// chela#60 item 2: the forced-exit flush never runs the renderer's destructor on the
+    /// exit caller. The renderer's last other owner lets go while the helper's drain waits;
+    /// whoever drops the last strong reference runs `Drop`, here stalled 600 ms and recorded
+    /// by thread. The helper must be that thread, and the caller returns within its bound.
+    /// Repeated: with a caller-side upgrade, which of caller and helper drops last is a race.
+    #[test]
+    fn force_exit_flush_never_drops_the_last_renderer_on_caller() {
+        struct DropProbe(std::sync::mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+                std::thread::sleep(Duration::from_millis(600));
+            }
+        }
+        let _lock = crate::plain_input::tty_test_lock();
+        for round in 0..4 {
+            let (dropped_on, drops) = std::sync::mpsc::channel();
+            let probe = DropProbe(dropped_on);
+            let mut r = TextRenderer::new();
+            r.set_agent_handle(Arc::new(move || {
+                let _ = &probe;
+                Vec::new()
+            }));
+            let renderer = Arc::new(Mutex::new(r));
+            let inbox = renderer.lock().unwrap().agent_note_inbox();
+            let _flush = ForceExitFlushReset::install(Some(Arc::downgrade(&renderer)));
+            let held = inbox.lock().unwrap();
+            let caller = std::thread::spawn(|| {
+                let started = Instant::now();
+                flush_force_exit_notes();
+                (std::thread::current().id(), started.elapsed())
+            });
+            // The helper holds the renderer once its drain waits on the inbox held here.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while renderer.try_lock().is_ok() {
+                assert!(
+                    Instant::now() < deadline,
+                    "round {round}: the flush never ran"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(renderer);
+            drop(held);
+            let (caller_id, elapsed) = caller.join().expect("caller");
+            let dropped = drops
+                .recv_timeout(Duration::from_secs(3))
+                .expect("the renderer was dropped");
+            assert_ne!(
+                dropped, caller_id,
+                "round {round}: the renderer's destructor ran on the exit caller"
+            );
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "round {round}: the forced-exit flush took {elapsed:?}"
+            );
+        }
     }
 
     /// S2 (chela#1360): the installed forced-exit flush drains the renderer's queued notes.
