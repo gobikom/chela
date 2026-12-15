@@ -1,11 +1,11 @@
 //! Capability ceiling (chela#1388 P3-a1a, invariant I2).
 //!
-//! **I2 — a child never holds a capability its parent lacks, and this is decided once, in the
-//! kernel, at dispatch.** A child's argv capability tail (`--tools`, `--policy`, `--profile`,
-//! `--trusted-path`, `--sandbox`, the `--gh-*` / `--allow-tmux` flags, `--approval-parent-tools`)
-//! is rendered only from a [`Granted`]. A `Granted` exists only if [`Ceiling::admit`] found the
-//! request `⊑` the parent's [`Capabilities`]; a field the order does not model fails closed with
-//! [`CeilingViolation::Unmodeled`].
+//! **I2 — a child never holds a capability its parent lacks.** This module is admission and
+//! render data only: [`Ceiling::admit`] mints a [`Granted`] only if the request is `⊑` the
+//! parent's [`Capabilities`] (a field the order does not model fails closed with
+//! [`CeilingViolation::Unmodeled`]), and [`Granted::render`] turns it into inert argv and env
+//! data ([`PreparedSpawn`]). Nothing here enforces at dispatch yet: the live launcher still builds
+//! child argv itself, and the guarded spawn that consumes `PreparedSpawn` is chela#1405.
 //!
 //! Trust boundary: the ceiling defends against adapter logic bugs and model- or ledger-supplied
 //! requests, not against hostile Rust code in this workspace (same as `TaskGuard` and policy).
@@ -16,15 +16,33 @@
 //! again at startup.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The nested-spawn tool: never granted to a child.
 const AGENT_TOOL: &str = "agent";
 /// The mailbox tool: granted only through [`Granted::mailbox`], never requested.
 const MAILBOX_TOOL: &str = "msg_send";
 const PARENT_SESSION_ENV: &str = "CHELA_PARENT_SESSION_ID";
-/// Parent env a child must never inherit: each can undo a narrowed grant.
-const SCRUBBED_ENV: [&str; 2] = ["CHELA_TRUSTED_PATHS", "CHELA_POLICY_OVERRIDE"];
+/// Env the rendered launch data lists for removal, since each can undo a narrowed grant (the
+/// sandbox ones steer mounts and filesystem mode). Applied once a guarded spawn uses it (#1405).
+const SCRUBBED_ENV: [&str; 5] = [
+    "CHELA_TRUSTED_PATHS",
+    "CHELA_POLICY_OVERRIDE",
+    "CHELA_SANDBOX_ALLOWED_MOUNTS",
+    "CHELA_SANDBOX_FILESYSTEM_MODE",
+    "CHELA_SANDBOX_INNER_NAMES",
+];
+
+/// `agent` or `msg_send` under any spelling (case, `-` for `_`): never held by a child.
+fn reserved_tool(name: &str) -> Option<&'static str> {
+    let key = name.to_ascii_lowercase().replace('-', "_");
+    [AGENT_TOOL, MAILBOX_TOOL].into_iter().find(|t| *t == key)
+}
+
+/// One `--tools` list token as the child CLI splits it: non-empty, no `,`, no whitespace.
+fn tool_token_ok(name: &str) -> bool {
+    !name.is_empty() && !name.contains(',') && !name.contains(char::is_whitespace)
+}
 
 /// Policy strictness: `Headless < AllowAll` (lower is stricter).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,7 +109,7 @@ impl Request {
             return if value.is_null() {
                 Ok(Self::default())
             } else {
-                Err(CeilingViolation::Unmodeled("caps".into()))
+                Err(CeilingViolation::Malformed("caps".into()))
             };
         };
         if let Some(key) = map.keys().find(|k| !REQUEST_FIELDS.contains(&k.as_str())) {
@@ -133,10 +151,22 @@ pub enum CeilingViolation {
         why: PathWhy,
     },
     Sandbox,
+    /// A trusted root the parent holds cannot bound anything (chela#1414).
+    HeldRoot {
+        why: HeldRootWhy,
+    },
     /// A key the closed field set does not contain.
     Unmodeled(String),
-    /// A modelled field with a value of the wrong type.
+    /// A modelled field with a value of the wrong type, or a string that does not parse.
     Malformed(String),
+}
+
+/// Why a held parent root was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldRootWhy {
+    Empty,
+    Relative,
+    NotUtf8,
 }
 
 /// Why a trusted path was refused.
@@ -150,17 +180,30 @@ pub enum PathWhy {
     NotUtf8,
 }
 
+impl std::fmt::Display for PathWhy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Outside => f.write_str("not under a parent root"),
+            Self::Unresolvable(kind) => write!(f, "does not resolve: {kind}"),
+            Self::NotUtf8 => f.write_str("not UTF-8"),
+        }
+    }
+}
+
+/// Requested strings are printed with `{:?}` escaping, never raw (a newline or escape sequence
+/// in a request cannot forge log or terminal text).
 impl std::fmt::Display for CeilingViolation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Tools { extra } => write!(f, "tools exceed the parent's: {}", extra.join(",")),
+            Self::Tools { extra } => write!(f, "tools exceed the parent's: {extra:?}"),
             Self::NestedAgent => f.write_str("a child may not hold the agent tool"),
             Self::Policy => f.write_str("policy is more permissive than the parent's"),
             Self::Profile => f.write_str("profile must equal the parent's"),
-            Self::Path { path, why } => write!(f, "trusted path refused ({why:?}): {path}"),
+            Self::Path { path, why } => write!(f, "trusted path refused ({why}): {path:?}"),
             Self::Sandbox => f.write_str("sandbox must equal the parent's"),
-            Self::Unmodeled(field) => write!(f, "field not modelled by the ceiling: {field}"),
-            Self::Malformed(field) => write!(f, "field has the wrong type: {field}"),
+            Self::HeldRoot { why } => write!(f, "a parent trusted root is unusable: {why:?}"),
+            Self::Unmodeled(field) => write!(f, "field not modelled by the ceiling: {field:?}"),
+            Self::Malformed(field) => write!(f, "field is malformed: {field:?}"),
         }
     }
 }
@@ -176,23 +219,33 @@ pub struct Ceiling {
 }
 
 impl Ceiling {
+    /// The parent's tools are normalised like requested ones; a name that is not one CLI token,
+    /// or is `agent` / `msg_send` under any spelling, is dropped, so neither inherit nor
+    /// narrowing can carry it (chela#1414).
     #[must_use]
-    pub fn new(parent: Capabilities, normalize: fn(&str) -> String) -> Self {
+    pub fn new(mut parent: Capabilities, normalize: fn(&str) -> String) -> Self {
+        parent.tools = (parent.tools.iter())
+            .map(|t| normalize(t))
+            .filter(|t| tool_token_ok(t) && reserved_tool(t).is_none())
+            .collect();
         Self { parent, normalize }
     }
 
     /// Mint a [`Granted`] iff `req ⊑ ceiling`; fail closed otherwise.
     pub fn admit(&self, req: &Request) -> Result<Granted, CeilingViolation> {
         let p = &self.parent;
-        let mut tools: BTreeSet<String> = match &req.tools {
+        let malformed = |k: &str| CeilingViolation::Malformed(k.into());
+        let tools: BTreeSet<String> = match &req.tools {
             None => p.tools.clone(),
             Some(list) => {
                 let want: BTreeSet<String> = list.iter().map(|t| (self.normalize)(t)).collect();
-                if want.contains(AGENT_TOOL) {
-                    return Err(CeilingViolation::NestedAgent);
+                if !want.iter().all(|t| tool_token_ok(t)) {
+                    return Err(malformed("tools"));
                 }
-                if want.contains(MAILBOX_TOOL) {
-                    return Err(CeilingViolation::Unmodeled(MAILBOX_TOOL.into()));
+                match want.iter().find_map(|t| reserved_tool(t)) {
+                    Some(AGENT_TOOL) => return Err(CeilingViolation::NestedAgent),
+                    Some(t) => return Err(CeilingViolation::Unmodeled(t.into())),
+                    None => {}
                 }
                 let extra: Vec<String> = want.difference(&p.tools).cloned().collect();
                 if !extra.is_empty() {
@@ -201,35 +254,44 @@ impl Ceiling {
                 want
             }
         };
-        tools.remove(AGENT_TOOL);
-        tools.remove(MAILBOX_TOOL);
 
+        // A string that does not parse is `Malformed`; one that parses but exceeds the parent
+        // keeps its field's own cause. Held profile and sandbox values are parsed too, so an
+        // invalid one is never copied into a grant.
         let (policy, policy_explicit) = match req.policy.as_deref() {
             None => (p.policy, p.policy_explicit),
-            Some(s) => match PolicyLevel::parse(s) {
-                Some(level) if level <= p.policy => (level, level != p.policy || p.policy_explicit),
+            Some(s) => match PolicyLevel::parse(s).ok_or_else(|| malformed("policy"))? {
+                level if level <= p.policy => (level, level != p.policy || p.policy_explicit),
                 _ => return Err(CeilingViolation::Policy),
             },
         };
 
-        let profile_ok = |s: &str| {
-            (1..=64).contains(&s.len())
-                && s.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-        };
+        // The child CLI's own `--profile` parser.
+        let profile_ok = |s: &String| chela_policy::profile_tiers(s).is_some();
+        let held_and_asked = [&p.profile, &req.profile];
+        if !held_and_asked.into_iter().flatten().all(profile_ok) {
+            return Err(malformed("profile"));
+        }
         let profile = match &req.profile {
             None => p.profile.clone(),
-            Some(s) if profile_ok(s) && p.profile.as_deref() == Some(s) => Some(s.clone()),
+            Some(s) if p.profile.as_deref() == Some(s) => Some(s.clone()),
             Some(_) => return Err(CeilingViolation::Profile),
         };
 
+        // Every held root is checked before either branch reads one (I1): an empty or relative
+        // root bounds nothing, so no request is admitted while the parent holds one.
+        let held: Vec<&str> = (p.trusted_paths.iter())
+            .map(|r| held_root_ok(r))
+            .collect::<Result<_, _>>()?;
         let trusted_paths = match &req.trusted_paths {
-            None => (p.trusted_paths.iter())
-                .map(|r| utf8(r, &r.to_string_lossy()))
-                .collect::<Result<_, _>>()?,
+            None => held.into_iter().map(str::to_owned).collect(),
             Some(list) => self.narrow_paths(list)?,
         };
 
+        for s in [&p.sandbox, &req.sandbox].into_iter().flatten() {
+            s.parse::<crate::config::SandboxPreset>()
+                .map_err(|_| malformed("sandbox"))?;
+        }
         let sandbox = match (&p.sandbox, &req.sandbox) {
             (parent, None) => parent.clone(),
             (Some(parent), Some(s)) if parent == s => Some(s.clone()),
@@ -248,15 +310,15 @@ impl Ceiling {
             approval_tools: p.approval_tools.clone(),
             attended: p.attended,
             subscription_auth: p.subscription_auth,
-            mailbox: p
-                .session_id
-                .clone()
+            mailbox: (p.session_id.clone())
+                .filter(|s| !s.is_empty())
                 .map(|parent_session_id| ParentChannel { parent_session_id }),
         })
     }
 
     /// Every requested path, canonicalised, must sit under a parent root held as is; the canonical
-    /// form is rendered (a `..` or symlink cannot widen it, C8, C9).
+    /// form is rendered (a `..` or symlink cannot widen it, C8, C9). `admit` has already refused
+    /// any held root `held_root_ok` rejects.
     fn narrow_paths(&self, list: &[String]) -> Result<Vec<String>, CeilingViolation> {
         list.iter()
             .map(|raw| {
@@ -278,7 +340,19 @@ impl Ceiling {
     }
 }
 
-fn utf8(p: &std::path::Path, shown: &str) -> Result<String, CeilingViolation> {
+/// A held root must be non-empty, absolute and UTF-8 to bound a request (chela#1414 I1).
+fn held_root_ok(root: &Path) -> Result<&str, CeilingViolation> {
+    let refuse = |why| CeilingViolation::HeldRoot { why };
+    if root.as_os_str().is_empty() {
+        return Err(refuse(HeldRootWhy::Empty));
+    }
+    if !root.is_absolute() {
+        return Err(refuse(HeldRootWhy::Relative));
+    }
+    root.to_str().ok_or_else(|| refuse(HeldRootWhy::NotUtf8))
+}
+
+fn utf8(p: &Path, shown: &str) -> Result<String, CeilingViolation> {
     p.to_str()
         .map(str::to_owned)
         .ok_or_else(|| CeilingViolation::Path {
@@ -356,8 +430,9 @@ impl Granted {
         self.mailbox.as_ref()
     }
 
-    /// The only producer of a child's `--tools`, capability tail and mailbox env. Order is the
-    /// legacy one (`agent_child_args` + `child_passthrough`), so argv stays byte-identical.
+    /// The only producer of [`PreparedSpawn`] data (`--tools`, capability tail, mailbox env); the
+    /// live launcher does not consume it yet (chela#1405). Order is the legacy one
+    /// (`agent_child_args` + `child_passthrough`), so argv stays byte-identical.
     #[must_use]
     pub fn render(self) -> PreparedSpawn {
         let mut tools = self.tools;
@@ -495,6 +570,20 @@ mod tests {
     fn admit_c1_fork_inherits_parent_tools_minus_agent() {
         let g = admit(parent(), &Request::default()).unwrap();
         assert_eq!(g.tools(), &set(&["bash", "read_file"]));
+        // chela#1414: the parent's set is normalised, and `agent` / `msg_send` go under any
+        // spelling, on inherit and when a request names the spelling the parent holds.
+        let mut p = parent();
+        p.tools = set(&["Agent", "MSG_SEND", "msg-send", "Bash", "read_file"]);
+        let g = admit(p.clone(), &Request::default()).unwrap();
+        assert_eq!(g.tools(), &set(&["bash", "read_file"]));
+        let r = req(json!({"tools": ["Agent"]}));
+        assert_eq!(
+            admit(p.clone(), &r).unwrap_err(),
+            CeilingViolation::NestedAgent
+        );
+        let r = req(json!({"tools": ["MSG_SEND"]}));
+        let want = CeilingViolation::Unmodeled("msg_send".into());
+        assert_eq!(admit(p, &r).unwrap_err(), want);
     }
 
     #[test]
@@ -532,16 +621,17 @@ mod tests {
     #[test]
     fn admit_c7_c16_profile_is_equal_or_refused() {
         let mut p = parent();
-        p.profile = Some("readonly".into());
+        p.profile = Some("review".into());
         assert!(argv(p.clone(), &Request::default())
             .windows(2)
-            .any(|w| w == ["--profile", "readonly"]));
-        for bad in ["other", "readonly --policy allow-all"] {
-            let r = req(json!({"profile": bad}));
-            assert_eq!(admit(p.clone(), &r).unwrap_err(), CeilingViolation::Profile);
-        }
+            .any(|w| w == ["--profile", "review"]));
+        let r = req(json!({"profile": "plan"}));
+        assert_eq!(admit(p.clone(), &r).unwrap_err(), CeilingViolation::Profile);
+        let r = req(json!({"profile": "review --policy allow-all"}));
+        let want = CeilingViolation::Malformed("profile".into());
+        assert_eq!(admit(p.clone(), &r).unwrap_err(), want);
         assert_eq!(
-            admit(parent(), &req(json!({"profile": "x"}))).unwrap_err(),
+            admit(parent(), &req(json!({"profile": "plan"}))).unwrap_err(),
             CeilingViolation::Profile
         );
     }
@@ -591,7 +681,7 @@ mod tests {
         assert_eq!(admit(p, &wide).unwrap_err(), CeilingViolation::Sandbox);
         assert_eq!(
             admit(parent(), &req(json!({"sandbox": "bogus"}))).unwrap_err(),
-            CeilingViolation::Sandbox
+            CeilingViolation::Malformed("sandbox".into())
         );
     }
 
@@ -627,10 +717,26 @@ mod tests {
     }
 
     #[test]
-    fn render_scrubs_inherited_trusted_paths_and_policy_override() {
-        let r = admit(parent(), &Request::default()).unwrap().render();
-        assert!(r.env_remove().contains(&"CHELA_TRUSTED_PATHS".to_owned()));
-        assert!(r.env_remove().contains(&"CHELA_POLICY_OVERRIDE".to_owned()));
+    fn render_scrubs_every_env_that_can_undo_a_grant() {
+        // chela#1405: the sandbox control vars join the overrides. CHELA_HOME stays (a scrub
+        // would move where the child keeps its state, out of scope here).
+        let required = [
+            "CHELA_TRUSTED_PATHS",
+            "CHELA_POLICY_OVERRIDE",
+            "CHELA_SANDBOX_ALLOWED_MOUNTS",
+            "CHELA_SANDBOX_FILESYSTEM_MODE",
+            "CHELA_SANDBOX_INNER_NAMES",
+        ];
+        assert_eq!(&SCRUBBED_ENV[..], &required[..]);
+        for session in [None, Some("Y".to_owned())] {
+            let mut p = parent();
+            p.session_id = session;
+            let r = admit(p, &Request::default()).unwrap().render();
+            for name in required {
+                assert!(r.env_remove().contains(&name.to_owned()), "{name}");
+            }
+            assert!(!r.env_remove().contains(&"CHELA_HOME".to_owned()));
+        }
     }
 
     #[test]
@@ -682,19 +788,33 @@ mod tests {
         // relative path grants nothing: the ceiling never resolves a parent root again.
         let link = base.join("data");
         std::os::unix::fs::symlink("/", &link).unwrap();
-        for root in [link.clone(), PathBuf::from("a")] {
+        let mut p = parent();
+        p.trusted_paths = vec![link.clone()];
+        for want in [base.join("a/sub"), PathBuf::from("/tmp")] {
+            let r = req(json!({"trusted_paths": [want]}));
+            let got = admit(p.clone(), &r).unwrap_err();
+            assert!(matches!(
+                got,
+                CeilingViolation::Path {
+                    why: PathWhy::Outside,
+                    ..
+                }
+            ));
+        }
+        // chela#1414: an empty or relative held root admits nothing, in either branch, even
+        // beside a usable root.
+        let rows = [("", HeldRootWhy::Empty), ("a", HeldRootWhy::Relative)];
+        for (root, why) in rows {
             let mut p = parent();
-            p.trusted_paths = vec![root];
-            for want in [base.join("a/sub"), PathBuf::from("/tmp")] {
-                let r = req(json!({"trusted_paths": [want]}));
+            p.trusted_paths = vec![base.clone(), PathBuf::from(root)];
+            let narrow = req(json!({"trusted_paths": [base.join("a/sub")]}));
+            for r in [
+                Request::default(),
+                narrow,
+                req(json!({"trusted_paths": []})),
+            ] {
                 let got = admit(p.clone(), &r).unwrap_err();
-                assert!(matches!(
-                    got,
-                    CeilingViolation::Path {
-                        why: PathWhy::Outside,
-                        ..
-                    }
-                ));
+                assert_eq!(got, CeilingViolation::HeldRoot { why }, "{root:?}");
             }
         }
         let mut p = parent();
@@ -718,9 +838,117 @@ mod tests {
         for (v, key) in [
             (json!({"tools": "bash"}), "tools"),
             (json!({"policy": 3}), "policy"),
+            (json!("caps"), "caps"),
+            (json!([1]), "caps"),
+            (json!(7), "caps"),
         ] {
             let want = CeilingViolation::Malformed(key.into());
             assert_eq!(Request::from_json(&v).unwrap_err(), want);
+        }
+        // chela#1414 2b: a string that does not parse is `Malformed`, not the field's cause.
+        for (v, key) in [
+            (json!({"policy": "root"}), "policy"),
+            (json!({"profile": "Bad Name"}), "profile"),
+            (json!({"profile": ""}), "profile"),
+            (json!({"sandbox": "bogus"}), "sandbox"),
+        ] {
+            let want = CeilingViolation::Malformed(key.into());
+            assert_eq!(admit(parent(), &req(v)).unwrap_err(), want);
+        }
+        // chela#1414 2a: a held root is refused as `HeldRoot`, never as the request's `Path`.
+        use std::os::unix::ffi::OsStrExt;
+        let not_utf8 = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
+        let rows = [
+            (PathBuf::new(), HeldRootWhy::Empty),
+            (PathBuf::from("rel"), HeldRootWhy::Relative),
+            (not_utf8, HeldRootWhy::NotUtf8),
+        ];
+        for (root, why) in rows {
+            let mut p = parent();
+            p.trusted_paths = vec![root];
+            let got = admit(p, &Request::default()).unwrap_err();
+            assert_eq!(got, CeilingViolation::HeldRoot { why });
+        }
+        // Item 5: the cause is named in words and a requested path is printed escaped.
+        let v = CeilingViolation::Path {
+            path: "a\nb\x1b[2J".into(),
+            why: PathWhy::Outside,
+        };
+        let text = v.to_string();
+        assert!(text.contains("not under a parent root"), "{text}");
+        assert!(!text.contains('\n') && !text.contains('\x1b'), "{text}");
+        let text = CeilingViolation::Unmodeled("k\ny".into()).to_string();
+        assert!(!text.contains('\n'), "{text}");
+    }
+
+    /// SUPERSET-style randomised check of I1 (chela#1414): parents hold random roots (empty,
+    /// relative, `.`, `..`, absolute, non-UTF-8); no request is admitted while one is unusable,
+    /// and every admitted path is absolute and under a held root. Seeds are fixed and printed.
+    #[test]
+    fn admit_never_trusts_an_unusable_held_root_randomised() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(base.join("a/sub")).unwrap();
+        let roots = [
+            PathBuf::new(),
+            PathBuf::from("a"),
+            PathBuf::from("."),
+            PathBuf::from(".."),
+            base.clone(),
+            base.join("a"),
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xff")),
+        ];
+        let paths = [
+            base.join("a/sub"),
+            base.clone(),
+            PathBuf::from("/"),
+            PathBuf::from("."),
+            PathBuf::from("a"),
+            PathBuf::from("/tmp"),
+        ];
+        for seed in [1_u64, 7, 42, 1414, 0x00C0_FFEE] {
+            let mut x = seed;
+            let mut next = |n: usize| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                usize::try_from(x % n as u64).unwrap()
+            };
+            for _ in 0..200 {
+                let mut p = parent();
+                p.trusted_paths = (0..1 + next(3))
+                    .map(|_| roots[next(roots.len())].clone())
+                    .collect();
+                let r = match next(3) {
+                    0 => Request::default(),
+                    n => Request {
+                        trusted_paths: Some(
+                            (0..n)
+                                .map(|_| paths[next(paths.len())].to_string_lossy().into())
+                                .collect(),
+                        ),
+                        ..Request::default()
+                    },
+                };
+                let bad = p
+                    .trusted_paths
+                    .iter()
+                    .any(|h| h.to_str().is_none() || !h.is_absolute());
+                let got = admit(p.clone(), &r);
+                if bad {
+                    let held = matches!(got, Err(CeilingViolation::HeldRoot { .. }));
+                    assert!(held, "seed {seed}: {:?} {r:?} -> {got:?}", p.trusted_paths);
+                } else if let Ok(g) = got {
+                    for path in &g.trusted_paths {
+                        let ok = Path::new(path).is_absolute()
+                            && p.trusted_paths
+                                .iter()
+                                .any(|h| Path::new(path).starts_with(h));
+                        assert!(ok, "seed {seed}: {path:?} under {:?}", p.trusted_paths);
+                    }
+                }
+            }
         }
     }
 
@@ -731,7 +959,7 @@ mod tests {
         p.sandbox = Some("read-only".into());
         p.gh_flags = strs(&["--allow-gh"]);
         p.tmux_flags = strs(&["--allow-tmux", "/s"]);
-        p.profile = Some("ro".into());
+        p.profile = Some("plan".into());
         p.subscription_auth = true;
         p.attended = true;
         let a = argv(p, &Request::default());
@@ -750,7 +978,7 @@ mod tests {
                 "--policy",
                 "allow-all",
                 "--profile",
-                "ro",
+                "plan",
                 "--auth",
                 "subscription",
                 "--approval-parent-tools",
@@ -763,15 +991,17 @@ mod tests {
     fn render_c26_c27_c28_mailbox_comes_only_from_the_parent_session() {
         let none = admit(parent(), &Request::default()).unwrap().render();
         assert!(!none.argv()[1].contains("msg_send"));
-        assert_eq!(
-            none.env_remove(),
-            [
-                "CHELA_PARENT_SESSION_ID",
-                "CHELA_TRUSTED_PATHS",
-                "CHELA_POLICY_OVERRIDE"
-            ]
-        );
+        let scrub: Vec<String> = SCRUBBED_ENV.iter().map(|k| (*k).to_owned()).collect();
+        let with_parent = [vec![PARENT_SESSION_ENV.to_owned()], scrub.clone()].concat();
+        assert_eq!(none.env_remove(), with_parent);
         assert!(none.env_set().is_empty());
+        // chela#1414: an empty session id is no channel.
+        let mut p = parent();
+        p.session_id = Some(String::new());
+        let empty = admit(p, &req(json!({"tools": []}))).unwrap().render();
+        assert_eq!(empty.argv()[..2], strs(&["--tools", ""]));
+        assert!(empty.env_set().is_empty());
+        assert_eq!(empty.env_remove(), with_parent);
         let mut p = parent();
         p.session_id = Some("Y".into());
         let with = admit(p.clone(), &req(json!({"tools": []})))
@@ -782,9 +1012,113 @@ mod tests {
             with.env_set(),
             [("CHELA_PARENT_SESSION_ID".to_owned(), "Y".to_owned())]
         );
-        assert_eq!(
-            with.env_remove(),
-            ["CHELA_TRUSTED_PATHS", "CHELA_POLICY_OVERRIDE"]
-        );
+        assert_eq!(with.env_remove(), scrub);
+    }
+
+    /// The `--tools` split the child CLI applies (crates/chela/src/main.rs, `--tools` arm).
+    fn cli_tools(value: &str) -> BTreeSet<String> {
+        value
+            .split(',')
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn fix1_requested_tool_names_must_be_single_cli_tokens() {
+        // chela#1414 I3: checked after normalising, before the reserved and subset checks.
+        let mut p = parent();
+        p.tools = set(&["bash", "x,agent", "bash ", " msg_send", ""]);
+        for bad in ["x,agent", "bash ", " msg_send", "", "a b", "a\tb", "agent "] {
+            let r = req(json!({"tools": [bad]}));
+            let want = CeilingViolation::Malformed("tools".into());
+            assert_eq!(admit(p.clone(), &r).unwrap_err(), want, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn fix1_held_tool_names_that_are_not_one_token_are_dropped() {
+        let mut p = parent();
+        p.tools = set(&["bash", "x,agent", "agent ", "\tmsg_send", "read file", ""]);
+        let g = admit(p, &Request::default()).unwrap();
+        assert_eq!(g.tools(), &set(&["bash"]));
+    }
+
+    #[test]
+    fn fix1_rendered_tools_round_trip_through_the_child_cli_parser() {
+        let held = ["bash", "read_file", "x,agent", " msg_send", "a b", "Agent"];
+        for session in [None, Some("Y".to_owned())] {
+            let mut p = parent();
+            p.tools = set(&held);
+            p.session_id = session.clone();
+            for r in [Request::default(), req(json!({"tools": ["bash"]}))] {
+                let g = admit(p.clone(), &r).unwrap();
+                let mut want = g.tools().clone();
+                if session.is_some() {
+                    want.insert(MAILBOX_TOOL.into());
+                }
+                let seen = cli_tools(&g.render().argv()[1]);
+                assert_eq!(seen, want, "{session:?} {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fix1_profile_must_be_one_the_child_cli_accepts() {
+        // Requested and held names go through chela_policy::profile_tiers, the CLI's parser.
+        for name in ["readonly", "ro", "x"] {
+            let mut p = parent();
+            p.profile = Some(name.into());
+            let want = CeilingViolation::Malformed("profile".into());
+            let r = req(json!({ "profile": name }));
+            assert_eq!(admit(p.clone(), &r).unwrap_err(), want, "{name}");
+            assert_eq!(admit(p, &Request::default()).unwrap_err(), want, "{name}");
+        }
+        for name in ["plan", "review", "implement", "orchestrate"] {
+            let mut p = parent();
+            p.profile = Some(name.into());
+            assert!(admit(p, &req(json!({ "profile": name }))).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn fix1_held_sandbox_preset_is_parsed_before_inherit() {
+        let mut p = parent();
+        p.sandbox = Some("bogus".into());
+        let want = CeilingViolation::Malformed("sandbox".into());
+        assert_eq!(admit(p, &Request::default()).unwrap_err(), want);
+    }
+
+    #[test]
+    fn fix1_malformed_sandbox_request_under_a_valid_held_preset() {
+        let mut p = parent();
+        p.sandbox = Some("read-only".into());
+        let want = CeilingViolation::Malformed("sandbox".into());
+        let r = req(json!({"sandbox": "nonsense"}));
+        assert_eq!(admit(p, &r).unwrap_err(), want);
+    }
+
+    #[test]
+    fn fix1_request_side_hyphenated_mailbox_is_refused() {
+        let mut p = parent();
+        p.tools = set(&["bash", "msg-send"]);
+        let want = CeilingViolation::Unmodeled("msg_send".into());
+        let r = req(json!({"tools": ["msg-send"]}));
+        assert_eq!(admit(p, &r).unwrap_err(), want);
+    }
+
+    #[test]
+    fn fix1_tools_display_escapes_requested_names() {
+        let v = CeilingViolation::Tools {
+            extra: vec!["a\nb\x1b[2J".into()],
+        };
+        let text = v.to_string();
+        assert!(!text.contains('\n') && !text.contains('\x1b'), "{text}");
+    }
+
+    #[test]
+    fn fix1_malformed_display_escapes_the_field() {
+        let text = CeilingViolation::Malformed("k\ny\x1b[2J".into()).to_string();
+        assert!(!text.contains('\n') && !text.contains('\x1b'), "{text}");
     }
 }
