@@ -1172,6 +1172,38 @@ fn edit_write_files_are_served_and_an_external_edit_records_nothing() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// chela#1433 T7, `--session-dir` mode: the session root is pinned at start there too,
+/// so a file the agent wrote is served to an attached client byte for byte (the framed
+/// stdin mode is covered by `edit_write_files_are_served_and_an_external_edit_records_nothing`).
+/// Mutant: no root pin in the framed loop (the read refuses `read_file.root_unpinned`).
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_dir_session_serves_a_written_file_under_its_pinned_root() {
+    let first = |root: &Path| {
+        tool_call_sse(
+            "write_file",
+            &json!({"path": root.join("public.txt"), "content": "hello\n"}),
+        )
+    };
+    let mut session = SpoolSession::start_with("pinned-root", first);
+    let epoch = session.hello(0, "c1");
+    session
+        .append(&json!({"type": "prompt", "id": "p1", "epoch": epoch, "n": 1, "text": "write it"}));
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], false, "{result}");
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    session.append(
+        &json!({"type": "read_file", "id": "r1", "epoch": epoch, "n": 2, "path": "public.txt"}),
+    );
+    let read = session.wait_for("read_file_result r1", |e| {
+        e["type"] == "read_file_result" && e["id"] == "r1"
+    });
+    assert_eq!(read["content"], "hello\n", "{read}");
+    let (_, _, root) = session.finish(epoch, 3);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// chela#651 P1c 3b (#710 r1 security): a shell copy of a secret plus ONE agent
 /// Edit is still refused. Edit records only when the file as it was could
 /// itself be served, since it writes most of the old bytes back. Mutant: Edit

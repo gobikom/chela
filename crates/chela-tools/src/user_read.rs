@@ -21,6 +21,103 @@ use crate::user_read_gate::Gate;
 #[cfg(unix)]
 use crate::user_read_gate::{admit, Identity};
 
+/// chela#1433: the directory the session started in, opened once and pinned. A user
+/// read walks from this fd, never from a re-opened pathname, and is refused once the
+/// directory at `path` is no longer the one pinned (renamed, or replaced).
+#[cfg(unix)]
+pub struct PinnedRoot {
+    fd: OwnedFd,
+    path: PathBuf,
+    dev_ino: (u64, u64),
+}
+
+/// Off unix there is no user read to confine (it refuses `unsupported_os`).
+#[cfg(not(unix))]
+pub struct PinnedRoot;
+
+#[cfg(unix)]
+impl PinnedRoot {
+    /// Open `dir` as the root: its resolved path and `(dev, ino)` as they are now.
+    pub(crate) fn open(dir: &Path) -> std::io::Result<Self> {
+        let fd = open_at(None, dir, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        let path = fd_path(&fd)?;
+        let (id, _) = identity(&fd)?;
+        Ok(Self {
+            fd,
+            path,
+            dev_ino: (id.0, id.1),
+        })
+    }
+
+    /// The root is still the directory pinned, at the path pinned: `fstat(fd)` and
+    /// `lstat(path)` are the pinned `(dev, ino)`, and the fd still resolves to `path`.
+    /// A point-in-time check: the reader runs it before the walk, after the open and
+    /// right before the bytes are returned. The reason is a fixed text — no pinned
+    /// or current path reaches the client (chela#1433 r1 I2).
+    fn unchanged(&self) -> Result<(), UserReadRefusal> {
+        use std::os::unix::fs::MetadataExt as _;
+        let changed = || refuse("root_changed", ROOT_CHANGED);
+        let (id, _) = identity(&self.fd).map_err(|_| changed())?;
+        let at_path = std::fs::symlink_metadata(&self.path).map_err(|_| changed())?;
+        let now = fd_path(&self.fd).map_err(|_| changed())?;
+        let same = (id.0, id.1) == self.dev_ino && (at_path.dev(), at_path.ino()) == self.dev_ino;
+        if !same || now != self.path {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+/// The `root_changed` reason: fixed, so it names no server-side path.
+const ROOT_CHANGED: &str = "the session root was renamed, replaced or removed after it was pinned";
+
+#[cfg(unix)]
+static SESSION_ROOT: std::sync::OnceLock<PinnedRoot> = std::sync::OnceLock::new();
+
+/// chela#1433: pin the process cwd as the session root; call it right after the cwd
+/// is final (`--cwd` applied), before anything slow. One session per process, so only
+/// the first pin counts: `Ok(true)` pinned now, `Ok(false)` a root was already pinned
+/// (it is kept), `Err` the cwd could not be opened (reads then refuse `root_unpinned`).
+///
+/// # Errors
+/// Opening, resolving or `fstat`-ing the cwd failed.
+#[cfg(unix)]
+pub fn install_session_root() -> std::io::Result<bool> {
+    if SESSION_ROOT.get().is_some() {
+        return Ok(false);
+    }
+    Ok(SESSION_ROOT.set(PinnedRoot::open(Path::new("."))?).is_ok())
+}
+
+/// Off unix there is nothing to pin (a user read refuses `unsupported_os`).
+///
+/// # Errors
+/// Never.
+#[cfg(not(unix))]
+pub fn install_session_root() -> std::io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(unix)]
+pub(crate) fn installed_session_root() -> Option<&'static PinnedRoot> {
+    SESSION_ROOT.get()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn installed_session_root() -> Option<&'static PinnedRoot> {
+    None
+}
+
+/// chela#1433: no root was pinned at session start, so there is nothing to confine
+/// a read to — refuse rather than fall back to whatever the cwd is now.
+pub(crate) fn root_unpinned() -> UserReadRefusal {
+    refuse("root_unpinned", ROOT_UNPINNED)
+}
+
+/// The `root_unpinned` reason: fixed, so it names no server-side path.
+const ROOT_UNPINNED: &str =
+    "no session root was pinned at session start, so a read cannot be confined to it";
+
 /// The ceiling on a user read (a request's `max_bytes` can only lower it).
 pub const USER_READ_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -28,6 +125,9 @@ pub const USER_READ_MAX_BYTES: u64 = 2 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum Stage {
+    /// The root passed its pre-check and the requested path its policy check; the
+    /// walk from the pinned fd has not started.
+    Walk,
     /// The final component is open; its path is not yet resolved.
     Opened,
     /// The whole content is read; the identity is not yet re-checked.
@@ -160,7 +260,7 @@ pub(crate) fn fd_path(_fd: &impl AsRawFd) -> std::io::Result<PathBuf> {
 /// `gate` is the N2 = B tracked-or-session-written gate on the opened object.
 #[cfg(unix)]
 pub(crate) fn read_user_file(
-    root: &Path,
+    pinned: &PinnedRoot,
     requested: &str,
     max_bytes: Option<u64>,
     check: &mut dyn FnMut(&Path) -> Result<(), UserReadRefusal>,
@@ -168,8 +268,10 @@ pub(crate) fn read_user_file(
     gate: &Gate<'_>,
     seam: &mut dyn FnMut(Stage, &Path),
 ) -> Result<UserFileRead, UserReadRefusal> {
+    let root = pinned.path.as_path();
     let parts = lexical(root, requested)?;
     let relative: PathBuf = parts.iter().collect();
+    pinned.unchanged()?;
     check(&root.join(&relative))?;
 
     let io = |what: &str, e: std::io::Error| refuse("io", format!("{what} `{requested}`: {e}"));
@@ -180,28 +282,32 @@ pub(crate) fn read_user_file(
         ),
         _ => io("cannot open", e),
     };
-    let root_fd = open_at(None, root, libc::O_RDONLY | libc::O_DIRECTORY)
-        .map_err(|e| io("cannot open the session root for", e))?;
-    let root_now = fd_path(&root_fd).map_err(|e| io("cannot resolve the session root for", e))?;
+    // chela#1433: the walk starts at the pinned fd, never at the root's pathname.
+    seam(Stage::Walk, &root.join(&relative));
     let (last, dirs) = parts.split_last().unwrap_or((&parts[0], &[]));
-    let mut dir = root_fd;
+    let mut walked: Option<OwnedFd> = None;
     for name in dirs {
-        dir = open_at(
-            Some(&dir),
+        let next = open_at(
+            Some(walked.as_ref().unwrap_or(&pinned.fd)),
             name,
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         )
         .map_err(walk)?;
+        walked = Some(next);
     }
+    let dir = walked.as_ref().unwrap_or(&pinned.fd);
     // O_NONBLOCK: opening a FIFO must not wait for a writer (it is refused below).
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
-    let fd = open_at(Some(&dir), last, flags).map_err(walk)?;
+    let fd = open_at(Some(dir), last, flags).map_err(walk)?;
     seam(Stage::Opened, &root.join(&relative));
+    // chela#1433 r1 I3: an ancestor (the root) moved during the walk does not change
+    // the file's own identity, so the root is checked again here, before any name check.
+    pinned.unchanged()?;
 
-    // The object's pathname at open time must be the one asked for, and pass
-    // policy under that name too (a consistency check, not a rename defence).
+    // The object's pathname at open time must be the one asked for under the
+    // pinned root, and pass policy under that name too.
     let resolved = fd_path(&fd).map_err(|e| io("cannot resolve", e))?;
-    if resolved != root_now.join(&relative) {
+    if resolved != root.join(&relative) {
         return Err(refuse(
             "changed",
             format!(
@@ -262,6 +368,8 @@ pub(crate) fn read_user_file(
             format!("`{requested}` changed while it was read"),
         ));
     }
+    // chela#1433 r1 I3: and once more right before the bytes leave this function.
+    pinned.unchanged()?;
     Ok(UserFileRead {
         path: relative,
         size: content.len() as u64,
@@ -283,7 +391,7 @@ pub(crate) fn unsupported_os() -> UserReadRefusal {
 
 #[cfg(not(unix))]
 pub(crate) fn read_user_file(
-    _root: &Path,
+    _root: &PinnedRoot,
     _requested: &str,
     _max_bytes: Option<u64>,
     _check: &mut dyn FnMut(&Path) -> Result<(), UserReadRefusal>,
@@ -328,8 +436,10 @@ mod non_unix_tests {
             pin: &ReadPin::NotARepo,
             written: &|_| None,
         };
+        assert!(!super::install_session_root().expect("never fails off unix"));
+        assert!(super::installed_session_root().is_none());
         let r = super::read_user_file(
-            std::path::Path::new("."),
+            &super::PinnedRoot,
             "a.txt",
             None,
             &mut |_| Ok(()),
@@ -354,7 +464,7 @@ mod non_unix_tests {
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
-    use super::{read_user_file, Stage, USER_READ_MAX_BYTES};
+    use super::{read_user_file, PinnedRoot, Stage, USER_READ_MAX_BYTES};
     use crate::user_read_gate::{path_identity, Gate, ReadPin, Written};
     use chela_kernel::{UserFileRead, UserReadRefusal};
     use std::path::{Path, PathBuf};
@@ -386,9 +496,23 @@ mod tests {
         dir.canonicalize().expect("canonical")
     }
 
+    /// chela#1433: the test constructor of a pinned root.
+    fn pin(root: &Path) -> PinnedRoot {
+        PinnedRoot::open(root).expect("pin the root")
+    }
+
     /// Reads with an allow-all check that records every path it was asked about.
     fn read(
         root: &Path,
+        path: &str,
+        seam: &mut dyn FnMut(Stage, &Path),
+    ) -> (Result<UserFileRead, UserReadRefusal>, Vec<PathBuf>) {
+        read_pinned(&pin(root), path, seam)
+    }
+
+    /// [`read`] under a root pinned earlier.
+    fn read_pinned(
+        root: &PinnedRoot,
         path: &str,
         seam: &mut dyn FnMut(Stage, &Path),
     ) -> (Result<UserFileRead, UserReadRefusal>, Vec<PathBuf>) {
@@ -478,7 +602,7 @@ mod tests {
                 Ok(())
             };
             let result = read_user_file(
-                &r,
+                &pin(&r),
                 "sub/a.txt",
                 None,
                 &mut check,
@@ -517,7 +641,7 @@ mod tests {
         }
         let mut check = |_: &Path| Ok(());
         let small = read_user_file(
-            &r,
+            &pin(&r),
             "sub/a.txt",
             Some(3),
             &mut check,
@@ -573,6 +697,115 @@ mod tests {
         assert_eq!(rule(&result), "read_file.changed");
     }
 
+    /// chela#1433 T4: a root renamed after the pin, or replaced by a new directory or a
+    /// symlink under the same name, refuses `root_changed` before anything is checked
+    /// or opened: nothing of the stand-in directory is read. This distinguishes the
+    /// pre-walk root check only (mutant: drop it, the refusal becomes `changed`/`io`);
+    /// the walk's start at the pinned fd is pinned down by
+    /// `the_walk_starts_at_the_pinned_fd_not_at_the_root_pathname`.
+    #[test]
+    fn a_root_renamed_or_replaced_after_the_pin_is_refused() {
+        type Swap = fn(&Path, &Path);
+        let swaps: [(&str, Swap); 3] = [
+            ("renamed", |r, away| {
+                std::fs::rename(r, away).expect("rename")
+            }),
+            ("replaced by a new dir", |r, away| {
+                std::fs::rename(r, away).expect("rename");
+                std::fs::create_dir_all(r.join("sub")).expect("new root");
+                std::fs::write(r.join("sub/a.txt"), "stand-in\n").expect("file");
+            }),
+            ("replaced by a symlink", |r, away| {
+                std::fs::rename(r, away).expect("rename");
+                std::os::unix::fs::symlink(away, r).expect("link");
+            }),
+        ];
+        for (label, swap) in swaps {
+            let r = root(&format!("swap-{}", label.len()));
+            let away = r.with_extension("away");
+            let _ = std::fs::remove_dir_all(&away);
+            let pinned = pin(&r);
+            swap(&r, &away);
+            let (result, asked) = read_pinned(&pinned, "sub/a.txt", &mut |_, _| {});
+            assert_eq!(rule(&result), "read_file.root_changed", "{label}");
+            assert!(asked.is_empty(), "{label}: refused before any check");
+            let _ = std::fs::remove_file(&r);
+            let _ = std::fs::remove_dir_all(&r);
+            let _ = std::fs::remove_dir_all(&away);
+        }
+    }
+
+    /// chela#1433 r1 I3: a root renamed after the walk (at the open, or after the whole
+    /// content is read) does not change the file's own identity, and is still refused
+    /// as `root_changed`. Mutants: no post-open check (`changed` at the open); no
+    /// pre-return check (the read after the content is served).
+    #[test]
+    fn a_root_renamed_after_the_walk_is_refused_as_root_changed() {
+        for stage_at in [Stage::Opened, Stage::Read] {
+            let r = root(&format!("root-rename-{stage_at:?}"));
+            let away = r.with_extension("away");
+            let _ = std::fs::remove_dir_all(&away);
+            let pinned = pin(&r);
+            let (result, _) = read_pinned(&pinned, "sub/a.txt", &mut |stage, _| {
+                if stage == stage_at {
+                    std::fs::rename(&r, &away).expect("rename");
+                }
+            });
+            assert_eq!(rule(&result), "read_file.root_changed", "{stage_at:?}");
+            let _ = std::fs::remove_dir_all(&away);
+        }
+    }
+
+    /// chela#1433 r1 M6: the walk starts at the pinned fd. The root passes its pre-check,
+    /// then (before the walk) it is moved away and a stand-in takes its name; once the
+    /// leaf is open the real root is moved back, so every later check passes. Walking
+    /// from the pinned fd opened the real file: the read serves it. Mutant: re-open the
+    /// root by pathname for the walk (the stand-in's file is opened; refused `changed`).
+    #[test]
+    fn the_walk_starts_at_the_pinned_fd_not_at_the_root_pathname() {
+        let r = root("walk-from-fd");
+        let away = r.with_extension("away");
+        let _ = std::fs::remove_dir_all(&away);
+        let stand_in = r.with_extension("stand-in");
+        let _ = std::fs::remove_dir_all(&stand_in);
+        let pinned = pin(&r);
+        let (result, _) = read_pinned(&pinned, "sub/a.txt", &mut |stage, _| match stage {
+            Stage::Walk => {
+                std::fs::rename(&r, &away).expect("move the root away");
+                std::fs::create_dir_all(r.join("sub")).expect("stand-in");
+                std::fs::write(r.join("sub/a.txt"), "stand-in\n").expect("stand-in file");
+            }
+            Stage::Opened => {
+                std::fs::rename(&r, &stand_in).expect("move the stand-in away");
+                std::fs::rename(&away, &r).expect("move the root back");
+            }
+            Stage::Read => {}
+        });
+        assert_eq!(result.expect("the pinned root's file").content, "hello\n");
+        let _ = std::fs::remove_dir_all(&r);
+        let _ = std::fs::remove_dir_all(&stand_in);
+    }
+
+    /// chela#1433 T8 (guard): under a pinned root a symlinked component is still
+    /// refused, whether it points inside the root or out of it.
+    #[test]
+    fn a_symlinked_component_under_the_pinned_root_is_refused() {
+        let r = root("pinned-symlink");
+        let outside = root("pinned-symlink-outside");
+        std::os::unix::fs::symlink(&outside, r.join("out")).expect("link");
+        std::os::unix::fs::symlink(outside.join("sub/a.txt"), r.join("sub/out.txt")).expect("link");
+        std::os::unix::fs::symlink(r.join("sub"), r.join("in")).expect("link");
+        let pinned = pin(&r);
+        for path in ["out/sub/a.txt", "sub/out.txt", "in/a.txt"] {
+            let (result, _) = read_pinned(&pinned, path, &mut |_, _| {});
+            assert_eq!(rule(&result), "read_file.symlink", "{path}");
+        }
+        assert_eq!(
+            rule(&read_pinned(&pinned, "sub/a.txt", &mut |_, _| {}).0),
+            "ok"
+        );
+    }
+
     /// Invariant (N2 = B): the reader runs the gate on the opened object before
     /// returning anything; an unrecorded file outside git is refused, with a
     /// policy id the kernel turns into `policy_block`. Mutant: drop `admit`.
@@ -585,7 +818,7 @@ mod tests {
         };
         let mut check = |_: &Path| Ok(());
         let result = read_user_file(
-            &r,
+            &pin(&r),
             "sub/a.txt",
             None,
             &mut check,

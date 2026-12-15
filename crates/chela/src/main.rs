@@ -4965,6 +4965,24 @@ fn text_renderer_for(
     Some(Arc::new(Mutex::new(renderer)))
 }
 
+/// chela#1433 r1 I4: apply `--cwd`, then pin the session root at once, before the
+/// rest of the build (config, MCP startup) can run, so the pin is the directory the
+/// session was started in. A failed pin is logged (reads then refuse `root_unpinned`);
+/// an already-pinned root is kept silently.
+fn apply_cwd_and_pin(
+    cwd: Option<&str>,
+    chdir: impl FnOnce(&str) -> std::io::Result<()>,
+    pin: impl FnOnce() -> std::io::Result<bool>,
+) -> std::io::Result<()> {
+    if let Some(dir) = cwd {
+        chdir(dir)?;
+    }
+    if let Err(error) = pin() {
+        elog!("chela: the session root could not be pinned ({error}); read_file will refuse");
+    }
+    Ok(())
+}
+
 fn build_runtime_with_emitter(
     options: CommonOptions,
     emitter: Option<StreamEmitter>,
@@ -5005,15 +5023,18 @@ fn build_runtime_with_emitter(
         PolicyChoice::Headless => Box::new(HeadlessPolicy),
     };
 
-    if let Some(dir) = &options.cwd {
-        if let Err(error) = std::env::set_current_dir(dir) {
-            return Err(fail(
-                &emitter,
-                ExitCode::Internal,
-                "bad_cwd",
-                &format!("--cwd {dir}: {error}"),
-            ));
-        }
+    if let Err(error) = apply_cwd_and_pin(
+        options.cwd.as_deref(),
+        |dir| std::env::set_current_dir(dir),
+        chela_tools::install_session_root,
+    ) {
+        let dir = options.cwd.as_deref().unwrap_or_default();
+        return Err(fail(
+            &emitter,
+            ExitCode::Internal,
+            "bad_cwd",
+            &format!("--cwd {dir}: {error}"),
+        ));
     }
 
     let config = match ChelaConfig::load() {
@@ -10827,6 +10848,46 @@ mod tests {
         assert!(warning.contains("$0.050000") && warning.contains("modify the policy and ledger"));
         ctx.root = PathBuf::from("/home/operator");
         assert!(super::paid_budget_warning(Some(50_000), &ctx, true).is_some());
+    }
+
+    /// chela#1433 r1 I4: the session root is pinned immediately after `--cwd` is applied
+    /// (so the pin is that directory, before config or MCP startup run), with no `--cwd`
+    /// it is pinned as launched, and a failed `--cwd` pins nothing. Mutant: pin in the
+    /// framed loop after the build (this helper never pins).
+    #[test]
+    fn the_session_root_is_pinned_right_after_the_cwd_is_applied() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let run = |cwd: Option<&str>, chdir_ok: bool| {
+            calls.borrow_mut().clear();
+            let result = super::apply_cwd_and_pin(
+                cwd,
+                |dir| {
+                    calls.borrow_mut().push(format!("chdir {dir}"));
+                    if chdir_ok {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+                    }
+                },
+                || {
+                    calls.borrow_mut().push("pin".to_string());
+                    Ok(true)
+                },
+            );
+            (result.is_ok(), calls.borrow().clone())
+        };
+        assert_eq!(
+            run(Some("/w/x"), true),
+            (true, vec!["chdir /w/x".to_string(), "pin".to_string()])
+        );
+        assert_eq!(run(None, true), (true, vec!["pin".to_string()]));
+        assert_eq!(
+            run(Some("/nope"), false),
+            (false, vec!["chdir /nope".to_string()])
+        );
+        // A failed pin does not fail the build: reads refuse `root_unpinned` instead.
+        let failed = super::apply_cwd_and_pin(None, |_| Ok(()), || Err(std::io::Error::other("x")));
+        assert!(failed.is_ok());
     }
 
     /// chela#1240: the Grok device prompt shows the code and URL, and a control character

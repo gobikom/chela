@@ -408,9 +408,11 @@
 # chela#1322 and chela#1392: layered instruction loading, config, and safe skill metadata; measured 13882 before, 14122 after.
 # chela#1322 A2: fail-soft reads for new global layers; measured 14122 before, 14130 after.
 # chela#1322 review round 1: preserve folder budget, summarize rendered files, and harden global reads (14130 -> 14201).
+# 14218 -> 14253 (chela#1432 chela#1433, loc_bump): exact +35; redact the policy input summary before the cut, two root-pin block ids.
+# 14253 -> 14261 (chela#1432 review round 1, loc_bump): exact +8; 64 KiB policy summary budget.
 # 14218 to 14278 (G2 chela#1414 chela#1405, loc_bump): exact +60, capability.rs held_root_ok and HeldRoot, Malformed parse causes, normalised parent tools, empty session id, escaped error text, three scrubbed sandbox env vars. Measured 14218 at origin/main 903b213e and 14278 at this head via scripts/loc-gate.sh. No cap lowered.
 # 14278 to 14288 (G2 fix round 1 chela#1414, loc_bump): exact +10, single-token tool names, profile via the CLI parser, held profile and sandbox parsed before inherit. Measured 14278 at b3abd9df and 14288 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 14288
+chela-kernel = 14331
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -798,9 +800,11 @@ chela-kernel = 14288
 # 20282 -> 20368 (W2-C1 chela#1360, loc_bump): exact +86, this PR's change to the row, unchanged from the reviewed head. Measured 20282 at origin/main 43b8e63c, 20368 at this head via scripts/loc-gate.sh. No cap lowered.
 # 20282 -> 20291 (W2-C3 chela#1059, loc_bump): exact +9, this PR's change to the row, unchanged from the reviewed head. Measured 20282 at origin/main 43b8e63c, 20291 at this head via scripts/loc-gate.sh. No cap lowered.
 # 20377 -> 20429 (chela#1400 chela#1409): route tool diagnostics and fence foreground panics.
+# 20429 -> 20521 (chela#1432 chela#1433, loc_bump): exact +92; executor display redactor, pinned session root and fd walk.
+# 20521 -> 20534 (chela#1433 review round 1, loc_bump): exact +13; fixed root refusal texts, root re-checks after the open and before return, walk seam, pin result.
 # 20429 -> 20473 (chela#1438 chela#1440): exact +44, monitor note routing and the panic kill guard.
 # 20473 -> 20531 (chela#1444 round 1): exact +58, panic guard never acts on a reaped child.
-chela-tools = 20531
+chela-tools = 20636
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1915,10 +1919,12 @@ chela-tui = 4500
 # chela#1398 fix round 3: exact +10 more, the interactive refusal inside the one-shot continuation arm; 19080 to 19090.
 # 19120 -> 19121 (chela#1399): set the forced-exit flush wait.
 # W3-A merged with origin/main 631deb86: both bumps apply, 19121 plus 12 is 19133, measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# 19133 -> 19138 (chela#1433, loc_bump): exact +5; pin the session root in the framed loop.
+# 19138 -> 19154 (chela#1433 review round 1, loc_bump): exact +16; pin the session root right after --cwd in the runtime build.
 # 19133 -> 19207 (chela#1444 round 1): exact +74, bounded forced-exit stderr writes and the tri-state tty restore.
 # 19133 -> 19146 (chela#1412 chela#1429 g3): exact +13, the per-session resume hint and the Anthropic env row. Measured 19133 at base 903b213e, 19146 at this head via scripts/loc-gate.sh. No cap lowered.
 # 19146 -> 19160 (chela#1412 chela#1429 g3 fix round 1): exact +14, bare --result filename uses the current directory, Anthropic env probe reads like the resolver, resume_hint helper. Measured 19146 at cc7946da, 19160 at this head via scripts/loc-gate.sh. No cap lowered.
-chela = 19234
+chela = 19255
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2292,8 +2298,15 @@ chela = 19234
 # chela#1322 review round 1: exact +77 across chela-kernel, chela-transport, and chela.
 # chela#1398 merged with origin/main 68a0d539: the chela-orchestrate and chela rows above apply on the merged tree, measured via scripts/loc-gate.sh. No cap lowered.
 [total]
+# fix/f3-summary-redact-root-pin resync onto main a7ba977c merged with origin/main a7ba977c: total 94552 to 94721, this PR adds 169 over its base 94482. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 94721
+# fix/f3-summary-redact-root-pin resync onto main e9465262 merged with origin/main e9465262: total 94482 to 94651, this PR adds 169 over its base 94254. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# fix/f3-summary-redact-root-pin resync onto main ba4ae283 merged with origin/main ba4ae283: total 94254 to 94423, this PR adds 169 over its base 94254. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# fix/f3-summary-redact-root-pin resync onto main 106e8617 merged with origin/main 106e8617: total 94254 to 94423, this PR adds 169 over its base 94154. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# fix/f3-summary-redact-root-pin resync onto main 71801845 merged with origin/main 71801845: total 94154 to 94323, this PR adds 169 over its base 94154. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# fix/f3-summary-redact-root-pin resync onto main b53c828c merged with origin/main b53c828c: total 94154 to 94323, this PR adds 169 over its base 94087. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# 94219 -> 94256 (chela#1432 chela#1433 review round 1, loc_bump): exact +37; kernel +8, tools +13, chela +16, measured via scripts/loc-gate.sh.
 # fix/g2-capability-roots resync onto main e9465262 merged with origin/main e9465262: total 94482 to 94552, this PR adds 70 over its base 94254. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 94552
 # fix/g2-capability-roots resync onto main ba4ae283 merged with origin/main ba4ae283: total 94254 to 94324, this PR adds 70 over its base 94254. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # fix/g2-capability-roots resync onto main 106e8617 merged with origin/main 106e8617: total 94254 to 94324, this PR adds 70 over its base 94154. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # fix/g2-capability-roots resync onto main 71801845 merged with origin/main 71801845: total 94154 to 94224, this PR adds 70 over its base 94154. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

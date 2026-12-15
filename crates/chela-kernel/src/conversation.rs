@@ -878,6 +878,19 @@ pub trait ToolExecutor {
         text.to_string()
     }
 
+    /// chela#1432: [`Self::redact_display`] for JSON-rendered text, the JSON-escaped
+    /// spellings of a registered value included. The default is the identity.
+    fn redact_display_json(&self, text: &str) -> String {
+        text.to_string()
+    }
+
+    /// chela#1432: the registered-secret redactor, so the runtime redacts a policy
+    /// input summary BEFORE it is cut (a cut first can leave a fragment no later
+    /// redaction recognises). `None`: this executor has no secrets.
+    fn display_redactor(&self) -> Option<chela_context::redactor::SecretRedactor> {
+        None
+    }
+
     /// chela#750: background work is running, or finished and not yet reported.
     fn background_outstanding(&self) -> bool {
         false
@@ -993,6 +1006,8 @@ pub const READ_FILE_BLOCK_IDS: &[&str] = &[
     "read_file.symlink",
     "read_file.changed",
     "read_file.unsupported_os",
+    "read_file.root_changed",
+    "read_file.root_unpinned",
 ];
 
 /// chela#651 P1c (K3): what a `user_shell` command produced.
@@ -3679,7 +3694,7 @@ where
             chela_policy::Approval::Ask { .. } => PolicyDecision::Allow,
             chela_policy::Approval::Decided(decision) => decision,
         };
-        let summary = truncate_with_marker(input, 200);
+        let summary = policy_input_summary(self.tool_executor.display_redactor().as_ref(), input);
         let (verdict, policy_id, reason) = match decision {
             PolicyDecision::Allow => {
                 let id = self.policy_engine.policy_id();
@@ -3708,6 +3723,8 @@ where
         max_bytes: Option<u64>,
     ) -> Result<UserFileRead, UserReadRefusal> {
         let ctx = self.task_policy_context();
+        // chela#1432: taken before the closure borrows the observer.
+        let redactor = self.tool_executor.display_redactor();
         let engine = self.policy_engine.as_ref();
         let observer = &mut self.observer;
         // Review r1: `policy_block` is for POLICY refusals (the two checks and the
@@ -3730,7 +3747,7 @@ where
                     | PolicyDecision::DenyTerminal { policy_id, reason },
                 ) => Some(UserReadRefusal { policy_id, reason }),
             };
-            let summary = truncate_with_marker(&input, 200);
+            let summary = policy_input_summary(redactor.as_ref(), &input);
             match refusal {
                 None => {
                     observer.on_policy_evaluated(
@@ -4571,7 +4588,10 @@ where
                                 ("deny_terminal", policy_id.as_str(), Some(reason.as_str()))
                             }
                         };
-                        let summary = truncate_with_marker(&bash_input, 200);
+                        let summary = policy_input_summary(
+                            self.tool_executor.display_redactor().as_ref(),
+                            &bash_input,
+                        );
                         self.observer
                             .on_policy_evaluated("bash", v, pid, reason, Some(&summary));
                         if let Some(info) = chela_policy::take_last_override() {
@@ -6777,7 +6797,10 @@ where
                             ("deny_terminal", policy_id.as_str(), Some(reason.as_str()))
                         }
                     };
-                    let summary = truncate_with_marker(&input, 200);
+                    let summary = policy_input_summary(
+                        self.tool_executor.display_redactor().as_ref(),
+                        &input,
+                    );
                     self.observer
                         .on_policy_evaluated(&tool_name, v, pid, reason, Some(&summary));
                     if let Some(info) = batch_override.or_else(chela_policy::take_last_override) {
@@ -7989,6 +8012,26 @@ fn apply_task_phase(
     }
     (format!("Task phase: {}", target.as_str()), false, true)
 }
+
+/// chela#1432: the `policy_evaluated` input summary. The registered values are masked
+/// on the WHOLE input, JSON-escaped spellings included, and only then is it cut to 200
+/// chars, so no fragment of a value straddling the cut survives. r1 M7: an input over
+/// [`POLICY_SUMMARY_MAX_INPUT`] is not scanned at all; its summary is a fixed placeholder.
+fn policy_input_summary(
+    redactor: Option<&chela_context::redactor::SecretRedactor>,
+    input: &str,
+) -> String {
+    if input.len() > POLICY_SUMMARY_MAX_INPUT {
+        return format!("[input omitted: {} bytes]", input.len());
+    }
+    match redactor {
+        Some(r) => truncate_with_marker(&r.redact_for_display_json(input), 200),
+        None => truncate_with_marker(input, 200),
+    }
+}
+
+/// chela#1432 r1 M7: the largest input a policy summary redacts (64 KiB).
+const POLICY_SUMMARY_MAX_INPUT: usize = 64 * 1024;
 
 fn truncate_with_marker(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
@@ -22131,5 +22174,295 @@ mod subagent_batch_tests {
             super::skill_prepare_failed_line(&executor, "unknown skill: not-a-secret"),
             "[chela] skill prepare failed: unknown skill: not-a-secret"
         );
+    }
+}
+
+/// chela#1432: every `policy_evaluated.input_summary` is redacted on the whole input
+/// BEFORE the 200-char cut, at all four sites (human gate, user read, skill bash step,
+/// dispatch). A value straddling the cut leaves no fragment; a JSON-escaped spelling is
+/// masked too; a short, secret-free input is unchanged.
+#[cfg(test)]
+mod policy_summary_tests {
+    use super::*;
+    use crate::skill_engine::parse_skill;
+    use chela_context::redactor::SecretRedactor;
+    use chela_policy::AllowAllPolicy;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const VALUE: &str = "QzXj7wvkPLm3RtY9";
+    /// `"`, `\`, a TAB and an LF: each has a JSON-escaped spelling in the input.
+    const ESCAPED_VALUE: &str = "Qz\"Xj\\7w\tvkP\nLm3RtY9";
+
+    fn redactor(value: &str) -> SecretRedactor {
+        SecretRedactor::new(&std::collections::HashMap::from([(
+            "TOKEN_A".to_string(),
+            value.to_string(),
+        )]))
+    }
+
+    /// Answers every policy check on a path or command with the registered redactor.
+    struct SecretExec {
+        redactor: SecretRedactor,
+        skill_command: String,
+    }
+    impl ToolExecutor for SecretExec {
+        fn execute(&mut self, _tool: &str, _input: &str) -> Result<String, ToolError> {
+            Ok("ok".to_string())
+        }
+        fn display_redactor(&self) -> Option<SecretRedactor> {
+            Some(self.redactor.clone())
+        }
+        fn run_user_shell(&mut self, _command: &str) -> Result<UserShellRun, ToolError> {
+            Ok(UserShellRun {
+                exit_code: Some(0),
+                output: String::new(),
+                truncated: false,
+            })
+        }
+        fn read_user_file(
+            &mut self,
+            path: &str,
+            _max_bytes: Option<u64>,
+            check: &mut dyn FnMut(&std::path::Path) -> Result<(), UserReadRefusal>,
+        ) -> Result<UserFileRead, UserReadRefusal> {
+            check(std::path::Path::new(path))?;
+            Ok(UserFileRead {
+                path: path.into(),
+                content: "ok".into(),
+                size: 2,
+            })
+        }
+    }
+    impl SkillPreparer for SecretExec {
+        fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
+            let content = format!("```bash run\n{}\n```\n", self.skill_command);
+            Ok(SkillExecution {
+                has_bash_steps: true,
+                steps: parse_skill(&content),
+                args: BTreeMap::new(),
+                raw_content: content,
+            })
+        }
+    }
+
+    /// One tool call, then text.
+    struct OneCall {
+        name: &'static str,
+        input: String,
+        sent: bool,
+    }
+    impl ApiClient for OneCall {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            let events = if std::mem::replace(&mut self.sent, true) {
+                vec![
+                    AssistantEvent::TextDelta("ok".into()),
+                    AssistantEvent::MessageStop,
+                ]
+            } else {
+                vec![
+                    AssistantEvent::ToolUse {
+                        id: "c1".into(),
+                        name: self.name.into(),
+                        input: self.input.clone(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]
+            };
+            Ok(StreamOutcome {
+                events,
+                provider_finished: true,
+            })
+        }
+    }
+
+    /// Every `(tool, input_summary)` the runtime reports.
+    struct Summaries(Rc<RefCell<Vec<(String, String)>>>);
+    impl TurnObserver for Summaries {
+        fn on_policy_evaluated(
+            &mut self,
+            tool: &str,
+            _verdict: &str,
+            _policy_id: &str,
+            _reason: Option<&str>,
+            summary: Option<&str>,
+        ) {
+            self.0
+                .borrow_mut()
+                .push((tool.to_string(), summary.unwrap_or_default().to_string()));
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Site {
+        HumanGate,
+        UserRead,
+        SkillBash,
+        Dispatch,
+    }
+    const SITES: [Site; 4] = [
+        Site::HumanGate,
+        Site::UserRead,
+        Site::SkillBash,
+        Site::Dispatch,
+    ];
+
+    impl Site {
+        /// The JSON input the site summarises for a command/path `arg`.
+        fn input(self, arg: &str) -> String {
+            match self {
+                Self::UserRead => serde_json::json!({ "path": arg }).to_string(),
+                Self::SkillBash => {
+                    serde_json::json!({ "command": arg, "timeout": 30_000 }).to_string()
+                }
+                Self::HumanGate | Self::Dispatch => {
+                    serde_json::json!({ "command": arg }).to_string()
+                }
+            }
+        }
+
+        /// Drive the site with `arg` and return the summaries it reported for its tool.
+        fn summaries(self, value: &str, arg: &str) -> Vec<String> {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let (name, input) = match self {
+                Self::SkillBash => ("skill", r#"{"skill":"s"}"#.to_string()),
+                _ => ("bash", Self::Dispatch.input(arg)),
+            };
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                OneCall {
+                    name,
+                    input,
+                    sent: false,
+                },
+                SecretExec {
+                    redactor: redactor(value),
+                    skill_command: arg.to_string(),
+                },
+                Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+                vec!["system".to_string()],
+            )
+            .with_observer(Box::new(Summaries(seen.clone())));
+            let tool = match self {
+                Self::HumanGate => {
+                    let _ = runtime.run_user_shell(arg);
+                    "bash"
+                }
+                Self::UserRead => {
+                    let _ = runtime.read_user_file(arg, None);
+                    "read_file"
+                }
+                Self::SkillBash | Self::Dispatch => {
+                    runtime.run_turn("go").expect("turn");
+                    "bash"
+                }
+            };
+            let out: Vec<String> = seen
+                .borrow()
+                .iter()
+                .filter(|(t, _)| t == tool)
+                .map(|(_, s)| s.clone())
+                .collect();
+            assert!(!out.is_empty(), "{self:?}: no summary was reported");
+            out
+        }
+    }
+
+    /// The first ≥4-char fragment of `secret` visible in `summary`.
+    fn fragment(summary: &str, secret: &str) -> Option<String> {
+        let chars: Vec<char> = secret.chars().collect();
+        chars
+            .windows(4)
+            .map(|w| w.iter().collect::<String>())
+            .find(|w| summary.contains(w.as_str()))
+    }
+
+    /// A command/path of filler that puts `spelling` at char offset `at` of `site`'s input.
+    fn placed(site: Site, value: &str, spelling: &str, at: usize) -> String {
+        let prefix = site.input("").find("\"\"").expect("empty string") + 1;
+        let pad = at.checked_sub(prefix).expect("offset after the prefix");
+        let arg = format!("{}{value} tail", ".".repeat(pad));
+        assert_eq!(site.input(&arg).find(spelling), Some(at), "{site:?} @ {at}");
+        arg
+    }
+
+    /// T1: a registered value straddling the 200-char cut leaves no ≥4-char fragment in
+    /// any site's summary. Mutant: cut before redacting (main) — the head survives.
+    #[test]
+    fn a_value_straddling_the_cut_leaves_no_fragment_at_any_site() {
+        for site in SITES {
+            for at in 185..=205 {
+                let arg = placed(site, VALUE, VALUE, at);
+                for summary in site.summaries(VALUE, &arg) {
+                    assert_eq!(
+                        fragment(&summary, VALUE),
+                        None,
+                        "{site:?} @ {at}: {summary}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// T2: a value holding `"`, `\`, a TAB and an LF is masked in its JSON-escaped
+    /// spelling, whole or straddling the cut. Mutant: plain `redact_for_display`.
+    #[test]
+    fn a_json_escaped_value_is_masked_in_the_summary() {
+        let spelling = serde_json::to_string(ESCAPED_VALUE).expect("json");
+        let spelling = &spelling[1..spelling.len() - 1];
+        for site in SITES {
+            for at in [40, 190, 195] {
+                let arg = placed(site, ESCAPED_VALUE, spelling, at);
+                for summary in site.summaries(ESCAPED_VALUE, &arg) {
+                    assert_eq!(
+                        fragment(&summary, spelling),
+                        None,
+                        "{site:?} @ {at}: {summary}"
+                    );
+                    assert_eq!(fragment(&summary, ESCAPED_VALUE), None, "{site:?}");
+                }
+            }
+        }
+    }
+
+    /// r1 M7: an input over 64 KiB is summarised as the fixed placeholder and nothing
+    /// else (no scan, no prefix of the input); one at exactly 64 KiB is still redacted
+    /// and cut. Mutant: no budget (the cut prefix comes back).
+    #[test]
+    fn an_input_over_the_budget_is_summarised_as_a_placeholder() {
+        for site in SITES {
+            let empty = site.input("").len();
+            let big = format!("{VALUE}{}", "y".repeat(64 * 1024 + 1 - empty - VALUE.len()));
+            let input = site.input(&big);
+            assert_eq!(input.len(), 64 * 1024 + 1, "{site:?}");
+            for summary in site.summaries(VALUE, &big) {
+                assert_eq!(summary, format!("[input omitted: {} bytes]", input.len()));
+            }
+            let at_cap = format!("{VALUE}{}", "y".repeat(64 * 1024 - empty - VALUE.len()));
+            assert_eq!(site.input(&at_cap).len(), 64 * 1024);
+            for summary in site.summaries(VALUE, &at_cap) {
+                assert!(summary.ends_with("…[truncated]"), "{site:?}: {summary}");
+                assert_eq!(fragment(&summary, VALUE), None, "{site:?}: {summary}");
+            }
+        }
+    }
+
+    /// T3 (guard): a summary under 200 chars with no registered value is the input,
+    /// byte for byte, and a long one is still cut to 200 chars plus the marker.
+    #[test]
+    fn a_short_secret_free_summary_is_unchanged() {
+        for site in SITES {
+            let arg = "ls -la src/ && echo 'plain text'";
+            let input = site.input(arg);
+            assert!(input.chars().count() < 200);
+            for summary in site.summaries(VALUE, arg) {
+                assert_eq!(summary, input, "{site:?}");
+            }
+            let long = "x".repeat(400);
+            for summary in site.summaries(VALUE, &long) {
+                let expected: String = site.input(&long).chars().take(200).collect();
+                assert_eq!(summary, format!("{expected}…[truncated]"), "{site:?}");
+            }
+        }
     }
 }

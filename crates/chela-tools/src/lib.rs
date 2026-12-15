@@ -74,6 +74,7 @@ mod read_files;
 mod schema_project;
 mod user_read;
 mod user_read_gate;
+pub use user_read::install_session_root;
 pub use user_read_gate::{
     install_read_pin, pin_session, take_session_notes, ReadPin, SessionNote, READ_PIN_FILE,
 };
@@ -2330,6 +2331,17 @@ impl ToolExecutor for ChelaToolExecutor {
         }
     }
 
+    fn redact_display_json(&self, text: &str) -> String {
+        match &self.redactor {
+            Some(redactor) => redactor.redact_for_display_json(text),
+            None => text.to_string(),
+        }
+    }
+
+    fn display_redactor(&self) -> Option<chela_context::redactor::SecretRedactor> {
+        self.redactor.clone()
+    }
+
     fn execute_call(
         &mut self,
         call_id: &str,
@@ -2801,7 +2813,8 @@ impl ToolExecutor for ChelaToolExecutor {
     }
 
     /// chela#651 P1c (K4): the user's `read_file` under the session root (the
-    /// process cwd), scanned with this executor's #491 redactor.
+    /// directory pinned at session start, chela#1433), scanned with this executor's
+    /// #491 redactor.
     // chela#1178 T4: off unix the early refusal below makes the body unreachable by design.
     #[cfg_attr(not(unix), allow(unreachable_code))]
     fn read_user_file(
@@ -2816,10 +2829,6 @@ impl ToolExecutor for ChelaToolExecutor {
         {
             return Err(user_read::unsupported_os());
         }
-        let root = std::env::current_dir().map_err(|e| chela_kernel::UserReadRefusal {
-            policy_id: "read_file.io".to_string(),
-            reason: format!("cannot resolve the session root: {e}"),
-        })?;
         // Review r1: no redactor means no #491 scan could run — refuse rather than
         // return bytes nobody scanned. An EMPTY redactor (no secrets configured)
         // scans against nothing, which is the configuration, not a skipped step.
@@ -2834,6 +2843,8 @@ impl ToolExecutor for ChelaToolExecutor {
                     .to_string(),
             });
         };
+        // chela#1433: the root pinned at session start, never the cwd as it is now.
+        let root = user_read::installed_session_root().ok_or_else(user_read::root_unpinned)?;
         let has_secret = |text: &str| !redactor.is_empty() && redactor.contains_secret(text);
         // chela#705: name the cause. The pin is taken only when the session is
         // created with a human approval channel (`--approval-channel`).
@@ -2847,7 +2858,7 @@ impl ToolExecutor for ChelaToolExecutor {
             written: &user_read_gate::written,
         };
         user_read::read_user_file(
-            &root,
+            root,
             path,
             max_bytes,
             check,
@@ -6432,19 +6443,20 @@ mod tests {
             rule(&mut ChelaToolExecutor::new()),
             "read_file.secret_scan_unavailable"
         );
-        // An empty redactor scans and passes; the N2 gate then refuses, because
-        // no test installs a session pin (chela#651 P1c 3a).
+        // chela#1433 T5: no test in this binary pins a session root, so a scanning
+        // executor refuses `root_unpinned` instead of reading the cwd as it is now.
+        // The N2 gate and the content scan run in tests/user_read_root.rs, which pins.
         let empty = chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new());
         assert_eq!(
             rule(&mut ChelaToolExecutor::new().with_redactor(empty)),
-            "read_file.git_unavailable"
+            "read_file.root_unpinned"
         );
         let secrets: std::collections::HashMap<String, String> =
             [("K".to_string(), "chela-tools".to_string())].into();
         let scanning = chela_context::redactor::SecretRedactor::new(&secrets);
         assert_eq!(
             rule(&mut ChelaToolExecutor::new().with_redactor(scanning)),
-            "read_file.secret_content"
+            "read_file.root_unpinned"
         );
         // Review r2: a secret config that failed to load leaves an empty stand-in
         // redactor installed — the read must still be refused, not scanned against nothing.

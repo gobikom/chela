@@ -825,6 +825,7 @@ fn run_framed_loop(
     // the session was CREATED: after the runtime build (so `--cwd` is applied)
     // and before process_start (so before any agent tool); a resume reads it back.
     // read_file needs the human channel, so the pin is taken only with it.
+    // chela#1433: the session root was pinned by the runtime build, right after `--cwd`.
     if human_channel {
         let pin = session_dir
             .as_ref()
