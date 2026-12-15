@@ -34,10 +34,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO=$(pwd)
-SHIM=$(mktemp -d)
-TOOL_SHIM=$(mktemp -d)
-PROBE_TREE=$(mktemp -d)
-LOC_FIXTURE=$(mktemp -d)
+SHIM=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gatedeps.XXXXXX")
+TOOL_SHIM=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gatedeps.XXXXXX")
+PROBE_TREE=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gatedeps.XXXXXX")
+LOC_FIXTURE=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gatedeps.XXXXXX")
 # One cleanup, registered once. The previous form reassigned `trap` four times as new
 # temporaries appeared, so each new resource depended on every later reassignment being
 # remembered — and an early `exit` between two of them leaked whatever had not been added yet.

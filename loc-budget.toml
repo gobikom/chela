@@ -2287,8 +2287,11 @@ chela = 19160
 # chela#1322 review round 1: exact +77 across chela-kernel, chela-transport, and chela.
 # chela#1398 merged with origin/main 68a0d539: the chela-orchestrate and chela rows above apply on the merged tree, measured via scripts/loc-gate.sh. No cap lowered.
 [total]
-# fix/f1-orchestrate-followups resync onto main 71801845 merged with origin/main 71801845: total 94154 to 94254, this PR adds 100 over its base 94154. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# fix/g1-test-flakes resync onto main 106e8617 merged with origin/main 106e8617: total 94254 to 94254, this PR adds 0 over its base 94154. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 max = 94254
+# fix/g1-test-flakes resync onto main 71801845 merged with origin/main 71801845: total 94154 to 94154, this PR adds 0 over its base 94154. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# fix/g1-test-flakes resync onto main b53c828c merged with origin/main b53c828c: total 94154 to 94154, this PR adds 0 over its base 94087. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# fix/f1-orchestrate-followups resync onto main 71801845 merged with origin/main 71801845: total 94154 to 94254, this PR adds 100 over its base 94154. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # F1 #1443 resynced onto main b53c828c (after #1464): total 94154 to 94254, this PR adds exactly 100. Recomputed via scripts/loc-gate.sh. No cap lowered.
 # bench/hermetic-auth-store resync onto main b53c828c merged with origin/main b53c828c: total 94154 to 94154, this PR adds 0 over its base 94139. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 94139 -> 94154 (CI-HOSTED, loc_bump): exact +15, the chela-orchestrate row above. Measured 94139 at origin/main 70660f5a, 94154 at this head via scripts/loc-gate.sh. No cap lowered.

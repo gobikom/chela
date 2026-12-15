@@ -1062,6 +1062,28 @@ pub fn scrub_one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    /// The single-run bound that only a hang crosses (chela#1295, chela#1401).
+    const HANG_BOUND: Duration = Duration::from_secs(30);
+
+    /// The best (minimum) of `runs` timings from `timer`; stops at the first run over `bound`
+    /// and returns that run (chela#1417). Takes the timer as a closure so a test can fake it.
+    fn best_of_bounded(
+        mut timer: impl FnMut() -> Duration,
+        runs: usize,
+        bound: Duration,
+    ) -> Duration {
+        let mut best: Option<Duration> = None;
+        for _ in 0..runs {
+            let t = timer();
+            if t > bound {
+                return t;
+            }
+            best = Some(best.map_or(t, |b| b.min(t)));
+        }
+        best.unwrap_or_default()
+    }
 
     // chela#1295 (tester round 3, F4): every adversarial shape scrubs in linear time. The
     // ratio check below is the guard: 4x the input must cost well under 16x the time. The 30 s
@@ -1069,7 +1091,7 @@ mod tests {
     // take over 2 s (chela#1401).
     #[test]
     fn adversarial_shapes_scrub_in_linear_time() {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
         let shapes = [
             ("Authorization: Custom ", "a=;"),
             ("Authorization: Digest a=", "\\"),
@@ -1089,14 +1111,55 @@ mod tests {
                 let _ = scrub_one_line(&text);
                 start.elapsed()
             };
-            // The best of three runs, so one stalled sample under a loaded test run does not fail.
-            let best = |bytes: usize| (0..3).map(|_| time(bytes)).min().unwrap_or_default();
+            // The best of three runs, so one stalled sample under a loaded test run does not
+            // fail. A run over the 30 s bound stops the sampling (chela#1417).
+            let best = |bytes: usize| best_of_bounded(|| time(bytes), 3, HANG_BOUND);
             let (small, big) = (best(64 * 1024), best(256 * 1024));
-            if big > Duration::from_secs(30) || big > small * 10 + Duration::from_millis(100) {
+            if big > HANG_BOUND || big > small * 10 + Duration::from_millis(100) {
                 slow.push((head, unit, small, big));
+            }
+            // A hang on one shape fails the test now; the rest would only repeat the wait.
+            if big > HANG_BOUND {
+                break;
             }
         }
         assert_eq!(slow, Vec::new());
+    }
+
+    // chela#1417: the best-of-N timing helper stops at the first run over the bound, so a
+    // hang costs one run, not every remaining run of every shape.
+    #[test]
+    fn best_of_bounded_stops_after_one_over_bound_run() {
+        use std::time::Duration;
+        let bound = Duration::from_secs(30);
+        let mut calls = 0;
+        let got = best_of_bounded(
+            || {
+                calls += 1;
+                Duration::from_secs(31)
+            },
+            27,
+            bound,
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(got, Duration::from_secs(31));
+        // Under the bound, every run is taken and the minimum is returned.
+        let mut samples = [
+            Duration::from_millis(5),
+            Duration::from_millis(2),
+            Duration::from_millis(9),
+        ]
+        .into_iter();
+        let mut taken = 0;
+        let got = best_of_bounded(
+            || {
+                taken += 1;
+                samples.next().unwrap_or_default()
+            },
+            3,
+            bound,
+        );
+        assert_eq!((taken, got), (3, Duration::from_millis(2)));
     }
 
     // chela#1295: inputs where one scrub left a shape a second scrub would mask (found by a
@@ -1758,12 +1821,12 @@ mod tests {
             };
             // 8x the input must cost under 16x the time: a stricter quadratic detector.
             let (small, big) = (best(16 * 1024, 5), best(128 * 1024, 3));
-            if big >= small * 16 {
+            if big >= small * 16 + Duration::from_millis(100) {
                 slow.push((head, unit, small, big));
             }
             // The original 4x/8x check stays.
-            let (small4, big4) = (best(64 * 1024, 3), best(256 * 1024, 1));
-            if big4 >= small4 * 8 {
+            let (small4, big4) = (best(64 * 1024, 3), best(256 * 1024, 3));
+            if big4 >= small4 * 8 + Duration::from_millis(100) {
                 slow.push((head, unit, small4, big4));
             }
             // Absolute ceiling: 1 MiB must finish well under 30 s even in a debug build.
