@@ -2175,7 +2175,43 @@ fn install_ledger_locked(db: &Connection, triggers: &[(&str, &str)]) -> Result<V
             .map_err(failed)?;
         db.execute_batch(sql).map_err(failed)?;
     }
+    verify_ledger_objects(db)?;
     Ok(notes)
+}
+
+/// Invariant I1-install-honest (#64): before COMMIT, every ledger table and index exists with its
+/// own type. `CREATE … IF NOT EXISTS` is a silent no-op when another object (a view, say) holds the
+/// name, so without this check the install would commit, report a repair it did not make, and
+/// re-detect the drift on every open. The conflicting object is left in place.
+fn verify_ledger_objects(db: &Connection) -> Result<()> {
+    for (name, kind) in LEDGER_OBJECTS {
+        let found: Option<String> = db
+            .query_row(
+                "SELECT type FROM sqlite_master WHERE name=?1 COLLATE NOCASE AND type<>'trigger'",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| ledger_err(&format!("{kind} {name} lookup"), &e))?;
+        match found.as_deref() {
+            Some(t) if t == kind => {}
+            Some(t) => {
+                return Err(ledger_conflict(&format!(
+                    "ledger {kind} {name} is blocked by a {t} of that name"
+                )))
+            }
+            None => return Err(ledger_conflict(&format!("ledger {kind} {name} is missing"))),
+        }
+    }
+    Ok(())
+}
+
+/// A schema conflict chela will not resolve by dropping the operator's object.
+fn ledger_conflict(why: &str) -> StoreError {
+    let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR);
+    let why =
+        format!("ledger schema conflict: {why}; rename or drop it to let chela install the ledger");
+    StoreError::Sql(rusqlite::Error::SqliteFailure(code, Some(why)))
 }
 
 const LEDGER_OBJECTS: [(&str, &str); 4] = [
@@ -2238,7 +2274,7 @@ fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Led
 /// once with `database is locked` (BUSY, or BUSY_SNAPSHOT after a commit) whenever the
 /// heartbeat connection held or had just taken the write lock — a one-shot's first save (its
 /// error-path save) was lost that way.
-fn write_transaction(db: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
+pub(crate) fn write_transaction(db: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
     Ok(db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
 }
 
@@ -2367,6 +2403,68 @@ mod tests {
             notes.contains(&"ledger index ledger_tasks_sched was missing, recreated".to_string()),
             "{notes:?}"
         );
+    }
+
+    /// #64: a view holding a ledger table's name is a named schema conflict, not a repair. The
+    /// install rolls back, the view is kept, and no "recreated" note is reported.
+    #[test]
+    fn ledger_view_conflict_is_named_error_not_repair() {
+        let path = temp_db("ledger-view");
+        let db = Connection::open(&path).unwrap();
+        ensure_schema(&db).unwrap();
+        db.execute(
+            "INSERT INTO ledger_tasks (cwd, queue, spec_json, status, attempt, created_ms, \
+             updated_ms) VALUES ('/w','q','{}','queued',0,1,1)",
+            [],
+        )
+        .unwrap();
+        db.execute_batch("DROP TABLE ledger_events; CREATE VIEW ledger_events AS SELECT 1 AS x;")
+            .unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let e = install_ledger_locked(&db, &LEDGER_TRIGGERS)
+            .unwrap_err()
+            .to_string();
+        db.execute_batch("ROLLBACK").unwrap();
+        assert!(e.contains("ledger_events") && e.contains("view"), "{e}");
+        assert!(!e.contains("recreated") && !e.contains("unguarded"), "{e}");
+        drop(db);
+        let db = Connection::open(&path).unwrap();
+        let e = ensure_schema(&db).unwrap_err().to_string();
+        assert!(
+            e.contains("ledger table ledger_events is blocked by a view"),
+            "{e}"
+        );
+        assert!(db.is_autocommit());
+        let kind: String = db
+            .query_row(
+                "SELECT type FROM sqlite_master WHERE name='ledger_events'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "view");
+        let tasks: i64 = db
+            .query_row("SELECT COUNT(*) FROM ledger_tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tasks, 1);
+    }
+
+    /// #64: a view holding a ledger index's name is a named error too.
+    #[test]
+    fn ledger_index_name_conflict_is_named_error() {
+        let db = Connection::open_in_memory().unwrap();
+        ledger_repair_notes(&db);
+        db.execute_batch(
+            "DROP INDEX ledger_tasks_batch; CREATE VIEW ledger_tasks_batch AS SELECT 1;",
+        )
+        .unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let e = install_ledger_locked(&db, &LEDGER_TRIGGERS)
+            .unwrap_err()
+            .to_string();
+        db.execute_batch("ROLLBACK").unwrap();
+        assert!(e.contains("ledger_tasks_batch"), "{e}");
+        assert!(!e.contains("recreated"), "{e}");
     }
 
     /// chela#1416: the existing trigger repair notes keep firing.

@@ -5,7 +5,7 @@
 //! afterwards its row can no longer be updated or deleted (DB triggers, not Rust code, enforce
 //! this), and a task is only ever *born* `queued` with `attempt = 0`. Every accepted status
 //! change writes one `ledger_events` row in the same transaction. This module (P1-a1a) holds the
-//! schema's Rust side: types and the clock; intake and reads follow in P1-a1b. The lease
+//! schema's Rust side: types and the clock; intake and reads (P1-a1b) live here. The lease
 //! state machine that makes the terminal transition arrives in P1-a2.
 //!
 //! **Clock.** Mutators never accept a caller-supplied `now`: they sample the [`LedgerClock`]
@@ -21,10 +21,13 @@
 //! (`created: false`, whatever the row's status); existing identity + no match →
 //! `DedupeConflict`. A `None` key never dedupes.
 
+use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 #[cfg(test)]
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::store::StoreError;
 
@@ -266,11 +269,247 @@ impl Default for ListFilter {
     }
 }
 
+/// The ledger's write handle: one `BEGIN IMMEDIATE` transaction per call, timestamps from
+/// `clock` sampled after the write lock is held.
+pub struct Ledger<'a> {
+    db: &'a mut Connection,
+    clock: &'a dyn LedgerClock,
+}
+
+/// Invariant I1-intake: each created row is born `queued`, `attempt = 0`, with exactly one
+/// `NULL → queued` event in the same transaction; an existing identity is reused on Match or
+/// refused with `DedupeConflict`, whatever its status; a batch is all-or-nothing.
+impl<'a> Ledger<'a> {
+    pub fn new(db: &'a mut Connection, clock: &'a dyn LedgerClock) -> Self {
+        Self { db, clock }
+    }
+
+    /// One task. A failure returns its cause, not `Batch { index: 0 }`.
+    pub fn submit(&mut self, t: &NewTask, actor: &str) -> Result<Intake, LedgerError> {
+        match self.submit_batch(std::slice::from_ref(t), actor) {
+            Ok(mut v) => v.pop().ok_or(LedgerError::NotFound),
+            Err(LedgerError::Batch { source, .. }) => Err(*source),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Every item or none: the first failing item rolls the whole batch back and is reported
+    /// as `Batch { index, source }`. The same identity twice in one batch is refused.
+    pub fn submit_batch(
+        &mut self,
+        ts: &[NewTask],
+        actor: &str,
+    ) -> Result<Vec<Intake>, LedgerError> {
+        if actor.is_empty() {
+            return Err(LedgerError::InvalidSpec("actor must not be empty".into()));
+        }
+        let tx = crate::store::write_transaction(self.db)?;
+        let now = self.clock.now_ms();
+        let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
+        let mut out = Vec::with_capacity(ts.len());
+        for (index, t) in ts.iter().enumerate() {
+            let fail = |e: LedgerError| LedgerError::Batch {
+                index,
+                source: Box::new(e),
+            };
+            validate(t).map_err(fail)?;
+            if let Some(key) = t.dedupe_key.as_deref() {
+                if !seen.insert((t.cwd.as_str(), t.queue.as_str(), key)) {
+                    // The first occurrence was inserted or reused above, so the row exists.
+                    let found = prior(&tx, t, key).and_then(|p| p.ok_or(LedgerError::NotFound));
+                    let id = found.map_err(fail)?.0;
+                    return Err(fail(LedgerError::DedupeConflict { id }));
+                }
+            }
+            out.push(intake_one(&tx, t, actor, now).map_err(fail)?);
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+}
+
+/// The row holding identity `(t.cwd, t.queue, key)`: id, spec_json, batch_id, max_attempts.
+type Prior = (i64, String, Option<String>, i64);
+
+fn prior(tx: &Connection, t: &NewTask, key: &str) -> Result<Option<Prior>, LedgerError> {
+    Ok(tx
+        .query_row(
+            "SELECT id, spec_json, batch_id, max_attempts FROM ledger_tasks \
+             WHERE cwd=?1 AND queue=?2 AND dedupe_key=?3",
+            params![t.cwd, t.queue, key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?)
+}
+
+fn intake_one(tx: &Connection, t: &NewTask, actor: &str, now: i64) -> Result<Intake, LedgerError> {
+    if let Some(key) = t.dedupe_key.as_deref() {
+        if let Some((id, spec, batch, max)) = prior(tx, t, key)? {
+            let matches =
+                spec == t.spec_json && batch == t.batch_id && max == i64::from(t.max_attempts);
+            return if matches {
+                Ok(Intake { id, created: false })
+            } else {
+                Err(LedgerError::DedupeConflict { id })
+            };
+        }
+    }
+    tx.execute(
+        "INSERT INTO ledger_tasks (cwd, queue, dedupe_key, batch_id, spec_json, status, attempt, \
+         max_attempts, created_ms, updated_ms) VALUES (?1,?2,?3,?4,?5,'queued',0,?6,?7,?7)",
+        params![
+            t.cwd,
+            t.queue,
+            t.dedupe_key,
+            t.batch_id,
+            t.spec_json,
+            t.max_attempts,
+            now
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, detail, \
+         at_ms) VALUES (?1, NULL, 'queued', 0, ?2, NULL, ?3)",
+        params![id, actor, now],
+    )?;
+    Ok(Intake { id, created: true })
+}
+
+/// Pure checks before any SQL. Messages name the field and the rule, never the content.
+fn validate(t: &NewTask) -> Result<(), LedgerError> {
+    let bad = |why: &str| Err(LedgerError::InvalidSpec(why.into()));
+    if t.cwd.is_empty() {
+        return bad("cwd must not be empty");
+    }
+    if t.queue.is_empty() || t.queue.len() > 256 {
+        return bad("queue must be 1..=256 bytes");
+    }
+    if t.dedupe_key.as_deref() == Some("") {
+        return bad("dedupe_key must not be empty; use None for no key");
+    }
+    if t.batch_id.as_deref() == Some("") {
+        return bad("batch_id must not be empty; use None for no batch");
+    }
+    if !(1..=100).contains(&t.max_attempts) {
+        return bad("max_attempts must be 1..=100");
+    }
+    if t.spec_json.len() > MAX_SPEC_BYTES {
+        return Err(LedgerError::SpecTooLarge);
+    }
+    if serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&t.spec_json).is_err() {
+        return bad("spec_json must be a JSON object");
+    }
+    Ok(())
+}
+
+const TASK_COLS: &str = "id, cwd, queue, dedupe_key, batch_id, spec_json, status, attempt, \
+    max_attempts, lease_token, lease_owner, lease_expires_ms, result_json, reason, created_ms, \
+    updated_ms, terminal_ms";
+
+const EVENT_COLS: &str = "id, task_id, from_status, to_status, attempt, actor, detail, at_ms";
+
+fn bad_col(idx: usize, why: String) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        idx,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::other(why)),
+    )
+}
+
+fn status_col(r: &rusqlite::Row, idx: usize) -> rusqlite::Result<TaskStatus> {
+    let s: String = r.get(idx)?;
+    TaskStatus::parse(&s).ok_or_else(|| bad_col(idx, format!("unknown task status {s:?}")))
+}
+
+fn u32_col(r: &rusqlite::Row, idx: usize) -> rusqlite::Result<u32> {
+    let v: i64 = r.get(idx)?;
+    u32::try_from(v).map_err(|_| bad_col(idx, format!("value {v} out of u32 range")))
+}
+
+fn task_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
+    Ok(TaskRow {
+        id: r.get(0)?,
+        cwd: r.get(1)?,
+        queue: r.get(2)?,
+        dedupe_key: r.get(3)?,
+        batch_id: r.get(4)?,
+        spec_json: r.get(5)?,
+        status: status_col(r, 6)?,
+        attempt: u32_col(r, 7)?,
+        max_attempts: u32_col(r, 8)?,
+        lease_token: r.get(9)?,
+        lease_owner: r.get(10)?,
+        lease_expires_ms: r.get(11)?,
+        result_json: r.get(12)?,
+        reason: r.get(13)?,
+        created_ms: r.get(14)?,
+        updated_ms: r.get(15)?,
+        terminal_ms: r.get(16)?,
+    })
+}
+
+fn event_row(r: &rusqlite::Row) -> rusqlite::Result<EventRow> {
+    let from = r.get::<_, Option<String>>(2)?.map(|_| status_col(r, 2));
+    Ok(EventRow {
+        id: r.get(0)?,
+        task_id: r.get(1)?,
+        from_status: from.transpose()?,
+        to_status: status_col(r, 3)?,
+        attempt: u32_col(r, 4)?,
+        actor: r.get(5)?,
+        detail: r.get(6)?,
+        at_ms: r.get(7)?,
+    })
+}
+
+/// One task by id; `None` when absent. Reads take no write lock.
+pub fn get(db: &Connection, id: i64) -> Result<Option<TaskRow>, LedgerError> {
+    let sql = format!("SELECT {TASK_COLS} FROM ledger_tasks WHERE id=?1");
+    Ok(db.query_row(&sql, [id], task_row).optional()?)
+}
+
+/// Tasks matching every `Some` filter, newest first, at most `clamp(limit, 1, 1000)`.
+pub fn list(db: &Connection, f: &ListFilter) -> Result<Vec<TaskRow>, LedgerError> {
+    let sql = format!(
+        "SELECT {TASK_COLS} FROM ledger_tasks WHERE (?1 IS NULL OR cwd=?1) \
+         AND (?2 IS NULL OR queue=?2) AND (?3 IS NULL OR status=?3) \
+         AND (?4 IS NULL OR batch_id=?4) ORDER BY id DESC LIMIT ?5"
+    );
+    let status = f.status.map(TaskStatus::as_str);
+    let limit = f.limit.clamp(1, 1000);
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params![f.cwd, f.queue, status, f.batch_id, limit], task_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// A task's events, oldest first; empty for an unknown id.
+pub fn events(db: &Connection, task_id: i64) -> Result<Vec<EventRow>, LedgerError> {
+    let sql = format!("SELECT {EVENT_COLS} FROM ledger_events WHERE task_id=?1 ORDER BY id ASC");
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt
+        .query_map([task_id], event_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Whether both ledger tables exist (an older DB opened read-only has neither).
+pub fn tables_present(db: &Connection) -> Result<bool, LedgerError> {
+    let n: i64 = db.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
+         AND name IN ('ledger_tasks','ledger_events')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n == 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::{ensure_schema, install_ledger, LEDGER_TRIGGERS};
-    use rusqlite::{params, Connection};
     use std::path::PathBuf;
 
     const UPD_MSG: &str = "ledger: terminal task is final (update)";
@@ -772,5 +1011,487 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    // ---- P1-a1b: intake and reads ----
+
+    fn task(key: Option<&str>, spec: &str) -> NewTask {
+        NewTask {
+            cwd: "/w".into(),
+            queue: "q".into(),
+            dedupe_key: key.map(Into::into),
+            batch_id: None,
+            spec_json: spec.into(),
+            max_attempts: 3,
+        }
+    }
+
+    fn counts(db: &Connection) -> (i64, i64) {
+        (count(db, "ledger_tasks"), count(db, "ledger_events"))
+    }
+
+    fn submit(db: &mut Connection, t: &NewTask) -> Result<Intake, LedgerError> {
+        let clock = FakeClock::new(1_000);
+        Ledger::new(db, &clock).submit(t, "test")
+    }
+
+    fn batch(db: &mut Connection, ts: &[NewTask]) -> Result<Vec<Intake>, LedgerError> {
+        let clock = FakeClock::new(1_000);
+        Ledger::new(db, &clock).submit_batch(ts, "test")
+    }
+
+    fn invalid(r: Result<Intake, LedgerError>) -> bool {
+        matches!(r, Err(LedgerError::InvalidSpec(_)))
+    }
+
+    #[test]
+    fn submit_creates_queued_row_and_one_event() {
+        let mut db = open("in-born");
+        let i = submit(&mut db, &task(Some("k"), r#"{"a":1}"#)).unwrap();
+        assert!(i.created);
+        let row = get(&db, i.id).unwrap().unwrap();
+        assert_eq!((row.status, row.attempt), (TaskStatus::Queued, 0));
+        assert_eq!(counts(&db), (1, 1));
+        let ev = events(&db, i.id).unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(
+            (ev[0].from_status, ev[0].to_status),
+            (None, TaskStatus::Queued)
+        );
+        assert_eq!((ev[0].attempt, ev[0].actor.as_str()), (0, "test"));
+        assert_eq!(ev[0].detail, None);
+    }
+
+    #[test]
+    fn submit_same_identity_match_reuses() {
+        let mut db = open("in-reuse");
+        let t = task(Some("k"), r#"{"a":1}"#);
+        let first = submit(&mut db, &t).unwrap();
+        let before = get(&db, first.id).unwrap();
+        let again = submit(&mut db, &t).unwrap();
+        assert_eq!(
+            again,
+            Intake {
+                id: first.id,
+                created: false
+            }
+        );
+        assert_eq!(counts(&db), (1, 1));
+        assert_eq!(get(&db, first.id).unwrap(), before);
+    }
+
+    #[test]
+    fn submit_same_key_different_spec_conflicts() {
+        let mut db = open("in-conflict");
+        let id = submit(&mut db, &task(Some("k"), r#"{"a":1}"#)).unwrap().id;
+        let r = submit(&mut db, &task(Some("k"), r#"{"a":2}"#));
+        assert!(matches!(r, Err(LedgerError::DedupeConflict { id: c }) if c == id));
+        assert_eq!(counts(&db), (1, 1));
+    }
+
+    #[test]
+    fn submit_same_key_different_batch_or_attempts_conflicts() {
+        let mut db = open("in-conflict2");
+        let t = task(Some("k"), "{}");
+        let id = submit(&mut db, &t).unwrap().id;
+        let other_batch = NewTask {
+            batch_id: Some("b".into()),
+            ..t.clone()
+        };
+        let r = submit(&mut db, &other_batch);
+        assert!(matches!(r, Err(LedgerError::DedupeConflict { id: c }) if c == id));
+        let other_max = NewTask {
+            max_attempts: 4,
+            ..t
+        };
+        let r = submit(&mut db, &other_max);
+        assert!(matches!(r, Err(LedgerError::DedupeConflict { id: c }) if c == id));
+        assert_eq!(counts(&db), (1, 1));
+    }
+
+    #[test]
+    fn submit_reuses_terminal_row_on_match() {
+        let mut db = open("in-terminal");
+        let t = task(Some("k"), "{}");
+        let id = submit(&mut db, &t).unwrap().id;
+        make_terminal(&db, id, "done");
+        let before = get(&db, id).unwrap();
+        assert_eq!(submit(&mut db, &t).unwrap(), Intake { id, created: false });
+        assert_eq!(get(&db, id).unwrap(), before);
+        // B22c: same identity, changed max_attempts → conflict.
+        let r = submit(
+            &mut db,
+            &NewTask {
+                max_attempts: 5,
+                ..t
+            },
+        );
+        assert!(matches!(r, Err(LedgerError::DedupeConflict { id: c }) if c == id));
+        assert_eq!(counts(&db), (1, 1));
+    }
+
+    #[test]
+    fn submit_batch_rejects_in_batch_duplicate() {
+        let mut db = open("in-dup");
+        let t = task(Some("k"), "{}");
+        let r = batch(&mut db, &[t.clone(), t]);
+        match r {
+            Err(LedgerError::Batch { index, source }) => {
+                assert_eq!(index, 1);
+                assert!(matches!(*source, LedgerError::DedupeConflict { .. }));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(counts(&db), (0, 0));
+    }
+
+    #[test]
+    fn submit_batch_rolls_back_on_bad_item() {
+        let mut db = open("in-rollback");
+        submit(&mut db, &task(Some("held"), r#"{"a":1}"#)).unwrap();
+        let before = counts(&db);
+        let ok = task(Some("new"), "{}");
+        let r = batch(&mut db, &[ok.clone(), task(None, "[]")]);
+        assert!(matches!(r, Err(LedgerError::Batch { index: 1, ref source })
+            if matches!(**source, LedgerError::InvalidSpec(_))));
+        assert_eq!(counts(&db), before);
+        let clash = task(Some("held"), r#"{"a":2}"#);
+        let r = batch(&mut db, &[ok.clone(), task(None, "{}"), clash]);
+        assert!(matches!(r, Err(LedgerError::Batch { index: 2, ref source })
+            if matches!(**source, LedgerError::DedupeConflict { .. })));
+        assert_eq!(counts(&db), before);
+        assert_eq!(batch(&mut db, &[ok]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn submit_batch_same_key_two_queues_ok() {
+        let mut db = open("in-queues");
+        let a = task(Some("k"), "{}");
+        let b = NewTask {
+            queue: "q2".into(),
+            ..a.clone()
+        };
+        let got = batch(&mut db, &[a, b]).unwrap();
+        assert!(got.iter().all(|i| i.created));
+        assert_ne!(got[0].id, got[1].id);
+        assert_eq!(counts(&db), (2, 2));
+    }
+
+    #[test]
+    fn submit_keyless_never_dedupes() {
+        let mut db = open("in-keyless");
+        let t = task(None, "{}");
+        let got = batch(&mut db, &[t.clone(), t]).unwrap();
+        assert!(got.iter().all(|i| i.created));
+        assert_eq!(counts(&db), (2, 2));
+    }
+
+    #[test]
+    fn same_key_two_cwds_are_two_tasks() {
+        let mut db = open("in-cwds");
+        let a = task(Some("k"), r#"{"a":1}"#);
+        let b = NewTask {
+            cwd: "/other".into(),
+            spec_json: r#"{"b":1}"#.into(),
+            ..a.clone()
+        };
+        let ia = submit(&mut db, &a).unwrap();
+        let ib = submit(&mut db, &b).unwrap();
+        assert!(ia.created && ib.created && ia.id != ib.id);
+        let f = ListFilter {
+            cwd: Some("/w".into()),
+            ..ListFilter::default()
+        };
+        let rows = list(&db, &f).unwrap();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![ia.id]);
+    }
+
+    #[test]
+    fn submit_rejects_max_attempts_out_of_range() {
+        let mut db = open("in-max");
+        for m in [0, 101] {
+            assert!(invalid(submit(
+                &mut db,
+                &NewTask {
+                    max_attempts: m,
+                    ..task(None, "{}")
+                }
+            )));
+        }
+        for m in [1, 100] {
+            assert!(submit(
+                &mut db,
+                &NewTask {
+                    max_attempts: m,
+                    ..task(None, "{}")
+                }
+            )
+            .is_ok());
+        }
+    }
+
+    #[test]
+    fn submit_rejects_non_object_spec() {
+        let mut db = open("in-object");
+        for spec in ["[]", r#""x""#, "1", "{", "", "null"] {
+            let r = submit(&mut db, &task(None, spec));
+            match r {
+                Err(LedgerError::InvalidSpec(why)) => {
+                    assert_eq!(why, "spec_json must be a JSON object");
+                }
+                other => panic!("{spec}: {other:?}"),
+            }
+        }
+        assert_eq!(counts(&db), (0, 0));
+    }
+
+    #[test]
+    fn submit_spec_size_cap_boundary() {
+        let mut db = open("in-size");
+        let body = |n: usize| format!(r#"{{"x":"{}"}}"#, "a".repeat(n - 8));
+        let exact = body(MAX_SPEC_BYTES);
+        assert_eq!(exact.len(), MAX_SPEC_BYTES);
+        assert!(submit(&mut db, &task(None, &exact)).is_ok());
+        let over = body(MAX_SPEC_BYTES + 1);
+        assert!(matches!(
+            submit(&mut db, &task(None, &over)),
+            Err(LedgerError::SpecTooLarge)
+        ));
+        // Size is checked before parse: an oversized non-object is still SpecTooLarge.
+        let junk = "x".repeat(MAX_SPEC_BYTES + 1);
+        assert!(matches!(
+            submit(&mut db, &task(None, &junk)),
+            Err(LedgerError::SpecTooLarge)
+        ));
+        assert_eq!(counts(&db), (1, 1));
+    }
+
+    #[test]
+    fn submit_rejects_bad_queue_or_cwd() {
+        let mut db = open("in-queue");
+        let t = task(None, "{}");
+        assert!(invalid(submit(
+            &mut db,
+            &NewTask {
+                queue: String::new(),
+                ..t.clone()
+            }
+        )));
+        assert!(invalid(submit(
+            &mut db,
+            &NewTask {
+                queue: "q".repeat(257),
+                ..t.clone()
+            }
+        )));
+        assert!(invalid(submit(
+            &mut db,
+            &NewTask {
+                cwd: String::new(),
+                ..t.clone()
+            }
+        )));
+        assert!(submit(
+            &mut db,
+            &NewTask {
+                queue: "q".repeat(256),
+                ..t.clone()
+            }
+        )
+        .is_ok());
+        let clock = FakeClock::new(1);
+        assert!(invalid(Ledger::new(&mut db, &clock).submit(&t, "")));
+        assert_eq!(counts(&db), (1, 1));
+    }
+
+    #[test]
+    fn submit_rejects_empty_key_strings() {
+        let mut db = open("in-empty");
+        let t = task(Some(""), "{}");
+        assert!(invalid(submit(&mut db, &t)));
+        let t = NewTask {
+            batch_id: Some(String::new()),
+            ..task(None, "{}")
+        };
+        assert!(invalid(submit(&mut db, &t)));
+        assert_eq!(counts(&db), (0, 0));
+    }
+
+    #[test]
+    fn get_and_events_unknown_id() {
+        let db = open("rd-unknown");
+        assert_eq!(get(&db, 42).unwrap(), None);
+        assert!(events(&db, 42).unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_filters_and_orders_newest_first() {
+        let mut db = open("rd-list");
+        let mk = |cwd: &str, q: &str, b: Option<&str>| NewTask {
+            cwd: cwd.into(),
+            queue: q.into(),
+            dedupe_key: None,
+            batch_id: b.map(Into::into),
+            spec_json: "{}".into(),
+            max_attempts: 3,
+        };
+        let ids: Vec<i64> = batch(
+            &mut db,
+            &[
+                mk("/a", "q1", Some("b1")),
+                mk("/a", "q2", None),
+                mk("/b", "q1", Some("b1")),
+                mk("/a", "q1", None),
+            ],
+        )
+        .unwrap()
+        .iter()
+        .map(|i| i.id)
+        .collect();
+        make_terminal(&db, ids[3], "done");
+        let pick =
+            |f: ListFilter| -> Vec<i64> { list(&db, &f).unwrap().iter().map(|r| r.id).collect() };
+        let d = ListFilter::default;
+        assert_eq!(pick(d()), vec![ids[3], ids[2], ids[1], ids[0]]);
+        assert_eq!(
+            pick(ListFilter {
+                cwd: Some("/a".into()),
+                ..d()
+            }),
+            vec![ids[3], ids[1], ids[0]]
+        );
+        assert_eq!(
+            pick(ListFilter {
+                queue: Some("q1".into()),
+                ..d()
+            }),
+            vec![ids[3], ids[2], ids[0]]
+        );
+        assert_eq!(
+            pick(ListFilter {
+                batch_id: Some("b1".into()),
+                ..d()
+            }),
+            vec![ids[2], ids[0]]
+        );
+        assert_eq!(
+            pick(ListFilter {
+                status: Some(TaskStatus::Queued),
+                ..d()
+            }),
+            vec![ids[2], ids[1], ids[0]]
+        );
+        let combined = ListFilter {
+            cwd: Some("/a".into()),
+            queue: Some("q1".into()),
+            status: Some(TaskStatus::Queued),
+            ..d()
+        };
+        assert_eq!(pick(combined), vec![ids[0]]);
+        // Filters apply before LIMIT: the one /b row is found even with limit 1.
+        assert_eq!(
+            pick(ListFilter {
+                cwd: Some("/b".into()),
+                limit: 1,
+                ..d()
+            }),
+            vec![ids[2]]
+        );
+    }
+
+    #[test]
+    fn list_limit_is_clamped() {
+        let mut db = open("rd-limit");
+        let ts: Vec<NewTask> = (0..1001).map(|_| task(None, "{}")).collect();
+        batch(&mut db, &ts).unwrap();
+        let n = |limit| {
+            list(
+                &db,
+                &ListFilter {
+                    limit,
+                    ..ListFilter::default()
+                },
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!(n(0), 1);
+        assert_eq!(n(5000), 1000);
+        assert_eq!(n(7), 7);
+    }
+
+    #[test]
+    fn tables_present_probe() {
+        let db = Connection::open(temp_db("rd-probe")).unwrap();
+        db.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY)")
+            .unwrap();
+        assert!(!tables_present(&db).unwrap());
+        ensure_schema(&db).unwrap();
+        assert!(tables_present(&db).unwrap());
+    }
+
+    #[test]
+    fn row_mapper_rejects_unknown_status() {
+        let db = Connection::open_in_memory().unwrap();
+        let sql = "SELECT 1, '/w', 'q', NULL, NULL, '{}', 'bogus', 0, 3, NULL, NULL, NULL, NULL, \
+                   NULL, 1, 1, NULL";
+        let r = db.query_row(sql, [], task_row);
+        assert!(
+            matches!(r, Err(rusqlite::Error::FromSqlConversionFailure(6, _, _))),
+            "{r:?}"
+        );
+        let r = db.query_row(
+            "SELECT 1, 1, 'nope', 'queued', 0, 'a', NULL, 1",
+            [],
+            event_row,
+        );
+        assert!(
+            matches!(r, Err(rusqlite::Error::FromSqlConversionFailure(2, _, _))),
+            "{r:?}"
+        );
+        let r = db.query_row(
+            "SELECT 1, 1, NULL, 'queued', -1, 'a', NULL, 1",
+            [],
+            event_row,
+        );
+        assert!(
+            matches!(r, Err(rusqlite::Error::FromSqlConversionFailure(4, _, _))),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn submit_stamps_ledger_clock() {
+        let mut db = open("in-clock");
+        let clock = FakeClock::new(0);
+        clock.set(77_000);
+        let id = Ledger::new(&mut db, &clock)
+            .submit(&task(None, "{}"), "test")
+            .unwrap()
+            .id;
+        let row = get(&db, id).unwrap().unwrap();
+        assert_eq!((row.created_ms, row.updated_ms), (77_000, 77_000));
+        assert_eq!(events(&db, id).unwrap()[0].at_ms, 77_000);
+    }
+
+    #[test]
+    fn reads_do_not_take_write_lock() {
+        let path = temp_db("rd-lock");
+        let mut writer = Connection::open(&path).unwrap();
+        ensure_schema(&writer).unwrap();
+        let id = submit(&mut writer, &task(None, "{}")).unwrap().id;
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        let t = std::time::Instant::now();
+        assert!(get(&reader, id).unwrap().is_some());
+        assert_eq!(list(&reader, &ListFilter::default()).unwrap().len(), 1);
+        assert_eq!(events(&reader, id).unwrap().len(), 1);
+        assert!(tables_present(&reader).unwrap());
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        assert!(!writer.is_autocommit(), "the writer still holds its lock");
+        writer.execute_batch("ROLLBACK").unwrap();
     }
 }
