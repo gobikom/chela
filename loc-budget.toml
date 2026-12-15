@@ -1357,7 +1357,8 @@ chela-policy = 2780
 # chela#1322 review round 1: optional deduplicated flag (8845 -> 8847).
 # chela#1316 loc_bump: optional process-start provider label; 8847 to 8850.
 # 8860 -> 8872 (chela#1399): bound the wait for a forced-exit terminal flush.
-chela-transport = 8872
+# 8872 -> 9249 (W3-B chela#1377 chela#1387 chela#1376, loc_bump): exact +377, scrub.rs keeps main's scrub unchanged and adds a post-pass over its output (a second header on one line, an unknown scheme bare token, JSON/YAML password values) with source-offset mapping for pattern_spans. Measured 8872 at origin/main 903b213e, 9249 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-transport = 9249
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -2298,8 +2299,16 @@ chela = 19255
 # chela#1322 review round 1: exact +77 across chela-kernel, chela-transport, and chela.
 # chela#1398 merged with origin/main 68a0d539: the chela-orchestrate and chela rows above apply on the merged tree, measured via scripts/loc-gate.sh. No cap lowered.
 [total]
+# fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 95098
+# fix/w3b-scrub-followups resync onto main a7ba977c merged with origin/main a7ba977c: total 94552 to 94929, this PR adds 377 over its base 94482. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# fix/w3b-scrub-followups resync onto main e9465262 merged with origin/main e9465262: total 94482 to 94859, this PR adds 377 over its base 94254. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# fix/w3b-scrub-followups resync onto main ba4ae283 merged with origin/main ba4ae283: total 94254 to 94631, this PR adds 377 over its base 94254. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# fix/w3b-scrub-followups resync onto main 106e8617 merged with origin/main 106e8617: total 94254 to 94631, this PR adds 377 over its base 94154. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# fix/w3b-scrub-followups resync onto main 71801845 merged with origin/main 71801845: total 94154 to 94531, this PR adds 377 over its base 94154. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# fix/w3b-scrub-followups resync onto main b53c828c merged with origin/main b53c828c: total 94154 to 94531, this PR adds 377 over its base 94087. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# 94087 -> 94464 (W3-B chela#1377 chela#1387 chela#1376, loc_bump): exact +377, the chela-transport row above. Measured 94087 at origin/main 903b213e, 94464 at this head via scripts/loc-gate.sh. No cap lowered.
 # fix/f3-summary-redact-root-pin resync onto main a7ba977c merged with origin/main a7ba977c: total 94552 to 94721, this PR adds 169 over its base 94482. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 94721
 # fix/f3-summary-redact-root-pin resync onto main e9465262 merged with origin/main e9465262: total 94482 to 94651, this PR adds 169 over its base 94254. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # fix/f3-summary-redact-root-pin resync onto main ba4ae283 merged with origin/main ba4ae283: total 94254 to 94423, this PR adds 169 over its base 94254. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # fix/f3-summary-redact-root-pin resync onto main 106e8617 merged with origin/main 106e8617: total 94254 to 94423, this PR adds 169 over its base 94154. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

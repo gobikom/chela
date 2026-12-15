@@ -21,6 +21,15 @@ pub struct Span {
     pub known: bool,
 }
 
+/// The auth-header pattern up to the first value character (its `s` group still open). The
+/// [`PATTERNS`] entry closes `s` with the bounded value run; W3-B's [`header_head`] closes it
+/// at once, so both read one definition.
+macro_rules! auth_header_head {
+    () => {
+        r#"(?i)\b(?:authorization|proxy-authorization|x-api-key|private-token)\\?["']?\s*(?:=>|[:=])(?:\s|\\[rnt])*\\?(?P<q>["'])?(?P<s>[^\s"'\\]"#
+    };
+}
+
 /// Well-known credential shapes, in priority order. A pattern with a named group `s`
 /// replaces only that group (the header name, the auth scheme, the URL scheme stay
 /// readable); otherwise the whole match goes. Anchored with minimum lengths, so prose such
@@ -56,7 +65,7 @@ const PATTERNS: [(&str, &str); 20] = [
     // [`unquoted_header_len`] to a scheme word plus one token, so the mask never hides the
     // command text that follows it (B21 round 1).
     (
-        r#"(?i)\b(?:authorization|proxy-authorization|x-api-key|private-token)\\?["']?\s*(?:=>|[:=])(?:\s|\\[rnt])*\\?(?P<q>["'])?(?P<s>[^\s"'\\][^"'\\\r\n]{0,8192})"#,
+        concat!(auth_header_head!(), r#"[^"'\\\r\n]{0,8192})"#),
         "auth-header",
     ),
     // `[ \t]+`, not `\s+`: a value on the next line is not this keyword's value. A quote
@@ -855,9 +864,43 @@ fn is_token_end(c: char) -> bool {
     c.is_whitespace() || ";|&<>()$`".contains(c)
 }
 
-/// Every credential-shape span in `text`, on the original bytes.
+/// Every credential-shape span in `text`, on the original bytes: main's shapes
+/// ([`base_spans`]), then the W3-B rules ([`post_spans`]) run on main's masked output and
+/// mapped back. Main's masks are never changed, so no text main hides can show.
 #[must_use]
 pub fn pattern_spans(text: &str) -> Vec<Span> {
+    let mut tokens = Vec::new();
+    let mut spans = base_spans(text, &mut tokens);
+    let (out, map) = replace_mapped(text, spans.clone());
+    // An output offset in the text: a marker maps to its whole source span.
+    let orig = |p: usize, start: bool| {
+        let i = map.partition_point(|(o, _)| o.end <= p);
+        match map.get(i) {
+            Some((o, s)) if o.start < p => {
+                if start {
+                    s.start
+                } else {
+                    s.end
+                }
+            }
+            _ => i
+                .checked_sub(1)
+                .map_or(p, |i| p + map[i].1.end - map[i].0.end),
+        }
+    };
+    let markers: Vec<_> = map.iter().map(|(o, _)| o.clone()).collect();
+    for s in post_spans(&out, &tokens, &markers) {
+        spans.push(Span {
+            range: orig(s.range.start, true)..orig(s.range.end, false),
+            ..s
+        });
+    }
+    spans
+}
+
+/// Main's credential-shape spans (origin/main 903b213e, unchanged). `tokens` collects the
+/// W3-B (chela#1387) tokens after an unknown scheme that main leaves visible.
+fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>) -> Vec<Span> {
     let mut spans = Vec::new();
     for (i, (re, label)) in patterns().iter().enumerate() {
         // Every auth-param match needs an `=`: skip the scan on text with none.
@@ -904,6 +947,12 @@ pub fn pattern_spans(text: &str) -> Vec<Span> {
                     range.end = range.start + len;
                     if range.end == range.start || is_benign_header_value(&text[range.clone()]) {
                         continue;
+                    }
+                    // W3-B: collect only; main's spans are unchanged.
+                    if let Some((t, e)) = unknown_scheme_token(&text[range.start..], len) {
+                        let t = range.start + t;
+                        let tok = token_run(&text.as_bytes()[t..]);
+                        tokens.push((text[t..t + tok].to_string(), range.start + e > t + tok));
                     }
                 }
                 // Skip past text a parse proved credential-free (a repeated same-line header
@@ -994,9 +1043,18 @@ pub fn pattern_spans(text: &str) -> Vec<Span> {
 /// takes the label of a known span covering all of it, else the earliest (then longest)
 /// pattern span's label, else the earliest span's.
 #[must_use]
-pub fn replace_spans(text: &str, mut spans: Vec<Span>) -> String {
+pub fn replace_spans(text: &str, spans: Vec<Span>) -> String {
+    replace_mapped(text, spans).0
+}
+
+/// Each marker's output range and the source range it replaced.
+type MarkerMap = Vec<(Range<usize>, Range<usize>)>;
+
+/// [`replace_spans`], plus its [`MarkerMap`].
+fn replace_mapped(text: &str, mut spans: Vec<Span>) -> (String, MarkerMap) {
+    let mut map = Vec::new();
     if spans.is_empty() {
-        return text.to_string();
+        return (text.to_string(), map);
     }
     spans.sort_by(|a, b| {
         (a.range.start, std::cmp::Reverse(a.range.end))
@@ -1022,14 +1080,16 @@ pub fn replace_spans(text: &str, mut spans: Vec<Span>) -> String {
             .label
             .as_str();
         out.push_str(&text[cursor..start]);
+        let at = out.len();
         out.push_str("[REDACTED:");
         out.push_str(label);
         out.push(']');
+        map.push((at..out.len(), start..end));
         cursor = end;
         i = j;
     }
     out.push_str(&text[cursor..]);
-    out
+    (out, map)
 }
 
 /// Replace well-known credential shapes (GitHub/GitLab/Slack/API tokens, AWS key ids, auth
@@ -1039,6 +1099,308 @@ pub fn pattern_scrub(text: &str) -> String {
     replace_spans(text, pattern_spans(text))
 }
 
+/// W3-B (chela#1376): a password-type key (as [`is_password_type_key`]) with a `:`
+/// separator: JSON `"password": "v"`, YAML `password: v`. Blanks may surround the `:`, an
+/// optional (escaped) quote closes the key (`cq`), and the separator itself ends the key
+/// (`passwords:`, `password_hint:` do not match). `=` stays with main's auth-param shape
+/// (a spaced `password = 'x'` is code).
+const PASSWORD_FIELD: &str = r#"(?i)(?:^|[^A-Za-z0-9+]|\\[nrt])(?P<k>(?:[A-Za-z0-9]*[_.\-]+)?(?:password|passwd))(?P<cq>\\?["'])?[ \t]*:[ \t]*(?P<s>)"#;
+
+/// W3-B (chela#1377): the auth-header pattern anchored at a keyword, its value capture cut
+/// to the first character (the value is read from the full text).
+fn header_head() -> &'static Regex {
+    static HEAD: OnceLock<Regex> = OnceLock::new();
+    HEAD.get_or_init(|| Regex::new(concat!("^(?:", auth_header_head!(), "))")).expect("compiles"))
+}
+
+fn password_field() -> &'static Regex {
+    static FIELD: OnceLock<Regex> = OnceLock::new();
+    FIELD.get_or_init(|| Regex::new(PASSWORD_FIELD).expect("password field compiles"))
+}
+
+/// W3-B (chela#1387): the length of the token68 run at the start of `b`.
+fn token_run(b: &[u8]) -> usize {
+    b.iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || b"-._~+/".contains(c))
+        .count()
+}
+
+/// W3-B (chela#1387): an RFC 7235 auth-scheme: a non-empty run of token characters.
+fn is_scheme_word(w: &str) -> bool {
+    !w.is_empty()
+        && w.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c))
+}
+
+/// W3-B (chela#1387): for a header value `s` whose mask `len` is its first word alone (an
+/// unknown one-word scheme, as main masks it), the bare credential token after it: its
+/// start and its mask end. The token is a token68 with no `=` (a `name=` item is main's
+/// list) and neither word is a status word. Over the cap it masks with the known-scheme
+/// rule ([`capped_end`]), which a closing quote ends.
+fn unknown_scheme_token(s: &str, len: usize) -> Option<(usize, usize)> {
+    let end = |s: &str| {
+        s.find(|c| is_token_end(c) || "\"'\\".contains(c))
+            .unwrap_or(s.len())
+    };
+    let first = end(s);
+    let skipped = gap(&s.as_bytes()[first..]);
+    let token = &s[first + skipped..];
+    let tok = end(token);
+    let (word, t) = (&s[..first], &token[..tok]);
+    if len != first
+        || skipped == 0
+        || !is_scheme_word(word)
+        || tok == 0
+        || token_run(t.as_bytes()) != tok
+        || [word, t].into_iter().any(is_benign_header_value)
+    {
+        return None;
+    }
+    let closed = token
+        .as_bytes()
+        .get(tok)
+        .is_some_and(|c| b"\"'\\".contains(c));
+    let tail = if !closed && reached_cap(token, cap_len(token), None) {
+        capped_end(token)
+    } else {
+        tok
+    };
+    Some((first + skipped, first + skipped + tail))
+}
+
+/// W3-B (chela#1376): the end of a bare YAML `password:` value at `i`, and the bytes read.
+/// A plain scalar runs to its line end (a real or JSON-escaped break), a ` #` comment, or a
+/// blank before a later `name:` key whose `:` a blank or the line end follows (YAML's
+/// separator; `=` and `a:b` stay in the value). A quote inside it does not end it. Trailing
+/// blanks are excluded. Each blank run is read once, so the work is linear.
+fn yaml_value_scan(b: &[u8], i: usize) -> (usize, usize) {
+    let (mut j, mut end, mut work) = (i, i, 0);
+    if b.get(i) == Some(&b'#') && i > 0 && matches!(b[i - 1], b' ' | b'\t') {
+        return (i, 0);
+    }
+    while let Some(&c) = b.get(j) {
+        work += 1;
+        match c {
+            b'\\' => match escape_run(b, j) {
+                Some(n) => (j, end) = (j + n, j + n),
+                None => break,
+            },
+            b'\r' | b'\n' => break,
+            b' ' | b'\t' => {
+                let run = b[j..]
+                    .iter()
+                    .take_while(|c| matches!(c, b' ' | b'\t'))
+                    .count();
+                j += run;
+                let name = b[j..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || b"_.-".contains(c))
+                    .count();
+                let blanks = b[j + name..]
+                    .iter()
+                    .take_while(|c| matches!(c, b' ' | b'\t'))
+                    .count();
+                work += run + name + blanks;
+                let colon = j + name + blanks;
+                let key = name > 0
+                    && b.get(colon) == Some(&b':')
+                    && matches!(b.get(colon + 1), None | Some(b' ' | b'\t' | b'\r' | b'\n'));
+                if b.get(j) == Some(&b'#') || key {
+                    break;
+                }
+            }
+            _ => (j, end) = (j + 1, j + 1),
+        }
+    }
+    (end, work)
+}
+
+/// W3-B: the markers a scrub emitted (`markers`, sorted ranges of the text before `map`'s
+/// replacement), carried through it: a marker a new span overlaps is absorbed into that
+/// span's marker, the others shift, and the new markers join. Only emitted markers are
+/// opaque to the W3-B rules; a `[REDACTED:` the input already held is plain text.
+fn carry_markers(markers: &[Range<usize>], map: &MarkerMap) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = map.iter().map(|(o, _)| o.clone()).collect();
+    for m in markers {
+        let i = map.partition_point(|(_, s)| s.end <= m.start);
+        if map.get(i).is_some_and(|(_, s)| s.start < m.end) {
+            continue;
+        }
+        let shift = |p: usize| {
+            i.checked_sub(1)
+                .map_or(p, |i| p + map[i].0.end - map[i].1.end)
+        };
+        out.push(shift(m.start)..shift(m.end));
+    }
+    out.sort_by_key(|r| r.start);
+    out
+}
+
+/// W3-B: [`crate::text::sanitize_one_line`] with the emitted `markers` carried through it.
+/// Markers are printable ASCII, which it keeps, so it runs on the text between them; if that
+/// ever differs from one call on the whole text, the whole-text result is used and no
+/// marker is carried (none is then opaque, which only masks more).
+fn sanitize_markers(text: &str, markers: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+    let whole = crate::text::sanitize_one_line(text);
+    let (mut out, mut kept, mut at) = (String::with_capacity(text.len()), Vec::new(), 0);
+    for m in markers {
+        out.push_str(&crate::text::sanitize_one_line(&text[at..m.start]));
+        kept.push(out.len()..out.len() + m.len());
+        out.push_str(&text[m.clone()]);
+        at = m.end;
+    }
+    out.push_str(&crate::text::sanitize_one_line(&text[at..]));
+    if out == whole {
+        (out, kept)
+    } else {
+        (whole, Vec::new())
+    }
+}
+
+/// W3-B (chela#1377): the next supported header name at or after `from`: its start and
+/// length. It starts on a header-name boundary (not after an ASCII letter or digit, `-` or
+/// `_`), in the original text, and the whole name is taken (`proxy-authorization`, never its
+/// `authorization` suffix).
+fn next_header_name(b: &[u8], from: usize) -> Option<(usize, usize)> {
+    const NAMES: [&str; 4] = [
+        "proxy-authorization",
+        "authorization",
+        "x-api-key",
+        "private-token",
+    ];
+    (from..b.len()).find_map(|i| {
+        let after = i > 0 && (b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'-' | b'_'));
+        let name = NAMES.iter().find(|n| {
+            b[i..]
+                .get(..n.len())
+                .is_some_and(|w| w.eq_ignore_ascii_case(n.as_bytes()))
+        });
+        name.filter(|_| !after).map(|n| (i, n.len()))
+    })
+}
+
+/// W3-B: the spans of the new rules on `text`, the output of main's scrub, whose markers are
+/// opaque. They only add masks.
+/// - chela#1377: every auth-header keyword in one monotonic scan, each recognised anchored
+///   at the keyword ([`header_head`], on a haystack cut after the next keyword), so a header
+///   main's capture consumed is masked with main's value logic.
+/// - chela#1387: an unknown-scheme token, after a header whose scheme word main masked alone
+///   (`tokens`, collected by [`base_spans`]), or in a header main never reached.
+/// - chela#1376: JSON/YAML `password:` values.
+fn post_spans(text: &str, tokens: &[(String, bool)], markers: &[Range<usize>]) -> Vec<Span> {
+    let b = text.as_bytes();
+    // The emitted marker holding offset `p`, if any.
+    let opaque = |p: usize| {
+        let i = markers.partition_point(|m| m.end <= p);
+        markers.get(i).filter(|m| m.start <= p)
+    };
+    let set: std::collections::HashMap<&str, bool> =
+        tokens.iter().map(|(t, c)| (t.as_str(), *c)).collect();
+    let span = |range: Range<usize>, label: &str| Span {
+        range,
+        label: label.to_string(),
+        known: false,
+    };
+    let mut spans = Vec::new();
+    let mut from = 0;
+    while let Some((k, n)) = next_header_name(b, from) {
+        if let Some(m) = opaque(k) {
+            from = m.end;
+            continue;
+        }
+        let next = next_header_name(b, k + n).map_or(text.len(), |(p, _)| p);
+        from = next;
+        let Some(caps) = header_head().captures(&text[k..text.len().min(next + 1)]) else {
+            continue;
+        };
+        let start = k + caps.name("s").map_or(0, |m| m.start());
+        let mut end = start;
+        if let Some(m) = opaque(start) {
+            // A scheme word main masked alone (an emitted marker), then its token.
+            if m.start != start || text.get(m.clone()) != Some("[REDACTED:auth-header]") {
+                from = from.max(m.end);
+                continue;
+            }
+            let t = m.end + gap(&b[m.end..]);
+            let tok = token_run(&b[t..]);
+            if let Some(capped) = set.get(&text[t..t + tok]).filter(|_| tok > 0) {
+                end = t + if *capped { capped_end(&text[t..]) } else { tok };
+                spans.push(span(t..end, "auth-header"));
+            }
+        } else {
+            let (len, _) = unquoted_header_len(&text[start..]);
+            end = start + len;
+            if caps.name("q").is_some() {
+                // The one-character capture: a quoted value runs to its true end.
+                end = end.max(quoted_mask_end(b, start)).max(start + 1);
+            } else if let Some((_, e)) = unknown_scheme_token(&text[start..], len) {
+                end = start + e;
+            }
+            if end > start
+                && (caps.name("q").is_some() || !is_benign_header_value(&text[start..end]))
+            {
+                spans.push(span(start..end, "auth-header"));
+            }
+        }
+        from = from.max(end);
+    }
+    spans.extend(password_spans(text, |p| opaque(p).is_some()).0);
+    spans
+}
+
+/// W3-B (chela#1376): JSON/YAML `password:` value spans in `text`, and the bytes read. A
+/// value scanned once is never scanned again: a candidate inside it, masked or not, is part
+/// of that scalar, so the work is linear. `opaque` marks emitted markers.
+fn password_spans(text: &str, opaque: impl Fn(usize) -> bool) -> (Vec<Span>, usize) {
+    let b = text.as_bytes();
+    let (mut spans, mut field_end, mut work) = (Vec::new(), 0, 0);
+    for caps in password_field().captures_iter(text) {
+        let start = caps.name("s").map_or(0, |m| m.start());
+        // `Password::new`, `password := v`: not a value.
+        if start < field_end || opaque(start) || matches!(b.get(start), Some(b':' | b'=')) {
+            continue;
+        }
+        let (end, quoted) = match quoted_end(b, start) {
+            Some(end) => (end, true),
+            None if caps.name("cq").is_none() => {
+                let (end, read) = yaml_value_scan(b, start);
+                work += read;
+                (end, false)
+            }
+            None => (bare_param_end(b, start), false),
+        };
+        field_end = end;
+        let value = &b[start..end];
+        work += value.len();
+        let placeholder = value.iter().enumerate().any(|(k, c)| {
+            *c == b'%'
+                && !value
+                    .get(k + 1..k + 3)
+                    .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+        });
+        let path = value
+            .first()
+            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+            && value
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.".contains(c));
+        let null = value.eq_ignore_ascii_case(b"null") || value == b"~";
+        let rejected = if quoted {
+            value.iter().all(|c| b"\"'\\".contains(c))
+        } else {
+            null || placeholder || path && b.get(end) == Some(&b'(')
+        };
+        if end > start && !rejected {
+            spans.push(Span {
+                range: start..end,
+                label: "auth-param".to_string(),
+                known: false,
+            });
+        }
+    }
+    (spans, work)
+}
+
 /// chela#1014: a provider or subprocess diagnostic made safe for one stderr line —
 /// scrubbed, then [`crate::text::sanitize_one_line`], then scrubbed again. The first pass
 /// sees the raw text (a multi-line key, a value holding a control character); the second
@@ -1046,16 +1408,48 @@ pub fn pattern_scrub(text: &str) -> String {
 /// caught. The result is a fixed point of the scrub (B11 r2, N1): chela#1295, a mask can
 /// rejoin text into a new credential shape, so the second pass repeats until nothing changes
 /// (each pass only masks more; the cap is a backstop).
+///
+/// W3-B: main's loop runs unchanged ([`base_one_line`]); the W3-B rules then mask its
+/// output ([`post_spans`]) and the loop runs again, until nothing changes. Each step only
+/// adds masks to main's result, so no byte main hides can show.
 #[must_use]
 pub fn scrub_one_line(text: &str) -> String {
-    let mut out = pattern_scrub(text);
+    let (mut tokens, mut markers) = (Vec::new(), Vec::new());
+    let mut out = base_one_line(text, &mut tokens, &mut markers);
     for _ in 0..8 {
-        let next = pattern_scrub(&crate::text::sanitize_one_line(&out));
+        let (post, map) = replace_mapped(&out, post_spans(&out, &tokens, &markers));
+        let mut carried = carry_markers(&markers, &map);
+        let next = base_one_line(&post, &mut tokens, &mut carried);
         if next == out {
             break;
         }
-        out = next;
+        (out, markers) = (next, carried);
     }
+    out
+}
+
+/// Main's [`scrub_one_line`] loop over [`base_spans`] (origin/main 903b213e). `markers`,
+/// the emitted markers in `text`, is carried to the result.
+fn base_one_line(
+    text: &str,
+    tokens: &mut Vec<(String, bool)>,
+    markers: &mut Vec<Range<usize>>,
+) -> String {
+    let mut base = |t: &str, m: &[Range<usize>]| {
+        let (out, map) = replace_mapped(t, base_spans(t, tokens));
+        let m = carry_markers(m, &map);
+        (out, m)
+    };
+    let (mut out, mut ms) = base(text, markers);
+    for _ in 0..8 {
+        let (clean, cm) = sanitize_markers(&out, &ms);
+        let (next, nm) = base(&clean, &cm);
+        if next == out {
+            break;
+        }
+        (out, ms) = (next, nm);
+    }
+    *markers = ms;
     out
 }
 
@@ -2380,8 +2774,8 @@ mod tests {
     #[test]
     fn b71_fix9_bare_token_over_cap_masks_to_line_end() {
         let token = "A".repeat(9000);
-        // An unknown one-word scheme (`Weird <token>`) is out of scope: every version, main
-        // included, masks the word itself and keeps the token, and this round leaves that as is.
+        // An unknown one-word scheme (`Weird <token>`) was out of scope here; W3-B (chela#1387)
+        // masks it too (`w3b_unknown_scheme_bare_token_is_masked`).
         for scheme in ["Bearer ", ""] {
             let input = format!("Authorization: {scheme}{token} echo TAIL\nnext line");
             assert_eq!(
@@ -2610,6 +3004,494 @@ mod tests {
                         assert_eq!(pattern_scrub(&input), want, "{input}");
                     }
                 }
+            }
+        }
+    }
+
+    /// W3-B (chela#1377): a second `Authorization`-family header on the same line is masked
+    /// too; main leaves its token visible because the first capture ran to the line end.
+    #[test]
+    fn w3b_second_auth_header_on_one_line_is_masked() {
+        let filler = "word ".repeat(1500);
+        let cases = [
+            (
+                "Authorization: Bearer AAAAsecret1111 Authorization: Bearer BBBBsecret2222"
+                    .to_string(),
+                "Authorization: [REDACTED:auth-header] Authorization: [REDACTED:auth-header]"
+                    .to_string(),
+            ),
+            (
+                "Proxy-Authorization: Basic AAAAsecret1111 Authorization: Bearer BBBBsecret2222 tail"
+                    .to_string(),
+                "Proxy-Authorization: [REDACTED:auth-header] Authorization: [REDACTED:auth-header] tail"
+                    .to_string(),
+            ),
+            (
+                "x-api-key: KEYsecret1111 authorization: Bearer BBBBsecret2222 private-token: CCCCsecret3333".to_string(),
+                "x-api-key: [REDACTED:auth-header] authorization: [REDACTED:auth-header] private-token: [REDACTED:auth-header]".to_string(),
+            ),
+            (
+                r#"Authorization: Bearer AAAAsecret1111 Authorization: "BBBBsecret2222" tail"#
+                    .to_string(),
+                r#"Authorization: [REDACTED:auth-header] Authorization: "[REDACTED:auth-header]" tail"#
+                    .to_string(),
+            ),
+            (
+                r#"{"h": "Authorization: Bearer AAAAsecret1111 Authorization: Bearer BBBBsecret2222"}"#
+                    .to_string(),
+                r#"{"h": "Authorization: [REDACTED:auth-header] Authorization: [REDACTED:auth-header]"}"#
+                    .to_string(),
+            ),
+            (
+                format!("Authorization: Bearer AAAAsecret1111 {filler}Authorization: Bearer BBBBsecret2222"),
+                format!("Authorization: [REDACTED:auth-header] {filler}Authorization: [REDACTED:auth-header]"),
+            ),
+            (
+                "Authorization: required Authorization: Bearer BBBBsecret2222".to_string(),
+                "Authorization: required Authorization: [REDACTED:auth-header]".to_string(),
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(pattern_scrub(&input), want, "{input:.90}");
+        }
+        assert_eq!(
+            scrub_one_line(
+                "Authorization: Bearer AAAAsecret1111 Authorization: Bearer BBBBsecret2222"
+            ),
+            "Authorization: [REDACTED:auth-header] Authorization: [REDACTED:auth-header]"
+        );
+    }
+
+    /// W3-B review 1 (codex I2): a header keyword that straddles the end of the first
+    /// header's bounded capture is still recognised (one monotonic scan of the output).
+    #[test]
+    fn w3b_header_keyword_across_capture_boundary() {
+        // The first value starts at 15 and its capture ends 8193 bytes later, at 8208.
+        for cut in 1..12 {
+            let pad = "w ".repeat((8208 - cut - 15 - 9) / 2);
+            let head = format!("Authorization: Bearer A {pad}");
+            let input = format!(
+                "{head}{}Authorization: Bot SECRETvalue12",
+                " ".repeat(8208 - cut - head.len())
+            );
+            assert_eq!(input.find("Authorization: Bot"), Some(8208 - cut));
+            let out = pattern_scrub(&input);
+            assert!(
+                !out.contains("SECRETvalue12"),
+                "cut={cut} {:?}",
+                &out[out.len() - 60..]
+            );
+            assert!(
+                !scrub_one_line(&input).contains("SECRETvalue12"),
+                "cut={cut}"
+            );
+        }
+    }
+
+    /// W3-B (chela#1387): an unknown one-word scheme followed by a bare token masks the
+    /// token, at any length; over the cap it fails closed to the line end. Main masks the
+    /// scheme word, so the token is its own marker.
+    #[test]
+    fn w3b_unknown_scheme_bare_token_is_masked() {
+        let long = "A".repeat(9000);
+        let cases = [
+            (
+                "Authorization: Weird abcDEF0123456789".to_string(),
+                "Authorization: [REDACTED:auth-header] [REDACTED:auth-header]".to_string(),
+            ),
+            (
+                "Authorization: MyScheme s3cr3t echo TAIL".to_string(),
+                "Authorization: [REDACTED:auth-header] [REDACTED:auth-header] echo TAIL"
+                    .to_string(),
+            ),
+            (
+                "x-api-key: Custom-Scheme ab/cd+ef.gh_ij~kl; echo TAIL".to_string(),
+                "x-api-key: [REDACTED:auth-header] [REDACTED:auth-header]; echo TAIL".to_string(),
+            ),
+            (
+                format!("Proxy-Authorization: Weird {long} echo TAIL\nnext line"),
+                "Proxy-Authorization: [REDACTED:auth-header] [REDACTED:auth-header]\nnext line"
+                    .to_string(),
+            ),
+            (
+                "Authorization: Bearer A x-api-key: Weird abcDEF0123456789".to_string(),
+                "Authorization: [REDACTED:auth-header] x-api-key: [REDACTED:auth-header]"
+                    .to_string(),
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(pattern_scrub(&input), want, "{input:.90}");
+        }
+        for input in [
+            "Authorization: Weird abcDEF0123456789",
+            "Authorization: Weird abcDEF0123456789\nnext Authorization: Weird zzzQQQ987654321",
+        ] {
+            let out = scrub_one_line(input);
+            assert!(!out.contains("abcDEF0123456789"), "{out}");
+            assert!(!out.contains("zzzQQQ987654321"), "{out}");
+        }
+        // Kept as on main: a `name=` list without a credential, a URL after the value, a
+        // status word, and the pinned prose.
+        for (input, want) in [
+            (
+                "The authorization: approved status=completed",
+                "The authorization: [REDACTED:auth-header] status=completed",
+            ),
+            (
+                "curl -H Authorization:x https://h.invalid; rm -rf ~",
+                "curl -H Authorization:[REDACTED:auth-header] https://h.invalid; rm -rf ~",
+            ),
+            (
+                "Authorization: missing token",
+                "Authorization: missing token",
+            ),
+            (
+                "x-api-key: abc123 required",
+                "x-api-key: [REDACTED:auth-header] required",
+            ),
+            (
+                "Authorization: Bearer abcdefghijklmnopqr echo TAIL",
+                "Authorization: [REDACTED:auth-header] echo TAIL",
+            ),
+        ] {
+            assert_eq!(pattern_scrub(input), want, "{input}");
+        }
+    }
+
+    /// W3-B (chela#1376): JSON and YAML `password` values are masked, the key stays.
+    #[test]
+    fn w3b_json_yaml_password_values_are_masked() {
+        for (input, want) in [
+            (
+                r#"{"password":"hunter2hunter2"}"#,
+                r#"{"password":[REDACTED:auth-param]}"#,
+            ),
+            (
+                r#"{"password" : "hunter2"}"#,
+                r#"{"password" : [REDACTED:auth-param]}"#,
+            ),
+            (
+                r#"{\"password\":\"hunter2\"}"#,
+                r#"{\"password\":[REDACTED:auth-param]}"#,
+            ),
+            (
+                "{'password': 'hunter2'}",
+                "{'password': [REDACTED:auth-param]}",
+            ),
+            ("password: hunter2", "password: [REDACTED:auth-param]"),
+            ("PASSWORD: Hunter2", "PASSWORD: [REDACTED:auth-param]"),
+            (
+                "  passwd: correct horse battery # rotate",
+                "  passwd: [REDACTED:auth-param] # rotate",
+            ),
+            ("password: a:b=c#d", "password: [REDACTED:auth-param]"),
+            ("password: pässwörd", "password: [REDACTED:auth-param]"),
+            (
+                r"password: abc\nuser: bob",
+                r"password: [REDACTED:auth-param]\nuser: bob",
+            ),
+            (
+                r#"{"password": 12345678, "user": "bob"}"#,
+                r#"{"password": [REDACTED:auth-param], "user": "bob"}"#,
+            ),
+            (
+                "password: abc && user.token: xyz",
+                "password: [REDACTED:auth-param] user.token: xyz",
+            ),
+        ] {
+            assert_eq!(pattern_scrub(input), want, "{input}");
+        }
+        assert_eq!(
+            scrub_one_line(r#"{"password":"hunter2hunter2"}"#),
+            r#"{"password":[REDACTED:auth-param]}"#
+        );
+        // No value: empty, null, `~`, a value on the next line, a path, a comparison.
+        for kept in [
+            "password:",
+            "Enter password: ",
+            r#"password: """#,
+            "password: null",
+            r#"{"password": null}"#,
+            "password: ~",
+            "password:\n  next",
+            "let p = Password::new(x);",
+            "password = 'x'",
+            "password: # set later",
+        ] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+        }
+    }
+
+    /// W3-B review 1 (Sonnet M1): a plain YAML scalar holds quotes after its first
+    /// character; the value runs on to its line end, not to the inner quote.
+    #[test]
+    fn w3b_yaml_password_value_keeps_inner_quotes() {
+        for (input, want) in [
+            (
+                "password: it's-a-secret-123",
+                "password: [REDACTED:auth-param]",
+            ),
+            (
+                r#"password: p@ss"word123"#,
+                "password: [REDACTED:auth-param]",
+            ),
+            (
+                "password: x'y\"z # note\nnext",
+                "password: [REDACTED:auth-param] # note\nnext",
+            ),
+        ] {
+            assert_eq!(pattern_scrub(input), want, "{input}");
+        }
+    }
+
+    /// W3-B (chela#1376, review 1 Sonnet M3): the key is exact on both sides: a
+    /// password-type key (with a `_`/`-`/`.` prefix) is masked, a longer word is not, also
+    /// with a credential-length value.
+    #[test]
+    fn w3b_password_key_is_exact() {
+        for (input, want) in [
+            ("db_password: hunter2", "db_password: [REDACTED:auth-param]"),
+            ("user.passwd: x1", "user.passwd: [REDACTED:auth-param]"),
+            ("X-Password: abc", "X-Password: [REDACTED:auth-param]"),
+        ] {
+            assert_eq!(pattern_scrub(input), want, "{input}");
+        }
+        for kept in [
+            "passwords: abcdefgh12345",
+            "passwords_total: 1234567890",
+            "password_hint: remember-the-dog",
+            "password_policy: strict-policy-v2",
+            "passwordx: hunter2hunter2",
+            "passwd_file: /etc/shadow-copy",
+            "mypassword: hunter2hunter2",
+            "max_password_len: 88888888",
+            "max_token: reached-the-limit-of-the-model",
+        ] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+        }
+    }
+
+    /// W3-B review 1 (Sonnet I2): the new rules run after main's passes, so text main's
+    /// later (line-joining) pass masks stays masked. Each row is a reviewer repro whose
+    /// secret main's `scrub_one_line` hides and the round-1 head left visible.
+    #[test]
+    fn w3b_new_rules_keep_mains_joined_pass() {
+        for input in [
+            "refresh_token=authorization=Q Authorization: Bot\nSECRETVALUE123456",
+            "password=authorization=x Authorization: Digest\nusername=\"u\", response=\"SECRETVALUE123456\"",
+            "access_token=authorization=M x-api-key =SECRETVALUE123456",
+            "passwd:authorization=null\tp=SECRETVALUE123456\npassword=x",
+            "password: x && user.token: \n\"SECRETVALUE123456XYZ\"",
+            "password: x Bearer\nSECRETVALUE123456XYZ",
+            "Authorization: Weird Bearer\nSECRETVALUE123456XYZ",
+            "Authorization: Bearer AAAAsecret1111 x-api-key: Basic\nSECRETVALUE123456XYZ",
+        ] {
+            let out = scrub_one_line(input);
+            assert!(!out.contains("SECRETVALUE123456"), "{input:?} -> {out}");
+            assert_eq!(scrub_one_line(&out), out, "fixed point: {input:?}");
+        }
+    }
+
+    /// W3-B review 1 (Sonnet I1, codex M3): a YAML value reads each blank run once. The work
+    /// counter is deterministic, so a quadratic rescan fails here regardless of timing.
+    #[test]
+    fn w3b_yaml_value_scan_work_is_linear() {
+        for (head, unit) in [
+            ("password: a", " "),
+            ("password: a", "\t"),
+            ("password: a", " b"),
+            ("password: a", "  b  c"),
+            ("password: a", " name"),
+        ] {
+            for n in [1024, 65536] {
+                let text = format!("{head}{}", unit.repeat(n));
+                let (_, work) = yaml_value_scan(text.as_bytes(), 10);
+                assert!(work <= 4 * text.len(), "{head:?}+{unit:?}x{n}: {work}");
+            }
+        }
+    }
+
+    /// W3-B review 1 (codex L4): main's auth-header pattern is byte-identical, and the
+    /// anchored head is built from the same definition.
+    #[test]
+    fn w3b_auth_header_head_is_shared() {
+        assert_eq!(
+            PATTERNS[AUTH_HEADER].0,
+            r#"(?i)\b(?:authorization|proxy-authorization|x-api-key|private-token)\\?["']?\s*(?:=>|[:=])(?:\s|\\[rnt])*\\?(?P<q>["'])?(?P<s>[^\s"'\\][^"'\\\r\n]{0,8192})"#
+        );
+        assert!(header_head().as_str().starts_with("^(?:(?i)"));
+        assert!(!header_head().as_str().contains("8192"));
+    }
+
+    /// W3-B: the new paths scrub in linear time, with the ratio bounds of
+    /// `b71_scheme_paths_scrub_in_linear_time`.
+    #[test]
+    fn w3b_new_paths_scrub_in_linear_time() {
+        use std::time::{Duration, Instant};
+        let shapes = [
+            ("", "Authorization: Bearer abc "),
+            ("", "x-api-key: k authorization: Basic b "),
+            ("Authorization: Weird ", "A"),
+            ("", "{\"password\":\"abc\"},"),
+            ("", "password: abc "),
+            ("password: a", " "),
+            ("password: a", "\t"),
+        ];
+        let mut slow = Vec::new();
+        for (head, unit) in shapes {
+            let best = |bytes: usize, runs: usize| {
+                let text = format!("{head}{}", unit.repeat(bytes / unit.len()));
+                (0..runs)
+                    .map(|_| {
+                        let start = Instant::now();
+                        let _ = pattern_scrub(&text);
+                        start.elapsed()
+                    })
+                    .min()
+                    .unwrap_or_default()
+            };
+            let (small, big) = (best(16 * 1024, 5), best(128 * 1024, 3));
+            if big >= small * 16 {
+                slow.push((head, unit, small, big));
+            }
+            let (small4, big4) = (best(64 * 1024, 3), best(256 * 1024, 1));
+            if big4 >= small4 * 8 {
+                slow.push((head, unit, small4, big4));
+            }
+        }
+        // An unknown scheme with a 1 MiB token: one bounded pass (the ratio rows above
+        // already cover the many-header shapes, which are the costly ones).
+        let token = format!("Authorization: Weird {}", "A".repeat(1024 * 1024));
+        let start = Instant::now();
+        assert_eq!(
+            pattern_scrub(&token),
+            "Authorization: [REDACTED:auth-header] [REDACTED:auth-header]"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(slow, Vec::new());
+    }
+
+    /// W3-B review 2 (codex I2, Sonnet M1): only markers the scrub emitted are opaque. A
+    /// `[REDACTED:` the input already held (with or without `]`) is plain text, so the new
+    /// rules still mask what follows it.
+    #[test]
+    fn w3b_planted_marker_does_not_hide_new_rules() {
+        for (input, secrets) in [
+            (
+                "[REDACTED:x Authorization: Bearer AAAAsecret1111 Authorization: Bearer BBBBsecret2222",
+                &["AAAAsecret1111", "BBBBsecret2222"][..],
+            ),
+            (
+                "Authorization: Bearer AAAAsecret1111 [REDACTED:y Authorization: Bearer BBBBsecret2222 z] w",
+                &["AAAAsecret1111", "BBBBsecret2222"][..],
+            ),
+            (
+                "[REDACTED: password: hunter2hunter2 and {\"password\":\"hunter3hunter3\"}",
+                &["hunter2hunter2", "hunter3hunter3"][..],
+            ),
+            ("[REDACTED:y password: BBBBsecret2222] w", &["BBBBsecret2222"][..]),
+        ] {
+            for out in [pattern_scrub(input), scrub_one_line(input)] {
+                for secret in secrets {
+                    assert!(!out.contains(secret), "{input:?} -> {out}");
+                }
+            }
+        }
+    }
+
+    /// W3-B review 2: an emitted marker stays opaque across `scrub_one_line` passes, also when
+    /// the sanitizer shifts it (a dropped zero-width space before it): the unknown-scheme
+    /// token after main's marker is still found.
+    #[test]
+    fn w3b_emitted_markers_carry_across_passes() {
+        let out = scrub_one_line("\u{200B}x\u{200B}: Authorization: Weird abcDEF0123456789");
+        assert_eq!(
+            out,
+            "x: Authorization: [REDACTED:auth-header] [REDACTED:auth-header]"
+        );
+        let spans = pattern_spans("a\u{200B}b Authorization: Weird abcDEF0123456789 c");
+        let text = "a\u{200B}b Authorization: Weird abcDEF0123456789 c";
+        assert_eq!(
+            replace_spans(text, spans),
+            "a\u{200B}b Authorization: [REDACTED:auth-header] [REDACTED:auth-header] c"
+        );
+    }
+
+    /// W3-B review 2 (codex I1): a header name is taken whole and only on a name boundary of
+    /// the original text, so `proxy-authorization` is never cut to its `authorization`
+    /// suffix, and a longer name ending in a supported one is not a header.
+    #[test]
+    fn w3b_compound_header_names() {
+        for (input, want) in [
+            (
+                "Proxy-Authorization: Bearer AAAAsecret1111 Proxy-Authorization: Bearer BBBBsecret2222 t",
+                "Proxy-Authorization: [REDACTED:auth-header] Proxy-Authorization: [REDACTED:auth-header] t",
+            ),
+            (
+                "X-Api-Key: Bot AAAAsecret1111 Proxy-Authorization: Bot BBBBsecret2222 X-API-KEY: CCCCsecret3333; t",
+                "X-Api-Key: [REDACTED:auth-header] Proxy-Authorization: [REDACTED:auth-header] X-API-KEY: [REDACTED:auth-header]; t",
+            ),
+            (
+                "Authorization: Bearer A my-authorization: Bot BBBBsecret2222",
+                "Authorization: [REDACTED:auth-header] my-authorization: Bot BBBBsecret2222",
+            ),
+        ] {
+            assert_eq!(pattern_scrub(input), want, "{input}");
+        }
+        assert_eq!(
+            next_header_name(b"x proxy-authorization: v", 0),
+            Some((2, 19))
+        );
+        assert_eq!(next_header_name(b"x proxy-authorization: v", 3), None);
+        assert_eq!(
+            next_header_name(b"a_authorization: b-x-api-key: (private-token:", 0),
+            Some((31, 13))
+        );
+    }
+
+    /// W3-B review 2 (codex M4): inside a YAML value only `name:` with a blank (or the line
+    /// end) after the `:` starts a new key; `=` and `a:b` stay in the value.
+    #[test]
+    fn w3b_yaml_key_needs_a_blank_after_the_colon() {
+        for (input, want) in [
+            ("password: a b=c d", "password: [REDACTED:auth-param]"),
+            ("password: x key:val y", "password: [REDACTED:auth-param]"),
+            ("password: x user= bob", "password: [REDACTED:auth-param]"),
+            (
+                "password: abc user: bob",
+                "password: [REDACTED:auth-param] user: bob",
+            ),
+            (
+                "password: abc user:\nnext",
+                "password: [REDACTED:auth-param] user:\nnext",
+            ),
+        ] {
+            assert_eq!(pattern_scrub(input), want, "{input}");
+        }
+    }
+
+    /// W3-B review 2 (codex M3): the whole `password:` pass reads each byte a bounded number
+    /// of times, rejected candidates included (deterministic counter).
+    #[test]
+    fn w3b_password_spans_work_is_linear() {
+        for (head, unit) in [
+            ("", "a,password: %zz"),
+            ("", "x\"password\": %zz,"),
+            ("password: ", "%q password:x "),
+            ("", "password: null,password: ~ "),
+        ] {
+            for n in [256, 8192] {
+                let text = format!("{head}{}", unit.repeat(n));
+                let (_, work) = password_spans(&text, |_| false);
+                assert!(
+                    work <= 4 * text.len(),
+                    "{unit:?}x{n}: {work} for {}",
+                    text.len()
+                );
             }
         }
     }

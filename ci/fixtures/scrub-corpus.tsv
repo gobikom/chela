@@ -24,6 +24,11 @@ full	token=abcdefghijklmnopqrstuvwxyz	abcdefghijklmnopqrstuvwxyz
 full	{"token":"abcdefghijklmnopqrstuvwxyz"}	abcdefghijklmnopqrstuvwxyz
 full	id AKIAFAKEFAKEFAKEFAKE end	FAKEFAKEFAKEFAKE
 full	postgres://user:Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8@example.invalid/db	Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8
+full	Authorization: Bot Zq8AAAAAA Authorization: Bot Zq8BBBBBB	Zq8BBBBBB
+full	Authorization: Weird Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8	Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8
+full	{"password":"Zq8Zq8Zq8Zq8"}	Zq8Zq8Zq8Zq8
+full	{"password" : "Zq8Zq8Zq8Zq8"}	Zq8Zq8Zq8Zq8
+full	password: Zq8Zq8Zq8Zq8	Zq8Zq8Zq8Zq8
 stays	invalid token	
 stays	Authorization required	
 stays	token authentication-flow	
