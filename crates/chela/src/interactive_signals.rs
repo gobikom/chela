@@ -381,7 +381,7 @@ fn flush_force_exit_notes() {
 fn plain_force_exit_sequence() {
     plain_force_exit_sequence_with(
         &chela_policy::process_registry::kill_all_failures,
-        &crate::plain_input::restore_tty_best_effort,
+        &crate::plain_input::restore_tty_forced,
     );
 }
 
@@ -674,7 +674,7 @@ mod tests {
                 |code| {
                     forced.set(Some(code));
                     plain_force_exit_sequence_with(&|| vec!["group 7: EPERM".to_string()], &|| {
-                        crate::plain_input::restore_tty_with(&|_| false)
+                        crate::plain_input::restore_tty_with(&|_| false, true)
                     });
                 },
                 &|_| {},
