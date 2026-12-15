@@ -433,7 +433,23 @@ impl Reader {
                     .get(field)
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|t| !t.trim().is_empty());
-                if !has_field {
+                // chela#1330: a prompt that carries `attachments` reads files, so it
+                // needs the same human-channel authority as `read_file` (whatever
+                // the member holds: a bad shape is not a way around it).
+                if frame.kind == FrameKind::Prompt
+                    && frame.payload.get("attachments").is_some()
+                    && !context.human_channel
+                {
+                    ack(AckStatus::Rejected, Some(RejectReason::NoHumanChannel));
+                    return true;
+                }
+                // chela#1330: a prompt's optional `attachments` must have a valid shape.
+                let attachments_ok = frame.kind != FrameKind::Prompt
+                    || frame
+                        .payload
+                        .get("attachments")
+                        .is_none_or(attachments_shape_ok);
+                if !has_field || !attachments_ok {
                     ack(AckStatus::Rejected, Some(RejectReason::Malformed));
                     return true;
                 }
@@ -465,6 +481,24 @@ impl Reader {
         }
         true
     }
+}
+
+/// chela#1330: a prompt's `attachments` is 1 to 10 distinct strings, each
+/// non-blank, at most 4096 bytes, with no NUL.
+fn attachments_shape_ok(value: &serde_json::Value) -> bool {
+    let Some(items) = value.as_array() else {
+        return false;
+    };
+    let mut seen = std::collections::HashSet::new();
+    (1..=10).contains(&items.len())
+        && items.iter().all(|item| {
+            item.as_str().is_some_and(|path| {
+                !path.trim().is_empty()
+                    && path.len() <= 4096
+                    && !path.contains('\0')
+                    && seen.insert(path)
+            })
+        })
 }
 
 /// The bounded work FIFO (64): overflow is refused to the caller, which acks
@@ -699,6 +733,94 @@ mod tests {
             )]
         );
         assert!(f.demux.pop().is_none());
+    }
+
+    /// chela#1330 (T20): a prompt's `attachments` must be 1 to 10 distinct,
+    /// non-blank strings of at most 4096 bytes without NUL; anything else is
+    /// rejected malformed and never queued, and a valid shape is accepted.
+    #[test]
+    fn prompt_attachments_shape_is_checked_at_ack_time() {
+        let long = "a".repeat(4097);
+        let eleven: Vec<String> = (0..11).map(|i| format!("f{i}")).collect();
+        let bad = [
+            serde_json::json!("notes.md"),
+            serde_json::json!({"a": 1}),
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!(eleven),
+            serde_json::json!([1]),
+            serde_json::json!([null]),
+            serde_json::json!([""]),
+            serde_json::json!(["  "]),
+            serde_json::json!(["a\u{0}b"]),
+            serde_json::json!([long]),
+            serde_json::json!(["a", "a"]),
+        ];
+        for (at, attachments) in bad.iter().enumerate() {
+            let mut f = fixture();
+            f.reader.handle(signed(serde_json::json!({
+                "type": "prompt", "id": "p", "text": "hi", "attachments": attachments,
+                "epoch": 0, "n": 1,
+            })));
+            assert_eq!(
+                acks(&f),
+                vec![(
+                    "p".to_string(),
+                    AckStatus::Rejected,
+                    Some(RejectReason::Malformed)
+                )],
+                "bad shape #{at}: {attachments}"
+            );
+            assert!(f.demux.pop().is_none(), "bad shape #{at} was queued");
+        }
+        let ten: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
+        for attachments in [
+            serde_json::json!(["notes.md"]),
+            serde_json::json!(ten),
+            serde_json::json!(["a".repeat(4096)]),
+        ] {
+            let mut f = fixture();
+            f.reader.handle(signed(serde_json::json!({
+                "type": "prompt", "id": "p", "text": "hi", "attachments": attachments,
+                "epoch": 0, "n": 1,
+            })));
+            assert_eq!(acks(&f), vec![("p".to_string(), AckStatus::Accepted, None)]);
+            assert!(f.demux.pop().is_some(), "a valid shape is queued");
+        }
+    }
+
+    /// chela#1330 (I2): a prompt that carries `attachments` needs the human channel
+    /// (as `read_file` does), whatever the member holds; a prompt without it is
+    /// unaffected. Mutant: drop the authority check (the first row is accepted).
+    #[test]
+    fn prompt_attachments_need_the_human_channel() {
+        for (attachments, expected) in [
+            (
+                Some(serde_json::json!(["a.txt"])),
+                Some(RejectReason::NoHumanChannel),
+            ),
+            (
+                Some(serde_json::json!("not an array")),
+                Some(RejectReason::NoHumanChannel),
+            ),
+            (None, None),
+        ] {
+            let mut f = fixture_with(false);
+            let mut frame = serde_json::json!({
+                "type": "prompt", "id": "p", "text": "hi", "epoch": 0, "n": 1,
+            });
+            if let Some(a) = &attachments {
+                frame["attachments"] = a.clone();
+            }
+            f.reader.handle(signed(frame));
+            let status = if expected.is_some() {
+                AckStatus::Rejected
+            } else {
+                AckStatus::Accepted
+            };
+            assert_eq!(acks(&f), vec![("p".to_string(), status, expected)]);
+            assert_eq!(f.demux.pop().is_some(), attachments.is_none());
+        }
     }
 
     /// The interrupt is applied IN THE READER THREAD while a turn runs (the

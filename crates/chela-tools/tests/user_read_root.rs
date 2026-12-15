@@ -1,7 +1,7 @@
-//! chela#1433: the user's `read_file` through the executor is confined to the session
-//! root pinned at start. Its own test binary on purpose: the root pin is process-wide
-//! and taken once, so this binary is the one place a test can observe "before the pin",
-//! pin, and then swap the root, in that order.
+//! chela#1433: the user's `read_file` and chela#1330's prompt attachments through the
+//! executor are confined to the session root pinned at start. Its own test binary on
+//! purpose: the root pin is process-wide and taken once, so this binary is the one
+//! place a test can observe "before the pin", pin, and then swap the root, in that order.
 #![cfg(unix)]
 
 use chela_kernel::{
@@ -54,6 +54,14 @@ fn rule(executor: &mut ChelaToolExecutor, path: &str) -> String {
     }
 }
 
+/// chela#1330: a prompt attachment through the executor, as a rule or the block.
+fn attach(executor: &mut ChelaToolExecutor, path: &str) -> String {
+    match executor.prompt_attachments(&[path.to_string()], &mut |_| Ok(())) {
+        Ok(block) => format!("ok:{block}"),
+        Err(refusal) => refusal.policy_id,
+    }
+}
+
 fn scanning(value: &str) -> ChelaToolExecutor {
     let secrets = if value.is_empty() {
         HashMap::new()
@@ -80,6 +88,10 @@ fn a_user_read_is_confined_to_the_pinned_session_root() {
 
     let mut executor = scanning("");
     assert_eq!(rule(&mut executor, "public.txt"), "read_file.root_unpinned");
+    assert_eq!(
+        attach(&mut executor, "public.txt"),
+        "attachment.root_unpinned"
+    );
 
     assert!(
         install_session_root().expect("pin"),
@@ -100,12 +112,25 @@ fn a_user_read_is_confined_to_the_pinned_session_root() {
         rule(&mut scanning("hello"), "public.txt"),
         "read_file.secret_content"
     );
+    assert_eq!(
+        attach(&mut executor, "public.txt"),
+        "ok:\n\n[attachment 1/1: public.txt, 6 bytes]\nhello\n\n[end attachment 1/1]"
+    );
+    assert_eq!(
+        attach(&mut scanning("hello"), "public.txt"),
+        "attachment.secret_content"
+    );
 
     std::fs::rename(&ws, base.join(format!("away-{NEW_MARK}"))).expect("rename the root");
     std::fs::create_dir_all(&ws).expect("stand-in root");
     std::fs::write(ws.join("public.txt"), "stand-in\n").expect("stand-in file");
     std::env::set_current_dir(&ws).expect("cwd into the stand-in");
     assert_eq!(rule(&mut executor, "public.txt"), "read_file.root_changed");
+    // chela#1330: an attachment is confined to the same pin, never the cwd as it is now.
+    assert_eq!(
+        attach(&mut executor, "public.txt"),
+        "attachment.root_changed"
+    );
 
     // r1 I2: through the runtime, the refusal and every event name neither the pinned
     // path nor the path the root moved to; the refusal is still a policy block.

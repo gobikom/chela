@@ -152,6 +152,7 @@ OPTIONS:
         --input-format <f>    Interactive input framing: stream-json (one JSON object
                           per line, with id + type fields). Default: one plain prompt
                           per line, unchanged. Requires --interactive.
+                          A `prompt` frame may carry `attachments` (up to 10 work-folder paths, read like `read_file`; needs --approval-channel).
                           The first stdin line must be {\"type\":\"auth_init\",\"key\":K}
                           (≤256 bytes, within 10 s); every later frame carries an
                           HMAC-SHA256 `mac` under K. An `interrupt` frame stops

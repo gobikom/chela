@@ -59,6 +59,7 @@ use crate::http::HttpFetchInput;
 
 pub mod agent_defs;
 pub mod agents;
+pub mod attachments;
 pub mod bash;
 pub mod budget;
 pub mod fallback_client;
@@ -2865,6 +2866,50 @@ impl ToolExecutor for ChelaToolExecutor {
             &has_secret,
             &gate,
             &mut |_, _| {},
+        )
+    }
+
+    /// chela#1330: the files a framed prompt attaches, under the session root pinned
+    /// at start (chela#1433), scanned with this executor's #491 redactor. With no redactor
+    /// the scan cannot run, so nothing is read (`attachment.secret_scan_unavailable`).
+    // Off unix the early refusal below makes the body unreachable by design.
+    #[cfg_attr(not(unix), allow(unreachable_code, unused_variables))]
+    fn prompt_attachments(
+        &mut self,
+        paths: &[String],
+        check: &mut dyn FnMut(&std::path::Path) -> Result<(), chela_kernel::UserReadRefusal>,
+    ) -> Result<String, chela_kernel::AttachmentRefusal> {
+        // Off unix the refusal comes first (as for `read_file`), so a missing
+        // redactor or an unreadable cwd cannot name a different rule.
+        #[cfg(not(unix))]
+        {
+            return Err(attachments::unsupported_os(paths.len()));
+        }
+        let refused = |policy_id: &str| chela_kernel::AttachmentRefusal {
+            index: 1,
+            total: paths.len(),
+            policy_id: policy_id.to_string(),
+        };
+        let redactor = self
+            .redactor
+            .clone()
+            .filter(|_| !self.secret_scan_unavailable);
+        // As for `read_file`: no scan reads nothing, and that rule comes first.
+        let Some(redactor) = redactor else {
+            return Err(refused("attachment.secret_scan_unavailable"));
+        };
+        // chela#1433: the root pinned at session start, never the cwd as it is now.
+        let root = user_read::installed_session_root()
+            .ok_or_else(|| refused("attachment.root_unpinned"))?;
+        let has_secret = |text: &str| !redactor.is_empty() && redactor.contains_secret(text);
+        attachments::build_attachment_block(
+            root,
+            paths,
+            Some(attachments::SecretScan {
+                has_secret: &has_secret,
+                max_value_len: redactor.max_value_len(),
+            }),
+            check,
         )
     }
 }
@@ -6469,6 +6514,60 @@ mod tests {
                     .with_secret_scan_unavailable(true)
             ),
             "read_file.secret_scan_unavailable"
+        );
+    }
+
+    /// chela#1330 (T16): the attachments wrapper is fail closed like `read_file`:
+    /// no usable redactor reads nothing, and with no pinned root nothing is read.
+    /// chela#1330 (round 2 M2): off unix the wrapper refuses before it reads the cwd
+    /// or the redactor, with the pinned rule id and the attachment count. Compiles
+    /// only off unix (unix hosts run the success-path test below).
+    #[cfg(not(unix))]
+    #[test]
+    fn prompt_attachments_are_refused_off_unix_before_anything_else() {
+        let paths = ["a.txt".to_string(), "b.txt".to_string()];
+        let mut allow = |_: &std::path::Path| Ok(());
+        let refusal = ChelaToolExecutor::new()
+            .prompt_attachments(&paths, &mut allow)
+            .expect_err("refused");
+        assert_eq!(
+            (refusal.policy_id.as_str(), refusal.index, refusal.total),
+            ("attachment.unsupported_os", 1, 2)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_attachments_without_a_secret_scan_or_a_pinned_root_are_refused() {
+        let paths = ["Cargo.toml".to_string()];
+        let rule = |executor: &mut ChelaToolExecutor| {
+            let mut allow = |_: &std::path::Path| Ok(());
+            match executor.prompt_attachments(&paths, &mut allow) {
+                Ok(block) => format!("ok:{}", block.contains("[package]")),
+                Err(refusal) => format!("{}:{}", refusal.policy_id, refusal.index),
+            }
+        };
+        assert_eq!(
+            rule(&mut ChelaToolExecutor::new()),
+            "attachment.secret_scan_unavailable:1"
+        );
+        // chela#1433: no test in this binary pins a session root, so a scanning
+        // executor refuses `root_unpinned` instead of reading the cwd as it is now.
+        // The inline and the content scan run in tests/user_read_root.rs, which pins.
+        let empty = chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new());
+        assert_eq!(
+            rule(&mut ChelaToolExecutor::new().with_redactor(empty)),
+            "attachment.root_unpinned:1"
+        );
+        let stand_in =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new());
+        assert_eq!(
+            rule(
+                &mut ChelaToolExecutor::new()
+                    .with_redactor(stand_in)
+                    .with_secret_scan_unavailable(true)
+            ),
+            "attachment.secret_scan_unavailable:1"
         );
     }
 
