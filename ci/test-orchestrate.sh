@@ -20,6 +20,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The orchestrate DB defaults to SessionStore::default_path() ($CHELA_HOME/sessions.db, else
+# under $HOME/.local/share/chela). Point it at a scratch dir so a run never writes into the
+# runner user's real session DB, and never depends on that dir already existing (hosted CI).
+CHELA_HOME=$(new_scratch)
+export CHELA_HOME
+
 PASS=0
 FAIL=0
 

@@ -15,7 +15,8 @@ name: bench
 # Editing a workflow file is a `ci-change` change for scripts/ci-integrity-guard.sh (prefix rule);
 # this file is not itself in GUARDED_FILES.
 #
-# Runner: [self-hosted, goko], as in ci.yml. CI runner facts (verified 2026-11-26): user `goko` (not root),
+# Runner: pull_request on GitHub-hosted ubuntu-24.04, push on [self-hosted, goko], as in ci.yml (CI-HOSTED).
+# goko runner facts (verified 2026-11-26): user `goko` (not root),
 # x86_64, Ubuntu 24.04, system python3 3.12.3, system pytest 8.4.2, system PyYAML 6.0.1 (importable with and
 # without `python3 -I`), /usr/bin/bwrap working (`bwrap --unshare-user --ro-bind / / true`,
 # kernel.apparmor_restrict_unprivileged_userns = 0). There is no pip install of the AST wheels: they are
@@ -68,7 +69,11 @@ env:
 
 jobs:
   bench:
-    runs-on: [self-hosted, goko]
+    # CI-HOSTED: the same split as ci.yml `check`. pull_request runs on a GitHub-hosted
+    # ubuntu-24.04 VM; push keeps [self-hosted, goko]. Guarded against accidental regressions
+    # (not hostile PRs; see ci.yml `check`) by ci/test-runs-on-split.sh, which also pins this
+    # file's events.
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || fromJSON('["self-hosted","goko"]') }}
     # A backstop, not a performance target. The Colima VM (aarch64, 8 CPU) runs pytest bench in about
     # 7m40s, but the goko runner is much slower: the first real run (PR #1147, 2026-11-26) reached only
     # 91% in 20m, 12m of it in test_ast_compare.py (about 13s per test on the VM). 45m bounds a hang
@@ -79,6 +84,12 @@ jobs:
         with:
           # No later step needs git auth; keep the token out of .git/config while PR code runs.
           persist-credentials: false
+      # CI-HOSTED: on a GitHub-hosted VM, install bubblewrap (BENCH_REQUIRE_BWRAP=1 below),
+      # python3-yaml and python3-pytest from the Ubuntu archive, and allow unprivileged user
+      # namespaces for bwrap. --system: no Rust toolchain or bun, which nothing here uses.
+      # A no-op on goko. Self-test: ci/test-ci-provision.sh (run by ci.yml).
+      - name: provision runner
+        run: bash scripts/ci-provision.sh --system
       # check_f1 and the other regex oracles under bench/verify/ import the SYSTEM PyYAML (the AST
       # verifiers use the vendored one). Same step as ci.yml's, with one change: both probes use
       # `python3 -I`, so a PyYAML that exists only in a user site directory does not count, and what is

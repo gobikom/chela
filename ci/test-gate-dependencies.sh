@@ -115,6 +115,12 @@ EXTERNAL_TOOLS="jq yq"
 #                                cargo or python3 exits 2 (harness) (chela#651 P1d).
 #   test-ci-selftest-scope.sh    bash + git + coreutils/awk over scratch repos and ci.yml read
 #                                as text; no python, no jq/yq, no network (batch BCI).
+#   ci-provision.sh              bash: provisions a GitHub-hosted runner (CI-HOSTED). A no-arg
+#                                run outside a hosted runner is its no-op arm — no module, no
+#                                tool. (ci/test-runs-on-split.sh is NOT listed: it needs PyYAML
+#                                and hard-fails without it.)
+#   test-ci-provision.sh         its self-test: bash + coreutils (sha256sum, sed) over stubs in
+#                                scratch dirs; no python, no network, no sudo.
 NO_DEPS_ALLOWLIST="
 scripts/loc-gate.sh
 scripts/vendor-audit.sh
@@ -139,6 +145,8 @@ ci/test-plan-mode.sh
 ci/test-prepush-fast.sh
 scripts/repro-busy-paste.sh
 ci/test-ci-selftest-scope.sh
+scripts/ci-provision.sh
+ci/test-ci-provision.sh
 "
 # chela#876 PR-A: repro-busy-paste.sh is a repro TOOL, not a gate — it exits 0 by
 # design when any prerequisite (CHELA_REPRO=1 opt-in, tmux, a built CHELA_BIN) is

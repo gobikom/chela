@@ -1,0 +1,299 @@
+#!/usr/bin/env bash
+# CI-HOSTED Invariant: no job a PR-derived event can start resolves to a self-hosted runner, and
+# the three gate check names, their events and the draft guard are unchanged.
+#
+# What this is: a guard against ACCIDENTAL regressions in this repo's own workflows (a later
+# edit that puts a PR job back on goko, or adds a trigger the split does not cover). It is NOT
+# a boundary against a hostile PR: for pull_request GitHub runs the workflow file from the PR's
+# own merge ref, so a fork can rewrite runs-on, and its job starts on the runner it names before
+# this self-test (a step of the same job) can run. The real control is outside this repo: the
+# goko runner group restricted to push/workflow_dispatch use (no fork PR workflows on
+# self-hosted runners) and "require approval for all outside collaborators" for fork workflows.
+# Both are go-public preconditions owned by the operator (plan ci-hosted-plan.md §12).
+#
+# PR-derived events (can carry PR code or be raised from a PR): pull_request,
+# pull_request_target, pull_request_review, pull_request_review_comment, merge_group,
+# workflow_run. Every job of every workflow with any of them is judged. Fail closed: a shape
+# not listed here is a failure, so a new shape has to be added here, in review, before it can
+# ship.
+#   S1  a literal label or list: every label must be GitHub-hosted (ubuntu-*, macos-*,
+#       windows-*). `self-hosted` or a custom label fails.
+#   S2  exactly ${{ github.event_name == 'pull_request' && '<hosted>' || fromJSON('<json>') }}:
+#       the pull_request branch must be one hosted label (a non-empty literal, so `&&`
+#       cannot fall through to the `||` side). <json> is what every OTHER event gets, so S2
+#       is allowed only when the workflow's PR-derived triggers are exactly {pull_request};
+#       with any other PR-derived trigger the job must use S1 or S3.
+#   S3  ${{ matrix.<key> }}: the matrix value is a literal list (judged as S1) or an
+#       expression that reads only github.event_name and the PR's label names, calls only
+#       fromJSON/contains, and whose JSON-list literals are all hosted labels.
+# A job-level `uses:` (reusable workflow) fails: its runner is not visible here.
+# On top: the gate jobs keep their ids (= check names), events and guards (G1-G5), and
+# bench.yml's events are pinned (G6), as G2 pins ci.yml's.
+# Mutations M1-M18 below prove each rule rejects what it should.
+# Plain `python3` (not -I), as in ci/test-guard-workflow.sh; missing PyYAML fails closed.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+python3 - <<'PY'
+import copy, glob, json, re, sys
+
+try:
+    import yaml
+except ImportError:
+    print("RUNS-ON-SPLIT FAIL: PyYAML is required (fail closed)")
+    sys.exit(2)
+
+HOSTED = re.compile(r"^(ubuntu|macos|windows)-(latest|[0-9][0-9.]*)$")
+S2 = re.compile(r"^\$\{\{ github\.event_name == 'pull_request' && '([^']*)' \|\| fromJSON\('([^']*)'\) \}\}$")
+S3 = re.compile(r"^\$\{\{ matrix\.([A-Za-z_][A-Za-z0-9_-]*) \}\}$")
+EXPR = re.compile(r"^\$\{\{(.*)\}\}$", re.S)
+LITERAL = re.compile(r"'((?:[^']|'')*)'")
+CONTEXT = re.compile(r"\b(github|vars|inputs|env|secrets|needs|steps|runner|matrix|strategy|job)\.[A-Za-z0-9_.*-]*")
+CALL = re.compile(r"\b([A-Za-z]+)\(")
+MATRIX_CONTEXTS = {"github.event_name", "github.event.pull_request.labels.*.name"}
+MATRIX_CALLS = {"fromJSON", "contains"}
+PR_EVENTS = {"pull_request", "pull_request_target", "pull_request_review",
+             "pull_request_review_comment", "merge_group", "workflow_run"}
+GOKO = ["self-hosted", "goko"]
+CI_ON = {"pull_request": {"types": ["opened", "synchronize", "reopened", "ready_for_review"]},
+         "push": {"branches": ["main"]}, "workflow_dispatch": None}
+BENCH_PATHS = ["bench/**", "ci/**", "scripts/**", "tools/**", ".github/workflows/**"]
+BENCH_ON = {"pull_request": {"paths": BENCH_PATHS},
+            "push": {"branches": ["main"], "paths": BENCH_PATHS}}
+DRAFT_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.draft == false"
+
+
+def triggers(doc):
+    on = doc.get("on", doc.get(True))
+    if isinstance(on, str):
+        return {on}
+    if isinstance(on, list):
+        return set(on)
+    return set(on or {})
+
+
+def hosted_labels(value, where):
+    labels = [value] if isinstance(value, str) else value
+    if not isinstance(labels, list) or not labels:
+        return [f"{where}: runs-on {value!r} is not a label or a non-empty list"]
+    return [f"{where}: label {l!r} is not GitHub-hosted" for l in labels
+            if not isinstance(l, str) or not HOSTED.match(l)]
+
+
+def matrix_expr(expr, where):
+    body = EXPR.match(expr)
+    if not body:
+        return [f"{where}: matrix value {expr!r} is neither a list nor an expression"]
+    body = body.group(1)
+    found = []
+    for ctx in sorted(set(m.group(0) for m in CONTEXT.finditer(LITERAL.sub("''", body)))):
+        if ctx not in MATRIX_CONTEXTS:
+            found.append(f"{where}: matrix expression reads {ctx}")
+    for fn in sorted(set(CALL.findall(LITERAL.sub("''", body)))):
+        if fn not in MATRIX_CALLS:
+            found.append(f"{where}: matrix expression calls {fn}()")
+    lists = 0
+    for lit in LITERAL.findall(body):
+        if lit.startswith("["):
+            lists += 1
+            try:
+                found += hosted_labels(json.loads(lit), where)
+            except ValueError:
+                found.append(f"{where}: matrix literal {lit!r} is not JSON")
+    if not lists:
+        found.append(f"{where}: matrix expression has no JSON list of labels")
+    return found
+
+
+def runs_on(job, where, pr_triggers):
+    if "uses" in job:
+        return [f"{where}: a reusable workflow job; its runner is not visible here"]
+    value = job.get("runs-on")
+    if isinstance(value, dict):
+        return [f"{where}: runs-on group/labels form is not supported"]
+    if isinstance(value, str) and "${{" in value:
+        m = S2.match(value)
+        if m:
+            if pr_triggers != {"pull_request"}:
+                return [f"{where}: S2 needs the PR-derived triggers to be exactly ['pull_request'],"
+                        f" got {sorted(pr_triggers)}: every other event resolves to {m.group(2)}"]
+            return hosted_labels(m.group(1), where + " (pull_request branch)")
+        m = S3.match(value)
+        if m:
+            matrix = (job.get("strategy") or {}).get("matrix")
+            if isinstance(matrix, str):
+                return [f"{where}: the whole matrix is an expression"]
+            if not isinstance(matrix, dict) or m.group(1) not in matrix:
+                return [f"{where}: matrix.{m.group(1)} is not defined"]
+            found = []
+            for extra in ("include", "exclude"):
+                if extra in matrix:
+                    found.append(f"{where}: matrix {extra} is not supported")
+            val = matrix[m.group(1)]
+            if isinstance(val, str):
+                return found + matrix_expr(val, where)
+            return found + hosted_labels(val, where)
+        return [f"{where}: runs-on expression {value!r} is not an allowed shape"]
+    return hosted_labels(value, where)
+
+
+def check(docs):
+    found = []
+    for path, doc in sorted(docs.items()):
+        if not isinstance(doc, dict):
+            found.append(f"{path}: not a mapping")
+            continue
+        pr_triggers = set(map(str, triggers(doc))) & PR_EVENTS
+        if not pr_triggers:
+            continue
+        for jid, job in (doc.get("jobs") or {}).items():
+            if not isinstance(job, dict):
+                found.append(f"{path} job {jid}: not a mapping")
+                continue
+            found += runs_on(job, f"{path} job {jid}", pr_triggers)
+    ci = docs.get(".github/workflows/ci.yml") or {}
+    jobs = ci.get("jobs") or {}
+    # G1: the gate jobs exist under their ids, which are their check names (no name: override).
+    for path, jid in ((".github/workflows/ci.yml", "check"),
+                      (".github/workflows/ci.yml", "bench-separation"),
+                      (".github/workflows/gate-rules-guard.yml", "gate-rules-guard")):
+        job = ((docs.get(path) or {}).get("jobs") or {}).get(jid)
+        if not isinstance(job, dict):
+            found.append(f"G1 {path}: gate job {jid} is missing")
+        elif "name" in job:
+            found.append(f"G1 {path}: gate job {jid} has a name: override ({job['name']!r})")
+    # G2: ci.yml's events.
+    on = ci.get("on", ci.get(True))
+    if on != CI_ON:
+        found.append(f"G2 ci.yml events changed: {on!r}")
+    # G3: the draft guard and the bench-separation guard.
+    if (jobs.get("check") or {}).get("if") != DRAFT_GUARD:
+        found.append(f"G3 check draft guard changed: {(jobs.get('check') or {}).get('if')!r}")
+    if (jobs.get("bench-separation") or {}).get("if") != "github.event_name == 'pull_request'":
+        found.append("G3 bench-separation guard changed")
+    # G4: gate-rules-guard keeps its one trusted trigger.
+    grg = docs.get(".github/workflows/gate-rules-guard.yml") or {}
+    if triggers(grg) != {"pull_request_target"}:
+        found.append(f"G4 gate-rules-guard.yml events changed: {sorted(map(str, triggers(grg)))}")
+    # G6: bench.yml's events, pinned like G2 pins ci.yml's.
+    bench = docs.get(".github/workflows/bench.yml") or {}
+    bon = bench.get("on", bench.get(True))
+    if bon != BENCH_ON:
+        found.append(f"G6 bench.yml events changed: {bon!r}")
+    # G5: trusted events of check and bench stay on goko.
+    for path, jid in ((".github/workflows/ci.yml", "check"), (".github/workflows/bench.yml", "bench")):
+        value = (((docs.get(path) or {}).get("jobs") or {}).get(jid) or {}).get("runs-on")
+        m = S2.match(value) if isinstance(value, str) else None
+        if not m:
+            found.append(f"G5 {path} job {jid}: runs-on is not the pull_request/goko split: {value!r}")
+        elif json.loads(m.group(2)) != GOKO:
+            found.append(f"G5 {path} job {jid}: push/workflow_dispatch runner is {m.group(2)}, not {GOKO}")
+    return found
+
+
+def load(path):
+    with open(path) as handle:
+        return yaml.safe_load(handle)
+
+
+docs = {p: load(p) for p in sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))}
+for p in (".github/workflows/ci.yml", ".github/workflows/bench.yml", ".github/workflows/gate-rules-guard.yml"):
+    if p not in docs:
+        print(f"RUNS-ON-SPLIT FAIL: {p} is missing")
+        sys.exit(2)
+
+fails = 0
+real = check(docs)
+if real:
+    fails += 1
+    print("RUNS-ON-SPLIT FAIL: the real workflows break the Invariant:")
+    for line in real:
+        print(f"  {line}")
+else:
+    print(f"RUNS-ON-SPLIT ok:   real workflows ({len(docs)} files): no job a PR-derived event starts can resolve to self-hosted; gates unchanged")
+
+
+def mutate(name, path, edit, expect):
+    global fails
+    d = copy.deepcopy(docs)
+    edit(d[path])
+    got = check(d)
+    if any(expect in line for line in got):
+        print(f"RUNS-ON-SPLIT ok:   {name} rejected")
+    else:
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: {name} was not rejected (wanted {expect!r}): {got}")
+
+
+def set_job(jid, key, value):
+    def edit(doc):
+        doc["jobs"][jid][key] = value
+    return edit
+
+
+CI, BENCH = ".github/workflows/ci.yml", ".github/workflows/bench.yml"
+SPLIT = "${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || fromJSON('[\"self-hosted\",\"goko\"]') }}"
+mutate("M1 check on [self-hosted, goko] (main's shape)", CI, set_job("check", "runs-on", GOKO), "not GitHub-hosted")
+mutate("M2 bench on [self-hosted, goko] (main's shape)", BENCH, set_job("bench", "runs-on", GOKO), "not GitHub-hosted")
+mutate("M3 branches swapped", CI, set_job("check", "runs-on",
+       "${{ github.event_name != 'pull_request' && 'ubuntu-24.04' || fromJSON('[\"self-hosted\",\"goko\"]') }}"), "not an allowed shape")
+mutate("M4 self-hosted on the pull_request branch", CI, set_job("check", "runs-on",
+       "${{ github.event_name == 'pull_request' && 'self-hosted' || fromJSON('[\"self-hosted\",\"goko\"]') }}"), "not GitHub-hosted")
+mutate("M5 empty pull_request branch (falls through to ||)", CI, set_job("check", "runs-on",
+       "${{ github.event_name == 'pull_request' && '' || fromJSON('[\"self-hosted\",\"goko\"]') }}"), "not GitHub-hosted")
+mutate("M6 runs-on read from vars", CI, set_job("check", "runs-on", "${{ vars.RUNNER }}"), "not an allowed shape")
+mutate("M7 hosted label list with goko", CI, set_job("bench-separation", "runs-on", ["ubuntu-latest", "goko"]), "not GitHub-hosted")
+
+
+def tui_vars(doc):
+    doc["jobs"]["tui-matrix"]["strategy"]["matrix"]["os"] = "${{ fromJSON(vars.OS) }}"
+
+
+def tui_self(doc):
+    doc["jobs"]["tui-matrix"]["strategy"]["matrix"]["os"] = ["ubuntu-latest", "self-hosted"]
+
+
+def grg_self(doc):
+    doc["jobs"]["gate-rules-guard"]["runs-on"] = GOKO
+
+
+def push_hosted(doc):
+    doc["jobs"]["check"]["runs-on"] = SPLIT.replace('["self-hosted","goko"]', '["ubuntu-24.04"]')
+
+
+mutate("M8 matrix read from vars", ".github/workflows/tui-matrix.yml", tui_vars, "reads vars.OS")
+mutate("M9 matrix list with self-hosted", ".github/workflows/tui-matrix.yml", tui_self, "not GitHub-hosted")
+mutate("M10 pull_request_target job on goko", ".github/workflows/gate-rules-guard.yml", grg_self, "not GitHub-hosted")
+mutate("M11 draft guard dropped", CI, set_job("check", "if", "github.event_name != 'pull_request'"), "G3")
+mutate("M12 check renamed", CI, set_job("check", "name", "Check"), "G1")
+mutate("M13 push moved off goko", CI, push_hosted, "G5")
+
+
+def reusable(doc):
+    doc["jobs"]["check"] = {"uses": "./.github/workflows/other.yml"}
+
+
+mutate("M14 reusable workflow job", CI, reusable, "reusable workflow")
+
+
+def add_trigger(event):
+    def edit(doc):
+        key = "on" if "on" in doc else True
+        doc[key] = {**doc[key], event: None}
+    return edit
+
+
+def grg_split(doc):
+    doc["jobs"]["gate-rules-guard"]["runs-on"] = SPLIT
+
+
+mutate("M15 bench on S2 also triggered by pull_request_target", BENCH, add_trigger("pull_request_target"), "S2 needs")
+mutate("M16 bench on S2 also triggered by pull_request_review", BENCH, add_trigger("pull_request_review"), "S2 needs")
+mutate("M17 pull_request_target job on S2 (resolves to goko)", ".github/workflows/gate-rules-guard.yml", grg_split, "S2 needs")
+mutate("M18 bench events changed (workflow_dispatch added)", BENCH, add_trigger("workflow_dispatch"), "G6")
+
+if fails:
+    print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")
+    sys.exit(1)
+print("RUNS-ON-SPLIT ok: Invariant holds and every mutation is rejected")
+PY

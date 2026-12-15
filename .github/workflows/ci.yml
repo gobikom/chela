@@ -37,7 +37,11 @@ env:
   # `/home/goko/.bun/bin` for the vendored-skills gate (`bun test` over .claude/skills/gate);
   # the gate hard-fails when bun is missing rather than skipping, so the PATH entry is
   # load-bearing (chela#465 review).
-  PATH: /home/goko/.cargo/bin:/home/goko/.bun/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin
+  # CI-HOSTED: `/home/runner/.cargo/bin` and `/home/runner/.bun/bin` are the same two dirs on a
+  # GitHub-hosted runner (user `runner`), where pull_request runs go; `scripts/ci-provision.sh`
+  # installs the pinned toolchain and bun there. Neither home exists on the other runner (and
+  # /home holds only root-made dirs), so each pair is inert where it does not belong.
+  PATH: /home/goko/.cargo/bin:/home/goko/.bun/bin:/home/runner/.cargo/bin:/home/runner/.bun/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin
   # chela#667: CARGO_TARGET_DIR is a persistent dir outside the workspace so incremental
   # cargo builds survive checkout's `git clean -ffdx` (~25 min cold → ~15 min warm). It is
   # set per runner by the `ensure cargo target cache dir` step below, not here (chela#708).
@@ -48,7 +52,18 @@ env:
 
 jobs:
   check:
-    runs-on: [self-hosted, goko]
+    # CI-HOSTED: pull_request runs on a GitHub-hosted ubuntu-24.04 VM, so this workflow does not
+    # send PR code to goko, and PRs no longer queue behind one runner. push and
+    # workflow_dispatch, which only maintainers trigger, keep [self-hosted, goko]. This is not a
+    # boundary against a hostile PR: GitHub runs the PR's own copy of this file, which can name
+    # any runner. That control lives outside the repo (goko's runner group limited to
+    # push/workflow_dispatch, and approval for outside collaborators' workflows; plan §12).
+    # 24.04, not ubuntu-latest: 26.04's uutils coreutils break a copied-binary tmux test and
+    # tools/local-gates.sh's `timeout`. One job, not two with `if:` (a skipped twin would show
+    # as a red `check` row); the job id, events and draft guard are unchanged. Guarded against
+    # accidental regressions by ci/test-runs-on-split.sh, which fails if a job a PR-derived
+    # event starts can resolve to self-hosted.
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || fromJSON('["self-hosted","goko"]') }}
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     # A backstop, not a performance target. Per-test defences only cover the failure modes
     # someone anticipated; a job-level bound covers the ones nobody did, which is the whole
@@ -111,6 +126,14 @@ jobs:
     # ci/test-ci-selftest-scope.sh.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # CI-HOSTED: on a GitHub-hosted VM, install what goko has by hand: the toolchain pinned by
+      # rust-toolchain.toml, tmux/bubblewrap/util-linux/lsof, the userns sysctls, and bun at a
+      # pinned version checked against a pinned SHA-256. On goko it only installs the pinned
+      # toolchain (idempotent; rustup's default unchanged); a no-op in local runs. The script
+      # decides from RUNNER_ENVIRONMENT, so this run: reads no runner variable.
+      # Self-test: ci/test-ci-provision.sh.
+      - name: provision runner
+        run: bash scripts/ci-provision.sh
       # chela#708: one target dir per gate run's owner — per runner here, the checkout's own
       # target/ under tools/local-gates.sh. A dir shared by goko-runner-chela,
       # goko-runner-chela-2 and local runs let one execute binaries another compiled, with
@@ -170,6 +193,13 @@ jobs:
         run: ci/test-gates-wired.sh
       - name: PR-guard workflow shape self-test (Actions-cost batch)
         run: ci/test-guard-workflow.sh
+      # CI-HOSTED Invariant (a regression guard, not a hostile-PR boundary): no job a PR-derived
+      # event starts can resolve to a self-hosted runner; the gate
+      # check names, events and draft guard are unchanged.
+      - name: runs-on split self-test (CI-HOSTED)
+        run: ci/test-runs-on-split.sh
+      - name: ci-provision self-test (CI-HOSTED)
+        run: ci/test-ci-provision.sh
       # On a pull_request whose merge diff touches no gate-bearing path, the harness skips
       # allowlisted scripts this job also runs as their own step (reported as `--`, never counted
       # as passes). Push to main, runs outside Actions, any gate-path diff and any

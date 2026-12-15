@@ -472,6 +472,21 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
 
     let db = match args.db_path.as_ref() {
         Some(path) => {
+            // The default path's dir (~/.local/share/chela) may not exist yet (a fresh
+            // hosted runner). Create it private, as SessionStore does for the same dir.
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                if let Err(e) = builder.create(parent) {
+                    eprintln!(
+                        "[orchestrate] ERROR: could not create DB dir {}: {e}",
+                        parent.display()
+                    );
+                    return 10;
+                }
+            }
             let conn = match rusqlite::Connection::open(path) {
                 Ok(c) => c,
                 Err(e) => {
@@ -2064,6 +2079,49 @@ exit 1
         assert!(
             calls.iter().flatten().all(|a| !a.contains("stale")),
             "the stale session id was used: {calls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CI-HOSTED (c): the default DB path (`$HOME/.local/share/chela/sessions.db`) may
+    /// name a directory that does not exist yet, as on a fresh hosted runner. The DB's
+    /// parent is created before it is opened, so the run does not fail with exit 10.
+    /// Mutation: drop the create_dir_all before `Connection::open`.
+    #[cfg(unix)]
+    #[test]
+    fn orchestrate_creates_the_missing_db_parent_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fresh_root("db-parent");
+        let ok_result = r#"{"session_id":"sess-1","cost":{"output_tokens":1}}"#;
+        let (fake, _argv) = retry_fake_chela(&root, ok_result, 0);
+        let tasks = root.join("tasks.md");
+        std::fs::write(&tasks, "# Tasks\n\n- [ ] do the thing\n").unwrap();
+        let parent = root.join("home/.local/share/chela");
+        let db_path = parent.join("sessions.db");
+        assert!(!root.join("home").exists(), "precondition: no parent dir");
+        let args = OrchestrateArgs {
+            chela_bin: fake,
+            tasks_path: tasks,
+            result_dir: root.join("results"),
+            passthrough: vec![],
+            max_parallel: 1,
+            db_path: Some(db_path.clone()),
+            chela_home: None,
+            timeout_secs: None,
+        };
+
+        assert_eq!(run_orchestrate(args), 0, "a missing DB parent is created");
+        let db = rusqlite::Connection::open(&db_path).expect("db");
+        let rows: u32 = db
+            .query_row("SELECT COUNT(*) FROM orchestrate_tasks", [], |row| {
+                row.get(0)
+            })
+            .expect("task rows");
+        assert_eq!(rows, 1, "the task is recorded in the new DB");
+        let mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "the new DB dir is private, as SessionStore makes it"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -9,7 +9,8 @@
 # env!("CARGO_MANIFEST_DIR") baked to the other checkout (run 38374250347: "path escapes the
 # workspace").
 #
-# Two arms, chosen by GITHUB_ACTIONS (the runner sets it; tools/local-gates.sh never passes it
+# Three arms, chosen by GITHUB_ACTIONS and RUNNER_ENVIRONMENT (the runner sets both;
+# tools/local-gates.sh never passes them
 # through to a step):
 #   CI     one persistent dir per runner, $HOME/.cache/chela-ci/$RUNNER_NAME/target, exported
 #          to later steps via GITHUB_ENV. Successive jobs on one runner reuse it (the #667
@@ -27,6 +28,10 @@
 #          busy/idle guessing — strictly safer than the host-side after-the-fact cap. Every
 #          path component from $HOME/.cache down to the debug/release levels the trim rm's
 #          traverse is link-checked before anything is created, measured or removed.
+#   hosted GITHUB_ACTIONS=true and RUNNER_ENVIRONMENT=github-hosted (both set by the runner):
+#          $RUNNER_TEMP/target, outside the workspace, exported via GITHUB_ENV. The VM is
+#          single-use, so there is no cap and no sccache. Missing, relative or control-byte
+#          RUNNER_TEMP/GITHUB_WORKSPACE, a dir inside the workspace, or a symlink fails the job.
 #   local  cargo builds into this checkout's own target/. A CARGO_TARGET_DIR that reached the
 #          step anyway would be shared with whoever set it, so it is refused, not used. No
 #          cap here: this arm never touches the shared cache dirs.
@@ -96,7 +101,49 @@ one_line() {
   printf '%s' "$out"
 }
 
-if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+  # CI-HOSTED: a GitHub-hosted VM is fresh and runs one job, so nothing is shared and there is
+  # no cache to cap. Its RUNNER_NAME ("GitHub Actions 2") is not used. The dir is
+  # $RUNNER_TEMP/target, which must lie outside the workspace: the claim-drift gate scans
+  # every top-level entry of the checkout, so a target dir inside it fails that gate.
+  if [ -z "${GITHUB_ENV:-}" ]; then
+    printf '%s\n' "::error::GITHUB_ENV is unset; the cargo target dir cannot reach later steps"
+    exit 1
+  fi
+  if [ "$(one_line "$GITHUB_ENV")" != "$GITHUB_ENV" ]; then
+    printf '%s\n' "::error::GITHUB_ENV '$(one_line "$GITHUB_ENV")' contains a control character; refusing to write the cargo target dir export through it"
+    exit 1
+  fi
+  temp=${RUNNER_TEMP-}
+  ws=${GITHUB_WORKSPACE-}
+  if [ "$(one_line "$temp")" != "$temp" ] || [ "$(one_line "$ws")" != "$ws" ]; then
+    printf '%s\n' "::error::RUNNER_TEMP '$(one_line "$temp")' or GITHUB_WORKSPACE '$(one_line "$ws")' contains a control character; refusing to build the cargo target dir path from it"
+    exit 1
+  fi
+  if [[ "$temp" != /* ]] || [[ "$ws" != /* ]]; then
+    printf '%s\n' "::error::RUNNER_TEMP '$temp' and GITHUB_WORKSPACE '$ws' must both be absolute paths on a GitHub-hosted runner"
+    exit 1
+  fi
+  dir="${temp%/}/target"
+  case "$dir/" in
+    "${ws%/}/"*)
+      printf '%s\n' "::error::cargo target dir $dir is inside the workspace $ws; the claim-drift gate would scan it"
+      exit 1 ;;
+  esac
+  if [ -L "$temp" ] || [ -L "$dir" ]; then
+    printf '%s\n' "::error::$dir or its parent is a symlink; refusing to build into it"
+    exit 1
+  fi
+  if ! mkdir -p -- "$dir"; then
+    printf '%s\n' "::error::could not create $dir; the cargo target dir cannot be used"
+    exit 1
+  fi
+  if ! printf '%s\n' "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"; then
+    printf '%s\n' "::error::could not write CARGO_TARGET_DIR to GITHUB_ENV; later steps cannot receive the cargo target dir"
+    exit 1
+  fi
+  printf '%s\n' "cargo target dir (GitHub-hosted runner): $dir"
+elif [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   case "${RUNNER_NAME:-}" in
     '' | . | .. | *[!A-Za-z0-9._-]*)
       printf '%s\n' "::error::RUNNER_NAME '$(one_line "${RUNNER_NAME:-}")' is empty or unsafe; refusing a shared cargo target dir"

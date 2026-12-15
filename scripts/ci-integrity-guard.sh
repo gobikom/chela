@@ -54,6 +54,9 @@ GUARDED_FILES=(
   .github/workflows/gate-rules-guard.yml
   scripts/ci-selftest-scope.sh
   ci/test-ci-selftest-scope.sh
+  # CI-HOSTED: the runs-on Invariant check and the hosted provisioning (review M1).
+  ci/test-runs-on-split.sh
+  scripts/ci-provision.sh
 )
 is_guarded_file() {
   local g

@@ -116,6 +116,72 @@ if run "ci-refuse-no-github-env" 1 GITHUB_ACTIONS=true RUNNER_NAME=goko-runner-c
   pass "ci-refuse-no-github-env: GITHUB_ENV unset is refused"
 fi
 
+# CI-HOSTED: the GitHub-hosted arm (RUNNER_ENVIRONMENT=github-hosted). The VM is fresh and
+# single-use, so the dir is $RUNNER_TEMP/target: outside the workspace (the claim-drift gate
+# scans every top-level entry of the checkout), no per-runner cache, no cap. A hosted
+# RUNNER_NAME has spaces ("GitHub Actions 2") and is not used. Every refusal exports nothing.
+mkdir -p "$SCRATCH/runner-temp" "$SCRATCH/workspace"
+hosted() { # hosted <case> <expected-exit> NAME=value... — the hosted runner's variables plus these
+  local name=$1 want=$2
+  shift 2
+  rm -rf -- "${SCRATCH:?}/home/.cache"
+  run "$name" "$want" GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
+    RUNNER_NAME='GitHub Actions 2' GITHUB_WORKSPACE="$SCRATCH/workspace" "$@"
+}
+envf="$SCRATCH/env-hosted"
+: > "$envf"
+if hosted hosted-ok 0 RUNNER_TEMP="$SCRATCH/runner-temp" GITHUB_ENV="$envf" PATH="$SCRATCH/bin-yes:/usr/bin:/bin"; then
+  if [ "$(cat "$envf")" != "CARGO_TARGET_DIR=$SCRATCH/runner-temp/target" ]; then fail "hosted-ok: GITHUB_ENV holds '$(cat "$envf")'"
+  elif [ ! -d "$SCRATCH/runner-temp/target" ]; then fail "hosted-ok: the dir was not created"
+  elif [ -e "$SCRATCH/home/.cache" ]; then fail "hosted-ok: the self-hosted cache dir was created"
+  elif ! grep -qxF "cargo target dir (GitHub-hosted runner): $SCRATCH/runner-temp/target" <<<"$OUT"; then fail "hosted-ok: log line missing: $OUT"
+  else pass "hosted-ok: \$RUNNER_TEMP/target, exported alone (no sccache), logged"; fi
+fi
+# Each refusal: exit 1, one CR-free ::error:: line, nothing exported, nothing created.
+hosted_refused() { # hosted_refused <case> NAME=value...
+  local name=$1
+  shift
+  envf="$SCRATCH/env-hosted-bad"
+  : > "$envf"
+  [ -L "$SCRATCH/runner-temp/target" ] || rm -rf -- "${SCRATCH:?}/runner-temp/target"
+  if hosted "$name" 1 GITHUB_ENV="$envf" "$@"; then
+    if [ -s "$envf" ]; then fail "$name: GITHUB_ENV was written"
+    elif [ -e "$SCRATCH/runner-temp/target" ] && [ ! -L "$SCRATCH/runner-temp/target" ]; then fail "$name: a dir was created"
+    elif [ -e "$SCRATCH/home/.cache" ]; then fail "$name: the self-hosted cache dir was created"
+    elif [ "$(grep -c '' <<<"$OUT")" -ne 1 ] || [[ "$OUT" != '::error::'* ]] || [[ "$OUT" == *$'\r'* ]]; then
+      fail "$name: the refusal is not one CR-free ::error:: line: $OUT"
+    else pass "$name: refused, nothing exported, one ::error:: line"; fi
+  fi
+}
+hosted_refused hosted-refuse-no-runner-temp
+hosted_refused hosted-refuse-relative-runner-temp RUNNER_TEMP=runner-temp
+hosted_refused hosted-refuse-control-runner-temp RUNNER_TEMP="$SCRATCH/runner-temp"$'\n''::notice::forged'
+hosted_refused hosted-refuse-in-workspace RUNNER_TEMP="$SCRATCH/workspace/tmp"
+hosted_refused hosted-refuse-is-workspace RUNNER_TEMP="$SCRATCH/workspace"
+hosted_refused hosted-refuse-no-workspace RUNNER_TEMP="$SCRATCH/runner-temp" GITHUB_WORKSPACE=
+ln -s "$SCRATCH/workspace" "$SCRATCH/runner-temp/target"
+hosted_refused hosted-refuse-symlink RUNNER_TEMP="$SCRATCH/runner-temp"
+rm -f -- "$SCRATCH/runner-temp/target"
+if hosted hosted-refuse-no-github-env 1 RUNNER_TEMP="$SCRATCH/runner-temp"; then
+  if [ -e "$SCRATCH/runner-temp/target" ]; then fail "hosted-refuse-no-github-env: a dir was created"
+  else pass "hosted-refuse-no-github-env: GITHUB_ENV unset is refused"; fi
+fi
+# Only the exact value github-hosted selects the hosted arm: anything else is the self-hosted
+# arm, whose RUNNER_NAME check still refuses a name with spaces.
+envf="$SCRATCH/env-hosted-bad"
+: > "$envf"
+if run hosted-not-exact 1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted RUNNER_NAME='GitHub Actions 2' \
+  RUNNER_TEMP="$SCRATCH/runner-temp" GITHUB_WORKSPACE="$SCRATCH/workspace" GITHUB_ENV="$envf"; then
+  if [ -s "$envf" ]; then fail "hosted-not-exact: GITHUB_ENV was written"
+  elif ! grep -q "RUNNER_NAME 'GitHub Actions 2' is empty or unsafe" <<<"$OUT"; then fail "hosted-not-exact: wrong refusal: $OUT"
+  else pass "hosted-not-exact: RUNNER_ENVIRONMENT=self-hosted keeps the per-runner arm"; fi
+fi
+# Outside GitHub Actions the hosted marker means nothing: the local arm.
+if run hosted-local 0 RUNNER_ENVIRONMENT=github-hosted RUNNER_TEMP="$SCRATCH/runner-temp"; then
+  if grep -q 'local run' <<<"$OUT" && [ ! -e "$SCRATCH/runner-temp/target" ]; then pass "hosted-local: no GITHUB_ACTIONS=true -> local arm"
+  else fail "hosted-local: wrong arm: $OUT"; fi
+fi
+
 # Local arm: no CARGO_TARGET_DIR — the checkout's own target/, nothing exported or created.
 rm -rf -- "${SCRATCH:?}/home/.cache"
 if run "local" 0; then
