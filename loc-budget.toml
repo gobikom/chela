@@ -1927,7 +1927,8 @@ chela-tui = 4500
 # 19133 -> 19146 (chela#1412 chela#1429 g3): exact +13, the per-session resume hint and the Anthropic env row. Measured 19133 at base 903b213e, 19146 at this head via scripts/loc-gate.sh. No cap lowered.
 # 19146 -> 19160 (chela#1412 chela#1429 g3 fix round 1): exact +14, bare --result filename uses the current directory, Anthropic env probe reads like the resolver, resume_hint helper. Measured 19146 at cc7946da, 19160 at this head via scripts/loc-gate.sh. No cap lowered.
 # 19255 -> 19315 (B-FX #58/#60/#61, loc_bump): exact +60, TTY_LOCK with bounded forced restore, OWNED published with the claim, BusyEcho only while owned, retryable RESTORE_FAILED, the sweep/restore seams and restore-before-report order, the SIGINT mutex released before the idle hint. Measured 19255 at base 3cff35a, 19315 at head, via scripts/loc-gate.sh. No cap lowered.
-chela = 19315
+# 19315 -> 19343 (B-FX fix round 1, loc_bump): exact +28, idle hints on a helper thread with a bounded fallback (note_or, signal_hint_sink), the duplicate loop flush removed, the stated worst-case bound, bounded session second-signal line and escape-write error. Measured 19315 at 227c25f, 19343 at head, via scripts/loc-gate.sh. No cap lowered.
+chela = 19343
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2301,9 +2302,10 @@ chela = 19315
 # chela#1322 review round 1: exact +77 across chela-kernel, chela-transport, and chela.
 # chela#1398 merged with origin/main 68a0d539: the chela-orchestrate and chela rows above apply on the merged tree, measured via scripts/loc-gate.sh. No cap lowered.
 # 95098 -> 95171 (B-FX #58/#60/#61, loc_bump): exact +73, chela +60, chela-policy +10 (2637 -> 2647, under its own cap), chela-transport +3. Measured 95098 at base 3cff35a, 95171 at head, via scripts/loc-gate.sh. No cap lowered.
+# 95171 -> 95199 (B-FX fix round 1, loc_bump): exact +28, all chela. Measured 95171 at 227c25f, 95199 at head, via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 95171
+max = 95199
 # fix/w3b-scrub-followups resync onto main a7ba977c merged with origin/main a7ba977c: total 94552 to 94929, this PR adds 377 over its base 94482. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # fix/w3b-scrub-followups resync onto main e9465262 merged with origin/main e9465262: total 94482 to 94859, this PR adds 377 over its base 94254. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # fix/w3b-scrub-followups resync onto main ba4ae283 merged with origin/main ba4ae283: total 94254 to 94631, this PR adds 377 over its base 94254. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
