@@ -654,8 +654,8 @@ fn tty_get(t: &mut libc::termios) -> bool {
 /// tcsetattr(TCSANOW) on fd 0.
 fn tty_set(t: &libc::termios) -> bool {
     #[cfg(test)]
-    if let Some(sets) = FAKE_TTY.with(std::cell::Cell::get) {
-        FAKE_TTY.with(|f| f.set(Some(sets + 1)));
+    if FAKE_TTY.with(|f| f.get().is_some()) {
+        FAKE_TTY.with(|f| f.set(f.get().map(|sets| sets + 1)));
         return true;
     }
     // SAFETY: termios only; changes or restores the flags of the session's own tty.
