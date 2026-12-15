@@ -1107,7 +1107,9 @@ chela-providers = 12599
 # 7355 -> 7761 (chela#1388 P1-a1a, loc_bump): exact +406, the ledger schema in store.rs (tables, five guard triggers with their own messages, and the transactional install_ledger with fast-path drift detection) and the ledger.rs types, errors and clock. Measured 7355 at origin/main 865dd75, 7761 at this head via scripts/loc-gate.sh. No cap lowered.
 # 7761 to 7873 (chela#1388 P3-a2a, loc_bump): exact +112, TaskGuard balance (spent/carved/generation), admission pre-check, Carve, generation-gated settle, reset returns Result. Measured 7761 at origin/main 5ddedc0, 7873 at this head via scripts/loc-gate.sh. No cap lowered.
 # 7873 to 7879 (W2-C2 chela#1074, loc_bump): exact +6, load_for_continue returns the goal's set_by with its text. Measured 7873 at origin/main 43b8e63c, 7879 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-context = 7879
+# 7879 -> 7892 (chela#1416 g3): exact +13, ledger repair notes name each missing table and index. Measured 7879 at base 903b213e, 7892 at this head via scripts/loc-gate.sh. No cap lowered.
+# 7892 -> 7904 (chela#1416 g3 fix round 1): exact +12, ledger objects matched by type and case-insensitive name. Measured 7892 at cc7946da, 7904 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-context = 7904
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1907,7 +1909,9 @@ chela-tui = 4500
 # chela#1398 fix round 3: exact +10 more, the interactive refusal inside the one-shot continuation arm; 19080 to 19090.
 # 19120 -> 19121 (chela#1399): set the forced-exit flush wait.
 # W3-A merged with origin/main 631deb86: both bumps apply, 19121 plus 12 is 19133, measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
-chela = 19133
+# 19133 -> 19146 (chela#1412 chela#1429 g3): exact +13, the per-session resume hint and the Anthropic env row. Measured 19133 at base 903b213e, 19146 at this head via scripts/loc-gate.sh. No cap lowered.
+# 19146 -> 19160 (chela#1412 chela#1429 g3 fix round 1): exact +14, bare --result filename uses the current directory, Anthropic env probe reads like the resolver, resume_hint helper. Measured 19146 at cc7946da, 19160 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 19160
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2281,8 +2285,10 @@ chela = 19133
 # chela#1322 review round 1: exact +77 across chela-kernel, chela-transport, and chela.
 # chela#1398 merged with origin/main 68a0d539: the chela-orchestrate and chela rows above apply on the merged tree, measured via scripts/loc-gate.sh. No cap lowered.
 [total]
+# 94113 -> 94139 (g3 fix round 1 chela#1412 chela#1416 chela#1429): exact +26, the chela and chela-context rows above. Measured 94113 at cc7946da, 94139 at this head via scripts/loc-gate.sh. No cap lowered.
+max = 94139
+# 94087 -> 94113 (g3 chela#1412 chela#1416 chela#1429): exact +26, the chela and chela-context rows above. Measured 94087 at base 903b213e, 94113 at this head via scripts/loc-gate.sh. No cap lowered.
 # W3-A (#1421) merged with origin/main 631deb86: total 94012 to 94087, this PR adds 75 over its base 93809. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 94087
 # chela#1398 fix round 3: exact +36 more from the chela-orchestrate and chela rows above; 93848 to 93884 via scripts/loc-gate.sh. No cap lowered.
 # 93947 -> 94012 (chela#1399 chela#1400 chela#1409): bound exit flushing, route diagnostics, and fence panics.
 # W2-C1 chela#1360 merged with origin/main daf2ddbb: total 92640 to 92778, this PR adds 138 over its base 92230. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

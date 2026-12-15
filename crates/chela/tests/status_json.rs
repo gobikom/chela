@@ -260,6 +260,51 @@ fn auth_distinguishes_signed_out_expired_and_nonempty_env() {
             &json!({"provider":"openai", "signed_in":signed_in, "source":source})
         );
     }
+
+    // chela#1429: an env credential still authenticates when the stored Anthropic login is
+    // expired or unreadable; with no env the row stays oauth_expired / unknown.
+    let anthropic = |s: &Sandbox, env: Option<(&str, &str)>| {
+        let mut cmd = s.command(&args);
+        if let Some((name, value)) = env {
+            cmd.env(name, value);
+        }
+        provider(&object(&run(cmd, 0)), "anthropic").clone()
+    };
+    let expired = Sandbox::new();
+    expired.write(
+        "credentials.json",
+        json!({"oauth": {
+            "accessToken": "fake-anthropic-access-canary",
+            "refreshToken": "fake-anthropic-refresh-canary",
+            "expiresAt": 1,
+        }}),
+    );
+    let broken = Sandbox::new();
+    fs::write(broken.home.join("credentials.json"), "{ not json").unwrap();
+    #[cfg(unix)]
+    set_mode(&broken.home.join("credentials.json"), 0o600);
+    let row = |signed_in: Value, source: &str| json!({"provider":"anthropic", "signed_in":signed_in, "source":source});
+    assert_eq!(
+        anthropic(&expired, None),
+        row(json!(false), "oauth_expired")
+    );
+    assert_eq!(anthropic(&broken, None), row(Value::Null, "unknown"));
+    for (name, value) in [
+        ("ANTHROPIC_AUTH_TOKEN", "fake-auth-token"),
+        ("ANTHROPIC_API_KEY", "fake-anthropic-key"),
+    ] {
+        for sandbox in [&expired, &broken] {
+            assert_eq!(
+                anthropic(sandbox, Some((name, value))),
+                row(json!(true), "env"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            anthropic(&expired, Some((name, ""))),
+            row(json!(false), "oauth_expired")
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -336,6 +381,86 @@ fn status_outputs_hide_store_and_environment_canaries() {
             }
         }
     }
+}
+
+// chela#1412: a bare `--result name.json` (the resume hint's form) passes path validation in a
+// private writable cwd; it used to fail with "parent not found".
+#[cfg(unix)]
+#[test]
+fn bare_result_filename_passes_path_validation() {
+    let s = Sandbox::new();
+    set_mode(&s.root.path().canonicalize().unwrap().join("cwd"), 0o700);
+    let out = s
+        .command(&["-p", "hi", "--result", "chela-continue-abc.json"])
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!text.contains("parent not found"), "{text}");
+    assert!(!text.contains("result_path"), "{text}");
+}
+
+// chela#1429: expired and malformed Anthropic stores with env credentials leak nothing.
+#[test]
+fn status_outputs_hide_canaries_for_expired_and_malformed_stores() {
+    let canaries = [
+        "fake-anthropic-access-canary",
+        "fake-anthropic-refresh-canary",
+        "fake-credential-env-canary",
+    ];
+    let expired = Sandbox::new();
+    expired.write(
+        "credentials.json",
+        json!({"oauth": {
+            "accessToken": "fake-anthropic-access-canary",
+            "refreshToken": "fake-anthropic-refresh-canary",
+            "expiresAt": 1,
+        }}),
+    );
+    let malformed = Sandbox::new();
+    let path = malformed.home.join("credentials.json");
+    fs::write(
+        &path,
+        "{ fake-anthropic-access-canary fake-anthropic-refresh-canary",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    set_mode(&path, 0o600);
+    for s in [&expired, &malformed] {
+        for args in [&["auth", "status"][..], &["auth", "status", "--json"]] {
+            let mut cmd = s.command(args);
+            for name in KEY_ENVS {
+                cmd.env(name, "fake-credential-env-canary");
+            }
+            let out = run(cmd, 0);
+            assert_hidden(&out, &s.home, &canaries);
+            if args.contains(&"--json") {
+                let value = object(&out);
+                assert_eq!(provider(&value, "anthropic")["source"], "env");
+            }
+        }
+    }
+}
+
+// chela#1429: a non-UTF-8 Anthropic token is unreadable at startup, so status must not say env.
+#[cfg(unix)]
+#[test]
+fn auth_status_treats_a_non_utf8_anthropic_token_as_absent() {
+    use std::os::unix::ffi::OsStrExt;
+    let s = Sandbox::new();
+    let mut cmd = s.command(&["auth", "status", "--json"]);
+    cmd.env(
+        "ANTHROPIC_AUTH_TOKEN",
+        std::ffi::OsStr::from_bytes(&[0xff, 0xfe, 0x41]),
+    );
+    let out = run(cmd, 0);
+    assert_eq!(
+        provider(&object(&out), "anthropic"),
+        &json!({"provider":"anthropic", "signed_in":false, "source":"none"})
+    );
 }
 
 #[cfg(unix)]

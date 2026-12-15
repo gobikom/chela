@@ -2475,8 +2475,22 @@ fn provider_auth_rows() -> Vec<AuthRow> {
     ProviderKind::ALL
         .into_iter()
         .map(|provider| {
+            let env_set = || {
+                if provider != ProviderKind::Anthropic {
+                    return std::env::var_os(provider.api_key_env()).is_some_and(|v| !v.is_empty());
+                }
+                // As the startup resolver reads them: a non-UTF-8 value is unreadable, not set.
+                let names = [Some(provider.api_key_env()), provider.auth_token_env()];
+                let vars: Vec<_> = names.into_iter().flatten().map(std::env::var).collect();
+                !vars
+                    .iter()
+                    .any(|v| matches!(v, Err(std::env::VarError::NotUnicode(_))))
+                    && vars
+                        .iter()
+                        .any(|v| v.as_ref().is_ok_and(|v| !v.trim().is_empty()))
+            };
             let env = || {
-                if std::env::var_os(provider.api_key_env()).is_some_and(|value| !value.is_empty()) {
+                if env_set() {
                     (Some(true), "env")
                 } else {
                     (Some(false), "none")
@@ -2487,8 +2501,11 @@ fn provider_auth_rows() -> Vec<AuthRow> {
                     Ok(Some(expiry)) if expiry.is_none_or(|expiry| expiry > now) => {
                         (Some(true), "oauth")
                     }
+                    // An env key still authenticates when the stored login is expired or unreadable.
+                    Ok(Some(_)) if env_set() => env(),
                     Ok(Some(_)) => (Some(false), "oauth_expired"),
                     Ok(None) => env(),
+                    Err(_) if env_set() => env(),
                     Err(_) => (None, "unknown"),
                 },
                 ProviderKind::ChatGptCodex | ProviderKind::Grok => {
@@ -6490,6 +6507,12 @@ fn validate_result_path(
     let parent = raw
         .parent()
         .ok_or_else(|| "--result: path has no parent directory".to_string())?;
+    // A bare filename has an empty parent: that is the current directory.
+    let parent = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        parent
+    };
     let cp = std::fs::canonicalize(parent)
         .map_err(|_| format!("--result: parent not found: {}", parent.display()))?;
     let home = chela_home.ok_or_else(|| "--result: cannot resolve CHELA_HOME".to_string())?;
@@ -20124,6 +20147,41 @@ truncated-stream gap"
         assert!(err.is_err());
         assert!(err.unwrap_err().contains("parent not found"));
         assert!(!std::path::Path::new("/nonexistent-dir-chela-412").exists());
+    }
+
+    /// chela#1412: a bare filename (empty parent) validates against the current directory.
+    #[test]
+    fn worker_result_validate_result_path_accepts_a_bare_filename() {
+        let name = format!("chela-1412-bare-{}.json", std::process::id());
+        // The cwd's own mode (a group-writable checkout) may still refuse; only the empty
+        // parent must not be reported as missing.
+        match validate_result_path(
+            std::path::Path::new(&name),
+            Some(std::path::Path::new("/.chela-nonexistent")),
+        ) {
+            Ok(rp) => assert_eq!(rp.path.file_name().unwrap().to_str().unwrap(), name),
+            Err(e) => assert!(!e.contains("parent not found"), "{e}"),
+        }
+    }
+
+    /// chela#1412: the exact `--result` argument the `sessions` resume hint prints is accepted.
+    #[test]
+    fn sessions_resume_hint_result_path_passes_the_validator() {
+        let id = format!("1412-hint-{}", std::process::id());
+        let hint = crate::sessions::resume_hint(&id);
+        let arg = hint
+            .rsplit_once("--result ")
+            .expect("hint names --result")
+            .1;
+        if let Err(e) = validate_result_path(
+            std::path::Path::new(arg),
+            Some(std::path::Path::new("/.chela-nonexistent")),
+        ) {
+            assert!(
+                !e.contains("parent not found"),
+                "hint {hint:?} rejected: {e}"
+            );
+        }
     }
 
     #[test]

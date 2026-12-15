@@ -2142,14 +2142,21 @@ fn ledger_err(what: &str, e: &rusqlite::Error) -> StoreError {
 }
 
 fn install_ledger_locked(db: &Connection, triggers: &[(&str, &str)]) -> Result<Vec<String>> {
-    let Some(stale) = ledger_drift(db, triggers)? else {
+    let Some((stale, missing)) = ledger_drift(db, triggers)? else {
         return Ok(Vec::new()); // another opener fixed it while this one waited for the lock
     };
     let existed = db
         .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_tasks'")
         .and_then(|mut q| q.exists([]))
         .map_err(|e| ledger_err("table lookup", &e))?;
+    // A fresh file has all four objects missing and is not a repair.
+    let existed = existed || missing.len() < LEDGER_OBJECTS.len();
     let mut notes = Vec::new();
+    if existed {
+        for (name, kind) in &missing {
+            notes.push(format!("ledger {kind} {name} was missing, recreated"));
+        }
+    }
     db.execute_batch(LEDGER_TABLES)
         .map_err(|e| ledger_err("create tables", &e))?;
     for i in stale {
@@ -2171,37 +2178,57 @@ fn install_ledger_locked(db: &Connection, triggers: &[(&str, &str)]) -> Result<V
     Ok(notes)
 }
 
+const LEDGER_OBJECTS: [(&str, &str); 4] = [
+    ("ledger_tasks", "table"),
+    ("ledger_events", "table"),
+    ("ledger_tasks_sched", "index"),
+    ("ledger_tasks_batch", "index"),
+];
+
+/// Stale or missing trigger indexes, and the missing (name, kind) tables and indexes.
+type LedgerDrift = (Vec<usize>, Vec<(&'static str, &'static str)>);
+
 /// `None` when every ledger table, index and trigger is present and every trigger body equals
 /// its expected text; otherwise the indexes into `triggers` that are missing or stale (empty
-/// when only a table or index is missing).
-fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Vec<usize>>> {
+/// when only a table or index is missing) and the names of the missing tables and indexes.
+fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<LedgerDrift>> {
     let drift_err = |e: rusqlite::Error| ledger_err("drift check", &e);
     let mut stmt = db
-        .prepare("SELECT name, sql FROM sqlite_master WHERE name LIKE 'ledger!_%' ESCAPE '!'")
+        .prepare("SELECT type, name, sql FROM sqlite_master WHERE name LIKE 'ledger!_%' ESCAPE '!'")
         .map_err(drift_err)?;
-    let found: std::collections::HashMap<String, String> = stmt
+    let rows: Vec<(String, String, String)> = stmt
         .query_map([], |r| {
             Ok((
                 r.get(0)?,
-                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get(1)?,
+                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
             ))
         })
         .map_err(drift_err)?
         .collect::<std::result::Result<_, _>>()
         .map_err(drift_err)?;
-    let objects = [
-        "ledger_tasks",
-        "ledger_events",
-        "ledger_tasks_sched",
-        "ledger_tasks_batch",
-    ];
-    let missing_object = objects.iter().any(|n| !found.contains_key(*n));
+    // Triggers are matched by name; tables and indexes by type and name, case-insensitively,
+    // as SQLite resolves them (a trigger may share an index's name).
+    let found: std::collections::HashMap<&str, &str> = rows
+        .iter()
+        .filter(|(t, _, _)| t == "trigger")
+        .map(|(_, n, sql)| (n.as_str(), sql.as_str()))
+        .collect();
+    let missing: Vec<(&'static str, &'static str)> = LEDGER_OBJECTS
+        .iter()
+        .copied()
+        .filter(|(n, k)| {
+            !rows
+                .iter()
+                .any(|(t, rn, _)| t == k && rn.eq_ignore_ascii_case(n))
+        })
+        .collect();
     let stale: Vec<usize> = (0..triggers.len())
         .filter(|&i| {
             found.get(triggers[i].0).map(|s| s.trim_end()) != Some(triggers[i].1.trim_end())
         })
         .collect();
-    Ok((missing_object || !stale.is_empty()).then_some(stale))
+    Ok((!missing.is_empty() || !stale.is_empty()).then_some((stale, missing)))
 }
 
 /// A transaction that takes the write lock at `BEGIN IMMEDIATE`, under the busy timeout.
@@ -2273,6 +2300,98 @@ mod tests {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A repaired ledger object is reported by name; a fresh install reports nothing.
+    fn ledger_repair_notes(db: &Connection) -> Vec<String> {
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let notes = install_ledger_locked(db, &LEDGER_TRIGGERS).unwrap();
+        db.execute_batch("COMMIT").unwrap();
+        notes
+    }
+
+    /// chela#1416: a dropped table is recreated with a note that names it.
+    #[test]
+    fn dropped_ledger_table_is_repaired_with_a_named_note() {
+        let db = Connection::open_in_memory().unwrap();
+        assert!(
+            ledger_repair_notes(&db).is_empty(),
+            "fresh install is silent"
+        );
+        db.execute_batch("DROP TABLE ledger_events").unwrap();
+        let notes = ledger_repair_notes(&db);
+        assert!(
+            notes.contains(&"ledger table ledger_events was missing, recreated".to_string()),
+            "{notes:?}"
+        );
+        assert!(ledger_repair_notes(&db).is_empty(), "repair is idempotent");
+    }
+
+    /// chela#1416: a dropped index is recreated with a note that names it.
+    #[test]
+    fn dropped_ledger_index_is_repaired_with_a_named_note() {
+        let db = Connection::open_in_memory().unwrap();
+        ledger_repair_notes(&db);
+        db.execute_batch("DROP INDEX ledger_tasks_sched").unwrap();
+        let notes = ledger_repair_notes(&db);
+        assert_eq!(
+            notes,
+            vec!["ledger index ledger_tasks_sched was missing, recreated".to_string()]
+        );
+    }
+
+    /// chela#1416: an index present under another case is neither reported nor recreated.
+    #[test]
+    fn differently_cased_ledger_index_is_not_reported_missing() {
+        let db = Connection::open_in_memory().unwrap();
+        ledger_repair_notes(&db);
+        db.execute_batch(
+            "DROP INDEX ledger_tasks_sched; CREATE INDEX LEDGER_TASKS_SCHED ON ledger_tasks(status)",
+        )
+        .unwrap();
+        assert!(ledger_repair_notes(&db).is_empty());
+    }
+
+    /// chela#1416: a trigger that shares the index's name does not stand in for the index.
+    #[test]
+    fn trigger_named_like_a_missing_index_does_not_hide_it() {
+        let db = Connection::open_in_memory().unwrap();
+        ledger_repair_notes(&db);
+        db.execute_batch(
+            "DROP INDEX ledger_tasks_sched; \
+             CREATE TRIGGER ledger_tasks_sched BEFORE DELETE ON ledger_events BEGIN SELECT 1; END",
+        )
+        .unwrap();
+        let notes = ledger_repair_notes(&db);
+        assert!(
+            notes.contains(&"ledger index ledger_tasks_sched was missing, recreated".to_string()),
+            "{notes:?}"
+        );
+    }
+
+    /// chela#1416: the existing trigger repair notes keep firing.
+    #[test]
+    fn missing_and_stale_ledger_triggers_emit_their_notes() {
+        let db = Connection::open_in_memory().unwrap();
+        ledger_repair_notes(&db);
+        let (missing, _) = LEDGER_TRIGGERS[0];
+        let (stale, stale_sql) = LEDGER_TRIGGERS[1];
+        let near = stale_sql.replacen("ledger:", "ledgr:", 1);
+        db.execute_batch(&format!(
+            "DROP TRIGGER {missing}; DROP TRIGGER {stale}; {near}"
+        ))
+        .unwrap();
+        let notes = ledger_repair_notes(&db);
+        assert!(
+            notes.contains(&format!("ledger trigger {missing} was missing, recreated")),
+            "{notes:?}"
+        );
+        assert!(
+            notes.contains(&format!(
+                "ledger trigger {stale} had a stale body, replaced"
+            )),
+            "{notes:?}"
+        );
     }
 
     /// R11: the first save on a connection, while another connection holds the write lock

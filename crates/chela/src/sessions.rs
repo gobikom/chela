@@ -265,7 +265,7 @@ fn run_search(
         if writeln!(out, "{line}").is_err() {
             return ExitCode::Internal;
         }
-        if writeln!(out, "resume: chela --continue {id} --result result.json").is_err() {
+        if writeln!(out, "{}", resume_hint(&id)).is_err() {
             return ExitCode::Internal;
         }
     }
@@ -273,6 +273,11 @@ fn run_search(
         return ExitCode::Internal;
     }
     ExitCode::Clean
+}
+
+/// The resume line printed under each hit: a bare per-session file, never `result.json`.
+pub(crate) fn resume_hint(id: &str) -> String {
+    format!("resume: chela --continue {id} --result chela-continue-{id}.json")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -524,10 +529,10 @@ mod tests {
     ) -> String {
         match cwd {
             Some(cwd) => format!(
-                "{session_id}  msg {message_id}  turn 1  {at}  {cwd}  {snippet}\nresume: chela --continue {session_id} --result result.json\n"
+                "{session_id}  msg {message_id}  turn 1  {at}  {cwd}  {snippet}\nresume: chela --continue {session_id} --result chela-continue-{session_id}.json\n"
             ),
             None => format!(
-                "{session_id}  msg {message_id}  turn 1  {at}  {snippet}\nresume: chela --continue {session_id} --result result.json\n"
+                "{session_id}  msg {message_id}  turn 1  {at}  {snippet}\nresume: chela --continue {session_id} --result chela-continue-{session_id}.json\n"
             ),
         }
     }
@@ -570,6 +575,23 @@ mod tests {
         assert_eq!(
             shown,
             "--- msg 1 (turn 1) ---\nalpha one\n--- msg 2 (turn 1) ---\nalpha two\n"
+        );
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#1412: the resume hint names a per-session file, never `result.json`.
+    #[test]
+    fn t1b_resume_hint_never_names_result_json() {
+        let seeded = seed("t1b", &[("/cwd-a", &["alpha one"])]);
+        let (cwd_a, id_a, _) = &seeded.sessions[0];
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["search", "alpha"], &empty_redactor());
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert!(!out.contains(" result.json"), "{out}");
+        assert!(
+            out.contains(&format!(
+                "resume: chela --continue {id_a} --result chela-continue-{id_a}.json"
+            )),
+            "{out}"
         );
         let _ = fs::remove_dir_all(&seeded.home);
     }
