@@ -377,13 +377,33 @@ fn flush_force_exit_notes() {
     }
 }
 
-fn plain_force_exit(code: libc::c_int) {
+/// Everything the plain forced exit does before `_exit`; each step is bounded, so the whole
+/// sequence is too (chela#1438, chela#1444 I1). Separate so a test can run it for real.
+fn plain_force_exit_sequence() {
+    plain_force_exit_sequence_with(&chela_providers::process_group::kill_all);
+}
+
+/// The sequence with the group sweep injectable: a test must not mark the process-wide
+/// registry as shutting down.
+fn plain_force_exit_sequence_with(sweep: &dyn Fn()) {
     // S2: drain queued notes while the tty is still valid. The signal loop flushes too;
     // this is the direct (terminal Ctrl-C) path's only flush, and a second drain is a no-op.
     flush_force_exit_notes();
-    chela_providers::process_group::kill_all();
+    sweep();
     // chela#876 PR-A: put the tty back before `_exit` — destructors never run.
     crate::plain_input::restore_tty_best_effort();
+}
+
+/// chela#1444 I1: a forced-exit diagnostic, written with a bounded wait.
+fn force_exit_line(line: &str) {
+    chela_policy::bounded_stderr::bounded_stderr_line(
+        line,
+        chela_policy::bounded_stderr::FORCE_EXIT_STDERR_WAIT,
+    );
+}
+
+fn plain_force_exit(code: libc::c_int) {
+    plain_force_exit_sequence();
     // SAFETY: immediate process exit; no Rust state relied on after it.
     unsafe { libc::_exit(code) }
 }
@@ -399,7 +419,7 @@ fn sigint_is_second(
     let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
     let now = Instant::now();
     if last.is_some_and(|prev| now.duration_since(prev) < DOUBLE_SIGNAL_WINDOW) {
-        elog!("chela: second SIGINT; exiting");
+        force_exit_line("chela: second SIGINT; exiting");
         return true;
     }
     *last = Some(now);
@@ -446,7 +466,7 @@ fn plain_signal_loop_with(
                 }
             }
             Ok(signal) => {
-                elog!("chela: received signal {signal}; exiting");
+                force_exit_line(&format!("chela: received signal {signal}; exiting"));
                 flush();
                 force_exit(128 + signal);
                 return; // unreachable in production: force_exit always _exits
@@ -564,6 +584,39 @@ mod tests {
             token.cancel();
         }
         token
+    }
+
+    /// chela#1444 I1: the real forced-exit sequence (log line, flush, sweep, tty restore)
+    /// returns within its bounds while "stderr" is stalled for seconds.
+    #[test]
+    fn the_whole_forced_exit_sequence_is_bounded_on_a_stalled_stderr() {
+        let _lock = crate::plain_input::tty_test_lock();
+        chela_policy::bounded_stderr::set_stderr_for_tests(Some(std::rc::Rc::new(|| {
+            Box::new(crate::plain_input::StalledWriter(Duration::from_secs(3)))
+        })));
+        crate::plain_input::test_claim_tty(true);
+        let token = token_with(false);
+        let turn_running = AtomicBool::new(false);
+        let mut signals = vec![Ok(libc::SIGTERM)].into_iter();
+        let started = Instant::now();
+        plain_signal_loop_with(
+            &Default::default(),
+            &token,
+            &turn_running,
+            || signals.next().unwrap(),
+            &|| {},
+            |_| plain_force_exit_sequence_with(&|| {}),
+            &|_| {},
+        );
+        let elapsed = started.elapsed();
+        chela_policy::bounded_stderr::set_stderr_for_tests(None);
+        let restored = crate::plain_input::test_tty_restored();
+        crate::plain_input::test_claim_tty(false);
+        assert!(restored, "the restore step ran");
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "forced exit took {elapsed:?} on a stalled stderr"
+        );
     }
 
     #[test]

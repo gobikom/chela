@@ -1728,6 +1728,7 @@ fn compact_typed_mid_turn_runs_after_turn_end() {
         (Duration::ZERO, text_sse("done")),
     ]);
     let mut session = PlainSession::start("c844b", &url, false);
+    session.await_process_start(&received);
     for seed in ["seed 1", "seed 2"] {
         session.send_line(seed);
         assert!(
@@ -1871,6 +1872,7 @@ fn compact_on_a_short_session_is_a_reported_noop_with_no_event() {
         (Duration::ZERO, text_sse("done")),
     ]);
     let mut session = PlainSession::start("c844noop", &url, false);
+    session.await_process_start(&received);
     // One turn: 2 messages, shorter than the preserved window (4).
     session.send_line("hello");
     assert!(session

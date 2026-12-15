@@ -1646,8 +1646,10 @@ impl SubagentContext {
             }
             ToolError::new(format!("cannot start {}: {e}", self.chela_bin.display()))
         })?;
-        chela_policy::process_registry::seam("subagent-spawned");
         let pid = child.id();
+        // chela#1440: from the spawn on, a panic in this frame must not orphan the child.
+        let mut panic_guard = PanicKillGuard::new(pid);
+        chela_policy::process_registry::seam("subagent-spawned");
         // Tracked from the spawn on, not from the wait (chela#1008): a one-shot exit's
         // sweep must not miss a child that is already running.
         // chela#1010: refused once shutdown has begun — the registration killed the
@@ -1655,6 +1657,7 @@ impl SubagentContext {
         // `shutdown_refusal()`, so the message equals `shutdown_error()`'s (chela#1212).
         let group = TrackedGroup::new(pid).map_err(|refused| {
             let note = kill_and_reap(&mut child);
+            panic_guard.mark_reaped();
             end("error", None, None);
             ToolError::new(with_note(
                 format!("cannot start {}: {refused}", self.chela_bin.display()),
@@ -1672,7 +1675,16 @@ impl SubagentContext {
                 ));
             },
         );
-        let outcome = self.wait(call_id, &mut child, cap, group, &child_agent_id, spawned_at);
+        let outcome = self.wait(
+            call_id,
+            &mut child,
+            cap,
+            group,
+            &child_agent_id,
+            spawned_at,
+            &panic_guard,
+        );
+        panic_guard.disarm();
         // After the wait: the child creates its log during startup, so a lookup right
         // after spawn would usually find nothing.
         let child_log = find_child_log(&self.logs(), &child_agent_id, pid, spawned_at);
@@ -1913,6 +1925,8 @@ impl SubagentContext {
         })
     }
 
+    // The guard is the eighth argument: it must reach the reap sites (chela#1444 I2).
+    #[allow(clippy::too_many_arguments)]
     fn wait(
         &self,
         call_id: &str,
@@ -1921,6 +1935,7 @@ impl SubagentContext {
         group: TrackedGroup,
         child_agent_id: &str,
         spawned_at: SystemTime,
+        guard: &PanicKillGuard,
     ) -> Wait {
         let pid = child.id();
         let pgid = pid as i32;
@@ -1930,6 +1945,9 @@ impl SubagentContext {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    // chela#1444 I2: reaped — from here the pid is not ours to signal.
+                    guard.mark_reaped();
+                    chela_policy::process_registry::seam("subagent-reaped");
                     // R1: one last scan, so the finish line counts calls logged since the last.
                     if let Some((tools, last)) = progress.advance(&logs, pid) {
                         self.background.child_tools(call_id, tools, last);
@@ -1961,6 +1979,9 @@ impl SubagentContext {
             let stalled = last_progress.elapsed() >= self.stall;
             if cancelled || capped.is_some() || stalled {
                 let note = terminate(child, pgid);
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    guard.mark_reaped();
+                }
                 drop(group);
                 return match capped {
                     _ if halted => Wait::Halted(note),
@@ -2180,6 +2201,89 @@ fn with_note(message: String, note: Option<String>) -> String {
     match note {
         Some(note) => format!("{message} ({note})"),
         None => message,
+    }
+}
+
+/// chela#1440 (I3): kills the spawned child's process group and reaps the leader (bounded)
+/// when dropped during a panic, so an unwind between the spawn and the wait cannot orphan it.
+/// chela#1444 I2: it never acts on a reaped identity. `reaped` is set at the exact point the
+/// leader is reaped (every `wait`/`try_wait` success), before anything that could panic, and
+/// the guard is also disarmed on the normal path. Inert on every other path.
+struct PanicKillGuard {
+    pid: u32,
+    armed: bool,
+    reaped: std::sync::atomic::AtomicBool,
+}
+
+impl PanicKillGuard {
+    fn new(pid: u32) -> Self {
+        Self {
+            pid,
+            armed: true,
+            reaped: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// The leader has been reaped: its pid may be reused, so the guard must never signal it.
+    fn mark_reaped(&self) {
+        self.reaped.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for PanicKillGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.armed
+            && !self.reaped.load(std::sync::atomic::Ordering::SeqCst)
+            && std::thread::panicking()
+        {
+            let Ok(pid) = i32::try_from(self.pid) else {
+                return;
+            };
+            if let Some(error) = signal_group(pid, libc::SIGKILL) {
+                self.log_bounded(&format!("[agents] panic cleanup: {error}"));
+            }
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let mut status = 0;
+                // SAFETY: waitpid(WNOHANG) on a child of this process.
+                let reaped = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                if reaped > 0 {
+                    break;
+                }
+                if reaped < 0 {
+                    match std::io::Error::last_os_error().raw_os_error() {
+                        Some(libc::EINTR) => {}      // retry, same deadline
+                        Some(libc::ECHILD) => break, // already reaped
+                        _ => {
+                            self.log_bounded(&format!(
+                                "[agents] panic cleanup: waitpid failed: {}",
+                                std::io::Error::last_os_error()
+                            ));
+                            break;
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+impl PanicKillGuard {
+    /// A diagnostic from a Drop during a panic: bounded, never panics.
+    fn log_bounded(&self, line: &str) {
+        chela_policy::bounded_stderr::bounded_stderr_line(
+            line,
+            chela_policy::bounded_stderr::FORCE_EXIT_STDERR_WAIT,
+        );
     }
 }
 
@@ -4495,6 +4599,124 @@ mod tests {
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    /// chela#1438 M2 (I2): `monitor_start` shares the bash sandbox-dir diagnostic and must
+    /// reach the display note sink too; with no display it is the unchanged raw log line.
+    #[test]
+    fn w3d_monitor_start_sandbox_directory_failure_uses_tool_path_note() {
+        let f = Fixture::new("w3d-monitor-note", "exit 0");
+        let root = f.dir.canonicalize().unwrap();
+        let blocked = root.join(".sandbox-home");
+        std::fs::write(&blocked, b"file in place of a directory").unwrap();
+        let error = std::fs::create_dir_all(&blocked).unwrap_err();
+        let expected = format!("chela: could not create {}: {error} — HOME/TMPDIR for the tool child may point at a missing directory", blocked.display());
+        let _guard = crate::test_env_lock();
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&root).unwrap();
+        let outcome = std::panic::catch_unwind(|| {
+            w3d_assert_tool_path_note(
+                &f,
+                "monitor_start",
+                json!({"command":"true","description":"note routing","timeoutSecs":5}),
+                &expected,
+            );
+        });
+        std::env::set_current_dir(previous).unwrap();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn wait_for_file(path: &std::path::Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn read_pid(f: &Fixture, name: &str) -> String {
+        std::fs::read_to_string(f.dir.join(name)).unwrap_or_default()
+    }
+
+    fn gone_within(pid: &str, secs: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        !alive(pid)
+    }
+
+    fn kill_pid(pid: &str) {
+        if let Ok(pid) = pid.trim().parse::<i32>() {
+            // SAFETY: test cleanup of the fixture's own sleeper.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+
+    /// Runs one dispatch with a panic injected at `seam_point` (this test's thread only,
+    /// after `ready` exists); returns the dispatch result.
+    fn dispatch_with_seam_panic(
+        f: &Fixture,
+        seam_point: &'static str,
+        ready: &'static str,
+    ) -> Result<String, ToolError> {
+        // The seam hook is process-global: two tests installing and clearing it would race.
+        static SEAM_LOCK: Mutex<()> = Mutex::new(());
+        let _seam = SEAM_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let ctx = Arc::new(f.ctx());
+        let test_thread = std::thread::current().id();
+        let ready = f.dir.join(ready);
+        chela_policy::process_registry::set_seam_for_tests(Some(Box::new(move |point| {
+            if point == seam_point && std::thread::current().id() == test_thread {
+                wait_for_file(&ready);
+                panic!("fixture panic at {seam_point}");
+            }
+        })));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.dispatch("w3d-seam-panic", CALL)
+        }));
+        chela_policy::process_registry::set_seam_for_tests(None);
+        outcome.expect("foreground dispatch catches the panic")
+    }
+
+    /// chela#1440 (I3) + chela#1444 M6: a panic after the spawn leaves the leader reaped AND
+    /// its same-group descendant dead; the dispatch reports the panic as an error.
+    #[test]
+    fn a_panic_after_the_spawn_kills_the_group_and_reaps_the_leader() {
+        let f = Fixture::new(
+            "panic-orphan",
+            "sleep 30 &\necho $! > \"$(dirname \"$0\")/desc\"\necho $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30",
+        );
+        let result = dispatch_with_seam_panic(&f, "subagent-spawned", "pid");
+        let (leader, desc) = (read_pid(&f, "pid"), read_pid(&f, "desc"));
+        let leader_gone = gone_within(&leader, 2);
+        let desc_gone = gone_within(&desc, 2);
+        kill_pid(&leader);
+        kill_pid(&desc);
+        assert!(result.is_err(), "the panic surfaces as a tool error");
+        assert!(
+            leader_gone,
+            "leader {} was left alive or unreaped",
+            leader.trim()
+        );
+        assert!(desc_gone, "same-group descendant {} survived", desc.trim());
+    }
+
+    /// chela#1444 I2: a panic after the leader was reaped must not signal its (reusable)
+    /// pid or group: the same-group descendant it left behind stays alive.
+    #[test]
+    fn a_panic_after_the_reap_sends_no_signal() {
+        let f = Fixture::new(
+            "panic-after-reap",
+            "sleep 30 &\necho $! > \"$(dirname \"$0\")/desc\"\nexit 0",
+        );
+        let result = dispatch_with_seam_panic(&f, "subagent-reaped", "desc");
+        let desc = read_pid(&f, "desc");
+        let survived = alive(&desc);
+        kill_pid(&desc);
+        assert!(result.is_err(), "the panic surfaces as a tool error");
+        assert!(survived, "the guard signalled a reaped child's group");
     }
 
     #[test]

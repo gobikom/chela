@@ -2459,6 +2459,7 @@ impl ToolExecutor for ChelaToolExecutor {
                     redactor,
                     self.sandbox_preset,
                     self.sandbox_tmux.clone(),
+                    self.subagents.as_ref().map(|c| c.background.as_ref()),
                 )
                 .map_err(ToolError::new)?;
             let max_chars = self.budgets.for_tool(tool_name);
@@ -7529,6 +7530,9 @@ mod tests {
     fn ac17_cache_disabled_for_run_after_first_start() {
         use chela_context::{cache_policy_for, CachePolicy};
         assert_eq!(cache_policy_for("monitor_start"), CachePolicy::Mutates);
+        // chela#1444 M3: monitor_start reads the process cwd, which other tests change
+        // under this lock.
+        let _env = crate::test_env_lock();
         let mut executor = ChelaToolExecutor::new();
         // Prime the cache with a read, then start a monitor, then re-read: the
         // second read must NOT be served from cache.

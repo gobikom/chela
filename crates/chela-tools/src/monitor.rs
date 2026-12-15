@@ -783,7 +783,7 @@ impl MonitorSupervisor {
         input: &MonitorStartInput,
         redactor: Option<SecretRedactor>,
     ) -> Result<String, String> {
-        self.start_with_preset(input, redactor, None, SandboxTmux::default())
+        self.start_with_preset(input, redactor, None, SandboxTmux::default(), None)
     }
 
     pub(crate) fn start_with_preset(
@@ -792,6 +792,7 @@ impl MonitorSupervisor {
         redactor: Option<SecretRedactor>,
         preset: Option<SandboxPreset>,
         tmux: SandboxTmux,
+        background: Option<&crate::subagent::Background>,
     ) -> Result<String, String> {
         self.start_with_preset_if(
             chela_policy::process_registry::process_tree_supervision_supported(),
@@ -799,6 +800,7 @@ impl MonitorSupervisor {
             redactor,
             preset,
             tmux,
+            background,
         )
     }
 
@@ -812,6 +814,7 @@ impl MonitorSupervisor {
         redactor: Option<SecretRedactor>,
         preset: Option<SandboxPreset>,
         tmux: SandboxTmux,
+        background: Option<&crate::subagent::Background>,
     ) -> Result<String, String> {
         if !supported {
             return Err(
@@ -873,7 +876,7 @@ impl MonitorSupervisor {
             None,
             &mut launch_notes,
             tmux_socket.as_deref(),
-            None,
+            background,
         );
         // A refused launcher runs `/bin/false`: say why in the tool result, never start it.
         if let Some(refusal) = crate::sandbox::launcher_refusal(&launch_notes) {
@@ -1886,6 +1889,7 @@ mod tests {
             None,
             None,
             SandboxTmux::default(),
+            None,
         );
         assert!(refused.is_err_and(|e| e.contains("unsupported")));
         assert_eq!(MONITOR_SPAWNS.with(std::cell::Cell::get), before);
@@ -1898,6 +1902,7 @@ mod tests {
                     None,
                     None,
                     SandboxTmux::default(),
+                    None,
                 )
                 .expect("positive control: the supported path starts");
             assert_eq!(MONITOR_SPAWNS.with(std::cell::Cell::get), before + 1);

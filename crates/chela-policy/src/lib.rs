@@ -15,6 +15,63 @@ pub use propose::{ApprovalPass, Attendance, ProposalSink, ProposePolicy, PROPOSE
 #[cfg(windows)]
 pub mod windows_job;
 
+/// chela#1444 fix round 1: every stderr write on the forced-exit path is bounded, so a
+/// stalled terminal cannot hold the process past its `_exit`.
+pub mod bounded_stderr {
+    use std::io::Write;
+    use std::time::Duration;
+
+    /// Longest a forced exit waits on one stderr write.
+    pub const FORCE_EXIT_STDERR_WAIT: Duration = Duration::from_millis(200);
+
+    #[cfg(any(test, feature = "test-support"))]
+    type WriterFactory = std::rc::Rc<dyn Fn() -> Box<dyn Write + Send>>;
+    #[cfg(any(test, feature = "test-support"))]
+    thread_local! {
+        static OVERRIDE: std::cell::RefCell<Option<WriterFactory>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Test support: makes this thread's [`stderr_writer`] return `factory`'s writer, so a
+    /// test can stall "stderr" without touching the process's real one.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_stderr_for_tests(factory: Option<WriterFactory>) {
+        OVERRIDE.with(|o| *o.borrow_mut() = factory);
+    }
+
+    /// The writer the forced-exit path writes diagnostics to: process stderr, except under a
+    /// test override. Resolved on the calling thread, before any helper thread is spawned.
+    #[must_use]
+    pub fn stderr_writer() -> Box<dyn Write + Send> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(factory) = OVERRIDE.with(|o| o.borrow().clone()) {
+            return factory();
+        }
+        Box::new(std::io::stderr())
+    }
+
+    /// Write `line` plus a newline to `writer` on a helper thread; wait at most `wait`.
+    /// False when the write stalled, failed or the thread did not spawn (it is abandoned).
+    pub fn bounded_line_to<W: Write + Send + 'static>(
+        mut writer: W,
+        line: &str,
+        wait: Duration,
+    ) -> bool {
+        let line = line.to_owned();
+        let (done, finished) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let ok = writeln!(writer, "{line}").is_ok() && writer.flush().is_ok();
+            let _ = done.send(ok);
+        });
+        spawned.is_ok() && finished.recv_timeout(wait).unwrap_or(false)
+    }
+
+    /// [`bounded_line_to`] on [`stderr_writer`]; never panics.
+    pub fn bounded_stderr_line(line: &str, wait: Duration) -> bool {
+        bounded_line_to(stderr_writer(), line, wait)
+    }
+}
+
 // Inline rather than its own file so no vendor MANIFEST row is needed (chela#1126).
 pub mod process_registry {
     //! chela#651 P1a-int: the registry of live process groups, so a second terminal signal
@@ -24,7 +81,7 @@ pub mod process_registry {
     //! and `chela-rpc` spawn children too and cannot depend on `chela-providers`.
     //! `chela_providers::process_group` re-exports it and adds the interrupt teardown.
 
-    use std::io::{self, Write as _};
+    use std::io;
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -332,9 +389,11 @@ pub mod process_registry {
     /// registration is refused (chela#1010). Failures are written after the registry lock
     /// is released, and a failed write never panics.
     pub fn kill_all() {
-        let mut stderr = io::stderr();
         for failure in kill_all_failures() {
-            let _ = writeln!(stderr, "[chela] exit sweep, {failure}");
+            crate::bounded_stderr::bounded_stderr_line(
+                &format!("[chela] exit sweep, {failure}"),
+                crate::bounded_stderr::FORCE_EXIT_STDERR_WAIT,
+            );
         }
     }
 
@@ -4840,5 +4899,52 @@ mod tests {
             normalised_action("edit_file", &json!({"path": "x"})),
             normalised_action("write_file", &json!({"path": "x"}))
         );
+    }
+}
+
+#[cfg(test)]
+mod bounded_stderr_tests {
+    use super::bounded_stderr::*;
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    struct Stalled;
+    impl Write for Stalled {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// chela#1444 I1: a stalled stderr costs the caller at most the bound; a healthy one
+    /// receives the whole line.
+    #[test]
+    fn a_stalled_stderr_costs_at_most_the_bound() {
+        set_stderr_for_tests(Some(std::rc::Rc::new(|| Box::new(Stalled))));
+        let started = Instant::now();
+        let done = bounded_stderr_line("x", Duration::from_millis(100));
+        set_stderr_for_tests(None);
+        assert!(!done);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(bounded_line_to(
+            Shared(sink.clone()),
+            "line",
+            Duration::from_secs(1)
+        ));
+        assert_eq!(&*sink.lock().unwrap(), b"line\n");
     }
 }
