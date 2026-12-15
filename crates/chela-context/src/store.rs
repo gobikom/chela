@@ -2157,6 +2157,9 @@ fn install_ledger_locked(db: &Connection, triggers: &[(&str, &str)]) -> Result<V
             notes.push(format!("ledger {kind} {name} was missing, recreated"));
         }
     }
+    // Pre-flight: a wrong-type object would make the DDL below fail with a generic error (or,
+    // for `CREATE TABLE IF NOT EXISTS`, silently do nothing), so name the conflict first.
+    check_ledger_objects(db, false)?;
     db.execute_batch(LEDGER_TABLES)
         .map_err(|e| ledger_err("create tables", &e))?;
     for i in stale {
@@ -2175,15 +2178,16 @@ fn install_ledger_locked(db: &Connection, triggers: &[(&str, &str)]) -> Result<V
             .map_err(failed)?;
         db.execute_batch(sql).map_err(failed)?;
     }
-    verify_ledger_objects(db)?;
+    check_ledger_objects(db, true)?;
     Ok(notes)
 }
 
 /// Invariant I1-install-honest (#64): before COMMIT, every ledger table and index exists with its
 /// own type. `CREATE … IF NOT EXISTS` is a silent no-op when another object (a view, say) holds the
-/// name, so without this check the install would commit, report a repair it did not make, and
-/// re-detect the drift on every open. The conflicting object is left in place.
-fn verify_ledger_objects(db: &Connection) -> Result<()> {
+/// name, and `CREATE INDEX` fails with a generic error, so the install checks each name before the
+/// DDL (`must_exist = false`: absent is fine, a wrong type is a named conflict) and again after it
+/// (`must_exist = true`, the post-condition). The conflicting object is left in place.
+fn check_ledger_objects(db: &Connection, must_exist: bool) -> Result<()> {
     for (name, kind) in LEDGER_OBJECTS {
         let found: Option<String> = db
             .query_row(
@@ -2200,7 +2204,10 @@ fn verify_ledger_objects(db: &Connection) -> Result<()> {
                     "ledger {kind} {name} is blocked by a {t} of that name"
                 )))
             }
-            None => return Err(ledger_conflict(&format!("ledger {kind} {name} is missing"))),
+            None if must_exist => {
+                return Err(ledger_conflict(&format!("ledger {kind} {name} is missing")))
+            }
+            None => {}
         }
     }
     Ok(())
@@ -2449,22 +2456,87 @@ mod tests {
         assert_eq!(tasks, 1);
     }
 
-    /// #64: a view holding a ledger index's name is a named error too.
+    /// #64: every ledger table and index name held by an object of another type is a named
+    /// conflict (object, expected kind, found type), raised before the DDL; the install rolls
+    /// back and the blocking object is kept.
     #[test]
-    fn ledger_index_name_conflict_is_named_error() {
+    fn ledger_wrong_type_objects_are_named_conflicts() {
+        let cases = [
+            (
+                "DROP TABLE ledger_tasks",
+                "CREATE VIEW ledger_tasks AS SELECT 1",
+                "table",
+                "ledger_tasks",
+                "view",
+            ),
+            (
+                "DROP TABLE ledger_events",
+                "CREATE VIEW ledger_events AS SELECT 1",
+                "table",
+                "ledger_events",
+                "view",
+            ),
+            (
+                "DROP INDEX ledger_tasks_sched",
+                "CREATE VIEW ledger_tasks_sched AS SELECT 1",
+                "index",
+                "ledger_tasks_sched",
+                "view",
+            ),
+            (
+                "DROP INDEX ledger_tasks_batch",
+                "CREATE VIEW ledger_tasks_batch AS SELECT 1",
+                "index",
+                "ledger_tasks_batch",
+                "view",
+            ),
+            (
+                "DROP INDEX ledger_tasks_batch",
+                "CREATE TABLE ledger_tasks_batch (x)",
+                "index",
+                "ledger_tasks_batch",
+                "table",
+            ),
+        ];
+        for (drop, block, kind, name, found) in cases {
+            let db = Connection::open_in_memory().unwrap();
+            ledger_repair_notes(&db);
+            db.execute_batch(&format!("{drop}; {block};")).unwrap();
+            let e = install_ledger(&db, &LEDGER_TRIGGERS)
+                .unwrap_err()
+                .to_string();
+            let want = format!("ledger {kind} {name} is blocked by a {found} of that name");
+            assert!(e.contains(&want), "{name}: {e}");
+            assert!(
+                !e.contains("unguarded") && !e.contains("recreated"),
+                "{name}: {e}"
+            );
+            assert!(db.is_autocommit(), "{name}: transaction left open");
+            let kept: String = db
+                .query_row(
+                    "SELECT type FROM sqlite_master WHERE name=?1 AND type<>'trigger'",
+                    [name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(kept, found, "{name}: blocking object not preserved");
+        }
+    }
+
+    /// #64 post-condition: after the DDL every ledger table and index must exist; a missing one
+    /// is a named error rather than a silent commit.
+    #[test]
+    fn ledger_post_condition_requires_every_object() {
         let db = Connection::open_in_memory().unwrap();
         ledger_repair_notes(&db);
-        db.execute_batch(
-            "DROP INDEX ledger_tasks_batch; CREATE VIEW ledger_tasks_batch AS SELECT 1;",
-        )
-        .unwrap();
-        db.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let e = install_ledger_locked(&db, &LEDGER_TRIGGERS)
-            .unwrap_err()
-            .to_string();
-        db.execute_batch("ROLLBACK").unwrap();
-        assert!(e.contains("ledger_tasks_batch"), "{e}");
-        assert!(!e.contains("recreated"), "{e}");
+        check_ledger_objects(&db, true).unwrap();
+        db.execute_batch("DROP INDEX ledger_tasks_batch").unwrap();
+        check_ledger_objects(&db, false).unwrap();
+        let e = check_ledger_objects(&db, true).unwrap_err().to_string();
+        assert!(
+            e.contains("ledger index ledger_tasks_batch is missing"),
+            "{e}"
+        );
     }
 
     /// chela#1416: the existing trigger repair notes keep firing.

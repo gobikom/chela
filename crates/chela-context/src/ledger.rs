@@ -499,7 +499,7 @@ pub fn events(db: &Connection, task_id: i64) -> Result<Vec<EventRow>, LedgerErro
 pub fn tables_present(db: &Connection) -> Result<bool, LedgerError> {
     let n: i64 = db.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
-         AND name IN ('ledger_tasks','ledger_events')",
+         AND name COLLATE NOCASE IN ('ledger_tasks','ledger_events')",
         [],
         |r| r.get(0),
     )?;
@@ -1428,6 +1428,95 @@ mod tests {
         assert!(!tables_present(&db).unwrap());
         ensure_schema(&db).unwrap();
         assert!(tables_present(&db).unwrap());
+        // SQLite names are case-insensitive: an upper-case pair counts, one table alone does not.
+        let upper = Connection::open_in_memory().unwrap();
+        upper
+            .execute_batch("CREATE TABLE LEDGER_TASKS (x)")
+            .unwrap();
+        assert!(!tables_present(&upper).unwrap());
+        upper
+            .execute_batch("CREATE TABLE Ledger_Events (x)")
+            .unwrap();
+        assert!(tables_present(&upper).unwrap());
+    }
+
+    /// A clock that records whether the ledger's write lock was held when it was sampled, by
+    /// trying to take it from a second connection.
+    struct LockProbeClock {
+        path: PathBuf,
+        held: std::cell::Cell<Option<bool>>,
+    }
+
+    impl LedgerClock for LockProbeClock {
+        fn now_ms(&self) -> i64 {
+            let probe = Connection::open(&self.path).unwrap();
+            probe.busy_timeout(std::time::Duration::ZERO).unwrap();
+            let held = probe.execute_batch("BEGIN IMMEDIATE").is_err();
+            if !held {
+                probe.execute_batch("ROLLBACK").unwrap();
+            }
+            self.held.set(Some(held));
+            5_000
+        }
+    }
+
+    #[test]
+    fn submit_samples_clock_under_the_write_lock() {
+        let path = temp_db("in-lock-clock");
+        let mut db = Connection::open(&path).unwrap();
+        ensure_schema(&db).unwrap();
+        let clock = LockProbeClock {
+            path,
+            held: std::cell::Cell::new(None),
+        };
+        let id = Ledger::new(&mut db, &clock)
+            .submit(&task(None, "{}"), "test")
+            .unwrap()
+            .id;
+        assert_eq!(clock.held.get(), Some(true));
+        assert_eq!(get(&db, id).unwrap().unwrap().created_ms, 5_000);
+    }
+
+    #[test]
+    fn errors_never_carry_spec_content() {
+        const MARK: &str = "SPEC-MARKER-91c4";
+        let mut db = open("in-mark");
+        let spec = |v: &str| format!(r#"{{"m":"{MARK}-{v}"}}"#);
+        submit(&mut db, &task(Some("k"), &spec("a"))).unwrap();
+        let mut errs = vec![
+            submit(&mut db, &task(Some("k"), &spec("b"))).unwrap_err(),
+            batch(
+                &mut db,
+                &[task(None, &spec("c")), task(Some("k"), &spec("d"))],
+            )
+            .unwrap_err(),
+            submit(&mut db, &task(None, &format!(r#"["{MARK}"]"#))).unwrap_err(),
+            submit(&mut db, &task(None, &MARK.repeat(MAX_SPEC_BYTES))).unwrap_err(),
+        ];
+        let dup = task(Some("d"), &spec("e"));
+        errs.push(batch(&mut db, &[dup.clone(), dup]).unwrap_err());
+        assert!(matches!(errs[1], LedgerError::Batch { index: 1, .. }));
+        for e in &errs {
+            for text in [e.to_string(), format!("{e:?}")] {
+                assert!(!text.contains(MARK), "{text}");
+            }
+        }
+        assert_eq!(counts(&db), (1, 1));
+    }
+
+    #[test]
+    fn submit_rejects_empty_actor() {
+        let mut db = open("in-actor");
+        let clock = FakeClock::new(1);
+        let mut ledger = Ledger::new(&mut db, &clock);
+        let t = task(None, "{}");
+        assert!(matches!(
+            ledger.submit(&t, ""),
+            Err(LedgerError::InvalidSpec(_))
+        ));
+        let r = ledger.submit_batch(&[t], "");
+        assert!(matches!(r, Err(LedgerError::InvalidSpec(_))));
+        assert_eq!(counts(&db), (0, 0));
     }
 
     #[test]
