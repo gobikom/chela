@@ -1243,8 +1243,11 @@ mod tests {
     }
 
     /// S2 (chela#1360): the installed forced-exit flush drains the renderer's queued notes.
+    /// chela#61 item 10: serialised with the other tests of the process-wide renderer slot,
+    /// which a guard clears even if an assertion panics.
     #[test]
     fn force_exit_flush_notes_drains_the_renderer() {
+        let _lock = crate::plain_input::tty_test_lock();
         let renderer = Arc::new(Mutex::new(TextRenderer::new()));
         renderer
             .lock()
@@ -1253,7 +1256,7 @@ mod tests {
             .lock()
             .unwrap()
             .push("exit note".into());
-        set_force_exit_flush(Some(Arc::downgrade(&renderer)));
+        let _flush = ForceExitFlushReset::install(Some(Arc::downgrade(&renderer)));
         flush_force_exit_notes();
         assert!(
             renderer
@@ -1265,7 +1268,6 @@ mod tests {
                 .is_empty(),
             "the forced-exit flush drains queued notes"
         );
-        set_force_exit_flush(None);
     }
 
     /// S2 (chela#1360): the delivery watchdog holds only a `Weak`, so it cannot pin the
