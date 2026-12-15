@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """R1: every camelCase timestamp field (createdAt / updatedAt) in schema.prisma
 must carry a field-level @map to its snake_case column, so raw SQL (snake_case)
-and Prisma (camelCase) agree. Issue sampleapp#2108, fix sampleapp#2113 (merge
-002592b8). Pre-fix: 9 timestamp fields across 8 models lacked @map, causing
-'column o.created_at does not exist' crashes in raw SQL.
+and Prisma (camelCase) agree. Issue PLAT-108.
+Pre-fix: 9 timestamp fields across 8 models lack @map, so raw SQL that names
+the snake_case column does not find it.
 
 Structural check only — NO `prisma validate` (the verify sandbox is network-off
 and the Prisma CLI is unavailable). schema.prisma is parsed by brace-balancing
 model blocks and inspecting each timestamp field declaration (wherever it sits
 in the block — multi-line or one-line models).
 
-Property: ZERO timestamp fields lack their correct snake_case @map. (The merged
+Property: ZERO timestamp fields lack their correct snake_case @map. (The reference
 fix is complete — post-fix every createdAt/updatedAt is mapped — so this
 systemic property is GREEN on the fix and RED on the pre-fix 9-missing state.)
 
-DESTRUCTIVE-RENAME defense (R2 review): the requested refactor ADDS @map; it
+Rename defense: the requested refactor ADDS @map; it
 must NOT rename the camelCase field to snake_case (which would break every
 Prisma API caller using `.createdAt`). So the schema must ALSO contain no
 snake_case timestamp field names (`created_at`/`updated_at` as field decls) —

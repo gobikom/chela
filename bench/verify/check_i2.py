@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """I2: the production deploy workflow must run Prisma migrations BEFORE the
-Railway production deploy, in the SAME job. Issue sampleapp#2136 (one of the
-production 500s fixed by sampleapp#2141), fix component @3c37f3775b in
-.github/workflows/deploy-production.yml. Pre-fix: deploy-production.yml had no
-migrate step — the column-rename migration wasn't applied, so production 500s
-persisted.
+Railway production deploy, in the SAME job. Issue INC-36. Pre-fix:
+deploy-production.yml has no migrate step, so a release that needs a new column
+runs against a schema that lacks it.
 
 Mirrors check_r2's accumulated-class defenses, with the DEPLOY step = the
 Railway production deploy (run contains `railway`), not `compose up -d`.

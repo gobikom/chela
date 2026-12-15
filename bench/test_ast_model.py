@@ -164,7 +164,7 @@ def test_parse_helpers_text_named_children_ancestors():
 
 
 def test_parse_mask_gha_expressions_keeps_offsets_and_removes_errors():
-    raw = b'API_URL="${{ inputs.api_url }}"\necho "$API_URL"\n'
+    raw = b'API_BASE="${{ inputs.api_url }}"\necho "$API_BASE"\n'
     masked = parse.mask_gha_expressions(raw)
     assert len(masked) == len(raw) and b"${{" not in masked
     assert not parse.parse_bash(masked).has_error
@@ -181,7 +181,7 @@ def test_parse_walk_is_recursion_free_on_deep_nesting():
 FIXTURES = BENCH / "fixtures"
 
 
-@pytest.mark.parametrize("pattern", ["s3/**/public-rate-limiter.ts", "b4/**/rate-limiter.ts"])
+@pytest.mark.parametrize("pattern", ["b5/**/use-privacy-settings.ts"])
 def test_parse_real_ts_fixtures_have_no_error(pattern):
     files = sorted(FIXTURES.glob(pattern))
     assert files, pattern
@@ -189,9 +189,9 @@ def test_parse_real_ts_fixtures_have_no_error(pattern):
         assert not parse.parse_ts(f.read_bytes()).has_error, f
 
 
-def test_parse_real_f1_run_blocks_have_no_error():
+def test_parse_real_smoke_action_run_blocks_have_no_error():
     import yaml
-    doc = yaml.safe_load((FIXTURES / "f1/.github/actions/smoke-test-api/action.yml").read_text())
+    doc = yaml.safe_load((FIXTURES / "b6/.github/actions/smoke-test-web/action.yml").read_text())
     runs = [s["run"] for s in doc["runs"]["steps"] if s.get("run")]
     assert len(runs) == 2
     for r in runs:

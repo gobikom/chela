@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """R2: the UAT deploy workflow must run Prisma migrations BEFORE deploying/
-restarting containers, in the SAME job. Issue sampleapp#2106, fix sampleapp#2111
-(merge 07dca644).
+restarting containers, in the SAME job. Issue OPS-106.
 
 Structural check via yaml.safe_load. A valid MIGRATE step must appear before a
 DEPLOY step in the same job. The migrate command must be REACHABLE shell code:

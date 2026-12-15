@@ -1,0 +1,1 @@
+{"run_id": "dummy-e2e-chela-1786132032", "task_id": "dummy-e2e", "harness": "chela", "started": "2026-08-08T02:47:12+0700", "wall_secs": 388.6, "timed_out": false, "stall_events": 0, "stream_event_counts": {"error": 1, "turn_start": 1, "message": 1, "turn_end": 1}, "verify": "exit0", "passed": true}

@@ -380,7 +380,8 @@ SCRIPT_WRAPPER = (
 
 # Tasks graded by the tree-sitter verifiers in bench/verify_ast (B26, chela#1100). Listed here, not
 # imported: importing verify_ast is cheap but the wheels must not load in the driver process.
-AST_TASKS = ("s3", "b4", "f1")  # f1 joined in B41 (chela#1122): compare.py covers it
+# None at present: the s3, b4 and f1 checkers were retired with their tasks (README, "Retired tasks").
+AST_TASKS = ()
 AST_CLI = Path(__file__).resolve().parent / "verify_ast" / "cli.py"
 AST_SOURCES = ("verify_ast", "ast-wheels.sha256")  # the grader's identity, hashed into task_sha256
 
@@ -393,7 +394,7 @@ def load_task(path: Path) -> dict:
     if "verify_cmd" not in t and "verify_script" not in t and "verify_ast" not in t:
         _die(f"task {path}: needs verify_cmd, verify_script or verify_ast")
     if "verify_ast" in t and t["verify_ast"] not in AST_TASKS:
-        _die(f"task {path}: verify_ast {t['verify_ast']!r} is not one of {', '.join(AST_TASKS)}")
+        _die(f"task {path}: verify_ast {t['verify_ast']!r} is not one of {', '.join(AST_TASKS) or '(none)'}")
     for k, ok in (("id", lambda v: isinstance(v, (str, int)) and not isinstance(v, bool)),
                   ("prompt", lambda v: isinstance(v, str) and v.strip()),
                   ("fixture", lambda v: v is None or isinstance(v, str)),

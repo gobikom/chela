@@ -90,8 +90,8 @@ jobs:
       # A no-op on goko. Self-test: ci/test-ci-provision.sh (run by ci.yml).
       - name: provision runner
         run: bash scripts/ci-provision.sh --system
-      # check_f1 and the other regex oracles under bench/verify/ import the SYSTEM PyYAML (the AST
-      # verifiers use the vendored one). Same step as ci.yml's, with one change: both probes use
+      # The regex verifiers under bench/verify/ import the SYSTEM PyYAML (the AST framework uses the
+      # vendored one). Same step as ci.yml's, with one change: both probes use
       # `python3 -I`, so a PyYAML that exists only in a user site directory does not count, and what is
       # verified is what `-I` runs will see. A no-op when the runner ships PyYAML (it does: 6.0.1).
       - name: install gate dependencies
@@ -109,11 +109,3 @@ jobs:
           BENCH_REQUIRE_BWRAP: "1"
           BENCH_MAX_SKIPS: "0"
         run: python3 -m pytest bench -q -rs -p no:cacheprovider --durations=25
-      # compare.py exits 1 when a regex/AST disagreement is unexplained, an explained row is stale, an AST
-      # verifier rejects a valid fix without a known-conservative row, or the case set is empty; it exits 0
-      # otherwise. It is fail-closed on empty, unexplained or stale results; it sets NO floor on the number
-      # of cases (shrinking the case set while keeping every remaining row explained still passes). The step
-      # has no `|| true` and no pipe, so that exit code is the step's.
-      - name: regex vs AST compare
-        working-directory: bench
-        run: python3 -m verify_ast.compare

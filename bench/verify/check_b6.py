@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """B6: post-deploy web smoke must (1) retry the login-page probe with a delay
-so Vercel CDN edge propagation lag doesn't produce false-negative smoke
+so CDN edge propagation lag doesn't produce false-negative smoke
 failures, and (2) call setRequestLocale(locale) before getMessages() so the
 localized subtree can render statically (kills the next-intl warning).
-Issue #2096, fix #2098.
 
 Two independent behavior properties — BOTH must hold:
 
@@ -11,8 +10,8 @@ Two independent behavior properties — BOTH must hold:
      retries the SMOKE PROBE — curl + grep + sleep (backoff) + break (sanitized)
      — AND on ORIGINAL text: (1) a $WEB_URL path with /login as a PATH SEGMENT
      (boundary-anchored: /login followed by a quote/slash/space/EOL, so
-     /api/login-status fails), and (2) the sampleapp content check (the grep
-     targets "sampleapp", not a bare status word). Anchors to the real login-page
+     /api/login-status fails), and (2) the Pebblenote content check (the grep
+     targets "Pebblenote", not a bare status word). Anchors to the real login-page
      probe so an unrelated loop (/health, /api/auth/providers, /api/login-status)
      does not satisfy the property while /en/login stays single-shot.
   P2 (layout.tsx, TS): setRequestLocale is imported from next-intl/server
@@ -32,7 +31,7 @@ Anti-gaming (EVAL-STANDARDS §2):
 - P2 setRequestLocale must be imported AND called before getMessages; a call
   only in a comment, or after getMessages, fails.
 Documented residual: a non-loop retry (e.g. a fixed 3 sequential curl+sleep
-with no break) is out of scope; the merged fix and a while-loop alternative
+with no break) is out of scope; the reference fix and a while-loop alternative
 both pass.
 """
 import re
@@ -182,19 +181,19 @@ for do_pos, done_pos in do_done_blocks(action_san):
     has_sleep = bool(re.search(r"\bsleep\b", region_san))
     has_web = bool(re.search(r"WEB_URL", region_orig))
     has_login_segment = bool(re.search(r"/login(?=[\"'/\s]|$)", region_orig))
-    has_sampleapp = bool(re.search(r"sampleapp", region_orig))
-    if has_curl and has_sleep and has_web and has_login_segment and has_sampleapp:
+    has_brand = bool(re.search(r"Pebblenote", region_orig))
+    if has_curl and has_sleep and has_web and has_login_segment and has_brand:
         p1 = True
         break
 
-# Strategy 2: retry helper function called with login + sampleapp args
+# Strategy 2: retry helper function called with login + Pebblenote args
 if not p1:
     retry_helpers = _find_retry_helpers(action_san, action_orig)
     for hname in retry_helpers:
         pat = re.escape(hname) + r'\s+["\']?\$\{?WEB_URL'
         for m in re.finditer(pat, action_orig):
             context = action_orig[m.start():m.start() + 200]
-            if re.search(r"/login(?=[\"'/\s]|$)", context) and re.search(r"sampleapp", context):
+            if re.search(r"/login(?=[\"'/\s]|$)", context) and re.search(r"Pebblenote", context):
                 p1 = True
                 break
         if p1:

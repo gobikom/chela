@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """F4: the Docker build cache key must include a hash of schema.prisma so the
-Prisma-client layer rebuilds when the schema changes. Issue sample-app#2109,
-fix sample-app#2114 (merge 395c2e8a). Pre-fix: prisma generate ran from a
+Prisma-client layer rebuilds when the schema changes. Issue OPS-109.
+Pre-fix: prisma generate ran from a
 stale cached layer across schema changes.
 
 Two files, two precisely-scoped parts of the property:

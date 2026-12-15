@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """S1: the production-deploy gate-check must consider only SUCCESSFUL staging
 runs, not merely COMPLETED ones (completed includes failed/cancelled). Issue
-sampleapp#2093-context... sampleapp#2086, fix @38a9aca40 (PR #2089).
+OPS-86.
 
 Property (either form is valid — the issue says "only considers successful
 runs", not "must use the flag"):

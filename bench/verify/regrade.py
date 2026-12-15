@@ -9,9 +9,9 @@ Two modes:
             and v1 with the same checker version.
 
 Usage:
-  python3 bench/verify/regrade.py --tally bench/results/2026-07-30/
-  python3 bench/verify/regrade.py --tally bench/results/2026-07-30/campaign.jsonl
-  python3 bench/verify/regrade.py --regrade bench/results/2026-07-30/ --fixture-root bench/
+  python3 bench/verify/regrade.py --tally bench/results/<campaign>/
+  python3 bench/verify/regrade.py --tally bench/results/<campaign>/campaign.jsonl
+  python3 bench/verify/regrade.py --regrade bench/results/<campaign>/ --fixture-root bench/
 """
 import argparse
 import json

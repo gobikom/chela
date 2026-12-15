@@ -183,17 +183,16 @@ def test_new_keys_are_info_classified():
 
 # --- #1100 AST verifiers wired into run.py -------------------------------------------------------
 
-def test_s3_b4_and_f1_tasks_grade_by_the_ast_verifier():
+def test_no_task_is_graded_by_an_ast_checker():
+    """The s3, b4 and f1 AST checkers were retired with their tasks (README, "Retired tasks")."""
     import yaml
-    t = {n: yaml.safe_load((BENCH / p).read_text()) for n, p in
-         (("s3", "tasks/batch4/s3.yaml"), ("b4", "tasks/batch1/b4.yaml"), ("f1", "tasks/batch2/f1.yaml"))}
-    assert t["s3"]["verify_ast"] == "s3" and "verify_script" not in t["s3"]
-    assert t["b4"]["verify_ast"] == "b4" and "verify_script" not in t["b4"]
-    assert t["f1"]["verify_ast"] == "f1" and "verify_script" not in t["f1"]  # B41, chela#1122
-    assert set(run.AST_TASKS) == {"s3", "b4", "f1"}
+    assert run.AST_TASKS == ()
+    for p in (BENCH / "tasks").glob("*/*.yaml"):
+        assert "verify_ast" not in yaml.safe_load(p.read_text()), p
 
 
-def test_load_task_accepts_verify_ast_and_rejects_an_unknown_checker(tmp_path):
+def test_load_task_accepts_verify_ast_and_rejects_an_unknown_checker(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "AST_TASKS", ("s3",))
     p = tmp_path / "t.yaml"
     p.write_text("id: x\nprompt: p\nverify_ast: s3\n")
     assert run.load_task(p)["verify_ast"] == "s3"
@@ -224,36 +223,21 @@ def test_cli_exit_codes(tmp_path):
     def go(*args):
         return subprocess.run([sys.executable, "-I", str(cli), *args], cwd=tmp_path,
                               capture_output=True, text=True)
-    r = go("s3")  # an empty workdir has no target file: a reject, exit 1
-    assert r.returncode == 1 and "reject" in r.stdout
+    r = go("s3")  # no checker is registered: not a verdict
+    assert r.returncode == 2 and "no AST checker" in r.stderr and "VERDICT" not in r.stdout
     assert go("zz").returncode == 2  # unknown checker: not a verdict
     assert go().returncode == 2
 
 
 def _ast_run(tmp_path, monkeypatch, ctx, task_id, fix_dir):
-    """run_one for the dummy-like stub arm whose script copies `fix_dir` (a fixed tree) in."""
-    import test_verifiers as tv
+    """run_one for the dummy-like stub arm whose script copies `fix_dir` in."""
     monkeypatch.setattr(run, "NO_SANDBOX", True)
     monkeypatch.setitem(run.HARNESSES, "claude-code", lambda p, c: ["sh", "-c", f"cp -R {fix_dir}/. ."])
     monkeypatch.setenv("ANTHROPIC_API_KEY", "x" * 20)
     task = {"id": "t", "prompt": "p", "fixture": task_id, "verify_ast": task_id, "timeout_secs": 60}
     fx = tmp_path / "fx"
     (fx / task_id).mkdir(parents=True)
-    _, base = tv.base_dir(tmp_path / "unfixed", task_id)
-    return run.run_one(task, "claude-code", fx, {**ctx, "secrets": {}}), base
-
-
-@pytest.mark.parametrize("task_id", ["s3", "b4"])
-def test_run_one_grades_with_the_ast_verifier(tmp_path, monkeypatch, ctx, task_id):
-    import test_verifiers as tv
-    _, fixed = tv.base_dir(tmp_path / "fixed", task_id)  # the stored base fix
-    r, _ = _ast_run(tmp_path, monkeypatch, ctx, task_id, fixed)
-    assert r["verify"] == "exit0" and r["passed"] is True, r
-    # an empty tree (no fix at all) is rejected, not an error
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    r2, _ = _ast_run(tmp_path / "again", monkeypatch, ctx, task_id, empty)
-    assert r2["verify"] == "exit1" and r2["passed"] is False, r2
+    return run.run_one(task, "claude-code", fx, {**ctx, "secrets": {}}), None
 
 
 def test_ast_verifier_crash_is_inconclusive_not_a_fail(tmp_path, monkeypatch, ctx):
@@ -279,12 +263,6 @@ def test_noise_line_holding_a_type_object_is_a_parse_error(tmp_path, monkeypatch
     ev = json.dumps({"type": "turn.started"})
     r = _sol(tmp_path, monkeypatch, ctx, _echo(ev, 'WARN interleaved {"type": "item.comp', "plain"))
     assert r["stream_parse_errors"] == 1 and r["stream_noise_lines"] == 1
-
-
-def test_cli_prints_a_verdict_marker(tmp_path):
-    cli = BENCH / "verify_ast" / "cli.py"
-    r = subprocess.run([sys.executable, "-I", str(cli), "s3"], cwd=tmp_path, capture_output=True, text=True)
-    assert r.returncode == 1 and r.stdout.startswith("VERDICT: reject")
 
 
 def _stub_ast_cli(tmp_path, monkeypatch, body):

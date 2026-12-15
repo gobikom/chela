@@ -241,19 +241,6 @@ def test_missing_yaml_pin_fails_closed(staged):
         _deps.load(wheels, pins)
 
 
-def test_check_f1_without_a_loadable_yaml_is_a_loader_failure_not_a_system_fallback(tmp_path, monkeypatch):
-    from verify_ast import check_f1
-
-    def boom():
-        raise DepsError("no pinned wheel for pyyaml")
-    monkeypatch.setattr(check_f1._deps, "load_yaml", boom)
-    (tmp_path / ".github" / "actions" / "x").mkdir(parents=True)
-    (tmp_path / check_f1.ACTION).parent.mkdir(parents=True, exist_ok=True)
-    (tmp_path / check_f1.ACTION).write_text("name: x\nruns:\n  using: composite\n  steps: []\n")
-    v = check_f1.check(tmp_path)
-    assert v.ok is False and "pyyaml" in v.detail
-
-
 # --- #1096 wheel members that overwrite each other ------------------------------------------------------
 
 def _evil_bash(staged, bash_pin, members):
@@ -351,7 +338,7 @@ def test_digest_still_fails_on_a_missing_or_empty_package(tmp_path):
 
 def test_the_digest_of_the_real_package_covers_the_loader_and_the_wheel_pins():
     names = [p.name for p in (BENCH / "verify_ast").glob("*.py")]
-    assert "_deps.py" in names and "check_f1.py" in names
+    assert "_deps.py" in names and "cli.py" in names
 
 
 # --- #1099 report: auth write-back stats and codex usage -------------------------------------------------
@@ -417,25 +404,13 @@ def _cli_main(monkeypatch, tmp_path, task):
     return cli.main(["cli.py", task])
 
 
-def test_f1_loader_failure_is_no_verdict_not_a_reject(monkeypatch, tmp_path, capsys):
-    from verify_ast import check_f1
-
-    def boom():
-        raise DepsError("pyyaml hash mismatch")
-    monkeypatch.setattr(_deps, "load_yaml", boom)
-    (tmp_path / check_f1.ACTION).parent.mkdir(parents=True)
-    (tmp_path / check_f1.ACTION).write_text("name: x\nruns:\n  using: composite\n  steps: []\n")
-    rc = _cli_main(monkeypatch, tmp_path, "f1")
-    out = capsys.readouterr()
-    assert rc == 2 and "VERDICT" not in out.out and "pyyaml hash mismatch" in out.err
-
-
-@pytest.mark.parametrize("task", ["f1", "s3", "b4"])
-def test_any_loader_failure_verdict_becomes_exit_2(monkeypatch, tmp_path, capsys, task):
+def test_any_loader_failure_verdict_becomes_exit_2(monkeypatch, tmp_path, capsys):
     import verify_ast
-    from verify_ast import _ts
-    monkeypatch.setattr(verify_ast, "check", lambda t, w: _ts.loader_failure_verdict(t, DepsError("x")))
-    assert _cli_main(monkeypatch, tmp_path, task) == 2
+    from verify_ast.model import Reason, Verdict
+    monkeypatch.setattr(verify_ast, "TASKS", ("t",))
+    monkeypatch.setattr(verify_ast, "check", lambda t, w: Verdict(t, False, Reason.REJECT_UNPROVABLE,
+                                                                  detail=f"loader failure: DepsError: {DepsError('x')}"))
+    assert _cli_main(monkeypatch, tmp_path, "t") == 2
     assert "VERDICT" not in capsys.readouterr().out
 
 
@@ -449,8 +424,9 @@ def test_exit_2_without_a_marker_is_a_verify_error_row():
 def test_a_real_reject_is_still_a_reject(monkeypatch, tmp_path, capsys):
     import verify_ast
     from verify_ast.model import Reason, Verdict
+    monkeypatch.setattr(verify_ast, "TASKS", ("t",))
     monkeypatch.setattr(verify_ast, "check", lambda t, w: Verdict(t, False, Reason.REJECT_UNPROVABLE, detail="nope"))
-    assert _cli_main(monkeypatch, tmp_path, "f1") == 1
+    assert _cli_main(monkeypatch, tmp_path, "t") == 1
     assert capsys.readouterr().out.startswith("VERDICT: reject")
 
 

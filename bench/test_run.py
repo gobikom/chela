@@ -1858,42 +1858,46 @@ def test_console_and_record_are_redacted_on_the_exception_path(tmp_path, monkeyp
     assert "<redacted>" in cap.err and "<redacted>" in cap.out
 
 
-# QA r1 #3: every committed results file that loaded at base still loads; no rep, no pairing.
-RESULTS = sorted((Path(__file__).resolve().parent / "results").rglob("*.jsonl"))
+# QA r1 #3: every committed results sample still loads; no rep, no pairing. The samples are synthetic
+# (bench/result-samples/campaigns, see bench/result-samples/README.md): one per earlier campaign file,
+# with that file's record shapes and fairness pattern, so each legacy record format stays covered.
+# Records of retired tasks were renamed to live task ids or, where a file already used every live
+# id, dropped: that is why the weakened counts below are lower than the original campaigns'.
+RESULTS = sorted((Path(__file__).resolve().parent / "result-samples" / "campaigns").glob("*.jsonl"))
 
 
 # The strict outcome of each committed file, pinned (review of #1031 I2): the reason, not just
 # "it stopped". None: the file is fair and renders without --allow-mixed.
 W = "the fair-comparison invariant (chela#777) does not hold: "
 RESULTS_STRICT = {
-    "2026-07-25/claude-code.jsonl": W + "45 counted run(s) weakened",
-    "2026-07-25/codex.jsonl": W + "45 counted run(s) weakened",
-    "2026-07-25/thclaws.jsonl": W + "45 counted run(s) weakened",
-    "2026-07-30/chela-m5-campaign.jsonl": W + "45 counted run(s) weakened",
-    "2026-07-30/chela-spot-pass-r2.jsonl": W + "16 counted run(s) weakened",
-    "2026-07-30/chela-spot-pass-r3.jsonl": W + "6 counted run(s) weakened",
-    "2026-07-30/chela-spot-pass-r4.jsonl": W + "16 counted run(s) weakened",
-    "2026-07-30/chela-spot-pass-r5.jsonl": W + "16 counted run(s) weakened",
-    "2026-07-30/chela-spot-pass-r6.jsonl": W + "16 counted run(s) weakened",
-    "2026-07-30/chela-spot-pass-r7.jsonl": W + "16 counted run(s) weakened",
-    "2026-08-08/rep1.jsonl": W + "16 counted run(s) weakened",
-    "2026-08-08/rep2.jsonl": W + "16 counted run(s) weakened",
-    "2026-08-08/rep3.jsonl": W + "16 counted run(s) weakened",
-    "2026-08-08/smoke.jsonl": W + "1 counted run(s) weakened",
-    "2026-08-08/spot-check.jsonl": W + "16 counted run(s) weakened",
-    "2026-11-01/ac1-smoke-attempt1.jsonl": "no counted run for claude-code",
-    "2026-11-01/ac1-smoke-rerun.jsonl": W + "2 counted run(s) weakened",
-    "2026-11-01/ac1-smoke.jsonl": W + "7 counted run(s) weakened",
-    "2026-11-01/ac2-canary.jsonl": W + "1 counted run(s) weakened",
-    "2026-11-01/phase1-infra-rerun.jsonl": "duplicate record for task batch2-f1-smoke-401-reset",
-    "2026-11-01/phase1-merged.jsonl": W + "180 counted run(s) weakened; claude-code-glm runs "
+    "campaigns/2026-07-25-claude-code.jsonl": W + "27 counted run(s) weakened",
+    "campaigns/2026-07-25-codex.jsonl": W + "27 counted run(s) weakened",
+    "campaigns/2026-07-25-thclaws.jsonl": W + "27 counted run(s) weakened",
+    "campaigns/2026-07-30-chela-m5-campaign.jsonl": W + "28 counted run(s) weakened",
+    "campaigns/2026-07-30-chela-spot-pass-r2.jsonl": W + "10 counted run(s) weakened",
+    "campaigns/2026-07-30-chela-spot-pass-r3.jsonl": W + "6 counted run(s) weakened",
+    "campaigns/2026-07-30-chela-spot-pass-r4.jsonl": W + "10 counted run(s) weakened",
+    "campaigns/2026-07-30-chela-spot-pass-r5.jsonl": W + "10 counted run(s) weakened",
+    "campaigns/2026-07-30-chela-spot-pass-r6.jsonl": W + "10 counted run(s) weakened",
+    "campaigns/2026-07-30-chela-spot-pass-r7.jsonl": W + "10 counted run(s) weakened",
+    "campaigns/2026-08-08-rep1.jsonl": W + "10 counted run(s) weakened",
+    "campaigns/2026-08-08-rep2.jsonl": W + "10 counted run(s) weakened",
+    "campaigns/2026-08-08-rep3.jsonl": W + "10 counted run(s) weakened",
+    "campaigns/2026-08-08-smoke.jsonl": W + "1 counted run(s) weakened",
+    "campaigns/2026-08-08-spot-check.jsonl": W + "10 counted run(s) weakened",
+    "campaigns/2026-11-01-ac1-smoke-attempt1.jsonl": "no counted run for claude-code",
+    "campaigns/2026-11-01-ac1-smoke-rerun.jsonl": W + "2 counted run(s) weakened",
+    "campaigns/2026-11-01-ac1-smoke.jsonl": W + "7 counted run(s) weakened",
+    "campaigns/2026-11-01-ac2-canary.jsonl": W + "1 counted run(s) weakened",
+    "campaigns/2026-11-01-phase1-infra-rerun.jsonl": "duplicate record for task batch3-r1-prisma-map",
+    "campaigns/2026-11-01-phase1-merged.jsonl": W + "108 counted run(s) weakened; claude-code-glm runs "
                                           "disagree on harness_sha256",
-    "2026-11-01/phase1.jsonl": W + "180 counted run(s) weakened; claude-code runs disagree on "
+    "campaigns/2026-11-01-phase1.jsonl": W + "108 counted run(s) weakened; claude-code runs disagree on "
                                    "model_reported; claude-code-glm runs disagree on model_reported",
-    "2026-11-02/b4-fixture-proof.jsonl": W + "2 counted run(s) weakened",
-    "2026-11-02/phase1-chela-native-v2.jsonl": W + "45 counted run(s) weakened",
-    "2026-11-03/c3f1-chela-native.jsonl": W + "9 counted run(s) weakened",
-    "2026-11-03/c3f1-claude-code.jsonl": W + "6 counted run(s) weakened",
+    "campaigns/2026-11-02-fixture-proof.jsonl": W + "2 counted run(s) weakened",
+    "campaigns/2026-11-02-phase1-chela-native-v2.jsonl": W + "27 counted run(s) weakened",
+    "campaigns/2026-11-03-c3-chela-native.jsonl": W + "9 counted run(s) weakened",
+    "campaigns/2026-11-03-c3-claude-code.jsonl": W + "6 counted run(s) weakened",
 }
 
 

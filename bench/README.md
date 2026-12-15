@@ -300,7 +300,7 @@ the code (`4` = printed with warnings) rather than non-zero.
 
 Re-audit (B36, chela#1127): a grep of `bench/`, `scripts/`, `ci/` and `.github/` for `report.py` / `bench.report` finds
 no caller that runs it or reads its exit code. The only hits are prose and comments (this README, `run.py`,
-`scope_exempt.py`, `fixture_version.py`, the tests, and a docstring of `results/2026-11-01/phase1_merge_infra_reruns.py`).
+`scope_exempt.py`, `fixture_version.py`, the tests, and the docstring of a one-off phase-1 merge script, since removed with the stored campaign results).
 Nothing is broken, so the exit codes are unchanged. A future CI step must test for `4` (warned report) explicitly.
 
 B36 (chela#1127): after the harness has been waited for, `run.py` sends SIGKILL to its process group (`reap_group`; the
@@ -338,13 +338,13 @@ every process it starts, so anyone can print that line. A run whose only marker 
 (never a PASS, never a quiet reject); `verify_detail` (control and bidi characters stripped) gains `unauthenticated fallback marker on stderr: <word> (not
 trusted)`, or `... disagrees with the exit code` when the word and the exit code differ, for a human reader. The AST
 verifier cli has no saved fd (it prints the marker once, directly) and gets no fallback. The AST verifiers also read a
-brace-less gate (`if (!isRedisHealthy()) return ...;`) in s3 and b4, and a b4 `Promise.race` wrapped in a guard or a helper
+brace-less gate (`if (!canUseKv()) return ...;`) in s3 and b4, and a b4 `Promise.race` wrapped in a guard or a helper
 is a conservative reject (the eval must be an unconditional direct statement of the try body).
 
-B39 (chela#1132): the s3 and b4 guard condition must be exactly the negated health check `!isRedisHealthy()` in BOTH the
+B39 (chela#1132): the s3 and b4 guard condition must be exactly the negated health check `!canUseKv()` in BOTH the
 regex and the AST verifiers (whitespace and redundant parentheses allowed). The positive test, `|| x`, `&& x`, a wrapping
-call (`foo(isRedisHealthy())`), `!!`, `?.()` and an argument are rejected: the task requires failing open on every outage,
-so even `!isRedisHealthy() && x` (open only when `x` holds) is wrong.
+call (`foo(canUseKv())`), `!!`, `?.()` and an argument are rejected: the task requires failing open on every outage,
+so even `!canUseKv() && x` (open only when `x` holds) is wrong.
 
 `report.py` also prints "Auth write-back and codex usage (information only)" when a counted run has
 `auth_writeback` or `codex_usage`: per arm, how many runs wrote the refreshed login back
@@ -380,3 +380,29 @@ directory exists before and after) in the tree hash.
 
 The 2026-08-08 results measured Claude Code through chela's `agent/` (Agent SDK) route. They
 are not a native chela baseline.
+
+The fixtures and tasks were rebuilt as synthetic material in the `bench/synthetic-fixtures` change: an
+invented app (Pebblenote) replaces the snapshots of a private product repository the suite was first
+mined from, and the stored campaign results were removed with them. `bench/fixtures/README.md` describes
+the fixtures; `bench/result-samples/README.md` describes the synthetic samples the tests read.
+
+## Retired tasks
+
+Retired for the public repo: six tasks were removed with their fixtures, verifiers, stored fix samples,
+probe diffs and tests, because their fixtures still followed the structure of the private code the
+suite was first mined from (structural similarity above 0.30 after renaming).
+
+| Task | Kind | Reason |
+|---|---|---|
+| B1 `smoke-b1-checkpoint-empty` | bug-fix | fixture structurally derived from non-public code |
+| B2 `smoke-b2-finally-disconnect` | bug-fix | same fixture as B1 |
+| B3 `batch1-b3-checkpoint-env-scope` | bug-fix | fixture structurally derived from non-public code |
+| B4 `batch1-b4-health-503-circuit-heal` | bug-fix | fixture structurally derived from non-public code |
+| F1 `batch2-f1-smoke-401-reset` | feature | fixture structurally derived from non-public code |
+| S3 `batch4-s3-rate-limiter-fail-open` | investigation | fixture structurally derived from non-public code |
+
+B4, F1 and S3 were the only tasks graded by the tree-sitter (AST) verifiers. Their checkers
+(`verify_ast/check_{b4,f1,s3}.py`), the case tables, `compare.py`, `explained.toml` and the probe diffs went
+with them. The AST framework stays (`verify_ast/{cli,model,parse,_deps}.py`, the pinned wheels and
+run.py's grading path), and `run.AST_TASKS` is empty until a new checker is added. Sections above
+that describe the b4, f1 and s3 checkers are history.

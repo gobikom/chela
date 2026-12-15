@@ -129,7 +129,7 @@ def test_real_script_verifiers_still_grade(tmp_path, monkeypatch, ctx):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "x" * 20)
     fx = tmp_path / "fx"
     (fx / "x").mkdir(parents=True)
-    task = {"id": "t", "prompt": "p", "fixture": "x", "verify_script": "verify/check_f1.py",
+    task = {"id": "t", "prompt": "p", "fixture": "x", "verify_script": "verify/check_r2.py",
             "timeout_secs": 60}
     r = run.run_one(task, "claude-code", fx, {**ctx, "secrets": {}})
     assert r["verify"] == "exit1"
@@ -311,6 +311,7 @@ def test_ast_sources_missing_package_or_empty_glob_raises(tmp_path):
 
 def test_main_turns_unreadable_ast_sources_into_an_infra_error_record(tmp_path, monkeypatch):
     from test_run import run_main, _jsonl
+    monkeypatch.setattr(run, "AST_TASKS", ("s3",))
     (tmp_path / "t.yaml").write_text("id: t1\nprompt: p\nverify_ast: s3\ntimeout_secs: 60\n")
 
     def denied(root):

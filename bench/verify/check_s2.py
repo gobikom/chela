@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """S2: the auth-login-flow doc must make the CONCRETE assertions about the login
-flow. Issue sampleapp#2110, fix @e9da08fa3 (PR #2115).
+flow. Issue PLAT-110.
 
 Required assertions (in PROSE — fenced code blocks are stripped first):
   1. AFFIRMATIVE `auth_accounts` relationship (login uses it) — NOT negated.

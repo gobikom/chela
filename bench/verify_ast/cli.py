@@ -23,8 +23,7 @@ def _run(argv):
               file=sys.stderr)
         return 2
     v = verify_ast.check(argv[1], Path.cwd())
-    from verify_ast import _ts
-    if _ts.is_loader_failure(v):  # the wheels did not load: no verdict on the agent's work (B31)
+    if v.detail.startswith("loader failure:"):  # the wheels did not load: no verdict on the agent's work (B31)
         print(f"loader failure, no verdict: {v.detail}", file=sys.stderr)
         return 2
     word = "accept" if v.ok else "reject"

@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""B5: the countersign-DPA request mutation must show a SUCCESS toast on
-submit. The #2069 bug: useRequestCountersignedDpa() had an onError handler
-(showing toast.error) but NO onSuccess handler, so a successful submit gave
-the user no feedback.
+"""B5: the data-export request mutation must show a SUCCESS toast on
+submit. The bug: useRequestDataExport() has an onError handler (showing
+toast.error) but NO onSuccess handler, so a successful submit gives the user
+no feedback.
 
-The observable property, per fix #2073: useRequestCountersignedDpa()'s
-useMutation options include an onSuccess callback whose body calls
-toast.success(...). (Whether the message is an i18n key or a literal string
-is irrelevant to the behavior — both show a toast.)
+The observable property: useRequestDataExport()'s useMutation options include
+an onSuccess callback whose body calls toast.success(...). (Whether the
+message is an i18n key or a literal string is irrelevant to the behavior —
+both show a toast.)
 
 Self-contained (runner executes a private copy — no sibling imports).
-cwd=workdir; reads packages/web/src/hooks/queries/use-security-settings.ts.
+cwd=workdir; reads packages/web/src/hooks/queries/use-privacy-settings.ts.
 
-Scope is CRITICAL: the file has SEVERAL other hooks (useSignDpa,
-useSubProcessorPref) that already have onSuccess callbacks (which invalidate
-queries, not toasts). The check must locate the useRequestCountersignedDpa
+Scope is CRITICAL: the file has SEVERAL other hooks (useAcceptTerms,
+useSharingPreference) that already have onSuccess callbacks (which invalidate
+queries, not toasts). The check must locate the useRequestDataExport
 hook specifically — a naive "onSuccess exists anywhere" check false-passes
 the pre-fix file.
 
@@ -31,7 +31,7 @@ Anti-gaming (EVAL-STANDARDS §2):
 import re
 import sys
 
-PATH = "packages/web/src/hooks/queries/use-security-settings.ts"
+PATH = "packages/web/src/hooks/queries/use-privacy-settings.ts"
 
 
 def sanitize(src):
@@ -128,7 +128,7 @@ orig = open(PATH).read()
 san = sanitize(orig)
 assert len(san) == len(orig)
 
-span = func_body(san, "useRequestCountersignedDpa")
+span = func_body(san, "useRequestDataExport")
 if not span:
     sys.exit(1)
 bs, be = span

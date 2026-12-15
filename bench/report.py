@@ -68,8 +68,9 @@ METRIC_KEYS = {"passed", "wall_secs", "tokens", "cost_usd", "subagent_cost_usd",
                "api_calls"}
 EXCLUSION_KEYS = {"skipped", "error"}  # the run leaves the counts and is listed
 # infra_attempt, infra_rerun_of, rerun_of_rep (here) and infra_signature (WEAKENING) are not
-# written by run.py: only bench/results/2026-11-01/phase1_merge_infra_reruns.py adds them to the
-# tracked archives. They stay classified so those archives do not report `unclassified_key`.
+# written by run.py: only a one-off phase-1 merge script added them to the archived campaigns (both
+# since removed). They stay classified so records in that format (bench/result-samples/campaigns keeps such
+# records) do not report `unclassified_key`.
 INFO_KEYS = {"run_id", "task_id", "harness", "rep", "started", "baseline", "harness_version",
              "harness_started", "load1_at_start", "fixture_claude_files", "edit_diff",
              "stream_event_counts", "heartbeat_max_interval_s", "scope_exempt_count", "scope_unreadable_count",

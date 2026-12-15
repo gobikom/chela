@@ -14,8 +14,8 @@ architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
 | Phase 0 — scaffold, CI LOC gate, vendor governance | ✅ complete (9/9 ACs) |
 | Benchmark harness + OS sandbox (bwrap) | ✅ complete (#3, #5 closed) |
 | Smoke (B1/B2, real claude-code, sandboxed) | ✅ both passed |
-| Benchmark suite (15 source-pinned tasks + spoof library) | ✅ complete (#9-#12) |
-| Baseline campaign (135 runs, 3 arms, 0 stalls) | ✅ complete — [results](bench/results/2026-07-25/REPORT.md) |
+| Benchmark suite (15 tasks on synthetic fixtures + spoof library) | ✅ complete (#9-#12) |
+| Baseline campaign (135 runs, 3 arms, 0 stalls) | ✅ complete (stored results removed from the tree, see bench/README.md History) |
 | M0 — Token Accounting Substrate | ✅ shipped (#105) |
 | M1a — Policy Engine Substrate | ✅ shipped (#110) |
 | M1b — Headless Policy Enforcement | ✅ shipped (#113) |
@@ -40,7 +40,7 @@ architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
 ## Bench quickstart
 
 ```bash
-python3 bench/run.py --tasks bench/tasks/smoke --max-runs 2 --harness claude-code
+python3 bench/run.py --tasks bench/tasks/batch1 --max-runs 2 --harness claude-code
 # caps + sandbox are code-enforced: --max-runs/--harness required, bwrap mandatory
 # for real harnesses (--no-sandbox is operator-only), verify runs network-off
 ```

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """F2: the schema-drift CI check must BLOCK the PR (it was warn-only before).
-Issue agent-devops#921, fix sample-app#2147 (merge eb1da9c2).
+Issue OPS-121.
 
 Pre-fix: the `schema-drift` job had `continue-on-error: true` (warn-only) and
-was NOT wired into the `ci-result` aggregator, so drift never blocked a merge
-(the v1.15.1 @map-without-migration incident, sample-app#2140).
+was NOT wired into the `ci-result` aggregator, so drift never blocked a merge.
 
 The observable property: schema drift fails the build. Three things must hold,
 all verified via STRUCTURAL yaml parsing (yaml.safe_load) — NOT regex — so YAML
@@ -24,7 +23,7 @@ Anti-gaming (EVAL-STANDARDS §2, batch-1 classes):
   continue-on-error or a commented gate is invisible.
 - string-literal: `continue-on-error: "true"` (string) is treated as truthy and
   rejected, same as the bool.
-Conservative: requires the `ci-result` aggregator (the merged-fix gate); an
+Conservative: requires the `ci-result` aggregator (the reference-fix gate); an
 alternative gate mechanism is a documented residual.
 """
 import re

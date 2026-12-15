@@ -10,11 +10,12 @@ this bar before it enters the suite. The reviewer's framing is the law here:
 
 ## 1. Fixture standards
 
-- **Source pinning:** fixture = snapshot at the pre-fix parent SHA of a real,
-  merged fix. Record SHA in the task YAML and the redaction manifest.
-- **Redaction manifest (AC9):** run the denylist (`.env*`, `*secret*`, `*token*`,
-  `*.pem`, `*.key`, `.git/config`, credentialed remotes, generated data) and ship
-  `REDACTION-MANIFEST.md` per fixture — even when 0 hits.
+- **Synthetic source:** a fixture is written for the bench (see
+  `bench/fixtures/README.md`): it models the pre-fix state of a real bug class
+  in an invented app, never a snapshot of a third-party or private repository.
+- **Denylist (AC9):** no `.env*`, `*secret*`, `*token*`, `*.pem`, `*.key`,
+  `.git/config`, credentialed remotes or real hostnames in a fixture; use
+  `.example` domains.
 - **No hardlinks** (`st_nlink > 1` is rejected at copy), no symlinks escaping the
   fixture tree (rejected at copy).
 - **Scope:** smallest tree that makes the task realistic. Single-file scope is
@@ -62,10 +63,10 @@ this bar before it enters the suite. The reviewer's framing is the law here:
 ## 4. Acceptance evidence per new task (checklist)
 
 - [ ] red on pre-fix fixture
-- [ ] green on the real merged fix
+- [ ] green on the reference fix (bench/result-samples/reference-fixes.jsonl)
 - [ ] green on ≥1 plausible ALTERNATIVE fix shape (B1 lesson)
 - [ ] red on comment-injection, dead-code, and string-literal spoof attempts
-- [ ] fixture redaction manifest present; hardlink/symlink scan clean
+- [ ] fixture is synthetic and passes the denylist; hardlink/symlink scan clean
 - [ ] dummy-harness e2e through bench/run.py produces valid JSONL
 - [ ] symlink-swap on a declared allowed_edits path triggers SCOPE_VIOLATION and
       edit_diff shows the not-followed marker, not the target's content
