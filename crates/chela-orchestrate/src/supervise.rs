@@ -17,7 +17,9 @@ pub struct SuperviseArgs {
     pub chela_bin: PathBuf,
     /// The initial prompt (used only for the first link).
     pub prompt: String,
-    /// Directory where result files are written.
+    /// Directory where result files are written. Concurrent direct `--supervise`
+    /// runs on one directory are unsupported (chela#1441); orchestrate gives each
+    /// attempt its own directory.
     pub result_dir: PathBuf,
     /// Arguments passed through to every chela invocation.
     pub passthrough: Vec<String>,
@@ -93,6 +95,32 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
         );
         return SuperviseOutcome {
             exit: 10, // ExitCode::Internal
+            result_path: None,
+        };
+    }
+    // chela#1437: passthrough must never carry a flag the chain itself sets.
+    const RESERVED: &[&str] = &[
+        "--continue",
+        "-p",
+        "--prompt",
+        "--prompt-file",
+        "--result",
+        "--resume",
+        "--tasks",
+        "--supervise",
+        "--orchestrate",
+    ];
+    if let Some(flag) = args
+        .passthrough
+        .iter()
+        .find(|a| RESERVED.contains(&a.as_str()))
+    {
+        let _ = writeln!(
+            std::io::stderr(),
+            "[supervise] passthrough may not carry reserved flag {flag}"
+        );
+        return SuperviseOutcome {
+            exit: 10,
             result_path: None,
         };
     }
@@ -553,6 +581,49 @@ mod gate_tests {
         assert_eq!(WORKER_SPAWNS.with(std::cell::Cell::get), before);
         assert!(!db.exists(), "a refusal must not create the run database");
         let _ = run_supervise_if(true, with_db("true"));
+        assert!(WORKER_SPAWNS.with(std::cell::Cell::get) > before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1437 T1/T2: passthrough carrying a reserved flag is refused before any
+    /// spawn, for every reserved flag.
+    #[test]
+    fn supervise_refuses_reserved_passthrough_flags() {
+        let dir = std::env::temp_dir().join(format!("chela-sup-rsv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        for flag in [
+            "--continue",
+            "-p",
+            "--prompt",
+            "--prompt-file",
+            "--result",
+            "--resume",
+            "--tasks",
+            "--supervise",
+            "--orchestrate",
+        ] {
+            let before = WORKER_SPAWNS.with(std::cell::Cell::get);
+            let a = SuperviseArgs {
+                passthrough: vec![flag.to_string(), "x".to_string()],
+                ..args("true", &dir)
+            };
+            assert_eq!(run_supervise_if(true, a).exit, 10, "{flag}");
+            assert_eq!(WORKER_SPAWNS.with(std::cell::Cell::get), before, "{flag}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#1437 T3 (guard): a benign passthrough still spawns.
+    #[test]
+    fn supervise_allows_benign_passthrough() {
+        let dir = std::env::temp_dir().join(format!("chela-sup-ben-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let before = WORKER_SPAWNS.with(std::cell::Cell::get);
+        let a = SuperviseArgs {
+            passthrough: vec!["--model".to_string(), "m".to_string()],
+            ..args("true", &dir)
+        };
+        let _ = run_supervise_if(true, a);
         assert!(WORKER_SPAWNS.with(std::cell::Cell::get) > before);
         let _ = std::fs::remove_dir_all(&dir);
     }

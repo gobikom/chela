@@ -32,18 +32,13 @@ pub(crate) fn args(bin: &str, dir: &Path) -> SuperviseArgs {
 /// multi-word `-p` value stays ONE argument — a whitespace split would hide it.
 #[cfg(unix)]
 pub(crate) fn argv_calls(path: &Path) -> Vec<Vec<String>> {
+    // A call ends with "\0\n" (last argument's NUL, then the newline), so a newline
+    // inside an argument never ends a record.
     std::fs::read_to_string(path)
         .unwrap_or_default()
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let mut args: Vec<String> = line.split('\0').map(str::to_string).collect();
-            // The fake NUL-terminates every argument, so the final split is empty.
-            if args.last().is_some_and(String::is_empty) {
-                args.pop();
-            }
-            args
-        })
+        .split("\0\n")
+        .filter(|rec| !rec.is_empty())
+        .map(|rec| rec.split('\0').map(str::to_string).collect())
         .collect()
 }
 
@@ -54,4 +49,21 @@ pub(crate) fn fresh_root(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
+}
+
+/// chela#1442: an argument holding a newline stays inside one call record.
+#[cfg(all(test, unix))]
+#[test]
+fn argv_calls_keeps_a_newline_inside_one_argument() {
+    let root = fresh_root("decoder");
+    let log = root.join("argv");
+    std::fs::write(&log, "a\0line1\nline2\0\nb\0\n").unwrap();
+    assert_eq!(
+        argv_calls(&log),
+        vec![
+            vec!["a".to_string(), "line1\nline2".to_string()],
+            vec!["b".to_string()]
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

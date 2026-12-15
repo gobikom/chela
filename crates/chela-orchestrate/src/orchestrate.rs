@@ -147,6 +147,32 @@ fn make_nonce() -> String {
     format!("{:016x}", h.finish())
 }
 
+/// chela#1441: each attempt gets its own never-adopted `attempt-<nonce>` directory under
+/// the task's, so concurrent runs on one `--result` root never share a result file. A
+/// nonce collision is regenerated up to 3 times, then refused.
+fn create_attempt_dir(base: &Path, dedupe_id: &str) -> std::io::Result<PathBuf> {
+    create_attempt_dir_with(base, dedupe_id, make_nonce)
+}
+
+fn create_attempt_dir_with(
+    base: &Path,
+    dedupe_id: &str,
+    mut nonce: impl FnMut() -> String,
+) -> std::io::Result<PathBuf> {
+    let task_dir = base.join(dedupe_id);
+    std::fs::create_dir_all(&task_dir)?;
+    let mut last = std::io::ErrorKind::AlreadyExists.into();
+    for _ in 0..4 {
+        let dir = task_dir.join(format!("attempt-{}", nonce()));
+        match create_private_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
 fn strip_c0(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
@@ -572,15 +598,20 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                         }
                     }
 
-                    let task_result_dir = args.result_dir.join(&task.dedupe_id);
-                    if let Err(e) = std::fs::create_dir_all(&task_result_dir) {
-                        eprintln!(
-                            "[orchestrate] ERROR: could not create task result dir {}: {e} — aborting (fail-closed)",
-                            task_result_dir.display(),
-                        );
-                        final_exit = 10;
-                        break 'groups;
-                    }
+                    let task_result_dir = match create_attempt_dir(
+                        &args.result_dir,
+                        &task.dedupe_id,
+                    ) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            eprintln!(
+                                "[orchestrate] ERROR: could not create task result dir under {}: {e} — aborting (fail-closed)",
+                                args.result_dir.display(),
+                            );
+                            final_exit = 10;
+                            break 'groups;
+                        }
+                    };
 
                     eprintln!(
                         "[orchestrate] running task dedupe={} prompt={:?}",
@@ -786,24 +817,26 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                 s.spawn(move || {
                                     let inner = std::panic::catch_unwind(
                                         std::panic::AssertUnwindSafe(|| {
-                                            let task_result_dir =
-                                                result_base.join(&task.dedupe_id);
-                                            if let Err(e) =
-                                                std::fs::create_dir_all(&task_result_dir)
-                                            {
-                                                eprintln!(
-                                                    "[orchestrate] ERROR: could not create parallel task result dir {}: {e} — aborting task {}",
-                                                    task_result_dir.display(),
-                                                    task.dedupe_id,
-                                                );
-                                                return (
-                                                    task.dedupe_id.clone(),
-                                                    task.worker_task_id.clone(),
-                                                    10,
-                                                    task_result_dir,
-                                                    None,
-                                                );
-                                            }
+                                            let task_result_dir = match create_attempt_dir(
+                                                result_base,
+                                                &task.dedupe_id,
+                                            ) {
+                                                Ok(d) => d,
+                                                Err(e) => {
+                                                    eprintln!(
+                                                        "[orchestrate] ERROR: could not create parallel task result dir under {}: {e} — aborting task {}",
+                                                        result_base.display(),
+                                                        task.dedupe_id,
+                                                    );
+                                                    return (
+                                                        task.dedupe_id.clone(),
+                                                        task.worker_task_id.clone(),
+                                                        10,
+                                                        result_base.join(&task.dedupe_id),
+                                                        None,
+                                                    );
+                                                }
+                                            };
 
                                             eprintln!(
                                                 "[orchestrate] running parallel task dedupe={} prompt={:?}",
@@ -1623,12 +1656,7 @@ exit LATER_EXIT
 
         assert_eq!(run_orchestrate(args), 0, "the retry succeeded");
 
-        let task_dir = std::fs::read_dir(&result_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .find(|e| e.path().is_dir())
-            .map(|e| e.path())
-            .expect("task result dir");
+        let task_dir = only_attempt_dir(&result_dir);
         assert_eq!(
             std::fs::read_to_string(task_dir.join("result-0.json")).unwrap(),
             first_result,
@@ -2003,8 +2031,8 @@ exit 1
             "the stale session id was used: {calls:?}"
         );
         assert!(
-            !task_dir.join("result-0.json").exists(),
-            "the stale file is removed before the worker spawns"
+            task_dir.join("result-0.json").exists(),
+            "the attempt dir is fresh, so the old task-level file is neither read nor touched"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2079,6 +2107,128 @@ exit 1
         assert!(
             calls.iter().flatten().all(|a| !a.contains("stale")),
             "the stale session id was used: {calls:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The single `<dedupe>/attempt-<nonce>` directory a one-task run created.
+    #[cfg(unix)]
+    fn only_attempt_dir(result_dir: &std::path::Path) -> PathBuf {
+        let task_dir = std::fs::read_dir(result_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.path().is_dir())
+            .map(|e| e.path())
+            .expect("task result dir");
+        let mut attempts: Vec<PathBuf> = std::fs::read_dir(&task_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        assert_eq!(attempts.len(), 1, "one attempt dir: {attempts:?}");
+        assert!(attempts[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("attempt-"));
+        attempts.remove(0)
+    }
+
+    const FAILED_RESULT: &str = r#"{"schema":1,"task_id":"w","session_id":"sess-1","status":"failed","exit_reason":"turn_failed","exit_code":1,"summary":"failed","artifacts":[],"decisions":[],"pending":[],"git":null,"chain_depth":0,"context_pct_at_exit":0,"cost":{"input_tokens":0,"output_tokens":1,"usd":0.0},"duration_secs":0.0,"truncated":false,"persisted":false}"#;
+
+    /// T4 (#1441): two runs with the same tasks, cwd and `--result` get disjoint
+    /// attempt dirs and each reads its own result.
+    #[cfg(unix)]
+    #[test]
+    fn orchestrate_runs_on_one_result_root_use_disjoint_attempt_dirs() {
+        let root = fresh_root("f1t4");
+        let (fake, _argv) = retry_fake_chela(&root, FAILED_RESULT, 1);
+        let tasks = root.join("tasks.md");
+        let result_dir = root.join("results");
+        let mut dirs = Vec::new();
+        for _ in 0..2 {
+            std::fs::write(&tasks, "# Tasks\n\n- [ ] do the thing\n").unwrap();
+            let args = OrchestrateArgs {
+                chela_bin: fake.clone(),
+                tasks_path: tasks.clone(),
+                result_dir: result_dir.clone(),
+                passthrough: vec!["--profile".into(), "plan".into()],
+                max_parallel: 1,
+                db_path: None,
+                chela_home: None,
+                timeout_secs: None,
+            };
+            std::fs::write(root.join("count"), "0").unwrap();
+            assert_eq!(run_orchestrate(args), 0);
+            let task_dir = std::fs::read_dir(&result_dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .find(|p| p.is_dir())
+                .unwrap();
+            let mut all: Vec<PathBuf> = std::fs::read_dir(&task_dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .collect();
+            all.retain(|p| !dirs.contains(p));
+            assert_eq!(all.len(), 1, "this run adds exactly one attempt dir");
+            assert_eq!(
+                std::fs::read_to_string(all[0].join("result-0.json")).unwrap(),
+                FAILED_RESULT
+            );
+            dirs.push(all.remove(0));
+        }
+        assert_ne!(dirs[0], dirs[1]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// T5 (#1441): an existing attempt dir is never adopted; the nonce is
+    /// regenerated, and after 4 collisions the call refuses.
+    #[cfg(unix)]
+    #[test]
+    fn create_attempt_dir_regenerates_on_collision_then_refuses() {
+        let root = fresh_root("f1t5");
+        std::fs::create_dir_all(root.join("t").join("attempt-dup")).unwrap();
+        let mut n = 0;
+        let ok = create_attempt_dir_with(&root, "t", || {
+            n += 1;
+            if n < 3 {
+                "dup".to_string()
+            } else {
+                "fresh".to_string()
+            }
+        })
+        .unwrap();
+        assert!(ok.ends_with("attempt-fresh"));
+        let err = create_attempt_dir_with(&root, "t", || "dup".to_string()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// T6 (#1442): a parallel RETRY decision is SKIP: the worker and the decision are
+    /// the only calls and no continuation spawns.
+    #[cfg(unix)]
+    #[test]
+    fn orchestrate_parallel_retry_decision_is_skip_without_continuation() {
+        let root = fresh_root("f1t6");
+        let (fake, argv) = retry_fake_chela(&root, FAILED_RESULT, 1);
+        let tasks = root.join("tasks.md");
+        std::fs::write(&tasks, "## Parallel\n\n- [ ] do the thing\n").unwrap();
+        let args = OrchestrateArgs {
+            chela_bin: fake,
+            tasks_path: tasks,
+            result_dir: root.join("results"),
+            passthrough: vec!["--profile".into(), "plan".into()],
+            max_parallel: 2,
+            db_path: Some(root.join("runs.db")),
+            chela_home: None,
+            timeout_secs: None,
+        };
+        assert_eq!(run_orchestrate(args), 0);
+        let calls = argv_calls(&argv);
+        assert_eq!(calls.len(), 2, "worker then decision: {calls:?}");
+        assert!(
+            calls.iter().all(|c| !c.iter().any(|a| a == "--continue")),
+            "{calls:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
