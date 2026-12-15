@@ -389,16 +389,27 @@ pub mod process_registry {
     /// registration is refused (chela#1010). Failures are written after the registry lock
     /// is released, and a failed write never panics.
     pub fn kill_all() {
-        for failure in kill_all_failures() {
+        report_sweep_failures(&kill_all_failures());
+    }
+
+    /// chela#60 (#1456 item 5): every sweep failure in ONE bounded write (one helper, one
+    /// wait), so a stalled stderr costs the whole report at most `FORCE_EXIT_STDERR_WAIT`.
+    pub fn report_sweep_failures(failures: &[String]) {
+        if !failures.is_empty() {
+            let lines: Vec<String> = failures
+                .iter()
+                .map(|failure| format!("[chela] exit sweep, {failure}"))
+                .collect();
             crate::bounded_stderr::bounded_stderr_line(
-                &format!("[chela] exit sweep, {failure}"),
+                &lines.join("\n"),
                 crate::bounded_stderr::FORCE_EXIT_STDERR_WAIT,
             );
         }
     }
 
-    /// [`kill_all`]'s sweep; returns its failure lines and prints nothing.
-    fn kill_all_failures() -> Vec<String> {
+    /// [`kill_all`]'s sweep; returns its failure lines and prints nothing, so a forced exit
+    /// can restore the terminal before it reports them with [`report_sweep_failures`].
+    pub fn kill_all_failures() -> Vec<String> {
         let mut failures = Vec::new();
         let mut registry = live();
         registry.shutting_down = true;
@@ -4946,5 +4957,89 @@ mod bounded_stderr_tests {
             Duration::from_secs(1)
         ));
         assert_eq!(&*sink.lock().unwrap(), b"line\n");
+    }
+
+    /// Records what it receives (before stalling) and how many writers were made.
+    #[derive(Clone, Default)]
+    struct Recording {
+        bytes: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        writers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    struct StalledRecorder(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for StalledRecorder {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Recording {
+        fn install(&self) {
+            let me = self.clone();
+            set_stderr_for_tests(Some(std::rc::Rc::new(move || {
+                me.writers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::new(StalledRecorder(me.bytes.clone()))
+            })));
+        }
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.bytes.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// chela#60 (#1456 item 5): three sweep failures on a stalled stderr cost ONE bounded
+    /// wait, not one per line, and the one write carries all three.
+    #[test]
+    fn sweep_failures_cost_one_bounded_write() {
+        let recording = Recording::default();
+        recording.install();
+        let failures: Vec<String> = (1..=3).map(|n| format!("group {n}: ESRCH")).collect();
+        let started = Instant::now();
+        crate::process_registry::report_sweep_failures(&failures);
+        let elapsed = started.elapsed();
+        set_stderr_for_tests(None);
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "three failures took {elapsed:?}"
+        );
+        assert_eq!(
+            recording.writers.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one writer, one helper"
+        );
+        let text = recording.text();
+        for n in 1..=3 {
+            assert!(
+                text.contains(&format!("[chela] exit sweep, group {n}: ESRCH")),
+                "line {n} missing from {text:?}"
+            );
+        }
+    }
+
+    /// chela#58 (#1454 item 4): the kill_all failure report goes through the bounded
+    /// override, never synchronously to the real stderr.
+    #[test]
+    fn kill_all_failure_line_goes_through_override() {
+        let recording = Recording::default();
+        recording.install();
+        crate::process_registry::report_sweep_failures(&["group 42: EPERM".to_string()]);
+        set_stderr_for_tests(None);
+        assert!(
+            recording
+                .text()
+                .contains("[chela] exit sweep, group 42: EPERM"),
+            "the override saw {:?}",
+            recording.text()
+        );
+        recording.install();
+        crate::process_registry::report_sweep_failures(&[]);
+        set_stderr_for_tests(None);
+        assert_eq!(
+            recording.writers.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no failures, no write"
+        );
     }
 }
