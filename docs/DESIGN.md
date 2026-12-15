@@ -802,6 +802,29 @@ resume(session_id) -> session                           # reattach from SQLite s
     unchanged; it marks every cached read stale, and the next prompt alone carries one system note
     naming each path edited since the last one. The result is `read_file_result {id, path, content,
     size}` or `{id, path, refused: <rule>}` with the reason on `policy_block`;
+    **prompt attachments** (chela#1330, `--approval-channel` only, as `read_file`: a prompt that carries an `attachments` member of any shape is acked `rejected`/`no_human_channel` without the channel, and a prompt without the member is unchanged): `prompt {text, attachments?}`, where
+    `attachments` is 1 to 10 distinct non-blank strings of at most 4096 bytes without NUL, each a
+    path relative to the session root pinned at start as for `read_file` (chela#1433; an absolute path under the root is accepted; `..` may not leave it);
+    another shape is acked `rejected`/`malformed`. At the turn boundary each file is opened as
+    `read_file` opens one (lexical root check, `openat` from the pinned root fd with `O_NOFOLLOW` on every component so any
+    symlink is refused, the resolved-path and `(st_dev, st_ino, st_ctime_ns, st_size)` checks around
+    the read, `O_NONBLOCK` and a regular-file test) but WITHOUT the N2 gate: the user chose the file.
+    The `read_file` policy evaluation (tier rule's `require_approval` waived, as for `read_file`) and the
+    #491/#517 secret path rules run before the open and on the resolved path; a policy deny is the fixed
+    `attachment.policy` with no policy detail. The text read is scanned for configured secret values over a
+    window that reaches past the cut by the longest configured value, and every path label (the name in
+    the header or summary line) is scanned too (`attachment.secret_content`); with no usable redactor, or a
+    longest value over 2 MiB, nothing is read. Text is appended to the prompt as `\n\n[attachment i/n: <path>, <size> bytes]\n<text>\n[end attachment i/n]`
+    under one 100000-byte budget shared in order; the part over the budget is cut at a character
+    boundary and followed by `\n[truncated: showed S of N bytes]`; once the budget is spent a later
+    text file is `[attachment i/n: <path>, <size> bytes, not inlined — attachment budget used]` (a binary one is still sniffed and gets the binary line below). The block goes to the model only: memory recall, delegation parsing and ping routing read the original prompt. A file
+    with a NUL in its first 8192 bytes or invalid UTF-8 is `[attachment i/n: <path>, <size> bytes, binary
+    — not inlined]`. All or nothing: one refused file refuses the prompt before any provider call,
+    with one non-fatal `error {code: attachment_refused, message: "attachment i/n refused: attachment.<rule>"}`
+    (no file content) and no turn. Rules: `path`, `symlink`, `changed`, `not_regular`, `not_found`,
+    `policy`, `secret_path`, `secret_content`, `secret_scan_unavailable`, `root_changed` (the pinned root was
+    renamed or replaced: checked before the walk, after the open and after the read), `root_unpinned`, `unsupported_os`, `io`. A prompt without
+    `attachments` reaches the model unchanged;
     **plan mode** (P1d, `--approval-channel` only; `propose_plan` is not offered otherwise
     and is refused if called): `propose_plan {steps: [{id, title}]}` (1–32 steps, unique ids
     of `[A-Za-z0-9._-]{1,64}`, titles 1–200 characters after removing Cc, Cf,
