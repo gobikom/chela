@@ -90,10 +90,10 @@ EXTERNAL_TOOLS="jq yq"
 #                                drift, never writes), so running it under the shim here is
 #                                side-effect-free (chela#223 / #462). Run from a SYNCED
 #                                FIXTURE, not the tree — see LOC_FIXTURE below (chela#635).
-#   test-vendored-skills.sh      bash + bun + coreutils diff/find/grep/awk; bun is a hard
-#                                dependency the gate fails closed on (`command -v bun`),
-#                                and is not shimmed here. No third-party Python module, no
-#                                jq/yq — verified exit 0 under the shim (chela#465).
+#   test-vendored-skills.sh      bash + git + coreutils (sed/wc/tr) only: asserts nothing is
+#                                tracked under .claude/ or .codex/ and both stay gitignored
+#                                (B2-P0; it ran the vendored gate tests under bun before).
+#                                No python, no jq/yq, no network.
 #   test-bench-branch-check.sh   wraps bench-branch-check.sh: pure bash + grep/tr over a
 #                                scratch tsv, no git, no python, no network (chela#647).
 #   test-session-dir.sh          bash + cargo + grep/stat + python3 STANDARD LIBRARY only
@@ -119,7 +119,7 @@ EXTERNAL_TOOLS="jq yq"
 #                                run outside a hosted runner is its no-op arm — no module, no
 #                                tool. (ci/test-runs-on-split.sh is NOT listed: it needs PyYAML
 #                                and hard-fails without it.)
-#   test-ci-provision.sh         its self-test: bash + coreutils (sha256sum, sed) over stubs in
+#   test-ci-provision.sh         its self-test: bash + coreutils (sed, grep) over stubs in
 #                                scratch dirs; no python, no network, no sudo.
 NO_DEPS_ALLOWLIST="
 scripts/loc-gate.sh
@@ -392,8 +392,9 @@ INVOKED_SCRIPTS=$(reverse_check "$REPO")
 # shim. Any uncertainty is FULL. A skip is reported as `--` and counted apart from `allowed`;
 # it is never evidence that the script passed.
 #
-# Gate-bearing = where gate CODE lives: the scripts, the workflows that run them, the skills
-# and hooks they load, the vendored tree, the lockfile and budgets they read, and the cargo
+# Gate-bearing = where gate CODE lives: the scripts, the workflows that run them, the agent
+# roots .claude/ and .codex/ (no tree is tracked since B2-P0, so a PR adding one stays
+# gate-bearing), the vendored tree, the lockfile and budgets they read, and the cargo
 # build configuration (.cargo/, rust-toolchain*, clippy/rustfmt config). Data that
 # allowlisted scripts merely read (crates/, docs/, bench/, CLAUDE.md, README.md, the root
 # Cargo.toml) is deliberately outside it: which modules and tools a script needs is fixed by

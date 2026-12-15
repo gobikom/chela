@@ -34,14 +34,13 @@ env:
   # `env -i PATH=<this PATH> unshare --user --map-root-user --mount ... pivot_root` — exit
   # 127, `pivot_root: not found` — versus exit 0 with `/usr/sbin` appended. The runner
   # itself has always been able to confine (`kernel.unprivileged_userns_clone=1`).
-  # `/home/goko/.bun/bin` for the vendored-skills gate (`bun test` over .claude/skills/gate);
-  # the gate hard-fails when bun is missing rather than skipping, so the PATH entry is
-  # load-bearing (chela#465 review).
-  # CI-HOSTED: `/home/runner/.cargo/bin` and `/home/runner/.bun/bin` are the same two dirs on a
-  # GitHub-hosted runner (user `runner`), where pull_request runs go; `scripts/ci-provision.sh`
-  # installs the pinned toolchain and bun there. Neither home exists on the other runner (and
-  # /home holds only root-made dirs), so each pair is inert where it does not belong.
-  PATH: /home/goko/.cargo/bin:/home/goko/.bun/bin:/home/runner/.cargo/bin:/home/runner/.bun/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin
+  # No bun: it served only the vendored gate-skill tests, removed with the .claude/.codex
+  # trees (B2-P0).
+  # CI-HOSTED: `/home/runner/.cargo/bin` is the same dir on a GitHub-hosted runner (user
+  # `runner`), where pull_request runs go; `scripts/ci-provision.sh` installs the pinned
+  # toolchain there. Neither home exists on the other runner (and /home holds only root-made
+  # dirs), so each entry is inert where it does not belong.
+  PATH: /home/goko/.cargo/bin:/home/runner/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin
   # chela#667: CARGO_TARGET_DIR is a persistent dir outside the workspace so incremental
   # cargo builds survive checkout's `git clean -ffdx` (~25 min cold → ~15 min warm). It is
   # set per runner by the `ensure cargo target cache dir` step below, not here (chela#708).
@@ -127,9 +126,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # CI-HOSTED: on a GitHub-hosted VM, install what goko has by hand: the toolchain pinned by
-      # rust-toolchain.toml, tmux/bubblewrap/util-linux/lsof, the userns sysctls, and bun at a
-      # pinned version checked against a pinned SHA-256. On goko it only installs the pinned
-      # toolchain (idempotent; rustup's default unchanged); a no-op in local runs. The script
+      # rust-toolchain.toml, tmux/bubblewrap/util-linux/lsof and the userns sysctls. On goko it
+      # only installs the pinned toolchain (idempotent; rustup's default unchanged); a no-op
+      # in local runs. The script
       # decides from RUNNER_ENVIRONMENT, so this run: reads no runner variable.
       # Self-test: ci/test-ci-provision.sh.
       - name: provision runner
@@ -218,10 +217,9 @@ jobs:
         run: scripts/claim-drift-gate.sh
       - name: claim-drift self-test
         run: bash scripts/ci-selftest-scope.sh ci/test-claim-drift.sh
-      # The vendored gate skill (.claude/skills/gate + .codex mirror) is the config that
-      # constrains this repo's merges; a skill sync replaces it wholesale and nothing else here
-      # executes it. Runs its tests, asserts the .codex rules mirror and canonical pointer
-      # paths (chela#465 review).
+      # Agent skill trees are not part of this repo (B2-P0): agents use their installed
+      # skills. Fails if anything under .claude/ or .codex/ is tracked (a force-add included)
+      # or either root stops being gitignored. Unscoped, so a PR that re-adds one fails.
       - name: vendored-skills gate
         run: ci/test-vendored-skills.sh
       # Before cargo check, because a formatting failure is the cheapest one to report and

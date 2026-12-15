@@ -22,14 +22,27 @@ git config user.name "chela self-test"
 # Inherited hook managers (lefthook et al) are not installed in the scratch clone.
 mkdir -p "$SCRATCH/no-hooks"
 git config core.hooksPath "$SCRATCH/no-hooks"
-BASE=$(git rev-parse HEAD)
 GATE_DIR='.claude/skills/gate'
 RULES_DIR="$GATE_DIR/rules"
-# The real rules file, tracked at BASE — needed by the rename and delete cases.
+CODEX_GATE_DIR='.codex/skills/gate'
+# This repo tracks no agent tree (B2-P0; ci/test-vendored-skills.sh), so BASE is a seed
+# commit on the scratch clone that installs one: a rules file (the rename and delete cases
+# need it), the codex mirror and the three codex /gate prompt pointers. Force-added, because
+# both roots are gitignored. The guard is structural over any agent root, so the cases below
+# hold whether or not this repo ever carries such a tree again.
 REAL_RULES="$RULES_DIR/chela.yaml"
+for f in "$REAL_RULES" "$GATE_DIR/SKILL.md" "$CODEX_GATE_DIR/rules/_default.yaml" \
+         .codex/prompts/gate.md .codex/prompts/gate-update.md .codex/prompts/gate-audit-artifact.md; do
+  mkdir -p "$(dirname "$f")"
+  echo "# self-test seed" > "$f"
+  git add -f -- "$f"
+done
+git commit --quiet --no-verify -m "self-test seed: an agent gate tree" \
+  || { echo "SELF-TEST FAIL: could not commit the seed agent tree"; exit 1; }
+BASE=$(git rev-parse HEAD)
 git cat-file -e "$BASE:$REAL_RULES" || { echo "SELF-TEST FAIL: $REAL_RULES is not tracked at BASE; the rename/delete cases need it"; exit 1; }
 
-# `.claude/` is gitignored in this repo — the real rules files are force-added, so the
+# `.claude/` is gitignored in this repo — the seed above is force-added, so the
 # fixtures must be too, or every "rules changed" case below silently becomes "no change".
 commit_on() { # $1 = branch, $2... = files to touch
   git checkout --quiet -b "$1" "$BASE"
@@ -102,7 +115,6 @@ expect_reject "an unlabelled edit to the gate loader scripts" "__grg_loader.ts"
 # 5b. The Codex mirror is the same gate for a Codex session. Rules, loader scripts and the
 #     bare directory under .codex/skills/gate/ are guarded exactly like .claude/; look-alikes
 #     next to it are not (chela#465 security review: the mirror was an unlabelled path in).
-CODEX_GATE_DIR='.codex/skills/gate'
 git cat-file -e "$BASE:$CODEX_GATE_DIR/rules/_default.yaml" || fail "$CODEX_GATE_DIR/rules/_default.yaml is not tracked at BASE; the codex cases need the mirror"
 commit_on feat/codex-rules "$CODEX_GATE_DIR/rules/__grg_cx.yaml"
 expect_reject "an unlabelled rules change in the codex mirror" "__grg_cx.yaml"
@@ -271,6 +283,7 @@ expect_ok "look-alikes of the guard's own files"
 #      bare path is printed as its OWN line, which only that arm can produce.
 git checkout --quiet -b feat/gate-symlink "$BASE"
 git rm -r --quiet -- "$GATE_DIR"
+mkdir -p "$(dirname "$GATE_DIR")"  # git rm drops the emptied parent; the seed has no sibling skill
 ln -s /nonexistent "$GATE_DIR"
 git add -f -- "$GATE_DIR"
 git commit --quiet --no-verify -m "self-test"

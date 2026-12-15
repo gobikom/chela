@@ -24,9 +24,8 @@
 #      the sandbox tests need them;
 #   3. the Rust toolchain pinned by rust-toolchain.toml (channel and components), via the
 #      runner's rustup, and checks that rustc now reports that version (EVERY runner);
-#   4. bun BUN_VERSION into $HOME/.bun/bin (the vendored-skills gate hard-fails without bun):
-#      the release zip is checked against BUN_SHA256 BEFORE anything is unpacked. No
-#      `curl | bash`; a mismatch fails the job and installs nothing;
+#   4. (removed in B2-P0: bun, which only the vendored gate-skill tests used; nothing is
+#      downloaded any more);
 #   5. room for the debug link (fix round 1: hosted `cargo test` died linking chela-kernel's
 #      lib test with `ld terminated with signal 7 [Bus error]`, the linker's mmap'd output
 #      hitting a full disk): remove the image's preinstalled SDKs this repo never uses
@@ -36,51 +35,18 @@
 #      the full DWARF). Hosted only, like everything here: goko's builds are unchanged.
 #      CARGO_BUILD_JOBS is left at its default (the vCPU count): the failure was disk, not
 #      parallelism.
-# --system does 1 and 2 only: bench.yml builds no Rust and runs no bun, and its PATH holds
-# neither. Idempotent: a second run re-checks and reinstalls nothing that is already right.
+# --system does 1 and 2 only: bench.yml builds no Rust, and its PATH holds no cargo dir. Idempotent: a second run re-checks and reinstalls nothing that is already right.
 #
 # usage: scripts/ci-provision.sh [--system]         provision (or no-op when not hosted)
-#        scripts/ci-provision.sh --verify FILE SHA  exit 0 iff FILE's SHA-256 is SHA (self-test)
 # Self-test: ci/test-ci-provision.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BUN_VERSION=1.3.10
-# SHA-256 of bun-v1.3.10/bun-linux-x64.zip, as published in that release's SHASUMS256.txt
-# and re-computed over the downloaded file.
-BUN_SHA256=f57bc0187e39623de716ba3a389fda5486b2d7be7131a980ba54dc7b733d2e08
-BUN_URL="https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-linux-x64.zip"
-
-# verify FILE SHA: the file's SHA-256 equals SHA (64 lowercase hex). Anything else, an
-# unreadable file included, is a refusal.
-verify() {
-  local file=$1 want=$2 got
-  if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]]; then
-    printf '%s\n' "::error::expected SHA-256 '$want' is not 64 lowercase hex digits"
-    return 1
-  fi
-  # sha256sum on Linux; shasum -a 256 where only that exists (macOS self-test runs).
-  if ! got=$(sha256sum -- "$file" 2>/dev/null || shasum -a 256 "$file" 2>/dev/null); then
-    printf '%s\n' "::error::could not hash $file"
-    return 1
-  fi
-  got=${got%% *}
-  if [ "$got" != "$want" ]; then
-    printf '%s\n' "::error::SHA-256 mismatch for $file: got $got, expected $want"
-    return 1
-  fi
-}
-
-if [ "${1:-}" = "--verify" ]; then
-  [ "$#" -eq 3 ] || { echo "usage: $0 --verify FILE SHA256" >&2; exit 2; }
-  verify "$2" "$3"
-  exit
-fi
 system_only=false
 if [ "$#" -eq 1 ] && [ "$1" = "--system" ]; then
   system_only=true
 elif [ "$#" -ne 0 ]; then
-  echo "usage: $0 [--system | --verify FILE SHA256]" >&2
+  echo "usage: $0 [--system]" >&2
   exit 2
 fi
 
@@ -125,25 +91,6 @@ if [ "$hosted" = false ]; then
   echo "ci-provision: self-hosted runner: pinned toolchain only"
   exit 0
 fi
-
-# 4. bun, pinned and checksummed.
-bun_dir="$HOME/.bun/bin"
-if [ -x "$bun_dir/bun" ] && [ "$("$bun_dir/bun" --version 2>/dev/null)" = "$BUN_VERSION" ]; then
-  echo "ci-provision: bun $BUN_VERSION already installed"
-else
-  work=$(mktemp -d)
-  trap 'rm -rf -- "${work:?}"' EXIT
-  curl -fsSL --proto '=https' --retry 3 -o "$work/bun.zip" "$BUN_URL"
-  verify "$work/bun.zip" "$BUN_SHA256"
-  unzip -q "$work/bun.zip" -d "$work/unpacked"
-  mkdir -p -- "$bun_dir"
-  install -m 0755 "$work/unpacked/bun-linux-x64/bun" "$bun_dir/bun"
-fi
-if [ "$(command -v bun || true)" != "$bun_dir/bun" ]; then
-  printf '%s\n' "::error::bun on PATH is '$(command -v bun || true)', not $bun_dir/bun; is $bun_dir on the workflow PATH?"
-  exit 1
-fi
-echo "ci-provision: bun $("$bun_dir/bun" --version)"
 
 # 5. Disk for the debug link, and smaller debug info.
 if [ -z "${GITHUB_ENV:-}" ] || [ "${GITHUB_ENV//[[:cntrl:]]/}" != "$GITHUB_ENV" ]; then

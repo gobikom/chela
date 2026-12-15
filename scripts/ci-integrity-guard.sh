@@ -5,7 +5,8 @@
 # `ci/test-gate-dependencies.sh`, `scripts/workflow-injection-gate.sh` and the workflow
 # ref-write gate (`scripts/workflow-ref-write-gate.sh` + its self-test, chela#713) are the meta-tests
 # that verify the pipeline's own wiring and integrity. `scripts/ci-selftest-scope.sh` and its
-# self-test decide which gate self-tests a PR runs (batch BCI), so they are guarded too. An
+# self-test decide which gate self-tests a PR runs (batch BCI), so they are guarded too, as is
+# `ci/test-vendored-skills.sh`, which keeps agent skill trees out of the repo (B2-P0). An
 # unlabelled PR can edit any of these in the same diff they gate, silently weakening CI
 # without visible acknowledgement. This guard
 # fails any PR that touches those paths — or the guard itself (see GUARDED_FILES) — unless the
@@ -17,10 +18,11 @@
 #     gate-rules-guard.sh for the full reasoning).
 #   - No code from the PR head is ever executed: fetched as git objects, read via `git diff`.
 #
-# The gate-rules-guard (chela#417) already covers `.claude/skills/gate/` and its own files
-# with the `gate-rules-change` label. A file under `.github/workflows/` that is ALSO in
-# gate-rules-guard's GUARDED_FILES (e.g. `gate-rules-guard.yml`) will require both labels —
-# correct, as it is both a CI change and a gate-rules change.
+# The gate-rules-guard (chela#417) already covers the gate skill layout under any agent root
+# (`<root>/skills/gate/`, pointers) and its own files with the `gate-rules-change` label. A
+# file under `.github/workflows/` that is ALSO in gate-rules-guard's GUARDED_FILES (e.g.
+# `gate-rules-guard.yml`) will require both labels — correct, as it is both a CI change and a
+# gate-rules change.
 #
 # LIMITS (same class as gate-rules-guard.sh, stated for completeness):
 #   1. Acknowledgement gate, not independent-reviewer gate. Label added by the PR author.
@@ -57,6 +59,8 @@ GUARDED_FILES=(
   # CI-HOSTED: the runs-on Invariant check and the hosted provisioning (review M1).
   ci/test-runs-on-split.sh
   scripts/ci-provision.sh
+  # B2-P0: the gate that keeps agent skill trees (.claude/, .codex/) out of the repo.
+  ci/test-vendored-skills.sh
 )
 is_guarded_file() {
   local g

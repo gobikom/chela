@@ -28,6 +28,8 @@ __pycache__/
 chela111-startup-marker-*
 
 # PRP Framework - generated adapters (recreate with: cd .prp && ./scripts/install.sh)
+# .claude/ and .codex/ are agent-local installs and are never committed (B2-P0):
+# ci/test-vendored-skills.sh fails if anything under them is tracked or this ignore is dropped.
 .claude/
 .claude-plugin/
 .codex/

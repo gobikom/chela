@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Gate-rules guard (chela#417) — the rules that gate this repo live INSIDE it.
 #
+# Since B2-P0 the repo tracks no agent tree at all: ci/test-vendored-skills.sh fails any
+# commit that carries one, and agents use their installed gate skill. This guard stays as
+# the labelled backstop: a PR that adds a gate layout anywhere still needs the label.
+# The rest of this header describes the layout as it was when the tree was vendored.
+#
 # `<root>/skills/gate/` under any agent root (`.claude/`, `.codex/`, … — matched structurally, see is_gate_path) holds the rules (`rules/*.yaml`: `merge.required`, the LOC-budget
 # policy, the review-artifact requirement) AND the code that loads and enforces them
 # (`scripts/*.ts`, `SKILL.md`). All of it is force-added (`.claude/` is gitignored), so the
