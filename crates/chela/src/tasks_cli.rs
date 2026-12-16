@@ -4,14 +4,17 @@
 //! `ensure_schema`); only tasks whose `cwd` equals the canonical current directory are shown
 //! unless `--all-cwd`; `spec_json`/`result_json` appear only in `show`, and a lease token or
 //! an event payload never; every printed string goes through the session redactor.
-//! The current directory is `canonicalize`d (falling back to the raw path), as intake stores it.
+//! The current directory is `canonicalize`d; a failure keeps the raw path, with a stderr note.
+//! Invariant T-RO-diag: every failure exits non-zero with a stderr line naming the step and the
+//! (redacted) cause; none reads as "no tasks", "not found" or "no ledger".
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chela_context::ledger::{self, ListFilter, TaskRow, TaskStatus};
 use chela_context::redactor::SecretRedactor;
 use chela_context::{open_read_only, SessionStore};
+use chela_kernel::secrets::LoadedSecrets;
 use chela_transport::ExitCode;
 use serde_json::{json, Value};
 
@@ -112,26 +115,69 @@ impl TasksOptions {
 
 /// Operator entry: the default store, the canonical cwd, registered secrets when loadable.
 pub fn run(options: TasksOptions) -> ExitCode {
-    let path = SessionStore::default_path();
-    let cwd = std::env::current_dir()
-        .map(|dir| canonical_cwd(&dir))
-        .unwrap_or_default();
-    let redactor = crate::sessions::load_session_redactor(&mut std::io::stderr());
-    run_with(
-        &options,
-        &path,
-        &cwd,
-        &redactor,
-        &mut std::io::stdout(),
-        &mut std::io::stderr(),
-    )
+    let (path, mut err) = (SessionStore::default_path(), std::io::stderr());
+    let r = redactor_or_pattern(chela_kernel::secrets::load_secrets(None), &mut err);
+    let Some(cwd) = scope_cwd(std::env::current_dir(), options.all_cwd, &r, &mut err) else {
+        return ExitCode::TaskFailed;
+    };
+    run_with(&options, &path, &cwd, &r, &mut std::io::stdout(), &mut err)
 }
 
-fn canonical_cwd(dir: &Path) -> String {
-    std::fs::canonicalize(dir)
-        .unwrap_or_else(|_| dir.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
+/// Registered secrets when loadable; else one fixed warning (never the loader's message, which
+/// can quote a config line) and the pattern-only redactor.
+fn redactor_or_pattern(
+    loaded: Result<LoadedSecrets, String>,
+    err: &mut dyn Write,
+) -> SecretRedactor {
+    loaded.map(|l| l.redactor).unwrap_or_else(|_| {
+        let _ = writeln!(err, "chela tasks: could not load registered secrets; registered secrets will not be masked (pattern scrub only)");
+        SecretRedactor::new(&std::collections::HashMap::new())
+    })
+}
+
+/// The cwd scope. An unreadable cwd is an error (never an empty scope) unless `--all-cwd`, which
+/// does not use it; a `canonicalize` failure keeps the raw path, with a note.
+fn scope_cwd(
+    dir: std::io::Result<PathBuf>,
+    all_cwd: bool,
+    r: &SecretRedactor,
+    err: &mut dyn Write,
+) -> Option<String> {
+    let dir = match dir {
+        _ if all_cwd => return Some(String::new()),
+        Ok(dir) => dir,
+        Err(e) => {
+            say(
+                r,
+                err,
+                &format!("chela tasks: cannot read the current directory: {e}"),
+            );
+            return None;
+        }
+    };
+    let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|e| {
+        let msg = format!(
+            "chela tasks: cannot canonicalize {} ({e}); scoping to the raw path",
+            dir.display()
+        );
+        say(r, err, &msg);
+        dir.clone()
+    });
+    Some(canonical.to_string_lossy().into_owned())
+}
+
+fn say(r: &SecretRedactor, err: &mut dyn Write, msg: &str) {
+    let _ = writeln!(err, "{}", r.one_line_safe(msg));
+}
+
+/// Which of `ledger_tasks`, `ledger_events` exist (`ledger::tables_present` only says "both"),
+/// so a half-present ledger is an error, not "no ledger".
+fn ledger_tables(db: &rusqlite::Connection) -> Result<[bool; 2], ledger::LedgerError> {
+    let has = |name: &str| -> rusqlite::Result<bool> {
+        let sql = "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name = ?1 COLLATE NOCASE";
+        db.query_row(sql, [name], |row| row.get(0))
+    };
+    Ok([has("ledger_tasks")?, has("ledger_events")?])
 }
 
 pub fn run_with(
@@ -142,9 +188,7 @@ pub fn run_with(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
-    let say = |err: &mut dyn Write, msg: &str| {
-        let _ = writeln!(err, "{}", redactor.one_line_safe(msg));
-    };
+    let say = |err: &mut dyn Write, msg: &str| say(redactor, err, msg);
     if !db_path.is_file() {
         let msg = format!("chela tasks: no session store at {}", db_path.display());
         say(err, &msg);
@@ -153,7 +197,10 @@ pub fn run_with(
     let db = match open_read_only(db_path) {
         Ok(db) => db,
         Err(error) => {
-            say(err, &format!("chela tasks: {error}"));
+            say(
+                err,
+                &format!("chela tasks: could not open the session store: {error}"),
+            );
             return ExitCode::TaskFailed;
         }
     };
@@ -161,8 +208,8 @@ pub fn run_with(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-    let text = match ledger::tables_present(&db) {
-        Ok(false) => {
+    let text = match ledger_tables(&db) {
+        Ok([false, false]) => {
             let msg = format!("chela tasks: no task ledger in {}", db_path.display());
             say(err, &msg);
             match options.command {
@@ -171,8 +218,21 @@ pub fn run_with(
                 Command::Show(_) => return ExitCode::TaskFailed,
             }
         }
+        Ok([tasks, events]) if !(tasks && events) => {
+            let missing = if tasks {
+                "ledger_events"
+            } else {
+                "ledger_tasks"
+            };
+            let path = db_path.display();
+            say(
+                err,
+                &format!("chela tasks: incomplete task ledger in {path}: no {missing} table"),
+            );
+            return ExitCode::TaskFailed;
+        }
         Err(e) => Err(e),
-        Ok(true) => match &options.command {
+        Ok(_) => match &options.command {
             Command::List {
                 status,
                 batch_id,
@@ -205,10 +265,19 @@ pub fn run_with(
     match text {
         Ok(text) => match writeln!(out, "{text}") {
             Ok(()) => ExitCode::Clean,
-            Err(_) => ExitCode::Internal,
+            Err(e) => {
+                say(
+                    err,
+                    &format!("chela tasks: could not write the output: {e}"),
+                );
+                ExitCode::Internal
+            }
         },
-        Err(_) => {
-            say(err, "chela tasks: could not read the task ledger");
+        Err(e) => {
+            say(
+                err,
+                &format!("chela tasks: could not read the task ledger: {e}"),
+            );
             ExitCode::TaskFailed
         }
     }
@@ -709,19 +778,221 @@ mod tests {
         let _ = fs::remove_dir_all(&s.0);
     }
 
+    fn scope(dir: std::io::Result<PathBuf>, all_cwd: bool) -> (Option<String>, String) {
+        let mut err = Vec::new();
+        let scope = scope_cwd(
+            dir,
+            all_cwd,
+            &SecretRedactor::new(&Default::default()),
+            &mut err,
+        );
+        (scope, String::from_utf8(err).unwrap())
+    }
+
     #[cfg(unix)]
     #[test]
     fn canonical_cwd_resolves_a_symlink() {
         let home = temp_home("canon");
-        let (real, link, gone) = (home.join("real"), home.join("link"), home.join("gone"));
+        let (real, link) = (home.join("real"), home.join("link"));
         fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let want = fs::canonicalize(&real)
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        assert_eq!(canonical_cwd(&link), want);
-        assert_eq!(canonical_cwd(&gone), gone.to_string_lossy());
+        assert_eq!(scope(Ok(link), false), (Some(want), String::new()));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn canonicalize_fallback_noted() {
+        let gone = temp_home("gone").join("gone");
+        let (got, note) = scope(Ok(gone.clone()), false);
+        assert_eq!(got.as_deref(), Some(&*gone.to_string_lossy()));
+        assert!(
+            note.starts_with("chela tasks: cannot canonicalize ")
+                && note.ends_with("; scoping to the raw path\n"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn cwd_error_is_reported() {
+        let gone = || Err(std::io::Error::other("cwd-gone"));
+        let want = "chela tasks: cannot read the current directory: cwd-gone\n".to_string();
+        assert_eq!(scope(gone(), false), (None, want));
+        assert_eq!(scope(gone(), true), (Some(String::new()), String::new()));
+    }
+
+    #[test]
+    fn secrets_warning_prefix() {
+        let mut err = Vec::new();
+        let r = redactor_or_pattern(Err("line 3: KEY=raw-config-text".into()), &mut err);
+        let err = String::from_utf8(err).unwrap();
+        assert!(
+            r.is_empty() && err.starts_with("chela tasks: ") && !err.contains("raw-config-text"),
+            "{err}"
+        );
+        assert!(
+            err.contains("registered secrets will not be masked"),
+            "{err}"
+        );
+    }
+
+    /// A store holding only the given DDL (no ledger API, no triggers).
+    fn raw_store(name: &str, ddl: &str) -> (PathBuf, PathBuf) {
+        let home = temp_home(name);
+        let db = home.join("sessions.db");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(ddl)
+            .unwrap();
+        (home, db)
+    }
+
+    #[test]
+    fn partial_ledger_is_error() {
+        let (home, db) = raw_store("partial", "CREATE TABLE ledger_tasks (x)");
+        let want = format!(
+            "chela tasks: incomplete task ledger in {}: no ledger_events table\n",
+            db.display()
+        );
+        for line in ["list", "list --json", "show 1"] {
+            assert_eq!(
+                run_args(&db, A, line),
+                (ExitCode::TaskFailed, String::new(), want.clone()),
+                "{line}"
+            );
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn ledger_error_cause_is_printed() {
+        let (home, db) = raw_store(
+            "badschema",
+            "CREATE TABLE ledger_tasks (x); CREATE TABLE ledger_events (y)",
+        );
+        for line in ["list", "show 1"] {
+            let (code, out, err) = run_args(&db, A, line);
+            assert!(
+                code == ExitCode::TaskFailed && out.is_empty(),
+                "{line}: {err}"
+            );
+            let cause = err
+                .strip_prefix("chela tasks: could not read the task ledger: ")
+                .unwrap_or_else(|| panic!("{err}"));
+            assert!(cause.contains("no such column"), "{line}: {err}");
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn stdout_write_failure_reported() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("stdout-closed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let s = seed("closed");
+        let mut err = Vec::new();
+        let r = SecretRedactor::new(&Default::default());
+        let code = run_with(&parse("list").unwrap(), &s.1, A, &r, &mut Closed, &mut err);
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(
+            (code, err.as_str()),
+            (
+                ExitCode::Internal,
+                "chela tasks: could not write the output: stdout-closed\n"
+            )
+        );
+        let _ = fs::remove_dir_all(&s.0);
+    }
+
+    /// Every free-text field holds a distinct registered value, so each printed field must show
+    /// its own marker and no raw value (`gate_decision` is registered to cover the event kind).
+    #[test]
+    fn every_printed_field_is_redacted() {
+        let home = temp_home("allfields");
+        let db = home.join("sessions.db");
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        chela_context::store::ensure_schema(&conn).unwrap();
+        let mut l = Ledger::new(&mut conn, &SystemClock);
+        let task = |key: &str| NewTask {
+            cwd: "/v-cwd".into(),
+            queue: "v-queue".into(),
+            dedupe_key: Some(format!("v-key{key}")),
+            batch_id: Some("v-batch".into()),
+            spec_json: r#"{"s":"v-spec"}"#.into(),
+            max_attempts: 3,
+        };
+        let failed = l.submit(&task("1"), "v-actor").unwrap().id;
+        let lease = l
+            .lease_next("/v-cwd", "v-queue", "v-owner", 600_000)
+            .unwrap()
+            .unwrap()
+            .lease;
+        let (reason, result_json) = ("v-reason".into(), Some(r#"{"r":"v-result"}"#.into()));
+        l.complete(
+            &lease,
+            Outcome::Failed {
+                reason,
+                result_json,
+            },
+        )
+        .unwrap();
+        let leased = l.submit(&task("2"), "v-actor").unwrap().id;
+        l.lease_next("/v-cwd", "v-queue", "v-owner", 600_000)
+            .unwrap()
+            .unwrap();
+        l.append_event(
+            leased,
+            EventKind::GateDecision,
+            "{}",
+            Some("v-disp"),
+            "k",
+            "v-actor",
+        )
+        .unwrap();
+        drop(conn);
+        let names = [
+            "cwd", "queue", "key", "batch", "spec", "actor", "owner", "reason", "result", "disp",
+        ];
+        let mut known: std::collections::HashMap<String, String> = names
+            .iter()
+            .map(|n| (n.to_uppercase(), format!("v-{n}")))
+            .collect();
+        known.insert("KIND".into(), "gate_decision".into());
+        let r = SecretRedactor::new(&known);
+        let mut all = [String::new(), String::new()];
+        for (i, json) in [(0, ""), (1, " --json")] {
+            for cmd in [
+                "list".to_string(),
+                format!("show {failed}"),
+                format!("show {leased}"),
+            ] {
+                let o = parse(&format!("{cmd} --all-cwd{json}")).unwrap();
+                let mut out = Vec::new();
+                assert_eq!(
+                    run_with(&o, &db, A, &r, &mut out, &mut Vec::new()),
+                    ExitCode::Clean
+                );
+                all[i].push_str(&String::from_utf8(out).unwrap());
+            }
+        }
+        for (text, human) in all.iter().zip([true, false]) {
+            assert!(
+                !text.contains("v-") && !text.contains("gate_decision"),
+                "{text}"
+            );
+            for key in known.keys().filter(|k| !(human && *k == "DISP")) {
+                assert!(text.contains(&format!("[REDACTED:{key}]")), "{key}: {text}");
+            }
+        }
         let _ = fs::remove_dir_all(&home);
     }
 
