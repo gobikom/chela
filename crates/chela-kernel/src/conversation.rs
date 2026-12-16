@@ -29,6 +29,9 @@ use crate::compact::{
 use crate::prompt::{render_goal, render_task_state};
 use crate::wake::{clean_why, parse_goal_state, GoalState};
 
+mod inbound;
+pub use inbound::MailStatus;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiRequest {
     pub system_prompt: Vec<String>,
@@ -3020,6 +3023,8 @@ pub struct ConversationRuntime<C, T> {
     /// so the retry loop's rollback can re-offer them — the rollback truncates
     /// the injected message too.
     steers_taken_this_turn: Vec<String>,
+    /// chela#43 P2-b: mail pulled into this session and not yet acked (`inbound`).
+    mail: inbound::Inbound,
 }
 
 impl CompletedTask {
@@ -3229,6 +3234,7 @@ where
             interrupt_token: None,
             steering: None,
             steers_taken_this_turn: Vec::new(),
+            mail: inbound::Inbound::default(),
         }
     }
 
@@ -3567,6 +3573,11 @@ where
     pub fn restore_task_state(&mut self, state: TaskState) {
         self.task_state = Some(state);
         self.notify_task_state();
+    }
+
+    /// chela#43 P2-b: the mail state the P2-c2 poller reads (idle, acks, excluded ids).
+    pub fn mail_status(&self) -> std::sync::Arc<std::sync::Mutex<MailStatus>> {
+        self.mail.status()
     }
 
     /// chela#412: access the session store (if any) for continuation/migration queries.
@@ -5079,7 +5090,13 @@ where
     /// persistence instead of failing the caller.
     fn persist_session(&mut self) {
         if let Some(store) = &mut self.session_store {
-            if let Err(error) = store.save_turn(&self.session, self.turn_number, &self.spend) {
+            let (turn, spend) = (self.turn_number, self.spend);
+            let saved = self
+                .mail
+                .save(&mut self.session, store, |st, s, acks, clock| {
+                    st.save_turn_acking(s, turn, &spend, acks, clock)
+                });
+            if let Err(error) = saved {
                 let _ = writeln!(
                     std::io::stderr(),
                     "[chela] WARNING: session save failed: {error} — persistence degraded"
@@ -5145,8 +5162,12 @@ where
                     .map_or("unpriced", |(_, source)| source.as_str())
             });
             let record = completed.to_archived_record(&bookmark.start_spend, &self.spend, source);
-            let saved =
-                store.archive_and_save(&record, &self.session, self.turn_number, &self.spend);
+            let (turn, spend) = (self.turn_number, self.spend);
+            let saved = self
+                .mail
+                .save(&mut self.session, store, |st, s, acks, clock| {
+                    st.archive_and_save_acking(&record, s, turn, &spend, acks, clock)
+                });
             if let Err(error) = saved {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -5179,6 +5200,7 @@ where
         self.api_client.reset_conversation()?;
         let context_window = self.usage_tracker.context_window_size();
         self.session = Session::new();
+        self.mail.reset();
         self.turn_number = 0;
         self.task_state = None;
         // chela#554 review I1 (dev-glm): step tracking is task-scoped — a
@@ -5574,6 +5596,9 @@ where
             None
         };
         self.session = result.compacted_session;
+        // chela#43 P2-b (R4.1): mail whose message compaction removed or rewrote is re-offered.
+        self.mail
+            .audit(&mut self.session, self.session_store.as_mut());
         // chela#844 W3-4 review (silent-failure-hunter, Critical): the PR's
         // own "Sibling sweep" only checked the success path — a PostCompact
         // hook failure (nonzero exit, timeout, spawn failure) reached only
@@ -5693,10 +5718,13 @@ where
                 pre_compact_outcome: outcome,
             });
         }
+        // chela#43 P2-b: a manual compaction is its own mail turn (re-offers end with it).
+        self.mail.turn_start();
         let summary = self.compact_with(&trigger);
         // chela#870 R1: `/compact` runs between turns, so no turn-end save records its
         // summariser call's spend; a resume would otherwise seed without it.
         self.persist_session();
+        self.mail.turn_end();
         let summary = summary?;
         Ok(ManualCompactReport {
             outcome: summary.outcome,
@@ -5729,8 +5757,16 @@ where
     /// in `RuntimeError::exhausted_retries` so the caller archives the
     /// task instead of keeping the session live.
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
+        // chela#43 P2-b: one mail turn around every exit of the retry loop.
+        self.mail.turn_start();
+        let ended = self.run_turn_retrying(user_input.into());
+        self.mail.turn_end();
+        ended
+    }
+
+    fn run_turn_retrying(&mut self, user_input: String) -> Result<TurnSummary, RuntimeError> {
         self.refuse_turn_if_goal_unloaded()?;
-        let input_str: String = user_input.into();
+        let input_str = user_input;
         // chela#517 A3: user-input dedup — content-hash + time-window, ONCE
         // per logical input (here, not in run_turn_inner, so the transient
         // retry loop below never mistakes a retry for a duplicate). The
@@ -6132,6 +6168,8 @@ where
 
     fn rollback_to_snapshot(&mut self, snapshot: &TurnSnapshot) {
         self.session.messages.truncate(snapshot.message_count);
+        self.mail
+            .rollback(&self.session, self.session_store.as_mut());
         NUDGE_SENT_THIS_TURN.with(|c| c.set(snapshot.nudge_sent));
         WRITE_WARNED_THIS_TASK.with(|c| c.set(snapshot.write_warned));
         self.turn_number = snapshot.turn_number;
@@ -6352,6 +6390,9 @@ where
                 self.session
                     .push(ConversationMessage::injected_text(notices.join("\n\n")));
             }
+            // chela#43 P2-b: pending mail lands after notices and before steers.
+            self.mail
+                .drain(&mut self.session, self.session_store.as_ref());
             // chela#839: steers land at the same injection point — turn start
             // and every batch boundary, as ONE user message — after the
             // interrupt check, so STOP in the same step wins and the inbox
