@@ -413,7 +413,8 @@
 # 14218 to 14278 (G2 chela#1414 chela#1405, loc_bump): exact +60, capability.rs held_root_ok and HeldRoot, Malformed parse causes, normalised parent tools, empty session id, escaped error text, three scrubbed sandbox env vars. Measured 14218 at origin/main 903b213e and 14278 at this head via scripts/loc-gate.sh. No cap lowered.
 # 14278 to 14288 (G2 fix round 1 chela#1414, loc_bump): exact +10, single-token tool names, profile via the CLI parser, held profile and sandbox parsed before inherit. Measured 14278 at b3abd9df and 14288 at this head via scripts/loc-gate.sh. No cap lowered.
 # 14331 -> 14640 (chela#43 P2-b kernel mail, loc_bump): exact +309, new conversation/inbound.rs (Inbound bookkeeping, drain, acking save with stripped applied and the clock retry, R4.1 audit, rollback charge, reset, MailStatus with turns_ended) and its hooks in conversation.rs (drain point, persist and archive saves, rollback, reset, compaction audit, run_turn and compact_manual mail turns, mail_status). Measured 14331 at origin/main f5ddb34c, 14640 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 14640
+# 14640 -> 14767 (chela#43 P2-c2a mail wake + #97, loc_bump): exact +127, WakeSource::Mail (coalesce, render, source_tag) and the pure MailTrigger level trigger with 5 s to 300 s backoff in wake.rs; MailFault on MailStatus, the stderr warn helper, the failed-bump slot release, the uncharged clock fault, the pre-push group hash and the idle flag in conversation/inbound.rs; the archive-between-turns mail turn in conversation.rs. Measured 14640 at origin/main a22708c7, 14767 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 14767
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1128,7 +1129,8 @@ chela-providers = 12599
 # 9463 -> 9511 (chela#93 round-1 fix F1, loc_bump): exact +48, bump_attempt bound to the row's addressed session (and its NotOwner classifier), open_writer's MailError::Open naming the path, symlink_metadata freshness, bare-file-name parent, scoped umask guard, the versioned table-definition conflict text and the docs. Measured 9463 at 8393ebf4, 9511 at this head via scripts/loc-gate.sh. No cap lowered.
 # 9511 -> 9758 (chela#43 P2-a2 mail provenance + ack, loc_bump): exact +247, ConversationMessage.mail_ids with injected_mail and its JSON (omit when empty, lenient parse) in session.rs; render_mail_block/render_mail, MailAck/AckOutcome/SaveAcks, mailbox_set_sql (recursive CTE, migrated_at, 32 hops), ack_in_tx (coverage (c) in Rust, (a)(b)(d) and the cwd rule in one guarded UPDATE), reconcile_in_tx and bump_attempt widened to the mailbox set in mailbox.rs; save_turn_acking / archive_and_save_acking through sync_and_ack_in_tx and the Drop guard keeping migrated in store.rs. Measured 9511 at origin/main cbac894d, 9758 at this head via scripts/loc-gate.sh. No cap lowered.
 # 9758 -> 9891 (chela#43 P2-b pull API and #95 follow-ups, loc_bump): exact +133, pull_pending with DRAIN_MAX_ITEMS/DRAIN_MAX_BYTES, route_sql shared by ack and pull, NotProvenReason and its diagnosis, group_hash, header-line neutralising in render_mail_block, must_use SaveAcks in mailbox.rs; StoreError::Clock and the mail_pull/mail_bump wrappers in store.rs. Measured 9758 at origin/main f5ddb34c, 9891 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-context = 9891
+# 9891 -> 9923 (chela#43 P2-c2a mail probe, loc_bump): exact +32, SessionStore::mail_probe and MailProbe::eligible (the pull_pending query on its own connection, owner token kept private) in store.rs. Measured 9891 at origin/main a22708c7, 9923 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-context = 9923
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1940,7 +1942,8 @@ chela-tui = 4500
 # 19255 -> 19315 (B-FX #58/#60/#61, loc_bump): exact +60, TTY_LOCK with bounded forced restore, OWNED published with the claim, BusyEcho only while owned, retryable RESTORE_FAILED, the sweep/restore seams and restore-before-report order, the SIGINT mutex released before the idle hint. Measured 19255 at base 3cff35a, 19315 at head, via scripts/loc-gate.sh. No cap lowered.
 # 19315 -> 19343 (B-FX fix round 1, loc_bump): exact +28, idle hints on a helper thread with a bounded fallback (note_or, signal_hint_sink), the duplicate loop flush removed, the stated worst-case bound, bounded session second-signal line and escape-write error. Measured 19315 at 227c25f, 19343 at head, via scripts/loc-gate.sh. No cap lowered.
 # 19343 -> 19762 (chela#1388 P1-b, loc_bump): exact +419, the read-only `chela tasks list|show` CLI (tasks_cli.rs) and its main.rs wiring; +66 of it is the round-1 fix (failures name their step and cause). Measured 19343 at base 4da60254, 19762 at head via scripts/loc-gate.sh. No cap lowered.
-chela = 19762
+# 19762 -> 19819 (chela#43 P2-c2a mail wake wiring, loc_bump): exact +57, MailPoll (status, probe, trigger) polled by the chela-wake thread, the Mail announce arm and the spawn_wake_thread wiring in proactive.rs and main.rs. Measured 19762 at origin/main a22708c7, 19819 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 19819
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2318,7 +2321,8 @@ chela = 19762
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 97914
+max = 98130
+# feat/1388-p2c2a-mail-wake: total 97914 -> 98130, the chela-kernel (+127), chela-context (+32) and chela (+57) raises above (+216). Measured 97914 at origin/main a22708c7, 98130 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p2b-kernel-mail: total 97472 -> 97914, the chela-context (+133) and chela-kernel (+309) raises above (+442). Measured 97472 at origin/main f5ddb34c, 97914 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p2a2-mail-ack: total 97225 -> 97472, the chela-context raise above (+247). Measured 97225 at origin/main cbac894d, 97472 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p2a1c-mailbox-ops round-1 fix: total 97177 -> 97225, the chela-context raise above (+48). Measured 97177 at 8393ebf4, 97225 at this head via scripts/loc-gate.sh. No cap lowered.

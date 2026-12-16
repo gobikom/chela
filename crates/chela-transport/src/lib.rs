@@ -611,7 +611,7 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         /// chela#999 PR-1: what started a `--proactive` wake turn (`timer`,
-        /// `background_done`, or both joined with `+`). Absent on human turns.
+        /// `background_done`, `mail`, or those present joined with `+`). Absent on human turns.
         #[serde(skip_serializing_if = "Option::is_none")]
         wake_source: Option<String>,
     },

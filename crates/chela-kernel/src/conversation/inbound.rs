@@ -13,6 +13,7 @@
 //! is `unacked ∪ reoffer`; [`MailStatus`] publishes it for the P2-c2 poller.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -24,6 +25,7 @@ use chela_context::{ConversationMessage, Session, SessionStore, StoreError};
 /// delivered; the ids this process holds unacked (not eligible); `disabled` after ownership
 /// was lost, when the process never drains again; `turns_ended` counts turn ends (a manual
 /// compaction is one too), so a poller that missed the idle edge still sees a turn end.
+/// `fault` (#97) names a persistent failure the poller must not wake into.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MailStatus {
     pub idle: bool,
@@ -31,6 +33,15 @@ pub struct MailStatus {
     pub excluded: Vec<i64>,
     pub disabled: bool,
     pub turns_ended: u64,
+    pub fault: Option<MailFault>,
+}
+
+/// #97: the last pull failed, or the last acking save could not read the ledger clock.
+/// Cleared by the next pull, or acking save, that works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailFault {
+    PullFailing,
+    ClockFailing,
 }
 
 /// One injected row: its carrying message, the mail turn it was injected in, and the sha256 of
@@ -45,10 +56,17 @@ struct MailEntry {
 /// A pull's DB error is logged once per process; the turn goes on without mail.
 static DRAIN_FAILED: AtomicBool = AtomicBool::new(false);
 
+/// A turn-path line on stderr; a closed stderr is ignored, never a panic (#97).
+fn warn(line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 pub(crate) struct Inbound {
     unacked: Vec<MailEntry>,
     reoffer: Vec<i64>,
     disabled: bool,
+    fault: Option<MailFault>,
+    in_turn: bool,
     /// A counter of `run_turn` calls (and manual compactions); never rolled back.
     turn: u64,
     /// Rows charged an attempt in this turn: each at most once.
@@ -69,6 +87,8 @@ impl Default for Inbound {
             unacked: Vec::new(),
             reoffer: Vec::new(),
             disabled: false,
+            fault: None,
+            in_turn: false,
             turn: 0,
             bumped: HashSet::new(),
             acks: 0,
@@ -82,6 +102,12 @@ impl Default for Inbound {
 fn text_hash(session: &Session, id: u64) -> Option<[u8; 32]> {
     let msg = session.messages.iter().find(|m| m.id == id)?;
     Some(mailbox::group_hash(&msg.plain_text()))
+}
+
+fn strip(session: &mut Session, message_id: u64, mail_id: i64) {
+    if let Some(m) = session.messages.iter_mut().find(|m| m.id == message_id) {
+        m.mail_ids.retain(|&id| id != mail_id);
+    }
 }
 
 impl Inbound {
@@ -103,10 +129,17 @@ impl Inbound {
             excluded,
             disabled: self.disabled,
             turns_ended: self.turns_ended,
+            fault: self.fault,
         };
     }
 
+    /// No mail turn is open (#97: an archive between turns opens its own).
+    pub(crate) fn idle(&self) -> bool {
+        !self.in_turn
+    }
+
     pub(crate) fn turn_start(&mut self) {
+        self.in_turn = true;
         self.turn += 1;
         self.bumped.clear();
         self.acks = 0;
@@ -115,6 +148,7 @@ impl Inbound {
 
     /// R3 B-1: re-offered rows become eligible when the turn ends, not when the next starts.
     pub(crate) fn turn_end(&mut self) {
+        self.in_turn = false;
         self.reoffer.clear();
         self.turns_ended += 1;
         self.publish(true);
@@ -135,19 +169,21 @@ impl Inbound {
         let rows = match store.mail_pull(&self.excluded()) {
             Ok(rows) => rows,
             Err(error) => {
+                self.fault = Some(MailFault::PullFailing);
                 if !DRAIN_FAILED.swap(true, Ordering::Relaxed) {
-                    eprintln!("[chela] mail drain failed: {error}");
+                    warn(format_args!("[chela] mail drain failed: {error}"));
                 }
                 return;
             }
         };
+        self.fault = self.fault.filter(|f| *f != MailFault::PullFailing);
         if rows.is_empty() {
             return;
         }
         let ids = rows.iter().map(|r| r.id).collect();
-        let text = mailbox::render_mail(&rows);
-        let message_id = session.push(ConversationMessage::injected_mail(text, ids));
-        let group_hash = text_hash(session, message_id).unwrap_or_default();
+        let msg = ConversationMessage::injected_mail(mailbox::render_mail(&rows), ids);
+        let group_hash = mailbox::group_hash(&msg.plain_text());
+        let message_id = session.push(msg);
         for row in rows {
             self.unacked.push(MailEntry {
                 mail_id: row.id,
@@ -158,15 +194,23 @@ impl Inbound {
         }
     }
 
-    /// One owning-turn attempt (R2 F3), at most once per row per turn.
+    /// One owning-turn attempt (R2 F3), at most once per row per turn; a bump that failed
+    /// frees its slot (#97), so a later path in the turn may record it.
     fn charge(&mut self, id: i64, store: Option<&mut SessionStore>) {
         let Some(store) = store.filter(|_| self.bumped.insert(id)) else {
             return;
         };
         match store.mail_bump(id) {
-            Ok(MailState::Poisoned) => eprintln!("[chela] mail #{id} poisoned after 5 attempts"),
+            Ok(MailState::Poisoned) => {
+                warn(format_args!("[chela] mail #{id} poisoned after 5 attempts"))
+            }
             Ok(_) => {}
-            Err(error) => eprintln!("[chela] mail #{id}: attempt not recorded: {error}"),
+            Err(error) => {
+                self.bumped.remove(&id);
+                warn(format_args!(
+                    "[chela] mail #{id}: attempt not recorded: {error}"
+                ));
+            }
         }
     }
 
@@ -190,13 +234,7 @@ impl Inbound {
             .partition(|e| stale.contains(&e.message_id));
         self.unacked = kept;
         for entry in lost {
-            if let Some(m) = session
-                .messages
-                .iter_mut()
-                .find(|m| m.id == entry.message_id)
-            {
-                m.mail_ids.retain(|&id| id != entry.mail_id);
-            }
+            strip(session, entry.message_id, entry.mail_id);
             self.reoffer.push(entry.mail_id);
             self.charge(entry.mail_id, store.as_deref_mut());
         }
@@ -240,14 +278,23 @@ impl Inbound {
             .collect();
         let mut saved = save(store, session, &acks, &*self.clock);
         if let Err(StoreError::Clock(why)) = &saved {
-            eprintln!("[chela] WARNING: ledger clock unreadable ({why}); saving without mail acks");
+            warn(format_args!(
+                "[chela] WARNING: ledger clock unreadable ({why}); saving without mail acks"
+            ));
+            self.fault = Some(MailFault::ClockFailing);
+            // #97: a clock fault is not the row's fault, so it charges no attempt.
+            self.bumped.extend(acks.iter().map(|a| a.mail_id));
             saved = save(store, session, &[], &*self.clock);
+        } else if saved.is_ok() && !acks.is_empty() {
+            self.fault = self.fault.filter(|f| *f != MailFault::ClockFailing);
         }
         let acked = match saved {
             Ok(acked) => acked,
             Err(StoreError::OwnershipLost) => {
                 if !self.disabled {
-                    eprintln!("[chela] mail disabled: this process lost the session");
+                    warn(format_args!(
+                        "[chela] mail disabled: this process lost the session"
+                    ));
                 }
                 self.disabled = true;
                 return Err(StoreError::OwnershipLost);
@@ -256,9 +303,7 @@ impl Inbound {
             Err(error) => return Err(error),
         };
         for &(message_id, id) in &acked.stripped {
-            if let Some(m) = session.messages.iter_mut().find(|m| m.id == message_id) {
-                m.mail_ids.retain(|&x| x != id);
-            }
+            strip(session, message_id, id);
         }
         for &(ack, outcome) in &acked.outcomes {
             let what = match outcome {
@@ -271,16 +316,18 @@ impl Inbound {
                 AckOutcome::Poisoned => Some("poisoned"),
                 // Stripped above; the audit below re-offers it and charges it (not forever).
                 AckOutcome::NotProven(why) => {
-                    eprintln!(
-                        "[chela] mail #{} not proven ({why:?}); re-offered",
-                        ack.mail_id
-                    );
+                    let id = ack.mail_id;
+                    warn(format_args!(
+                        "[chela] mail #{id} not proven ({why:?}); re-offered"
+                    ));
                     continue;
                 }
             };
             if let Some(what) = what {
                 let id = ack.mail_id;
-                eprintln!("[chela] mail #{id} was {what} after it was shown to the model");
+                warn(format_args!(
+                    "[chela] mail #{id} was {what} after it was shown to the model"
+                ));
             }
             self.unacked.retain(|e| e.mail_id != ack.mail_id);
         }
@@ -293,21 +340,27 @@ impl Inbound {
 mod tests {
     use super::super::{
         ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError, SkillExecution,
-        SkillPreparer, StreamOutcome, TaskOutcome, ToolError, ToolExecutor,
+        SkillPreparer, StreamOutcome, TaskOutcome, TokenUsage, ToolError, ToolExecutor,
     };
     use super::*;
+    use crate::wake::{self, MailTrigger, Stop, WakeEvent, WakeHub, WakeSource, MIN_WAKE_GAP};
     use crate::PermissionPolicy;
     use chela_context::ledger::LedgerError;
     use chela_context::mailbox::{MailRow, MailStore};
+    use chela_context::store::MailProbe;
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::rc::Rc;
+    use std::time::{Duration, Instant};
 
-    /// One scripted provider answer; `Do` runs first and answers nothing.
+    /// One scripted provider answer; `Do` runs first and answers nothing. `Big` is a tool call
+    /// reporting 90% context use (the budget trigger); `Overflow` a context overflow error.
     enum Step {
         Tool,
+        Big,
         Text,
         Fail(bool),
+        Overflow,
         Do(Box<dyn FnOnce()>),
     }
     type Steps = Rc<RefCell<VecDeque<Step>>>;
@@ -327,18 +380,25 @@ mod tests {
                 f();
                 step = self.0.borrow_mut().pop_front();
             }
+            let big = matches!(step, Some(Step::Big));
             let event = match step {
                 _ if summary && self.1 => return Err(RuntimeError::new("summariser down")),
                 _ if summary => AssistantEvent::TextDelta("they did some work".into()),
-                Some(Step::Tool) => {
+                Some(Step::Tool | Step::Big) => {
                     let (id, name, input) = ("t".into(), "noop".into(), "{}".into());
                     AssistantEvent::ToolUse { id, name, input }
                 }
                 Some(Step::Fail(true)) => return Err(RuntimeError::transient("blip")),
                 Some(Step::Fail(false)) => return Err(RuntimeError::new("fatal")),
+                Some(Step::Overflow) => return Err(RuntimeError::new("context_length_exceeded")),
                 _ => AssistantEvent::TextDelta("ok".into()),
             };
-            let events = vec![event, AssistantEvent::MessageStop];
+            let input_tokens = 900 * u32::from(big);
+            let usage = AssistantEvent::Usage(TokenUsage {
+                input_tokens,
+                ..TokenUsage::default()
+            });
+            let events = vec![event, usage, AssistantEvent::MessageStop];
             Ok(StreamOutcome {
                 events,
                 provider_finished: true,
@@ -383,19 +443,27 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
-    fn h_with(notices: Vec<String>, summary_fails: bool) -> H {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.db");
-        let store = SessionStore::open_or_create(&path, "m", "/w").unwrap();
-        let sid = store.session_id().to_string();
+    type Rt = ConversationRuntime<Api, Tools>;
+
+    /// A runtime on its own new session in the DB at `path`.
+    fn runtime(path: &std::path::Path, notices: Vec<String>, fails: bool) -> (Rt, Steps) {
+        let store = SessionStore::open_or_create(path, "m", "/w").unwrap();
         let steps = Steps::default();
-        let api = Api(Rc::clone(&steps), summary_fails);
+        let api = Api(Rc::clone(&steps), fails);
         let policy = PermissionPolicy::allow_all();
         let mut rt = ConversationRuntime::new(Session::new(), api, Tools(notices), policy, vec![])
             .with_session_store(store)
             .with_retry_backoff_base(0.0)
             .with_context_window(1_000);
         rt.mail.clock = Box::new(Clock(true));
+        (rt, steps)
+    }
+
+    fn h_with(notices: Vec<String>, summary_fails: bool) -> H {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let (rt, steps) = runtime(&path, notices, summary_fails);
+        let sid = rt.session_store().unwrap().session_id().to_string();
         let db = MailStore::open_writer(&path).unwrap();
         H {
             rt,
@@ -476,6 +544,63 @@ mod tests {
         fn degraded(&self) -> bool {
             self.rt.session_store().unwrap().is_degraded()
         }
+        /// Every committed message in the DB that lists `id`: `(session, message)`.
+        fn carriers(&mut self, id: i64) -> Vec<(String, i64)> {
+            let q = "SELECT m.session_id, m.message_id FROM messages m, \
+                     json_each(m.message_json, '$.mail_ids') j WHERE j.value=?1 ORDER BY 1, 2";
+            let db = self.db.conn();
+            let mut st = db.prepare(q).unwrap();
+            let rows = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(Result::unwrap).collect()
+        }
+        /// Ten old user messages, so a compaction summarises everything before them.
+        fn fill(&mut self) {
+            for _ in 0..10 {
+                let text = ConversationMessage::user_text("x".repeat(100));
+                self.rt.session.push(text);
+            }
+        }
+        fn waker(&self) -> W {
+            let hub = WakeHub::new(MIN_WAKE_GAP);
+            hub.arm();
+            let probe = self.rt.session_store().unwrap().mail_probe().unwrap();
+            let (trig, t0) = (MailTrigger::default(), Instant::now());
+            W {
+                hub,
+                trig,
+                probe,
+                t0,
+                offers: 0,
+                wakes: vec![],
+            }
+        }
+        /// The poll loop on a fake clock, one tick a second from `from` to `to`: the trigger
+        /// polls, and every wake the hub gives runs as a turn.
+        fn run_wakes(&mut self, w: &mut W, from: u64, to: u64) {
+            for sec in from..to {
+                let now = w.t0 + Duration::from_secs(sec);
+                let (st, probe) = (self.status(), &w.probe);
+                w.offers += usize::from(
+                    w.trig
+                        .poll(now, &st, &w.hub, |ex| probe.eligible(ex).unwrap()),
+                );
+                if let Some(event) = w.hub.take(now, &Stop::None) {
+                    let line = format!("{} #{}", wake::render(&event), w.wakes.len());
+                    w.wakes.push(event);
+                    self.rt.run_turn(line).unwrap();
+                }
+            }
+        }
+    }
+
+    /// The wake side (P2-c2a): an armed hub, the level trigger and this session's probe.
+    struct W {
+        hub: WakeHub,
+        trig: MailTrigger,
+        probe: MailProbe,
+        t0: Instant,
+        offers: usize,
+        wakes: Vec<WakeEvent>,
     }
 
     /// B7: pending mail at turn start is one injected message after notices, before steers,
@@ -807,23 +932,32 @@ mod tests {
         h.delivered(m);
     }
 
-    /// #95 item 2: an unreadable clock (typed `StoreError::Clock`) costs the mail its ack,
-    /// never the save; the row is re-offered and delivered once the clock reads.
+    /// #95 item 2 + #97 items 3/4: an unreadable clock costs the mail its ack, never the save,
+    /// and charges no attempt (a persistent clock fault never poisons). `ClockFailing` is
+    /// published and the poller offers nothing while it holds; once the clock reads, the row
+    /// is delivered and the fault clears.
     #[test]
-    fn clock_error_saves_without_acks() {
+    fn fault_stops_offers_and_clock_fault_not_charged() {
         let mut h = h();
         h.rt.mail.clock = Box::new(Clock(false));
         let m = h.put("hello");
-        h.turn(vec![Step::Text]).unwrap();
+        for _ in 0..6 {
+            h.turn(vec![Step::Text]).unwrap();
+        }
         let r = h.row(m);
         assert_eq!(
             (h.degraded(), r.state, r.attempts),
-            (false, MailState::Pending, 1)
+            (false, MailState::Pending, 0)
         );
         assert!(h.committed(m).is_empty());
+        assert_eq!(h.status().fault, Some(MailFault::ClockFailing));
+        let mut w = h.waker();
+        h.run_wakes(&mut w, 0, 900);
+        assert_eq!((w.offers, w.wakes.len()), (0, 0));
         h.rt.mail.clock = Box::new(Clock(true));
         h.turn(vec![Step::Text]).unwrap();
         h.delivered(m);
+        assert_eq!(h.status().fault, None);
     }
 
     /// F5 `crash_points`: a crash after pull, after inject, after the save's sync (the clock
@@ -882,5 +1016,278 @@ mod tests {
                 "point {point}"
             );
         }
+    }
+
+    /// B21: an idle hub with mail gets `Mail` offered once; the wake turn drains and acks it,
+    /// and nothing more is offered.
+    #[test]
+    fn idle_hub_gets_mail_once_and_turn_drains_it() {
+        let mut h = h();
+        let mut w = h.waker();
+        h.run_wakes(&mut w, 0, 60);
+        assert_eq!((w.offers, w.wakes.len()), (0, 0));
+        let m = h.put("hello");
+        h.run_wakes(&mut w, 60, 1_000);
+        assert_eq!((w.offers, w.wakes.len()), (1, 1));
+        assert_eq!(w.wakes[0].sources, [WakeSource::Mail]);
+        assert_eq!(wake::source_tag(&w.wakes[0]), "mail");
+        assert_eq!(h.shown(m), 1);
+        h.delivered(m);
+    }
+
+    /// B34: nine rows, one wake drains eight; the backlog stays eligible, so a second wake is
+    /// offered after the turn and delivers the ninth. Mutation (k-mail) reds this.
+    #[test]
+    fn nine_rows_second_wake_delivers_ninth() {
+        let mut h = h();
+        let ids: Vec<i64> = (0..9).map(|k| h.put(&format!("m{k}"))).collect();
+        let mut w = h.waker();
+        h.run_wakes(&mut w, 0, 1_000);
+        assert_eq!(w.wakes.len(), 2);
+        for &m in &ids {
+            h.delivered(m);
+        }
+        assert_eq!(h.delivered(ids[0]), h.delivered(ids[7]));
+        assert_ne!(h.delivered(ids[7]), h.delivered(ids[8]));
+    }
+
+    /// B27: a degraded save holds the row unacked (excluded), so pending mail gets at most
+    /// one wake over 30 minutes.
+    #[test]
+    fn degraded_save_at_most_one_wake() {
+        let mut h = h();
+        h.sql(FAIL_SAVES);
+        let m = h.put("hello");
+        let mut w = h.waker();
+        h.run_wakes(&mut w, 0, 1_800);
+        assert_eq!(w.wakes.len(), 1);
+        assert_eq!(
+            (h.row(m).state, h.status().excluded),
+            (MailState::Pending, vec![m])
+        );
+    }
+
+    /// B43 + B44, two runtimes on one DB: (i) A acks M, migrates, B pulls nothing; (ii) A
+    /// migrates with M unacked, B delivers, A saves late; (iii) A's late save first. Every
+    /// order leaves exactly one committed message carrying M, the delivered pair; B in
+    /// another cwd pulls M only when it is `cross_cwd`.
+    #[test]
+    fn two_runtimes_one_db_exactly_one_provenance() {
+        for order in 0..3 {
+            let mut h = h();
+            if order > 0 {
+                h.sql(FAIL_SAVES);
+            }
+            let m = h.put("hello");
+            h.turn(vec![Step::Text]).unwrap();
+            h.sql("DROP TRIGGER IF EXISTS fail_save");
+            let a = h.rt.session_store().unwrap();
+            a.mark_migrated(&h.sid, "h", None).unwrap();
+            if order == 2 {
+                h.rt.persist_session();
+            }
+            let (mut b, _) = runtime(&h.path, vec![], false);
+            let bid = b.session_store().unwrap().session_id().to_string();
+            h.sql(&format!(
+                "UPDATE sessions SET parent='{}', cwd='/x' WHERE id='{bid}'",
+                h.sid
+            ));
+            b.run_turn("b0").unwrap();
+            assert_eq!(
+                h.row(m).state,
+                [MailState::Delivered, MailState::Pending][usize::from(order > 0)]
+            );
+            h.sql(&format!("UPDATE sessions SET cwd='/w' WHERE id='{bid}'"));
+            b.run_turn("b1").unwrap();
+            if order == 1 {
+                h.rt.persist_session();
+            }
+            let r = h.row(m);
+            let by = if order > 0 {
+                bid.clone()
+            } else {
+                h.sid.clone()
+            };
+            assert_eq!(
+                r.delivered_session_id.as_deref(),
+                Some(by.as_str()),
+                "{order}"
+            );
+            let at = r.delivered_msg_id.unwrap();
+            assert_eq!(h.carriers(m), [(by, at)], "{order}");
+            assert!(h.committed(m).len() <= 1);
+        }
+    }
+
+    /// B54/B55: compaction or a reset deletes M's message after its delivery; across a reopen
+    /// the row stays delivered with its fields, M is never re-injected, and no message in the
+    /// DB carries M. Mutation (u) reds this.
+    #[test]
+    fn compaction_or_reset_deletes_message_row_stays_delivered_zero_provenance() {
+        for reset in [false, true] {
+            let mut h = h();
+            let m = h.put("hello");
+            h.turn(vec![Step::Text]).unwrap();
+            let before = h.row(m);
+            h.delivered(m);
+            if reset {
+                h.rt.reset().unwrap();
+            } else {
+                h.fill();
+                h.rt.compact_manual(None).unwrap();
+            }
+            h.turn(vec![Step::Text]).unwrap();
+            assert_eq!(h.shown(m), 0, "{reset}");
+            h.db = MailStore::open_writer(&h.path).unwrap();
+            assert_eq!(h.row(m), before, "{reset}");
+            assert!(h.carriers(m).is_empty(), "{reset}");
+        }
+    }
+
+    /// #97 test gap (High): auto-compaction, by the overflow retry and by the budget trigger,
+    /// drops an unacked mail message: re-offered with one attempt, then delivered once.
+    #[test]
+    fn auto_compaction_both_triggers_reoffer_dropped_mail() {
+        for (k, step) in [Step::Overflow, Step::Big].into_iter().enumerate() {
+            let mut h = h();
+            h.sql(FAIL_SAVES);
+            let m = h.put("hello");
+            h.turn(vec![Step::Text]).unwrap();
+            (0..3).for_each(|_| h.fill());
+            h.sql(SAVES_OK);
+            h.turn(vec![step, Step::Text]).unwrap();
+            let r = h.row(m);
+            assert_eq!(
+                (r.state, r.attempts, h.shown(m)),
+                (MailState::Pending, 1, 0),
+                "{k}"
+            );
+            assert!(h.status().excluded.is_empty());
+            h.turn(vec![Step::Text]).unwrap();
+            assert_eq!(h.shown(m), 1);
+            h.delivered(m);
+        }
+    }
+
+    /// #97 test gap: the row turns cancelled, poisoned or delivered elsewhere between its
+    /// injection and the save: nothing acked, not held, never shown again.
+    #[test]
+    fn save_time_cancelled_poisoned_already_delivered() {
+        let moves = [
+            "UPDATE mail_messages SET state='cancelled', terminal_reason='c'",
+            "UPDATE mail_messages SET state='poisoned', attempts=5, terminal_reason='p'",
+            "UPDATE mail_messages SET state='delivered', delivered_msg_id=7, \
+             delivered_session_id='other', delivered_at_ms=9",
+        ];
+        for (k, sql) in moves.into_iter().enumerate() {
+            let mut h = h();
+            let m = h.put("hello");
+            let bump = format!("UPDATE mail_messages SET attempts=attempts+1 WHERE id={m}");
+            (0..4).for_each(|_| h.sql(&bump));
+            h.turn(vec![on_db(&h.path, sql), Step::Text]).unwrap();
+            let want = [
+                MailState::Cancelled,
+                MailState::Poisoned,
+                MailState::Delivered,
+            ][k];
+            assert_eq!(h.row(m).state, want);
+            assert!(h.committed(m).is_empty() && h.status().excluded.is_empty());
+            assert_eq!((h.status().acks_this_turn, h.degraded()), (0, false));
+            h.turn(vec![Step::Text]).unwrap();
+            assert_eq!(h.shown(m), 1);
+        }
+    }
+
+    /// #97 test gap: one group, one row cancelled mid-turn: the other is acked to the group
+    /// message, the cancelled one is stripped from it.
+    #[test]
+    fn mixed_outcome_group() {
+        let mut h = h();
+        let (m1, m2) = (h.put("one"), h.put("two"));
+        let cancel = "UPDATE mail_messages SET state='cancelled', terminal_reason='c' \
+                      WHERE id=(SELECT MIN(id) FROM mail_messages)";
+        h.turn(vec![on_db(&h.path, cancel), Step::Text]).unwrap();
+        assert_eq!(h.row(m1).state, MailState::Cancelled);
+        assert!(h.committed(m1).is_empty() && h.carrying(m1).is_empty());
+        let at = h.delivered(m2);
+        assert_eq!(at, h.carrying(m2).first().copied());
+        assert_eq!(h.status().acks_this_turn, 1);
+    }
+
+    /// #97 test gap: the rollback and the save audit both lose the row in one turn; it is
+    /// charged once. Mutation P4 (a per-path charge) reds this.
+    #[test]
+    fn charge_once_across_two_paths_in_one_turn() {
+        let mut h = h();
+        let m = h.put("hello");
+        let moved = on_db(&h.path, "UPDATE sessions SET cwd='/x'");
+        h.turn(vec![Step::Fail(true), moved, Step::Text]).unwrap();
+        let r = h.row(m);
+        assert_eq!((r.state, r.attempts), (MailState::Pending, 1));
+        assert!(h.committed(m).is_empty());
+    }
+
+    /// #97 low: a bump that failed frees its slot, so the save audit later in the same turn
+    /// records the one attempt.
+    #[test]
+    fn failed_bump_frees_its_slot() {
+        let mut h = h();
+        let m = h.put("hello");
+        h.sql(
+            "CREATE TABLE gate (shut INTEGER); INSERT INTO gate VALUES (1); \
+             CREATE TRIGGER fail_bump BEFORE UPDATE ON mail_messages \
+             WHEN (SELECT shut FROM gate) BEGIN SELECT RAISE(ABORT, 'busy'); END",
+        );
+        let heal = on_db(
+            &h.path,
+            "UPDATE gate SET shut=0; UPDATE sessions SET cwd='/x'",
+        );
+        h.turn(vec![Step::Fail(true), heal, Step::Text]).unwrap();
+        assert_eq!((h.row(m).state, h.row(m).attempts), (MailState::Pending, 1));
+    }
+
+    /// #97 item 1: an archive between turns is a mail turn: its re-offer ends with it (the row
+    /// is eligible, not excluded for the next turn) and a lost owner is published as
+    /// `disabled` while idle.
+    #[test]
+    fn archive_between_turns_publishes_like_a_turn_end() {
+        let mut h = h();
+        h.sql(FAIL_SAVES);
+        let m = h.put("hello");
+        h.turn(vec![Step::Text]).unwrap();
+        h.sql(SAVES_OK);
+        let ended = h.status().turns_ended;
+        let msg =
+            h.rt.session
+                .messages
+                .iter_mut()
+                .find(|x| !x.mail_ids.is_empty());
+        msg.unwrap().blocks = vec![chela_context::ContentBlock::Text { text: "cut".into() }];
+        h.rt.archive_completed_task(TaskOutcome::Done);
+        let st = h.status();
+        assert_eq!(
+            (st.idle, st.turns_ended, st.excluded),
+            (true, ended + 1, vec![])
+        );
+        assert_eq!(h.row(m).attempts, 1);
+        h.sql("UPDATE sessions SET owner_token='thief'");
+        assert!(!h.status().disabled);
+        h.rt.archive_completed_task(TaskOutcome::Done);
+        assert_eq!((h.status().idle, h.status().disabled), (true, true));
+    }
+
+    /// #97 item 2 + test gap: a pull error leaves the turn whole and publishes `PullFailing`;
+    /// the next pull that works clears it and delivers.
+    #[test]
+    fn pull_error_sets_fault_and_turn_goes_on() {
+        let mut h = h();
+        let m = h.put("hello");
+        h.sql("ALTER TABLE mail_messages RENAME TO mail_away");
+        h.turn(vec![Step::Text]).unwrap();
+        assert_eq!(h.status().fault, Some(MailFault::PullFailing));
+        h.sql("ALTER TABLE mail_away RENAME TO mail_messages");
+        h.turn(vec![Step::Text]).unwrap();
+        assert_eq!(h.status().fault, None);
+        h.delivered(m);
     }
 }
