@@ -62,6 +62,9 @@ pub struct ConversationMessage {
     pub blocks: Vec<ContentBlock>,
     pub usage: Option<TokenUsage>,
     pub origin: MessageOrigin,
+    /// chela#1388 P2: the mail rows this injected message was rendered from (provenance). Set
+    /// only by [`ConversationMessage::injected_mail`]; the store acks and reconciles by it.
+    pub mail_ids: Vec<i64>,
 }
 
 /// Status of one acceptance criterion in a [`TaskState`].
@@ -354,6 +357,7 @@ impl ConversationMessage {
             blocks: vec![ContentBlock::Text { text: text.into() }],
             usage: None,
             origin: MessageOrigin::Prompt,
+            mail_ids: Vec::new(),
         }
     }
 
@@ -366,6 +370,16 @@ impl ConversationMessage {
         }
     }
 
+    /// The one constructor that sets provenance (chela#1388 P2): an injected message rendered
+    /// from the mail rows `ids`.
+    #[must_use]
+    pub fn injected_mail(text: impl Into<String>, ids: Vec<i64>) -> Self {
+        Self {
+            mail_ids: ids,
+            ..Self::injected_text(text)
+        }
+    }
+
     #[must_use]
     pub fn system_text(text: impl Into<String>) -> Self {
         Self {
@@ -374,6 +388,7 @@ impl ConversationMessage {
             blocks: vec![ContentBlock::Text { text: text.into() }],
             usage: None,
             origin: MessageOrigin::Prompt,
+            mail_ids: Vec::new(),
         }
     }
 
@@ -385,6 +400,7 @@ impl ConversationMessage {
             blocks,
             usage: None,
             origin: MessageOrigin::Prompt,
+            mail_ids: Vec::new(),
         }
     }
 
@@ -396,6 +412,7 @@ impl ConversationMessage {
             blocks,
             usage,
             origin: MessageOrigin::Prompt,
+            mail_ids: Vec::new(),
         }
     }
 
@@ -417,6 +434,7 @@ impl ConversationMessage {
             }],
             usage: None,
             origin: MessageOrigin::Prompt,
+            mail_ids: Vec::new(),
         }
     }
 
@@ -471,6 +489,11 @@ impl ConversationMessage {
                 JsonValue::String("injected".to_string()),
             );
         }
+        // Omitted when empty, so a message without provenance is byte-identical to before.
+        if !self.mail_ids.is_empty() {
+            let ids = self.mail_ids.iter().map(|id| JsonValue::Number(*id));
+            object.insert("mail_ids".to_string(), JsonValue::Array(ids.collect()));
+        }
         JsonValue::Object(object)
     }
 
@@ -514,12 +537,19 @@ impl ConversationMessage {
             Some("injected") => MessageOrigin::Injected,
             _ => MessageOrigin::Prompt,
         };
+        // Lenient like `origin`: absent or malformed is empty; a non-integer entry is skipped.
+        let mail_ids = object
+            .get("mail_ids")
+            .and_then(JsonValue::as_array)
+            .map(|ids| ids.iter().filter_map(JsonValue::as_i64).collect())
+            .unwrap_or_default();
         Ok(Self {
             id,
             role,
             blocks,
             usage,
             origin,
+            mail_ids,
         })
     }
 }
@@ -825,6 +855,7 @@ pub fn task_state_from_json(value: &JsonValue) -> Result<TaskState, SessionError
 #[cfg(test)]
 mod tests {
     use super::{ContentBlock, ConversationMessage, MessageRole, Session};
+    use crate::json::JsonValue;
     use crate::usage::TokenUsage;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -969,6 +1000,7 @@ mod tests {
                     text: "hi".to_string(),
                 }],
                 usage: None,
+                mail_ids: Vec::new(),
             }],
         );
 
@@ -1024,6 +1056,43 @@ mod tests {
                 .unwrap()
                 .origin,
             MessageOrigin::Prompt
+        );
+    }
+
+    /// chela#1388 P2: `mail_ids` round-trips as `"mail_ids":[…]` beside `"origin":"injected"`.
+    #[test]
+    fn mail_ids_json_roundtrip() {
+        let msg = ConversationMessage::injected_mail("m", vec![3, 9]);
+        let json = msg.to_json().render();
+        assert!(json.contains(r#""mail_ids":[3,9]"#), "{json}");
+        assert!(json.contains(r#""origin":"injected""#), "{json}");
+        let back = ConversationMessage::from_json(&JsonValue::parse(&json).unwrap()).unwrap();
+        assert_eq!(back, msg);
+    }
+
+    /// A row written before P2 has no `mail_ids`; a malformed one is lenient, never an error.
+    #[test]
+    fn legacy_row_without_mail_ids_loads() {
+        for raw in [
+            r#"{"id":1,"role":"user","origin":"injected","blocks":[{"type":"text","text":"x"}]}"#,
+            r#"{"id":1,"role":"user","mail_ids":"7","blocks":[{"type":"text","text":"x"}]}"#,
+        ] {
+            let msg = ConversationMessage::from_json(&JsonValue::parse(raw).unwrap()).unwrap();
+            assert!(msg.mail_ids.is_empty(), "{raw}");
+        }
+        let mixed = r#"{"id":1,"role":"user","mail_ids":[4,"x",5],"blocks":[]}"#;
+        let msg = ConversationMessage::from_json(&JsonValue::parse(mixed).unwrap()).unwrap();
+        assert_eq!(msg.mail_ids, vec![4, 5]);
+    }
+
+    /// Empty provenance serialises byte-identically to a message from before the field existed.
+    #[test]
+    fn empty_mail_ids_serialises_identically() {
+        let inj = ConversationMessage::injected_mail("n", Vec::new());
+        assert_eq!(inj, ConversationMessage::injected_text("n"));
+        assert_eq!(
+            inj.to_json().render(),
+            r#"{"blocks":[{"text":"n","type":"text"}],"content":"n","id":0,"origin":"injected","role":"user"}"#
         );
     }
 

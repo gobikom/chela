@@ -1146,6 +1146,7 @@ mod tests {
         ConversationMessage {
             id: 0,
             origin: chela_context::MessageOrigin::Prompt,
+            mail_ids: Vec::new(),
             role,
             blocks,
             usage: None,

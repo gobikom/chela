@@ -11,6 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::json::JsonValue;
+use crate::ledger::{LedgerClock, SystemClock};
+use crate::mailbox::{self, MailAck, SaveAcks};
 use crate::session::{ConversationMessage, Session, SessionError};
 use crate::usage::Spend;
 
@@ -289,8 +291,23 @@ impl SessionStore {
     }
 
     pub fn save_turn(&mut self, session: &Session, turn: u32, spend: &Spend) -> Result<()> {
+        self.save_turn_acking(session, turn, spend, &[], &SystemClock)
+            .map(drop)
+    }
+
+    /// `save_turn` that also acks `acks` and reconciles provenance in the same transaction
+    /// (`mailbox` I5-ack). An ack outcome never fails the save; an unreadable clock does.
+    pub fn save_turn_acking(
+        &mut self,
+        session: &Session,
+        turn: u32,
+        spend: &Spend,
+        acks: &[MailAck],
+        clock: &dyn LedgerClock,
+    ) -> Result<SaveAcks> {
         let tx = write_transaction(&mut self.db)?;
-        sync_messages_in_tx(&tx, &self.session_id, session, turn)?;
+        let (sid, tok) = (&self.session_id, &self.owner_token);
+        let acked = sync_and_ack_in_tx(&tx, sid, tok, session, turn, acks, clock)?;
         tx.execute(
             &format!("UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), {SPEND_SET} WHERE id=?1 AND owner_token=?2"),
             params![self.session_id, self.owner_token, spend.usd, spend.calls, spend.usage_missing_calls, spend.unpriced_calls],
@@ -300,7 +317,7 @@ impl SessionStore {
         }
         tx.commit()?;
         self.degraded = false;
-        Ok(())
+        Ok(acked)
     }
 
     pub fn archive_and_save(
@@ -310,8 +327,23 @@ impl SessionStore {
         turn: u32,
         spend: &Spend,
     ) -> Result<()> {
+        self.archive_and_save_acking(task, session, turn, spend, &[], &SystemClock)
+            .map(drop)
+    }
+
+    /// `archive_and_save` with acks, exactly as [`Self::save_turn_acking`].
+    pub fn archive_and_save_acking(
+        &mut self,
+        task: &ArchivedTaskRecord,
+        session: &Session,
+        turn: u32,
+        spend: &Spend,
+        acks: &[MailAck],
+        clock: &dyn LedgerClock,
+    ) -> Result<SaveAcks> {
         let tx = write_transaction(&mut self.db)?;
-        sync_messages_in_tx(&tx, &self.session_id, session, turn)?;
+        let (sid, tok) = (&self.session_id, &self.owner_token);
+        let acked = sync_and_ack_in_tx(&tx, sid, tok, session, turn, acks, clock)?;
         tx.execute(
             "INSERT INTO tasks (session_id, task_number, started_at, ended_at, start_turn, end_turn, start_cost_usd, end_cost_usd, turns, cost_usd, outcome, task_state_json, delegation_json, pricing_source, calls, unpriced_calls, usage_missing_calls) VALUES (?1, ?2, datetime(?3, 'unixepoch'), datetime(?4, 'unixepoch'), ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
@@ -343,7 +375,7 @@ impl SessionStore {
         }
         tx.commit()?;
         self.degraded = false;
-        Ok(())
+        Ok(acked)
     }
 
     pub fn save_task_result(&mut self, task_number: u32, result_json: &str) -> Result<bool> {
@@ -1780,6 +1812,8 @@ pub struct GoalRow {
 }
 
 impl Drop for SessionStore {
+    /// Releases the row; a `migrated` row keeps its status (P2-a2), so a successor's
+    /// `mailbox_set` and history readers still see it migrated after the process exits.
     fn drop(&mut self) {
         if let Some(stop) = &self.heartbeat_stop {
             stop.store(true, Ordering::Relaxed);
@@ -1797,7 +1831,7 @@ impl Drop for SessionStore {
                 );
             }
         }
-        if let Err(error) = self.db.execute("UPDATE sessions SET status='completed', owner_token=NULL, heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2", params![self.session_id, self.owner_token]) {
+        if let Err(error) = self.db.execute("UPDATE sessions SET status=CASE WHEN status='migrated' THEN status ELSE 'completed' END, owner_token=NULL, heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2", params![self.session_id, self.owner_token]) {
             let _ = writeln!(stderr(), "[chela] WARNING: session cleanup failed: {error}");
         }
     }
@@ -1992,6 +2026,35 @@ CREATE TABLE IF NOT EXISTS proposals (
     ensure_column(db, "sessions", "handoff_summary", "TEXT")?;
     ensure_column(db, "sessions", "handoff_commit_sha", "TEXT")?;
     Ok(())
+}
+
+/// The only caller of [`sync_messages_in_tx`] (I5-ack, a test greps for others): write the
+/// session's messages, then each ack, then the provenance reconcile, all in `tx`. The clock is
+/// read once before the first ack UPDATE; an unreadable clock fails the save and never binds
+/// NULL into a delivered field.
+fn sync_and_ack_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    owner_token: &str,
+    session: &Session,
+    turn: u32,
+    acks: &[MailAck],
+    clock: &dyn LedgerClock,
+) -> Result<SaveAcks> {
+    sync_messages_in_tx(tx, session_id, session, turn)?;
+    let mut outcomes = Vec::with_capacity(acks.len());
+    if !acks.is_empty() {
+        let now = clock
+            .now_ms()
+            .map_err(|e| StoreError::Io(std::io::Error::other(format!("ledger clock: {e}"))))?;
+        for &ack in acks {
+            let msg = session.messages.iter().find(|m| m.id == ack.message_id);
+            let outcome = mailbox::ack_in_tx(tx, session_id, owner_token, msg, ack, now)?;
+            outcomes.push((ack, outcome));
+        }
+    }
+    let stripped = mailbox::reconcile_in_tx(tx, session_id, session)?;
+    Ok(SaveAcks { outcomes, stripped })
 }
 
 fn sync_messages_in_tx(
