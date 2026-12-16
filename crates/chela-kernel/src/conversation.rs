@@ -11608,6 +11608,7 @@ mod tests {
             vec![ConversationMessage {
                 id: 1,
                 origin: chela_context::MessageOrigin::Prompt,
+                mail_ids: Vec::new(),
                 role: MessageRole::Assistant,
                 blocks: vec![ContentBlock::Text {
                     text: "earlier".to_string(),
@@ -14242,6 +14243,7 @@ mod tests {
             vec![ConversationMessage {
                 id: 1,
                 origin: chela_context::MessageOrigin::Prompt,
+                mail_ids: Vec::new(),
                 role: MessageRole::Assistant,
                 blocks: vec![ContentBlock::Text {
                     text: "earlier".to_string(),
@@ -20243,6 +20245,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 assistant_messages: vec![ConversationMessage {
                     id: 1,
                     origin: chela_context::MessageOrigin::Prompt,
+                    mail_ids: Vec::new(),
                     role: MessageRole::Assistant,
                     blocks: vec![ContentBlock::ToolUse {
                         id: "t1".to_string(),
@@ -20266,6 +20269,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 assistant_messages: vec![ConversationMessage {
                     id: 1,
                     origin: chela_context::MessageOrigin::Prompt,
+                    mail_ids: Vec::new(),
                     role: MessageRole::Assistant,
                     blocks: vec![ContentBlock::Text {
                         text: "hello".to_string(),

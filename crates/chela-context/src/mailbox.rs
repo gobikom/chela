@@ -21,17 +21,28 @@
 //! **Invariant: I5-ops** (P2-a1c). `cancel` moves only a pending row, to `cancelled` with
 //! `terminal_reason = 'cancelled'`, and writes nothing else; it stops future pulls only (F3-A),
 //! so it never retracts a message a model already saw. `bump_attempt` adds exactly 1 to a
-//! pending row's `attempts`, only for the session's owner token, and only the addressed
-//! session's owner can charge an attempt (P2-a2 widens this to its migration chain); the fifth makes it
-//! `poisoned` with `terminal_reason = 'poison'`. A refused call changes nothing and is typed.
-//! Each runs in its own `BEGIN IMMEDIATE` transaction; neither deletes a row.
+//! pending row's `attempts`, only for the session's owner token, and only when the row's addressed
+//! session is in the caller's `mailbox_set` (itself or a migrated ancestor, P2-a2); the fifth
+//! makes it `poisoned` with `terminal_reason = 'poison'`. A refused call changes nothing and is
+//! typed. Each runs in its own `BEGIN IMMEDIATE` transaction; neither deletes a row.
+//!
+//! **Invariant: I5-ack** (P2-a2). A row moves pending → delivered only inside a successful
+//! save transaction (`SessionStore::save_turn_acking` / `archive_and_save_acking`), and only
+//! for a message `(S, m)` committed in it that is (a) injected, (b) lists the id in `mail_ids`,
+//! (c) contains `render_mail_block(row)` byte for byte, and (d) belongs to an `active` S held
+//! by the saving token, with the row addressed inside `mailbox_set(S)` and in S's cwd unless
+//! `cross_cwd`. The delivered fields are `(S, m)` and the ledger clock's `now`. In the same
+//! transaction every message of S keeps only the ids delivered to exactly itself (I5.3), so a
+//! pending, cancelled or poisoned row is carried by no committed message, and a delivered one
+//! by exactly its delivered pair at the delivering commit. No ack outcome fails a save.
 
 use std::fmt::{Debug, Display, Formatter};
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{named_params, params, Connection, OptionalExtension};
 
 use crate::ledger::{LedgerClock, LedgerError};
+use crate::session::{ConversationMessage, Session};
 use crate::store::StoreError;
 use crate::store::{cwd_equivalent, ensure_schema, write_transaction};
 
@@ -254,8 +265,12 @@ fn mail_row(r: &rusqlite::Row) -> rusqlite::Result<MailRow> {
 
 /// One mail row by id; `None` when absent. Reads take no write lock.
 pub fn get(db: &Connection, id: i64) -> Result<Option<MailRow>, MailError> {
+    Ok(row_by_id(db, id)?)
+}
+
+fn row_by_id(db: &Connection, id: i64) -> rusqlite::Result<Option<MailRow>> {
     let sql = format!("SELECT {MAIL_COLS} FROM mail_messages WHERE id=?1");
-    Ok(db.query_row(&sql, [id], mail_row).optional()?)
+    db.query_row(&sql, [id], mail_row).optional()
 }
 
 /// The send and cancel connection (R1 §10): the session schema (WAL, `busy_timeout=5000`) on
@@ -331,8 +346,9 @@ pub fn cancel(db: &mut Connection, id: i64) -> Result<(), MailError> {
 }
 
 /// One owning-turn attempt (R2 F3): `attempts + 1` on a pending row, only when
-/// `owner_session_id` is the row's addressed session and holds `owner_token`; the fifth makes
-/// it `poisoned` in the same UPDATE.
+/// `owner_session_id` holds `owner_token` and the row's addressed session is in its
+/// [`mailbox_set_sql`] (itself or a migrated ancestor); the fifth makes it `poisoned` in the
+/// same UPDATE.
 /// Returns the row's new state. The token is never put in an error.
 pub fn bump_attempt(
     db: &mut Connection,
@@ -341,12 +357,16 @@ pub fn bump_attempt(
     owner_token: &str,
 ) -> Result<MailState, MailError> {
     let tx = write_transaction(db)?;
-    let sql = "UPDATE mail_messages SET attempts=attempts+1, \
-               state=CASE WHEN attempts=4 THEN 'poisoned' ELSE 'pending' END, \
-               terminal_reason=CASE WHEN attempts=4 THEN 'poison' END \
-               WHERE id=?1 AND state='pending' AND addressed_session_id=?2 \
-               AND EXISTS (SELECT 1 FROM sessions WHERE id=?2 AND owner_token=?3)";
-    if tx.execute(sql, params![id, owner_session_id, owner_token])? == 0 {
+    let sql = format!(
+        "UPDATE mail_messages SET attempts=attempts+1, \
+         state=CASE WHEN attempts=4 THEN 'poisoned' ELSE 'pending' END, \
+         terminal_reason=CASE WHEN attempts=4 THEN 'poison' END \
+         WHERE id=:id AND state='pending' AND addressed_session_id IN ({}) \
+         AND EXISTS (SELECT 1 FROM sessions WHERE id=:sess AND owner_token=:tok)",
+        mailbox_set_sql()
+    );
+    let args = named_params! {":id": id, ":sess": owner_session_id, ":tok": owner_token};
+    if tx.execute(&sql, args)? == 0 {
         return Err(unchanged(&tx, id, Some((owner_session_id, owner_token)))?);
     }
     let state = get(&tx, id)?.map(|r| r.state).ok_or(MailError::NotFound)?;
@@ -364,7 +384,11 @@ fn unchanged(
     if let Some((sid, token)) = owner {
         let q = "SELECT EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND owner_token=?2)";
         let holds = tx.query_row(q, [sid, token], |r| r.get::<_, bool>(0))?;
-        if !holds || row.as_ref().is_some_and(|r| r.addressed_session_id != sid) {
+        let outside = match &row {
+            Some(r) => !in_mailbox_set(tx, sid, &r.addressed_session_id)?,
+            None => false,
+        };
+        if !holds || outside {
             return Ok(MailError::NotOwner);
         }
     }
@@ -382,6 +406,150 @@ pub fn clean_sender(sender: &str) -> String {
         .filter(|c| !c.is_control())
         .take(SENDER_MAX_CHARS)
         .collect()
+}
+
+/// `mailbox_set(:sess)` as one subquery with one column: `:sess` itself, then its ancestors
+/// along `sessions.parent` for as long as each one has `migrated_at` set, at most 32
+/// hops (parent plan R1 §6). It tests `migrated_at`, never `status`, because a resume sets a
+/// migrated row `active` again. The ack, `bump_attempt` and P2-b's pull use this one text; the
+/// caller binds `:sess` by name.
+pub(crate) fn mailbox_set_sql() -> &'static str {
+    "WITH RECURSIVE chain(id, parent, hops) AS (SELECT id, parent, 0 FROM sessions WHERE id=:sess \
+     UNION ALL SELECT p.id, p.parent, c.hops + 1 FROM chain c JOIN sessions p ON p.id=c.parent \
+     WHERE p.migrated_at IS NOT NULL AND c.hops < 32) SELECT id FROM chain"
+}
+
+fn in_mailbox_set(tx: &Connection, sess: &str, addressed: &str) -> rusqlite::Result<bool> {
+    let q = format!("SELECT :addr IN ({})", mailbox_set_sql());
+    let args = named_params! {":addr": addressed, ":sess": sess};
+    tx.query_row(&q, args, |r| r.get(0))
+}
+
+/// One mail block exactly as the kernel injects it (B18): `[chela mail #<id> from <sender>]`,
+/// a newline, then the body. The sender goes through [`clean_sender`] (the `wake::clean_label`
+/// rule). In the body every control character other than `\n` and `\t` becomes a space, so a
+/// `\r` or an escape sequence cannot redraw the header; a fake `[chela mail` text in the body
+/// stays plain text after the real header, which carries the row id. P2-b injects with this
+/// function, and the store's coverage check (I5-ack (c)) compares against the same bytes.
+pub fn render_mail_block(row: &MailRow) -> String {
+    let hide = |c: char| c.is_control() && c != '\n' && c != '\t';
+    let body: String = row
+        .body
+        .chars()
+        .map(|c| if hide(c) { ' ' } else { c })
+        .collect();
+    let sender = clean_sender(&row.sender);
+    format!("[chela mail #{} from {sender}]\n{body}", row.id)
+}
+
+/// A group of mail blocks in order, separated by a blank line.
+pub fn render_mail(rows: &[MailRow]) -> String {
+    let blocks: Vec<String> = rows.iter().map(render_mail_block).collect();
+    blocks.join("\n\n")
+}
+
+/// One ack a save asks for: mail row `mail_id`, carried by the saving session's message
+/// `message_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MailAck {
+    pub mail_id: i64,
+    pub message_id: u64,
+}
+
+/// What one ack did. Only `Delivered` changed the row; no outcome fails the save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckOutcome {
+    Delivered,
+    AlreadyDelivered,
+    Cancelled,
+    Poisoned,
+    /// A predicate failed (or no such row); the row stays as it was.
+    NotProven,
+}
+
+/// One save's acks in request order, and the provenance the save removed (I5.3):
+/// `(message_id, mail_id)` per id dropped from a message's `mail_ids`. The kernel drops them
+/// from its in-memory messages too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaveAcks {
+    pub outcomes: Vec<(MailAck, AckOutcome)>,
+    pub stripped: Vec<(u64, i64)>,
+}
+
+/// One ack inside the save transaction, after the save wrote its messages (I5-ack). Coverage
+/// (c) is checked in Rust: `msg`, the message the save wrote under `ack.message_id`, contains
+/// the row's rendered block byte for byte. Then one guarded UPDATE checks, against the rows
+/// just written: (a) `origin` injected and (b) the id in `mail_ids` of `(sess, message_id)`;
+/// (d) `sess` is `active` and held by `token`, and the row's addressed session is in
+/// `mailbox_set(sess)`; and the cwd rule: the row is `cross_cwd`, or its stored cwd equals the
+/// session's stored cwd as a string (no canonicalising inside the save). When nothing
+/// changed, the row's own state answers, and a pending or absent row is `NotProven`.
+pub(crate) fn ack_in_tx(
+    tx: &Connection,
+    sess: &str,
+    token: &str,
+    msg: Option<&ConversationMessage>,
+    ack: MailAck,
+    now: i64,
+) -> crate::store::Result<AckOutcome> {
+    let Some(row) = row_by_id(tx, ack.mail_id)? else {
+        return Ok(AckOutcome::NotProven);
+    };
+    let covered = msg.is_some_and(|m| m.plain_text().contains(&render_mail_block(&row)));
+    if row.state == MailState::Pending && covered {
+        let sql = format!(
+            "UPDATE mail_messages SET state='delivered', delivered_msg_id=:msg, \
+             delivered_session_id=:sess, delivered_at_ms=:now WHERE id=:mail AND state='pending' \
+             AND EXISTS (SELECT 1 FROM messages m, json_each(m.message_json, '$.mail_ids') j \
+               WHERE m.session_id=:sess AND m.message_id=:msg AND j.value=:mail \
+               AND json_extract(m.message_json, '$.origin')='injected') \
+             AND EXISTS (SELECT 1 FROM sessions s WHERE s.id=:sess AND s.status='active' \
+               AND s.owner_token=:tok AND (mail_messages.cross_cwd=1 OR s.cwd=mail_messages.cwd)) \
+             AND addressed_session_id IN ({})",
+            mailbox_set_sql()
+        );
+        let args = named_params! {":msg": ack.message_id, ":sess": sess, ":now": now,
+        ":mail": ack.mail_id, ":tok": token};
+        if tx.execute(&sql, args)? == 1 {
+            return Ok(AckOutcome::Delivered);
+        }
+    }
+    Ok(match row.state {
+        MailState::Pending => AckOutcome::NotProven,
+        MailState::Delivered => AckOutcome::AlreadyDelivered,
+        MailState::Cancelled => AckOutcome::Cancelled,
+        MailState::Poisoned => AckOutcome::Poisoned,
+    })
+}
+
+/// Provenance reconcile (I5.3), after the acks in the same transaction: every message of
+/// `session` keeps only the mail ids delivered to exactly `(sess, its id)`. Its stored
+/// `message_json` is rewritten without the others; its text and `plain_text` stay, because
+/// the model saw them. Returns the dropped `(message_id, mail_id)` pairs.
+pub(crate) fn reconcile_in_tx(
+    tx: &Connection,
+    sess: &str,
+    session: &Session,
+) -> crate::store::Result<Vec<(u64, i64)>> {
+    let q = "SELECT EXISTS (SELECT 1 FROM mail_messages WHERE id=?1 AND state='delivered' \
+             AND delivered_session_id=?2 AND delivered_msg_id=?3)";
+    let mut stripped = Vec::new();
+    for msg in session.messages.iter().filter(|m| !m.mail_ids.is_empty()) {
+        let mut kept = msg.clone();
+        kept.mail_ids.clear();
+        for &id in &msg.mail_ids {
+            if tx.query_row(q, params![id, sess, msg.id], |r| r.get(0))? {
+                kept.mail_ids.push(id);
+            } else {
+                stripped.push((msg.id, id));
+            }
+        }
+        if kept.mail_ids != msg.mail_ids {
+            let sql = "UPDATE messages SET message_json=?3 WHERE session_id=?1 AND message_id=?2";
+            tx.execute(sql, params![sess, msg.id, kept.to_json().render()])?;
+        }
+    }
+    Ok(stripped)
 }
 
 /// Send `mail` to its addressed session (I5-send, module docs): one `BEGIN IMMEDIATE`
@@ -1683,5 +1851,608 @@ NN state='bogus'";
                 assert_eq!(row(&db, id), before);
             }
         }
+    }
+
+    // ---- P2-a2: provenance, ack (I5-ack) and reconcile (I5.3) ----
+
+    use crate::store::{ArchivedTaskRecord, StoreError};
+    use crate::usage::Spend;
+    use AckOutcome::{AlreadyDelivered, NotProven};
+
+    #[derive(Clone, Copy)]
+    enum Via {
+        Turn,
+        Archive,
+    }
+
+    /// A file DB with store `A` in `/w`, and a raw connection for fixtures and reads.
+    fn acking(name: &str) -> (std::path::PathBuf, SessionStore, Connection) {
+        let path = temp_db(name);
+        let a = SessionStore::open_or_create(&path, "m", "/w").unwrap();
+        (path.clone(), a, Connection::open(&path).unwrap())
+    }
+
+    /// A pending row addressed to `to`, sent from `cwd`.
+    fn put(db: &Connection, to: &str, cwd: &str, cross: bool, body: &str) -> i64 {
+        let sql = "INSERT INTO mail_messages (addressed_session_id, sender, cwd, cross_cwd, body, \
+                   created_ms) VALUES (?1, 'kid', ?2, ?3, ?4, 1)";
+        db.execute(sql, params![to, cwd, cross, body]).unwrap();
+        db.last_insert_rowid()
+    }
+
+    /// Push an injected message carrying `ids` whose text is `text`; returns its id.
+    fn inject(s: &mut Session, text: String, ids: &[i64]) -> u64 {
+        s.push(ConversationMessage::injected_mail(text, ids.to_vec()))
+    }
+
+    fn group(db: &Connection, ids: &[i64]) -> String {
+        render_mail(&ids.iter().map(|&i| row(db, i)).collect::<Vec<_>>())
+    }
+
+    fn acks(msg: u64, ids: &[i64]) -> Vec<MailAck> {
+        let ack = |&mail_id: &i64| MailAck {
+            mail_id,
+            message_id: msg,
+        };
+        ids.iter().map(ack).collect()
+    }
+
+    fn save(st: &mut SessionStore, s: &Session, a: &[MailAck], via: Via) -> SaveAcks {
+        try_save(st, s, a, via, &FakeClock::new(50)).unwrap()
+    }
+
+    fn try_save(
+        st: &mut SessionStore,
+        s: &Session,
+        a: &[MailAck],
+        via: Via,
+        clock: &dyn LedgerClock,
+    ) -> Result<SaveAcks, StoreError> {
+        let spend = Spend::default();
+        match via {
+            Via::Turn => st.save_turn_acking(s, 1, &spend, a, clock),
+            Via::Archive => {
+                let task = ArchivedTaskRecord {
+                    task_number: 1,
+                    started_at_unix_secs: 1,
+                    ended_at_unix_secs: 2,
+                    start_turn: 0,
+                    end_turn: 1,
+                    start_cost_usd: None,
+                    end_cost_usd: None,
+                    turns: 1,
+                    cost_usd: None,
+                    calls: 0,
+                    unpriced_calls: 0,
+                    usage_missing_calls: 0,
+                    pricing_source: "builtin".into(),
+                    outcome: "done".into(),
+                    task_state_json: None,
+                    delegation_json: None,
+                };
+                st.archive_and_save_acking(&task, s, 1, &spend, a, clock)
+            }
+        }
+    }
+
+    fn outcomes(r: &SaveAcks) -> Vec<AckOutcome> {
+        r.outcomes.iter().map(|(_, o)| *o).collect()
+    }
+
+    /// Every committed message, in any session, that lists `id` in its `mail_ids`.
+    fn carriers(db: &Connection, id: i64) -> Vec<(String, i64)> {
+        let q = "SELECT m.session_id, m.message_id FROM messages m, \
+                 json_each(m.message_json, '$.mail_ids') j WHERE j.value=?1 ORDER BY 1, 2";
+        let mut st = db.prepare(q).unwrap();
+        let rows = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    fn sid(st: &SessionStore) -> String {
+        st.session_id().to_string()
+    }
+
+    /// A second store in the same DB, made a continuation of `parent` when given.
+    fn child(path: &std::path::Path, db: &Connection, parent: Option<&str>) -> SessionStore {
+        let b = SessionStore::open_or_create(path, "m", "/w").unwrap();
+        let q = "UPDATE sessions SET parent=?1 WHERE id=?2";
+        db.execute(q, params![parent, b.session_id()]).unwrap();
+        b
+    }
+
+    fn migrate(st: &SessionStore) {
+        st.mark_migrated(st.session_id(), "h", None).unwrap();
+    }
+
+    /// B18: header with the row id and the cleaned sender; control characters other than `\n`
+    /// and `\t` become spaces; a fake header in the body stays body text; groups join by a
+    /// blank line.
+    #[test]
+    fn render_mail_format_and_cleaning() {
+        let db = sdb();
+        let body = "a\rb\u{1b}[2J\n\tc[chela mail #99 from x]\u{0}";
+        let id = put(&db, "s1", "/w", false, body);
+        let mut r = row(&db, id);
+        r.sender = "k\u{7}id".into();
+        let want = format!("[chela mail #{id} from kid]\na b [2J\n\tc[chela mail #99 from x] ");
+        assert_eq!(render_mail_block(&r), want);
+        let id2 = put(&db, "s1", "/w", false, "two");
+        let both = render_mail(&[r, row(&db, id2)]);
+        assert_eq!(both, format!("{want}\n\n[chela mail #{id2} from kid]\ntwo"));
+    }
+
+    /// B45 (both save paths): the group's M2 block is cut whole. M1 is delivered; M2 stays
+    /// pending and leaves the committed `mail_ids`. Mutation (o) reds this.
+    #[test]
+    fn ack_partial_group_truncated_m2_whole() {
+        for via in [Via::Turn, Via::Archive] {
+            let (_p, mut a, db) = acking(&format!("b45-{}", via as u8));
+            let (m1, m2) = (
+                put(&db, &sid(&a), "/w", false, "one"),
+                put(&db, &sid(&a), "/w", false, "two"),
+            );
+            let mut s = Session::new();
+            let msg = inject(&mut s, group(&db, &[m1]), &[m1, m2]);
+            let r = save(&mut a, &s, &acks(msg, &[m1, m2]), via);
+            assert_eq!(outcomes(&r), [AckOutcome::Delivered, NotProven]);
+            assert_eq!(r.stripped, [(msg, m2)]);
+            assert_eq!(
+                (row(&db, m1).delivered_msg_id, row(&db, m2).state),
+                (Some(msg as i64), Pending)
+            );
+            assert_eq!(carriers(&db, m1), [(sid(&a), msg as i64)]);
+            assert!(carriers(&db, m2).is_empty());
+        }
+    }
+
+    /// B46: only M2's tail is cut; M2 is not acked. Mutation (o) reds this.
+    #[test]
+    fn ack_partial_group_m2_tail_cut() {
+        for via in [Via::Turn, Via::Archive] {
+            let (_p, mut a, db) = acking(&format!("b46-{}", via as u8));
+            let (m1, m2) = (
+                put(&db, &sid(&a), "/w", false, "one"),
+                put(&db, &sid(&a), "/w", false, "two"),
+            );
+            let mut text = group(&db, &[m1, m2]);
+            text.truncate(text.len() - 2);
+            let mut s = Session::new();
+            let msg = inject(&mut s, text, &[m1, m2]);
+            let r = save(&mut a, &s, &acks(msg, &[m1, m2]), via);
+            assert_eq!(outcomes(&r), [AckOutcome::Delivered, NotProven]);
+            assert_eq!(row(&db, m2).state, Pending);
+        }
+    }
+
+    /// B47: M1's body quotes M2's whole block, but M2 was never injected (not in `mail_ids`).
+    #[test]
+    fn ack_rejects_quoted_block_without_id() {
+        let (_p, mut a, db) = acking("b47");
+        let m2 = put(&db, &sid(&a), "/w", false, "two");
+        let m1 = put(
+            &db,
+            &sid(&a),
+            "/w",
+            false,
+            &render_mail_block(&row(&db, m2)),
+        );
+        let mut s = Session::new();
+        let msg = inject(&mut s, group(&db, &[m1]), &[m1]);
+        let r = save(&mut a, &s, &acks(msg, &[m1, m2]), Via::Turn);
+        assert_eq!(outcomes(&r), [AckOutcome::Delivered, NotProven]);
+        assert!(carriers(&db, m2).is_empty());
+    }
+
+    /// B53: an unchanged group acks every id (control for B45/B46).
+    #[test]
+    fn ack_group_unchanged_acks_both() {
+        let (_p, mut a, db) = acking("b53");
+        let (m1, m2) = (
+            put(&db, &sid(&a), "/w", false, "one"),
+            put(&db, &sid(&a), "/w", false, "two"),
+        );
+        let mut s = Session::new();
+        let msg = inject(&mut s, group(&db, &[m1, m2]), &[m1, m2]);
+        let r = save(&mut a, &s, &acks(msg, &[m1, m2]), Via::Turn);
+        assert_eq!(outcomes(&r), [AckOutcome::Delivered; 2]);
+        assert!(r.stripped.is_empty());
+        let d = row(&db, m2);
+        assert_eq!(
+            (d.delivered_session_id, d.delivered_at_ms),
+            (Some(sid(&a)), Some(50))
+        );
+    }
+
+    /// The rejection cases, through `via`: an unrelated injected message that only quotes M
+    /// (no `mail_ids`), a prompt message listing M (not injected), an injected message whose
+    /// `mail_ids` lacks M. Each covers M's block; none acks.
+    fn rejects(via: Via) {
+        let (_p, mut a, db) = acking(&format!("reject-{}", via as u8));
+        let m = put(&db, &sid(&a), "/w", false, "body");
+        let other = put(&db, &sid(&a), "/w", false, "x");
+        let block = group(&db, &[m]);
+        let mut s = Session::new();
+        let quote = s.push(ConversationMessage::injected_text(block.clone()));
+        let mut prompt = ConversationMessage::user_text(block.clone());
+        prompt.mail_ids = vec![m];
+        let prompt = s.push(prompt);
+        let without = inject(&mut s, block, &[other]);
+        let all: Vec<_> = [quote, prompt, without]
+            .iter()
+            .flat_map(|&x| acks(x, &[m]))
+            .collect();
+        let r = save(&mut a, &s, &all, via);
+        assert_eq!(outcomes(&r), [NotProven; 3]);
+        assert_eq!(row(&db, m).state, Pending);
+    }
+
+    /// F1: a present message without M's provenance cannot ack M. Mutation (h′) reds this.
+    #[test]
+    fn ack_rejects_unrelated_present_message() {
+        rejects(Via::Turn);
+    }
+
+    #[test]
+    fn ack_rejects_injected_message_without_id() {
+        let (_p, mut a, db) = acking("noid");
+        let (m, other) = (
+            put(&db, &sid(&a), "/w", false, "b"),
+            put(&db, &sid(&a), "/w", false, "c"),
+        );
+        let mut s = Session::new();
+        let msg = inject(&mut s, group(&db, &[m, other]), &[other]);
+        let r = save(&mut a, &s, &acks(msg, &[m]), Via::Turn);
+        assert_eq!(
+            (outcomes(&r), row(&db, m).state),
+            (vec![NotProven], Pending)
+        );
+    }
+
+    #[test]
+    fn archive_path_enforces_provenance() {
+        rejects(Via::Archive);
+    }
+
+    /// A row already terminal answers with its own state; the save commits. `None` poisons
+    /// the row with five guarded bumps.
+    fn terminal_outcome(set: Option<&str>) -> AckOutcome {
+        let (_p, mut a, db) = acking(&format!("terminal-{}", set.map_or(0, str::len)));
+        let m = put(&db, &sid(&a), "/w", false, "b");
+        match set {
+            Some(set) => assert_eq!(update(&db, m, set).unwrap(), 1),
+            None => (0..5).for_each(|_| assert_eq!(test_bump(&db, m), 1)),
+        }
+        let mut s = Session::new();
+        let msg = inject(&mut s, group(&db, &[m]), &[m]);
+        outcomes(&save(&mut a, &s, &acks(msg, &[m]), Via::Turn))[0]
+    }
+
+    #[test]
+    fn ack_outcome_cancelled() {
+        assert_eq!(
+            terminal_outcome(Some("state='cancelled'")),
+            AckOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn ack_outcome_poisoned() {
+        assert_eq!(terminal_outcome(None), AckOutcome::Poisoned);
+    }
+
+    #[test]
+    fn ack_outcome_already_delivered() {
+        let set = "state='delivered', delivered_msg_id=1, delivered_session_id='x', \
+                   delivered_at_ms=1";
+        assert_eq!(terminal_outcome(Some(set)), AlreadyDelivered);
+    }
+
+    /// No outcome fails the save: an unknown id, a refused ack and a terminal row all commit.
+    #[test]
+    fn ack_never_aborts_save() {
+        let (_p, mut a, db) = acking("never");
+        let m = put(&db, &sid(&a), "/w", false, "b");
+        update(&db, m, "state='cancelled'").unwrap();
+        let mut s = Session::new();
+        let msg = inject(&mut s, "no block".into(), &[m]);
+        let mut all = acks(msg, &[m, 999]);
+        all.push(MailAck {
+            mail_id: m,
+            message_id: 77,
+        });
+        let r = save(&mut a, &s, &all, Via::Turn);
+        assert_eq!(
+            outcomes(&r),
+            [AckOutcome::Cancelled, NotProven, AckOutcome::Cancelled]
+        );
+        assert_eq!(a.load_session().unwrap().messages.len(), 1);
+    }
+
+    /// A lost owner token fails the save: nothing is acked and nothing is written.
+    #[test]
+    fn ownership_lost_rolls_back_ack() {
+        for via in [Via::Turn, Via::Archive] {
+            let (_p, mut a, db) = acking(&format!("owner-{}", via as u8));
+            let m = put(&db, &sid(&a), "/w", false, "b");
+            let mut s = Session::new();
+            let msg = inject(&mut s, group(&db, &[m]), &[m]);
+            db.execute("UPDATE sessions SET owner_token='thief'", [])
+                .unwrap();
+            let e = try_save(&mut a, &s, &acks(msg, &[m]), via, &FakeClock::new(5));
+            assert!(matches!(e, Err(StoreError::OwnershipLost)), "{e:?}");
+            assert_eq!((row(&db, m).state, carriers(&db, m)), (Pending, vec![]));
+        }
+    }
+
+    /// An unreadable clock fails the save before any ack UPDATE; no NULL is bound and nothing
+    /// is written. Mutation (k′) reds this.
+    #[test]
+    fn clock_error_no_ack_no_null() {
+        struct Broken;
+        impl LedgerClock for Broken {
+            fn now_ms(&self) -> Result<i64, LedgerError> {
+                Err(LedgerError::Clock("broken"))
+            }
+        }
+        let (_p, mut a, db) = acking("clock");
+        let m = put(&db, &sid(&a), "/w", false, "b");
+        let mut s = Session::new();
+        let msg = inject(&mut s, group(&db, &[m]), &[m]);
+        let e = try_save(&mut a, &s, &acks(msg, &[m]), Via::Turn, &Broken).unwrap_err();
+        assert!(e.to_string().contains("ledger clock"), "{e}");
+        let r = row(&db, m);
+        assert_eq!(
+            (r.state, r.delivered_at_ms, carriers(&db, m)),
+            (Pending, None, vec![])
+        );
+        // No acks, no clock read: a plain save is unaffected.
+        try_save(&mut a, &s, &[], Via::Turn, &Broken).unwrap();
+    }
+
+    /// R1: `sync_messages_in_tx` (private to store.rs) has exactly one caller, inside
+    /// `sync_and_ack_in_tx`.
+    #[test]
+    fn sync_messages_in_tx_only_called_via_ack() {
+        let src = include_str!("store.rs");
+        assert_eq!(src.matches("sync_messages_in_tx(").count(), 2);
+        let start = src.find("fn sync_and_ack_in_tx(").unwrap();
+        let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
+        assert!(body.contains("    sync_messages_in_tx(tx,"));
+        assert_eq!(src.matches("sync_and_ack_in_tx(&tx,").count(), 2);
+    }
+
+    /// Without acks, a message's unproven provenance is stripped on save (I5.3 zero copies);
+    /// its text stays, also in FTS.
+    #[test]
+    fn nonacked_pending_is_stripped_on_save() {
+        let (_p, mut a, db) = acking("strip");
+        let m = put(&db, &sid(&a), "/w", false, "searchable");
+        let mut s = Session::new();
+        let msg = inject(&mut s, group(&db, &[m]), &[m]);
+        let r = save(&mut a, &s, &[], Via::Turn);
+        assert_eq!((r.stripped, carriers(&db, m)), (vec![(msg, m)], vec![]));
+        assert_eq!(a.search_messages("searchable").unwrap().len(), 1);
+        assert_eq!(
+            a.load_session().unwrap().messages[0].plain_text(),
+            s.messages[0].plain_text()
+        );
+    }
+
+    /// Cwd rule at ack: another cwd without `cross_cwd` is not proven (and stripped); with it,
+    /// delivered.
+    #[test]
+    fn ack_cwd_rule() {
+        let (_p, mut a, db) = acking("cwd");
+        let (far, cross) = (
+            put(&db, &sid(&a), "/x", false, "f"),
+            put(&db, &sid(&a), "/x", true, "c"),
+        );
+        let mut s = Session::new();
+        let msg = inject(&mut s, group(&db, &[far, cross]), &[far, cross]);
+        let r = save(&mut a, &s, &acks(msg, &[far, cross]), Via::Turn);
+        assert_eq!(outcomes(&r), [NotProven, AckOutcome::Delivered]);
+        assert_eq!(r.stripped, [(msg, far)]);
+    }
+
+    /// B42: a chain of 33 migrated ancestors; mail to the 32nd is acked, to the 33rd is not.
+    /// Mutation (q′) reds this.
+    #[test]
+    fn b42_chain_32_hops_acked_33_not() {
+        let (_p, mut s, db) = acking("b42");
+        let q = "INSERT INTO sessions (id, created_at, updated_at, model, cwd, parent, \
+                 migrated_at) VALUES (?1, 't', 't', 'm', '/w', ?2, 't')";
+        for k in 1..=33 {
+            db.execute(q, params![format!("a{k}"), format!("a{}", k + 1)])
+                .unwrap();
+        }
+        let set_parent = "UPDATE sessions SET parent='a1' WHERE id=?1";
+        db.execute(set_parent, [sid(&s)]).unwrap();
+        let (m32, m33) = (
+            put(&db, "a32", "/w", false, "x"),
+            put(&db, "a33", "/w", false, "y"),
+        );
+        let mut sess = Session::new();
+        let msg = inject(&mut sess, group(&db, &[m32, m33]), &[m32, m33]);
+        let r = save(&mut s, &sess, &acks(msg, &[m32, m33]), Via::Turn);
+        assert_eq!(outcomes(&r), [AckOutcome::Delivered, NotProven]);
+    }
+
+    /// B44 (i): A delivers M while active, then migrates; a later copy in B is stripped.
+    #[test]
+    fn b44_i_delivered_before_migration() {
+        let (p, mut a, db) = acking("b44i");
+        let m = put(&db, &sid(&a), "/w", false, "b");
+        let mut sa = Session::new();
+        let am = inject(&mut sa, group(&db, &[m]), &[m]);
+        assert_eq!(
+            outcomes(&save(&mut a, &sa, &acks(am, &[m]), Via::Turn)),
+            [AckOutcome::Delivered]
+        );
+        migrate(&a);
+        let mut b = child(&p, &db, Some(&sid(&a)));
+        let mut sb = Session::new();
+        let bm = inject(&mut sb, group(&db, &[m]), &[m]);
+        let r = save(&mut b, &sb, &acks(bm, &[m]), Via::Turn);
+        assert_eq!(
+            (outcomes(&r), r.stripped),
+            (vec![AlreadyDelivered], vec![(bm, m)])
+        );
+        assert_eq!(carriers(&db, m), [(sid(&a), am as i64)]);
+    }
+
+    /// B44 (ii)/(iii): A pulled M (and M2) and migrated unacked; B delivers M. A's late save,
+    /// before or after B's, acks nothing and keeps its text with `mail_ids` stripped: exactly
+    /// one message carries M, the delivered pair. Mutations (p) and (s) red this.
+    fn b44_late(a_first: bool) {
+        let (p, mut a, db) = acking(&format!("b44late-{a_first}"));
+        let (m, m2) = (
+            put(&db, &sid(&a), "/w", false, "b"),
+            put(&db, &sid(&a), "/w", false, "c"),
+        );
+        let mut sa = Session::new();
+        let am = inject(&mut sa, group(&db, &[m, m2]), &[m, m2]);
+        migrate(&a);
+        let mut b = child(&p, &db, Some(&sid(&a)));
+        let mut sb = Session::new();
+        let bm = inject(&mut sb, group(&db, &[m]), &[m]);
+        let late = |a: &mut SessionStore| save(a, &sa, &acks(am, &[m, m2]), Via::Turn);
+        let ra = if a_first { Some(late(&mut a)) } else { None };
+        assert_eq!(
+            outcomes(&save(&mut b, &sb, &acks(bm, &[m]), Via::Turn)),
+            [AckOutcome::Delivered]
+        );
+        let ra = ra.unwrap_or_else(|| late(&mut a));
+        let want = if a_first {
+            [NotProven; 2]
+        } else {
+            [AlreadyDelivered, NotProven]
+        };
+        assert_eq!(
+            (outcomes(&ra), ra.stripped),
+            (want.to_vec(), vec![(am, m), (am, m2)])
+        );
+        assert_eq!(carriers(&db, m), [(sid(&b), bm as i64)]);
+        assert_eq!((row(&db, m2).state, carriers(&db, m2)), (Pending, vec![]));
+        assert_eq!(
+            a.load_session().unwrap().messages[0].plain_text(),
+            sa.messages[0].plain_text()
+        );
+    }
+
+    #[test]
+    fn b44_ii_late_save_after_successor() {
+        b44_late(false);
+    }
+
+    #[test]
+    fn b44_iii_late_save_before_successor() {
+        b44_late(true);
+    }
+
+    /// B50: X is active and owned but M's address is outside `mailbox_set(X)`: forged
+    /// provenance is not acked and is stripped.
+    #[test]
+    fn b50_forged_provenance_outside_mailbox_set() {
+        let (p, a, db) = acking("b50");
+        let m = put(&db, &sid(&a), "/w", false, "b");
+        let mut x = child(&p, &db, None);
+        let mut s = Session::new();
+        let xm = inject(&mut s, group(&db, &[m]), &[m]);
+        let r = save(&mut x, &s, &acks(xm, &[m]), Via::Turn);
+        assert_eq!((outcomes(&r), r.stripped), (vec![NotProven], vec![(xm, m)]));
+        assert_eq!(row(&db, m).state, Pending);
+    }
+
+    /// B51: X's message has A's delivered message id, in another session: stripped.
+    #[test]
+    fn b51_same_message_id_other_session_stripped() {
+        let (p, mut a, db) = acking("b51");
+        let m = put(&db, &sid(&a), "/w", false, "b");
+        let mut sa = Session::new();
+        let am = inject(&mut sa, group(&db, &[m]), &[m]);
+        save(&mut a, &sa, &acks(am, &[m]), Via::Turn);
+        let mut x = child(&p, &db, None);
+        let r = save(&mut x, &sa, &[], Via::Turn);
+        assert_eq!(r.stripped, [(am, m)]);
+        assert_eq!(carriers(&db, m), [(sid(&a), am as i64)]);
+    }
+
+    /// B41: a migrated A without a successor cannot ack (M stays pending); once B exists it
+    /// acks M, once.
+    #[test]
+    fn b41_migrated_without_successor_stays_pending() {
+        let (p, mut a, db) = acking("b41");
+        let m = put(&db, &sid(&a), "/w", false, "b");
+        migrate(&a);
+        let mut sa = Session::new();
+        let am = inject(&mut sa, group(&db, &[m]), &[m]);
+        assert_eq!(
+            outcomes(&save(&mut a, &sa, &acks(am, &[m]), Via::Turn)),
+            [NotProven]
+        );
+        assert_eq!(row(&db, m).state, Pending);
+        let mut b = child(&p, &db, Some(&sid(&a)));
+        let r = save(&mut b, &sa, &acks(am, &[m]), Via::Turn);
+        assert_eq!(outcomes(&r), [AckOutcome::Delivered]);
+        assert_eq!(carriers(&db, m), [(sid(&b), am as i64)]);
+    }
+
+    /// A resume sets a migrated row `active` again (`select_inner`); the row was delivered by
+    /// the successor, so the re-activated A cannot ack it a second time.
+    #[test]
+    fn resume_reactivated_migrated_session_cannot_double_ack() {
+        let (p, a, db) = acking("reactivate");
+        let a_id = sid(&a);
+        let m = put(&db, &a_id, "/w", false, "b");
+        migrate(&a);
+        let mut b = child(&p, &db, Some(&a_id));
+        let mut s = Session::new();
+        let msg = inject(&mut s, group(&db, &[m]), &[m]);
+        save(&mut b, &s, &acks(msg, &[m]), Via::Turn);
+        drop(a);
+        db.execute("UPDATE sessions SET updated_at='9' WHERE id=?1", [&a_id])
+            .unwrap();
+        let mut a = SessionStore::resume_latest(&p, "/w").unwrap().unwrap();
+        assert_eq!(sid(&a), a_id);
+        let r = save(&mut a, &s, &acks(msg, &[m]), Via::Turn);
+        assert_eq!(
+            (outcomes(&r), r.stripped),
+            (vec![AlreadyDelivered], vec![(msg, m)])
+        );
+        assert_eq!(carriers(&db, m), [(sid(&b), msg as i64)]);
+    }
+
+    /// The real `Drop` keeps `migrated` (it released the token) and completes an active row.
+    /// Mutation (r′) reds this.
+    #[test]
+    fn migrated_session_keeps_status_after_drop() {
+        let (p, a, db) = acking("drop");
+        let b = child(&p, &db, None);
+        let (a_id, b_id) = (sid(&a), sid(&b));
+        migrate(&a);
+        drop((a, b));
+        let q = "SELECT status, owner_token IS NULL FROM sessions WHERE id=?1";
+        let got = |id: &str| -> (String, bool) {
+            db.query_row(q, [id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+        };
+        assert_eq!(got(&a_id), ("migrated".into(), true));
+        assert_eq!(got(&b_id), ("completed".into(), true));
+    }
+
+    /// Item 7: a successor charges an attempt on mail addressed to its migrated ancestor.
+    /// Mutation (b′) reds this.
+    #[test]
+    fn bump_by_successor_on_ancestor_mail_counts() {
+        let (mut db, id) = owned();
+        let q = "INSERT INTO sessions (id, created_at, updated_at, model, cwd, parent, \
+                 owner_token) VALUES ('s3', 't', 't', 'm', '/w', 's1', 'tok3')";
+        db.execute(q, []).unwrap();
+        let e = bump_attempt(&mut db, id, "s3", "tok3").unwrap_err();
+        assert!(matches!(e, MailError::NotOwner), "{e:?}"); // s1 not migrated yet
+        db.execute("UPDATE sessions SET migrated_at='t' WHERE id='s1'", [])
+            .unwrap();
+        assert_eq!(bump_attempt(&mut db, id, "s3", "tok3").unwrap(), Pending);
+        assert_eq!(row(&db, id).attempts, 1);
     }
 }
