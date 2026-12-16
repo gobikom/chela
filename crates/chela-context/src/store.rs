@@ -1815,13 +1815,13 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
 }
 
 #[cfg(unix)]
-struct UmaskGuard {
+pub(crate) struct UmaskGuard {
     prev: libc::mode_t,
 }
 
 #[cfg(unix)]
 impl UmaskGuard {
-    fn restrictive() -> Self {
+    pub(crate) fn restrictive() -> Self {
         Self {
             prev: unsafe { libc::umask(0o077) },
         }
@@ -1835,7 +1835,7 @@ impl Drop for UmaskGuard {
     }
 }
 
-fn ensure_private_parent(path: &Path) -> Result<()> {
+pub(crate) fn ensure_private_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
@@ -2574,7 +2574,7 @@ fn mail_conflict(why: &str) -> StoreError {
 type MailDrift = (bool, Vec<(&'static str, &'static str, &'static str)>);
 
 /// `None` when `mail_messages` is a table and every index and trigger is present, matched by
-/// type, case-insensitive name and its full SQL text.
+/// type, case-insensitive name and its full SQL text. A table with other SQL is an error.
 pub(crate) fn mail_drift(db: &Connection) -> Result<Option<MailDrift>> {
     let drift_err = |e: rusqlite::Error| mail_err("drift check", &e);
     let mut stmt = db
@@ -2590,7 +2590,15 @@ pub(crate) fn mail_drift(db: &Connection) -> Result<Option<MailDrift>> {
         .map_err(drift_err)?;
     let table = rows
         .iter()
-        .any(|(t, n, _)| t == "table" && n.eq_ignore_ascii_case("mail_messages"));
+        .find(|(t, n, _)| t == "table" && n.eq_ignore_ascii_case("mail_messages"));
+    // #89: the table's own SQL (its columns and CHECKs) is verified too. It is never rebuilt
+    // in place, so drift is a named conflict, like a wrong-type ledger table.
+    let want = MAIL_TABLE.replacen("CREATE TABLE IF NOT EXISTS", "CREATE TABLE", 1);
+    if table.is_some_and(|(_, _, sql)| sql.trim_end() != want.trim_end()) {
+        return Err(mail_conflict(
+            "mailbox table mail_messages does not match its expected definition",
+        ));
+    }
     let stale: Vec<_> = MAIL_INDEXES
         .iter()
         .map(|&(n, sql)| (n, "index", sql))
@@ -2601,7 +2609,7 @@ pub(crate) fn mail_drift(db: &Connection) -> Result<Option<MailDrift>> {
             })
         })
         .collect();
-    Ok((!table || !stale.is_empty()).then_some((table, stale)))
+    Ok((table.is_none() || !stale.is_empty()).then_some((table.is_some(), stale)))
 }
 
 /// A transaction that takes the write lock at `BEGIN IMMEDIATE`, under the busy timeout.
