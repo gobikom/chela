@@ -2157,6 +2157,9 @@ fn install_ledger_locked(db: &Connection, triggers: &[(&str, &str)]) -> Result<V
             notes.push(format!("ledger {kind} {name} was missing, recreated"));
         }
     }
+    // Pre-flight: a wrong-type object would make the DDL below fail with a generic error (or,
+    // for `CREATE TABLE IF NOT EXISTS`, silently do nothing), so name the conflict first.
+    check_ledger_objects(db, false)?;
     db.execute_batch(LEDGER_TABLES)
         .map_err(|e| ledger_err("create tables", &e))?;
     for i in stale {
@@ -2175,7 +2178,47 @@ fn install_ledger_locked(db: &Connection, triggers: &[(&str, &str)]) -> Result<V
             .map_err(failed)?;
         db.execute_batch(sql).map_err(failed)?;
     }
+    check_ledger_objects(db, true)?;
     Ok(notes)
+}
+
+/// Invariant I1-install-honest (#64): before COMMIT, every ledger table and index exists with its
+/// own type. `CREATE … IF NOT EXISTS` is a silent no-op when another object (a view, say) holds the
+/// name, and `CREATE INDEX` fails with a generic error, so the install checks each name before the
+/// DDL (`must_exist = false`: absent is fine, a wrong type is a named conflict) and again after it
+/// (`must_exist = true`, the post-condition). The conflicting object is left in place.
+fn check_ledger_objects(db: &Connection, must_exist: bool) -> Result<()> {
+    for (name, kind) in LEDGER_OBJECTS {
+        let found: Option<String> = db
+            .query_row(
+                "SELECT type FROM sqlite_master WHERE name=?1 COLLATE NOCASE AND type<>'trigger'",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| ledger_err(&format!("{kind} {name} lookup"), &e))?;
+        match found.as_deref() {
+            Some(t) if t == kind => {}
+            Some(t) => {
+                return Err(ledger_conflict(&format!(
+                    "ledger {kind} {name} is blocked by a {t} of that name"
+                )))
+            }
+            None if must_exist => {
+                return Err(ledger_conflict(&format!("ledger {kind} {name} is missing")))
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// A schema conflict chela will not resolve by dropping the operator's object.
+fn ledger_conflict(why: &str) -> StoreError {
+    let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR);
+    let why =
+        format!("ledger schema conflict: {why}; rename or drop it to let chela install the ledger");
+    StoreError::Sql(rusqlite::Error::SqliteFailure(code, Some(why)))
 }
 
 const LEDGER_OBJECTS: [(&str, &str); 4] = [
@@ -2238,7 +2281,7 @@ fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Led
 /// once with `database is locked` (BUSY, or BUSY_SNAPSHOT after a commit) whenever the
 /// heartbeat connection held or had just taken the write lock — a one-shot's first save (its
 /// error-path save) was lost that way.
-fn write_transaction(db: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
+pub(crate) fn write_transaction(db: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
     Ok(db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
 }
 
@@ -2366,6 +2409,133 @@ mod tests {
         assert!(
             notes.contains(&"ledger index ledger_tasks_sched was missing, recreated".to_string()),
             "{notes:?}"
+        );
+    }
+
+    /// #64: a view holding a ledger table's name is a named schema conflict, not a repair. The
+    /// install rolls back, the view is kept, and no "recreated" note is reported.
+    #[test]
+    fn ledger_view_conflict_is_named_error_not_repair() {
+        let path = temp_db("ledger-view");
+        let db = Connection::open(&path).unwrap();
+        ensure_schema(&db).unwrap();
+        db.execute(
+            "INSERT INTO ledger_tasks (cwd, queue, spec_json, status, attempt, created_ms, \
+             updated_ms) VALUES ('/w','q','{}','queued',0,1,1)",
+            [],
+        )
+        .unwrap();
+        db.execute_batch("DROP TABLE ledger_events; CREATE VIEW ledger_events AS SELECT 1 AS x;")
+            .unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let e = install_ledger_locked(&db, &LEDGER_TRIGGERS)
+            .unwrap_err()
+            .to_string();
+        db.execute_batch("ROLLBACK").unwrap();
+        assert!(e.contains("ledger_events") && e.contains("view"), "{e}");
+        assert!(!e.contains("recreated") && !e.contains("unguarded"), "{e}");
+        drop(db);
+        let db = Connection::open(&path).unwrap();
+        let e = ensure_schema(&db).unwrap_err().to_string();
+        assert!(
+            e.contains("ledger table ledger_events is blocked by a view"),
+            "{e}"
+        );
+        assert!(db.is_autocommit());
+        let kind: String = db
+            .query_row(
+                "SELECT type FROM sqlite_master WHERE name='ledger_events'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "view");
+        let tasks: i64 = db
+            .query_row("SELECT COUNT(*) FROM ledger_tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tasks, 1);
+    }
+
+    /// #64: every ledger table and index name held by an object of another type is a named
+    /// conflict (object, expected kind, found type), raised before the DDL; the install rolls
+    /// back and the blocking object is kept.
+    #[test]
+    fn ledger_wrong_type_objects_are_named_conflicts() {
+        let cases = [
+            (
+                "DROP TABLE ledger_tasks",
+                "CREATE VIEW ledger_tasks AS SELECT 1",
+                "table",
+                "ledger_tasks",
+                "view",
+            ),
+            (
+                "DROP TABLE ledger_events",
+                "CREATE VIEW ledger_events AS SELECT 1",
+                "table",
+                "ledger_events",
+                "view",
+            ),
+            (
+                "DROP INDEX ledger_tasks_sched",
+                "CREATE VIEW ledger_tasks_sched AS SELECT 1",
+                "index",
+                "ledger_tasks_sched",
+                "view",
+            ),
+            (
+                "DROP INDEX ledger_tasks_batch",
+                "CREATE VIEW ledger_tasks_batch AS SELECT 1",
+                "index",
+                "ledger_tasks_batch",
+                "view",
+            ),
+            (
+                "DROP INDEX ledger_tasks_batch",
+                "CREATE TABLE ledger_tasks_batch (x)",
+                "index",
+                "ledger_tasks_batch",
+                "table",
+            ),
+        ];
+        for (drop, block, kind, name, found) in cases {
+            let db = Connection::open_in_memory().unwrap();
+            ledger_repair_notes(&db);
+            db.execute_batch(&format!("{drop}; {block};")).unwrap();
+            let e = install_ledger(&db, &LEDGER_TRIGGERS)
+                .unwrap_err()
+                .to_string();
+            let want = format!("ledger {kind} {name} is blocked by a {found} of that name");
+            assert!(e.contains(&want), "{name}: {e}");
+            assert!(
+                !e.contains("unguarded") && !e.contains("recreated"),
+                "{name}: {e}"
+            );
+            assert!(db.is_autocommit(), "{name}: transaction left open");
+            let kept: String = db
+                .query_row(
+                    "SELECT type FROM sqlite_master WHERE name=?1 AND type<>'trigger'",
+                    [name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(kept, found, "{name}: blocking object not preserved");
+        }
+    }
+
+    /// #64 post-condition: after the DDL every ledger table and index must exist; a missing one
+    /// is a named error rather than a silent commit.
+    #[test]
+    fn ledger_post_condition_requires_every_object() {
+        let db = Connection::open_in_memory().unwrap();
+        ledger_repair_notes(&db);
+        check_ledger_objects(&db, true).unwrap();
+        db.execute_batch("DROP INDEX ledger_tasks_batch").unwrap();
+        check_ledger_objects(&db, false).unwrap();
+        let e = check_ledger_objects(&db, true).unwrap_err().to_string();
+        assert!(
+            e.contains("ledger index ledger_tasks_batch is missing"),
+            "{e}"
         );
     }
 
