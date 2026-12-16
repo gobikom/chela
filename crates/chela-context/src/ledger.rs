@@ -4,9 +4,12 @@
 //! A `ledger_tasks` row enters a terminal status (`done`, `failed`, `cancelled`) at most once;
 //! afterwards its row can no longer be updated or deleted (DB triggers, not Rust code, enforce
 //! this), and a task is only ever *born* `queued` with `attempt = 0`. Every accepted status
-//! change writes one `ledger_events` row in the same transaction. This module (P1-a1a) holds the
-//! schema's Rust side: types and the clock; intake and reads (P1-a1b) live here. The lease
-//! state machine that makes the terminal transition arrives in P1-a2.
+//! change writes one `ledger_events` row in the same transaction. This module holds the
+//! schema's Rust side (types, clock), intake and reads, and the lease state machine: every
+//! transition is one guarded compare-and-set `UPDATE` in a `BEGIN IMMEDIATE` transaction, and a
+//! holder transition (`start`, `heartbeat`, `block`, `complete`) is accepted only for the
+//! row's current `(lease_token, attempt)` unexpired at the ledger clock (`lease_expires_ms >
+//! now`). When the guard matches no row, a re-read in the same transaction names the error.
 //!
 //! **Clock.** Mutators never accept a caller-supplied `now`: they sample the [`LedgerClock`]
 //! *after* the `BEGIN IMMEDIATE` write lock is held, so a request that waited on the lock is
@@ -27,7 +30,7 @@ use std::fmt::{Display, Formatter};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, ToSql};
 
 use crate::store::StoreError;
 
@@ -269,6 +272,80 @@ impl Default for ListFilter {
     }
 }
 
+/// Proof of holding a task: valid while `(token, attempt)` match the row and the ledger clock
+/// is before `expires_ms`. The token never leaves the supervisor and `Debug` never prints it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Lease {
+    pub task_id: i64,
+    pub token: String,
+    pub attempt: u32,
+    pub expires_ms: i64,
+}
+
+impl std::fmt::Debug for Lease {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let (id, a, e) = (self.task_id, self.attempt, self.expires_ms);
+        write!(
+            f,
+            "Lease {{ task_id: {id}, token: <redacted>, attempt: {a}, expires_ms: {e} }}"
+        )
+    }
+}
+
+/// A fresh lease with the spec of the leased row, read in the leasing transaction.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Leased {
+    pub lease: Lease,
+    pub spec_json: String,
+}
+
+impl std::fmt::Debug for Leased {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let n = self.spec_json.len();
+        write!(
+            f,
+            "Leased {{ lease: {:?}, spec_json: <{n} bytes> }}",
+            self.lease
+        )
+    }
+}
+
+/// A holder's terminal result. `result_json` is valid JSON of at most 256 KiB.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Done {
+        result_json: String,
+    },
+    Failed {
+        reason: String,
+        result_json: Option<String>,
+    },
+}
+
+/// `Debug` shows result sizes in bytes, never their content.
+impl std::fmt::Debug for Outcome {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Done { result_json: r } => write!(f, "Done {{ result_json: {} }}", r.len()),
+            Self::Failed {
+                reason,
+                result_json: r,
+            } => {
+                let n = r.as_ref().map(String::len);
+                write!(f, "Failed {{ reason: {reason:?}, result_json: {n:?} }}")
+            }
+        }
+    }
+}
+
+/// What one `reclaim_expired` sweep did, by task id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reclaimed {
+    pub requeued: Vec<i64>,
+    /// Final expiry at `max_attempts`: `failed`, `reason = 'lease_exhausted'`.
+    pub failed: Vec<i64>,
+}
+
 /// The ledger's write handle: one `BEGIN IMMEDIATE` transaction per call, timestamps from
 /// `clock` sampled after the write lock is held.
 pub struct Ledger<'a> {
@@ -326,6 +403,352 @@ impl<'a> Ledger<'a> {
         tx.commit()?;
         Ok(out)
     }
+
+    /// The oldest leasable task of `(cwd, queue)`: `queued` with `attempt < max_attempts`.
+    /// It becomes `leased` at `attempt + 1` under a new 128-bit token; `Ok(None)` when none.
+    pub fn lease_next(
+        &mut self,
+        cwd: &str,
+        queue: &str,
+        owner: &str,
+        ttl_ms: i64,
+    ) -> Result<Option<Leased>, LedgerError> {
+        need(owner, "owner")?;
+        let tx = crate::store::write_transaction(self.db)?;
+        let now = self.clock.now_ms();
+        let expires_ms = check_ttl(now, ttl_ms)?;
+        let next = tx
+            .query_row(
+                "SELECT id, spec_json, attempt FROM ledger_tasks WHERE cwd=?1 AND queue=?2 \
+                 AND status='queued' AND attempt < max_attempts ORDER BY id LIMIT 1",
+                params![cwd, queue],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, u32_col(r, 2)?)),
+            )
+            .optional()?;
+        let Some((task_id, spec_json, prev)) = next else {
+            return Ok(None);
+        };
+        let token = lease_token()?;
+        let n = tx.execute(
+            "UPDATE ledger_tasks SET status='leased', attempt=attempt+1, lease_token=?2, \
+             lease_owner=?3, lease_expires_ms=?4, updated_ms=?5 WHERE id=?1 AND status='queued'",
+            params![task_id, token, owner, expires_ms, now],
+        )?;
+        if n != 1 {
+            let cur = snapshot(&tx, task_id)?;
+            return Err(classify(cur, None, now, TaskStatus::Leased));
+        }
+        event(&tx, task_id, TaskStatus::Queued, owner, None, now)?;
+        tx.commit()?;
+        let lease = Lease {
+            task_id,
+            token,
+            attempt: prev + 1,
+            expires_ms,
+        };
+        Ok(Some(Leased { lease, spec_json }))
+    }
+
+    /// Holder: `leased` → `running`.
+    pub fn start(&mut self, l: &Lease) -> Result<(), LedgerError> {
+        self.step(Step::holder(l, "'leased'", TaskStatus::Running, ""), &[])
+    }
+
+    /// Holder: extends the lease to `now + ttl_ms` and returns that expiry. No status change,
+    /// so no event.
+    pub fn heartbeat(&mut self, l: &Lease, ttl_ms: i64) -> Result<i64, LedgerError> {
+        let tx = crate::store::write_transaction(self.db)?;
+        let now = self.clock.now_ms();
+        let expires_ms = check_ttl(now, ttl_ms)?;
+        let sql = format!(
+            "UPDATE ledger_tasks SET lease_expires_ms=?5, updated_ms=?2 WHERE id=?1 \
+             AND status IN ('leased','running'){HOLDER}"
+        );
+        let n = tx.execute(
+            &sql,
+            params![l.task_id, now, l.token, l.attempt, expires_ms],
+        )?;
+        if n != 1 {
+            let cur = snapshot(&tx, l.task_id)?;
+            return Err(classify(cur, Some(l), now, TaskStatus::Running));
+        }
+        tx.commit()?;
+        Ok(expires_ms)
+    }
+
+    /// Holder: `leased|running` → `blocked`; the lease is released, `reason` recorded.
+    pub fn block(&mut self, l: &Lease, reason: &str) -> Result<(), LedgerError> {
+        let mut s = Step::holder(l, "'leased','running'", TaskStatus::Blocked, ", reason=?5");
+        s.detail = Some(reason);
+        self.step(s, &[&reason])
+    }
+
+    /// `blocked` → `queued`, giving the blocked attempt back (a block waits on a gate, it is not
+    /// a failed run), so a task blocked at `max_attempts` is leasable again.
+    pub fn unblock(&mut self, id: i64, actor: &str) -> Result<(), LedgerError> {
+        need(actor, "actor")?;
+        let set = ", attempt=MAX(attempt-1, 0)";
+        let mut s = Step::new(id, None, "'blocked'", TaskStatus::Queued, set);
+        s.actor = Some(actor);
+        self.step(s, &[])
+    }
+
+    /// Holder: the one terminal transition. `Done` needs `running`; `Failed` is also accepted
+    /// from `leased` (a worker that could not start).
+    pub fn complete(&mut self, l: &Lease, o: Outcome) -> Result<(), LedgerError> {
+        match &o {
+            Outcome::Done { result_json } => {
+                check_result(result_json)?;
+                let s = Step::holder(l, "'running'", TaskStatus::Done, ", result_json=?5");
+                self.step(s, &[result_json])
+            }
+            Outcome::Failed {
+                reason,
+                result_json,
+            } => {
+                if let Some(r) = result_json {
+                    check_result(r)?;
+                }
+                let set = ", reason=?5, result_json=?6";
+                let mut s = Step::holder(l, "'leased','running'", TaskStatus::Failed, set);
+                s.detail = Some(reason);
+                self.step(s, &[reason, result_json])
+            }
+        }
+    }
+
+    /// Orchestrator authority, no lease needed: any non-terminal status → `cancelled`.
+    pub fn cancel(&mut self, id: i64, actor: &str, reason: &str) -> Result<(), LedgerError> {
+        need(actor, "actor")?;
+        let from = "'queued','leased','running','blocked'";
+        let mut s = Step::new(id, None, from, TaskStatus::Cancelled, ", reason=?3");
+        (s.actor, s.detail) = (Some(actor), Some(reason));
+        self.step(s, &[&reason])
+    }
+
+    /// Resolves every lease of `(cwd, queue)` expired at `now` (`lease_expires_ms <= now`), in
+    /// one transaction: back to `queued` (attempt kept) while `attempt < max_attempts`, else
+    /// terminal `failed` with `reason = 'lease_exhausted'`. One event per row.
+    pub fn reclaim_expired(
+        &mut self,
+        cwd: &str,
+        queue: &str,
+        actor: &str,
+    ) -> Result<Reclaimed, LedgerError> {
+        need(actor, "actor")?;
+        let tx = crate::store::write_transaction(self.db)?;
+        let now = self.clock.now_ms();
+        let due = {
+            let mut stmt = tx.prepare(
+                "SELECT id, status, attempt < max_attempts FROM ledger_tasks WHERE cwd=?1 \
+                 AND queue=?2 AND status IN ('leased','running') AND lease_expires_ms <= ?3 \
+                 ORDER BY id",
+            )?;
+            let rows = stmt.query_map(params![cwd, queue, now], |r| {
+                Ok((r.get::<_, i64>(0)?, status_col(r, 1)?, r.get::<_, bool>(2)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut out = Reclaimed::default();
+        for (id, from, requeue) in due {
+            let (set, detail, ids) = if requeue {
+                ("status='queued'", None, &mut out.requeued)
+            } else {
+                let set = "status='failed', reason='lease_exhausted', terminal_ms=?2";
+                (set, Some("lease_exhausted"), &mut out.failed)
+            };
+            let sql = format!(
+                "UPDATE ledger_tasks SET {set}, {LEASE_CLEAR}, updated_ms=?2 WHERE id=?1 \
+                 AND status IN ('leased','running') AND lease_expires_ms <= ?2"
+            );
+            if tx.execute(&sql, params![id, now])? == 1 {
+                event(&tx, id, from, actor, detail, now)?;
+                ids.push(id);
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// One guarded compare-and-set `UPDATE` in its own `BEGIN IMMEDIATE` transaction. Binds
+    /// `?1` id, `?2` now, then (holder) `?3` token, `?4` attempt, then `extra`. The event is
+    /// written only when exactly one row changed; otherwise the same-transaction snapshot
+    /// names the error.
+    fn step(&mut self, s: Step<'_>, extra: &[&dyn ToSql]) -> Result<(), LedgerError> {
+        let tx = crate::store::write_transaction(self.db)?;
+        let now = self.clock.now_ms();
+        let cur = snapshot(&tx, s.id)?;
+        let mut sql = format!("UPDATE ledger_tasks SET status='{}', updated_ms=?2", s.to);
+        sql.push_str(s.set);
+        if s.to != TaskStatus::Running {
+            sql.push_str(", ");
+            sql.push_str(LEASE_CLEAR);
+        }
+        if s.to.is_terminal() {
+            sql.push_str(", terminal_ms=?2");
+        }
+        sql.push_str(&format!(" WHERE id=?1 AND status IN ({})", s.from));
+        let mut p: Vec<&dyn ToSql> = vec![&s.id, &now];
+        if let Some(l) = s.lease {
+            sql.push_str(HOLDER);
+            p.extend([&l.token as &dyn ToSql, &l.attempt]);
+        }
+        p.extend_from_slice(extra);
+        if tx.execute(&sql, p.as_slice())? != 1 {
+            return Err(classify(cur, s.lease, now, s.to));
+        }
+        // One row changed, so the snapshot exists.
+        let cur = cur.ok_or(LedgerError::NotFound)?;
+        let actor = s.actor.map(str::to_owned).or(cur.owner).unwrap_or_default();
+        event(&tx, s.id, cur.status, &actor, s.detail, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// The holder guard (mutations a, b, c): the row's current token and attempt, unexpired at the
+/// ledger clock sampled under the write lock. A lease is expired at `lease_expires_ms == now`.
+const HOLDER: &str = " AND lease_token=?3 AND attempt=?4 AND lease_expires_ms > ?2";
+const LEASE_CLEAR: &str = "lease_token=NULL, lease_owner=NULL, lease_expires_ms=NULL";
+const MAX_RESULT_BYTES: usize = 256 * 1024;
+
+/// One row transition for [`Ledger::step`]; `set` holds extra `, col=?n` clauses.
+struct Step<'s> {
+    id: i64,
+    lease: Option<&'s Lease>,
+    from: &'s str,
+    to: TaskStatus,
+    set: &'s str,
+    /// `None`: the row's lease owner.
+    actor: Option<&'s str>,
+    detail: Option<&'s str>,
+}
+
+impl<'s> Step<'s> {
+    /// A holder step when `actor` is `None` (the event names the lease owner), else holder-less.
+    fn new(id: i64, lease: Option<&'s Lease>, from: &'s str, to: TaskStatus, set: &'s str) -> Self {
+        let (actor, detail) = (None, None);
+        Self {
+            id,
+            lease,
+            from,
+            to,
+            set,
+            actor,
+            detail,
+        }
+    }
+
+    fn holder(l: &'s Lease, from: &'s str, to: TaskStatus, set: &'s str) -> Self {
+        Self::new(l.task_id, Some(l), from, to, set)
+    }
+}
+
+/// The row's state as the guard sees it, read inside the mutator's transaction.
+struct Cur {
+    status: TaskStatus,
+    token: Option<String>,
+    attempt: u32,
+    expires: Option<i64>,
+    owner: Option<String>,
+}
+
+fn snapshot(tx: &Connection, id: i64) -> Result<Option<Cur>, LedgerError> {
+    let sql = "SELECT status, lease_token, attempt, lease_expires_ms, lease_owner \
+               FROM ledger_tasks WHERE id=?1";
+    let cur = |r: &rusqlite::Row| {
+        Ok(Cur {
+            status: status_col(r, 0)?,
+            token: r.get(1)?,
+            attempt: u32_col(r, 2)?,
+            expires: r.get(3)?,
+            owner: r.get(4)?,
+        })
+    };
+    Ok(tx.query_row(sql, [id], cur).optional()?)
+}
+
+/// Why a guarded `UPDATE` changed nothing, in fixed precedence: `NotFound`, `AlreadyTerminal`,
+/// `StaleLease` (token or attempt mismatch, or expired), else `InvalidTransition`.
+fn classify(cur: Option<Cur>, lease: Option<&Lease>, now: i64, to: TaskStatus) -> LedgerError {
+    let Some(c) = cur else {
+        return LedgerError::NotFound;
+    };
+    if c.status.is_terminal() {
+        return LedgerError::AlreadyTerminal;
+    }
+    if let Some(l) = lease {
+        let held = c.token.as_deref() == Some(l.token.as_str())
+            && c.attempt == l.attempt
+            && c.expires.is_some_and(|e| e > now);
+        if !held {
+            return LedgerError::StaleLease;
+        }
+    }
+    LedgerError::InvalidTransition { from: c.status, to }
+}
+
+/// The event of a transition just applied: `to_status` and `attempt` are read from the row.
+fn event(
+    tx: &Connection,
+    id: i64,
+    from: TaskStatus,
+    actor: &str,
+    detail: Option<&str>,
+    now: i64,
+) -> Result<(), LedgerError> {
+    tx.execute(
+        "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, detail, \
+         at_ms) SELECT id, ?2, status, attempt, ?3, ?4, ?5 FROM ledger_tasks WHERE id=?1",
+        params![id, from.as_str(), actor, detail, now],
+    )?;
+    Ok(())
+}
+
+fn need(v: &str, what: &str) -> Result<(), LedgerError> {
+    if v.is_empty() {
+        return Err(LedgerError::InvalidSpec(format!(
+            "{what} must not be empty"
+        )));
+    }
+    Ok(())
+}
+
+/// The expiry `now + ttl_ms`; a non-positive ttl or an overflow is `InvalidTtl`.
+fn check_ttl(now: i64, ttl_ms: i64) -> Result<i64, LedgerError> {
+    if ttl_ms <= 0 {
+        return Err(LedgerError::InvalidTtl);
+    }
+    now.checked_add(ttl_ms).ok_or(LedgerError::InvalidTtl)
+}
+
+/// `InvalidSpec`, not `SpecTooLarge`: that variant names `spec_json` and its 64 KiB cap.
+fn check_result(json: &str) -> Result<(), LedgerError> {
+    let bad = |why: &str| Err(LedgerError::InvalidSpec(why.into()));
+    if json.len() > MAX_RESULT_BYTES {
+        return bad("result_json must be at most 256 KiB");
+    }
+    if serde_json::from_str::<serde_json::Value>(json).is_err() {
+        return bad("result_json must be valid JSON");
+    }
+    Ok(())
+}
+
+/// 128 bits from the OS CSPRNG as 32 lower-hex chars. An unreadable urandom is an error,
+/// never a time or pid fallback (a guessable token could complete a re-leased row).
+#[cfg(unix)]
+fn lease_token() -> Result<String, LedgerError> {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(LedgerError::Entropy)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+#[cfg(not(unix))]
+fn lease_token() -> Result<String, LedgerError> {
+    Err(LedgerError::Entropy(std::io::ErrorKind::Unsupported.into()))
 }
 
 /// The row holding identity `(t.cwd, t.queue, key)`: id, spec_json, batch_id, max_attempts.
@@ -568,8 +991,8 @@ mod tests {
         db.last_insert_rowid()
     }
 
-    /// Force a row terminal behind the API's back (the API cannot yet; P1-a2 adds it), by
-    /// flipping it while the terminal-final trigger is absent from this connection.
+    /// Force a row terminal behind the API's back, by flipping it while the terminal-final
+    /// trigger is absent from this connection (trigger tests only; the lease tests use the API).
     fn make_terminal(db: &Connection, id: i64, status: &str) {
         db.execute_batch("DROP TRIGGER IF EXISTS ledger_tasks_terminal_final")
             .unwrap();
@@ -1582,5 +2005,854 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
         assert!(!writer.is_autocommit(), "the writer still holds its lock");
         writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    // ---- P1-a2: lease state machine ----
+
+    const TTL: i64 = 1_000;
+
+    fn lg<'a>(db: &'a mut Connection, clock: &'a FakeClock) -> Ledger<'a> {
+        Ledger::new(db, clock)
+    }
+
+    fn add(db: &mut Connection, spec: &str, max: u32) -> i64 {
+        let mut t = task(None, spec);
+        t.max_attempts = max;
+        submit(db, &t).unwrap().id
+    }
+
+    fn take(db: &mut Connection, clock: &FakeClock) -> Leased {
+        lg(db, clock)
+            .lease_next("/w", "q", "w1", TTL)
+            .unwrap()
+            .expect("a leasable task")
+    }
+
+    /// A fresh task (max_attempts 3), leased and started at the clock's time.
+    fn running(db: &mut Connection, clock: &FakeClock) -> Lease {
+        add(db, "{}", 3);
+        let l = take(db, clock).lease;
+        lg(db, clock).start(&l).unwrap();
+        l
+    }
+
+    fn row(db: &Connection, id: i64) -> TaskRow {
+        get(db, id).unwrap().unwrap()
+    }
+
+    fn state(db: &Connection, id: i64) -> (TaskRow, Vec<EventRow>) {
+        (row(db, id), events(db, id).unwrap())
+    }
+
+    fn terminal_events(db: &Connection, id: i64) -> usize {
+        let evs = events(db, id).unwrap();
+        evs.iter().filter(|e| e.to_status.is_terminal()).count()
+    }
+
+    fn done() -> Outcome {
+        Outcome::Done {
+            result_json: r#"{"ok":true}"#.into(),
+        }
+    }
+
+    fn failed() -> Outcome {
+        Outcome::Failed {
+            reason: "boom".into(),
+            result_json: None,
+        }
+    }
+
+    fn is<T: std::fmt::Debug>(r: Result<T, LedgerError>, want: &str) {
+        let got = format!("{r:?}");
+        assert!(
+            got.starts_with(&format!("Err({want}")),
+            "want {want}, got {got}"
+        );
+    }
+
+    #[test]
+    fn t4_lease_debug_redacts_token() {
+        let mut db = open("t4");
+        let clock = FakeClock::new(1_000);
+        add(&mut db, r#"{"secret":"SPEC-MARK"}"#, 3);
+        let leased = take(&mut db, &clock);
+        let token = leased.lease.token.clone();
+        let o = Outcome::Done {
+            result_json: r#""RESULT-MARK""#.into(),
+        };
+        let f = Outcome::Failed {
+            reason: "r".into(),
+            result_json: Some(r#""RESULT-MARK""#.into()),
+        };
+        for text in [
+            format!("{:?}", leased.lease),
+            format!("{leased:?}"),
+            format!("{o:?} {f:?}"),
+        ] {
+            for mark in [token.as_str(), "SPEC-MARK", "RESULT-MARK"] {
+                assert!(!text.contains(mark), "{text}");
+            }
+        }
+        assert!(format!("{leased:?}").contains("<redacted>"));
+    }
+
+    #[test]
+    fn b15_tokens_distinct_hex() {
+        let mut db = open("b15");
+        let clock = FakeClock::new(1_000);
+        batch(&mut db, &vec![task(None, "{}"); 1000]).unwrap();
+        let mut seen = HashSet::new();
+        for _ in 0..1000 {
+            let t = take(&mut db, &clock).lease.token;
+            assert_eq!(t.len(), 32);
+            assert!(t.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')), "{t}");
+            assert!(seen.insert(t));
+        }
+        assert!(lg(&mut db, &clock)
+            .lease_next("/w", "q", "w1", TTL)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn lease_next_returns_spec_of_leased_row() {
+        let mut db = open("r3");
+        let clock = FakeClock::new(1_000);
+        add(&mut db, r#"{"n":1}"#, 3);
+        add(&mut db, r#"{"n":2}"#, 3);
+        let a = take(&mut db, &clock);
+        let b = take(&mut db, &clock);
+        assert_ne!(a.spec_json, b.spec_json);
+        for x in [a, b] {
+            let r = row(&db, x.lease.task_id);
+            assert_eq!(x.spec_json, r.spec_json);
+            assert_eq!((r.status, r.attempt), (TaskStatus::Leased, 1));
+            assert_eq!(r.lease_token.as_deref(), Some(x.lease.token.as_str()));
+            assert_eq!(r.lease_owner.as_deref(), Some("w1"));
+            assert_eq!(
+                (r.lease_expires_ms, x.lease.expires_ms),
+                (Some(2_000), 2_000)
+            );
+            let ev = events(&db, x.lease.task_id).unwrap();
+            assert_eq!(ev.len(), 2);
+            assert_eq!(ev[1].from_status, Some(TaskStatus::Queued));
+            assert_eq!((ev[1].to_status, ev[1].attempt), (TaskStatus::Leased, 1));
+            assert_eq!(ev[1].actor, "w1");
+        }
+    }
+
+    #[test]
+    fn b29_lease_next_scoped_by_cwd() {
+        let mut db = open("b29");
+        let clock = FakeClock::new(1_000);
+        let mut a = task(Some("k"), r#"{"n":1}"#);
+        a.cwd = "/a".into();
+        let mut b = task(Some("k"), r#"{"n":2}"#);
+        b.cwd = "/b".into();
+        let ia = submit(&mut db, &a).unwrap().id;
+        let ib = submit(&mut db, &b).unwrap().id;
+        let mut ledger = lg(&mut db, &clock);
+        let got = ledger.lease_next("/a", "q", "w", TTL).unwrap().unwrap();
+        assert_eq!(
+            (got.lease.task_id, got.spec_json.as_str()),
+            (ia, r#"{"n":1}"#)
+        );
+        assert!(ledger.lease_next("/a", "q", "w", TTL).unwrap().is_none());
+        assert!(ledger
+            .lease_next("/a", "other", "w", TTL)
+            .unwrap()
+            .is_none());
+        let got = ledger.lease_next("/b", "q", "w", TTL).unwrap().unwrap();
+        assert_eq!(got.lease.task_id, ib);
+    }
+
+    #[test]
+    fn t5_lease_next_none_and_owner() {
+        let mut db = open("t5");
+        let clock = FakeClock::new(1_000);
+        assert!(lg(&mut db, &clock)
+            .lease_next("/w", "q", "w", TTL)
+            .unwrap()
+            .is_none());
+        add(&mut db, "{}", 3);
+        let before = counts(&db);
+        is(
+            lg(&mut db, &clock).lease_next("/w", "q", "", TTL),
+            "InvalidSpec",
+        );
+        assert_eq!(counts(&db), before);
+        assert_eq!(row(&db, 1).status, TaskStatus::Queued);
+    }
+
+    #[test]
+    fn holderless_mutators_reject_empty_actor() {
+        let mut db = open("actor");
+        let clock = FakeClock::new(1_000);
+        let id = add(&mut db, "{}", 3);
+        let mut ledger = lg(&mut db, &clock);
+        is(ledger.unblock(id, ""), "InvalidSpec");
+        is(ledger.cancel(id, "", "r"), "InvalidSpec");
+        is(ledger.reclaim_expired("/w", "q", ""), "InvalidSpec");
+        assert_eq!(row(&db, id).status, TaskStatus::Queued);
+    }
+
+    #[test]
+    fn b18_bad_ttl() {
+        let mut db = open("b18");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        add(&mut db, "{}", 3);
+        let before = (state(&db, 1), state(&db, 2));
+        for ttl in [0, -1, i64::MIN] {
+            is(
+                lg(&mut db, &clock).lease_next("/w", "q", "w", ttl),
+                "InvalidTtl",
+            );
+            is(lg(&mut db, &clock).heartbeat(&l, ttl), "InvalidTtl");
+        }
+        clock.set(i64::MAX - 10);
+        is(
+            lg(&mut db, &clock).lease_next("/w", "q", "w", 11),
+            "InvalidTtl",
+        );
+        is(lg(&mut db, &clock).heartbeat(&l, 11), "InvalidTtl");
+        assert_eq!((state(&db, 1), state(&db, 2)), before);
+    }
+
+    #[test]
+    fn t3_heartbeat_no_event() {
+        let mut db = open("t3");
+        let clock = FakeClock::new(1_000);
+        add(&mut db, "{}", 3);
+        let l = take(&mut db, &clock).lease;
+        clock.advance(500);
+        assert_eq!(lg(&mut db, &clock).heartbeat(&l, 3_000).unwrap(), 4_500);
+        lg(&mut db, &clock).start(&l).unwrap();
+        clock.advance(3_000 - 1); // 1 ms before the extended expiry (4_500)
+        assert_eq!(lg(&mut db, &clock).heartbeat(&l, 10).unwrap(), 4_509);
+        let (r, ev) = state(&db, l.task_id);
+        assert_eq!(
+            (r.status, r.lease_expires_ms),
+            (TaskStatus::Running, Some(4_509))
+        );
+        let to: Vec<_> = ev.iter().map(|e| e.to_status).collect();
+        assert_eq!(
+            to,
+            [TaskStatus::Queued, TaskStatus::Leased, TaskStatus::Running]
+        );
+        // The lease still completes after the original expiry: the heartbeat extended it.
+        lg(&mut db, &clock).complete(&l, done()).unwrap();
+    }
+
+    #[test]
+    fn b1_double_complete() {
+        let mut db = open("b1");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        clock.advance(10);
+        lg(&mut db, &clock).complete(&l, done()).unwrap();
+        let after = state(&db, l.task_id);
+        is(lg(&mut db, &clock).complete(&l, done()), "AlreadyTerminal");
+        assert_eq!(state(&db, l.task_id), after);
+        let (r, ev) = after;
+        assert_eq!(r.status, TaskStatus::Done);
+        assert_eq!(r.result_json.as_deref(), Some(r#"{"ok":true}"#));
+        assert_eq!((r.terminal_ms, r.updated_ms), (Some(1_010), 1_010));
+        assert_eq!(
+            (r.lease_token, r.lease_owner, r.lease_expires_ms),
+            (None, None, None)
+        );
+        let last = ev.last().unwrap();
+        assert_eq!(last.from_status, Some(TaskStatus::Running));
+        assert_eq!(
+            (last.to_status, last.attempt, last.at_ms),
+            (TaskStatus::Done, 1, 1_010)
+        );
+        assert_eq!(last.actor, "w1");
+        assert_eq!(terminal_events(&db, l.task_id), 1);
+    }
+
+    #[test]
+    fn b2_old_holder_after_relet() {
+        let mut db = open("b2");
+        let clock = FakeClock::new(1_000);
+        let old = running(&mut db, &clock);
+        clock.advance(TTL);
+        let r = lg(&mut db, &clock)
+            .reclaim_expired("/w", "q", "sweep")
+            .unwrap();
+        assert_eq!(r.requeued, [old.task_id]);
+        let new = take(&mut db, &clock).lease;
+        assert_eq!((new.task_id, new.attempt), (old.task_id, 2));
+        lg(&mut db, &clock).start(&new).unwrap();
+        let before = state(&db, old.task_id);
+        is(lg(&mut db, &clock).complete(&old, done()), "StaleLease");
+        assert_eq!(state(&db, old.task_id), before);
+        lg(&mut db, &clock).complete(&new, done()).unwrap();
+        assert_eq!(row(&db, old.task_id).status, TaskStatus::Done);
+    }
+
+    #[test]
+    fn b3_reclaim_unstarted() {
+        let mut db = open("b3");
+        let clock = FakeClock::new(1_000);
+        let id = add(&mut db, "{}", 3);
+        let l = take(&mut db, &clock).lease;
+        clock.advance(TTL - 1);
+        let r = lg(&mut db, &clock)
+            .reclaim_expired("/w", "q", "sweep")
+            .unwrap();
+        assert_eq!(r, Reclaimed::default(), "a live lease is not reclaimed");
+        clock.advance(1);
+        let r = lg(&mut db, &clock)
+            .reclaim_expired("/w", "q", "sweep")
+            .unwrap();
+        assert_eq!((r.requeued, r.failed), (vec![id], vec![]));
+        let (row_, ev) = state(&db, id);
+        assert_eq!((row_.status, row_.attempt), (TaskStatus::Queued, 1));
+        assert_eq!((row_.lease_token, row_.lease_expires_ms), (None, None));
+        let last = ev.last().unwrap();
+        assert_eq!(last.from_status, Some(TaskStatus::Leased));
+        assert_eq!(
+            (last.to_status, last.actor.as_str()),
+            (TaskStatus::Queued, "sweep")
+        );
+        is(lg(&mut db, &clock).start(&l), "StaleLease");
+        assert_eq!(take(&mut db, &clock).lease.attempt, 2);
+    }
+
+    #[test]
+    fn b4_reclaim_running() {
+        let mut db = open("b4");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        clock.advance(5 * TTL);
+        let r = lg(&mut db, &clock)
+            .reclaim_expired("/w", "q", "sweep")
+            .unwrap();
+        assert_eq!(r.requeued, [l.task_id]);
+        let ev = events(&db, l.task_id).unwrap();
+        assert_eq!(ev.last().unwrap().from_status, Some(TaskStatus::Running));
+        assert_eq!(row(&db, l.task_id).status, TaskStatus::Queued);
+    }
+
+    fn assert_exhausted(db: &Connection, id: i64, from: TaskStatus) {
+        let (r, ev) = state(db, id);
+        assert_eq!(
+            (r.status, r.reason.as_deref()),
+            (TaskStatus::Failed, Some("lease_exhausted"))
+        );
+        assert_eq!((r.terminal_ms, r.lease_token), (Some(2_000), None));
+        let last = ev.last().unwrap();
+        assert_eq!(
+            (last.from_status, last.to_status),
+            (Some(from), TaskStatus::Failed)
+        );
+        assert_eq!(last.detail.as_deref(), Some("lease_exhausted"));
+        assert_eq!(terminal_events(db, id), 1);
+    }
+
+    #[test]
+    fn b8_reclaim_exhausted_running() {
+        let mut db = open("b8");
+        let clock = FakeClock::new(1_000);
+        let id = add(&mut db, "{}", 1);
+        let l = take(&mut db, &clock).lease;
+        lg(&mut db, &clock).start(&l).unwrap();
+        clock.advance(TTL);
+        let r = lg(&mut db, &clock)
+            .reclaim_expired("/w", "q", "sweep")
+            .unwrap();
+        assert_eq!((r.requeued, r.failed), (vec![], vec![id]));
+        assert_exhausted(&db, id, TaskStatus::Running);
+        let r = lg(&mut db, &clock)
+            .reclaim_expired("/w", "q", "sweep")
+            .unwrap();
+        assert_eq!(r, Reclaimed::default());
+    }
+
+    #[test]
+    fn b28_reclaim_exhausted_leased() {
+        let mut db = open("b28");
+        let clock = FakeClock::new(1_000);
+        let id = add(&mut db, "{}", 1);
+        take(&mut db, &clock);
+        clock.advance(TTL);
+        let r = lg(&mut db, &clock)
+            .reclaim_expired("/w", "q", "sweep")
+            .unwrap();
+        assert_eq!(r.failed, [id]);
+        assert_exhausted(&db, id, TaskStatus::Leased);
+    }
+
+    #[test]
+    fn b17_reclaim_scoped() {
+        let mut db = open("b17");
+        let clock = FakeClock::new(1_000);
+        let mut other = task(None, "{}");
+        other.queue = "q2".into();
+        let o = submit(&mut db, &other).unwrap().id;
+        let mut elsewhere = task(None, "{}");
+        elsewhere.cwd = "/x".into();
+        let e = submit(&mut db, &elsewhere).unwrap().id;
+        let mine = add(&mut db, "{}", 3);
+        let got = take(&mut db, &clock).lease.task_id;
+        assert_eq!(got, mine, "lease_next(/w, q) sees only its queue");
+        lg(&mut db, &clock)
+            .lease_next("/w", "q2", "w", TTL)
+            .unwrap()
+            .unwrap();
+        lg(&mut db, &clock)
+            .lease_next("/x", "q", "w", TTL)
+            .unwrap()
+            .unwrap();
+        clock.advance(TTL);
+        let before = (state(&db, o), state(&db, e));
+        let r = lg(&mut db, &clock)
+            .reclaim_expired("/w", "q", "sweep")
+            .unwrap();
+        assert_eq!(r.requeued, [mine]);
+        assert_eq!((state(&db, o), state(&db, e)), before);
+        assert_eq!(row(&db, o).status, TaskStatus::Leased);
+    }
+
+    #[test]
+    fn b7_heartbeat_after_expiry() {
+        let mut db = open("b7");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        clock.advance(TTL + 1);
+        let before = state(&db, l.task_id);
+        is(lg(&mut db, &clock).heartbeat(&l, TTL), "StaleLease");
+        is(lg(&mut db, &clock).complete(&l, done()), "StaleLease");
+        is(lg(&mut db, &clock).block(&l, "gate"), "StaleLease");
+        assert_eq!(state(&db, l.task_id), before);
+    }
+
+    #[test]
+    fn b26_exact_expiry_is_expired() {
+        let mut db = open("b26");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        clock.set(l.expires_ms);
+        let before = state(&db, l.task_id);
+        is(lg(&mut db, &clock).heartbeat(&l, TTL), "StaleLease");
+        is(lg(&mut db, &clock).complete(&l, done()), "StaleLease");
+        assert_eq!(state(&db, l.task_id), before);
+        let r = lg(&mut db, &clock)
+            .reclaim_expired("/w", "q", "sweep")
+            .unwrap();
+        assert_eq!(r.requeued, [l.task_id]);
+    }
+
+    #[test]
+    fn b16_forged_token_is_stale() {
+        let mut db = open("b16");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        let forged = Lease {
+            token: "0".repeat(32),
+            ..l.clone()
+        };
+        let before = state(&db, l.task_id);
+        is(lg(&mut db, &clock).complete(&forged, done()), "StaleLease");
+        is(lg(&mut db, &clock).heartbeat(&forged, TTL), "StaleLease");
+        is(lg(&mut db, &clock).block(&forged, "x"), "StaleLease");
+        assert_eq!(state(&db, l.task_id), before);
+        lg(&mut db, &clock).complete(&l, done()).unwrap();
+    }
+
+    #[test]
+    fn b16m_wrong_attempt_is_stale() {
+        let mut db = open("b16m");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        let wrong = Lease {
+            attempt: l.attempt + 1,
+            ..l.clone()
+        };
+        let before = state(&db, l.task_id);
+        is(lg(&mut db, &clock).complete(&wrong, done()), "StaleLease");
+        is(lg(&mut db, &clock).heartbeat(&wrong, TTL), "StaleLease");
+        assert_eq!(state(&db, l.task_id), before);
+    }
+
+    #[test]
+    fn t1_done_requires_running() {
+        let mut db = open("t1");
+        let clock = FakeClock::new(1_000);
+        add(&mut db, "{}", 3);
+        let l = take(&mut db, &clock).lease;
+        let before = state(&db, l.task_id);
+        let r = lg(&mut db, &clock).complete(&l, done());
+        assert!(
+            matches!(
+                r,
+                Err(LedgerError::InvalidTransition {
+                    from: TaskStatus::Leased,
+                    to: TaskStatus::Done
+                })
+            ),
+            "{r:?}"
+        );
+        assert_eq!(state(&db, l.task_id), before);
+        lg(&mut db, &clock).start(&l).unwrap();
+        is(lg(&mut db, &clock).start(&l), "InvalidTransition");
+    }
+
+    #[test]
+    fn t1_failed_from_leased_ok() {
+        let mut db = open("t1f");
+        let clock = FakeClock::new(1_000);
+        add(&mut db, "{}", 3);
+        let l = take(&mut db, &clock).lease;
+        let o = Outcome::Failed {
+            reason: "no worktree".into(),
+            result_json: Some(r#"{"e":1}"#.into()),
+        };
+        lg(&mut db, &clock).complete(&l, o).unwrap();
+        let (r, ev) = state(&db, l.task_id);
+        assert_eq!(
+            (r.status, r.reason.as_deref()),
+            (TaskStatus::Failed, Some("no worktree"))
+        );
+        assert_eq!(r.result_json.as_deref(), Some(r#"{"e":1}"#));
+        let last = ev.last().unwrap();
+        assert_eq!(
+            (last.from_status, last.to_status),
+            (Some(TaskStatus::Leased), TaskStatus::Failed)
+        );
+        assert_eq!(last.detail.as_deref(), Some("no worktree"));
+    }
+
+    #[test]
+    fn v_result_json_rejected() {
+        let mut db = open("v");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        let before = state(&db, l.task_id);
+        let big = format!("\"{}\"", "x".repeat(MAX_RESULT_BYTES));
+        for bad in ["not json", "{", big.as_str()] {
+            let d = Outcome::Done {
+                result_json: bad.into(),
+            };
+            is(lg(&mut db, &clock).complete(&l, d), "InvalidSpec");
+            let f = Outcome::Failed {
+                reason: "r".into(),
+                result_json: Some(bad.into()),
+            };
+            is(lg(&mut db, &clock).complete(&l, f), "InvalidSpec");
+        }
+        assert_eq!(state(&db, l.task_id), before);
+        let max = format!("\"{}\"", "x".repeat(MAX_RESULT_BYTES - 2));
+        let d = Outcome::Done { result_json: max };
+        lg(&mut db, &clock).complete(&l, d).unwrap();
+    }
+
+    #[test]
+    fn b11_block_unblock() {
+        let mut db = open("b11");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        is(
+            lg(&mut db, &clock).unblock(l.task_id, "op"),
+            "InvalidTransition",
+        );
+        lg(&mut db, &clock).block(&l, "await gate").unwrap();
+        let (r, ev) = state(&db, l.task_id);
+        assert_eq!(
+            (r.status, r.reason.as_deref()),
+            (TaskStatus::Blocked, Some("await gate"))
+        );
+        assert_eq!(
+            (r.lease_token, r.lease_owner, r.lease_expires_ms),
+            (None, None, None)
+        );
+        let last = ev.last().unwrap();
+        assert_eq!(
+            (last.from_status, last.to_status),
+            (Some(TaskStatus::Running), TaskStatus::Blocked)
+        );
+        assert_eq!(
+            (last.detail.as_deref(), last.actor.as_str()),
+            (Some("await gate"), "w1")
+        );
+        is(lg(&mut db, &clock).block(&l, "again"), "StaleLease");
+        assert!(lg(&mut db, &clock)
+            .lease_next("/w", "q", "w", TTL)
+            .unwrap()
+            .is_none());
+        lg(&mut db, &clock).unblock(l.task_id, "op").unwrap();
+        let (r, ev) = state(&db, l.task_id);
+        assert_eq!((r.status, r.attempt), (TaskStatus::Queued, 0));
+        let last = ev.last().unwrap();
+        assert_eq!(
+            (last.to_status, last.attempt, last.actor.as_str()),
+            (TaskStatus::Queued, 0, "op")
+        );
+        is(
+            lg(&mut db, &clock).unblock(l.task_id, "op"),
+            "InvalidTransition",
+        );
+        // block from leased also works
+        let l2 = take(&mut db, &clock).lease;
+        lg(&mut db, &clock).block(&l2, "g").unwrap();
+        assert_eq!(row(&db, l2.task_id).status, TaskStatus::Blocked);
+    }
+
+    #[test]
+    fn t2_unblock_gives_attempt_back() {
+        let mut db = open("t2");
+        let clock = FakeClock::new(1_000);
+        let id = add(&mut db, "{}", 1);
+        let l = take(&mut db, &clock).lease;
+        assert_eq!(l.attempt, 1);
+        lg(&mut db, &clock).block(&l, "gate").unwrap();
+        lg(&mut db, &clock).unblock(id, "op").unwrap();
+        let again = take(&mut db, &clock).lease;
+        assert_eq!((again.task_id, again.attempt), (id, 1));
+    }
+
+    #[test]
+    fn b24_preblock_lease_is_stale() {
+        let mut db = open("b24");
+        let clock = FakeClock::new(1_000);
+        let id = add(&mut db, "{}", 1);
+        let pre = take(&mut db, &clock).lease;
+        lg(&mut db, &clock).start(&pre).unwrap();
+        lg(&mut db, &clock).block(&pre, "gate").unwrap(); // 1. block at attempt == max
+        lg(&mut db, &clock).unblock(id, "op").unwrap(); // 2.
+        let new = take(&mut db, &clock).lease; // 3. attempt == max again, new token
+        assert_eq!(new.attempt, pre.attempt);
+        assert_ne!(new.token, pre.token);
+        lg(&mut db, &clock).start(&new).unwrap(); // 4.
+        let before = state(&db, id);
+        is(lg(&mut db, &clock).complete(&pre, done()), "StaleLease"); // 5.
+        assert_eq!(state(&db, id), before);
+        lg(&mut db, &clock).complete(&new, done()).unwrap(); // 6.
+        assert!(row(&db, id).attempt <= row(&db, id).max_attempts);
+    }
+
+    #[test]
+    fn b12_unknown_id_all_mutators() {
+        let mut db = open("b12");
+        let clock = FakeClock::new(1_000);
+        let ghost = Lease {
+            task_id: 42,
+            token: "0".repeat(32),
+            attempt: 1,
+            expires_ms: 9_999,
+        };
+        let mut ledger = lg(&mut db, &clock);
+        is(ledger.start(&ghost), "NotFound");
+        is(ledger.heartbeat(&ghost, TTL), "NotFound");
+        is(ledger.block(&ghost, "x"), "NotFound");
+        is(ledger.unblock(42, "op"), "NotFound");
+        is(ledger.complete(&ghost, done()), "NotFound");
+        is(ledger.complete(&ghost, failed()), "NotFound");
+        is(ledger.cancel(42, "op", "x"), "NotFound");
+        assert_eq!(counts(&db), (0, 0));
+    }
+
+    #[test]
+    fn b13_cancel_from_each_state() {
+        let mut db = open("b13");
+        let clock = FakeClock::new(1_000);
+        let run = running(&mut db, &clock);
+        let blocked = running(&mut db, &clock);
+        lg(&mut db, &clock).block(&blocked, "g").unwrap();
+        add(&mut db, "{}", 3);
+        let leased = take(&mut db, &clock).lease;
+        let queued_id = add(&mut db, "{}", 3);
+        let ids = [queued_id, leased.task_id, run.task_id, blocked.task_id];
+        let want = [
+            TaskStatus::Queued,
+            TaskStatus::Leased,
+            TaskStatus::Running,
+            TaskStatus::Blocked,
+        ];
+        assert_eq!(ids.map(|id| row(&db, id).status), want);
+        for id in ids {
+            let from = row(&db, id).status;
+            lg(&mut db, &clock).cancel(id, "op", "stop").unwrap();
+            let (r, ev) = state(&db, id);
+            assert_eq!(
+                (r.status, r.reason.as_deref()),
+                (TaskStatus::Cancelled, Some("stop"))
+            );
+            assert_eq!((r.lease_token, r.terminal_ms), (None, Some(1_000)));
+            let last = ev.last().unwrap();
+            assert_eq!((last.from_status, last.actor.as_str()), (Some(from), "op"));
+            let after = state(&db, id);
+            is(
+                lg(&mut db, &clock).cancel(id, "op", "again"),
+                "AlreadyTerminal",
+            );
+            assert_eq!(state(&db, id), after);
+        }
+    }
+
+    #[test]
+    fn b5_cancel_then_complete() {
+        let mut db = open("b5a");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        lg(&mut db, &clock).cancel(l.task_id, "op", "stop").unwrap();
+        is(lg(&mut db, &clock).complete(&l, done()), "AlreadyTerminal");
+        assert_eq!(row(&db, l.task_id).status, TaskStatus::Cancelled);
+        assert_eq!(terminal_events(&db, l.task_id), 1);
+    }
+
+    #[test]
+    fn b5_complete_then_cancel() {
+        let mut db = open("b5b");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        lg(&mut db, &clock).complete(&l, done()).unwrap();
+        is(
+            lg(&mut db, &clock).cancel(l.task_id, "op", "stop"),
+            "AlreadyTerminal",
+        );
+        assert_eq!(row(&db, l.task_id).status, TaskStatus::Done);
+        assert_eq!(terminal_events(&db, l.task_id), 1);
+    }
+
+    /// Every targeted command on a terminal row is `AlreadyTerminal` and changes nothing; the
+    /// queue scans leave it untouched.
+    fn assert_final(db: &mut Connection, clock: &FakeClock, l: &Lease) {
+        let id = l.task_id;
+        let before = state(db, id);
+        assert!(before.0.status.is_terminal());
+        is(lg(db, clock).start(l), "AlreadyTerminal");
+        is(lg(db, clock).heartbeat(l, TTL), "AlreadyTerminal");
+        is(lg(db, clock).block(l, "x"), "AlreadyTerminal");
+        is(lg(db, clock).unblock(id, "op"), "AlreadyTerminal");
+        is(lg(db, clock).complete(l, done()), "AlreadyTerminal");
+        is(lg(db, clock).complete(l, failed()), "AlreadyTerminal");
+        is(lg(db, clock).cancel(id, "op", "x"), "AlreadyTerminal");
+        clock.advance(10 * TTL);
+        assert!(lg(db, clock)
+            .lease_next("/w", "q", "w", TTL)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            lg(db, clock).reclaim_expired("/w", "q", "s").unwrap(),
+            Reclaimed::default()
+        );
+        assert_eq!(state(db, id), before);
+        assert_eq!(terminal_events(db, id), 1);
+    }
+
+    #[test]
+    fn terminal_is_final_done() {
+        let mut db = open("tf-done");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        lg(&mut db, &clock).complete(&l, done()).unwrap();
+        assert_final(&mut db, &clock, &l);
+    }
+
+    #[test]
+    fn terminal_is_final_failed() {
+        let mut db = open("tf-failed");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        lg(&mut db, &clock).complete(&l, failed()).unwrap();
+        assert_final(&mut db, &clock, &l);
+    }
+
+    #[test]
+    fn terminal_is_final_cancelled() {
+        let mut db = open("tf-cancelled");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        lg(&mut db, &clock).cancel(l.task_id, "op", "stop").unwrap();
+        assert_final(&mut db, &clock, &l);
+    }
+
+    /// 200 rounds: two connections on one file race a terminal transition from two threads
+    /// behind a barrier; exactly one wins and exactly one terminal event is written.
+    fn race(name: &str, cancel: bool) {
+        let path = temp_db(name);
+        let mut a = Connection::open(&path).unwrap();
+        ensure_schema(&a).unwrap();
+        let mut b = Connection::open(&path).unwrap();
+        ensure_schema(&b).unwrap();
+        let clock = FakeClock::new(1_000);
+        for round in 0..200 {
+            let l = running(&mut a, &clock);
+            let gate = std::sync::Barrier::new(2);
+            let (ra, rb) = std::thread::scope(|s| {
+                let ha = s.spawn(|| {
+                    gate.wait();
+                    lg(&mut a, &clock).complete(&l, done())
+                });
+                let hb = s.spawn(|| {
+                    gate.wait();
+                    let mut ledger = lg(&mut b, &clock);
+                    if cancel {
+                        ledger.cancel(l.task_id, "op", "stop")
+                    } else {
+                        ledger.complete(&l, done())
+                    }
+                });
+                (ha.join().unwrap(), hb.join().unwrap())
+            });
+            let (ok, lost) = match (ra, rb) {
+                (Ok(()), Err(e)) | (Err(e), Ok(())) => (true, e),
+                other => panic!("round {round}: {other:?}"),
+            };
+            assert!(
+                ok && matches!(lost, LedgerError::AlreadyTerminal),
+                "round {round}"
+            );
+            assert_eq!(terminal_events(&a, l.task_id), 1, "round {round}");
+        }
+    }
+
+    #[test]
+    fn two_connections_race_complete() {
+        race("race-complete", false);
+    }
+
+    #[test]
+    fn b5_cancel_complete_race() {
+        race("race-cancel", true);
+    }
+
+    static B27_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Busy handler for B27: reports that the caller is waiting on the write lock, then retries.
+    fn b27_busy(n: i32) -> bool {
+        B27_WAITING.store(true, Ordering::SeqCst);
+        std::thread::yield_now();
+        n < 50_000_000
+    }
+
+    #[test]
+    fn b27_wait_on_lock_across_expiry() {
+        let path = temp_db("b27");
+        let mut a = Connection::open(&path).unwrap();
+        ensure_schema(&a).unwrap();
+        let clock = std::sync::Arc::new(FakeClock::new(1_000));
+        let l = running(&mut a, &clock);
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        a.busy_handler(Some(b27_busy)).unwrap();
+        let c = clock.clone();
+        let lease = l.clone();
+        let worker = std::thread::spawn(move || {
+            let r = Ledger::new(&mut a, &*c).complete(&lease, done());
+            (r, a)
+        });
+        while !B27_WAITING.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        clock.set(l.expires_ms + 1);
+        holder.execute_batch("ROLLBACK").unwrap();
+        let (r, a) = worker.join().unwrap();
+        is(r, "StaleLease");
+        assert_eq!(row(&a, l.task_id).status, TaskStatus::Running);
+        assert_eq!(terminal_events(&a, l.task_id), 0);
     }
 }
