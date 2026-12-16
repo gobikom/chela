@@ -413,7 +413,8 @@
 # 14218 to 14278 (G2 chela#1414 chela#1405, loc_bump): exact +60, capability.rs held_root_ok and HeldRoot, Malformed parse causes, normalised parent tools, empty session id, escaped error text, three scrubbed sandbox env vars. Measured 14218 at origin/main 903b213e and 14278 at this head via scripts/loc-gate.sh. No cap lowered.
 # 14278 to 14288 (G2 fix round 1 chela#1414, loc_bump): exact +10, single-token tool names, profile via the CLI parser, held profile and sandbox parsed before inherit. Measured 14278 at b3abd9df and 14288 at this head via scripts/loc-gate.sh. No cap lowered.
 # 14331 -> 14640 (chela#43 P2-b kernel mail, loc_bump): exact +309, new conversation/inbound.rs (Inbound bookkeeping, drain, acking save with stripped applied and the clock retry, R4.1 audit, rollback charge, reset, MailStatus with turns_ended) and its hooks in conversation.rs (drain point, persist and archive saves, rollback, reset, compaction audit, run_turn and compact_manual mail turns, mail_status). Measured 14331 at origin/main f5ddb34c, 14640 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 14640
+# 14640 -> 14745 (chela#43 P3-a1b chela#48, loc_bump): exact +105, capability.rs guarded child spawn PreparedSpawn::spawn_with (capability-flag guard incl. the --flag-equals-value form, --no-gh prefix and non-UTF-8 args, capability-env set and removal guard), SpawnError, Granted::narrow_tools (shrink only). Measured 14640 at origin/main 86731349 and 14745 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 14745
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -2319,9 +2320,10 @@ chela = 20060
 # 95098 -> 95171 (B-FX #58/#60/#61, loc_bump): exact +73, chela +60, chela-policy +10 (2637 -> 2647, under its own cap), chela-transport +3. Measured 95098 at base 3cff35a, 95171 at head, via scripts/loc-gate.sh. No cap lowered.
 # 95171 -> 95199 (B-FX fix round 1, loc_bump): exact +28, all chela. Measured 95171 at 227c25f, 95199 at head, via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
+# feat/1388-p3a1b-guarded-spawn: total 98266 -> 98371, the chela-kernel raise above (+105). Measured 98266 at origin/main 86731349, 98371 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 98266
+max = 98371
 # feat/1388-p2c1-msg-cli cancel scope: total 98257 -> 98266, the chela raise above (+9). Measured 98257 at dec2449f, 98266 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p2c1-msg-cli merged with origin/main a22708c7: total 97914 -> 98257, the chela (+289) and chela-context (+54) raises above (+343). Measured 97914 at origin/main a22708c7, 98257 on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p2b-kernel-mail: total 97472 -> 97914, the chela-context (+133) and chela-kernel (+309) raises above (+442). Measured 97472 at origin/main f5ddb34c, 97914 at this head via scripts/loc-gate.sh. No cap lowered.

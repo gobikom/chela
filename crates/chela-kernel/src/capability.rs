@@ -4,8 +4,8 @@
 //! render data only: [`Ceiling::admit`] mints a [`Granted`] only if the request is `⊑` the
 //! parent's [`Capabilities`] (a field the order does not model fails closed with
 //! [`CeilingViolation::Unmodeled`]), and [`Granted::render`] turns it into inert argv and env
-//! data ([`PreparedSpawn`]). Nothing here enforces at dispatch yet: the live launcher still builds
-//! child argv itself, and the guarded spawn that consumes `PreparedSpawn` is chela#1405.
+//! data ([`PreparedSpawn`]). [`PreparedSpawn::spawn_with`] is the guarded child spawn (P3-a1b,
+//! #48); the live launcher still builds child argv itself until P3-b1 wires it.
 //!
 //! Trust boundary: the ceiling defends against adapter logic bugs and model- or ledger-supplied
 //! requests, not against hostile Rust code in this workspace (same as `TaskGuard` and policy).
@@ -17,6 +17,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 
 /// The nested-spawn tool: never granted to a child.
 const AGENT_TOOL: &str = "agent";
@@ -31,6 +32,22 @@ const SCRUBBED_ENV: [&str; 5] = [
     "CHELA_SANDBOX_ALLOWED_MOUNTS",
     "CHELA_SANDBOX_FILESYSTEM_MODE",
     "CHELA_SANDBOX_INNER_NAMES",
+];
+
+/// Every flag [`Granted::render`] can emit: its own seven, plus the `SandboxGh::flags()` and
+/// `SandboxTmux::flags()` outputs (`--no-gh`, `--gh-token-file`, `--allow-tmux`, config.rs) that
+/// arrive as the opaque `gh_flags` / `tmux_flags`. A pre-loaded one is refused by `spawn_with`.
+const CAPABILITY_FLAGS: [&str; 10] = [
+    "--tools",
+    "--trusted-path",
+    "--sandbox",
+    "--policy",
+    "--profile",
+    "--auth",
+    "--approval-parent-tools",
+    "--no-gh",
+    "--gh-token-file",
+    "--allow-tmux",
 ];
 
 /// `agent` or `msg_send` under any spelling (case, `-` for `_`): never held by a child.
@@ -430,6 +447,14 @@ impl Granted {
         self.mailbox.as_ref()
     }
 
+    /// Keep only the granted tools also in `keep` (a definition's list): shrink only, a name not
+    /// already granted is ignored. Consumes `self`, so narrowing never duplicates a grant.
+    #[must_use]
+    pub fn narrow_tools(mut self, keep: &BTreeSet<String>) -> Self {
+        self.tools.retain(|t| keep.contains(t));
+        self
+    }
+
     /// The only producer of [`PreparedSpawn`] data (`--tools`, capability tail, mailbox env); the
     /// live launcher does not consume it yet (chela#1405). Order is the legacy one
     /// (`agent_child_args` + `child_passthrough`), so argv stays byte-identical.
@@ -484,12 +509,26 @@ impl Granted {
     }
 }
 
-/// A rendered, inert child launch: argv and env data only. Not `Clone`; fields private. It has
-/// no spawn method in this slice (P3-a1b adds the guarded one), and nothing outside this module
-/// can construct one except through [`Granted::render`].
+/// A rendered child launch: argv and env data, spawned at most once by [`Self::spawn_with`]. Not
+/// `Clone`; fields private; nothing outside this module can construct one except through
+/// [`Granted::render`].
 ///
 /// ```compile_fail
 /// fn clone_it(p: chela_kernel::capability::PreparedSpawn) { let _ = p.clone(); }
+/// ```
+/// ```compile_fail
+/// use std::process::Command;
+/// fn spawn_twice(p: chela_kernel::capability::PreparedSpawn) {
+///     let _ = p.spawn_with(Command::new("true"), |c| c.spawn());
+///     let _ = p.spawn_with(Command::new("true"), |c| c.spawn());
+/// }
+/// ```
+/// Positive twin: a launch spawns once.
+/// ```
+/// use std::process::Command;
+/// fn spawn_once(p: chela_kernel::capability::PreparedSpawn) {
+///     let _ = p.spawn_with(Command::new("true"), |c| c.spawn());
+/// }
 /// ```
 #[derive(Debug)]
 pub struct PreparedSpawn {
@@ -512,6 +551,78 @@ impl PreparedSpawn {
     #[must_use]
     pub fn env_remove(&self) -> &[String] {
         &self.env_remove
+    }
+
+    /// Apply exactly the rendered argv and env to `cmd`, then call `spawn` once (it may retry
+    /// inside, e.g. on ETXTBSY; its final result is returned). The caller sets only program args
+    /// and stdio. Refused before `spawn` runs, so nothing starts: a pre-loaded capability flag
+    /// (`--f`, `--f=v`, `--no-gh*`, or any flag this launch renders), any non-UTF-8 argument, or
+    /// a set or removal of a scrubbed or mailbox env key on `cmd`.
+    pub fn spawn_with(
+        self,
+        mut cmd: Command,
+        mut spawn: impl FnMut(&mut Command) -> std::io::Result<Child>,
+    ) -> Result<Child, SpawnError> {
+        let rendered = self.argv.iter().filter(|a| a.starts_with("--"));
+        let flags: BTreeSet<&str> = CAPABILITY_FLAGS
+            .into_iter()
+            .chain(rendered.map(String::as_str))
+            .collect();
+        for arg in cmd.get_args() {
+            let arg = arg.to_str().ok_or(SpawnError::NotUtf8Arg)?;
+            let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+            if flags.contains(name) || name.starts_with("--no-gh") {
+                return Err(SpawnError::PreloadedFlag(name.to_owned()));
+            }
+        }
+        let guarded = || std::iter::once(PARENT_SESSION_ENV).chain(SCRUBBED_ENV);
+        for (key, _) in cmd.get_envs() {
+            let key = key.to_string_lossy();
+            if guarded().any(|g| g.eq_ignore_ascii_case(&key)) {
+                return Err(SpawnError::PreloadedEnv(key.into_owned()));
+            }
+        }
+        cmd.args(&self.argv);
+        for (key, value) in &self.env_set {
+            cmd.env(key, value);
+        }
+        for key in &self.env_remove {
+            cmd.env_remove(key);
+        }
+        spawn(&mut cmd).map_err(SpawnError::Io)
+    }
+}
+
+/// Why [`PreparedSpawn::spawn_with`] started no child.
+#[derive(Debug)]
+pub enum SpawnError {
+    /// The command already carried this capability flag.
+    PreloadedFlag(String),
+    /// An argument was not UTF-8, so it could not be checked.
+    NotUtf8Arg,
+    /// The command already set or removed this capability env key.
+    PreloadedEnv(String),
+    /// The spawn closure's final error.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PreloadedFlag(k) => write!(f, "capability flag pre-set on command: {k:?}"),
+            Self::NotUtf8Arg => f.write_str("non-UTF-8 argument on command"),
+            Self::PreloadedEnv(k) => write!(f, "capability env pre-set on command: {k:?}"),
+            Self::Io(e) => write!(f, "spawn failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SpawnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
     }
 }
 
@@ -1120,5 +1231,171 @@ mod tests {
     fn fix1_malformed_display_escapes_the_field() {
         let text = CeilingViolation::Malformed("k\ny\x1b[2J".into()).to_string();
         assert!(!text.contains('\n') && !text.contains('\x1b'), "{text}");
+    }
+
+    fn launch(session: Option<&str>, gh_flags: &[&str]) -> PreparedSpawn {
+        let mut p = parent();
+        p.session_id = session.map(str::to_owned);
+        p.gh_flags = strs(gh_flags);
+        admit(p, &Request::default()).unwrap().render()
+    }
+
+    /// Spawn through a guard expected to refuse: the closure must never run.
+    fn refused(cmd: Command) -> SpawnError {
+        let mut calls = 0;
+        let err = launch(Some("Y"), &["--allow-gh"])
+            .spawn_with(cmd, |_| {
+                calls += 1;
+                Err(std::io::Error::other("spawned"))
+            })
+            .unwrap_err();
+        assert_eq!(calls, 0, "{err}");
+        err
+    }
+
+    fn cmd(args: &[&str]) -> Command {
+        let mut c = Command::new("chela");
+        c.args(["-p", "x"]).args(args);
+        c
+    }
+
+    #[test]
+    fn preloaded_flag_refused() {
+        let opaque = ["--allow-gh", "--no-gh", "--no-gh-anything"];
+        for flag in CAPABILITY_FLAGS.into_iter().chain(opaque) {
+            let eq = format!("{flag}=v");
+            for args in [vec![flag], vec![flag, "v"], vec![eq.as_str()]] {
+                let err = refused(cmd(&args));
+                assert!(
+                    matches!(&err, SpawnError::PreloadedFlag(f) if f == flag),
+                    "{args:?}"
+                );
+            }
+        }
+        let err = launch(None, &[])
+            .spawn_with(cmd(&["--model", "m", "--tool=x"]), |_| {
+                Err(std::io::Error::other("reached"))
+            })
+            .unwrap_err();
+        assert!(matches!(err, SpawnError::Io(_)), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_arg_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut c = cmd(&[]);
+        c.arg(std::ffi::OsStr::from_bytes(b"--tools\xff"));
+        assert!(matches!(refused(c), SpawnError::NotUtf8Arg));
+    }
+
+    fn guarded_env() -> Vec<&'static str> {
+        [&[PARENT_SESSION_ENV][..], &SCRUBBED_ENV[..]].concat()
+    }
+
+    #[test]
+    fn preloaded_env_set_refused() {
+        for key in guarded_env() {
+            for spelled in [key.to_owned(), key.to_ascii_lowercase()] {
+                let mut c = cmd(&[]);
+                c.env(&spelled, "/");
+                let err = refused(c);
+                assert!(
+                    matches!(&err, SpawnError::PreloadedEnv(k) if *k == spelled),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preloaded_env_remove_refused() {
+        for key in guarded_env() {
+            let mut c = cmd(&[]);
+            c.env_remove(key);
+            let err = refused(c);
+            assert!(
+                matches!(&err, SpawnError::PreloadedEnv(k) if k == key),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rendered_args_and_env_applied_exactly() {
+        // C28 at the spawn: the rendered session id wins, and with none the key is removed.
+        for session in [Some("Y"), None] {
+            let rendered = launch(session, &["--allow-gh"]);
+            let want_args = [strs(&["-p", "x"]), rendered.argv().to_vec()].concat();
+            let mut want_env: Vec<(String, Option<String>)> = (rendered.env_set().iter())
+                .map(|(k, v)| (k.clone(), Some(v.clone())))
+                .chain(rendered.env_remove().iter().map(|k| (k.clone(), None)))
+                .chain([("CHELA_EVENT_LOG".to_owned(), Some("1".to_owned()))])
+                .collect();
+            want_env.sort();
+            let mut c = cmd(&[]);
+            c.env("CHELA_EVENT_LOG", "1");
+            let mut seen = None;
+            let err = rendered
+                .spawn_with(c, |c| {
+                    let args: Vec<String> =
+                        c.get_args().map(|a| a.to_str().unwrap().into()).collect();
+                    let mut env: Vec<(String, Option<String>)> = (c.get_envs())
+                        .map(|(k, v)| {
+                            (
+                                k.to_str().unwrap().into(),
+                                v.map(|v| v.to_str().unwrap().into()),
+                            )
+                        })
+                        .collect();
+                    env.sort();
+                    seen = Some((args, env));
+                    Err(std::io::Error::other("captured"))
+                })
+                .unwrap_err();
+            assert!(matches!(err, SpawnError::Io(_)));
+            assert_eq!(seen, Some((want_args, want_env)), "{session:?}");
+        }
+    }
+
+    #[test]
+    fn spawn_closure_error_propagates_no_charge_hook() {
+        // C49 (spawn part): a program that does not exist returns the closure's error.
+        let c = Command::new("/nonexistent/chela-p3a1b-c49");
+        let err = launch(None, &[]).spawn_with(c, Command::spawn).unwrap_err();
+        assert!(matches!(&err, SpawnError::Io(e) if e.kind() == std::io::ErrorKind::NotFound));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_closure_called_until_ok() {
+        // The live ETXTBSY retry lives in the closure: entered once, its final Ok is returned.
+        let (mut calls, mut tries) = (0, 0);
+        let mut child = launch(None, &[])
+            .spawn_with(Command::new("true"), |c| {
+                calls += 1;
+                loop {
+                    tries += 1;
+                    if tries < 3 {
+                        continue; // a transient failure the closure retries
+                    }
+                    return c.spawn();
+                }
+            })
+            .expect("spawned");
+        assert!(child.wait().expect("wait").success());
+        assert_eq!((calls, tries), (1, 3));
+    }
+
+    #[test]
+    fn narrow_tools_only_shrinks() {
+        let g = || admit(parent(), &Request::default()).unwrap();
+        let keep = set(&["bash", "write_file", "agent", "msg_send"]);
+        assert_eq!(g().narrow_tools(&keep).tools(), &set(&["bash"]));
+        let all = set(&["bash", "read_file", "x"]);
+        assert_eq!(g().narrow_tools(&all).tools(), &set(&["bash", "read_file"]));
+        assert!(g().narrow_tools(&BTreeSet::new()).tools().is_empty());
+        let r = g().narrow_tools(&keep).render();
+        assert_eq!(r.argv()[..2], strs(&["--tools", "bash"]));
     }
 }
