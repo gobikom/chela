@@ -794,6 +794,64 @@ fn check_caps(tx: &Connection, to: &str, sender: &str, now: i64) -> Result<(), M
     Ok(())
 }
 
+/// One listed row and whether it is [`stranded`].
+pub type Listed = (MailRow, bool);
+
+/// `chela msg list|show` (P2-c1): rows newest first, at most `limit`, `id` picks one. With
+/// `cwd`, a row is visible when sent from `cwd` or its addressed session's stored cwd is `cwd`
+/// (string equality, as `chela tasks`), filtered in SQL before `LIMIT` (B20). A read only.
+pub fn list(
+    db: &Connection,
+    cwd: Option<&str>,
+    state: Option<MailState>,
+    id: Option<i64>,
+    limit: u32,
+) -> Result<Vec<Listed>, MailError> {
+    let sql = format!(
+        "SELECT {MAIL_COLS} FROM mail_messages WHERE (:cwd IS NULL OR cwd=:cwd OR EXISTS \
+         (SELECT 1 FROM sessions s WHERE s.id=addressed_session_id AND s.cwd=:cwd)) \
+         AND (:state IS NULL OR state=:state) AND (:id IS NULL OR id=:id) \
+         ORDER BY id DESC LIMIT :limit"
+    );
+    let args = named_params! {":cwd": cwd, ":state": state.map(MailState::as_str),
+    ":id": id, ":limit": limit};
+    let mut stmt = db.prepare(&sql)?;
+    let listed = |row: rusqlite::Result<MailRow>| -> Result<Listed, MailError> {
+        let row = row?;
+        let stranded = stranded(db, &row)?;
+        Ok((row, stranded))
+    };
+    let listed = stmt.query_map(args, mail_row)?.map(listed).collect();
+    listed
+}
+
+/// A pending row nobody can pull (R4 F4, B41/B42): its addressed session is migrated, has a
+/// successor, and no session reachable down the chain within 32 hops (through migrated
+/// sessions only, the inverse of [`mailbox_set_sql`]), itself included, is `active`. A
+/// migrated session with no successor yet is plain pending.
+pub fn stranded(db: &Connection, row: &MailRow) -> Result<bool, MailError> {
+    if row.state != MailState::Pending {
+        return Ok(false);
+    }
+    let q = "WITH RECURSIVE down(id, hops) AS (SELECT id, 0 FROM sessions \
+             WHERE id=?1 AND migrated_at IS NOT NULL UNION ALL SELECT c.id, d.hops + 1 FROM down d \
+             JOIN sessions p ON p.id=d.id JOIN sessions c ON c.parent=d.id \
+             WHERE p.migrated_at IS NOT NULL AND d.hops < 32) \
+             SELECT EXISTS (SELECT 1 FROM down WHERE hops > 0) AND NOT EXISTS \
+             (SELECT 1 FROM down d JOIN sessions s ON s.id=d.id WHERE s.status='active')";
+    Ok(db.query_row(q, [&row.addressed_session_id], |r| r.get(0))?)
+}
+
+/// Whether a delivered row's message `(delivered_session_id, delivered_msg_id)` still exists;
+/// compaction or reset may remove it (I5.3, B56). `false` for a row not delivered.
+pub fn delivered_message_present(db: &Connection, row: &MailRow) -> Result<bool, MailError> {
+    let (Some(sess), Some(msg)) = (&row.delivered_session_id, row.delivered_msg_id) else {
+        return Ok(false);
+    };
+    let q = "SELECT EXISTS (SELECT 1 FROM messages WHERE session_id=?1 AND message_id=?2)";
+    Ok(db.query_row(q, params![sess, msg], |r| r.get(0))?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::MailState::{Cancelled, Delivered, Pending, Poisoned};

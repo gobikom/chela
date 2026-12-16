@@ -412,7 +412,7 @@ fn opt(r: &SecretRedactor, v: &Option<String>) -> String {
         .map_or_else(|| "-".to_string(), |s| r.one_line_safe(s))
 }
 
-fn age(now: i64, then: i64) -> String {
+pub(crate) fn age(now: i64, then: i64) -> String {
     let s = now.saturating_sub(then).max(0) / 1000;
     match s {
         0..=59 => format!("{s}s"),

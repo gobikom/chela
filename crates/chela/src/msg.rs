@@ -1,0 +1,708 @@
+//! `chela msg send|list|show|cancel` — the operator mailbox CLI (chela#43 P2-c1).
+//!
+//! Invariant MSG-CLI: `list` and `show` open the store read-only (no write, create, lock or
+//! sidecar). Without `--all-cwd` only rows sent from the canonical cwd, or addressed to a
+//! session of it, are visible, filtered before `LIMIT`; a hidden id reads exactly as an absent
+//! one, for `cancel` too (and it changes nothing). A body is printed only by `show`, redacted.
+//! `send` and `cancel` go only through
+//! `mailbox::send` / `mailbox::cancel`. Every failure exits non-zero naming its step and its
+//! redacted cause; none reads as "no mail".
+
+use std::io::{Read, Write};
+use std::path::Path;
+
+use chela_context::ledger::{LedgerClock, SystemClock};
+use chela_context::mailbox::{self, Listed, MailState, MailStore, NewMail};
+use chela_context::redactor::SecretRedactor;
+use chela_context::{open_read_only, SessionStore};
+use chela_transport::ExitCode;
+use serde_json::{json, Value};
+
+const CANCELLED: &str =
+    "cancelled; if a running session already pulled it, the model may have seen it";
+const ID: &str = "message id must be an integer";
+const STATES: &str = "unknown state (pending|delivered|cancelled|poisoned)";
+const HIDDEN: &str = "chela msg: no such message in this cwd (use --all-cwd)";
+
+#[derive(Debug, PartialEq)]
+pub struct MsgOptions {
+    command: Command,
+    all_cwd: bool,
+    json: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Command {
+    /// `to`, `--from`, `--key`, body (`None` reads stdin: `-`).
+    Send(String, Option<String>, Option<String>, Option<String>),
+    /// `--state` (`--pending`), `--limit`.
+    List(Option<MailState>, u32),
+    Show(i64),
+    Cancel(i64),
+}
+
+impl MsgOptions {
+    /// Parse argv after the literal `msg`.
+    pub fn parse(args: &[String]) -> Result<Self, String> {
+        let cmd = args.first().map_or("", String::as_str);
+        let (flags, values): (&[&str], &[&str]) = match cmd {
+            "send" => (&["--all-cwd"], &["--to", "--from", "--key"]),
+            "list" => (
+                &["--all-cwd", "--json", "--pending"],
+                &["--state", "--limit"],
+            ),
+            "show" => (&["--all-cwd", "--json"], &[]),
+            "cancel" => (&["--all-cwd"], &[]),
+            "" => return Err("msg requires `send`, `list`, `show <id>` or `cancel <id>`".into()),
+            _ => return Err("unknown msg command".into()),
+        };
+        let (mut seen, mut got, mut pos) = (Vec::new(), Vec::new(), Vec::new());
+        let mut rest = args[1..].iter();
+        let usable = |v: &&String| !(v.is_empty() || v.starts_with("--"));
+        while let Some(arg) = rest.next() {
+            let flag = arg.as_str();
+            if flag == "-" || !flag.starts_with('-') {
+                pos.push(arg.clone());
+                continue;
+            }
+            if !flags.contains(&flag) && !values.contains(&flag) {
+                return Err("unknown msg flag".into());
+            }
+            if seen.contains(&flag) {
+                return Err(format!("duplicate flag {flag}"));
+            }
+            seen.push(flag);
+            if values.contains(&flag) {
+                let v = rest.next().filter(usable);
+                got.push((flag, v.ok_or(format!("{flag} requires a value"))?));
+            }
+        }
+        let value = |name| got.iter().find(|g| g.0 == name).map(|g| g.1.clone());
+        let id = |pos: &[String]| match pos {
+            [one] => one.parse().map_err(|_| ID.into()),
+            [] => Err(format!("{cmd} requires a message id")),
+            _ => Err("unexpected argument".to_string()),
+        };
+        let command = match (cmd, pos.as_slice()) {
+            ("send", [body]) => {
+                let to = value("--to").ok_or("send requires --to <session-id>")?;
+                let body = (body != "-").then(|| body.clone());
+                Command::Send(to, value("--from"), value("--key"), body)
+            }
+            ("send", []) => return Err("send requires a body (or `-` for stdin)".into()),
+            ("send" | "list", _) if !pos.is_empty() => return Err("unexpected argument".into()),
+            ("list", _) => {
+                let state = match (value("--state"), seen.contains(&"--pending")) {
+                    (Some(_), true) => return Err("--pending and --state are exclusive".into()),
+                    (Some(s), _) => Some(MailState::parse(&s).ok_or(STATES)?),
+                    (None, pending) => pending.then_some(MailState::Pending),
+                };
+                let limit = value("--limit").map_or(Some(50), |v| v.parse().ok());
+                let limit = limit.filter(|n| (1..=1000).contains(n));
+                Command::List(state, limit.ok_or("limit must be an integer 1..=1000")?)
+            }
+            ("show", _) => Command::Show(id(&pos)?),
+            _ => Command::Cancel(id(&pos)?),
+        };
+        let (all_cwd, json) = (seen.contains(&"--all-cwd"), seen.contains(&"--json"));
+        Ok(Self {
+            command,
+            all_cwd,
+            json,
+        })
+    }
+}
+
+/// Operator entry: the default store, the canonical cwd (the `chela tasks` rule), the sender
+/// default (`$CHELA_AGENT_ID`, else `operator`), registered secrets when loadable.
+pub fn run(options: MsgOptions) -> ExitCode {
+    let (path, mut err) = (SessionStore::default_path(), std::io::stderr());
+    let r = crate::sessions::load_session_redactor(&mut err);
+    let needs_cwd = match options.command {
+        Command::Send(..) => true,
+        _ => !options.all_cwd,
+    };
+    let cwd = match std::env::current_dir() {
+        _ if !needs_cwd => std::path::PathBuf::new(),
+        Ok(dir) => std::fs::canonicalize(&dir).unwrap_or_else(|e| {
+            let note = format!("chela msg: cannot canonicalize {} ({e})", dir.display());
+            say(&r, &mut err, &format!("{note}; scoping to the raw path"));
+            dir.clone()
+        }),
+        Err(e) => {
+            let note = format!("chela msg: cannot read the current directory: {e}");
+            say(&r, &mut err, &note);
+            return ExitCode::TaskFailed;
+        }
+    };
+    let cwd = cwd.to_string_lossy();
+    let from = std::env::var("CHELA_AGENT_ID").unwrap_or_default();
+    let from = if from.is_empty() { "operator" } else { &from };
+    let (mut stdin, mut stdout) = (std::io::stdin(), std::io::stdout());
+    let io = (&mut stdin as &mut dyn Read, &mut stdout as &mut dyn Write);
+    run_with(&options, &path, &cwd, from, &r, io, &mut err)
+}
+
+fn say(r: &SecretRedactor, err: &mut dyn Write, msg: &str) {
+    let _ = writeln!(err, "{}", r.one_line_safe(msg));
+}
+
+pub fn run_with(
+    o: &MsgOptions,
+    db_path: &Path,
+    cwd: &str,
+    from: &str,
+    r: &SecretRedactor,
+    (stdin, out): (&mut dyn Read, &mut dyn Write),
+    err: &mut dyn Write,
+) -> ExitCode {
+    let (path, internal) = (db_path.display(), ExitCode::Internal);
+    let text = match db_path.is_file() {
+        true => command_text(o, db_path, cwd, from, r, stdin),
+        false => Err(format!("chela msg: no session store at {path}")),
+    };
+    let (msg, code) = match text.map(|text| writeln!(out, "{text}")) {
+        Ok(Ok(())) => return ExitCode::Clean,
+        Ok(Err(e)) => (format!("chela msg: cannot write output: {e}"), internal),
+        Err(msg) => (msg, ExitCode::TaskFailed),
+    };
+    say(r, err, &msg);
+    code
+}
+
+fn command_text(
+    o: &MsgOptions,
+    db_path: &Path,
+    cwd: &str,
+    from: &str,
+    r: &SecretRedactor,
+    stdin: &mut dyn Read,
+) -> Result<String, String> {
+    let open =
+        |e: &dyn std::fmt::Display| format!("chela msg: could not open the session store: {e}");
+    let writer = || MailStore::open_writer(db_path).map_err(|e| open(&e));
+    let (id, state, limit) = match &o.command {
+        Command::Send(to, sender, key, body) => {
+            let mail = NewMail {
+                addressed_session_id: to.clone(),
+                sender: sender.as_deref().unwrap_or(from).to_string(),
+                cwd: cwd.to_string(),
+                cross_cwd: o.all_cwd,
+                dedupe_key: key.clone(),
+                body: body.clone().map_or_else(|| read_body(stdin), Ok)?,
+            };
+            let sent = mailbox::send(writer()?.conn(), &SystemClock, &mail);
+            let sent = sent.map_err(|e| format!("chela msg: send: {e}"))?;
+            return Ok(format!("id {} created {}", sent.id, sent.created));
+        }
+        Command::Cancel(id) => {
+            // The `show` visibility rule: a hidden id is the absent id's NotFound, nothing changed.
+            let (mut w, scope) = (writer()?, (!o.all_cwd).then_some(cwd));
+            let seen = mailbox::list(w.conn(), scope, None, Some(*id), 1);
+            let hidden = seen
+                .map_err(|e| format!("chela msg: cancel: {e}"))?
+                .is_empty();
+            let done = match hidden {
+                true => Err(mailbox::MailError::NotFound),
+                false => mailbox::cancel(w.conn(), *id),
+            };
+            done.map_err(|e| format!("chela msg: cancel: {e}"))?;
+            return Ok(CANCELLED.to_string());
+        }
+        Command::List(state, limit) => (None, *state, *limit),
+        Command::Show(id) => (Some(*id), None, 1),
+    };
+    let read = |e: &dyn std::fmt::Display| format!("chela msg: could not read the mailbox: {e}");
+    let db = open_read_only(db_path).map_err(|e| open(&e))?;
+    let cwd = (!o.all_cwd).then_some(cwd);
+    let rows = mailbox::list(&db, cwd, state, id, limit).map_err(|e| read(&e))?;
+    let now = SystemClock.now_ms().unwrap_or(0);
+    if id.is_none() {
+        if o.json {
+            let all = rows.iter().map(|l| mail_json(l, r, None)).collect();
+            return Ok(Value::Array(all).to_string());
+        }
+        let mut lines: Vec<String> = rows.iter().map(|l| list_line(l, r, now)).collect();
+        lines.push(format!("{} messages", rows.len()));
+        return Ok(lines.join("\n"));
+    }
+    let l = rows.first().ok_or_else(|| HIDDEN.to_string())?;
+    let present = mailbox::delivered_message_present(&db, &l.0).map_err(|e| read(&e))?;
+    Ok(match o.json {
+        true => mail_json(l, r, Some(present)).to_string(),
+        false => show_text(l, present, r, now),
+    })
+}
+
+/// stdin up to the send cap; over it, or not UTF-8, is an error naming the rule.
+fn read_body(stdin: &mut dyn Read) -> Result<String, String> {
+    let (mut buf, cap) = (Vec::new(), mailbox::MAIL_BODY_MAX);
+    let read = stdin.take(cap as u64 + 1).read_to_end(&mut buf);
+    read.map_err(|e| format!("chela msg: could not read the body from stdin: {e}"))?;
+    if buf.len() > cap {
+        return Err(format!("chela msg: body from stdin is over {cap} bytes"));
+    }
+    String::from_utf8(buf).map_err(|_| "chela msg: body from stdin is not UTF-8".to_string())
+}
+
+fn stranded(l: &Listed) -> &'static str {
+    ["", "  stranded"][usize::from(l.1)]
+}
+
+fn list_line(l: &Listed, r: &SecretRedactor, now: i64) -> String {
+    let (m, age) = (&l.0, crate::tasks_cli::age(now, l.0.created_ms));
+    let (from, to) = (
+        r.one_line_safe(&m.sender),
+        r.one_line_safe(&m.addressed_session_id),
+    );
+    let (id, state, attempts, stranded) = (m.id, m.state.as_str(), m.attempts, stranded(l));
+    format!("{id}  {state:<9} {attempts}  {from} → {to}  {age}{stranded}")
+}
+
+fn show_text(l: &Listed, present: bool, r: &SecretRedactor, now: i64) -> String {
+    let (m, one) = (&l.0, |s: &str| r.one_line_safe(s));
+    let opt = |v: &Option<String>| v.as_deref().map_or_else(|| "-".to_string(), one);
+    let delivered = match (&m.delivered_session_id, m.delivered_msg_id) {
+        (Some(s), Some(id)) if present => format!("delivered to {} as message {id}", one(s)),
+        (Some(s), _) => format!("delivered to {} (message no longer in context)", one(s)),
+        _ => "-".to_string(),
+    };
+    let (id, state, attempts, stranded) = (m.id, m.state.as_str(), m.attempts, stranded(l));
+    [
+        format!("mail {id}  {state}  attempts {attempts}{stranded}"),
+        format!("from: {}", one(&m.sender)),
+        format!("to: {}", one(&m.addressed_session_id)),
+        format!("cwd: {}  cross_cwd: {}", one(&m.cwd), m.cross_cwd),
+        format!("dedupe_key: {}", opt(&m.dedupe_key)),
+        format!("created: {} ago", crate::tasks_cli::age(now, m.created_ms)),
+        format!("delivered: {delivered}"),
+        format!("reason: {}", opt(&m.terminal_reason)),
+        "body:".to_string(),
+        r.display_safe(&m.body),
+    ]
+    .join("\n")
+}
+
+/// The body only with `present` (`show`), redacted; `list` never carries it.
+fn mail_json(l: &Listed, r: &SecretRedactor, present: Option<bool>) -> Value {
+    let (m, one) = (&l.0, |s: &str| r.one_line_safe(s));
+    let o = |v: &Option<String>| v.as_deref().map(one);
+    let mut v = json!({
+        "id": m.id, "state": m.state.as_str(), "attempts": m.attempts,
+        "from": one(&m.sender), "to": one(&m.addressed_session_id), "cwd": one(&m.cwd),
+        "cross_cwd": m.cross_cwd, "dedupe_key": o(&m.dedupe_key), "created_ms": m.created_ms,
+        "delivered_session_id": o(&m.delivered_session_id),
+        "delivered_msg_id": m.delivered_msg_id, "delivered_at_ms": m.delivered_at_ms,
+        "terminal_reason": o(&m.terminal_reason), "stranded": l.1,
+    });
+    if let Some(present) = present {
+        v["message_present"] = Value::from(present);
+        v["body"] = Value::from(r.display_safe(&m.body));
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const A: &str = "/cwd-a";
+    const B: &str = "/cwd-b";
+    const SECRET: &str = "msg-secret-value-p2c1";
+
+    /// `(id, cwd, status, parent, migrated)`.
+    type Sess<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, bool);
+    const SA: Sess = ("sa", A, "active", None, false);
+    const SB: Sess = ("sb", B, "active", None, false);
+
+    /// A scratch home with a `sessions.db` holding `sessions`; removed on drop.
+    struct T(PathBuf, PathBuf);
+
+    impl Drop for T {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl T {
+        fn new(name: &str, sessions: &[Sess]) -> Self {
+            let pid = std::process::id();
+            let home = std::env::temp_dir().join(format!("chela-p2c1-{name}-{pid}"));
+            let _ = fs::remove_dir_all(&home);
+            fs::create_dir_all(&home).unwrap();
+            let t = Self(home.clone(), home.join("sessions.db"));
+            chela_context::store::ensure_schema(&t.conn()).unwrap();
+            t.add(sessions);
+            t
+        }
+
+        fn conn(&self) -> rusqlite::Connection {
+            rusqlite::Connection::open(&self.1).unwrap()
+        }
+
+        fn add(&self, sessions: &[Sess]) {
+            let sql = "INSERT INTO sessions (id, created_at, updated_at, model, cwd, status, \
+                       parent, migrated_at) VALUES (?1, 't', 't', 'm', ?2, ?3, ?4, ?5)";
+            for (id, cwd, status, parent, m) in sessions {
+                let args = rusqlite::params![id, cwd, status, parent, m.then_some("t")];
+                self.conn().execute(sql, args).unwrap();
+            }
+        }
+
+        fn sql(&self, sql: &str) {
+            self.conn().execute_batch(sql).unwrap();
+        }
+
+        fn run(&self, cwd: &str, line: &str, mut stdin: &[u8]) -> (ExitCode, String, String) {
+            let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+            let r = SecretRedactor::new(&[("MSG_SECRET".into(), SECRET.into())].into());
+            let (mut out, mut err, o) = (Vec::new(), Vec::new(), MsgOptions::parse(&args));
+            let io = (&mut stdin as &mut dyn Read, &mut out as &mut dyn Write);
+            let code = run_with(&o.unwrap(), &self.1, cwd, "operator", &r, io, &mut err);
+            let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+            (code, text(out), text(err))
+        }
+
+        fn ok(&self, cwd: &str, line: &str) -> String {
+            let (code, out, err) = self.run(cwd, line, b"");
+            assert_eq!(code, ExitCode::Clean, "{line}: {err}");
+            out
+        }
+
+        fn failed(&self, cwd: &str, line: &str) -> String {
+            let (code, out, err) = self.run(cwd, line, b"");
+            assert!(
+                code == ExitCode::TaskFailed && out.is_empty(),
+                "{line}: {out}"
+            );
+            err
+        }
+
+        fn json(&self, cwd: &str, line: &str) -> Value {
+            serde_json::from_str(&self.ok(cwd, line)).unwrap()
+        }
+
+        /// A send from `cwd` that must create a row; its id.
+        fn send(&self, cwd: &str, args: &str) -> i64 {
+            let out = self.ok(cwd, &format!("send {args}"));
+            let id = out
+                .strip_prefix("id ")
+                .and_then(|s| s.strip_suffix(" created true\n"));
+            id.unwrap_or_else(|| panic!("{out}")).parse().unwrap()
+        }
+    }
+
+    fn ids(out: &str) -> Vec<i64> {
+        let id = |l: &str| l.split_once("  ")?.0.parse().ok();
+        out.lines().filter_map(id).collect()
+    }
+
+    /// Whether `out` lists `id` as stranded.
+    fn has_line(out: &str, id: i64) -> bool {
+        let id = format!("{id}  ");
+        out.lines()
+            .any(|l| l.starts_with(&id) && l.ends_with("  stranded"))
+    }
+
+    fn has(text: &str, want: &str) {
+        assert!(text.contains(want), "{want:?} not in {text}");
+    }
+
+    #[test]
+    fn parse_table() {
+        let p = |l: &str| {
+            let args: Vec<String> = l.split_whitespace().map(String::from).collect();
+            MsgOptions::parse(&args)
+        };
+        let (s, some) = (String::from, |v: &str| Some(v.to_string()));
+        let o = p("send --to s --from f --key k --all-cwd hi").unwrap();
+        let send = Command::Send(s("s"), some("f"), some("k"), some("hi"));
+        assert!(o.all_cwd && o.command == send);
+        let send = Command::Send(s("s"), None, None, None);
+        assert_eq!(p("send - --to s").unwrap().command, send);
+        let o = p("list --pending --limit 1000 --json --all-cwd").unwrap();
+        let list = |state| Command::List(Some(state), 1000);
+        assert!(o.all_cwd && o.json && o.command == list(MailState::Pending));
+        let poisoned = Command::List(Some(MailState::Poisoned), 50);
+        assert_eq!(p("list --state poisoned").unwrap().command, poisoned);
+        let o = p("show 3 --json").unwrap();
+        assert!(!o.all_cwd && o.json && o.command == Command::Show(3));
+        let o = p("cancel 4 --all-cwd").unwrap();
+        assert!(o.all_cwd && o.command == Command::Cancel(4));
+        let cases = [
+            ("", "msg requires"),
+            ("zap", "unknown msg command"),
+            ("send hi", "send requires --to"),
+            ("send --to s", "send requires a body"),
+            ("send --to s a b", "unexpected argument"),
+            ("send --to s --json hi", "unknown msg flag"),
+            ("send --to --from x hi", "--to requires a value"),
+            ("list --pending --state pending", "exclusive"),
+            ("list --state nope", "unknown state"),
+            ("list --limit 0", "limit must"),
+            ("list x", "unexpected argument"),
+            ("list --json --json", "duplicate flag --json"),
+            ("show", "show requires a message id"),
+            ("show 1 --pending", "unknown msg flag"),
+            ("cancel", "cancel requires a message id"),
+            ("cancel 1 --json", "unknown msg flag"),
+        ];
+        for (line, want) in cases {
+            let e = p(line).err().unwrap_or_else(|| panic!("{line:?} parsed"));
+            has(&e, want);
+        }
+    }
+
+    /// B20: the cwd filter runs before LIMIT; a row is visible from the sender's cwd or the
+    /// addressed session's cwd.
+    #[test]
+    fn list_cwd_filter_before_limit() {
+        let t = T::new("b20", &[SA, SB]);
+        let here = t.send(A, "--to sa a1");
+        let other: Vec<i64> = (0..3).map(|_| t.send(B, "--to sb b")).collect();
+        let to_here = t.send(B, "--to sa --all-cwd b-to-a");
+        let from_here = t.send(A, "--to sb --all-cwd a-to-b");
+        assert_eq!(ids(&t.ok(A, "list --limit 2")), [from_here, to_here]);
+        assert_eq!(ids(&t.ok(A, "list --limit 3")), [from_here, to_here, here]);
+        assert_eq!(t.ok("/cwd-c", "list"), "0 messages\n");
+        let all = ids(&t.ok("/cwd-c", "list --all-cwd --limit 3"));
+        assert_eq!(all, [from_here, to_here, other[2]]);
+        assert_eq!(t.json(B, "list --json").as_array().unwrap().len(), 5);
+    }
+
+    /// B40: a keyed retry to A after A migrated is the same row.
+    #[test]
+    fn send_retry_same_key_prints_created_false_same_id() {
+        let t = T::new("b40", &[SA]);
+        let id = t.send(A, "--to sa --key K hello");
+        t.sql("UPDATE sessions SET status='migrated', migrated_at='t' WHERE id='sa'");
+        t.add(&[("sb", A, "active", Some("sa"), false)]);
+        let retry = t.ok(A, "send --to sa --key K hello");
+        assert_eq!(retry, format!("id {id} created false\n"));
+    }
+
+    /// B41: a migrated session with no successor keeps its rows plain pending.
+    #[test]
+    fn list_shows_migrated_without_successor_as_pending() {
+        let t = T::new("b41", &[("sa", A, "migrated", None, true)]);
+        let id = t.send(A, "--to sa hi");
+        let out = t.ok(A, "list --pending");
+        has(&out, &format!("{id}  pending   0  operator → sa  "));
+        assert!(
+            !out.contains("stranded") && out.ends_with("1 messages\n"),
+            "{out}"
+        );
+    }
+
+    /// Stranded: pending, its migrated session has a successor, and no `active` session down
+    /// the migrated chain within 32 hops (itself included).
+    #[test]
+    fn stranded_flag_rules() {
+        let t = T::new("stranded", &[]);
+        let chain = |p: &str, migrated: usize, last: &str| {
+            for i in 0..=migrated {
+                let (name, parent) = (format!("{p}{i}"), format!("{p}{}", i.wrapping_sub(1)));
+                let (status, m) = if i < migrated {
+                    ("migrated", true)
+                } else {
+                    (last, false)
+                };
+                let parent = (i > 0).then_some(parent.as_str());
+                t.add(&[(name.as_str(), A, status, parent, m)]);
+            }
+            t.send(A, &format!("--to {p}0 hi"))
+        };
+        let ids = [
+            chain("h32-", 32, "active"),
+            chain("h33-", 33, "active"),
+            chain("closed-", 1, "closed"),
+            chain("resumed-", 1, "closed"),
+            chain("plain-", 0, "closed"),
+            t.send(A, "--to h33-0 again"),
+        ];
+        t.sql("UPDATE sessions SET status='active' WHERE id='resumed-0'");
+        t.ok(A, &format!("cancel {}", ids[5]));
+        let out = t.ok(A, "list");
+        let flag = |id: &i64| has_line(&out, *id);
+        let flags: Vec<bool> = ids.iter().map(flag).collect();
+        assert_eq!(flags, [false, true, true, false, false, false]);
+        let show = format!("show {} --json", ids[1]);
+        assert_eq!(t.json(A, &show)["stranded"], true);
+        has(&t.ok(A, &format!("show {}", ids[1])), "  stranded\n");
+    }
+
+    /// B56: a delivered row whose message is gone shows the row's delivery, exit 0.
+    #[test]
+    fn show_delivered_message_gone_exits_zero() {
+        let t = T::new("b56", &[SA]);
+        let id = t.send(A, "--to sa hi");
+        t.sql(&format!(
+            "UPDATE mail_messages SET state='delivered', delivered_msg_id=7, \
+             delivered_session_id='sa', delivered_at_ms=1 WHERE id={id}"
+        ));
+        let (show, json) = (format!("show {id}"), format!("show {id} --json"));
+        let gone = "\ndelivered: delivered to sa (message no longer in context)\n";
+        has(&t.ok(A, &show), gone);
+        assert_eq!(t.json(A, &json)["message_present"], false);
+        t.sql(
+            "INSERT INTO messages (session_id, message_id, message_json, plain_text, created_at) \
+             VALUES ('sa', 7, '{}', '', 't')",
+        );
+        has(
+            &t.ok(A, &show),
+            "\ndelivered: delivered to sa as message 7\n",
+        );
+        assert_eq!(t.json(A, &json)["message_present"], true);
+    }
+
+    #[test]
+    fn show_hidden_equals_absent() {
+        let t = T::new("hidden", &[SB]);
+        let id = t.send(B, "--to sb hi");
+        let want = (ExitCode::TaskFailed, String::new(), format!("{HIDDEN}\n"));
+        for suffix in ["", " --json"] {
+            let hidden = t.run(A, &format!("show {id}{suffix}"), b"");
+            assert_eq!(hidden, t.run(A, &format!("show 999{suffix}"), b""));
+            assert_eq!(hidden, want);
+        }
+        has(
+            &t.ok(A, &format!("show {id} --all-cwd")),
+            &format!("mail {id}  pending"),
+        );
+    }
+
+    /// Store and directory write-protected: a write-capable open needs sidecars there.
+    #[cfg(unix)]
+    #[test]
+    fn list_readonly_store_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        let t = T::new("ro", &[SA]);
+        let id = t.send(A, "--to sa hi");
+        let state = || {
+            let names = fs::read_dir(&t.0).unwrap().map(|e| e.unwrap().file_name());
+            let dir_mode = fs::metadata(&t.0).unwrap().permissions().mode() & 0o777;
+            (fs::read(&t.1).unwrap(), names.collect::<Vec<_>>(), dir_mode)
+        };
+        mode(&t.1, 0o444);
+        mode(&t.0, 0o555);
+        let before = state();
+        assert_eq!(before.1, ["sessions.db"], "seed left sidecars");
+        for cmd in ["list", "list --json --all-cwd", "show", "show --json"] {
+            t.ok(A, &cmd.replace("show", &format!("show {id}")));
+        }
+        let after = state();
+        mode(&t.0, 0o755);
+        assert!(after == before, "store changed");
+    }
+
+    #[test]
+    fn body_only_in_show_redacted() {
+        let t = T::new("body", &[SA]);
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        let id = t.send(A, &format!("--to sa --from f-{SECRET} b-{SECRET}-{ghp}"));
+        let list = t.ok(A, "list") + &t.ok(A, "list --json");
+        assert!(!list.contains("b-") && !list.contains(SECRET), "{list}");
+        has(&list, "f-[REDACTED:MSG_SECRET]");
+        let show = t.ok(A, &format!("show {id}")) + &t.ok(A, &format!("show {id} --json"));
+        assert!(!show.contains(SECRET) && !show.contains(&ghp), "{show}");
+        let body = "b-[REDACTED:MSG_SECRET]-[REDACTED:github-token]";
+        has(&show, &format!("\nbody:\n{body}\n"));
+        has(&show, &format!("\"body\":\"{body}\""));
+    }
+
+    #[test]
+    fn cancel_prints_exact_wording() {
+        let t = T::new("cancel", &[SA]);
+        let id = t.send(A, "--to sa hi");
+        let out = t.ok(A, &format!("cancel {id}"));
+        let want = "if a running session already pulled it, the model may have seen it\n";
+        assert_eq!(out, format!("cancelled; {want}"));
+        assert!(t.ok(A, "list").starts_with(&format!("{id}  cancelled ")));
+    }
+
+    /// An id hidden by the cwd rule cancels exactly like an absent id and changes nothing.
+    #[test]
+    fn cancel_hidden_equals_absent_no_change() {
+        let t = T::new("cancel3", &[SB]);
+        let id = t.send(B, "--to sb hi");
+        let hidden = t.run(A, &format!("cancel {id}"), b"");
+        assert_eq!(hidden, t.run(A, "cancel 999", b""));
+        let absent = "chela msg: cancel: mail: no such message\n".to_string();
+        assert_eq!(hidden, (ExitCode::TaskFailed, String::new(), absent));
+        assert!(t.ok(B, "list").starts_with(&format!("{id}  pending ")));
+        t.ok(A, &format!("cancel {id} --all-cwd"));
+        assert!(t.ok(B, "list").starts_with(&format!("{id}  cancelled ")));
+    }
+
+    #[test]
+    fn cancel_terminal_nonzero_names_state() {
+        let t = T::new("cancel2", &[SA]);
+        let id = t.send(A, "--to sa hi");
+        t.ok(A, &format!("cancel {id}"));
+        let again = t.failed(A, &format!("cancel {id}"));
+        assert_eq!(
+            again,
+            "chela msg: cancel: mail: message is already cancelled\n"
+        );
+        let absent = t.failed(A, "cancel 999");
+        assert_eq!(absent, "chela msg: cancel: mail: no such message\n");
+    }
+
+    #[test]
+    fn send_errors_nonzero_named() {
+        let t = T::new("senderr", &[SA, SB]);
+        let unknown = "chela msg: send: mail: no such recipient session\n";
+        assert_eq!(t.failed(A, "send --to nope hi"), unknown);
+        assert_eq!(t.failed(A, "send --to sb hi"), unknown);
+        t.send(A, "--to sb --all-cwd hi");
+        let id = t.send(A, "--to sa --key K one");
+        let conflict = t.failed(A, "send --to sa --key K two");
+        has(
+            &conflict,
+            &format!("send: mail: dedupe key already used by mail {id} with a"),
+        );
+        let bad = t.failed(A, "send --to sa --key bad/key x");
+        has(&bad, "chela msg: send: mail: invalid message: dedupe_key");
+        for _ in 0..29 {
+            t.send(A, "--to sa x");
+        }
+        has(
+            &t.failed(A, "send --to sa x"),
+            "chela msg: send: mail: rate limited",
+        );
+        let gone = T(t.0.join("none"), t.0.join("none/sessions.db"));
+        let missing = format!("chela msg: no session store at {}\n", gone.1.display());
+        assert_eq!(gone.failed(A, "send --to sa x"), missing);
+        assert_eq!(gone.failed(A, "list"), missing);
+        assert!(!gone.0.exists());
+        t.sql("DROP TABLE mail_messages");
+        has(
+            &t.failed(A, "list"),
+            "chela msg: could not read the mailbox: ",
+        );
+    }
+
+    #[test]
+    fn send_stdin_body() {
+        let t = T::new("stdin", &[SA]);
+        let sent = t.run(A, "send --to sa -", b"line one\nline two");
+        assert_eq!(
+            (sent.0, sent.1.as_str()),
+            (ExitCode::Clean, "id 1 created true\n")
+        );
+        assert!(t.ok(A, "show 1").ends_with("\nbody:\nline one\nline two\n"));
+        let big = vec![b'x'; mailbox::MAIL_BODY_MAX + 1];
+        let over = t.run(A, "send --to sa -", &big).2;
+        assert_eq!(over, "chela msg: body from stdin is over 16384 bytes\n");
+        let (code, _, bad) = t.run(A, "send --to sa -", &[0xff, 0xfe]);
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert_eq!(bad, "chela msg: body from stdin is not UTF-8\n");
+        assert_eq!(
+            t.run(A, "send --to sa -", &big[1..]).1,
+            "id 2 created true\n"
+        );
+    }
+}
