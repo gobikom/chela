@@ -392,7 +392,7 @@ fn plain_force_exit_sequence() {
 /// Worst case from the forced-exit decision to `_exit` (chela#60 M1), each step bounded:
 /// the signal line 200 ms (written by the caller), then here the renderer flush 200 ms,
 /// the restore 600 ms (TTY_LOCK wait 100 + escape write 200 + TTY_LOCK wait 100 +
-/// failed-apply line 200) and the sweep report 200 ms: 1.4 s in all, with a stalled
+/// failed-apply line 200) and the sweep report 200 ms: 1.2 s in all, with a stalled
 /// stderr, a busy renderer, a held TTY_LOCK and a failed tcsetattr together. A stalled
 /// stderr alone costs 800 ms. The sweep itself sends signals only and does not wait.
 fn plain_force_exit_sequence_with(sweep: &dyn Fn() -> Vec<String>, restore: &dyn Fn()) {
