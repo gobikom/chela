@@ -689,6 +689,24 @@ with the failing step and its redacted cause on stderr.
 รหัส 0 สำหรับ `list` และ 1 สำหรับ `show` ความล้มเหลวอื่น (อ่าน cwd ไม่ได้, ledger ไม่ครบ, อ่าน/เขียนผิดพลาด)
 จบด้วยรหัสไม่เป็นศูนย์ และพิมพ์ขั้นตอนที่ล้มเหลวพร้อมสาเหตุ (ผ่านตัวกรอง) ทาง stderr
 
+## Operator mailbox
+
+```bash
+chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
+chela msg list [--pending|--state S] [--limit 1..1000] [--all-cwd] [--json]
+chela msg show <id> [--all-cwd] [--json]
+chela msg cancel <id>
+```
+
+`send` queues mail for a session id (`-` reads stdin; `--from` defaults to `$CHELA_AGENT_ID`,
+else `operator`; a repeated `--key` returns the same id). `list`/`show` read `sessions.db`
+read-only and see only mail sent from this directory or to one of its sessions unless
+`--all-cwd`. Only `show` prints the (redacted) body; `list` marks `stranded` a pending row no
+active successor can pull. `cancel` stops future pulls only. Failures exit non-zero naming the step.
+
+ภาษาไทย — `chela msg` ส่ง/ดู/ยกเลิกข้อความถึงเซสชัน `list`/`show` อ่านอย่างเดียวและเห็นเฉพาะข้อความของไดเรกทอรีนี้
+เว้นแต่ใส่ `--all-cwd` เนื้อหาแสดงเฉพาะใน `show` ผ่านตัวกรอง `cancel` หยุดเฉพาะการดึงครั้งต่อไป
+
 ## License
 
 MIT OR Apache-2.0. Private during incubation (decision 2026-07-24).

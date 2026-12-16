@@ -60,6 +60,7 @@ mod lifetime;
 mod logs;
 #[cfg(unix)]
 mod mcp_cli;
+mod msg;
 mod outcome;
 mod sessions;
 mod tasks_cli;
@@ -98,6 +99,9 @@ USAGE:
     chela sessions show <id> [--all-cwd] [--full]
     chela tasks list [--status S] [--batch B] [--queue Q] [--limit N] [--all-cwd] [--json]
     chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
+    chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
+    chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
+    chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id>   # operator mailbox
     chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
     chela mcp list|add|remove|check|enable|disable|test\n    chela --help | --version
 
@@ -444,6 +448,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::Sessions(options)) => exit(sessions::run(options)),
         Ok(Cli::Tasks(options)) => exit(tasks_cli::run(options)),
+        Ok(Cli::Msg(options)) => exit(msg::run(options)),
         Ok(Cli::Store(cmd)) => exit(run_store(cmd)),
         #[cfg(unix)]
         Ok(Cli::Mcp(args)) => ProcessExitCode::from(mcp_cli::run(&args)),
@@ -551,7 +556,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 ))
             } else if args
                 .first()
-                .is_some_and(|arg| arg == "sessions" || arg == "tasks")
+                .is_some_and(|arg| matches!(arg.as_str(), "sessions" | "tasks" | "msg"))
             {
                 // chela#996 (and chela#1388 tasks): every sessions error, including one that also names a
                 // one-shot flag, is rejected here. Building an emitter would create
@@ -945,6 +950,8 @@ enum Cli {
     Sessions(sessions::SessionsOptions),
     /// chela#1388 P1-b: read-only task ledger view. Never opens a write connection.
     Tasks(tasks_cli::TasksOptions),
+    /// chela#43 P2-c1: operator mailbox; list/show read-only, send/cancel via the mailbox API.
+    Msg(msg::MsgOptions),
     Store(StoreSubcommand),
     Mcp(Vec<String>),
     OneShot(OneShotOptions),
@@ -1101,6 +1108,9 @@ impl Cli {
         }
         if args[0] == "tasks" {
             return Ok(Self::Tasks(tasks_cli::TasksOptions::parse(&args[1..])?));
+        }
+        if args[0] == "msg" {
+            return Ok(Self::Msg(msg::MsgOptions::parse(&args[1..])?));
         }
         if args[0] == "store" {
             let cmd = Self::parse_store(&args[1..])?;
@@ -16824,6 +16834,15 @@ truncated-stream gap"
         assert!(Cli::parse(&args(&["tasks", "list", "--limit", "0"])).is_err());
         assert!(super::USAGE.contains("chela tasks list"));
         assert!(super::USAGE.contains("chela tasks show"));
+    }
+
+    #[test]
+    fn msg_subcommand_parses_and_usage_names_it() {
+        let msg = Cli::parse(&args(&["msg", "send", "--to", "s", "-"]));
+        assert!(matches!(msg, Ok(Cli::Msg(_))) && Cli::parse(&args(&["msg"])).is_err());
+        for cmd in ["send", "list", "show", "cancel"] {
+            assert!(super::USAGE.contains(&format!("chela msg {cmd}")), "{cmd}");
+        }
     }
 
     /// B13: a sessions usage error and a rejected raw query create no event log.
