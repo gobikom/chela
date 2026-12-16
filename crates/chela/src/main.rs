@@ -101,7 +101,7 @@ USAGE:
     chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
     chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
-    chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id>   # operator mailbox
+    chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
     chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
     chela mcp list|add|remove|check|enable|disable|test\n    chela --help | --version
 

@@ -695,17 +695,17 @@ with the failing step and its redacted cause on stderr.
 chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
 chela msg list [--pending|--state S] [--limit 1..1000] [--all-cwd] [--json]
 chela msg show <id> [--all-cwd] [--json]
-chela msg cancel <id>
+chela msg cancel <id> [--all-cwd]
 ```
 
 `send` queues mail for a session id (`-` reads stdin; `--from` defaults to `$CHELA_AGENT_ID`,
 else `operator`; a repeated `--key` returns the same id). `list`/`show` read `sessions.db`
 read-only and see only mail sent from this directory or to one of its sessions unless
 `--all-cwd`. Only `show` prints the (redacted) body; `list` marks `stranded` a pending row no
-active successor can pull. `cancel` stops future pulls only. Failures exit non-zero naming the step.
+active successor can pull. `cancel` follows the same visibility and stops future pulls only. Failures exit non-zero naming the step.
 
 ภาษาไทย — `chela msg` ส่ง/ดู/ยกเลิกข้อความถึงเซสชัน `list`/`show` อ่านอย่างเดียวและเห็นเฉพาะข้อความของไดเรกทอรีนี้
-เว้นแต่ใส่ `--all-cwd` เนื้อหาแสดงเฉพาะใน `show` ผ่านตัวกรอง `cancel` หยุดเฉพาะการดึงครั้งต่อไป
+เว้นแต่ใส่ `--all-cwd` เนื้อหาแสดงเฉพาะใน `show` ผ่านตัวกรอง `cancel` ใช้กฎการมองเห็นเดียวกันและหยุดเฉพาะการดึงครั้งต่อไป
 
 ## License
 

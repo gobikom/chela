@@ -1942,7 +1942,8 @@ chela-tui = 4500
 # 19315 -> 19343 (B-FX fix round 1, loc_bump): exact +28, idle hints on a helper thread with a bounded fallback (note_or, signal_hint_sink), the duplicate loop flush removed, the stated worst-case bound, bounded session second-signal line and escape-write error. Measured 19315 at 227c25f, 19343 at head, via scripts/loc-gate.sh. No cap lowered.
 # 19343 -> 19762 (chela#1388 P1-b, loc_bump): exact +419, the read-only `chela tasks list|show` CLI (tasks_cli.rs) and its main.rs wiring; +66 of it is the round-1 fix (failures name their step and cause). Measured 19343 at base 4da60254, 19762 at head via scripts/loc-gate.sh. No cap lowered.
 # 19762 -> 20051 (chela#43 P2-c1, loc_bump): exact +289, the operator mailbox CLI `chela msg send|list|show|cancel` (msg.rs) and its main.rs wiring. Measured 19762 at origin/main f5ddb34c, 20051 at this head via scripts/loc-gate.sh. No cap lowered.
-chela = 20051
+# 20051 -> 20060 (chela#43 P2-c1 cancel scope, loc_bump): exact +9, `chela msg cancel` follows the show visibility rule (a hidden id reads as the absent NotFound, nothing changed) with --all-cwd. Measured 20051 at dec2449f, 20060 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 20060
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2320,7 +2321,8 @@ chela = 20051
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 98257
+max = 98266
+# feat/1388-p2c1-msg-cli cancel scope: total 98257 -> 98266, the chela raise above (+9). Measured 98257 at dec2449f, 98266 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p2c1-msg-cli merged with origin/main a22708c7: total 97914 -> 98257, the chela (+289) and chela-context (+54) raises above (+343). Measured 97914 at origin/main a22708c7, 98257 on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p2b-kernel-mail: total 97472 -> 97914, the chela-context (+133) and chela-kernel (+309) raises above (+442). Measured 97472 at origin/main f5ddb34c, 97914 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p2a2-mail-ack: total 97225 -> 97472, the chela-context raise above (+247). Measured 97225 at origin/main cbac894d, 97472 at this head via scripts/loc-gate.sh. No cap lowered.

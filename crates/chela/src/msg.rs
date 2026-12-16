@@ -3,7 +3,8 @@
 //! Invariant MSG-CLI: `list` and `show` open the store read-only (no write, create, lock or
 //! sidecar). Without `--all-cwd` only rows sent from the canonical cwd, or addressed to a
 //! session of it, are visible, filtered before `LIMIT`; a hidden id reads exactly as an absent
-//! one. A body is printed only by `show`, redacted. `send` and `cancel` go only through
+//! one, for `cancel` too (and it changes nothing). A body is printed only by `show`, redacted.
+//! `send` and `cancel` go only through
 //! `mailbox::send` / `mailbox::cancel`. Every failure exits non-zero naming its step and its
 //! redacted cause; none reads as "no mail".
 
@@ -51,7 +52,7 @@ impl MsgOptions {
                 &["--state", "--limit"],
             ),
             "show" => (&["--all-cwd", "--json"], &[]),
-            "cancel" => (&[], &[]),
+            "cancel" => (&["--all-cwd"], &[]),
             "" => return Err("msg requires `send`, `list`, `show <id>` or `cancel <id>`".into()),
             _ => return Err("unknown msg command".into()),
         };
@@ -119,7 +120,6 @@ pub fn run(options: MsgOptions) -> ExitCode {
     let r = crate::sessions::load_session_redactor(&mut err);
     let needs_cwd = match options.command {
         Command::Send(..) => true,
-        Command::Cancel(_) => false,
         _ => !options.all_cwd,
     };
     let cwd = match std::env::current_dir() {
@@ -196,7 +196,16 @@ fn command_text(
             return Ok(format!("id {} created {}", sent.id, sent.created));
         }
         Command::Cancel(id) => {
-            let done = mailbox::cancel(writer()?.conn(), *id);
+            // The `show` visibility rule: a hidden id is the absent id's NotFound, nothing changed.
+            let (mut w, scope) = (writer()?, (!o.all_cwd).then_some(cwd));
+            let seen = mailbox::list(w.conn(), scope, None, Some(*id), 1);
+            let hidden = seen
+                .map_err(|e| format!("chela msg: cancel: {e}"))?
+                .is_empty();
+            let done = match hidden {
+                true => Err(mailbox::MailError::NotFound),
+                false => mailbox::cancel(w.conn(), *id),
+            };
             done.map_err(|e| format!("chela msg: cancel: {e}"))?;
             return Ok(CANCELLED.to_string());
         }
@@ -420,7 +429,8 @@ mod tests {
         assert_eq!(p("list --state poisoned").unwrap().command, poisoned);
         let o = p("show 3 --json").unwrap();
         assert!(!o.all_cwd && o.json && o.command == Command::Show(3));
-        assert_eq!(p("cancel 4").unwrap().command, Command::Cancel(4));
+        let o = p("cancel 4 --all-cwd").unwrap();
+        assert!(o.all_cwd && o.command == Command::Cancel(4));
         let cases = [
             ("", "msg requires"),
             ("zap", "unknown msg command"),
@@ -437,7 +447,7 @@ mod tests {
             ("show", "show requires a message id"),
             ("show 1 --pending", "unknown msg flag"),
             ("cancel", "cancel requires a message id"),
-            ("cancel 1 --all-cwd", "unknown msg flag"),
+            ("cancel 1 --json", "unknown msg flag"),
         ];
         for (line, want) in cases {
             let e = p(line).err().unwrap_or_else(|| panic!("{line:?} parsed"));
@@ -607,10 +617,24 @@ mod tests {
     fn cancel_prints_exact_wording() {
         let t = T::new("cancel", &[SA]);
         let id = t.send(A, "--to sa hi");
-        let out = t.ok("/elsewhere", &format!("cancel {id}"));
+        let out = t.ok(A, &format!("cancel {id}"));
         let want = "if a running session already pulled it, the model may have seen it\n";
         assert_eq!(out, format!("cancelled; {want}"));
         assert!(t.ok(A, "list").starts_with(&format!("{id}  cancelled ")));
+    }
+
+    /// An id hidden by the cwd rule cancels exactly like an absent id and changes nothing.
+    #[test]
+    fn cancel_hidden_equals_absent_no_change() {
+        let t = T::new("cancel3", &[SB]);
+        let id = t.send(B, "--to sb hi");
+        let hidden = t.run(A, &format!("cancel {id}"), b"");
+        assert_eq!(hidden, t.run(A, "cancel 999", b""));
+        let absent = "chela msg: cancel: mail: no such message\n".to_string();
+        assert_eq!(hidden, (ExitCode::TaskFailed, String::new(), absent));
+        assert!(t.ok(B, "list").starts_with(&format!("{id}  pending ")));
+        t.ok(A, &format!("cancel {id} --all-cwd"));
+        assert!(t.ok(B, "list").starts_with(&format!("{id}  cancelled ")));
     }
 
     #[test]
