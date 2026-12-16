@@ -1815,13 +1815,13 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
 }
 
 #[cfg(unix)]
-struct UmaskGuard {
+pub(crate) struct UmaskGuard {
     prev: libc::mode_t,
 }
 
 #[cfg(unix)]
 impl UmaskGuard {
-    fn restrictive() -> Self {
+    pub(crate) fn restrictive() -> Self {
         Self {
             prev: unsafe { libc::umask(0o077) },
         }
@@ -2375,6 +2375,10 @@ fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Led
     Ok(drift.then_some((stale, missing, cols)))
 }
 
+/// The `MAIL_TABLE` text version `mail_drift` names. A later column change bumps this and the
+/// text together, with a migration: an existing table is never rebuilt in place.
+const MAIL_TABLE_VERSION: u32 = 1;
+
 /// chela#1388 P2 (I5-store, `mailbox.rs`): the mailbox table, never committed without its guards.
 const MAIL_TABLE: &str = "CREATE TABLE IF NOT EXISTS mail_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2574,7 +2578,7 @@ fn mail_conflict(why: &str) -> StoreError {
 type MailDrift = (bool, Vec<(&'static str, &'static str, &'static str)>);
 
 /// `None` when `mail_messages` is a table and every index and trigger is present, matched by
-/// type, case-insensitive name and its full SQL text.
+/// type, case-insensitive name and its full SQL text. A table with other SQL is an error.
 pub(crate) fn mail_drift(db: &Connection) -> Result<Option<MailDrift>> {
     let drift_err = |e: rusqlite::Error| mail_err("drift check", &e);
     let mut stmt = db
@@ -2582,6 +2586,8 @@ pub(crate) fn mail_drift(db: &Connection) -> Result<Option<MailDrift>> {
         .map_err(drift_err)?;
     let rows: Vec<(String, String, String)> = stmt
         .query_map([], |r| {
+            // A NULL sql (auto-index) reads as "": never equal to a wanted text, so a NULL
+            // table is a conflict and a NULL index or trigger is stale.
             let sql: Option<String> = r.get(2)?;
             Ok((r.get(0)?, r.get(1)?, sql.unwrap_or_default()))
         })
@@ -2590,7 +2596,16 @@ pub(crate) fn mail_drift(db: &Connection) -> Result<Option<MailDrift>> {
         .map_err(drift_err)?;
     let table = rows
         .iter()
-        .any(|(t, n, _)| t == "table" && n.eq_ignore_ascii_case("mail_messages"));
+        .find(|(t, n, _)| t == "table" && n.eq_ignore_ascii_case("mail_messages"));
+    // #89: the table's own SQL (its columns and CHECKs) is verified too. It is never rebuilt
+    // in place, so drift is a named conflict, like a wrong-type ledger table.
+    let want = MAIL_TABLE.replacen("CREATE TABLE IF NOT EXISTS", "CREATE TABLE", 1);
+    if table.is_some_and(|(_, _, sql)| sql.trim_end() != want.trim_end()) {
+        return Err(mail_conflict(&format!(
+            "mailbox table mail_messages does not match its expected v{MAIL_TABLE_VERSION} \
+             definition"
+        )));
+    }
     let stale: Vec<_> = MAIL_INDEXES
         .iter()
         .map(|&(n, sql)| (n, "index", sql))
@@ -2601,7 +2616,7 @@ pub(crate) fn mail_drift(db: &Connection) -> Result<Option<MailDrift>> {
             })
         })
         .collect();
-    Ok((!table || !stale.is_empty()).then_some((table, stale)))
+    Ok((table.is_none() || !stale.is_empty()).then_some((table.is_some(), stale)))
 }
 
 /// A transaction that takes the write lock at `BEGIN IMMEDIATE`, under the busy timeout.

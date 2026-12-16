@@ -8,8 +8,8 @@
 //! `poisoned`. `state = 'delivered'` holds exactly when all three delivered fields are set. DB
 //! triggers and CHECKs enforce all of this (`store::MAIL_TRIGGERS`), verified by full SQL text
 //! on each open. A REPLACE onto any existing row is refused, and `poisoned` holds exactly when
-//! `attempts = 5` (#89). `cancel` and the bump come in P2-a1c, the ack in P2-a2. A body is never
-//! logged, nor put in an error or in `Debug` output.
+//! `attempts = 5` (#89). The ack comes in P2-a2. A body is never logged, nor put in an error or
+//! in `Debug` output.
 //!
 //! **Invariant: I5-send** (P2-a1b). For one `(addressed_session_id, sender, dedupe_key)` with a
 //! key, at most one row exists in any state, and the key is never resolved through migration
@@ -17,13 +17,23 @@
 //! `DedupeConflict` and writes nothing; a NULL key never dedupes. The dedupe hit is answered
 //! before the caps (B29); a send over a cap writes nothing. An absent recipient and one in
 //! another cwd without `cross_cwd` are the same `UnknownRecipient`, so a send cannot probe.
+//!
+//! **Invariant: I5-ops** (P2-a1c). `cancel` moves only a pending row, to `cancelled` with
+//! `terminal_reason = 'cancelled'`, and writes nothing else; it stops future pulls only (F3-A),
+//! so it never retracts a message a model already saw. `bump_attempt` adds exactly 1 to a
+//! pending row's `attempts`, only for the session's owner token, and only the addressed
+//! session's owner can charge an attempt (P2-a2 widens this to its migration chain); the fifth makes it
+//! `poisoned` with `terminal_reason = 'poison'`. A refused call changes nothing and is typed.
+//! Each runs in its own `BEGIN IMMEDIATE` transaction; neither deletes a row.
 
 use std::fmt::{Debug, Display, Formatter};
+use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::ledger::{LedgerClock, LedgerError};
-use crate::store::{cwd_equivalent, write_transaction, StoreError};
+use crate::store::StoreError;
+use crate::store::{cwd_equivalent, ensure_schema, write_transaction};
 
 /// Largest body `send` accepts, in bytes.
 pub const MAIL_BODY_MAX: usize = 16_384;
@@ -147,6 +157,20 @@ pub enum MailError {
     },
     /// The recipient already holds `PENDING_MAX` pending rows.
     MailboxFull,
+    /// No mail row has that id.
+    NotFound,
+    /// The row already left `pending`; nothing was changed.
+    AlreadyTerminal {
+        state: MailState,
+    },
+    /// The session id and owner token do not name the token holder of the row's addressed
+    /// session (a stale heartbeat still holds it until takeover); nothing was changed.
+    NotOwner,
+    /// `MailStore::open_writer` failed on `path`.
+    Open {
+        path: std::path::PathBuf,
+        source: StoreError,
+    },
     Clock(&'static str),
     Store(StoreError),
 }
@@ -164,6 +188,14 @@ impl Display for MailError {
                 write!(f, "mail: rate limited, retry in {retry_after_ms} ms")
             }
             Self::MailboxFull => write!(f, "mail: recipient has {PENDING_MAX} pending messages"),
+            Self::NotFound => write!(f, "mail: no such message"),
+            Self::AlreadyTerminal { state } => {
+                write!(f, "mail: message is already {}", state.as_str())
+            }
+            Self::NotOwner => write!(f, "mail: this session does not own the mailbox"),
+            Self::Open { path, source } => {
+                write!(f, "mail: cannot open {}: {source}", path.display())
+            }
             Self::Clock(why) => write!(f, "mail: clock unreadable: {why}"),
             Self::Store(e) => write!(f, "{e}"),
         }
@@ -173,7 +205,7 @@ impl Display for MailError {
 impl std::error::Error for MailError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Store(e) => Some(e),
+            Self::Store(e) | Self::Open { source: e, .. } => Some(e),
             _ => None,
         }
     }
@@ -224,6 +256,132 @@ fn mail_row(r: &rusqlite::Row) -> rusqlite::Result<MailRow> {
 pub fn get(db: &Connection, id: i64) -> Result<Option<MailRow>, MailError> {
     let sql = format!("SELECT {MAIL_COLS} FROM mail_messages WHERE id=?1");
     Ok(db.query_row(&sql, [id], mail_row).optional()?)
+}
+
+/// The send and cancel connection (R1 §10): the session schema (WAL, `busy_timeout=5000`) on
+/// a DB opened like `SessionStore::open_or_create`: the parent (`.` for a bare file name) is
+/// created if needed and set to 0700 on every open, as there. A new DB is created 0600; an
+/// existing DB's mode is left as it is, never widened. Reads use `open_read_only`. Every
+/// failure is `MailError::Open` naming the path.
+pub struct MailStore {
+    conn: Connection,
+}
+
+impl MailStore {
+    pub fn open_writer(path: &Path) -> Result<Self, MailError> {
+        let open = || -> Result<Connection, StoreError> {
+            // Any stat error other than NotFound is returned, never read as a fresh file.
+            let fresh = match std::fs::symlink_metadata(path) {
+                Ok(_) => false,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(e) => return Err(e.into()),
+            };
+            let conn = {
+                #[cfg(unix)]
+                let _umask_guard = crate::store::UmaskGuard::restrictive();
+                let dir = writer_dir(path);
+                std::fs::create_dir_all(dir)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                }
+                Connection::open(path).map_err(StoreError::Sql)?
+            };
+            #[cfg(unix)]
+            if fresh {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            ensure_schema(&conn)?;
+            Ok(conn)
+        };
+        let conn = open().map_err(|source| MailError::Open {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(Self { conn })
+    }
+
+    pub fn conn(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+}
+
+/// The directory `open_writer` keeps private: `path`'s parent, or `.` for a bare file name.
+fn writer_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// `chela msg cancel` (F3-A): pending → `cancelled`. It stops future pulls only; a running
+/// session that already pulled the row may have shown it to its model. No owner check, by
+/// design: it is the operator's escape (R1 §13), open to any writer connection.
+pub fn cancel(db: &mut Connection, id: i64) -> Result<(), MailError> {
+    let tx = write_transaction(db)?;
+    let sql = "UPDATE mail_messages SET state='cancelled', terminal_reason='cancelled' \
+               WHERE id=?1 AND state='pending'";
+    if tx.execute(sql, [id])? == 0 {
+        return Err(unchanged(&tx, id, None)?);
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// One owning-turn attempt (R2 F3): `attempts + 1` on a pending row, only when
+/// `owner_session_id` is the row's addressed session and holds `owner_token`; the fifth makes
+/// it `poisoned` in the same UPDATE.
+/// Returns the row's new state. The token is never put in an error.
+pub fn bump_attempt(
+    db: &mut Connection,
+    id: i64,
+    owner_session_id: &str,
+    owner_token: &str,
+) -> Result<MailState, MailError> {
+    let tx = write_transaction(db)?;
+    let sql = "UPDATE mail_messages SET attempts=attempts+1, \
+               state=CASE WHEN attempts=4 THEN 'poisoned' ELSE 'pending' END, \
+               terminal_reason=CASE WHEN attempts=4 THEN 'poison' END \
+               WHERE id=?1 AND state='pending' AND addressed_session_id=?2 \
+               AND EXISTS (SELECT 1 FROM sessions WHERE id=?2 AND owner_token=?3)";
+    if tx.execute(sql, params![id, owner_session_id, owner_token])? == 0 {
+        return Err(unchanged(&tx, id, Some((owner_session_id, owner_token)))?);
+    }
+    let state = get(&tx, id)?.map(|r| r.state).ok_or(MailError::NotFound)?;
+    tx.commit()?;
+    Ok(state)
+}
+
+/// Why a guarded UPDATE changed nothing, in order: `NotOwner`, `NotFound`, `AlreadyTerminal`.
+fn unchanged(
+    tx: &Connection,
+    id: i64,
+    owner: Option<(&str, &str)>,
+) -> Result<MailError, MailError> {
+    let row = get(tx, id)?;
+    if let Some((sid, token)) = owner {
+        let q = "SELECT EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND owner_token=?2)";
+        let holds = tx.query_row(q, [sid, token], |r| r.get::<_, bool>(0))?;
+        if !holds || row.as_ref().is_some_and(|r| r.addressed_session_id != sid) {
+            return Ok(MailError::NotOwner);
+        }
+    }
+    Ok(match row {
+        None => MailError::NotFound,
+        Some(r) => MailError::AlreadyTerminal { state: r.state },
+    })
+}
+
+/// The sender label rule, the same as `wake::clean_label` (P2-b makes it the one copy):
+/// control characters removed, then cut to `SENDER_MAX_CHARS` characters.
+pub fn clean_sender(sender: &str) -> String {
+    sender
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(SENDER_MAX_CHARS)
+        .collect()
 }
 
 /// Send `mail` to its addressed session (I5-send, module docs): one `BEGIN IMMEDIATE`
@@ -291,13 +449,7 @@ fn validate(mail: &NewMail) -> Result<String, MailError> {
     if mail.cwd.is_empty() {
         return bad("cwd must not be empty");
     }
-    // `wake::clean_label`'s rule, mirrored until P2-a1c moves it here.
-    let sender: String = mail
-        .sender
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(SENDER_MAX_CHARS)
-        .collect();
+    let sender = clean_sender(&mail.sender);
     if sender.is_empty() {
         return bad("sender must not be empty once control characters are removed");
     }
@@ -323,8 +475,11 @@ fn prior(tx: &Connection, mail: &NewMail, sender: &str) -> Result<Option<Sent>, 
     }
 }
 
-/// The rate caps over the last `RATE_WINDOW_MS` (per sender, then per recipient), then the
-/// pending cap. `retry_after_ms` is when the oldest row in the full window leaves it.
+/// The rate caps, then the pending cap, all per addressed session. The rate window is
+/// `(now - RATE_WINDOW_MS, now]`: a row exactly `RATE_WINDOW_MS` old is out of it. Rate caps
+/// count rows in every state; the pending cap counts `pending` rows only. The sender cap is
+/// checked first, and `retry_after_ms` comes from the cap that refused: when the oldest row it
+/// counted leaves the window (at least 1).
 fn check_caps(tx: &Connection, to: &str, sender: &str, now: i64) -> Result<(), MailError> {
     let q = "SELECT COUNT(*), MIN(created_ms), COUNT(CASE WHEN sender=?2 THEN 1 END), \
              MIN(CASE WHEN sender=?2 THEN created_ms END) FROM mail_messages \
@@ -474,6 +629,7 @@ NY state='poisoned', attempts=attempts+1
 NN state='poisoned'
 YY state='delivered', delivered_msg_id=7, delivered_session_id='s1', delivered_at_ms=9
 NN state='delivered', delivered_msg_id=7
+NN state='delivered', delivered_msg_id=7, delivered_session_id='s1', delivered_at_ms=9, attempts=attempts+1
 NN delivered_msg_id=7, delivered_session_id='s1', delivered_at_ms=9
 YY state='cancelled'
 YY state='cancelled', terminal_reason='operator'
@@ -723,6 +879,7 @@ NN state='bogus'";
     #[test]
     fn install_repairs_stale_trigger() {
         let db = mem();
+        let kept: Vec<_> = MailState::ALL.map(|st| row(&db, row_in(&db, st))).into();
         for (name, sql) in MAIL_TRIGGERS {
             let near = sql.replacen("mail:", "mial:", 1);
             batch(&db, &format!("DROP TRIGGER {name}; {near}"));
@@ -733,6 +890,9 @@ NN state='bogus'";
         batch(&db, &format!("DROP TRIGGER {name}"));
         assert_eq!(repair_notes(&db), [note("trigger", name)]);
         assert!(repair_notes(&db).is_empty(), "repair is idempotent");
+        // #89: a repair keeps every row as it was.
+        let now: Vec<_> = kept.iter().map(|r| row(&db, r.id)).collect();
+        assert_eq!(now, kept);
     }
 
     /// Mutation m-idx: compare indexes by name only → the same-named stale index is kept.
@@ -986,8 +1146,6 @@ NN state='bogus'";
         let mut m = mail("s1", None, "hi");
         m.sender = "\u{7}\u{1b}\n".into();
         bad.push(m.clone());
-        m.cwd = String::new();
-        bad.push(m);
         for m in &bad {
             let e = send(&mut db, &clock, m).unwrap_err();
             assert!(matches!(e, MailError::InvalidMessage(_)), "{e:?}");
@@ -1132,5 +1290,398 @@ NN state='bogus'";
                 .unwrap()
                 .created
         );
+    }
+
+    /// #92: the cwd rule is answered before the dedupe identity, so another cwd cannot learn
+    /// that a key exists.
+    #[test]
+    fn cwd_rule_before_dedupe() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1));
+        assert!(
+            send(&mut db, &clock, &mail("s1", Some("k"), "hi"))
+                .unwrap()
+                .created
+        );
+        let mut m = mail("s1", Some("k"), "hi");
+        m.cwd = "/other".into();
+        let r = send(&mut db, &clock, &m);
+        assert!(matches!(r, Err(MailError::UnknownRecipient)), "{r:?}");
+    }
+
+    /// #92: an empty cwd alone (a valid sender) is refused, naming the cwd rule.
+    #[test]
+    fn empty_cwd_isolated() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1));
+        let mut m = mail("s1", None, "hi");
+        m.cwd = String::new();
+        let r = send(&mut db, &clock, &m);
+        assert!(
+            matches!(r, Err(MailError::InvalidMessage(w)) if w.contains("cwd")),
+            "{r:?}"
+        );
+        assert_eq!(rows(&db), 0);
+    }
+
+    /// #92: two connections send one dedupe identity at once; one row, one `created`.
+    #[test]
+    fn concurrent_send_same_key_one_created() {
+        let path = temp_db("send-race");
+        let setup = Connection::open(&path).unwrap();
+        ensure_schema(&setup).unwrap();
+        let q = "INSERT INTO sessions (id, created_at, updated_at, model, cwd) \
+                 VALUES ('s1', 't', 't', 'm', '/w')";
+        setup.execute(q, []).unwrap();
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, gate) = (path.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    let mut db = Connection::open(path).unwrap();
+                    ensure_schema(&db).unwrap();
+                    gate.wait();
+                    let m = mail("s1", Some("k"), "hi");
+                    send(&mut db, &FakeClock::new(1), &m).map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        let got: Vec<Sent> = runs
+            .into_iter()
+            .map(|t| t.join().unwrap().unwrap())
+            .collect();
+        assert_eq!(got.iter().filter(|s| s.created).count(), 1, "{got:?}");
+        assert_eq!((got[0].id, rows(&setup)), (got[1].id, 1));
+    }
+
+    /// `sdb` with `s1` owned by token `tok`, and one pending mail to it.
+    fn owned() -> (Connection, i64) {
+        let db = sdb();
+        db.execute("UPDATE sessions SET owner_token='tok' WHERE id='s1'", [])
+            .unwrap();
+        let id = row_in(&db, Pending);
+        (db, id)
+    }
+
+    /// Mutation c1: without `state='pending'` in the cancel WHERE, a terminal row reaches the
+    /// trigger and fails untyped.
+    #[test]
+    fn cancel_pending_ok() {
+        let (mut db, id) = owned();
+        let before = row(&db, id);
+        cancel(&mut db, id).unwrap();
+        let after = row(&db, id);
+        let reason = Some("cancelled".to_string());
+        let want = MailRow {
+            state: Cancelled,
+            terminal_reason: reason,
+            ..before
+        };
+        assert_eq!(after, want);
+    }
+
+    #[test]
+    fn cancel_terminal_is_typed_error_no_change() {
+        let mut db = mem();
+        for from in [Delivered, Cancelled, Poisoned] {
+            let id = row_in(&db, from);
+            let before = row(&db, id);
+            let e = cancel(&mut db, id).unwrap_err();
+            assert!(
+                matches!(e, MailError::AlreadyTerminal { state } if state == from),
+                "{e:?}"
+            );
+            assert_eq!((row(&db, id), db.is_autocommit()), (before, true));
+        }
+    }
+
+    #[test]
+    fn cancel_unknown_id() {
+        let mut db = mem();
+        let e = cancel(&mut db, 42).unwrap_err();
+        assert!(matches!(e, MailError::NotFound), "{e:?}");
+    }
+
+    /// Mutation c2: without the owner EXISTS, a wrong token bumps.
+    #[test]
+    fn bump_wrong_token_no_change() {
+        let (mut db, id) = owned();
+        let before = row(&db, id);
+        for tok in ["nope", ""] {
+            let e = bump_attempt(&mut db, id, "s1", tok).unwrap_err();
+            assert!(matches!(e, MailError::NotOwner), "{e:?}");
+            assert!(!format!("{e} {e:?}").contains("nope"));
+        }
+        assert_eq!(row(&db, id), before);
+    }
+
+    #[test]
+    fn bump_other_session_no_change() {
+        let (mut db, id) = owned();
+        let before = row(&db, id);
+        for sid in ["s2", "nope"] {
+            let e = bump_attempt(&mut db, id, sid, "tok").unwrap_err();
+            assert!(matches!(e, MailError::NotOwner), "{e:?}");
+        }
+        assert_eq!(row(&db, id), before);
+        let e = bump_attempt(&mut db, 999, "s1", "tok").unwrap_err();
+        assert!(matches!(e, MailError::NotFound), "{e:?}");
+    }
+
+    /// Mutation c5: without `addressed_session_id=?2`, s2 with its own live token charges an
+    /// attempt to s1's mail (five would poison it).
+    #[test]
+    fn bump_by_other_session_with_valid_token_no_change() {
+        let (mut db, id) = owned();
+        db.execute("UPDATE sessions SET owner_token='tok2' WHERE id='s2'", [])
+            .unwrap();
+        let before = row(&db, id);
+        let e = bump_attempt(&mut db, id, "s2", "tok2").unwrap_err();
+        assert!(matches!(e, MailError::NotOwner), "{e:?}");
+        assert_eq!((row(&db, id), db.is_autocommit()), (before, true));
+    }
+
+    /// A wrong owner is `NotOwner` before the row's state is read (deviation 3); the right
+    /// owner on a delivered or cancelled row gets `AlreadyTerminal`. Nothing changes.
+    #[test]
+    fn bump_terminal_rows_refused() {
+        for from in [Delivered, Cancelled, Poisoned] {
+            let (mut db, _) = owned(); // one db per state: `row_in` keys by the last rowid
+            let id = row_in(&db, from);
+            let before = row(&db, id);
+            let e = bump_attempt(&mut db, id, "s1", "nope").unwrap_err();
+            assert!(matches!(e, MailError::NotOwner), "{e:?}");
+            let e = bump_attempt(&mut db, id, "s1", "tok").unwrap_err();
+            let typed = matches!(e, MailError::AlreadyTerminal { state } if state == from);
+            assert!(typed, "{e:?}");
+            assert_eq!(row(&db, id), before);
+        }
+    }
+
+    #[test]
+    fn cancel_keeps_attempts() {
+        let (mut db, id) = owned();
+        bump_attempt(&mut db, id, "s1", "tok").unwrap();
+        bump_attempt(&mut db, id, "s1", "tok").unwrap();
+        cancel(&mut db, id).unwrap();
+        let r = row(&db, id);
+        assert_eq!(
+            (r.state, r.attempts, r.terminal_reason.as_deref()),
+            (Cancelled, 2, Some("cancelled"))
+        );
+    }
+
+    /// Mutation c3: without the poison arm the fifth bump is refused by the trigger.
+    #[test]
+    fn fifth_bump_poisons_with_reason() {
+        let (mut db, id) = owned();
+        let before = row(&db, id);
+        for n in 1..=4 {
+            assert_eq!(bump_attempt(&mut db, id, "s1", "tok").unwrap(), Pending);
+            let r = row(&db, id);
+            assert_eq!((r.attempts, r.terminal_reason.as_deref()), (n, None));
+        }
+        assert_eq!(bump_attempt(&mut db, id, "s1", "tok").unwrap(), Poisoned);
+        let poison = Some("poison".to_string());
+        let want = MailRow {
+            state: Poisoned,
+            attempts: 5,
+            terminal_reason: poison,
+            ..before
+        };
+        assert_eq!(row(&db, id), want);
+    }
+
+    #[test]
+    fn bump_after_poison_refused() {
+        let (mut db, id) = owned();
+        (0..5).for_each(|_| _ = bump_attempt(&mut db, id, "s1", "tok").unwrap());
+        let before = row(&db, id);
+        let e = bump_attempt(&mut db, id, "s1", "tok").unwrap_err();
+        assert!(
+            matches!(e, MailError::AlreadyTerminal { state: Poisoned }),
+            "{e:?}"
+        );
+        let e = cancel(&mut db, id).unwrap_err();
+        assert!(
+            matches!(e, MailError::AlreadyTerminal { state: Poisoned }),
+            "{e:?}"
+        );
+        assert_eq!(row(&db, id), before);
+    }
+
+    #[test]
+    fn clean_sender_matches_label_rule() {
+        assert_eq!(clean_sender("a\u{7}b\nc\u{1b}"), "abc");
+        assert_eq!(clean_sender(&"é".repeat(90)), "é".repeat(SENDER_MAX_CHARS));
+        assert_eq!(clean_sender(" kid "), " kid ");
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_writer_new_file_0600() {
+        let path = temp_db("writer-new")
+            .parent()
+            .unwrap()
+            .join("sub/sessions.db");
+        let mut store = MailStore::open_writer(&path).unwrap();
+        assert_eq!((mode(&path), mode(path.parent().unwrap())), (0o600, 0o700));
+        assert!(mail_drift(store.conn()).unwrap().is_none());
+        let q = "SELECT COUNT(*) FROM sessions";
+        assert_eq!(
+            store
+                .conn()
+                .query_row(q, [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_writer_keeps_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_db("writer-old");
+        drop(SessionStore::open_or_create(&path, "m", "/w").unwrap());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut store = MailStore::open_writer(&path).unwrap();
+        assert_eq!(mode(&path), 0o640);
+        let q = "SELECT COUNT(*) FROM sessions";
+        assert_eq!(
+            store
+                .conn()
+                .query_row(q, [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    /// A bare file name keeps `.` private, never `""` (which fails as ENOENT).
+    #[test]
+    fn open_writer_relative_path() {
+        let dot = Path::new(".");
+        assert_eq!(writer_dir(Path::new("sessions.db")), dot);
+        assert_eq!(writer_dir(Path::new("a/sessions.db")), Path::new("a"));
+        assert_eq!(writer_dir(Path::new("/sessions.db")), Path::new("/"));
+    }
+
+    #[test]
+    fn open_writer_error_names_path() {
+        let blocker = temp_db("writer-err").with_file_name("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let path = blocker.join("sessions.db");
+        let e = MailStore::open_writer(&path).err().unwrap();
+        assert!(matches!(e, MailError::Open { .. }), "{e:?}");
+        assert!(e.to_string().contains(&path.display().to_string()), "{e}");
+    }
+
+    /// A stat error (EACCES on the parent) is returned, not read as a fresh file to chmod.
+    #[cfg(unix)]
+    #[test]
+    fn open_writer_stat_error_not_fresh() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores the 000 directory below
+        }
+        let path = temp_db("writer-stat");
+        drop(SessionStore::open_or_create(&path, "m", "/w").unwrap());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let dir = path.parent().unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let got = MailStore::open_writer(&path).err();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let e = got.unwrap();
+        let denied = matches!(&e, MailError::Open { source: StoreError::Io(io), .. }
+            if io.kind() == std::io::ErrorKind::PermissionDenied);
+        assert!(denied, "{e:?}");
+        assert_eq!(mode(&path), 0o640);
+    }
+
+    /// #89-2 + mutation c4: a `mail_messages` with other SQL (a CHECK dropped) is a named
+    /// conflict on every open, the fast path included; it is never rebuilt.
+    #[test]
+    fn table_definition_drift_is_named() {
+        let db = Connection::open_in_memory().unwrap();
+        let table = object_sql(&mem(), "mail_messages");
+        let weak = table.replace(" CHECK(attempts BETWEEN 0 AND 5)", "");
+        assert_ne!(weak, table);
+        batch(&db, &weak);
+        let guards: Vec<_> = MAIL_INDEXES
+            .iter()
+            .chain(&MAIL_TRIGGERS)
+            .map(|g| g.1)
+            .collect();
+        batch(&db, &guards.join(";\n"));
+        let want = "mailbox table mail_messages does not match its expected v1 definition";
+        let e = install_err(&db);
+        assert!(e.contains(want) && db.is_autocommit(), "{e}");
+        assert_eq!(object_sql(&db, "mail_messages"), weak);
+    }
+
+    /// #89: with the no-replace guard dropped, the REPLACE-by-key statement really replaces the
+    /// pending row (attempts reset), so the guarded case in `replace_onto_pending_refused` is
+    /// not vacuous.
+    #[test]
+    fn replace_by_key_targets_the_row() {
+        let db = mem();
+        let id = row_in(&db, Pending);
+        assert_eq!(test_bump(&db, id), 1);
+        let key = row(&db, id).dedupe_key;
+        batch(&db, "DROP TRIGGER mail_no_replace_terminal");
+        let sql = "INSERT OR REPLACE INTO mail_messages (addressed_session_id, sender, cwd, \
+                   dedupe_key, body, created_ms) VALUES ('s1', 'kid', '/w', ?1, 'b', 2)";
+        assert_eq!(db.execute(sql, [&key]).unwrap(), 1);
+        assert!(get(&db, id).unwrap().is_none() && rows(&db) == 1);
+    }
+
+    /// #89: `dedupe_key` NULL → value is an identity change, refused on every allowed move.
+    #[test]
+    fn dedupe_key_null_to_value_refused() {
+        let db = mem();
+        let id = test_insert(&db, None);
+        let before = row(&db, id);
+        for ok in ["attempts=attempts+1", "state='cancelled'", DELIVER] {
+            assert!(err(update(&db, id, &format!("{ok}, dedupe_key='k'"))).contains(MOVE));
+        }
+        assert_eq!(row(&db, id), before);
+    }
+
+    /// #89: partial delivered fields are refused from every terminal state, by the trigger and
+    /// by the CHECKs alone.
+    #[test]
+    fn partial_delivered_fields_refused_from_terminal() {
+        let db = mem();
+        let ids = [Delivered, Cancelled, Poisoned].map(|st| (st, row_in(&db, st)));
+        let unset = [
+            "delivered_msg_id=NULL",
+            "delivered_at_ms=NULL",
+            "delivered_session_id=NULL",
+        ];
+        let set = [
+            "delivered_msg_id=7",
+            "delivered_at_ms=9",
+            "state='delivered', delivered_at_ms=9",
+        ];
+        for guard in ["trigger", "CHECK"] {
+            if guard == "CHECK" {
+                batch(&db, "DROP TRIGGER mail_transition");
+            }
+            let cases = ids.map(|(st, id)| (id, if st == Delivered { unset } else { set }));
+            for (id, set) in cases.iter().flat_map(|(id, sets)| sets.map(|p| (*id, p))) {
+                let before = row(&db, id);
+                let e = err(update(&db, id, set));
+                let want = if guard == "trigger" {
+                    MOVE
+                } else {
+                    "CHECK constraint failed"
+                };
+                assert!(e.contains(want), "{guard} {id}: {set}: {e}");
+                assert_eq!(row(&db, id), before);
+            }
+        }
     }
 }
