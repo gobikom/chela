@@ -666,6 +666,29 @@ chela sessions show <id> [--all-cwd] [--full]
 ผ่านตัวกรองแสดงผล (อักขระควบคุม, bidi, รูปแบบรหัสลับ และความลับที่ลงทะเบียนไว้)
 ทำต่อด้วย `chela --continue <id> --result chela-continue-<id>.json` ที่พิมพ์ไว้ (ใช้ path ที่เขียนได้ก็ได้) (`chela --continue` เฉยๆ จะต่อเซสชันล่าสุดแบบ interactive)
 
+## Task ledger view
+
+```bash
+chela tasks list [--status S] [--batch B] [--queue Q] [--limit 1..1000] [--all-cwd] [--json]
+chela tasks show <id> [--all-cwd] [--json]
+```
+
+`chela tasks` reads the task ledger in `sessions.db` read-only (never creates, writes or locks
+it). `list` prints `id status attempt/max batch dedupe_key age`, newest first (default 50);
+`show` adds the spec, the result and the events. Only tasks submitted from this directory
+(canonical path) are visible unless `--all-cwd`. A lease token or an event payload is never
+printed, and every printed string goes through the display redactor. A store without a
+ledger prints `no task ledger in <path>`: exit 0 for `list` (`[]` with `--json`), 1 for `show`.
+Any other failure (unreadable cwd, half-present ledger, a read or write error) exits non-zero
+with the failing step and its redacted cause on stderr.
+
+ภาษาไทย — `chela tasks` อ่าน task ledger ใน `sessions.db` แบบอ่านอย่างเดียว (ไม่สร้าง ไม่เขียน
+ไม่ล็อก) `list` แสดงงานละบรรทัด ใหม่สุดก่อน (ค่าเริ่มต้น 50) `show` เพิ่ม spec ผลลัพธ์ และ event
+เห็นเฉพาะงานที่ส่งจากไดเรกทอรีนี้เว้นแต่ใส่ `--all-cwd` ไม่พิมพ์ lease token หรือ payload ของ event
+และทุกข้อความผ่านตัวกรองแสดงผล ถ้ายังไม่มี ledger จะพิมพ์ `no task ledger in <path>` แล้วจบด้วย
+รหัส 0 สำหรับ `list` และ 1 สำหรับ `show` ความล้มเหลวอื่น (อ่าน cwd ไม่ได้, ledger ไม่ครบ, อ่าน/เขียนผิดพลาด)
+จบด้วยรหัสไม่เป็นศูนย์ และพิมพ์ขั้นตอนที่ล้มเหลวพร้อมสาเหตุ (ผ่านตัวกรอง) ทาง stderr
+
 ## License
 
 MIT OR Apache-2.0. Private during incubation (decision 2026-07-24).

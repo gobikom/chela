@@ -62,6 +62,7 @@ mod logs;
 mod mcp_cli;
 mod outcome;
 mod sessions;
+mod tasks_cli;
 use outcome::{Reply, Terminal};
 #[cfg(unix)]
 mod plain_input;
@@ -95,6 +96,8 @@ USAGE:
     chela usage budget        # current host paid-API budget (read-only)
     chela sessions search <q> [--all-cwd] [--raw] [--limit N]
     chela sessions show <id> [--all-cwd] [--full]
+    chela tasks list [--status S] [--batch B] [--queue Q] [--limit N] [--all-cwd] [--json]
+    chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
     chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
     chela mcp list|add|remove|check|enable|disable|test\n    chela --help | --version
 
@@ -440,6 +443,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         Ok(Cli::SelfTest) => refuse_unsupported_mode("self-test"),
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::Sessions(options)) => exit(sessions::run(options)),
+        Ok(Cli::Tasks(options)) => exit(tasks_cli::run(options)),
         Ok(Cli::Store(cmd)) => exit(run_store(cmd)),
         #[cfg(unix)]
         Ok(Cli::Mcp(args)) => ProcessExitCode::from(mcp_cli::run(&args)),
@@ -545,8 +549,11 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                     Some(&message),
                     || (),
                 ))
-            } else if args.first().is_some_and(|arg| arg == "sessions") {
-                // chela#996: every sessions error, including one that also names a
+            } else if args
+                .first()
+                .is_some_and(|arg| arg == "sessions" || arg == "tasks")
+            {
+                // chela#996 (and chela#1388 tasks): every sessions error, including one that also names a
                 // one-shot flag, is rejected here. Building an emitter would create
                 // logs/ under CHELA_EVENT_LOG=1.
                 let mut note = Vec::new();
@@ -936,6 +943,8 @@ enum Cli {
     Logs(logs::LogsOptions),
     /// chela#996: read-only FTS search and replay. Never opens a write connection.
     Sessions(sessions::SessionsOptions),
+    /// chela#1388 P1-b: read-only task ledger view. Never opens a write connection.
+    Tasks(tasks_cli::TasksOptions),
     Store(StoreSubcommand),
     Mcp(Vec<String>),
     OneShot(OneShotOptions),
@@ -1089,6 +1098,9 @@ impl Cli {
         if args[0] == "sessions" {
             let options = sessions::SessionsOptions::parse(&args[1..])?;
             return Ok(Self::Sessions(options));
+        }
+        if args[0] == "tasks" {
+            return Ok(Self::Tasks(tasks_cli::TasksOptions::parse(&args[1..])?));
         }
         if args[0] == "store" {
             let cmd = Self::parse_store(&args[1..])?;
@@ -16799,6 +16811,19 @@ truncated-stream gap"
         assert!(Cli::parse(&args(&["sessions"])).is_err());
         assert!(super::USAGE.contains("chela sessions search"));
         assert!(super::USAGE.contains("chela sessions show"));
+    }
+
+    #[test]
+    fn tasks_subcommand_parses_and_usage_names_it() {
+        assert!(matches!(
+            Cli::parse(&args(&["tasks", "list"])),
+            Ok(Cli::Tasks(_))
+        ));
+        assert!(Cli::parse(&args(&["tasks", "show", "3", "--json"])).is_ok());
+        assert!(Cli::parse(&args(&["tasks"])).is_err());
+        assert!(Cli::parse(&args(&["tasks", "list", "--limit", "0"])).is_err());
+        assert!(super::USAGE.contains("chela tasks list"));
+        assert!(super::USAGE.contains("chela tasks show"));
     }
 
     /// B13: a sessions usage error and a rejected raw query create no event log.
