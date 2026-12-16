@@ -17,10 +17,12 @@
 //! guarantee across processes, and a backward step only lengthens a live lease. An unreadable
 //! clock is `LedgerError::Clock`, never a made-up time.
 //!
-//! **Invariant: I1-events (P1-a2b).** `ledger_events` is append-only (DB triggers refuse any
-//! `UPDATE` or `DELETE`). A typed row ([`Ledger::append_event`], `kind` set) records no status
-//! change (`from_status = to_status =` the task's status, by trigger) and never touches
-//! `ledger_tasks`; at most one exists per `(task_id, idempotency_key)` (partial unique index).
+//! **Invariant: I1-events (P1-a2b).** `ledger_events` is append-only: DB triggers refuse every
+//! `UPDATE` and `DELETE`, and an `INSERT` (also `OR REPLACE`) that meets an existing row by id or
+//! by `(task_id, idempotency_key)`. A typed row ([`Ledger::append_event`], `kind` set) has a
+//! known kind and a key, records no status change (`from_status = to_status =` the task's status,
+//! by trigger) and never touches `ledger_tasks`; at most one exists per `(task_id,
+//! idempotency_key)` (partial unique index), and a key is bound to one kind.
 //! Transition counts consider `kind IS NULL` rows only. An event insert that writes other than
 //! one row aborts its transaction.
 //!
@@ -53,6 +55,8 @@ pub enum LedgerError {
         from: TaskStatus,
         to: TaskStatus,
     },
+    /// Intake: `id` is the task holding the dedupe key. `append_event`: `id` is the event
+    /// holding the idempotency key under another kind.
     DedupeConflict {
         id: i64,
     },
@@ -86,7 +90,7 @@ impl Display for LedgerError {
             }
             Self::DedupeConflict { id } => write!(
                 f,
-                "ledger: dedupe key already used by task {id} with a different spec, batch or max_attempts"
+                "ledger: key already used by row {id} with a different spec, batch, max_attempts or kind"
             ),
             Self::Batch { index, .. } => write!(f, "ledger: batch item {index} failed"),
             Self::InvalidSpec(why) => write!(f, "ledger: invalid task: {why}"),
@@ -595,8 +599,7 @@ impl<'a> Ledger<'a> {
         let due = {
             let mut stmt = tx.prepare(
                 "SELECT id, status, attempt < max_attempts FROM ledger_tasks WHERE cwd=?1 \
-                 AND queue=?2 AND lease_expires_ms <= ?3 \
-                 AND status NOT IN ('queued','blocked','done','failed','cancelled') ORDER BY id",
+                 AND queue=?2 AND lease_expires_ms IS NOT NULL AND lease_expires_ms <= ?3 ORDER BY id",
             )?;
             let mut rows = stmt.query(params![cwd, queue, now])?;
             let mut due = Vec::new();
@@ -634,8 +637,8 @@ impl<'a> Ledger<'a> {
 
     /// Appends a typed event (I1-events): `from_status = to_status =` the task's status and
     /// `attempt` its attempt, also on a terminal task. A retry with the same `(task_id,
-    /// idempotency_key)` returns `Duplicate` with the first row's id and writes nothing, whatever
-    /// its payload. `payload_json` is valid JSON of at most 64 KiB, never put in an error.
+    /// idempotency_key)` and kind returns `Duplicate` with the first row's id and writes nothing,
+    /// whatever its payload; the same key under another kind is `DedupeConflict`. `payload_json` is valid JSON of at most 64 KiB, never put in an error.
     pub fn append_event(
         &mut self,
         task_id: i64,
@@ -661,15 +664,19 @@ impl<'a> Ledger<'a> {
         }
         let tx = crate::store::write_transaction(self.db)?;
         let now = self.clock.now_ms()?;
-        let prior = tx
+        let prior: Option<(i64, Option<String>)> = tx
             .query_row(
-                "SELECT id FROM ledger_events WHERE task_id=?1 AND idempotency_key=?2",
+                "SELECT id, kind FROM ledger_events WHERE task_id=?1 AND idempotency_key=?2",
                 params![task_id, idempotency_key],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(id) = prior {
-            return Ok(Appended::Duplicate { id });
+        match prior {
+            Some((id, k)) if k.as_deref() == Some(kind.as_str()) => {
+                return Ok(Appended::Duplicate { id })
+            }
+            Some((id, _)) => return Err(LedgerError::DedupeConflict { id }),
+            None => {}
         }
         let cur = snapshot(&tx, task_id)?.ok_or(LedgerError::NotFound)?;
         let n = tx.execute(
@@ -1194,7 +1201,7 @@ mod tests {
             assert!(cols.contains(&c.to_string()), "missing {c}");
         }
         assert_eq!(ledger_objects(&db, "table"), 2);
-        assert_eq!(ledger_objects(&db, "trigger"), 8);
+        assert_eq!(ledger_objects(&db, "trigger"), 9);
     }
 
     #[test]
@@ -1220,7 +1227,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(n, 2 + 3 + 8); // tables, indexes, triggers
+        assert_eq!(n, 2 + 3 + 9); // tables, indexes, triggers
     }
 
     /// B14: a DB from an older chela (no ledger tables) gains them without touching the rest.
@@ -1371,12 +1378,12 @@ mod tests {
     }
 
     #[test]
-    fn stale_trigger_body_replaced_all_five() {
+    fn stale_trigger_body_replaced_for_every_guard() {
         let db = open("trg-stale");
         let id = queued(&db, "k");
         make_terminal(&db, id, "done");
         let other = queued(&db, "o");
-        // Plant a weaker same-named trigger for each of the five (an older build's leftovers).
+        // Plant a weaker same-named trigger for each guard (an older build's leftovers).
         for (name, _) in LEDGER_TRIGGERS {
             db.execute_batch(&format!(
                 "DROP TRIGGER {name}; CREATE TRIGGER {name} BEFORE DELETE ON ledger_tasks \
@@ -1468,7 +1475,7 @@ mod tests {
             }
         }
         let db = Connection::open(&path).unwrap();
-        assert_eq!(ledger_objects(&db, "trigger"), 8);
+        assert_eq!(ledger_objects(&db, "trigger"), 9);
         for (name, sql) in LEDGER_TRIGGERS {
             assert_eq!(trigger_sql(&db, name), sql, "{name}");
         }
@@ -3004,7 +3011,8 @@ mod tests {
 
     // ---- P1-a2b: typed events and #84 hardening ----
 
-    const TYPED_MSG: &str = "ledger: typed events record no status change";
+    const TYPED_MSG: &str = "ledger: typed events need a known kind and a key and record no";
+    const REP_EV_MSG: &str = "ledger: events are append-only (replace)";
 
     fn ev(db: &mut Connection, id: i64, key: &str, payload: &str) -> Result<Appended, LedgerError> {
         let clock = FakeClock::new(2_000);
@@ -3078,7 +3086,7 @@ mod tests {
         let ins = |task: i64, from: &str, to: &str, kind: Option<&str>| {
             db.execute(
                 "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, \
-                 at_ms, kind) VALUES (?1,?2,?3,0,'a',1,?4)",
+                 at_ms, kind, idempotency_key) VALUES (?1,?2,?3,0,'a',1,?4,?4)",
                 params![task, from, to, kind],
             )
         };
@@ -3101,6 +3109,92 @@ mod tests {
         assert_eq!(ins(id, "queued", "running", None).unwrap(), 1);
     }
 
+    /// A1-1: a raw `<verb> INTO ledger_events` that meets an existing row by id or by key is
+    /// refused, and the log is unchanged. Row 1 is the intake transition, row 2 the typed one.
+    fn replace_refused(name: &str, verb: &str, id: Option<i64>, kind: Option<&str>, key: &str) {
+        let mut db = open(name);
+        let task = add(&mut db, "{}", 3);
+        ev(&mut db, task, "k", "{}").unwrap();
+        let before = events(&db, task).unwrap();
+        let sql = format!(
+            "{verb} INTO ledger_events (id, task_id, from_status, to_status, attempt, actor, \
+             at_ms, kind, idempotency_key) VALUES (?1,?2,'queued','queued',0,'x',9,?3,?4)"
+        );
+        let r = db.execute(&sql, params![id, task, kind, key]);
+        assert!(err_text(r).contains(REP_EV_MSG), "{verb}");
+        assert_eq!(events(&db, task).unwrap(), before);
+    }
+
+    #[test]
+    fn events_insert_or_replace_by_id_refused() {
+        let gate = Some("gate_decision");
+        replace_refused("ev-rep-id", "INSERT OR REPLACE", Some(1), gate, "other");
+    }
+
+    #[test]
+    fn events_insert_or_replace_by_key_refused() {
+        let k = Some("budget_observation");
+        replace_refused("ev-rep-key", "INSERT OR REPLACE", None, k, "k");
+    }
+
+    #[test]
+    fn events_replace_statement_refused() {
+        replace_refused("ev-rep-stmt", "REPLACE", Some(2), None, "other");
+    }
+
+    #[test]
+    fn typed_row_requires_key_and_known_kind() {
+        let db = open("ev-shape");
+        let id = queued(&db, "k");
+        for (kind, key) in [("gate_decision", None), ("other", Some("k"))] {
+            let r = db.execute(
+                "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, \
+                 at_ms, kind, idempotency_key) VALUES (?1,'queued','queued',0,'a',1,?2,?3)",
+                params![id, kind, key],
+            );
+            assert!(err_text(r).contains(TYPED_MSG), "{kind}");
+        }
+        assert_eq!(all_events(&db), 0);
+    }
+
+    #[test]
+    fn append_event_same_key_other_kind_conflicts() {
+        let mut db = open("ev-kind");
+        let id = add(&mut db, "{}", 3);
+        let first = ev(&mut db, id, "k", "{}").unwrap();
+        let k = EventKind::GateDecision;
+        let r = lg(&mut db, &FakeClock::new(1)).append_event(id, k, "{}", None, "k", "sup");
+        let want = Appended::Appended { id: 2 };
+        assert!(matches!(r, Err(LedgerError::DedupeConflict { id: 2 })) && first == want);
+        assert_eq!(all_events(&db), 2);
+    }
+
+    /// Two connections append one key at once: one `Appended`, one `Duplicate` of it.
+    #[test]
+    fn concurrent_same_key_append_one_appended() {
+        let path = temp_db("ev-race");
+        let mut db = Connection::open(&path).unwrap();
+        ensure_schema(&db).unwrap();
+        let id = add(&mut db, "{}", 3);
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, gate) = (path.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    let mut db = Connection::open(path).unwrap();
+                    ensure_schema(&db).unwrap();
+                    gate.wait();
+                    ev(&mut db, id, "k", "{}").unwrap()
+                })
+            })
+            .collect();
+        let mut got: Vec<_> = runs.into_iter().map(|r| r.join().unwrap()).collect();
+        got.sort_by_key(|a| matches!(a, Appended::Duplicate { .. }));
+        let want = [Appended::Appended { id: 2 }, Appended::Duplicate { id: 2 }];
+        assert_eq!(got, want);
+        assert_eq!(all_events(&db), 2);
+    }
+
     #[test]
     fn append_event_is_idempotent() {
         let mut db = open("ev-idem");
@@ -3111,12 +3205,6 @@ mod tests {
         let again = ev(&mut db, id, "k", "{}").unwrap();
         assert_eq!(again, Appended::Duplicate { id: first });
         assert_eq!(all_events(&db), 2);
-        let r = db.execute(
-            "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, at_ms, \
-             kind, idempotency_key) VALUES (?1,'queued','queued',0,'a',1,'gate_decision','k')",
-            [id],
-        );
-        assert!(err_text(r).contains("UNIQUE"));
     }
 
     #[test]
