@@ -1983,6 +1983,8 @@ CREATE TABLE IF NOT EXISTS proposals (
     )?;
     // chela#1388 P1: task ledger. Tables and triggers install together, in one transaction.
     install_ledger(db, &LEDGER_TRIGGERS)?;
+    // chela#1388 P2: the mailbox, with its indexes and guard triggers, in one transaction.
+    install_mailbox(db)?;
     // chela#412 Phase 2: continuation columns
     ensure_column(db, "sessions", "parent", "TEXT")?;
     ensure_column(db, "sessions", "chain_depth", "INTEGER DEFAULT 0")?;
@@ -2371,6 +2373,226 @@ fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Led
     let cols = missing_typed_columns(db).map_err(drift_err)?;
     let drift = !missing.is_empty() || !stale.is_empty() || !cols.is_empty();
     Ok(drift.then_some((stale, missing, cols)))
+}
+
+/// chela#1388 P2 (I5-store, `mailbox.rs`): the mailbox table, never committed without its guards.
+const MAIL_TABLE: &str = "CREATE TABLE IF NOT EXISTS mail_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    addressed_session_id TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    cross_cwd INTEGER NOT NULL DEFAULT 0 CHECK(cross_cwd IN (0,1)),
+    dedupe_key TEXT,
+    body TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending'
+        CHECK(state IN ('pending','delivered','cancelled','poisoned')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 5),
+    delivered_msg_id INTEGER,
+    delivered_session_id TEXT,
+    delivered_at_ms INTEGER,
+    terminal_reason TEXT,
+    CHECK((state='delivered') = (delivered_msg_id IS NOT NULL)),
+    CHECK((delivered_msg_id IS NULL) = (delivered_at_ms IS NULL)
+      AND (delivered_msg_id IS NULL) = (delivered_session_id IS NULL))
+)";
+
+/// The mailbox indexes, compared by full SQL text: a same-named stale one is rebuilt, never kept.
+pub(crate) const MAIL_INDEXES: [(&str, &str); 3] = [
+    (
+        "mail_dedupe",
+        "CREATE UNIQUE INDEX mail_dedupe ON mail_messages(addressed_session_id, sender, \
+         dedupe_key) WHERE dedupe_key IS NOT NULL",
+    ),
+    (
+        "mail_pending",
+        "CREATE INDEX mail_pending ON mail_messages(addressed_session_id, state, id)",
+    ),
+    (
+        "mail_rate",
+        "CREATE INDEX mail_rate ON mail_messages(addressed_session_id, sender, created_ms)",
+    ),
+];
+
+/// The mailbox guard triggers (I5-store), compared like the ledger's. Every transition term is
+/// `IS`-based or on a NOT NULL column, so a NULL cannot skip it. An UPDATE cannot change an
+/// identity column, so only `INSERT OR REPLACE` can replace a row and needs its own guard.
+pub(crate) const MAIL_TRIGGERS: [(&str, &str); 4] = [
+    (
+        "mail_transition",
+        "CREATE TRIGGER mail_transition BEFORE UPDATE ON mail_messages
+WHEN OLD.state <> 'pending'
+  OR NEW.id IS NOT OLD.id OR NEW.addressed_session_id IS NOT OLD.addressed_session_id
+  OR NEW.sender IS NOT OLD.sender OR NEW.cwd IS NOT OLD.cwd OR NEW.cross_cwd IS NOT OLD.cross_cwd
+  OR NEW.dedupe_key IS NOT OLD.dedupe_key OR NEW.body IS NOT OLD.body
+  OR NEW.created_ms IS NOT OLD.created_ms
+  OR NOT (CASE NEW.state
+    WHEN 'pending' THEN NEW.attempts IS OLD.attempts + 1 AND OLD.attempts < 4
+      AND NEW.terminal_reason IS NULL
+    WHEN 'poisoned' THEN NEW.attempts IS 5 AND OLD.attempts = 4
+    WHEN 'cancelled' THEN NEW.attempts IS OLD.attempts
+    WHEN 'delivered' THEN NEW.attempts IS OLD.attempts AND NEW.delivered_msg_id IS NOT NULL
+      AND NEW.delivered_session_id IS NOT NULL AND NEW.delivered_at_ms IS NOT NULL
+    ELSE 0 END)
+  OR (NEW.state IS NOT 'delivered' AND (NEW.delivered_msg_id IS NOT NULL
+      OR NEW.delivered_session_id IS NOT NULL OR NEW.delivered_at_ms IS NOT NULL))
+BEGIN SELECT RAISE(ABORT, 'mail: only a pending row changes, by an allowed transition'); END",
+    ),
+    (
+        "mail_born_pending",
+        "CREATE TRIGGER mail_born_pending BEFORE INSERT ON mail_messages
+WHEN NEW.state IS NOT 'pending' OR NEW.attempts IS NOT 0 OR NEW.delivered_msg_id IS NOT NULL
+  OR NEW.delivered_session_id IS NOT NULL OR NEW.delivered_at_ms IS NOT NULL
+  OR NEW.terminal_reason IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'mail: rows are born pending'); END",
+    ),
+    (
+        "mail_no_delete_terminal",
+        "CREATE TRIGGER mail_no_delete_terminal BEFORE DELETE ON mail_messages
+WHEN OLD.state <> 'pending'
+BEGIN SELECT RAISE(ABORT, 'mail: terminal rows are final (delete)'); END",
+    ),
+    (
+        "mail_no_replace_terminal",
+        "CREATE TRIGGER mail_no_replace_terminal BEFORE INSERT ON mail_messages
+WHEN EXISTS (SELECT 1 FROM mail_messages m WHERE m.state <> 'pending'
+  AND (m.id = NEW.id OR (NEW.dedupe_key IS NOT NULL AND m.dedupe_key = NEW.dedupe_key
+       AND m.addressed_session_id = NEW.addressed_session_id AND m.sender = NEW.sender)))
+BEGIN SELECT RAISE(ABORT, 'mail: terminal rows are final (replace)'); END",
+    ),
+];
+
+/// Invariant I5-install: whenever another connection can see `mail_messages` committed, every
+/// index in `MAIL_INDEXES` and every trigger in `MAIL_TRIGGERS` exists with its expected SQL. Shaped
+/// as `install_ledger`: a lock-free drift check, then one `BEGIN IMMEDIATE` transaction that
+/// re-checks and replaces only the drifted guards; notes are printed after COMMIT.
+pub(crate) fn install_mailbox(db: &Connection) -> Result<()> {
+    if mail_drift(db)?.is_none() {
+        return Ok(());
+    }
+    db.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| mail_err("begin", &e))?;
+    let r = install_mailbox_locked(db).and_then(|notes| {
+        db.execute_batch("COMMIT")
+            .map_err(|e| mail_err("commit", &e))?;
+        Ok(notes)
+    });
+    let notes = match r {
+        Ok(n) => n,
+        Err(e) => {
+            if let Err(re) = db.execute_batch("ROLLBACK") {
+                if !db.is_autocommit() {
+                    return Err(mail_err(&format!("rollback failed after {e}"), &re));
+                }
+            }
+            return Err(e);
+        }
+    };
+    for n in notes {
+        let _ = writeln!(stderr(), "chela: {n}");
+    }
+    Ok(())
+}
+
+pub(crate) fn install_mailbox_locked(db: &Connection) -> Result<Vec<String>> {
+    let Some((existed, stale)) = mail_drift(db)? else {
+        return Ok(Vec::new()); // another opener fixed it while this one waited for the lock
+    };
+    check_mail_objects(db, false)?;
+    db.execute_batch(MAIL_TABLE)
+        .map_err(|e| mail_err("create table", &e))?;
+    let mut notes = Vec::new();
+    for (name, kind, sql) in stale {
+        // Dropping the table drops its guards, so a fresh table (no notes) has none to repair.
+        if existed {
+            notes.push(format!(
+                "mailbox {kind} {name} was missing or stale, replaced"
+            ));
+        }
+        let ddl = format!("DROP {kind} IF EXISTS {name}; {sql}");
+        db.execute_batch(&ddl)
+            .map_err(|e| match e.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::ConstraintViolation) => mail_conflict(&format!(
+                    "mail_messages has rows that {kind} {name} rejects"
+                )),
+                _ => mail_err(&format!("{kind} {name}"), &e),
+            })?;
+    }
+    check_mail_objects(db, true)?;
+    Ok(notes)
+}
+
+/// Before the DDL a mailbox name held by another object type is a named conflict (absent is
+/// fine); after it, every table and index must exist. The conflicting object is left in place.
+fn check_mail_objects(db: &Connection, must_exist: bool) -> Result<()> {
+    let indexes = MAIL_INDEXES.iter().map(|(n, _)| (*n, "index"));
+    for (name, kind) in std::iter::once(("mail_messages", "table")).chain(indexes) {
+        let q = "SELECT type FROM sqlite_master WHERE name=?1 COLLATE NOCASE AND type<>'trigger'";
+        let found = db
+            .query_row(q, [name], |r| r.get::<_, String>(0))
+            .optional();
+        let found = found.map_err(|e| mail_err(&format!("{kind} {name} lookup"), &e))?;
+        let why = match found.as_deref() {
+            Some(t) if t != kind => {
+                format!("mailbox {kind} {name} is blocked by a {t} of that name")
+            }
+            None if must_exist => format!("mailbox {kind} {name} is missing"),
+            _ => continue,
+        };
+        return Err(mail_conflict(&why));
+    }
+    Ok(())
+}
+
+fn mail_err(what: &str, e: &rusqlite::Error) -> StoreError {
+    let code = match e {
+        rusqlite::Error::SqliteFailure(c, _) => *c,
+        _ => rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+    };
+    let why = format!("mailbox install {what}, mail rows may be unguarded: {e}");
+    StoreError::Sql(rusqlite::Error::SqliteFailure(code, Some(why)))
+}
+
+fn mail_conflict(why: &str) -> StoreError {
+    let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR);
+    let why = format!(
+        "mailbox schema conflict: {why}; rename or drop it to let chela install the mailbox"
+    );
+    StoreError::Sql(rusqlite::Error::SqliteFailure(code, Some(why)))
+}
+
+/// Whether `mail_messages` is a table, and the guards (name, kind, SQL) to (re)create.
+type MailDrift = (bool, Vec<(&'static str, &'static str, &'static str)>);
+
+/// `None` when `mail_messages` is a table and every index and trigger is present, matched by
+/// type, case-insensitive name and its full SQL text.
+pub(crate) fn mail_drift(db: &Connection) -> Result<Option<MailDrift>> {
+    let drift_err = |e: rusqlite::Error| mail_err("drift check", &e);
+    let mut stmt = db
+        .prepare("SELECT type, name, sql FROM sqlite_master WHERE name LIKE 'mail!_%' ESCAPE '!'")
+        .map_err(drift_err)?;
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map([], |r| {
+            let sql: Option<String> = r.get(2)?;
+            Ok((r.get(0)?, r.get(1)?, sql.unwrap_or_default()))
+        })
+        .map_err(drift_err)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(drift_err)?;
+    let table = rows
+        .iter()
+        .any(|(t, n, _)| t == "table" && n.eq_ignore_ascii_case("mail_messages"));
+    let stale: Vec<_> = MAIL_INDEXES
+        .iter()
+        .map(|&(n, sql)| (n, "index", sql))
+        .chain(MAIL_TRIGGERS.iter().map(|&(n, sql)| (n, "trigger", sql)))
+        .filter(|(name, kind, sql)| {
+            !rows.iter().any(|(t, n, s)| {
+                t == kind && n.eq_ignore_ascii_case(name) && s.trim_end() == sql.trim_end()
+            })
+        })
+        .collect();
+    Ok((!table || !stale.is_empty()).then_some((table, stale)))
 }
 
 /// A transaction that takes the write lock at `BEGIN IMMEDIATE`, under the busy timeout.
