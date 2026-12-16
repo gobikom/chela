@@ -21,7 +21,8 @@
 //! **Invariant: I5-ops** (P2-a1c). `cancel` moves only a pending row, to `cancelled` with
 //! `terminal_reason = 'cancelled'`, and writes nothing else; it stops future pulls only (F3-A),
 //! so it never retracts a message a model already saw. `bump_attempt` adds exactly 1 to a
-//! pending row's `attempts`, only for the session's owner token, and the fifth bump makes it
+//! pending row's `attempts`, only for the session's owner token, and only the addressed
+//! session's owner can charge an attempt (P2-a2 widens this to its migration chain); the fifth makes it
 //! `poisoned` with `terminal_reason = 'poison'`. A refused call changes nothing and is typed.
 //! Each runs in its own `BEGIN IMMEDIATE` transaction; neither deletes a row.
 
@@ -32,7 +33,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::ledger::{LedgerClock, LedgerError};
 use crate::store::StoreError;
-use crate::store::{cwd_equivalent, ensure_private_parent, ensure_schema, write_transaction};
+use crate::store::{cwd_equivalent, ensure_schema, write_transaction};
 
 /// Largest body `send` accepts, in bytes.
 pub const MAIL_BODY_MAX: usize = 16_384;
@@ -162,8 +163,14 @@ pub enum MailError {
     AlreadyTerminal {
         state: MailState,
     },
-    /// The session id and owner token do not name a live owner; nothing was changed.
+    /// The session id and owner token do not name the token holder of the row's addressed
+    /// session (a stale heartbeat still holds it until takeover); nothing was changed.
     NotOwner,
+    /// `MailStore::open_writer` failed on `path`.
+    Open {
+        path: std::path::PathBuf,
+        source: StoreError,
+    },
     Clock(&'static str),
     Store(StoreError),
 }
@@ -186,6 +193,9 @@ impl Display for MailError {
                 write!(f, "mail: message is already {}", state.as_str())
             }
             Self::NotOwner => write!(f, "mail: this session does not own the mailbox"),
+            Self::Open { path, source } => {
+                write!(f, "mail: cannot open {}: {source}", path.display())
+            }
             Self::Clock(why) => write!(f, "mail: clock unreadable: {why}"),
             Self::Store(e) => write!(f, "{e}"),
         }
@@ -195,7 +205,7 @@ impl Display for MailError {
 impl std::error::Error for MailError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Store(e) => Some(e),
+            Self::Store(e) | Self::Open { source: e, .. } => Some(e),
             _ => None,
         }
     }
@@ -249,26 +259,47 @@ pub fn get(db: &Connection, id: i64) -> Result<Option<MailRow>, MailError> {
 }
 
 /// The send and cancel connection (R1 §10): the session schema (WAL, `busy_timeout=5000`) on
-/// a DB opened like `SessionStore::open_or_create`. A new DB is created 0600 under a 0700
-/// parent; an existing DB's mode is left as it is, never widened. Reads use `open_read_only`.
+/// a DB opened like `SessionStore::open_or_create`: the parent (`.` for a bare file name) is
+/// created if needed and set to 0700 on every open, as there. A new DB is created 0600; an
+/// existing DB's mode is left as it is, never widened. Reads use `open_read_only`. Every
+/// failure is `MailError::Open` naming the path.
 pub struct MailStore {
     conn: Connection,
 }
 
 impl MailStore {
     pub fn open_writer(path: &Path) -> Result<Self, MailError> {
-        #[cfg(unix)]
-        let _umask_guard = crate::store::UmaskGuard::restrictive();
-        ensure_private_parent(path)?;
-        let fresh = !path.exists();
-        let conn = Connection::open(path)?;
-        #[cfg(unix)]
-        if fresh {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(path, mode).map_err(StoreError::from)?;
-        }
-        ensure_schema(&conn)?;
+        let open = || -> Result<Connection, StoreError> {
+            // Any stat error other than NotFound is returned, never read as a fresh file.
+            let fresh = match std::fs::symlink_metadata(path) {
+                Ok(_) => false,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(e) => return Err(e.into()),
+            };
+            let conn = {
+                #[cfg(unix)]
+                let _umask_guard = crate::store::UmaskGuard::restrictive();
+                let dir = writer_dir(path);
+                std::fs::create_dir_all(dir)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                }
+                Connection::open(path).map_err(StoreError::Sql)?
+            };
+            #[cfg(unix)]
+            if fresh {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            ensure_schema(&conn)?;
+            Ok(conn)
+        };
+        let conn = open().map_err(|source| MailError::Open {
+            path: path.to_path_buf(),
+            source,
+        })?;
         Ok(Self { conn })
     }
 
@@ -277,8 +308,17 @@ impl MailStore {
     }
 }
 
+/// The directory `open_writer` keeps private: `path`'s parent, or `.` for a bare file name.
+fn writer_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
 /// `chela msg cancel` (F3-A): pending → `cancelled`. It stops future pulls only; a running
-/// session that already pulled the row may have shown it to its model.
+/// session that already pulled the row may have shown it to its model. No owner check, by
+/// design: it is the operator's escape (R1 §13), open to any writer connection.
 pub fn cancel(db: &mut Connection, id: i64) -> Result<(), MailError> {
     let tx = write_transaction(db)?;
     let sql = "UPDATE mail_messages SET state='cancelled', terminal_reason='cancelled' \
@@ -291,7 +331,8 @@ pub fn cancel(db: &mut Connection, id: i64) -> Result<(), MailError> {
 }
 
 /// One owning-turn attempt (R2 F3): `attempts + 1` on a pending row, only when
-/// `owner_session_id` holds `owner_token`; the fifth makes it `poisoned` in the same UPDATE.
+/// `owner_session_id` is the row's addressed session and holds `owner_token`; the fifth makes
+/// it `poisoned` in the same UPDATE.
 /// Returns the row's new state. The token is never put in an error.
 pub fn bump_attempt(
     db: &mut Connection,
@@ -303,7 +344,7 @@ pub fn bump_attempt(
     let sql = "UPDATE mail_messages SET attempts=attempts+1, \
                state=CASE WHEN attempts=4 THEN 'poisoned' ELSE 'pending' END, \
                terminal_reason=CASE WHEN attempts=4 THEN 'poison' END \
-               WHERE id=?1 AND state='pending' \
+               WHERE id=?1 AND state='pending' AND addressed_session_id=?2 \
                AND EXISTS (SELECT 1 FROM sessions WHERE id=?2 AND owner_token=?3)";
     if tx.execute(sql, params![id, owner_session_id, owner_token])? == 0 {
         return Err(unchanged(&tx, id, Some((owner_session_id, owner_token)))?);
@@ -319,13 +360,15 @@ fn unchanged(
     id: i64,
     owner: Option<(&str, &str)>,
 ) -> Result<MailError, MailError> {
+    let row = get(tx, id)?;
     if let Some((sid, token)) = owner {
         let q = "SELECT EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND owner_token=?2)";
-        if !tx.query_row(q, [sid, token], |r| r.get::<_, bool>(0))? {
+        let holds = tx.query_row(q, [sid, token], |r| r.get::<_, bool>(0))?;
+        if !holds || row.as_ref().is_some_and(|r| r.addressed_session_id != sid) {
             return Ok(MailError::NotOwner);
         }
     }
-    Ok(match get(tx, id)? {
+    Ok(match row {
         None => MailError::NotFound,
         Some(r) => MailError::AlreadyTerminal { state: r.state },
     })
@@ -1383,6 +1426,49 @@ NN state='bogus'";
         assert!(matches!(e, MailError::NotFound), "{e:?}");
     }
 
+    /// Mutation c5: without `addressed_session_id=?2`, s2 with its own live token charges an
+    /// attempt to s1's mail (five would poison it).
+    #[test]
+    fn bump_by_other_session_with_valid_token_no_change() {
+        let (mut db, id) = owned();
+        db.execute("UPDATE sessions SET owner_token='tok2' WHERE id='s2'", [])
+            .unwrap();
+        let before = row(&db, id);
+        let e = bump_attempt(&mut db, id, "s2", "tok2").unwrap_err();
+        assert!(matches!(e, MailError::NotOwner), "{e:?}");
+        assert_eq!((row(&db, id), db.is_autocommit()), (before, true));
+    }
+
+    /// A wrong owner is `NotOwner` before the row's state is read (deviation 3); the right
+    /// owner on a delivered or cancelled row gets `AlreadyTerminal`. Nothing changes.
+    #[test]
+    fn bump_terminal_rows_refused() {
+        for from in [Delivered, Cancelled, Poisoned] {
+            let (mut db, _) = owned(); // one db per state: `row_in` keys by the last rowid
+            let id = row_in(&db, from);
+            let before = row(&db, id);
+            let e = bump_attempt(&mut db, id, "s1", "nope").unwrap_err();
+            assert!(matches!(e, MailError::NotOwner), "{e:?}");
+            let e = bump_attempt(&mut db, id, "s1", "tok").unwrap_err();
+            let typed = matches!(e, MailError::AlreadyTerminal { state } if state == from);
+            assert!(typed, "{e:?}");
+            assert_eq!(row(&db, id), before);
+        }
+    }
+
+    #[test]
+    fn cancel_keeps_attempts() {
+        let (mut db, id) = owned();
+        bump_attempt(&mut db, id, "s1", "tok").unwrap();
+        bump_attempt(&mut db, id, "s1", "tok").unwrap();
+        cancel(&mut db, id).unwrap();
+        let r = row(&db, id);
+        assert_eq!(
+            (r.state, r.attempts, r.terminal_reason.as_deref()),
+            (Cancelled, 2, Some("cancelled"))
+        );
+    }
+
     /// Mutation c3: without the poison arm the fifth bump is refused by the trigger.
     #[test]
     fn fifth_bump_poisons_with_reason() {
@@ -1474,6 +1560,47 @@ NN state='bogus'";
         );
     }
 
+    /// A bare file name keeps `.` private, never `""` (which fails as ENOENT).
+    #[test]
+    fn open_writer_relative_path() {
+        let dot = Path::new(".");
+        assert_eq!(writer_dir(Path::new("sessions.db")), dot);
+        assert_eq!(writer_dir(Path::new("a/sessions.db")), Path::new("a"));
+        assert_eq!(writer_dir(Path::new("/sessions.db")), Path::new("/"));
+    }
+
+    #[test]
+    fn open_writer_error_names_path() {
+        let blocker = temp_db("writer-err").with_file_name("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let path = blocker.join("sessions.db");
+        let e = MailStore::open_writer(&path).err().unwrap();
+        assert!(matches!(e, MailError::Open { .. }), "{e:?}");
+        assert!(e.to_string().contains(&path.display().to_string()), "{e}");
+    }
+
+    /// A stat error (EACCES on the parent) is returned, not read as a fresh file to chmod.
+    #[cfg(unix)]
+    #[test]
+    fn open_writer_stat_error_not_fresh() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores the 000 directory below
+        }
+        let path = temp_db("writer-stat");
+        drop(SessionStore::open_or_create(&path, "m", "/w").unwrap());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let dir = path.parent().unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let got = MailStore::open_writer(&path).err();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let e = got.unwrap();
+        let denied = matches!(&e, MailError::Open { source: StoreError::Io(io), .. }
+            if io.kind() == std::io::ErrorKind::PermissionDenied);
+        assert!(denied, "{e:?}");
+        assert_eq!(mode(&path), 0o640);
+    }
+
     /// #89-2 + mutation c4: a `mail_messages` with other SQL (a CHECK dropped) is a named
     /// conflict on every open, the fast path included; it is never rebuilt.
     #[test]
@@ -1489,7 +1616,7 @@ NN state='bogus'";
             .map(|g| g.1)
             .collect();
         batch(&db, &guards.join(";\n"));
-        let want = "mailbox table mail_messages does not match its expected definition";
+        let want = "mailbox table mail_messages does not match its expected v1 definition";
         let e = install_err(&db);
         assert!(e.contains(want) && db.is_autocommit(), "{e}");
         assert_eq!(object_sql(&db, "mail_messages"), weak);

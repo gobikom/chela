@@ -1835,7 +1835,7 @@ impl Drop for UmaskGuard {
     }
 }
 
-pub(crate) fn ensure_private_parent(path: &Path) -> Result<()> {
+fn ensure_private_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
@@ -2375,6 +2375,10 @@ fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Led
     Ok(drift.then_some((stale, missing, cols)))
 }
 
+/// The `MAIL_TABLE` text version `mail_drift` names. A later column change bumps this and the
+/// text together, with a migration: an existing table is never rebuilt in place.
+const MAIL_TABLE_VERSION: u32 = 1;
+
 /// chela#1388 P2 (I5-store, `mailbox.rs`): the mailbox table, never committed without its guards.
 const MAIL_TABLE: &str = "CREATE TABLE IF NOT EXISTS mail_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2582,6 +2586,8 @@ pub(crate) fn mail_drift(db: &Connection) -> Result<Option<MailDrift>> {
         .map_err(drift_err)?;
     let rows: Vec<(String, String, String)> = stmt
         .query_map([], |r| {
+            // A NULL sql (auto-index) reads as "": never equal to a wanted text, so a NULL
+            // table is a conflict and a NULL index or trigger is stale.
             let sql: Option<String> = r.get(2)?;
             Ok((r.get(0)?, r.get(1)?, sql.unwrap_or_default()))
         })
@@ -2595,9 +2601,10 @@ pub(crate) fn mail_drift(db: &Connection) -> Result<Option<MailDrift>> {
     // in place, so drift is a named conflict, like a wrong-type ledger table.
     let want = MAIL_TABLE.replacen("CREATE TABLE IF NOT EXISTS", "CREATE TABLE", 1);
     if table.is_some_and(|(_, _, sql)| sql.trim_end() != want.trim_end()) {
-        return Err(mail_conflict(
-            "mailbox table mail_messages does not match its expected definition",
-        ));
+        return Err(mail_conflict(&format!(
+            "mailbox table mail_messages does not match its expected v{MAIL_TABLE_VERSION} \
+             definition"
+        )));
     }
     let stale: Vec<_> = MAIL_INDEXES
         .iter()
