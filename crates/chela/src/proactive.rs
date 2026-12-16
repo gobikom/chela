@@ -80,7 +80,7 @@ impl MailPoll {
         }
     }
 
-    /// One trigger poll; an unreadable database counts as nothing eligible.
+    /// One trigger poll; a probe error is the trigger's fault (logged per transition).
     fn poll(&mut self, now: Instant, hub: &WakeHub) {
         let status = self
             .status
@@ -88,8 +88,8 @@ impl MailPoll {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let probe = &self.probe;
-        let eligible = |ex: &_| probe.eligible(ex).unwrap_or(false);
-        self.trigger.poll(now, &status, hub, eligible);
+        self.trigger
+            .poll(now, &status, hub, |ex| probe.eligible(ex));
     }
 }
 
@@ -584,7 +584,7 @@ pub(crate) fn spawn_wake_thread(
     token: CancellationToken,
     mail: Option<MailPoll>,
 ) -> Result<(), String> {
-    let proactive = Proactive {
+    let mut proactive = Proactive {
         hub: Arc::clone(&proactive.hub),
         background: proactive.background.clone(),
         home: proactive.home.clone(),
@@ -603,17 +603,20 @@ pub(crate) fn spawn_wake_thread(
                 cancelled: false,
             };
             loop {
-                if wake_tick(
-                    &proactive,
-                    &turn_running,
-                    &sender,
-                    &token,
-                    &mut seen,
-                    Instant::now(),
-                )
-                .is_err()
-                {
-                    return;
+                // A1: a panic is logged and the loop goes on without mail (the newest
+                // code here); STOP enforcement runs first on every tick, so it continues.
+                let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let now = Instant::now();
+                    wake_tick(&proactive, &turn_running, &sender, &token, &mut seen, now)
+                }));
+                match tick {
+                    Ok(Ok(())) => {}
+                    Ok(Err(())) => return,
+                    Err(_) => {
+                        if proactive.mail.take().is_some() {
+                            elog!("chela: [proactive] wake thread panicked; mail wake off");
+                        }
+                    }
                 }
                 std::thread::sleep(POLL);
             }

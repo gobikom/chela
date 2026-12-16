@@ -7,6 +7,7 @@
 //! Every time-dependent method takes `now`, so tests need no sleep.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -346,14 +347,20 @@ pub const MAIL_BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// idle session with eligible pending mail is offered [`WakeSource::Mail`] within one backoff
 /// period, and again while the backlog stays eligible (a level, never a watermark). After a
 /// turn that acks nothing the interval doubles from 5 s to 300 s; any ack resets it. A
-/// disabled or faulted session gets no offer, and no state offers more often than every 5 s.
+/// disabled session gets no offer. A fault (the kernel's [`MailStatus::fault`], or a probe
+/// that fails here) pins the interval at 300 s but still offers when mail is eligible, so the
+/// wake turn can clear it (A1); its clearing resets the backoff. No state offers more often
+/// than every 5 s. A failing probe is logged once per transition and probed every 300 s.
 #[derive(Debug)]
 pub struct MailTrigger {
     backoff: Duration,
     next_offer: Option<Instant>,
     next_check: Option<Instant>,
     seen_turns: Option<u64>,
+    seen_acks: Option<u64>,
     offered: bool,
+    probe_failing: bool,
+    was_faulted: bool,
 }
 
 impl Default for MailTrigger {
@@ -363,7 +370,10 @@ impl Default for MailTrigger {
             next_offer: None,
             next_check: None,
             seen_turns: None,
+            seen_acks: None,
             offered: false,
+            probe_failing: false,
+            was_faulted: false,
         }
     }
 }
@@ -371,34 +381,54 @@ impl Default for MailTrigger {
 impl MailTrigger {
     /// One poll. `eligible` is asked only when the session is idle and an offer is due; it
     /// gets the published exclusion. True when `Mail` was offered to `hub`.
-    pub fn poll(
+    pub fn poll<E: std::fmt::Display>(
         &mut self,
         now: Instant,
         status: &MailStatus,
         hub: &WakeHub,
-        eligible: impl FnOnce(&HashSet<i64>) -> bool,
+        eligible: impl FnOnce(&HashSet<i64>) -> Result<bool, E>,
     ) -> bool {
         let ended = self.seen_turns.replace(status.turns_ended);
-        if ended.is_some_and(|t| t != status.turns_ended) {
-            if status.acks_this_turn > 0 {
-                self.backoff = MAIL_CHECK;
-                self.next_offer = Some(now + MAIL_CHECK);
-            } else if std::mem::take(&mut self.offered) {
-                self.next_offer = Some(now + self.backoff);
-                self.backoff = (self.backoff * 2).min(MAIL_BACKOFF_MAX);
-            }
+        let acked = self.seen_acks.replace(status.acks_total);
+        if acked.is_some_and(|a| a != status.acks_total) {
+            self.backoff = MAIL_CHECK;
+            self.next_offer = Some(now + MAIL_CHECK);
+            self.offered = false;
+        } else if ended.is_some_and(|t| t != status.turns_ended)
+            && std::mem::take(&mut self.offered)
+        {
+            self.next_offer = Some(now + self.backoff);
+            self.backoff = (self.backoff * 2).min(MAIL_BACKOFF_MAX);
         }
-        if status.fault.is_some() {
+        let faulted = status.fault.any() || self.probe_failing;
+        if faulted {
             self.backoff = MAIL_BACKOFF_MAX;
-            self.next_offer = Some(now + MAIL_BACKOFF_MAX);
+        } else if std::mem::take(&mut self.was_faulted) {
+            self.backoff = MAIL_CHECK;
+            self.next_offer = self.next_offer.map(|at| at.min(now + MAIL_CHECK));
         }
+        self.was_faulted = faulted;
         let due = |at: Option<Instant>| at.is_none_or(|at| now >= at);
         if status.disabled || !status.idle || !due(self.next_offer) || !due(self.next_check) {
             return false;
         }
         self.next_check = Some(now + MAIL_CHECK);
-        if !eligible(&status.excluded.iter().copied().collect()) {
-            return false;
+        match eligible(&status.excluded.iter().copied().collect()) {
+            Err(error) => {
+                if !std::mem::replace(&mut self.probe_failing, true) {
+                    let _ = writeln!(std::io::stderr(), "[chela] mail probe failing: {error}");
+                }
+                self.next_check = Some(now + MAIL_BACKOFF_MAX);
+                return false;
+            }
+            Ok(eligible) => {
+                if std::mem::take(&mut self.probe_failing) {
+                    let _ = writeln!(std::io::stderr(), "[chela] mail probe recovered");
+                }
+                if !eligible {
+                    return false;
+                }
+            }
         }
         hub.offer(WakeSource::Mail);
         self.offered = true;
@@ -677,17 +707,19 @@ mod tests {
         let mut at = Vec::new();
         for tick in 0..secs * 4 {
             let now = t0 + Duration::from_millis(250 * tick);
-            if trig.poll(now, status, &hub, |_| true) {
+            if trig.poll(now, status, &hub, yes) {
                 at.push((250 * tick) as f64 / 1000.0);
                 status.turns_ended += 1;
                 status.acks_this_turn = acks(at.len());
-                assert!(
-                    !trig.poll(now, status, &hub, |_| true),
-                    "the turn end is seen"
-                );
+                status.acks_total += u64::from(status.acks_this_turn);
+                assert!(!trig.poll(now, status, &hub, yes), "the turn end is seen");
             }
         }
         at
+    }
+
+    fn yes(_: &HashSet<i64>) -> Result<bool, std::convert::Infallible> {
+        Ok(true)
     }
 
     fn idle() -> MailStatus {
@@ -724,38 +756,116 @@ mod tests {
             let now = t0 + Duration::from_millis(250 * tick);
             trig.poll(now, &st, &hub, |_| {
                 probes += 1;
-                false
+                Ok::<_, std::convert::Infallible>(false)
             });
         }
         assert_eq!(probes, 1_800 / 5);
     }
 
-    /// A disabled session, a running turn or a fault gets no offer (the probe is not even
-    /// asked); after a fault clears, the next offer waits the full 300 s.
+    /// A1: the reset follows `acks_total`, so an archive turn that zeroes `acks_this_turn`
+    /// before the poll cannot hide an ack (two turn ends, the second with no acks).
+    #[test]
+    fn ack_hidden_by_archive_turn_still_resets() {
+        let (hub, t0) = armed();
+        let (mut trig, mut st, mut at) = (MailTrigger::default(), idle(), Vec::new());
+        for s in 0..200 {
+            if trig.poll(t0 + Duration::from_secs(s), &st, &hub, yes) {
+                at.push(s);
+                st.turns_ended += 2;
+                st.acks_total += u64::from(at.len() == 4);
+            }
+        }
+        assert_eq!(at[..5], [0, 6, 17, 38, 44]);
+    }
+
+    /// A disabled session or a running turn gets no offer (the probe is not even asked).
     #[test]
     fn disabled_stops_offers() {
         let (hub, t0) = armed();
         let mut trig = MailTrigger::default();
-        let held = [
-            MailStatus {
-                disabled: true,
-                ..idle()
-            },
-            MailStatus::default(),
-            MailStatus {
-                fault: Some(crate::conversation::MailFault::PullFailing),
-                ..idle()
-            },
-        ];
-        for (k, st) in held.iter().enumerate() {
+        let disabled = MailStatus {
+            disabled: true,
+            ..idle()
+        };
+        for (k, st) in [disabled, MailStatus::default()].iter().enumerate() {
             for s in 0..600 {
                 let now = t0 + Duration::from_secs(600 * k as u64 + s);
-                assert!(!trig.poll(now, st, &hub, |_| unreachable!()));
+                let never =
+                    |_: &HashSet<i64>| -> Result<bool, std::convert::Infallible> { unreachable!() };
+                assert!(!trig.poll(now, st, &hub, never));
             }
         }
-        let after = t0 + Duration::from_secs(1_799);
-        assert!(!trig.poll(after + Duration::from_secs(299), &idle(), &hub, |_| true));
-        assert!(trig.poll(after + Duration::from_secs(300), &idle(), &hub, |_| true));
+        assert!(trig.poll(t0 + Duration::from_secs(1_200), &idle(), &hub, yes));
+    }
+
+    /// Offer times (whole seconds) over `secs` while `status_at(s)` holds; every offer's turn
+    /// ends at once acking nothing; `probe(s)` answers the probe.
+    fn offers(
+        secs: u64,
+        status_at: impl Fn(u64) -> MailStatus,
+        probe: impl Fn(u64) -> Result<bool, String>,
+    ) -> (MailTrigger, Vec<u64>) {
+        let (hub, t0) = armed();
+        let (mut trig, mut at, mut ended) = (MailTrigger::default(), Vec::new(), 0);
+        for s in 0..secs {
+            let now = t0 + Duration::from_secs(s);
+            let st = |ended| MailStatus {
+                turns_ended: ended,
+                ..status_at(s)
+            };
+            if trig.poll(now, &st(ended), &hub, |_| probe(s)) {
+                at.push(s);
+                ended += 1;
+                assert!(!trig.poll(now, &st(ended), &hub, |_| probe(s)));
+            }
+        }
+        (trig, at)
+    }
+
+    /// A1 (I5-wake): a fault pins the interval at 300 s but still offers eligible mail, so the
+    /// wake turn can clear it; its clearing resets the backoff to 5 s. Mutation r1 reds this.
+    #[test]
+    fn fault_offers_every_300_and_recovery_resets() {
+        let faulted = |s| MailStatus {
+            fault: crate::conversation::MailFaults {
+                pull: s < 700,
+                clock: s < 400,
+            },
+            ..idle()
+        };
+        let (_, at) = offers(721, faulted, |_| Ok(true));
+        assert_eq!(at, [0, 300, 600, 705, 710, 720]);
+    }
+
+    /// A1: a probe error is a poller fault: logged once per transition (the error text is
+    /// formatted once), probed every 300 s, and when it reads again it offers and the backoff
+    /// resets. Mutation r2 (an error as "not eligible", no fault) reds this.
+    #[test]
+    fn probe_error_sets_fault_and_logs_once() {
+        let logged = std::cell::Cell::new(0);
+        struct Boom<'a>(&'a std::cell::Cell<u32>);
+        impl std::fmt::Display for Boom<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.set(self.0.get() + 1);
+                f.write_str("boom")
+            }
+        }
+        let (hub, t0) = armed();
+        let (mut trig, mut probes) = (MailTrigger::default(), 0);
+        for s in 0..900 {
+            let now = t0 + Duration::from_secs(s);
+            assert!(!trig.poll(now, &idle(), &hub, |_| {
+                probes += 1;
+                Err::<bool, _>(Boom(&logged))
+            }));
+        }
+        assert_eq!((probes, logged.get(), trig.probe_failing), (3, 1, true));
+        let (_, at) = offers(
+            1_000,
+            |_| idle(),
+            |s| if s < 900 { Err("x".into()) } else { Ok(true) },
+        );
+        assert_eq!(at[..3], [900, 905, 910]);
     }
 
     /// `Mail` coalesces like `BackgroundDone` and has its own render and tag.

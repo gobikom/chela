@@ -14,7 +14,6 @@
 
 use std::collections::HashSet;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chela_context::ledger::{LedgerClock, SystemClock};
@@ -25,23 +24,32 @@ use chela_context::{ConversationMessage, Session, SessionStore, StoreError};
 /// delivered; the ids this process holds unacked (not eligible); `disabled` after ownership
 /// was lost, when the process never drains again; `turns_ended` counts turn ends (a manual
 /// compaction is one too), so a poller that missed the idle edge still sees a turn end.
-/// `fault` (#97) names a persistent failure the poller must not wake into.
+/// `acks_total` counts every ack ever made (the poller's reset signal; an archive turn cannot
+/// hide one). `fault` (#97) is the set of failures the poller wakes into at most every 300 s.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MailStatus {
     pub idle: bool,
     pub acks_this_turn: u32,
+    pub acks_total: u64,
     pub excluded: Vec<i64>,
     pub disabled: bool,
     pub turns_ended: u64,
-    pub fault: Option<MailFault>,
+    pub fault: MailFaults,
 }
 
-/// #97: the last pull failed, or the last acking save could not read the ledger clock.
-/// Cleared by the next pull, or acking save, that works.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MailFault {
-    PullFailing,
-    ClockFailing,
+/// #97: `pull` while the last pull failed (cleared by the next that works); `clock` while the
+/// ledger clock is unreadable (cleared by the next clock read that works). Independent flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MailFaults {
+    pub pull: bool,
+    pub clock: bool,
+}
+
+impl MailFaults {
+    #[must_use]
+    pub fn any(self) -> bool {
+        self.pull || self.clock
+    }
 }
 
 /// One injected row: its carrying message, the mail turn it was injected in, and the sha256 of
@@ -53,9 +61,6 @@ struct MailEntry {
     group_hash: [u8; 32],
 }
 
-/// A pull's DB error is logged once per process; the turn goes on without mail.
-static DRAIN_FAILED: AtomicBool = AtomicBool::new(false);
-
 /// A turn-path line on stderr; a closed stderr is ignored, never a panic (#97).
 fn warn(line: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr(), "{line}");
@@ -65,13 +70,14 @@ pub(crate) struct Inbound {
     unacked: Vec<MailEntry>,
     reoffer: Vec<i64>,
     disabled: bool,
-    fault: Option<MailFault>,
+    fault: MailFaults,
     in_turn: bool,
     /// A counter of `run_turn` calls (and manual compactions); never rolled back.
     turn: u64,
     /// Rows charged an attempt in this turn: each at most once.
     bumped: HashSet<i64>,
     acks: u32,
+    acks_total: u64,
     turns_ended: u64,
     status: Arc<Mutex<MailStatus>>,
     pub(crate) clock: Box<dyn LedgerClock + Send>,
@@ -87,11 +93,12 @@ impl Default for Inbound {
             unacked: Vec::new(),
             reoffer: Vec::new(),
             disabled: false,
-            fault: None,
+            fault: MailFaults::default(),
             in_turn: false,
             turn: 0,
             bumped: HashSet::new(),
             acks: 0,
+            acks_total: 0,
             turns_ended: 0,
             status: Arc::new(Mutex::new(idle)),
             clock: Box::new(SystemClock),
@@ -126,6 +133,7 @@ impl Inbound {
         *self.status.lock().unwrap_or_else(PoisonError::into_inner) = MailStatus {
             idle,
             acks_this_turn: self.acks,
+            acks_total: self.acks_total,
             excluded,
             disabled: self.disabled,
             turns_ended: self.turns_ended,
@@ -169,14 +177,15 @@ impl Inbound {
         let rows = match store.mail_pull(&self.excluded()) {
             Ok(rows) => rows,
             Err(error) => {
-                self.fault = Some(MailFault::PullFailing);
-                if !DRAIN_FAILED.swap(true, Ordering::Relaxed) {
-                    warn(format_args!("[chela] mail drain failed: {error}"));
+                if !std::mem::replace(&mut self.fault.pull, true) {
+                    warn(format_args!("[chela] mail drain failing: {error}"));
                 }
                 return;
             }
         };
-        self.fault = self.fault.filter(|f| *f != MailFault::PullFailing);
+        if std::mem::take(&mut self.fault.pull) {
+            warn(format_args!("[chela] mail drain recovered"));
+        }
         if rows.is_empty() {
             return;
         }
@@ -281,12 +290,12 @@ impl Inbound {
             warn(format_args!(
                 "[chela] WARNING: ledger clock unreadable ({why}); saving without mail acks"
             ));
-            self.fault = Some(MailFault::ClockFailing);
+            self.fault.clock = true;
             // #97: a clock fault is not the row's fault, so it charges no attempt.
             self.bumped.extend(acks.iter().map(|a| a.mail_id));
             saved = save(store, session, &[], &*self.clock);
-        } else if saved.is_ok() && !acks.is_empty() {
-            self.fault = self.fault.filter(|f| *f != MailFault::ClockFailing);
+        } else if self.fault.clock && self.clock.now_ms().is_ok() {
+            self.fault.clock = false;
         }
         let acked = match saved {
             Ok(acked) => acked,
@@ -309,6 +318,7 @@ impl Inbound {
             let what = match outcome {
                 AckOutcome::Delivered => {
                     self.acks += 1;
+                    self.acks_total += 1;
                     None
                 }
                 AckOutcome::AlreadyDelivered => Some("already delivered elsewhere"),
@@ -580,10 +590,7 @@ mod tests {
             for sec in from..to {
                 let now = w.t0 + Duration::from_secs(sec);
                 let (st, probe) = (self.status(), &w.probe);
-                w.offers += usize::from(
-                    w.trig
-                        .poll(now, &st, &w.hub, |ex| probe.eligible(ex).unwrap()),
-                );
+                w.offers += usize::from(w.trig.poll(now, &st, &w.hub, |ex| probe.eligible(ex)));
                 if let Some(event) = w.hub.take(now, &Stop::None) {
                     let line = format!("{} #{}", wake::render(&event), w.wakes.len());
                     w.wakes.push(event);
@@ -933,11 +940,12 @@ mod tests {
     }
 
     /// #95 item 2 + #97 items 3/4: an unreadable clock costs the mail its ack, never the save,
-    /// and charges no attempt (a persistent clock fault never poisons). `ClockFailing` is
-    /// published and the poller offers nothing while it holds; once the clock reads, the row
-    /// is delivered and the fault clears.
+    /// and charges no attempt (a persistent clock fault never poisons). The clock fault is
+    /// published; A1: it never blocks the wake that could clear it: the still-eligible mail
+    /// is offered once per 300 s (0, 300, 600), still uncharged. Once the clock reads, both
+    /// rows are delivered and the fault clears.
     #[test]
-    fn fault_stops_offers_and_clock_fault_not_charged() {
+    fn fault_paces_offers_and_clock_fault_not_charged() {
         let mut h = h();
         h.rt.mail.clock = Box::new(Clock(false));
         let m = h.put("hello");
@@ -950,14 +958,31 @@ mod tests {
             (false, MailState::Pending, 0)
         );
         assert!(h.committed(m).is_empty());
-        assert_eq!(h.status().fault, Some(MailFault::ClockFailing));
+        assert!(h.status().fault.clock);
+        let n = h.put("new");
         let mut w = h.waker();
         h.run_wakes(&mut w, 0, 900);
-        assert_eq!((w.offers, w.wakes.len()), (0, 0));
+        let tried = (h.row(m).attempts, h.row(n).attempts);
+        assert_eq!((w.offers, w.wakes.len(), tried), (3, 3, (0, 0)));
         h.rt.mail.clock = Box::new(Clock(true));
         h.turn(vec![Step::Text]).unwrap();
         h.delivered(m);
-        assert_eq!(h.status().fault, None);
+        h.delivered(n);
+        assert_eq!(h.status().fault, MailFaults::default());
+    }
+
+    /// A1: `clock` clears on any clock read that works, even a save with no acks to make (the
+    /// clock-failed save stripped the unproven claim, so the row was re-offered, not held).
+    #[test]
+    fn clock_fault_clears_on_any_clock_read() {
+        let mut h = h();
+        h.rt.mail.clock = Box::new(Clock(false));
+        h.put("hello");
+        h.turn(vec![Step::Text]).unwrap();
+        assert!(h.status().fault.clock);
+        h.rt.mail.clock = Box::new(Clock(true));
+        h.rt.archive_completed_task(TaskOutcome::Done);
+        assert_eq!(h.status().fault, MailFaults::default());
     }
 
     /// F5 `crash_points`: a crash after pull, after inject, after the save's sync (the clock
@@ -1276,18 +1301,42 @@ mod tests {
         assert_eq!((h.status().idle, h.status().disabled), (true, true));
     }
 
-    /// #97 item 2 + test gap: a pull error leaves the turn whole and publishes `PullFailing`;
-    /// the next pull that works clears it and delivers.
+    /// #97 item 3 + test gap: a pull error leaves the turn whole and publishes the `pull`
+    /// fault; the next pull that works clears it and delivers.
     #[test]
     fn pull_error_sets_fault_and_turn_goes_on() {
         let mut h = h();
         let m = h.put("hello");
         h.sql("ALTER TABLE mail_messages RENAME TO mail_away");
         h.turn(vec![Step::Text]).unwrap();
-        assert_eq!(h.status().fault, Some(MailFault::PullFailing));
+        assert!(h.status().fault.pull);
         h.sql("ALTER TABLE mail_away RENAME TO mail_messages");
         h.turn(vec![Step::Text]).unwrap();
-        assert_eq!(h.status().fault, None);
+        assert_eq!(h.status().fault, MailFaults::default());
         h.delivered(m);
+    }
+
+    /// A1 (I5-wake): a fault never blocks its own recovery. A pull error leaves the `pull`
+    /// fault and the probe fails too; once the DB heals the poller offers `Mail` within 300 s,
+    /// the wake turn drains and clears the fault, and the backoff is back to 5 s (the next
+    /// wake waits only for the hub's 30 s gap). Mutation r1 ("fault ⇒ no offer") reds this.
+    #[test]
+    fn fault_recovers_after_transient_pull_error() {
+        let mut h = h();
+        let m = h.put("hello");
+        h.sql("ALTER TABLE mail_messages RENAME TO mail_away");
+        h.turn(vec![Step::Text]).unwrap();
+        assert!(h.status().fault.pull);
+        let mut w = h.waker();
+        h.run_wakes(&mut w, 0, 10);
+        h.sql("ALTER TABLE mail_away RENAME TO mail_messages");
+        h.run_wakes(&mut w, 10, 301);
+        assert_eq!(w.wakes.len(), 1);
+        h.delivered(m);
+        assert_eq!(h.status().fault, MailFaults::default());
+        let n = h.put("again");
+        h.run_wakes(&mut w, 301, 340);
+        assert_eq!(w.wakes.len(), 2);
+        h.delivered(n);
     }
 }

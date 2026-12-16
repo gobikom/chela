@@ -30,7 +30,7 @@ use crate::prompt::{render_goal, render_task_state};
 use crate::wake::{clean_why, parse_goal_state, GoalState};
 
 mod inbound;
-pub use inbound::{MailFault, MailStatus};
+pub use inbound::{MailFaults, MailStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiRequest {
