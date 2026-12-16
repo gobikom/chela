@@ -1120,7 +1120,8 @@ chela-providers = 12599
 # 7904 -> 8158 (chela#1388 P1-a1b + #64, loc_bump): exact +254, ledger intake (Ledger::submit/submit_batch with dedupe Match/conflict and per-batch identity set, pure validation) and reads (get/list/events/tables_present, row mappers) in ledger.rs (+220), and verify_ledger_objects plus the named schema-conflict error in store.rs (+34). Measured 7904 at origin/main 3cff35a, 8158 at this head via scripts/loc-gate.sh. No cap lowered.
 # 8158 -> 8165 (chela#1388 P1-a1b fix round 1, loc_bump): exact +7, the #64 type check also runs as a pre-flight before the ledger DDL (check_ledger_objects with must_exist) so every ledger table and index name gets the named conflict, and tables_present matches names case-insensitively. Measured 8158 at 03760cf4, 8165 at this head via scripts/loc-gate.sh. No cap lowered.
 # 8165 -> 8559 (chela#43 P1-a2 ledger lease state machine, loc_bump): exact +394, Ledger::lease_next/start/heartbeat/block/unblock/complete/cancel/reclaim_expired as guarded compare-and-set UPDATEs in one BEGIN IMMEDIATE tx each, the Lease/Leased/Outcome/Reclaimed types with redacting Debug, the same-tx error classification, and the 128-bit urandom lease token, all in ledger.rs. Measured 8165 at origin/main d273e8ee, 8559 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-context = 8559
+# 8559 -> 8799 (chela#43 P1-a2b typed ledger events + #84 hardening, loc_bump): exact +240 (+198 at 75c2e9f2, +42 in fix round 1: the events no-replace trigger, the idem index verified by its SQL and rebuilt when stale, kind-bound idempotency keys, typed-row kind/key rule), Ledger::append_event with EventKind/Appended, the typed-event columns, idempotency index and append-only/typed-row triggers in the ledger install, LedgerClock::now_ms returning Result with LedgerError::Clock, and the #84 checks (event row count, NULL lease owner, fail-closed reclaim). Measured 8559 at origin/main 65e55a6b, 8757 at 75c2e9f2, 8799 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-context = 8799
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2309,7 +2310,8 @@ chela = 19343
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 95854
+max = 96094
+# feat/1388-p1a2b-ledger-typed-events: total 95854 -> 96094, the chela-context raise above (+240). Measured 95854 at origin/main 65e55a6b, 96052 at 75c2e9f2, 96094 at this head via scripts/loc-gate.sh. No cap lowered.
 # fix/bfx-forced-exit-bounded resync onto main d273e8ee merged with origin/main d273e8ee: total 95359 to 95460, this PR adds 101 over its base 95098. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p1a2-ledger-lease resync onto main 85157e7f merged with origin/main 85157e7f: total 95460 to 95854, this PR adds 394 over its base 95359. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p1a1b-ledger-intake fix round 1: total 95352 -> 95359, the chela-context raise above (+7). Measured 95352 at 03760cf4, 95359 at this head via scripts/loc-gate.sh. No cap lowered.

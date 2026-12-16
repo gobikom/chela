@@ -2049,9 +2049,22 @@ CREATE TABLE IF NOT EXISTS ledger_events (
     attempt INTEGER NOT NULL,
     actor TEXT NOT NULL,
     detail TEXT,
-    at_ms INTEGER NOT NULL
+    at_ms INTEGER NOT NULL,
+    kind TEXT,
+    dispatch_id TEXT,
+    idempotency_key TEXT,
+    payload_json TEXT
 );
 "#;
+
+/// chela#1388 P1-a2b: the typed-event columns, added by `ALTER TABLE` to a `ledger_events`
+/// created before them. A typed row (`kind` set) records no status change (trigger below).
+const LEDGER_TYPED_COLUMNS: [&str; 4] = ["kind", "dispatch_id", "idempotency_key", "payload_json"];
+
+/// At most one typed row per `(task_id, idempotency_key)`. Created after the typed columns exist;
+/// compared byte for byte with `sqlite_master.sql`, like a trigger body.
+const LEDGER_EVENTS_IDEM: &str = "CREATE UNIQUE INDEX ledger_events_idem \
+    ON ledger_events(task_id, idempotency_key) WHERE idempotency_key IS NOT NULL";
 
 /// The ledger guard triggers: the single source for install and for drift detection. SQLite
 /// stores a trigger as `CREATE TRIGGER <text from the name on>`, so each body here is compared
@@ -2059,7 +2072,7 @@ CREATE TABLE IF NOT EXISTS ledger_events (
 /// without firing DELETE triggers, so a terminal row is also guarded as a REPLACE victim
 /// (`INSERT OR REPLACE` and `UPDATE OR REPLACE`, by id or by dedupe identity). Every guard
 /// carries its own message so a test can tell which one fired.
-pub(crate) const LEDGER_TRIGGERS: [(&str, &str); 5] = [
+pub(crate) const LEDGER_TRIGGERS: [(&str, &str); 9] = [
     (
         "ledger_tasks_terminal_final",
         "CREATE TRIGGER ledger_tasks_terminal_final BEFORE UPDATE ON ledger_tasks
@@ -2094,6 +2107,32 @@ WHEN EXISTS (SELECT 1 FROM ledger_tasks t WHERE t.id <> OLD.id
   AND (t.id = NEW.id OR (NEW.dedupe_key IS NOT NULL AND t.cwd = NEW.cwd
        AND t.queue = NEW.queue AND t.dedupe_key = NEW.dedupe_key)))
 BEGIN SELECT RAISE(ABORT, 'ledger: terminal task is final (replace by update)'); END",
+    ),
+    (
+        "ledger_events_append_only_upd",
+        "CREATE TRIGGER ledger_events_append_only_upd BEFORE UPDATE ON ledger_events
+BEGIN SELECT RAISE(ABORT, 'ledger: events are append-only (update)'); END",
+    ),
+    (
+        "ledger_events_append_only_del",
+        "CREATE TRIGGER ledger_events_append_only_del BEFORE DELETE ON ledger_events
+BEGIN SELECT RAISE(ABORT, 'ledger: events are append-only (delete)'); END",
+    ),
+    (
+        "ledger_events_typed_no_transition",
+        "CREATE TRIGGER ledger_events_typed_no_transition BEFORE INSERT ON ledger_events
+WHEN NEW.kind IS NOT NULL AND (NEW.idempotency_key IS NULL
+  OR NEW.kind NOT IN ('dispatch_started','gate_decision','budget_observation')
+  OR NEW.from_status IS NOT NEW.to_status
+  OR NEW.to_status IS NOT (SELECT status FROM ledger_tasks WHERE id = NEW.task_id))
+BEGIN SELECT RAISE(ABORT, 'ledger: typed events need a known kind and a key and record no status change'); END",
+    ),
+    (
+        "ledger_events_no_replace",
+        "CREATE TRIGGER ledger_events_no_replace BEFORE INSERT ON ledger_events
+WHEN EXISTS (SELECT 1 FROM ledger_events e WHERE e.id = NEW.id OR (NEW.idempotency_key IS NOT NULL
+  AND e.task_id = NEW.task_id AND e.idempotency_key = NEW.idempotency_key))
+BEGIN SELECT RAISE(ABORT, 'ledger: events are append-only (replace)'); END",
     ),
 ];
 
@@ -2142,19 +2181,41 @@ fn ledger_err(what: &str, e: &rusqlite::Error) -> StoreError {
 }
 
 fn install_ledger_locked(db: &Connection, triggers: &[(&str, &str)]) -> Result<Vec<String>> {
-    let Some((stale, missing)) = ledger_drift(db, triggers)? else {
+    let Some((stale, missing, cols)) = ledger_drift(db, triggers)? else {
         return Ok(Vec::new()); // another opener fixed it while this one waited for the lock
     };
     let existed = db
         .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_tasks'")
         .and_then(|mut q| q.exists([]))
         .map_err(|e| ledger_err("table lookup", &e))?;
-    // A fresh file has all four objects missing and is not a repair.
+    // A fresh file has every ledger object missing and is not a repair.
     let existed = existed || missing.len() < LEDGER_OBJECTS.len();
     let mut notes = Vec::new();
+    // An older ledger_events lacks the typed columns: what it lacks is new, not lost.
+    let gone = if cols.is_empty() {
+        "was missing, recreated"
+    } else {
+        notes.push(format!(
+            "ledger events table upgraded: added {}",
+            cols.join(", ")
+        ));
+        "added"
+    };
+    let idem = missing.iter().any(|(n, _)| *n == "ledger_events_idem");
+    let idem_sql = "SELECT 1 FROM sqlite_master WHERE type='index' AND name='ledger_events_idem' COLLATE NOCASE";
+    let idem_stale = idem
+        && db
+            .prepare(idem_sql)
+            .and_then(|mut q| q.exists([]))
+            .map_err(|e| ledger_err("index lookup", &e))?;
     if existed {
         for (name, kind) in &missing {
-            notes.push(format!("ledger {kind} {name} was missing, recreated"));
+            let gone = if idem_stale && *name == "ledger_events_idem" {
+                "had a stale definition, replaced"
+            } else {
+                gone
+            };
+            notes.push(format!("ledger {kind} {name} {gone}"));
         }
     }
     // Pre-flight: a wrong-type object would make the DDL below fail with a generic error (or,
@@ -2162,6 +2223,22 @@ fn install_ledger_locked(db: &Connection, triggers: &[(&str, &str)]) -> Result<V
     check_ledger_objects(db, false)?;
     db.execute_batch(LEDGER_TABLES)
         .map_err(|e| ledger_err("create tables", &e))?;
+    for col in cols {
+        let add = format!("ALTER TABLE ledger_events ADD COLUMN {col} TEXT");
+        db.execute_batch(&add)
+            .map_err(|e| ledger_err(&format!("add column {col}"), &e))?;
+    }
+    // A stale same-named index is dropped and recreated; duplicate keys make that a conflict.
+    if idem {
+        let ddl = format!("DROP INDEX IF EXISTS ledger_events_idem; {LEDGER_EVENTS_IDEM}");
+        let dup = "ledger_events has duplicate (task_id, idempotency_key) rows, so index \
+                   ledger_events_idem cannot be built";
+        db.execute_batch(&ddl)
+            .map_err(|e| match e.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::ConstraintViolation) => ledger_conflict(dup),
+                _ => ledger_err("create index ledger_events_idem", &e),
+            })?;
+    }
     for i in stale {
         let (name, sql) = triggers[i];
         let stale_body = db
@@ -2171,7 +2248,7 @@ fn install_ledger_locked(db: &Connection, triggers: &[(&str, &str)]) -> Result<V
         if stale_body {
             notes.push(format!("ledger trigger {name} had a stale body, replaced"));
         } else if existed {
-            notes.push(format!("ledger trigger {name} was missing, recreated"));
+            notes.push(format!("ledger trigger {name} {gone}"));
         }
         let failed = |e: rusqlite::Error| ledger_err(&format!("trigger {name}"), &e);
         db.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}"))
@@ -2221,19 +2298,37 @@ fn ledger_conflict(why: &str) -> StoreError {
     StoreError::Sql(rusqlite::Error::SqliteFailure(code, Some(why)))
 }
 
-const LEDGER_OBJECTS: [(&str, &str); 4] = [
+const LEDGER_OBJECTS: [(&str, &str); 5] = [
     ("ledger_tasks", "table"),
     ("ledger_events", "table"),
     ("ledger_tasks_sched", "index"),
     ("ledger_tasks_batch", "index"),
+    ("ledger_events_idem", "index"),
 ];
 
-/// Stale or missing trigger indexes, and the missing (name, kind) tables and indexes.
-type LedgerDrift = (Vec<usize>, Vec<(&'static str, &'static str)>);
+/// Stale or missing trigger indexes, the missing (name, kind) tables and indexes, and the typed
+/// columns an existing `ledger_events` lacks.
+type LedgerDrift = (
+    Vec<usize>,
+    Vec<(&'static str, &'static str)>,
+    Vec<&'static str>,
+);
+
+/// The typed-event columns an existing `ledger_events` lacks; empty when it has them all or
+/// does not exist (its `CREATE TABLE` has them).
+fn missing_typed_columns(db: &Connection) -> rusqlite::Result<Vec<&'static str>> {
+    let have: Vec<String> = db
+        .prepare("SELECT name FROM pragma_table_info('ledger_events')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let lacks = |c: &&str| !have.is_empty() && !have.iter().any(|h| h.eq_ignore_ascii_case(c));
+    Ok(LEDGER_TYPED_COLUMNS.into_iter().filter(lacks).collect())
+}
 
 /// `None` when every ledger table, index and trigger is present and every trigger body equals
 /// its expected text; otherwise the indexes into `triggers` that are missing or stale (empty
-/// when only a table or index is missing) and the names of the missing tables and indexes.
+/// when only a table or index is missing), the names of the missing tables and indexes, and
+/// the missing typed-event columns (so the fast path never skips an un-upgraded table).
 fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<LedgerDrift>> {
     let drift_err = |e: rusqlite::Error| ledger_err("drift check", &e);
     let mut stmt = db
@@ -2251,7 +2346,7 @@ fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Led
         .collect::<std::result::Result<_, _>>()
         .map_err(drift_err)?;
     // Triggers are matched by name; tables and indexes by type and name, case-insensitively,
-    // as SQLite resolves them (a trigger may share an index's name).
+    // as SQLite resolves them (a trigger may share an index's name); the idem index by its SQL.
     let found: std::collections::HashMap<&str, &str> = rows
         .iter()
         .filter(|(t, _, _)| t == "trigger")
@@ -2261,9 +2356,11 @@ fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Led
         .iter()
         .copied()
         .filter(|(n, k)| {
-            !rows
-                .iter()
-                .any(|(t, rn, _)| t == k && rn.eq_ignore_ascii_case(n))
+            !rows.iter().any(|(t, rn, sql)| {
+                t == k
+                    && rn.eq_ignore_ascii_case(n)
+                    && (*n != "ledger_events_idem" || sql == LEDGER_EVENTS_IDEM)
+            })
         })
         .collect();
     let stale: Vec<usize> = (0..triggers.len())
@@ -2271,7 +2368,9 @@ fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Led
             found.get(triggers[i].0).map(|s| s.trim_end()) != Some(triggers[i].1.trim_end())
         })
         .collect();
-    Ok((!missing.is_empty() || !stale.is_empty()).then_some((stale, missing)))
+    let cols = missing_typed_columns(db).map_err(drift_err)?;
+    let drift = !missing.is_empty() || !stale.is_empty() || !cols.is_empty();
+    Ok(drift.then_some((stale, missing, cols)))
 }
 
 /// A transaction that takes the write lock at `BEGIN IMMEDIATE`, under the busy timeout.
@@ -2368,6 +2467,152 @@ mod tests {
             "{notes:?}"
         );
         assert!(ledger_repair_notes(&db).is_empty(), "repair is idempotent");
+    }
+
+    /// The `ledger_events` of P1-a1a..P1-a2, before the typed-event columns (chela#1388 P1-a2b),
+    /// with one row. Dropping the table also drops its index and triggers: the P1-a2 shape.
+    fn p1a2_events(db: &Connection) {
+        db.execute_batch(
+            "DROP TABLE ledger_events; CREATE TABLE ledger_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, from_status TEXT,
+                to_status TEXT NOT NULL, attempt INTEGER NOT NULL, actor TEXT NOT NULL,
+                detail TEXT, at_ms INTEGER NOT NULL);
+             INSERT INTO ledger_events (task_id, to_status, attempt, actor, at_ms)
+                VALUES (1, 'queued', 0, 'old', 1);",
+        )
+        .unwrap();
+    }
+
+    fn event_actors(db: &Connection) -> Vec<String> {
+        let mut q = db.prepare("SELECT actor FROM ledger_events").unwrap();
+        let rows = q.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// E1: a fresh install has the typed columns, all eight triggers and the idempotency index.
+    #[test]
+    fn fresh_install_has_typed_columns() {
+        let db = Connection::open_in_memory().unwrap();
+        assert!(ledger_repair_notes(&db).is_empty());
+        assert!(missing_typed_columns(&db).unwrap().is_empty());
+        assert!(ledger_drift(&db, &LEDGER_TRIGGERS).unwrap().is_none());
+        check_ledger_objects(&db, true).unwrap();
+    }
+
+    /// E2: a P1-a2 table gains the columns (rows kept), the index and the three event triggers,
+    /// each reported as "added"; the fast path does not skip a table that only lacks a column.
+    #[test]
+    fn upgrade_from_p1a2_schema_adds_columns_and_triggers() {
+        let db = Connection::open_in_memory().unwrap();
+        ledger_repair_notes(&db);
+        p1a2_events(&db);
+        let mut want = vec![
+            "ledger events table upgraded: added kind, dispatch_id, idempotency_key, payload_json"
+                .to_string(),
+            "ledger index ledger_events_idem added".to_string(),
+        ];
+        want.extend(
+            LEDGER_TRIGGERS[5..]
+                .iter()
+                .map(|(n, _)| format!("ledger trigger {n} added")),
+        );
+        assert_eq!(ledger_repair_notes(&db), want);
+        assert!(ledger_drift(&db, &LEDGER_TRIGGERS).unwrap().is_none());
+        assert_eq!(event_actors(&db), ["old"]);
+        db.execute_batch("ALTER TABLE ledger_events DROP COLUMN payload_json")
+            .unwrap();
+        install_ledger(&db, &LEDGER_TRIGGERS).unwrap();
+        assert!(missing_typed_columns(&db).unwrap().is_empty());
+    }
+
+    static UPGRADE_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Busy handler for E3: counts the openers waiting on the write lock, then retries.
+    fn upgrade_busy(n: i32) -> bool {
+        if n == 0 {
+            UPGRADE_WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        std::thread::yield_now();
+        n < 50_000_000
+    }
+
+    /// E3: two openers upgrading one P1-a2 file at once both succeed, with one schema. The
+    /// write lock is held until both have seen the drift and wait on it, so the race is forced.
+    #[test]
+    fn ensure_schema_concurrent_upgrade() {
+        let path = temp_db("ledger-upgrade-race");
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        ensure_schema(&db).unwrap();
+        p1a2_events(&db);
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, gate) = (path.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    let db = Connection::open(path).unwrap();
+                    db.busy_handler(Some(upgrade_busy)).unwrap();
+                    gate.wait();
+                    install_ledger(&db, &LEDGER_TRIGGERS).map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        while UPGRADE_WAITING.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            std::thread::yield_now();
+        }
+        db.execute_batch("COMMIT").unwrap();
+        for run in runs {
+            assert_eq!(run.join().unwrap(), Ok(()));
+        }
+        assert!(ledger_drift(&db, &LEDGER_TRIGGERS).unwrap().is_none());
+        assert_eq!(event_actors(&db), ["old"]);
+    }
+
+    /// A1-2: a same-named `ledger_events_idem` with another definition (non-unique, one column).
+    fn plant_wrong_idem(db: &Connection) {
+        ledger_repair_notes(db);
+        let sql = "DROP INDEX ledger_events_idem; CREATE INDEX ledger_events_idem ON ledger_events(task_id)";
+        db.execute_batch(sql).unwrap();
+    }
+
+    #[test]
+    fn idem_index_fast_path_detects_drift() {
+        let db = Connection::open_in_memory().unwrap();
+        plant_wrong_idem(&db);
+        assert!(ledger_drift(&db, &LEDGER_TRIGGERS).unwrap().is_some());
+        install_ledger(&db, &LEDGER_TRIGGERS).unwrap();
+        assert!(ledger_drift(&db, &LEDGER_TRIGGERS).unwrap().is_none());
+    }
+
+    #[test]
+    fn idem_index_wrong_definition_replaced() {
+        let db = Connection::open_in_memory().unwrap();
+        plant_wrong_idem(&db);
+        let want = ["ledger index ledger_events_idem had a stale definition, replaced"];
+        assert_eq!(ledger_repair_notes(&db), want);
+        let sql = "SELECT sql FROM sqlite_master WHERE name='ledger_events_idem'";
+        let got: String = db.query_row(sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(got, LEDGER_EVENTS_IDEM);
+        // Duplicate keys make the rebuild a named conflict, rolled back.
+        plant_wrong_idem(&db);
+        db.execute_batch(
+            "DROP TRIGGER ledger_events_no_replace;
+             INSERT INTO ledger_tasks (cwd, queue, spec_json, status, created_ms, updated_ms)
+                VALUES ('/w', 'q', '{}', 'queued', 1, 1);
+             INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, at_ms,
+                kind, idempotency_key) VALUES (1, 'queued', 'queued', 0, 'a', 1, 'gate_decision', 'k'),
+                (1, 'queued', 'queued', 0, 'a', 1, 'gate_decision', 'k');",
+        )
+        .unwrap();
+        let e = install_ledger(&db, &LEDGER_TRIGGERS)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("duplicate (task_id, idempotency_key) rows"),
+            "{e}"
+        );
+        assert!(db.is_autocommit());
     }
 
     /// chela#1416: a dropped index is recreated with a note that names it.

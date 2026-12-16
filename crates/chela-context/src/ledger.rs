@@ -4,7 +4,7 @@
 //! A `ledger_tasks` row enters a terminal status (`done`, `failed`, `cancelled`) at most once;
 //! afterwards its row can no longer be updated or deleted (DB triggers, not Rust code, enforce
 //! this), and a task is only ever *born* `queued` with `attempt = 0`. Every accepted status
-//! change writes one `ledger_events` row in the same transaction. This module holds the
+//! change writes one `ledger_events` row (`kind IS NULL`) in the same transaction. This module holds the
 //! schema's Rust side (types, clock), intake and reads, and the lease state machine: every
 //! transition is one guarded compare-and-set `UPDATE` in a `BEGIN IMMEDIATE` transaction, and a
 //! holder transition (`start`, `heartbeat`, `block`, `complete`) is accepted only for the
@@ -14,7 +14,17 @@
 //! **Clock.** Mutators never accept a caller-supplied `now`: they sample the [`LedgerClock`]
 //! *after* the `BEGIN IMMEDIATE` write lock is held, so a request that waited on the lock is
 //! judged at the moment it was serialized. Times are absolute ms stamps; there is no monotonic
-//! guarantee across processes, and a backward step only lengthens a live lease.
+//! guarantee across processes, and a backward step only lengthens a live lease. An unreadable
+//! clock is `LedgerError::Clock`, never a made-up time.
+//!
+//! **Invariant: I1-events (P1-a2b).** `ledger_events` is append-only: DB triggers refuse every
+//! `UPDATE` and `DELETE`, and an `INSERT` (also `OR REPLACE`) that meets an existing row by id or
+//! by `(task_id, idempotency_key)`. A typed row ([`Ledger::append_event`], `kind` set) has a
+//! known kind and a key, records no status change (`from_status = to_status =` the task's status,
+//! by trigger) and never touches `ledger_tasks`; at most one exists per `(task_id,
+//! idempotency_key)` (partial unique index), and a key is bound to one kind.
+//! Transition counts consider `kind IS NULL` rows only. An event insert that writes other than
+//! one row aborts its transaction.
 //!
 //! **Scheduling namespace.** `(cwd, queue)` is the scheduling key, `cwd` being the submitter's
 //! canonical directory. Dedupe never spans it: the same queue name in two cwds is two queues.
@@ -45,6 +55,8 @@ pub enum LedgerError {
         from: TaskStatus,
         to: TaskStatus,
     },
+    /// Intake: `id` is the task holding the dedupe key. `append_event`: `id` is the event
+    /// holding the idempotency key under another kind.
     DedupeConflict {
         id: i64,
     },
@@ -58,6 +70,13 @@ pub enum LedgerError {
     InvalidTtl,
     Entropy(std::io::Error),
     Store(StoreError),
+    /// The clock is not a ms count since 1970 that fits `i64`.
+    Clock(&'static str),
+    /// A row or write the ledger's own rules make impossible; names the task, never its data.
+    Inconsistent {
+        task_id: i64,
+        why: &'static str,
+    },
 }
 
 impl Display for LedgerError {
@@ -71,7 +90,7 @@ impl Display for LedgerError {
             }
             Self::DedupeConflict { id } => write!(
                 f,
-                "ledger: dedupe key already used by task {id} with a different spec, batch or max_attempts"
+                "ledger: key already used by row {id} with a different spec, batch, max_attempts or kind"
             ),
             Self::Batch { index, .. } => write!(f, "ledger: batch item {index} failed"),
             Self::InvalidSpec(why) => write!(f, "ledger: invalid task: {why}"),
@@ -79,6 +98,8 @@ impl Display for LedgerError {
             Self::InvalidTtl => write!(f, "ledger: lease ttl must be positive and not overflow"),
             Self::Entropy(e) => write!(f, "ledger: no OS entropy for a lease token: {e}"),
             Self::Store(e) => write!(f, "{e}"),
+            Self::Clock(why) => write!(f, "ledger: clock unreadable: {why}"),
+            Self::Inconsistent { task_id, why } => write!(f, "ledger: task {task_id}: {why}"),
         }
     }
 }
@@ -156,18 +177,23 @@ impl Display for TaskStatus {
 
 /// Source of the ledger's time, in ms since the Unix epoch.
 pub trait LedgerClock {
-    fn now_ms(&self) -> i64;
+    fn now_ms(&self) -> Result<i64, LedgerError>;
 }
 
-/// The production clock: the wall clock. A clock before 1970 reads as 0.
+/// The production clock: the wall clock. A clock before 1970 or past `i64` ms is `Clock` (#84).
 pub struct SystemClock;
 
 impl LedgerClock for SystemClock {
-    fn now_ms(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+    fn now_ms(&self) -> Result<i64, LedgerError> {
+        epoch_ms(SystemTime::now())
     }
+}
+
+fn epoch_ms(t: SystemTime) -> Result<i64, LedgerError> {
+    let d = t
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| LedgerError::Clock("before 1970"))?;
+    i64::try_from(d.as_millis()).map_err(|_| LedgerError::Clock("ms overflow i64"))
 }
 
 /// A settable clock for tests; atomic so one instance can be shared across threads.
@@ -189,8 +215,8 @@ impl FakeClock {
 
 #[cfg(test)]
 impl LedgerClock for FakeClock {
-    fn now_ms(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
+    fn now_ms(&self) -> Result<i64, LedgerError> {
+        Ok(self.0.load(Ordering::SeqCst))
     }
 }
 
@@ -247,6 +273,35 @@ pub struct EventRow {
     pub actor: String,
     pub detail: Option<String>,
     pub at_ms: i64,
+    /// `None` for a transition; else the [`EventKind`] name. The payload is not read here.
+    pub kind: Option<String>,
+    pub dispatch_id: Option<String>,
+}
+
+/// A typed, non-transition fact about a task (PRD contracts X2, X5, X7, X8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    DispatchStarted,
+    GateDecision,
+    BudgetObservation,
+}
+
+impl EventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DispatchStarted => "dispatch_started",
+            Self::GateDecision => "gate_decision",
+            Self::BudgetObservation => "budget_observation",
+        }
+    }
+}
+
+/// What [`Ledger::append_event`] did: wrote a row, or found the row of an earlier call with the
+/// same `(task_id, idempotency_key)` and wrote nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appended {
+    Appended { id: i64 },
+    Duplicate { id: i64 },
 }
 
 /// Filters for `list`; every `Some` narrows in SQL, before `limit`.
@@ -381,7 +436,7 @@ impl<'a> Ledger<'a> {
             return Err(LedgerError::InvalidSpec("actor must not be empty".into()));
         }
         let tx = crate::store::write_transaction(self.db)?;
-        let now = self.clock.now_ms();
+        let now = self.clock.now_ms()?;
         let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
         let mut out = Vec::with_capacity(ts.len());
         for (index, t) in ts.iter().enumerate() {
@@ -415,7 +470,7 @@ impl<'a> Ledger<'a> {
     ) -> Result<Option<Leased>, LedgerError> {
         need(owner, "owner")?;
         let tx = crate::store::write_transaction(self.db)?;
-        let now = self.clock.now_ms();
+        let now = self.clock.now_ms()?;
         let expires_ms = check_ttl(now, ttl_ms)?;
         let next = tx
             .query_row(
@@ -458,7 +513,7 @@ impl<'a> Ledger<'a> {
     /// so no event.
     pub fn heartbeat(&mut self, l: &Lease, ttl_ms: i64) -> Result<i64, LedgerError> {
         let tx = crate::store::write_transaction(self.db)?;
-        let now = self.clock.now_ms();
+        let now = self.clock.now_ms()?;
         let expires_ms = check_ttl(now, ttl_ms)?;
         let sql = format!(
             "UPDATE ledger_tasks SET lease_expires_ms=?5, updated_ms=?2 WHERE id=?1 \
@@ -528,7 +583,10 @@ impl<'a> Ledger<'a> {
 
     /// Resolves every lease of `(cwd, queue)` expired at `now` (`lease_expires_ms <= now`), in
     /// one transaction: back to `queued` (attempt kept) while `attempt < max_attempts`, else
-    /// terminal `failed` with `reason = 'lease_exhausted'`. One event per row.
+    /// terminal `failed` with `reason = 'lease_exhausted'`. One event per row. Fail-closed (#84):
+    /// an expired row whose status this build cannot read (a newer build's status, say) is
+    /// `Inconsistent` naming it, and the whole sweep rolls back; other `(cwd, queue)`s are
+    /// untouched. A guarded update that changes no row is `Inconsistent` too.
     pub fn reclaim_expired(
         &mut self,
         cwd: &str,
@@ -537,17 +595,22 @@ impl<'a> Ledger<'a> {
     ) -> Result<Reclaimed, LedgerError> {
         need(actor, "actor")?;
         let tx = crate::store::write_transaction(self.db)?;
-        let now = self.clock.now_ms();
+        let now = self.clock.now_ms()?;
         let due = {
             let mut stmt = tx.prepare(
                 "SELECT id, status, attempt < max_attempts FROM ledger_tasks WHERE cwd=?1 \
-                 AND queue=?2 AND status IN ('leased','running') AND lease_expires_ms <= ?3 \
-                 ORDER BY id",
+                 AND queue=?2 AND lease_expires_ms IS NOT NULL AND lease_expires_ms <= ?3 ORDER BY id",
             )?;
-            let rows = stmt.query_map(params![cwd, queue, now], |r| {
-                Ok((r.get::<_, i64>(0)?, status_col(r, 1)?, r.get::<_, bool>(2)?))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
+            let mut rows = stmt.query(params![cwd, queue, now])?;
+            let mut due = Vec::new();
+            while let Some(r) = rows.next()? {
+                let task_id: i64 = r.get(0)?;
+                let why = "unreadable status on an expired lease";
+                let from =
+                    status_col(r, 1).map_err(|_| LedgerError::Inconsistent { task_id, why })?;
+                due.push((task_id, from, r.get::<_, bool>(2)?));
+            }
+            due
         };
         let mut out = Reclaimed::default();
         for (id, from, requeue) in due {
@@ -561,13 +624,81 @@ impl<'a> Ledger<'a> {
                 "UPDATE ledger_tasks SET {set}, {LEASE_CLEAR}, updated_ms=?2 WHERE id=?1 \
                  AND status IN ('leased','running') AND lease_expires_ms <= ?2"
             );
-            if tx.execute(&sql, params![id, now])? == 1 {
-                event(&tx, id, from, actor, detail, now)?;
-                ids.push(id);
+            if tx.execute(&sql, params![id, now])? != 1 {
+                let why = "reclaim update changed no row";
+                return Err(LedgerError::Inconsistent { task_id: id, why });
             }
+            event(&tx, id, from, actor, detail, now)?;
+            ids.push(id);
         }
         tx.commit()?;
         Ok(out)
+    }
+
+    /// Appends a typed event (I1-events): `from_status = to_status =` the task's status and
+    /// `attempt` its attempt, also on a terminal task. A retry with the same `(task_id,
+    /// idempotency_key)` and kind returns `Duplicate` with the first row's id and writes nothing,
+    /// whatever its payload; the same key under another kind is `DedupeConflict`. `payload_json` is valid JSON of at most 64 KiB, never put in an error.
+    pub fn append_event(
+        &mut self,
+        task_id: i64,
+        kind: EventKind,
+        payload_json: &str,
+        dispatch_id: Option<&str>,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<Appended, LedgerError> {
+        need(actor, "actor")?;
+        need(idempotency_key, "idempotency_key")?;
+        if dispatch_id == Some("") {
+            return Err(LedgerError::InvalidSpec(
+                "dispatch_id must not be empty; use None for no dispatch".into(),
+            ));
+        }
+        if payload_json.len() > MAX_SPEC_BYTES
+            || serde_json::from_str::<serde_json::Value>(payload_json).is_err()
+        {
+            return Err(LedgerError::InvalidSpec(
+                "payload_json must be valid JSON of at most 64 KiB".into(),
+            ));
+        }
+        let tx = crate::store::write_transaction(self.db)?;
+        let now = self.clock.now_ms()?;
+        let prior: Option<(i64, Option<String>)> = tx
+            .query_row(
+                "SELECT id, kind FROM ledger_events WHERE task_id=?1 AND idempotency_key=?2",
+                params![task_id, idempotency_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match prior {
+            Some((id, k)) if k.as_deref() == Some(kind.as_str()) => {
+                return Ok(Appended::Duplicate { id })
+            }
+            Some((id, _)) => return Err(LedgerError::DedupeConflict { id }),
+            None => {}
+        }
+        let cur = snapshot(&tx, task_id)?.ok_or(LedgerError::NotFound)?;
+        let n = tx.execute(
+            "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, at_ms, \
+             kind, dispatch_id, idempotency_key, payload_json) \
+             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                task_id,
+                cur.status.as_str(),
+                cur.attempt,
+                actor,
+                now,
+                kind.as_str(),
+                dispatch_id,
+                idempotency_key,
+                payload_json
+            ],
+        )?;
+        wrote_one(n, task_id)?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(Appended::Appended { id })
     }
 
     /// One guarded compare-and-set `UPDATE` in its own `BEGIN IMMEDIATE` transaction. Binds
@@ -576,7 +707,7 @@ impl<'a> Ledger<'a> {
     /// names the error.
     fn step(&mut self, s: Step<'_>, extra: &[&dyn ToSql]) -> Result<(), LedgerError> {
         let tx = crate::store::write_transaction(self.db)?;
-        let now = self.clock.now_ms();
+        let now = self.clock.now_ms()?;
         let cur = snapshot(&tx, s.id)?;
         let mut sql = format!("UPDATE ledger_tasks SET status='{}', updated_ms=?2", s.to);
         sql.push_str(s.set);
@@ -599,7 +730,13 @@ impl<'a> Ledger<'a> {
         }
         // One row changed, so the snapshot exists.
         let cur = cur.ok_or(LedgerError::NotFound)?;
-        let actor = s.actor.map(str::to_owned).or(cur.owner).unwrap_or_default();
+        let actor = match s.actor {
+            Some(a) => a.to_owned(),
+            None => cur.owner.ok_or(LedgerError::Inconsistent {
+                task_id: s.id,
+                why: "held row has no lease owner",
+            })?,
+        };
         event(&tx, s.id, cur.status, &actor, s.detail, now)?;
         tx.commit()?;
         Ok(())
@@ -697,12 +834,21 @@ fn event(
     detail: Option<&str>,
     now: i64,
 ) -> Result<(), LedgerError> {
-    tx.execute(
+    let n = tx.execute(
         "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, detail, \
          at_ms) SELECT id, ?2, status, attempt, ?3, ?4, ?5 FROM ledger_tasks WHERE id=?1",
         params![id, from.as_str(), actor, detail, now],
     )?;
-    Ok(())
+    wrote_one(n, id)
+}
+
+/// An event insert must write exactly one row, else its transaction is abandoned (#84).
+fn wrote_one(n: usize, task_id: i64) -> Result<(), LedgerError> {
+    if n == 1 {
+        return Ok(());
+    }
+    let why = "event insert did not write exactly one row";
+    Err(LedgerError::Inconsistent { task_id, why })
 }
 
 fn need(v: &str, what: &str) -> Result<(), LedgerError> {
@@ -791,11 +937,12 @@ fn intake_one(tx: &Connection, t: &NewTask, actor: &str, now: i64) -> Result<Int
         ],
     )?;
     let id = tx.last_insert_rowid();
-    tx.execute(
+    let n = tx.execute(
         "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, detail, \
          at_ms) VALUES (?1, NULL, 'queued', 0, ?2, NULL, ?3)",
         params![id, actor, now],
     )?;
+    wrote_one(n, id)?;
     Ok(Intake { id, created: true })
 }
 
@@ -830,7 +977,8 @@ const TASK_COLS: &str = "id, cwd, queue, dedupe_key, batch_id, spec_json, status
     max_attempts, lease_token, lease_owner, lease_expires_ms, result_json, reason, created_ms, \
     updated_ms, terminal_ms";
 
-const EVENT_COLS: &str = "id, task_id, from_status, to_status, attempt, actor, detail, at_ms";
+const EVENT_COLS: &str =
+    "id, task_id, from_status, to_status, attempt, actor, detail, at_ms, kind, dispatch_id";
 
 fn bad_col(idx: usize, why: String) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(
@@ -883,6 +1031,8 @@ fn event_row(r: &rusqlite::Row) -> rusqlite::Result<EventRow> {
         actor: r.get(5)?,
         detail: r.get(6)?,
         at_ms: r.get(7)?,
+        kind: r.get(8)?,
+        dispatch_id: r.get(9)?,
     })
 }
 
@@ -1031,10 +1181,10 @@ mod tests {
     fn clocks_report_time() {
         let c = FakeClock::new(10);
         c.advance(5);
-        assert_eq!(c.now_ms(), 15);
+        assert_eq!(c.now_ms().unwrap(), 15);
         c.set(3);
-        assert_eq!(c.now_ms(), 3);
-        assert!(SystemClock.now_ms() > 1_600_000_000_000);
+        assert_eq!(c.now_ms().unwrap(), 3);
+        assert!(SystemClock.now_ms().unwrap() > 1_600_000_000_000);
     }
 
     #[test]
@@ -1051,7 +1201,7 @@ mod tests {
             assert!(cols.contains(&c.to_string()), "missing {c}");
         }
         assert_eq!(ledger_objects(&db, "table"), 2);
-        assert_eq!(ledger_objects(&db, "trigger"), 5);
+        assert_eq!(ledger_objects(&db, "trigger"), 9);
     }
 
     #[test]
@@ -1077,7 +1227,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(n, 2 + 2 + 5); // tables, indexes, triggers
+        assert_eq!(n, 2 + 3 + 9); // tables, indexes, triggers
     }
 
     /// B14: a DB from an older chela (no ledger tables) gains them without touching the rest.
@@ -1228,12 +1378,12 @@ mod tests {
     }
 
     #[test]
-    fn stale_trigger_body_replaced_all_five() {
+    fn stale_trigger_body_replaced_for_every_guard() {
         let db = open("trg-stale");
         let id = queued(&db, "k");
         make_terminal(&db, id, "done");
         let other = queued(&db, "o");
-        // Plant a weaker same-named trigger for each of the five (an older build's leftovers).
+        // Plant a weaker same-named trigger for each guard (an older build's leftovers).
         for (name, _) in LEDGER_TRIGGERS {
             db.execute_batch(&format!(
                 "DROP TRIGGER {name}; CREATE TRIGGER {name} BEFORE DELETE ON ledger_tasks \
@@ -1280,7 +1430,7 @@ mod tests {
         let db = open("idx-missing");
         db.execute_batch("DROP INDEX ledger_tasks_sched").unwrap();
         ensure_schema(&db).unwrap();
-        assert_eq!(ledger_objects(&db, "index"), 2);
+        assert_eq!(ledger_objects(&db, "index"), 3);
         for (name, sql) in LEDGER_TRIGGERS {
             assert_eq!(trigger_sql(&db, name), sql, "{name}");
         }
@@ -1325,7 +1475,7 @@ mod tests {
             }
         }
         let db = Connection::open(&path).unwrap();
-        assert_eq!(ledger_objects(&db, "trigger"), 5);
+        assert_eq!(ledger_objects(&db, "trigger"), 9);
         for (name, sql) in LEDGER_TRIGGERS {
             assert_eq!(trigger_sql(&db, name), sql, "{name}");
         }
@@ -1449,8 +1599,10 @@ mod tests {
         }
     }
 
+    /// Tasks and transition events (`kind IS NULL`; typed rows are not transitions).
     fn counts(db: &Connection) -> (i64, i64) {
-        (count(db, "ledger_tasks"), count(db, "ledger_events"))
+        let transitions = count(db, "ledger_events WHERE kind IS NULL");
+        (count(db, "ledger_tasks"), transitions)
     }
 
     fn submit(db: &mut Connection, t: &NewTask) -> Result<Intake, LedgerError> {
@@ -1871,7 +2023,7 @@ mod tests {
     }
 
     impl LedgerClock for LockProbeClock {
-        fn now_ms(&self) -> i64 {
+        fn now_ms(&self) -> Result<i64, LedgerError> {
             let probe = Connection::open(&self.path).unwrap();
             probe.busy_timeout(std::time::Duration::ZERO).unwrap();
             let held = probe.execute_batch("BEGIN IMMEDIATE").is_err();
@@ -1879,7 +2031,7 @@ mod tests {
                 probe.execute_batch("ROLLBACK").unwrap();
             }
             self.held.set(Some(held));
-            5_000
+            Ok(5_000)
         }
     }
 
@@ -2046,7 +2198,8 @@ mod tests {
 
     fn terminal_events(db: &Connection, id: i64) -> usize {
         let evs = events(db, id).unwrap();
-        evs.iter().filter(|e| e.to_status.is_terminal()).count()
+        let transition = |e: &&EventRow| e.kind.is_none() && e.to_status.is_terminal();
+        evs.iter().filter(transition).count()
     }
 
     fn done() -> Outcome {
@@ -2854,5 +3007,428 @@ mod tests {
         is(r, "StaleLease");
         assert_eq!(row(&a, l.task_id).status, TaskStatus::Running);
         assert_eq!(terminal_events(&a, l.task_id), 0);
+    }
+
+    // ---- P1-a2b: typed events and #84 hardening ----
+
+    const TYPED_MSG: &str = "ledger: typed events need a known kind and a key and record no";
+    const REP_EV_MSG: &str = "ledger: events are append-only (replace)";
+
+    fn ev(db: &mut Connection, id: i64, key: &str, payload: &str) -> Result<Appended, LedgerError> {
+        let clock = FakeClock::new(2_000);
+        let k = EventKind::BudgetObservation;
+        Ledger::new(db, &clock).append_event(id, k, payload, None, key, "sup")
+    }
+
+    fn all_events(db: &Connection) -> i64 {
+        count(db, "ledger_events")
+    }
+
+    #[test]
+    fn events_are_append_only_update() {
+        let mut db = open("ev-upd");
+        let id = add(&mut db, "{}", 3);
+        ev(&mut db, id, "k", "{}").unwrap();
+        for sql in [
+            "UPDATE ledger_events SET actor='x'",
+            "UPDATE ledger_events SET kind=NULL WHERE kind IS NOT NULL",
+        ] {
+            let e = err_text(db.execute(sql, []));
+            assert!(
+                e.contains("ledger: events are append-only (update)"),
+                "{sql}: {e}"
+            );
+        }
+        assert_eq!(events(&db, id).unwrap()[0].actor, "test");
+    }
+
+    #[test]
+    fn events_are_append_only_delete() {
+        let mut db = open("ev-del");
+        let id = add(&mut db, "{}", 3);
+        let r = db.execute("DELETE FROM ledger_events WHERE task_id=?1", [id]);
+        assert!(err_text(r).contains("ledger: events are append-only (delete)"));
+        assert_eq!(all_events(&db), 1);
+    }
+
+    #[test]
+    fn typed_event_records_no_status_change() {
+        let mut db = open("ev-typed");
+        let l = running(&mut db, &FakeClock::new(1_000));
+        assert!(matches!(
+            ev(&mut db, l.task_id, "k", "{}"),
+            Ok(Appended::Appended { .. })
+        ));
+        let e = events(&db, l.task_id).unwrap().pop().unwrap();
+        let want = (Some(TaskStatus::Running), TaskStatus::Running);
+        assert_eq!((e.from_status, e.to_status), want);
+        assert_eq!(
+            (e.kind.as_deref(), e.attempt),
+            (Some("budget_observation"), 1)
+        );
+    }
+
+    #[test]
+    fn append_event_does_not_change_task() {
+        let mut db = open("ev-task");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        let before = row(&db, l.task_id);
+        ev(&mut db, l.task_id, "k", "{}").unwrap();
+        assert_eq!(row(&db, l.task_id), before);
+        lg(&mut db, &clock).complete(&l, done()).unwrap();
+    }
+
+    #[test]
+    fn typed_event_rejects_status_change_by_trigger() {
+        let db = open("ev-trg");
+        let id = queued(&db, "k");
+        let ins = |task: i64, from: &str, to: &str, kind: Option<&str>| {
+            db.execute(
+                "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, \
+                 at_ms, kind, idempotency_key) VALUES (?1,?2,?3,0,'a',1,?4,?4)",
+                params![task, from, to, kind],
+            )
+        };
+        let gate = Some("gate_decision");
+        // from ≠ to; to ≠ the task's status; both; an unknown task.
+        for (task, from, to) in [
+            (id, "blocked", "queued"),
+            (id, "running", "running"),
+            (id, "queued", "running"),
+            (id + 1, "queued", "queued"),
+        ] {
+            assert!(
+                err_text(ins(task, from, to, gate)).contains(TYPED_MSG),
+                "{from}->{to}"
+            );
+        }
+        assert_eq!(all_events(&db), 0);
+        assert_eq!(ins(id, "queued", "queued", gate).unwrap(), 1);
+        // Transition rows (kind NULL) are not constrained by it.
+        assert_eq!(ins(id, "queued", "running", None).unwrap(), 1);
+    }
+
+    /// A1-1: a raw `<verb> INTO ledger_events` that meets an existing row by id or by key is
+    /// refused, and the log is unchanged. Row 1 is the intake transition, row 2 the typed one.
+    fn replace_refused(name: &str, verb: &str, id: Option<i64>, kind: Option<&str>, key: &str) {
+        let mut db = open(name);
+        let task = add(&mut db, "{}", 3);
+        ev(&mut db, task, "k", "{}").unwrap();
+        let before = events(&db, task).unwrap();
+        let sql = format!(
+            "{verb} INTO ledger_events (id, task_id, from_status, to_status, attempt, actor, \
+             at_ms, kind, idempotency_key) VALUES (?1,?2,'queued','queued',0,'x',9,?3,?4)"
+        );
+        let r = db.execute(&sql, params![id, task, kind, key]);
+        assert!(err_text(r).contains(REP_EV_MSG), "{verb}");
+        assert_eq!(events(&db, task).unwrap(), before);
+    }
+
+    #[test]
+    fn events_insert_or_replace_by_id_refused() {
+        let gate = Some("gate_decision");
+        replace_refused("ev-rep-id", "INSERT OR REPLACE", Some(1), gate, "other");
+    }
+
+    #[test]
+    fn events_insert_or_replace_by_key_refused() {
+        let k = Some("budget_observation");
+        replace_refused("ev-rep-key", "INSERT OR REPLACE", None, k, "k");
+    }
+
+    #[test]
+    fn events_replace_statement_refused() {
+        replace_refused("ev-rep-stmt", "REPLACE", Some(2), None, "other");
+    }
+
+    #[test]
+    fn typed_row_requires_key_and_known_kind() {
+        let db = open("ev-shape");
+        let id = queued(&db, "k");
+        for (kind, key) in [("gate_decision", None), ("other", Some("k"))] {
+            let r = db.execute(
+                "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, \
+                 at_ms, kind, idempotency_key) VALUES (?1,'queued','queued',0,'a',1,?2,?3)",
+                params![id, kind, key],
+            );
+            assert!(err_text(r).contains(TYPED_MSG), "{kind}");
+        }
+        assert_eq!(all_events(&db), 0);
+    }
+
+    #[test]
+    fn append_event_same_key_other_kind_conflicts() {
+        let mut db = open("ev-kind");
+        let id = add(&mut db, "{}", 3);
+        let first = ev(&mut db, id, "k", "{}").unwrap();
+        let k = EventKind::GateDecision;
+        let r = lg(&mut db, &FakeClock::new(1)).append_event(id, k, "{}", None, "k", "sup");
+        let want = Appended::Appended { id: 2 };
+        assert!(matches!(r, Err(LedgerError::DedupeConflict { id: 2 })) && first == want);
+        assert_eq!(all_events(&db), 2);
+    }
+
+    /// Two connections append one key at once: one `Appended`, one `Duplicate` of it.
+    #[test]
+    fn concurrent_same_key_append_one_appended() {
+        let path = temp_db("ev-race");
+        let mut db = Connection::open(&path).unwrap();
+        ensure_schema(&db).unwrap();
+        let id = add(&mut db, "{}", 3);
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, gate) = (path.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    let mut db = Connection::open(path).unwrap();
+                    ensure_schema(&db).unwrap();
+                    gate.wait();
+                    ev(&mut db, id, "k", "{}").unwrap()
+                })
+            })
+            .collect();
+        let mut got: Vec<_> = runs.into_iter().map(|r| r.join().unwrap()).collect();
+        got.sort_by_key(|a| matches!(a, Appended::Duplicate { .. }));
+        let want = [Appended::Appended { id: 2 }, Appended::Duplicate { id: 2 }];
+        assert_eq!(got, want);
+        assert_eq!(all_events(&db), 2);
+    }
+
+    #[test]
+    fn append_event_is_idempotent() {
+        let mut db = open("ev-idem");
+        let id = add(&mut db, "{}", 3);
+        let Ok(Appended::Appended { id: first }) = ev(&mut db, id, "k", "{}") else {
+            panic!("first append")
+        };
+        let again = ev(&mut db, id, "k", "{}").unwrap();
+        assert_eq!(again, Appended::Duplicate { id: first });
+        assert_eq!(all_events(&db), 2);
+    }
+
+    #[test]
+    fn append_event_retry_different_payload_is_duplicate() {
+        let mut db = open("ev-idem2");
+        let id = add(&mut db, "{}", 3);
+        let first = ev(&mut db, id, "k", r#"{"a":1}"#).unwrap();
+        let again = ev(&mut db, id, "k", r#"{"a":2}"#).unwrap();
+        assert!(
+            matches!((first, again), (Appended::Appended { id: a }, Appended::Duplicate { id: b }) if a == b)
+        );
+        let sql = "SELECT payload_json FROM ledger_events WHERE idempotency_key='k'";
+        let p: String = db.query_row(sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(p, r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn idempotency_key_scoped_per_task() {
+        let mut db = open("ev-scope");
+        let (a, b) = (add(&mut db, "{}", 3), add(&mut db, "{}", 3));
+        assert!(matches!(
+            ev(&mut db, a, "k", "{}"),
+            Ok(Appended::Appended { .. })
+        ));
+        assert!(matches!(
+            ev(&mut db, b, "k", "{}"),
+            Ok(Appended::Appended { .. })
+        ));
+    }
+
+    #[test]
+    fn append_event_unknown_task_not_found() {
+        let mut db = open("ev-unknown");
+        is(ev(&mut db, 999, "k", "{}"), "NotFound");
+        assert_eq!(all_events(&db), 0);
+    }
+
+    #[test]
+    fn append_event_on_terminal_task_ok() {
+        let mut db = open("ev-terminal");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        lg(&mut db, &clock).complete(&l, done()).unwrap();
+        assert!(matches!(
+            ev(&mut db, l.task_id, "k", "{}"),
+            Ok(Appended::Appended { .. })
+        ));
+        let e = events(&db, l.task_id).unwrap().pop().unwrap();
+        assert_eq!(
+            (e.from_status, e.to_status),
+            (Some(TaskStatus::Done), TaskStatus::Done)
+        );
+    }
+
+    #[test]
+    fn append_event_validation() {
+        let mut db = open("ev-valid");
+        let id = add(&mut db, "{}", 3);
+        let clock = FakeClock::new(1);
+        let big = format!("\"{}\"", "x".repeat(MAX_SPEC_BYTES - 1));
+        let cases: [(&str, Option<&str>, &str, &str); 5] = [
+            ("{}", None, "k", ""),
+            ("{}", None, "", "a"),
+            ("PAYLOAD-MARK{", None, "k", "a"),
+            (&big, None, "k", "a"),
+            ("{}", Some(""), "k", "a"),
+        ];
+        for (p, d, k, a) in cases {
+            let r =
+                Ledger::new(&mut db, &clock).append_event(id, EventKind::GateDecision, p, d, k, a);
+            let text = format!("{r:?}");
+            assert!(matches!(r, Err(LedgerError::InvalidSpec(_))), "{text}");
+            assert!(!text.contains("PAYLOAD-MARK"), "{text}");
+        }
+        assert_eq!(all_events(&db), 1);
+        let exact = format!("\"{}\"", "x".repeat(MAX_SPEC_BYTES - 2));
+        let k = EventKind::GateDecision;
+        let r = Ledger::new(&mut db, &clock).append_event(id, k, &exact, Some("d"), "k", "a");
+        assert!(matches!(r, Ok(Appended::Appended { .. })));
+    }
+
+    #[test]
+    fn transition_event_count_ignores_typed_events() {
+        let mut db = open("ev-count");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        ev(&mut db, l.task_id, "a", "{}").unwrap();
+        lg(&mut db, &clock).complete(&l, done()).unwrap();
+        ev(&mut db, l.task_id, "b", "{}").unwrap();
+        assert_eq!(terminal_events(&db, l.task_id), 1);
+        assert_eq!(counts(&db), (1, 4));
+        assert_eq!(all_events(&db), 6);
+    }
+
+    #[test]
+    fn dispatch_started_records_attempt() {
+        let mut db = open("ev-dispatch");
+        let clock = FakeClock::new(1_000);
+        add(&mut db, "{}", 3);
+        let l = take(&mut db, &clock).lease;
+        clock.advance(TTL);
+        lg(&mut db, &clock)
+            .reclaim_expired("/w", "q", "sweep")
+            .unwrap();
+        let l2 = take(&mut db, &clock).lease;
+        assert_eq!((l.attempt, l2.attempt), (1, 2));
+        let k = EventKind::DispatchStarted;
+        let r =
+            lg(&mut db, &clock).append_event(l2.task_id, k, "{}", Some("d-2"), "dispatch:2", "sup");
+        assert!(matches!(r, Ok(Appended::Appended { .. })));
+        let e = events(&db, l2.task_id).unwrap().pop().unwrap();
+        let got = (e.attempt, e.kind.as_deref(), e.dispatch_id.as_deref());
+        assert_eq!(got, (2, Some("dispatch_started"), Some("d-2")));
+    }
+
+    #[test]
+    fn event_insert_zero_rows_rolls_back() {
+        let mut db = open("ev-zero");
+        let clock = FakeClock::new(1_000);
+        add(&mut db, "{}", 3);
+        let l = take(&mut db, &clock).lease;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER skip_ev BEFORE INSERT ON main.ledger_events \
+             BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .unwrap();
+        let before = state(&db, l.task_id);
+        is(lg(&mut db, &clock).start(&l), "Inconsistent");
+        is(ev(&mut db, l.task_id, "k", "{}"), "Inconsistent");
+        let r = submit(&mut db, &task(None, "{}"));
+        assert!(matches!(r, Err(LedgerError::Inconsistent { .. })), "{r:?}");
+        assert_eq!(state(&db, l.task_id), before);
+        assert_eq!(count(&db, "ledger_tasks"), 1);
+    }
+
+    #[test]
+    fn null_lease_owner_is_error() {
+        let mut db = open("null-owner");
+        let clock = FakeClock::new(1_000);
+        add(&mut db, "{}", 3);
+        let l = take(&mut db, &clock).lease;
+        let sql = "UPDATE ledger_tasks SET lease_owner=NULL WHERE id=?1";
+        db.execute(sql, [l.task_id]).unwrap();
+        let before = state(&db, l.task_id);
+        let r = lg(&mut db, &clock).start(&l);
+        assert!(
+            matches!(r, Err(LedgerError::Inconsistent { task_id, .. }) if task_id == l.task_id)
+        );
+        assert_eq!(state(&db, l.task_id), before);
+    }
+
+    #[test]
+    fn reclaim_unreadable_row_reported() {
+        let mut db = open("reclaim-bad");
+        let clock = FakeClock::new(1_000);
+        let id = add(&mut db, "{}", 3);
+        take(&mut db, &clock);
+        let mut other = task(None, "{}");
+        other.queue = "q2".into();
+        submit(&mut db, &other).unwrap();
+        lg(&mut db, &clock)
+            .lease_next("/w", "q2", "w1", TTL)
+            .unwrap()
+            .unwrap();
+        db.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        let sql = "UPDATE ledger_tasks SET status='leasing' WHERE id=?1";
+        db.execute(sql, [id]).unwrap();
+        clock.advance(TTL);
+        let before = all_events(&db);
+        let r = lg(&mut db, &clock).reclaim_expired("/w", "q", "sweep");
+        assert!(
+            matches!(r, Err(LedgerError::Inconsistent { task_id, .. }) if task_id == id),
+            "{r:?}"
+        );
+        assert_eq!(all_events(&db), before);
+        let r = lg(&mut db, &clock)
+            .reclaim_expired("/w", "q2", "sweep")
+            .unwrap();
+        assert_eq!((r.requeued.len(), r.failed.len()), (1, 0));
+    }
+
+    #[test]
+    fn reclaim_zero_row_update_is_error() {
+        let mut db = open("reclaim-zero");
+        let clock = FakeClock::new(1_000);
+        add(&mut db, "{}", 3);
+        let l = take(&mut db, &clock).lease;
+        clock.advance(TTL);
+        db.execute_batch(
+            "CREATE TEMP TRIGGER skip_upd BEFORE UPDATE ON main.ledger_tasks \
+             BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .unwrap();
+        let before = state(&db, l.task_id);
+        is(
+            lg(&mut db, &clock).reclaim_expired("/w", "q", "sweep"),
+            "Inconsistent",
+        );
+        assert_eq!(state(&db, l.task_id), before);
+    }
+
+    struct BrokenClock;
+
+    impl LedgerClock for BrokenClock {
+        fn now_ms(&self) -> Result<i64, LedgerError> {
+            Err(LedgerError::Clock("test"))
+        }
+    }
+
+    #[test]
+    fn clock_failure_is_error() {
+        use std::time::Duration;
+        is(epoch_ms(UNIX_EPOCH - Duration::from_millis(1)), "Clock");
+        is(
+            epoch_ms(UNIX_EPOCH + Duration::from_millis(u64::MAX)),
+            "Clock",
+        );
+        assert_eq!(epoch_ms(UNIX_EPOCH + Duration::from_millis(7)).unwrap(), 7);
+        let mut db = open("clock-fail");
+        is(
+            Ledger::new(&mut db, &BrokenClock).submit(&task(None, "{}"), "t"),
+            "Clock",
+        );
+        assert_eq!(counts(&db), (0, 0));
     }
 }
