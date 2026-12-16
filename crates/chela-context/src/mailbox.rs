@@ -7,14 +7,55 @@
 //! deleted (nor replaced). While pending, `attempts` only grows by 1, and reaching 5 means
 //! `poisoned`. `state = 'delivered'` holds exactly when all three delivered fields are set. DB
 //! triggers and CHECKs enforce all of this (`store::MAIL_TRIGGERS`), verified by full SQL text
-//! on each open. `send`, `cancel`, the bump and the ack come in P2-a1b and P2-a2. A body is
-//! never logged, nor put in an error or in `Debug` output.
+//! on each open. A REPLACE onto any existing row is refused, and `poisoned` holds exactly when
+//! `attempts = 5` (#89). `cancel` and the bump come in P2-a1c, the ack in P2-a2. A body is never
+//! logged, nor put in an error or in `Debug` output.
+//!
+//! **Invariant: I5-send** (P2-a1b). For one `(addressed_session_id, sender, dedupe_key)` with a
+//! key, at most one row exists in any state, and the key is never resolved through migration
+//! (R2 F4). A byte-equal retry returns that row (`created: false`); another body is
+//! `DedupeConflict` and writes nothing; a NULL key never dedupes. The dedupe hit is answered
+//! before the caps (B29); a send over a cap writes nothing. An absent recipient and one in
+//! another cwd without `cross_cwd` are the same `UnknownRecipient`, so a send cannot probe.
 
 use std::fmt::{Debug, Display, Formatter};
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::store::StoreError;
+use crate::ledger::{LedgerClock, LedgerError};
+use crate::store::{cwd_equivalent, write_transaction, StoreError};
+
+/// Largest body `send` accepts, in bytes.
+pub const MAIL_BODY_MAX: usize = 16_384;
+/// The sender label is cut to this many characters after control characters are removed.
+pub const SENDER_MAX_CHARS: usize = 80;
+/// The rate windows, on the ledger clock.
+pub const RATE_WINDOW_MS: i64 = 60_000;
+pub const RATE_PER_SENDER_PER_MIN: i64 = 30;
+pub const RATE_PER_RECIPIENT_PER_MIN: i64 = 120;
+/// Pending rows one addressed session may hold.
+pub const PENDING_MAX: i64 = 256;
+
+/// One message to send. `sender` and `body` are untrusted: never logged, never in an error, and
+/// no `Debug`, so neither can reach a log by accident.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewMail {
+    /// The session addressed: the dedupe namespace, never resolved through migration (R2 F4).
+    pub addressed_session_id: String,
+    pub sender: String,
+    /// The sender's canonical cwd; it must match the recipient's unless `cross_cwd`.
+    pub cwd: String,
+    pub cross_cwd: bool,
+    pub dedupe_key: Option<String>,
+    pub body: String,
+}
+
+/// The row a send wrote (`created`) or reused (a byte-equal retry of the same dedupe key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sent {
+    pub id: i64,
+    pub created: bool,
+}
 
 /// Where a mail row is in its life. Every state but `Pending` is terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,16 +130,41 @@ impl Debug for MailRow {
     }
 }
 
-/// Mailbox errors. None carries a body. The send-path variants (unknown recipient, invalid
-/// message, dedupe conflict, rate limit, full mailbox, clock) arrive with `send` in P2-a1b.
+/// Mailbox errors. None carries a sender or a body.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum MailError {
+    /// No such session, or one in another cwd without `cross_cwd`: one variant and one text.
+    UnknownRecipient,
+    /// Names the field and the rule, never the content.
+    InvalidMessage(&'static str),
+    /// `id` holds the dedupe identity with a different body; nothing was written.
+    DedupeConflict {
+        id: i64,
+    },
+    RateLimited {
+        retry_after_ms: i64,
+    },
+    /// The recipient already holds `PENDING_MAX` pending rows.
+    MailboxFull,
+    Clock(&'static str),
     Store(StoreError),
 }
 
 impl Display for MailError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::UnknownRecipient => write!(f, "mail: no such recipient session"),
+            Self::InvalidMessage(why) => write!(f, "mail: invalid message: {why}"),
+            Self::DedupeConflict { id } => write!(
+                f,
+                "mail: dedupe key already used by mail {id} with a different body"
+            ),
+            Self::RateLimited { retry_after_ms } => {
+                write!(f, "mail: rate limited, retry in {retry_after_ms} ms")
+            }
+            Self::MailboxFull => write!(f, "mail: recipient has {PENDING_MAX} pending messages"),
+            Self::Clock(why) => write!(f, "mail: clock unreadable: {why}"),
             Self::Store(e) => write!(f, "{e}"),
         }
     }
@@ -108,6 +174,7 @@ impl std::error::Error for MailError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Store(e) => Some(e),
+            _ => None,
         }
     }
 }
@@ -159,12 +226,140 @@ pub fn get(db: &Connection, id: i64) -> Result<Option<MailRow>, MailError> {
     Ok(db.query_row(&sql, [id], mail_row).optional()?)
 }
 
+/// Send `mail` to its addressed session (I5-send, module docs): one `BEGIN IMMEDIATE`
+/// transaction with the clock read after the lock, then the recipient and cwd rule, the dedupe
+/// identity (before the caps, B29), the rate and pending caps, and the INSERT.
+pub fn send(
+    db: &mut Connection,
+    clock: &dyn LedgerClock,
+    mail: &NewMail,
+) -> Result<Sent, MailError> {
+    let sender = validate(mail)?;
+    let tx = write_transaction(db)?;
+    let now = clock.now_ms().map_err(|e| match e {
+        LedgerError::Clock(why) => MailError::Clock(why),
+        _ => MailError::Clock("unreadable"),
+    })?;
+    let to = mail.addressed_session_id.as_str();
+    let q = "SELECT cwd FROM sessions WHERE id=?1";
+    let cwd: Option<String> = tx.query_row(q, [to], |r| r.get(0)).optional()?;
+    // Absent, and present in another cwd, are one answer, so a send cannot probe for a session.
+    if !cwd.is_some_and(|c| mail.cross_cwd || cwd_equivalent(&c, &mail.cwd)) {
+        return Err(MailError::UnknownRecipient);
+    }
+    if let Some(sent) = prior(&tx, mail, &sender)? {
+        return Ok(sent);
+    }
+    check_caps(&tx, to, &sender, now)?;
+    let ins = tx.execute(
+        "INSERT INTO mail_messages (addressed_session_id, sender, cwd, cross_cwd, dedupe_key, \
+         body, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            to,
+            sender,
+            mail.cwd,
+            mail.cross_cwd,
+            mail.dedupe_key,
+            mail.body,
+            now
+        ],
+    );
+    if let Err(e) = ins {
+        // Defensive: under the write lock `prior` already saw any row the no-replace guard or
+        // the unique index refuses; should one appear anyway, classify it rather than leak SQL.
+        return prior(&tx, mail, &sender)?.ok_or_else(|| e.into());
+    }
+    let id = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(Sent { id, created: true })
+}
+
+/// Pure checks before any SQL; returns the cleaned sender. Messages name the rule, never content.
+fn validate(mail: &NewMail) -> Result<String, MailError> {
+    let bad = |why| Err(MailError::InvalidMessage(why));
+    if mail.body.is_empty() || mail.body.len() > MAIL_BODY_MAX {
+        return bad("body must be 1..=16384 bytes");
+    }
+    let key_ok = |k: &str| {
+        (1..=128).contains(&k.len())
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+    };
+    if !mail.dedupe_key.as_deref().is_none_or(key_ok) {
+        return bad("dedupe_key must match [A-Za-z0-9._:-]{1,128}");
+    }
+    if mail.cwd.is_empty() {
+        return bad("cwd must not be empty");
+    }
+    // `wake::clean_label`'s rule, mirrored until P2-a1c moves it here.
+    let sender: String = mail
+        .sender
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(SENDER_MAX_CHARS)
+        .collect();
+    if sender.is_empty() {
+        return bad("sender must not be empty once control characters are removed");
+    }
+    Ok(sender)
+}
+
+/// The row already holding `mail`'s dedupe identity, in any state: reused when its body is
+/// byte-equal, else `DedupeConflict`. A NULL key never dedupes.
+fn prior(tx: &Connection, mail: &NewMail, sender: &str) -> Result<Option<Sent>, MailError> {
+    let Some(key) = mail.dedupe_key.as_deref() else {
+        return Ok(None);
+    };
+    let q = "SELECT id, body FROM mail_messages WHERE addressed_session_id=?1 AND sender=?2 \
+             AND dedupe_key=?3";
+    let args = params![mail.addressed_session_id, sender, key];
+    let hit: Option<(i64, String)> = tx
+        .query_row(q, args, |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    match hit {
+        Some((id, body)) if body == mail.body => Ok(Some(Sent { id, created: false })),
+        Some((id, _)) => Err(MailError::DedupeConflict { id }),
+        None => Ok(None),
+    }
+}
+
+/// The rate caps over the last `RATE_WINDOW_MS` (per sender, then per recipient), then the
+/// pending cap. `retry_after_ms` is when the oldest row in the full window leaves it.
+fn check_caps(tx: &Connection, to: &str, sender: &str, now: i64) -> Result<(), MailError> {
+    let q = "SELECT COUNT(*), MIN(created_ms), COUNT(CASE WHEN sender=?2 THEN 1 END), \
+             MIN(CASE WHEN sender=?2 THEN created_ms END) FROM mail_messages \
+             WHERE addressed_session_id=?1 AND created_ms > ?3";
+    let since = now.saturating_sub(RATE_WINDOW_MS);
+    let (all, oldest, mine, my_oldest): (i64, Option<i64>, i64, Option<i64>) =
+        tx.query_row(q, params![to, sender, since], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+    let limited = |first: Option<i64>| MailError::RateLimited {
+        retry_after_ms: first.map_or(1, |f| {
+            f.saturating_add(RATE_WINDOW_MS).saturating_sub(now).max(1)
+        }),
+    };
+    if mine >= RATE_PER_SENDER_PER_MIN {
+        return Err(limited(my_oldest));
+    }
+    if all >= RATE_PER_RECIPIENT_PER_MIN {
+        return Err(limited(oldest));
+    }
+    let q = "SELECT COUNT(*) FROM mail_messages WHERE addressed_session_id=?1 AND state='pending'";
+    let pending: i64 = tx.query_row(q, [to], |r| r.get(0))?;
+    if pending >= PENDING_MAX {
+        return Err(MailError::MailboxFull);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::MailState::{Cancelled, Delivered, Pending, Poisoned};
     use super::*;
+    use crate::ledger::FakeClock;
     use crate::store::{ensure_schema, install_mailbox, install_mailbox_locked, mail_drift};
-    use crate::store::{MAIL_INDEXES, MAIL_TRIGGERS};
+    use crate::store::{SessionStore, MAIL_INDEXES, MAIL_TRIGGERS};
 
     const MOVE: &str = "mail: only a pending row changes, by an allowed transition";
     const DELIVER: &str = "state='delivered', delivered_msg_id=7, delivered_session_id='s1', \
@@ -358,8 +553,8 @@ NN state='bogus'";
         }
     }
 
-    /// A terminal row survives DELETE and `INSERT OR REPLACE` (which deletes without firing
-    /// DELETE triggers) by id or by dedupe identity; a pending row may go either way.
+    /// Every row survives `INSERT OR REPLACE` (which deletes without firing DELETE triggers) by
+    /// id or by dedupe identity (#89); a terminal row also survives DELETE, a pending one not.
     #[test]
     fn terminal_rows_frozen_delete() {
         let db = mem();
@@ -375,18 +570,89 @@ NN state='bogus'";
                 db.execute(&by_key, [&key]),
                 db.execute("DELETE FROM mail_messages WHERE id=?1", [id]),
             ];
-            for (r, how) in rs.into_iter().zip(["(replace)", "(replace)", "(delete)"]) {
-                if from.is_terminal() {
-                    let want = format!("mail: terminal rows are final {how}");
-                    assert!(
-                        err(r).contains(&want) && row(&db, id).state == from,
-                        "{want}"
-                    );
+            let replace = "mail: rows are final (replace)";
+            let wants = [replace, replace, "mail: terminal rows are final (delete)"];
+            for (r, want) in rs.into_iter().zip(wants) {
+                if from.is_terminal() || want == replace {
+                    let e = err(r);
+                    assert!(e.contains(want), "{from:?}: {e}");
                 } else {
-                    assert_eq!(r.unwrap(), 1, "{how}");
+                    assert_eq!(r.unwrap(), 1, "{want}");
                 }
             }
+            let kept = get(&db, id).unwrap().map(|r| r.state);
+            assert_eq!(kept, from.is_terminal().then_some(from));
         }
+    }
+
+    /// #89 + mutation m-rep: a REPLACE onto a pending row (by id, by dedupe identity, or a
+    /// plain INSERT of its key) is refused, so `attempts` and the body survive.
+    #[test]
+    fn replace_onto_pending_refused() {
+        let db = mem();
+        let id = row_in(&db, Pending);
+        (0..4).for_each(|_| assert_eq!(test_bump(&db, id), 1));
+        let before = row(&db, id);
+        let key = before.dedupe_key.clone();
+        let cols = "(id, addressed_session_id, sender, cwd, dedupe_key, body, created_ms)";
+        for verb in ["INSERT OR REPLACE", "INSERT"] {
+            let by_id = format!(
+                "{verb} INTO mail_messages {cols} VALUES (?1, 's1', 'kid', '/w', NULL, 'b', 2)"
+            );
+            let by_key = format!(
+                "{verb} INTO mail_messages {cols} VALUES (NULL, 's1', 'kid', '/w', ?1, 'b', 2)"
+            );
+            for r in [db.execute(&by_id, [id]), db.execute(&by_key, [&key])] {
+                let e = err(r);
+                assert!(e.contains("mail: rows are final (replace)"), "{verb}: {e}");
+            }
+        }
+        assert_eq!(row(&db, id), before);
+    }
+
+    /// #89: the transition trigger states `poisoned ⇔ attempts = 5` on its own, so it holds
+    /// even with the `poisoned` arm of the CASE weakened.
+    #[test]
+    fn poisoned_requires_five_attempts() {
+        let db = mem();
+        let weak = MAIL_TRIGGERS[0]
+            .1
+            .replace("NEW.attempts IS 5 AND OLD.attempts = 4", "1");
+        assert_ne!(weak, MAIL_TRIGGERS[0].1);
+        batch(&db, &format!("DROP TRIGGER mail_transition; {weak}"));
+        for n in 0..=4 {
+            let id = row_in(&db, Pending);
+            (0..n).for_each(|_| assert_eq!(test_bump(&db, id), 1));
+            for set in ["state='poisoned'", "state='poisoned', attempts=attempts+1"] {
+                let ok = n == 4 && set.contains('+');
+                let r = update(&db, id, set);
+                assert_eq!(r.is_ok(), ok, "at {n}: {set}: {r:?}");
+            }
+        }
+        let q = "SELECT COUNT(*) FROM mail_messages WHERE (state='poisoned') <> (attempts=5)";
+        assert_eq!(db.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    /// #89: the install's post-condition re-reads every guard's SQL. A TEMP table of the same
+    /// name captures the unqualified index DDL, so main is left without its guards and the
+    /// install refuses to commit.
+    #[test]
+    fn post_install_reverifies_sql() {
+        let db = Connection::open_in_memory().unwrap();
+        batch(
+            &db,
+            "CREATE TEMP TABLE mail_messages (id INTEGER PRIMARY KEY, addressed_session_id, \
+             sender, cwd, cross_cwd, dedupe_key, body, created_ms, state, attempts, \
+             delivered_msg_id, delivered_session_id, delivered_at_ms, terminal_reason)",
+        );
+        let e = install_err(&db);
+        assert!(
+            e.contains("does not match its expected SQL after install"),
+            "{e}"
+        );
+        let q = "SELECT COUNT(*) FROM main.sqlite_master WHERE name LIKE 'mail%'";
+        let left: i64 = db.query_row(q, [], |r| r.get(0)).unwrap();
+        assert!(db.is_autocommit() && left == 0, "rolled back: {left}");
     }
 
     /// The CHECKs alone (transition trigger dropped) tie `delivered` to all three fields.
@@ -481,8 +747,12 @@ NN state='bogus'";
         assert_eq!(object_sql(&db, "mail_dedupe"), MAIL_INDEXES[0].1);
         batch(&db, "DROP INDEX mail_rate");
         assert_eq!(repair_notes(&db), [note("index", "mail_rate")]);
-        // Duplicate keys make the unique rebuild a named conflict, rolled back.
-        batch(&db, plant);
+        // Duplicate keys (planted past the no-replace guard) make the unique rebuild a named
+        // conflict, rolled back.
+        batch(
+            &db,
+            &format!("{plant}; DROP TRIGGER mail_no_replace_terminal"),
+        );
         (0..2).for_each(|_| _ = test_insert(&db, Some("k")));
         let e = install_err(&db);
         assert!(e.contains("rows that index mail_dedupe rejects"), "{e}");
@@ -555,5 +825,312 @@ NN state='bogus'";
         batch(&holder, &stale);
         let e = install_err(&probe);
         assert!(e.contains("locked") || e.contains("busy"), "{e}");
+    }
+
+    /// A session DB holding `s1` in `/w` and `s2` in `/other`.
+    fn sdb() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        ensure_schema(&db).unwrap();
+        let q = "INSERT INTO sessions (id, created_at, updated_at, model, cwd) \
+                 VALUES (?1, 't', 't', 'm', ?2)";
+        for s in [["s1", "/w"], ["s2", "/other"]] {
+            db.execute(q, s).unwrap();
+        }
+        db
+    }
+
+    fn mail(to: &str, key: Option<&str>, body: &str) -> NewMail {
+        NewMail {
+            addressed_session_id: to.into(),
+            sender: "kid".into(),
+            cwd: "/w".into(),
+            cross_cwd: false,
+            dedupe_key: key.map(Into::into),
+            body: body.into(),
+        }
+    }
+
+    fn rows(db: &Connection) -> i64 {
+        db.query_row("SELECT COUNT(*) FROM mail_messages", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn sent(id: i64, created: bool) -> Sent {
+        Sent { id, created }
+    }
+
+    /// B1: no such session, with or without `cross_cwd`.
+    #[test]
+    fn send_unknown_recipient() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1));
+        let mut m = mail("nope", None, "hi");
+        for cross in [false, true] {
+            m.cross_cwd = cross;
+            let r = send(&mut db, &clock, &m);
+            assert!(matches!(r, Err(MailError::UnknownRecipient)), "{r:?}");
+        }
+        assert_eq!(rows(&db), 0);
+    }
+
+    /// B1c + mutation m-cwd: another cwd answers exactly as an absent session does.
+    #[test]
+    fn send_other_cwd_same_text_as_absent() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1));
+        let absent = send(&mut db, &clock, &mail("nope", None, "hi")).unwrap_err();
+        let other = send(&mut db, &clock, &mail("s2", None, "hi")).unwrap_err();
+        assert!(matches!(other, MailError::UnknownRecipient), "{other:?}");
+        assert_eq!(other.to_string(), absent.to_string());
+        assert_eq!(format!("{other:?}"), format!("{absent:?}"));
+        assert_eq!(rows(&db), 0);
+    }
+
+    #[test]
+    fn send_cross_cwd_allowed_with_flag() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1));
+        let mut m = mail("s2", None, "hi");
+        m.cross_cwd = true;
+        let s = send(&mut db, &clock, &m).unwrap();
+        let r = row(&db, s.id);
+        assert_eq!((s.created, r.cross_cwd, r.cwd.as_str()), (true, true, "/w"));
+    }
+
+    /// B2: a byte-equal retry reuses the row; the cleaned sender is the namespace.
+    #[test]
+    fn send_duplicate_reuses() {
+        let (mut db, clock) = (sdb(), FakeClock::new(7));
+        let first = send(&mut db, &clock, &mail("s1", Some("k"), "hi")).unwrap();
+        let mut again = mail("s1", Some("k"), "hi");
+        again.sender = "k\u{7}id".into();
+        clock.advance(5);
+        assert_eq!(
+            send(&mut db, &clock, &again).unwrap(),
+            sent(first.id, false)
+        );
+        let r = row(&db, first.id);
+        let got = (r.sender.as_str(), r.body.as_str(), r.created_ms, r.state);
+        assert_eq!(got, ("kid", "hi", 7, Pending));
+        assert_eq!((rows(&db), first.created), (1, true));
+        // Cleaning: control characters removed, then cut to 80 characters.
+        let mut long = mail("s1", None, "hi");
+        long.sender = format!("\u{1b}{}", "é".repeat(100));
+        let id = send(&mut db, &clock, &long).unwrap().id;
+        assert_eq!(row(&db, id).sender, "é".repeat(SENDER_MAX_CHARS));
+    }
+
+    /// B3 + mutation (g): another body under the same identity is a conflict and writes nothing.
+    #[test]
+    fn send_same_key_other_body_conflicts() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1));
+        let id = send(&mut db, &clock, &mail("s1", Some("k"), "hi"))
+            .unwrap()
+            .id;
+        let e = send(&mut db, &clock, &mail("s1", Some("k"), "secret")).unwrap_err();
+        assert!(
+            matches!(e, MailError::DedupeConflict { id: got } if got == id),
+            "{e:?}"
+        );
+        assert!(!e.to_string().contains("secret") && !format!("{e:?}").contains("secret"));
+        assert_eq!((rows(&db), row(&db, id).body.as_str()), (1, "hi"));
+        // Another sender or recipient is another namespace.
+        let mut m = mail("s1", Some("k"), "secret");
+        m.sender = "other".into();
+        assert!(send(&mut db, &clock, &m).unwrap().created);
+    }
+
+    /// B3t: a terminal row still holds its key; never a raw trigger error.
+    #[test]
+    fn send_same_key_after_terminal_reuses_or_conflicts() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1));
+        for (i, state) in [Delivered, Cancelled, Poisoned].into_iter().enumerate() {
+            let key = format!("t{i}");
+            let id = send(&mut db, &clock, &mail("s1", Some(&key), "hi"))
+                .unwrap()
+                .id;
+            match state {
+                Delivered => assert_eq!(test_ack(&db, id, 9).unwrap(), 1),
+                Cancelled => assert_eq!(update(&db, id, "state='cancelled'").unwrap(), 1),
+                _ => (0..5).for_each(|_| assert_eq!(test_bump(&db, id), 1)),
+            }
+            let same = send(&mut db, &clock, &mail("s1", Some(&key), "hi"));
+            assert_eq!(same.unwrap(), sent(id, false), "{state:?}");
+            let other = send(&mut db, &clock, &mail("s1", Some(&key), "x"));
+            let e = other.unwrap_err();
+            assert!(
+                matches!(e, MailError::DedupeConflict { id: got } if got == id),
+                "{e:?}"
+            );
+            assert_eq!(row(&db, id).state, state);
+        }
+        assert_eq!(rows(&db), 3);
+    }
+
+    /// B4
+    #[test]
+    fn send_null_key_never_dedupes() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1));
+        let a = send(&mut db, &clock, &mail("s1", None, "hi")).unwrap();
+        let b = send(&mut db, &clock, &mail("s1", None, "hi")).unwrap();
+        assert!(a.created && b.created && a.id != b.id);
+        assert_eq!(rows(&db), 2);
+    }
+
+    /// B5: every bad field is `InvalidMessage`, naming the rule, with no row.
+    #[test]
+    fn send_invalid_body_or_key() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1));
+        let big = "b".repeat(MAIL_BODY_MAX);
+        let mut bad = vec![mail("s1", None, ""), mail("s1", None, &format!("{big}b"))];
+        for k in ["", "a b", "ü", "k/1", &"k".repeat(129)] {
+            bad.push(mail("s1", Some(k), "hi"));
+        }
+        let mut m = mail("s1", None, "hi");
+        m.sender = "\u{7}\u{1b}\n".into();
+        bad.push(m.clone());
+        m.cwd = String::new();
+        bad.push(m);
+        for m in &bad {
+            let e = send(&mut db, &clock, m).unwrap_err();
+            assert!(matches!(e, MailError::InvalidMessage(_)), "{e:?}");
+        }
+        assert_eq!(rows(&db), 0);
+        let key = "aZ09._:-".repeat(16);
+        assert!(
+            send(&mut db, &clock, &mail("s1", Some(&key), &big))
+                .unwrap()
+                .created
+        );
+    }
+
+    #[test]
+    fn send_clock_error_writes_nothing() {
+        struct Broken;
+        impl LedgerClock for Broken {
+            fn now_ms(&self) -> Result<i64, LedgerError> {
+                Err(LedgerError::Clock("test"))
+            }
+        }
+        let mut db = sdb();
+        let e = send(&mut db, &Broken, &mail("s1", None, "hi")).unwrap_err();
+        assert!(
+            matches!(e, MailError::Clock("test")) && db.is_autocommit(),
+            "{e:?}"
+        );
+        assert_eq!(rows(&db), 0);
+    }
+
+    /// Sends `n` NULL-keyed mails from `sender` to `s1`; each must succeed.
+    fn burst(db: &mut Connection, clock: &FakeClock, sender: &str, n: usize) {
+        let mut m = mail("s1", None, "hi");
+        m.sender = sender.into();
+        for _ in 0..n {
+            assert!(send(db, clock, &m).unwrap().created);
+        }
+    }
+
+    fn limited(r: Result<Sent, MailError>) -> i64 {
+        match r {
+            Err(MailError::RateLimited { retry_after_ms }) => retry_after_ms,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// B6a: the 31st from one sender within 60 s, on the ledger clock.
+    #[test]
+    fn send_rate_cap_per_sender() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1_000));
+        burst(&mut db, &clock, "kid", 30);
+        clock.advance(10_000);
+        assert_eq!(
+            limited(send(&mut db, &clock, &mail("s1", None, "hi"))),
+            50_000
+        );
+        burst(&mut db, &clock, "other", 1);
+        clock.advance(50_000);
+        burst(&mut db, &clock, "kid", 1);
+        assert_eq!(rows(&db), 32);
+    }
+
+    /// B6b: the 121st for one recipient within 60 s, whatever the sender.
+    #[test]
+    fn send_rate_cap_per_recipient() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1_000));
+        for s in ["a", "b", "c", "d"] {
+            burst(&mut db, &clock, s, 30);
+        }
+        let mut m = mail("s1", None, "hi");
+        m.sender = "e".into();
+        assert_eq!(limited(send(&mut db, &clock, &m)), RATE_WINDOW_MS);
+        // Another recipient has its own window.
+        let mut other = mail("s2", None, "hi");
+        other.cross_cwd = true;
+        assert!(send(&mut db, &clock, &other).unwrap().created);
+        assert_eq!(rows(&db), 121);
+    }
+
+    /// Fills `s1` with `PENDING_MAX` old pending rows (outside every rate window).
+    fn fill_pending(db: &Connection) {
+        let q = "INSERT INTO mail_messages (addressed_session_id, sender, cwd, body, created_ms) \
+                 VALUES ('s1', 'old', '/w', 'b', 0)";
+        (0..PENDING_MAX).for_each(|_| _ = db.execute(q, []).unwrap());
+    }
+
+    /// B6c: 256 pending is full; a terminal row frees a slot.
+    #[test]
+    fn send_mailbox_full_256_pending() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1_000_000));
+        fill_pending(&db);
+        let r = send(&mut db, &clock, &mail("s1", None, "hi"));
+        assert!(matches!(r, Err(MailError::MailboxFull)), "{r:?}");
+        assert_eq!(update(&db, 1, "state='cancelled'").unwrap(), 1);
+        assert!(
+            send(&mut db, &clock, &mail("s1", None, "hi"))
+                .unwrap()
+                .created
+        );
+        assert_eq!(rows(&db), PENDING_MAX + 1);
+    }
+
+    /// B29 + mutation m-cap: a duplicate is answered before any cap.
+    #[test]
+    fn send_duplicate_beats_caps() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1_000));
+        let first = send(&mut db, &clock, &mail("s1", Some("k"), "hi")).unwrap();
+        burst(&mut db, &clock, "kid", 29);
+        limited(send(&mut db, &clock, &mail("s1", Some("k2"), "hi")));
+        let dup = send(&mut db, &clock, &mail("s1", Some("k"), "hi"));
+        assert_eq!(dup.unwrap(), sent(first.id, false));
+        let e = send(&mut db, &clock, &mail("s1", Some("k"), "x")).unwrap_err();
+        assert!(matches!(e, MailError::DedupeConflict { .. }), "{e:?}");
+        clock.advance(RATE_WINDOW_MS);
+        fill_pending(&db);
+        let dup = send(&mut db, &clock, &mail("s1", Some("k"), "hi"));
+        assert_eq!(dup.unwrap(), sent(first.id, false));
+    }
+
+    /// B40 + mutation (n): the key lives in the addressed session's namespace, so a retry to A
+    /// after A migrates to B reuses A's row rather than following the migration.
+    #[test]
+    fn send_dedupe_survives_migration() {
+        let path = temp_db("migrate");
+        let store = SessionStore::open_or_create(&path, "m", "/w").unwrap();
+        let a = store.session_id().to_string();
+        let mut db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "busy_timeout", 5000).unwrap();
+        let clock = FakeClock::new(1);
+        let first = send(&mut db, &clock, &mail(&a, Some("K"), "hi")).unwrap();
+        let (b, _) = store.create_continued_session(&a, 0, "m", "/w").unwrap();
+        store.mark_migrated(&a, "handoff", None).unwrap();
+        let q = "SELECT status FROM sessions WHERE id=?1";
+        let status: String = db.query_row(q, [&a], |r| r.get(0)).unwrap();
+        assert_eq!(status, "migrated");
+        let again = send(&mut db, &clock, &mail(&a, Some("K"), "hi"));
+        assert_eq!(again.unwrap(), sent(first.id, false));
+        assert_eq!((rows(&db), row(&db, first.id).addressed_session_id), (1, a));
+        // B's own namespace is separate: the same key to B is a new row.
+        assert!(
+            send(&mut db, &clock, &mail(&b, Some("K"), "hi"))
+                .unwrap()
+                .created
+        );
     }
 }

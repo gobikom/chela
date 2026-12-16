@@ -1365,7 +1365,7 @@ pub fn search(
 
 /// Same directory: equal strings, or both canonicalize to one path (`/tmp` and
 /// `/private/tmp`, a trailing slash). A missing path does not match a different string.
-fn cwd_equivalent(stored: &str, want: &str) -> bool {
+pub(crate) fn cwd_equivalent(stored: &str, want: &str) -> bool {
     if stored == want {
         return true;
     }
@@ -2416,7 +2416,9 @@ pub(crate) const MAIL_INDEXES: [(&str, &str); 3] = [
 
 /// The mailbox guard triggers (I5-store), compared like the ledger's. Every transition term is
 /// `IS`-based or on a NOT NULL column, so a NULL cannot skip it. An UPDATE cannot change an
-/// identity column, so only `INSERT OR REPLACE` can replace a row and needs its own guard.
+/// identity column, so only `INSERT OR REPLACE` can replace a row and needs its own guard: it
+/// refuses any existing row, pending too (#89), so a REPLACE never resets `attempts`. The guard
+/// keeps its #88 name so the drift repair replaces it in place.
 pub(crate) const MAIL_TRIGGERS: [(&str, &str); 4] = [
     (
         "mail_transition",
@@ -2436,6 +2438,7 @@ WHEN OLD.state <> 'pending'
     ELSE 0 END)
   OR (NEW.state IS NOT 'delivered' AND (NEW.delivered_msg_id IS NOT NULL
       OR NEW.delivered_session_id IS NOT NULL OR NEW.delivered_at_ms IS NOT NULL))
+  OR (NEW.state = 'poisoned') <> (NEW.attempts = 5)
 BEGIN SELECT RAISE(ABORT, 'mail: only a pending row changes, by an allowed transition'); END",
     ),
     (
@@ -2455,10 +2458,10 @@ BEGIN SELECT RAISE(ABORT, 'mail: terminal rows are final (delete)'); END",
     (
         "mail_no_replace_terminal",
         "CREATE TRIGGER mail_no_replace_terminal BEFORE INSERT ON mail_messages
-WHEN EXISTS (SELECT 1 FROM mail_messages m WHERE m.state <> 'pending'
-  AND (m.id = NEW.id OR (NEW.dedupe_key IS NOT NULL AND m.dedupe_key = NEW.dedupe_key
-       AND m.addressed_session_id = NEW.addressed_session_id AND m.sender = NEW.sender)))
-BEGIN SELECT RAISE(ABORT, 'mail: terminal rows are final (replace)'); END",
+WHEN EXISTS (SELECT 1 FROM mail_messages m WHERE m.id = NEW.id
+  OR (NEW.dedupe_key IS NOT NULL AND m.dedupe_key = NEW.dedupe_key
+      AND m.addressed_session_id = NEW.addressed_session_id AND m.sender = NEW.sender))
+BEGIN SELECT RAISE(ABORT, 'mail: rows are final (replace)'); END",
     ),
 ];
 
@@ -2498,7 +2501,7 @@ pub(crate) fn install_mailbox_locked(db: &Connection) -> Result<Vec<String>> {
     let Some((existed, stale)) = mail_drift(db)? else {
         return Ok(Vec::new()); // another opener fixed it while this one waited for the lock
     };
-    check_mail_objects(db, false)?;
+    check_mail_objects(db)?;
     db.execute_batch(MAIL_TABLE)
         .map_err(|e| mail_err("create table", &e))?;
     let mut notes = Vec::new();
@@ -2518,13 +2521,20 @@ pub(crate) fn install_mailbox_locked(db: &Connection) -> Result<Vec<String>> {
                 _ => mail_err(&format!("{kind} {name}"), &e),
             })?;
     }
-    check_mail_objects(db, true)?;
-    Ok(notes)
+    // #89: the post-condition re-reads every guard's full SQL, not only that it exists.
+    match mail_drift(db)? {
+        None => Ok(notes),
+        Some((false, _)) => Err(mail_conflict("mailbox table mail_messages is missing")),
+        Some((true, stale)) => Err(mail_conflict(&format!(
+            "mailbox {} {} does not match its expected SQL after install",
+            stale[0].1, stale[0].0
+        ))),
+    }
 }
 
 /// Before the DDL a mailbox name held by another object type is a named conflict (absent is
-/// fine); after it, every table and index must exist. The conflicting object is left in place.
-fn check_mail_objects(db: &Connection, must_exist: bool) -> Result<()> {
+/// fine). The conflicting object is left in place.
+fn check_mail_objects(db: &Connection) -> Result<()> {
     let indexes = MAIL_INDEXES.iter().map(|(n, _)| (*n, "index"));
     for (name, kind) in std::iter::once(("mail_messages", "table")).chain(indexes) {
         let q = "SELECT type FROM sqlite_master WHERE name=?1 COLLATE NOCASE AND type<>'trigger'";
@@ -2536,7 +2546,6 @@ fn check_mail_objects(db: &Connection, must_exist: bool) -> Result<()> {
             Some(t) if t != kind => {
                 format!("mailbox {kind} {name} is blocked by a {t} of that name")
             }
-            None if must_exist => format!("mailbox {kind} {name} is missing"),
             _ => continue,
         };
         return Err(mail_conflict(&why));
