@@ -22,13 +22,15 @@ use chela_context::{ConversationMessage, Session, SessionStore, StoreError};
 
 /// What the P2-c2 poller reads (R2 F2): `idle` while no turn runs; the rows the last turn
 /// delivered; the ids this process holds unacked (not eligible); `disabled` after ownership
-/// was lost, when the process never drains again.
+/// was lost, when the process never drains again; `turns_ended` counts turn ends (a manual
+/// compaction is one too), so a poller that missed the idle edge still sees a turn end.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MailStatus {
     pub idle: bool,
     pub acks_this_turn: u32,
     pub excluded: Vec<i64>,
     pub disabled: bool,
+    pub turns_ended: u64,
 }
 
 /// One injected row: its carrying message, the mail turn it was injected in, and the sha256 of
@@ -52,6 +54,7 @@ pub(crate) struct Inbound {
     /// Rows charged an attempt in this turn: each at most once.
     bumped: HashSet<i64>,
     acks: u32,
+    turns_ended: u64,
     status: Arc<Mutex<MailStatus>>,
     pub(crate) clock: Box<dyn LedgerClock + Send>,
 }
@@ -69,6 +72,7 @@ impl Default for Inbound {
             turn: 0,
             bumped: HashSet::new(),
             acks: 0,
+            turns_ended: 0,
             status: Arc::new(Mutex::new(idle)),
             clock: Box::new(SystemClock),
         }
@@ -98,6 +102,7 @@ impl Inbound {
             acks_this_turn: self.acks,
             excluded,
             disabled: self.disabled,
+            turns_ended: self.turns_ended,
         };
     }
 
@@ -111,6 +116,7 @@ impl Inbound {
     /// R3 B-1: re-offered rows become eligible when the turn ends, not when the next starts.
     pub(crate) fn turn_end(&mut self) {
         self.reoffer.clear();
+        self.turns_ended += 1;
         self.publish(true);
     }
 
@@ -501,6 +507,16 @@ mod tests {
         assert_eq!((st.idle, st.acks_this_turn, st.excluded), (true, 1, vec![]));
     }
 
+    /// The poller's turn-end counter (P2-c2): once per turn, a rolled-back one included.
+    #[test]
+    fn turns_ended_counts_every_turn_end() {
+        let mut h = h();
+        h.turn(vec![Step::Text]).unwrap();
+        assert_eq!(h.status().turns_ended, 1);
+        assert!(h.turn(vec![Step::Fail(true), Step::Fail(false)]).is_err());
+        assert_eq!(h.status().turns_ended, 2);
+    }
+
     /// B8: two boundaries in one turn inject the row once. Mutation (b) reds this.
     #[test]
     fn b8_two_boundaries_inject_once() {
@@ -734,11 +750,7 @@ mod tests {
                 assert!(h.committed(m).is_empty() && h.carrying(m).is_empty());
             }
             h.rt.mail.turn_end();
-            assert_eq!(
-                h.status().excluded,
-                Vec::<i64>::new(),
-                "eligible after the turn"
-            );
+            assert!(h.status().excluded.is_empty(), "eligible after the turn");
             h.turn(vec![Step::Text]).unwrap();
             assert_eq!(h.delivered(m1), h.delivered(m2), "one group message");
         }
@@ -762,7 +774,7 @@ mod tests {
             rt.mail.drain(&mut rt.session, rt.session_store.as_ref());
             assert_eq!((h.carrying(m).len(), h.status().idle), (0, false));
             h.rt.mail.turn_end();
-            assert_eq!(h.status().excluded, Vec::<i64>::new());
+            assert!(h.status().excluded.is_empty(), "eligible after the turn");
             let r = h.row(m);
             let want = if k < 5 {
                 MailState::Pending
