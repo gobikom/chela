@@ -1932,7 +1932,8 @@ chela-tui = 4500
 # 19146 -> 19160 (chela#1412 chela#1429 g3 fix round 1): exact +14, bare --result filename uses the current directory, Anthropic env probe reads like the resolver, resume_hint helper. Measured 19146 at cc7946da, 19160 at this head via scripts/loc-gate.sh. No cap lowered.
 # 19255 -> 19315 (B-FX #58/#60/#61, loc_bump): exact +60, TTY_LOCK with bounded forced restore, OWNED published with the claim, BusyEcho only while owned, retryable RESTORE_FAILED, the sweep/restore seams and restore-before-report order, the SIGINT mutex released before the idle hint. Measured 19255 at base 3cff35a, 19315 at head, via scripts/loc-gate.sh. No cap lowered.
 # 19315 -> 19343 (B-FX fix round 1, loc_bump): exact +28, idle hints on a helper thread with a bounded fallback (note_or, signal_hint_sink), the duplicate loop flush removed, the stated worst-case bound, bounded session second-signal line and escape-write error. Measured 19315 at 227c25f, 19343 at head, via scripts/loc-gate.sh. No cap lowered.
-chela = 19343
+# 19343 -> 19696 (chela#1388 P1-b, loc_bump): exact +353, the read-only `chela tasks list|show` CLI (tasks_cli.rs) and its main.rs wiring. Measured 19343 at base 4da60254, 19696 at head via scripts/loc-gate.sh. No cap lowered.
+chela = 19696
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2310,7 +2311,8 @@ chela = 19343
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 96094
+max = 96447
+# feat/1388-p1b-tasks-cli: total 96094 -> 96447, the chela raise above (+353). Measured 96094 at origin/main 4da60254, 96447 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p1a2b-ledger-typed-events: total 95854 -> 96094, the chela-context raise above (+240). Measured 95854 at origin/main 65e55a6b, 96052 at 75c2e9f2, 96094 at this head via scripts/loc-gate.sh. No cap lowered.
 # fix/bfx-forced-exit-bounded resync onto main d273e8ee merged with origin/main d273e8ee: total 95359 to 95460, this PR adds 101 over its base 95098. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p1a2-ledger-lease resync onto main 85157e7f merged with origin/main 85157e7f: total 95460 to 95854, this PR adds 394 over its base 95359. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
