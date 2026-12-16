@@ -48,6 +48,8 @@ pub enum StoreError {
     OwnershipLost,
     /// A model `set_goal` tried to replace a goal the operator (or a parent session) set.
     GoalProtected,
+    /// The ledger clock an acking save reads could not be read; the save wrote nothing (#95).
+    Clock(String),
 }
 
 impl Display for StoreError {
@@ -56,6 +58,7 @@ impl Display for StoreError {
             Self::Io(e) => write!(f, "{e}"),
             Self::Sql(e) => write!(f, "{e}"),
             Self::Session(e) => write!(f, "{e}"),
+            Self::Clock(e) => write!(f, "ledger clock: {e}"),
             Self::GoalProtected => write!(f, "the session goal was set by the operator or a parent session; set_goal cannot replace it — ask the operator to change it with /goal"),
             Self::OwnershipLost => write!(f, "session ownership was taken by another chela process (heartbeat lapsed >120s) — this session's persistence is now read-only"),
         }
@@ -586,6 +589,23 @@ impl SessionStore {
     }
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// P2-b: this session's pending mail to inject now ([`mailbox::pull_pending`]), on the
+    /// store's own connection and owner token.
+    pub fn mail_pull(
+        &self,
+        exclude: &HashSet<i64>,
+    ) -> std::result::Result<Vec<mailbox::MailRow>, mailbox::MailError> {
+        mailbox::pull_pending(&self.db, &self.session_id, &self.owner_token, exclude)
+    }
+
+    /// P2-b: one owning-turn attempt on mail row `id` ([`mailbox::bump_attempt`]).
+    pub fn mail_bump(
+        &mut self,
+        id: i64,
+    ) -> std::result::Result<mailbox::MailState, mailbox::MailError> {
+        mailbox::bump_attempt(&mut self.db, id, &self.session_id, &self.owner_token)
     }
 
     /// chela#999 PR-3: a second connection for the `--proactive` budget (own handle, as the
@@ -1812,8 +1832,9 @@ pub struct GoalRow {
 }
 
 impl Drop for SessionStore {
-    /// Releases the row; a `migrated` row keeps its status (P2-a2), so a successor's
-    /// `mailbox_set` and history readers still see it migrated after the process exits.
+    /// Releases the row; a `migrated` row keeps its status (P2-a2), so history readers still
+    /// see it migrated after the process exits. A successor's `mailbox_set` keys on
+    /// `migrated_at`, which this never clears.
     fn drop(&mut self) {
         if let Some(stop) = &self.heartbeat_stop {
             stop.store(true, Ordering::Relaxed);
@@ -2046,7 +2067,7 @@ fn sync_and_ack_in_tx(
     if !acks.is_empty() {
         let now = clock
             .now_ms()
-            .map_err(|e| StoreError::Io(std::io::Error::other(format!("ledger clock: {e}"))))?;
+            .map_err(|e| StoreError::Clock(e.to_string()))?;
         for &ack in acks {
             let msg = session.messages.iter().find(|m| m.id == ack.message_id);
             let outcome = mailbox::ack_in_tx(tx, session_id, owner_token, msg, ack, now)?;
