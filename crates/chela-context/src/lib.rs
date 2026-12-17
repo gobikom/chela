@@ -49,8 +49,8 @@ pub use session::{
 };
 pub use store::{
     fts_quote, open_read_only, search, session_messages, ArchivedTaskRecord, ContinueContext,
-    GoalRow, ReadOnlyDb, ResumedState, SearchError, SearchResult, Selected, SessionHit,
-    SessionMessage, SessionMessagesError, SessionStore, SessionSummary, StoreError,
+    GoalRow, LedgerProbe, ReadOnlyDb, ResumedState, SearchError, SearchResult, Selected,
+    SessionHit, SessionMessage, SessionMessagesError, SessionStore, SessionSummary, StoreError,
 };
 pub use tool_cache::{
     cache_policy_for, CachePolicy, CacheStats, ContentWitness, FileFingerprint, HitKind,
