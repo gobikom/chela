@@ -242,6 +242,19 @@ struct Balance {
     /// counted. The reset veto reads this count, not the micro sum (chela#47.4).
     live: usize,
     generation: u64,
+    /// A task end asked for a reset while a carve was live (chela#47.1): applied when the last
+    /// live carve is charged or refunded.
+    pending_reset: bool,
+}
+
+/// What [`TaskGuard::request_reset`] did (chela#47.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetOutcome {
+    /// The task balance was reset now.
+    Applied,
+    /// A carve is live: the reset is recorded as pending and applies when the last live carve
+    /// ends (charge or refund).
+    Pending,
 }
 
 /// A read-only view of the task balance, for tests under the `test-hooks` feature (chela#47.4).
@@ -252,6 +265,7 @@ pub struct BalanceView {
     pub carved: i64,
     pub live: usize,
     pub generation: u64,
+    pub pending_reset: bool,
 }
 
 pub struct TaskGuard {
@@ -271,7 +285,7 @@ impl std::fmt::Debug for TaskGuard {
             .balance
             .try_lock()
             .ok()
-            .map(|b| (b.spent, b.carved, b.live, b.generation));
+            .map(|b| (b.spent, b.carved, b.live, b.generation, b.pending_reset));
         f.debug_struct("TaskGuard")
             .field("cap", &self.cap)
             .field("balance", &balance)
@@ -287,6 +301,7 @@ impl From<&Balance> for BalanceView {
             carved: b.carved,
             live: b.live,
             generation: b.generation,
+            pending_reset: b.pending_reset,
         }
     }
 }
@@ -324,7 +339,35 @@ impl TaskGuard {
         }
         balance.spent = 0;
         balance.generation += 1;
+        balance.pending_reset = false;
         Ok(())
+    }
+
+    /// chela#47.1: the task-end reset. Resets now, or, while a carve is live, records the
+    /// reset as pending and applies it when the last live carve ends (charge or refund).
+    /// [`Self::reset`] stays strict (it refuses with `ResetWhileOutstanding`); this is the
+    /// path that defers instead of dropping the reset.
+    pub fn request_reset(&self) -> ResetOutcome {
+        let mut balance = self.balance.lock().unwrap();
+        if balance.live > 0 || balance.carved > 0 {
+            balance.pending_reset = true;
+            return ResetOutcome::Pending;
+        }
+        balance.spent = 0;
+        balance.generation += 1;
+        balance.pending_reset = false;
+        ResetOutcome::Applied
+    }
+
+    /// Apply the pending reset once no carve is live (chela#47.1); true when it applied.
+    fn apply_pending_reset(balance: &mut Balance) -> bool {
+        if balance.pending_reset && balance.live == 0 && balance.carved == 0 {
+            balance.spent = 0;
+            balance.generation += 1;
+            balance.pending_reset = false;
+            return true;
+        }
+        false
     }
 
     /// The remaining task allowance in micro-USD, or `None` when there is no task cap (the
@@ -396,23 +439,41 @@ impl Carve {
         self.micros
     }
     pub fn charge(mut self) {
-        let mut balance = self.guard.balance.lock().unwrap();
-        balance.carved = (balance.carved - self.micros).max(0);
-        balance.spent = balance.spent.saturating_add(self.micros);
-        if self.micros > 0 {
-            balance.live = balance.live.saturating_sub(1);
+        let applied = {
+            let mut balance = self.guard.balance.lock().unwrap();
+            balance.carved = (balance.carved - self.micros).max(0);
+            balance.spent = balance.spent.saturating_add(self.micros);
+            if self.micros > 0 {
+                balance.live = balance.live.saturating_sub(1);
+            }
+            self.done = true;
+            TaskGuard::apply_pending_reset(&mut balance)
+        };
+        if applied {
+            self.guard.warning(
+                "budget_reset_pending_applied",
+                "the pending task budget reset was applied when the last live carve ended",
+            );
         }
-        self.done = true;
     }
 }
 
 impl Drop for Carve {
     fn drop(&mut self) {
         if !self.done {
-            let mut balance = self.guard.balance.lock().unwrap();
-            balance.carved = (balance.carved - self.micros).max(0);
-            if self.micros > 0 {
-                balance.live = balance.live.saturating_sub(1);
+            let applied = {
+                let mut balance = self.guard.balance.lock().unwrap();
+                balance.carved = (balance.carved - self.micros).max(0);
+                if self.micros > 0 {
+                    balance.live = balance.live.saturating_sub(1);
+                }
+                TaskGuard::apply_pending_reset(&mut balance)
+            };
+            if applied {
+                self.guard.warning(
+                    "budget_reset_pending_applied",
+                    "the pending task budget reset was applied when the last live carve ended",
+                );
             }
         }
     }
@@ -1988,5 +2049,71 @@ mod tests {
         assert_eq!(uncapped.balance().live, 0);
         assert!(uncapped.reset().is_ok());
         drop(zero);
+    }
+
+    /// chela#47.1: a task-end reset while a carve is live is recorded as pending and applies
+    /// when the last live carve ends (charge or refund), bumping the generation once.
+    #[test]
+    fn request_reset_pends_while_carves_are_live_and_applies_on_last_carve_end() {
+        let db = Db::new();
+        for charge_first in [true, false] {
+            let guard = guard10(&db);
+            guard.carve(Some(3)).unwrap().charge();
+            let child = guard.carve(Some(4)).unwrap();
+            assert_eq!(guard.request_reset(), ResetOutcome::Pending);
+            let b = guard.balance();
+            assert!(b.pending_reset);
+            assert_eq!((b.spent, b.carved, b.live, b.generation), (3, 4, 1, 0));
+            // Still pending while the carve is live: nothing reset.
+            assert_eq!(guard.request_reset(), ResetOutcome::Pending);
+            assert_eq!(guard.remaining(), Some(3));
+            if charge_first {
+                child.charge();
+            } else {
+                drop(child);
+            }
+            let b = guard.balance();
+            assert!(!b.pending_reset, "charge_first={charge_first}");
+            assert_eq!((b.spent, b.carved, b.live, b.generation), (0, 0, 0, 1));
+            assert_eq!(guard.remaining(), Some(10));
+        }
+    }
+
+    /// chela#47.1: with no live carve a requested reset applies now; a second live carve keeps
+    /// the pending flag until the last one ends.
+    #[test]
+    fn request_reset_applies_now_when_idle_and_waits_for_the_last_of_two() {
+        let db = Db::new();
+        let guard = guard10(&db);
+        guard.carve(Some(3)).unwrap().charge();
+        assert_eq!(guard.request_reset(), ResetOutcome::Applied);
+        assert_eq!(guard.remaining(), Some(10));
+        let a = guard.carve(Some(2)).unwrap();
+        let b = guard.carve(Some(2)).unwrap();
+        assert_eq!(guard.request_reset(), ResetOutcome::Pending);
+        drop(a);
+        assert!(guard.balance().pending_reset, "still one carve live");
+        drop(b);
+        let bal = guard.balance();
+        assert!(!bal.pending_reset);
+        assert_eq!((bal.spent, bal.generation), (0, 2));
+    }
+
+    /// The pending reset applied at the last carve end is announced on the warning channel.
+    #[test]
+    fn pending_reset_applied_warning_names_the_code() {
+        let db = Db::new();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let ledger = BudgetLedger::new(db.0.join("budget.db"), 1_000_000);
+        let guard = std::sync::Arc::new(
+            TaskGuard::new(ledger, None, Some(10))
+                .with_warning(move |code, _| sink.lock().unwrap().push(code)),
+        );
+        let child = guard.carve(Some(5)).unwrap();
+        assert_eq!(guard.request_reset(), ResetOutcome::Pending);
+        assert!(seen.lock().unwrap().is_empty());
+        drop(child);
+        assert_eq!(*seen.lock().unwrap(), ["budget_reset_pending_applied"]);
     }
 }

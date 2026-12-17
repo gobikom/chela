@@ -65,6 +65,17 @@ pub const ROOT_IDS_ENV: &str = "CHELA_SUBAGENT_ROOT_IDS";
 pub const TASK_BUDGET_ENV: &str = "CHELA_TASK_BUDGET_USD";
 /// Default share of the parent's remaining task allowance carved for a child (D-a).
 pub const DEFAULT_SUBAGENT_BUDGET_SHARE: f64 = 0.25;
+
+/// Clamp a child's budget share into (0, 1] (D-a): NaN or non-positive is the default share,
+/// above one is one. One place so `Ceiling::with_budget` and the config parser agree.
+#[must_use]
+pub fn clamp_subagent_budget_share(share: f64) -> f64 {
+    if share.is_nan() || share <= 0.0 {
+        DEFAULT_SUBAGENT_BUDGET_SHARE
+    } else {
+        share.min(1.0)
+    }
+}
 /// Env the rendered launch data lists for removal, since each can undo a narrowed grant (the
 /// sandbox ones steer mounts and filesystem mode). `spawn_with` applies it.
 const SCRUBBED_ENV: [&str; 5] = [
@@ -392,6 +403,14 @@ impl Ceiling {
         &self.parent.approval_tools
     }
 
+    /// The paid-API task guard this ceiling carves from (chela#43 P3-a2b-2), if a budget is
+    /// wired. Lets the wiring check (chela main) prove the ceiling and the paid-budget client
+    /// hold the same `Arc`: one task balance for parent spend and live child carves.
+    #[must_use]
+    pub fn budget_guard(&self) -> Option<&Arc<TaskGuard>> {
+        self.budget.as_ref().map(|(guard, _)| guard)
+    }
+
     /// Approve more absolute programs a child may run (e.g. a test's fake chela). Only the
     /// parent's construction calls this; a grant cannot add one. Each is resolved once, here
     /// (#106): the file it names now is the one approved, so a symlink retargeted later is
@@ -418,12 +437,7 @@ impl Ceiling {
     /// mode) and is not folded in (D-c).
     #[must_use]
     pub fn with_budget(mut self, guard: Arc<TaskGuard>, share: f64) -> Self {
-        let share = if share.is_nan() || share <= 0.0 {
-            DEFAULT_SUBAGENT_BUDGET_SHARE
-        } else {
-            share.min(1.0)
-        };
-        self.budget = Some((guard, share));
+        self.budget = Some((guard, clamp_subagent_budget_share(share)));
         self
     }
 
@@ -949,6 +963,14 @@ impl Drop for Spawner {
 }
 
 impl PreparedSpawn {
+    /// The task-budget carve this launch holds, in micro-USD (chela#43 P3-a2b-2), or `None`
+    /// when no budget was admitted. Before `spawn_with` returns `Ok` it is a hold, refunded if
+    /// the spawn fails; on `Ok` it is charged. Lets the launcher say a failed start was refunded.
+    #[must_use]
+    pub fn carve_micros(&self) -> Option<i64> {
+        self.carve.as_ref().map(Carve::micros)
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     #[must_use]
     pub fn argv(&self) -> &[String] {

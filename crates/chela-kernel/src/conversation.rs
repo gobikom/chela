@@ -143,6 +143,19 @@ impl LiveSink for ObserverSink<'_> {
     }
 }
 
+/// What a task-end budget reset did (chela#47.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskBudgetReset {
+    /// The client has no task budget guard.
+    #[default]
+    NoBudget,
+    /// The task balance was reset now.
+    Applied,
+    /// A carve is live: the reset is recorded as pending and applies when the last live carve
+    /// ends (charged or refunded); the observer is told so now.
+    Pending,
+}
+
 pub trait ApiClient {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError>;
 
@@ -326,7 +339,12 @@ pub trait ApiClient {
     /// chela#1239: deadline for the next attempt's response headers. `None` clears it. Forward this.
     fn set_attempt_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
 
-    fn reset_task_budget(&mut self) {}
+    /// chela#47.1: reset the task balance at task end. A guard with a live child carve
+    /// records the reset as pending ([`TaskBudgetReset::Pending`]) and applies it when the
+    /// last live carve ends; the runtime tells the observer.
+    fn reset_task_budget(&mut self) -> TaskBudgetReset {
+        TaskBudgetReset::NoBudget
+    }
 
     /// Optional per-wire-send budget guard. Transport wrappers forward it only
     /// to the active client and clear it when the attempt ends.
@@ -450,8 +468,8 @@ impl ApiClient for Box<dyn ApiClient> {
         (**self).take_failed_calls()
     }
 
-    fn reset_task_budget(&mut self) {
-        (**self).reset_task_budget();
+    fn reset_task_budget(&mut self) -> TaskBudgetReset {
+        (**self).reset_task_budget()
     }
 
     fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
@@ -5158,7 +5176,15 @@ where
             delegation_info: self.delegation_info.take(),
         };
         self.completed_tasks.push(completed.clone());
-        self.api_client.reset_task_budget();
+        // chela#47.1: a reset refused while a child carve is live is pending and applies when
+        // the last carve ends; the observer sees that at task end, not only later.
+        if self.api_client.reset_task_budget() == TaskBudgetReset::Pending {
+            self.observer.on_kernel_note(
+                "budget_reset_pending",
+                "task budget reset is pending: a child carve is still live; it will apply when \
+                 the last carve ends",
+            );
+        }
 
         // chela#554 review I1: the archived task's step tracking must not
         // survive into the NEXT task — a delegation-born or restored task
@@ -8373,8 +8399,9 @@ mod tests {
     use super::{
         apply_task_tool_call, done_reported_success, phase_recall_query, reported_success_field,
         ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, PreCompactOutcome,
-        RuntimeError, SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome, ToolError,
-        ToolExecutor, TurnEnd, TurnObserver, TurnSummary, DONE_TOOL, INTERRUPT_NOT_STARTED,
+        RuntimeError, SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome,
+        TaskBudgetReset, ToolError, ToolExecutor, TurnEnd, TurnObserver, TurnSummary, DONE_TOOL,
+        INTERRUPT_NOT_STARTED,
     };
     use crate::compact::{CompactTrigger, CompactionConfig, CompactionOutcome};
     use crate::permissions::PermissionPolicy;
@@ -16240,6 +16267,42 @@ for line in sys.stdin:
             Some(AcStatus::Pending),
             "fresh task: no stale inference"
         );
+    }
+
+    /// chela#47.1: a task-end budget reset deferred by a live carve tells the observer.
+    #[test]
+    fn archive_completed_task_reports_a_pending_budget_reset_to_the_observer() {
+        struct PendingReset;
+        impl ApiClient for PendingReset {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                unreachable!("not streamed in this test")
+            }
+            fn reset_task_budget(&mut self) -> TaskBudgetReset {
+                TaskBudgetReset::Pending
+            }
+        }
+        struct Notes(Rc<RefCell<Vec<(String, String)>>>);
+        impl TurnObserver for Notes {
+            fn on_kernel_note(&mut self, code: &str, message: &str) {
+                self.0
+                    .borrow_mut()
+                    .push((code.to_string(), message.to_string()));
+            }
+        }
+        let notes = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            PendingReset,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_observer(Box::new(Notes(notes.clone())));
+        runtime.archive_completed_task(crate::TaskOutcome::Done);
+        let seen = notes.borrow();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].0, "budget_reset_pending");
+        assert!(seen[0].1.contains("carve"), "{seen:?}");
     }
 
     // Warden I1 (review): archiving a task must reset step tracking — a
