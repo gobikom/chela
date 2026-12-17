@@ -2070,11 +2070,24 @@ impl ChelaToolExecutor {
             .map_err(|e| format!("content_store: cannot read {file}: {e}"))?;
         chela_policy::process_registry::seam("content-store-read");
         if let Some(ref redactor) = self.redactor {
-            if !redactor.is_empty() && redactor.contains_secret(&String::from_utf8_lossy(&bytes)) {
-                return Err(
-                    "content_store: content contains a configured secret value — write rejected"
-                        .to_string(),
-                );
+            if !redactor.is_empty() {
+                // chela#132: the redactor scans a strict UTF-8 view only. The pre-#130
+                // `read_to_string` refused non-UTF-8 here with this io error; keep that
+                // refusal and its text so a UTF-16/Latin-1 copy of a secret is not
+                // stored unscanned (the bytes read above are still what gets stored).
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    let e = std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "stream did not contain valid UTF-8",
+                    );
+                    format!("content_store: cannot read {file}: {e}")
+                })?;
+                if redactor.contains_secret(text) {
+                    return Err(
+                        "content_store: content contains a configured secret value — write rejected"
+                            .to_string(),
+                    );
+                }
             }
         }
 
@@ -11185,6 +11198,106 @@ mod tests {
             assert!(std::fs::symlink_metadata(fx.root.join("note.txt"))
                 .expect("swapped")
                 .is_symlink());
+        }
+
+        /// chela#132 (mutation: switch back to the lossy decode): with a redactor set the
+        /// content is scanned as strict UTF-8 only. A UTF-16 copy of a configured secret and
+        /// Latin-1 bytes are both refused with the pre-#130 `read_to_string` error text, and
+        /// nothing reaches the store.
+        #[test]
+        fn redactor_refuses_non_utf8() {
+            let fx = Fixture::new("cstore-nonutf8");
+            let secret = "sekritvalue123456";
+            // UTF-16LE with its BOM, as a real UTF-16 file carries it (FF FE is invalid UTF-8).
+            let mut utf16: Vec<u8> = vec![0xFF, 0xFE];
+            for unit in secret.encode_utf16() {
+                utf16.extend_from_slice(&unit.to_le_bytes());
+            }
+            std::fs::write(fx.root.join("utf16.txt"), &utf16).expect("seed utf16");
+            std::fs::write(fx.root.join("latin1.txt"), b"caf\xe9 sekritvalue123456\n")
+                .expect("seed latin1");
+            let secrets: std::collections::HashMap<String, String> =
+                [("CSTORE_SECRET".to_string(), secret.to_string())].into();
+            let store = std::sync::Arc::new(std::sync::Mutex::new(
+                chela_store::ContentStore::open(&scratch("cstore-nonutf8-db")),
+            ));
+            let mut ex = fx
+                .executor()
+                .with_content_store(store.clone())
+                .with_redactor(chela_context::redactor::SecretRedactor::new(&secrets));
+            for name in ["utf16.txt", "latin1.txt"] {
+                let path = fx.root.join(name).to_string_lossy().into_owned();
+                let error = run(&mut ex, "content_store", &json!({"file": path})).expect_err(name);
+                assert!(error.contains("cannot read"), "{name}: {error}");
+                assert!(
+                    error.contains("stream did not contain valid UTF-8"),
+                    "{name}: {error}"
+                );
+            }
+            let kept = store
+                .lock()
+                .expect("lock")
+                .list(&chela_store::ListFilter::default())
+                .expect("list");
+            assert!(kept.is_empty(), "nothing stored: {kept:?}");
+        }
+
+        /// chela#132 invariant: a UTF-8 secret is still caught by the strict scan and the
+        /// write is rejected before the store is touched.
+        #[test]
+        fn redactor_scans_strict_utf8() {
+            let fx = Fixture::new("cstore-strict");
+            let secret = "sekritvalue123456";
+            std::fs::write(fx.root.join("leak.txt"), format!("token {secret}\n"))
+                .expect("seed leak");
+            let secrets: std::collections::HashMap<String, String> =
+                [("CSTORE_SECRET".to_string(), secret.to_string())].into();
+            let store = std::sync::Arc::new(std::sync::Mutex::new(
+                chela_store::ContentStore::open(&scratch("cstore-strict-db")),
+            ));
+            let mut ex = fx
+                .executor()
+                .with_content_store(store.clone())
+                .with_redactor(chela_context::redactor::SecretRedactor::new(&secrets));
+            let path = fx.root.join("leak.txt").to_string_lossy().into_owned();
+            let error = run(&mut ex, "content_store", &json!({"file": path})).expect_err("secret");
+            assert!(
+                error.contains("configured secret value \u{2014} write rejected"),
+                "{error}"
+            );
+            let kept = store
+                .lock()
+                .expect("lock")
+                .list(&chela_store::ListFilter::default())
+                .expect("list");
+            assert!(kept.is_empty(), "nothing stored: {kept:?}");
+        }
+
+        /// chela#132: without a redactor, non-UTF-8 bytes are stored and load back as bytes,
+        /// exactly as before #130.
+        #[test]
+        fn no_redactor_stores_bytes() {
+            let fx = Fixture::new("cstore-noredact");
+            let raw: &[u8] = &[0x73, 0x00, 0x65, 0x00, 0xff, 0xfe];
+            std::fs::write(fx.root.join("utf16.txt"), raw).expect("seed utf16");
+            let store = std::sync::Arc::new(std::sync::Mutex::new(
+                chela_store::ContentStore::open(&scratch("cstore-noredact-db")),
+            ));
+            let mut ex = fx.executor().with_content_store(store.clone());
+            let path = fx.root.join("utf16.txt").to_string_lossy().into_owned();
+            run(&mut ex, "content_store", &json!({"file": path})).expect("stored");
+            let kept = store
+                .lock()
+                .expect("lock")
+                .list(&chela_store::ListFilter::default())
+                .expect("list");
+            assert_eq!(kept.len(), 1, "{kept:?}");
+            let loaded = store
+                .lock()
+                .expect("lock")
+                .load(&kept[0].ref_id, None)
+                .expect("load");
+            assert_eq!(loaded, raw);
         }
 
         /// Review r1 (#934): a symlink inside the trusted root that points outside it, passed

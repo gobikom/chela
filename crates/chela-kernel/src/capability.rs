@@ -25,7 +25,10 @@
 //! and has the `dev:ino` the parent saw ([`ROOT_IDS_ENV`]). After startup, a root replaced by a
 //! symlink refuses access, never widens it, in every file tool that opens through the
 //! per-access walk and handle check (chela-tools `resolve_confined` and
-//! `verify_handle_matches_path`: read, write, edit, grep, glob, `content_store`). A real
+//! `verify_handle_matches_path`: read, write, edit, grep, `content_store`). `glob_search`
+//! re-resolves every entry it returns, but lists a directory by path a second time and is
+//! NOT handle-anchored: a swap between the resolve and the list can leak a skipped-entry
+//! count and the mtime order, never a name or content (chela#132). A real
 //! directory renamed into a root's path after startup is used: access stays under the stored
 //! string, which is not an escape. Threat model: the file tools cannot swap a root; confined
 //! bash can rename what its workspace contains (in scope, covered as above), an outside

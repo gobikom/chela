@@ -1546,6 +1546,19 @@ fn create_file_confined_with_ctx(
     }
 }
 
+/// `mkdirat(dir, name)`: a directory made inside an already-verified handle.
+#[cfg(unix)]
+fn mkdir_in(dir: &File, name: &std::ffi::OsStr) -> io::Result<()> {
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    let name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: a live directory fd and a NUL-terminated name.
+    match unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// chela#290 cycle 2: create `parent`'s missing directories ONE COMPONENT at a
 /// time, canonicalizing and confining after every `mkdir`, and return it resolved.
 ///
@@ -1560,19 +1573,6 @@ fn create_file_confined_with_ctx(
 /// chela#1046: the directories this call really made are recorded in the returned
 /// [`CreatedDirs`], which removes them again (deepest first, empty ones only) when it is
 /// dropped armed: a create that fails afterwards leaves nothing behind.
-/// `mkdirat(dir, name)`: a directory made inside an already-verified handle.
-#[cfg(unix)]
-fn mkdir_in(dir: &File, name: &std::ffi::OsStr) -> io::Result<()> {
-    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
-    let name = std::ffi::CString::new(name.as_bytes())
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    // SAFETY: a live directory fd and a NUL-terminated name.
-    match unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
-
 fn create_dirs_confined(
     parent: &Path,
     given: &str,
@@ -1617,9 +1617,22 @@ fn create_dirs_confined(
                 created.record(current.clone());
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            // Keep the OS error itself: callers match on `raw_os_error` (b17 tests).
             Err(error) => return Err(error),
         }
-        current = confine(&current.canonicalize()?, ctx)?;
+        // chela#132: a bare ENOENT here means the verified parent changed during the create.
+        current = confine(
+            &current.canonicalize().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot create {}: the parent changed during the create: {error}",
+                        current.display()
+                    ),
+                )
+            })?,
+            ctx,
+        )?;
     }
     Ok((current, created))
 }
