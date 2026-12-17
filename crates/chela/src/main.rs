@@ -6253,6 +6253,13 @@ fn build_runtime_with_emitter(
     .with_hook_engine(hook_engine)
     // chela#865: compact hooks get a `transcript_path` snapshot under here.
     .with_compact_transcript_dir(config.home().join("compact-transcripts"))
+    // chela#43 P6-b: shadow mode hands the ledger digest to compaction hooks; hermetic runs
+    // read no ledger.
+    .with_ledger_digest(if hermetic {
+        chela_kernel::config::LedgerDigestMode::Off
+    } else {
+        config.ledger_digest()
+    })
     .with_max_iterations(config.loop_config().max_iterations)
     .with_max_retries(config.loop_config().max_retries)
     .with_verify_config(config.verify_config().clone())

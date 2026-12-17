@@ -34,6 +34,7 @@ const BUDGET_MAX_OUTPUT_TOKENS_ENV: &str = "CHELA_BUDGET_MAX_OUTPUT_TOKENS";
 const MEMORY_RECALL_ENV: &str = "CHELA_MEMORY_RECALL";
 const MEMORY_LEARN_ENV: &str = "CHELA_MEMORY_LEARN";
 const RECALL_MAX_CHARS_ENV: &str = "CHELA_RECALL_MAX_CHARS";
+const LEDGER_DIGEST_ENV: &str = "CHELA_LEDGER_DIGEST";
 /// #592: per-iteration timing instrumentation. When "1", writes JSONL to
 /// `~/.chela/logs/iter-timing-<session>.jsonl`.
 pub const ITER_TIMING_ENV: &str = "CHELA_ITER_TIMING";
@@ -345,6 +346,31 @@ pub struct ChelaConfig {
     default_tier: chela_policy::ToolTier,
     /// chela#288: memory recall/learn configuration.
     memory: MemoryConfig,
+    ledger_digest: LedgerDigestMode,
+}
+
+/// chela#43 P6-b: what compaction does with the task ledger's digest. `On` behaves as `Shadow`
+/// until P6-c adds the prompt block.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LedgerDigestMode {
+    #[default]
+    Off,
+    Shadow,
+    On,
+}
+
+impl LedgerDigestMode {
+    fn parse(raw: &str, key: &'static str) -> Result<Self, ConfigError> {
+        match raw.trim() {
+            "off" => Ok(Self::Off),
+            "shadow" => Ok(Self::Shadow),
+            "on" => Ok(Self::On),
+            _ => Err(ConfigError::Field {
+                key,
+                message: "expected \"off\", \"shadow\" or \"on\"".to_string(),
+            }),
+        }
+    }
 }
 
 /// Raw MCP server config entry as parsed from `config.json`.
@@ -609,6 +635,7 @@ impl ChelaConfig {
             tool_tiers: std::collections::HashMap::new(),
             default_tier: chela_policy::ToolTier::AutoAllow,
             memory: MemoryConfig::default(),
+            ledger_digest: LedgerDigestMode::Off,
         }
     }
 
@@ -790,6 +817,13 @@ impl ChelaConfig {
         }
         if let Some(hooks) = object.get("hooks") {
             self.hooks = hooks.clone();
+        }
+        if let Some(v) = object.get("ledger_digest") {
+            let raw = v.as_str().ok_or_else(|| ConfigError::Field {
+                key: "ledger_digest",
+                message: "expected a string".to_string(),
+            })?;
+            self.ledger_digest = LedgerDigestMode::parse(raw, "ledger_digest")?;
         }
         if let Some(verify) = object.get("verify") {
             self.verify = parse_verify_config(verify)?;
@@ -1020,6 +1054,9 @@ impl ChelaConfig {
             }
             self.budget_max_output_tokens = Some(parsed);
         }
+        if let Some(raw) = non_empty_env(LEDGER_DIGEST_ENV) {
+            self.ledger_digest = LedgerDigestMode::parse(&raw, LEDGER_DIGEST_ENV)?;
+        }
         if let Some(raw) = non_empty_env(MEMORY_RECALL_ENV) {
             self.memory.recall_enabled = parse_bool_env(&raw, MEMORY_RECALL_ENV)?;
         }
@@ -1094,6 +1131,12 @@ impl ChelaConfig {
     #[must_use]
     pub fn agent_progress(&self) -> bool {
         self.agent_progress
+    }
+
+    /// chela#43 P6-b: `ledger_digest` (`off` by default).
+    #[must_use]
+    pub fn ledger_digest(&self) -> LedgerDigestMode {
+        self.ledger_digest
     }
 
     #[must_use]
@@ -1755,6 +1798,7 @@ mod tests {
         MAX_VERIFY_ATTEMPTS_ENV, MEMORY_LEARN_ENV, MEMORY_RECALL_ENV, MILESTONES_ENV, MODEL_ENV,
         RECALL_MAX_CHARS_ENV, TEST_AFTER_EDIT_ENV, VERIFY_BEFORE_DONE_ENV, VERIFY_COMMANDS_ENV,
     };
+    use super::{LedgerDigestMode, LEDGER_DIGEST_ENV};
     use serde_json::json;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1785,6 +1829,41 @@ mod tests {
                 Path::new("config.json")
             )
             .is_err());
+    }
+
+    /// chela#43 P6-b: `ledger_digest` is off by default, follows the file, then the env, and a
+    /// bad value is loud.
+    #[test]
+    fn ledger_digest_defaults_off_and_follows_file_then_env() {
+        with_env(&[], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            assert_eq!(config.ledger_digest(), LedgerDigestMode::Off);
+            for (raw, want) in [
+                ("shadow", LedgerDigestMode::Shadow),
+                ("on", LedgerDigestMode::On),
+                ("off", LedgerDigestMode::Off),
+            ] {
+                let file = json!({ "ledger_digest": raw });
+                config.apply_file(&file, Path::new("config.json")).unwrap();
+                assert_eq!(config.ledger_digest(), want);
+            }
+            for bad in [json!("Shadow"), json!(true), json!("")] {
+                let file = json!({ "ledger_digest": bad });
+                let r = config.apply_file(&file, Path::new("config.json"));
+                assert!(r.is_err_and(|e| e.to_string().contains("ledger_digest")));
+            }
+        });
+        with_env(&[(LEDGER_DIGEST_ENV, Some("shadow"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            let file = json!({ "ledger_digest": "off" });
+            config.apply_file(&file, Path::new("config.json")).unwrap();
+            config.apply_env().unwrap();
+            assert_eq!(config.ledger_digest(), LedgerDigestMode::Shadow);
+        });
+        with_env(&[(LEDGER_DIGEST_ENV, Some("maybe"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            assert!(config.apply_env().is_err());
+        });
     }
 
     fn temp_home(label: &str) -> PathBuf {
@@ -1832,6 +1911,7 @@ mod tests {
             MEMORY_RECALL_ENV,
             MEMORY_LEARN_ENV,
             RECALL_MAX_CHARS_ENV,
+            LEDGER_DIGEST_ENV,
         ];
         let managed: Vec<_> = managed
             .into_iter()

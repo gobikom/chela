@@ -620,6 +620,18 @@ impl SessionStore {
         })
     }
 
+    /// chela#43 P6-b: a second, read-only connection for the ledger digest at compaction. It
+    /// waits at most 250 ms for a lock, so a stuck writer costs a compaction that long and no more.
+    ///
+    /// # Errors
+    /// The database could not be opened.
+    pub fn ledger_probe(&self) -> Result<LedgerProbe> {
+        let db = Connection::open(&self.db_path)?;
+        db.pragma_update(None, "busy_timeout", 250)?;
+        db.pragma_update(None, "query_only", 1)?;
+        Ok(LedgerProbe { db })
+    }
+
     /// chela#999 PR-3: a second connection for the `--proactive` budget (own handle, as the
     /// heartbeat thread has), bound to this session id and owner token.
     pub fn proactive_ledger(&self) -> Result<ProactiveLedger> {
@@ -1566,6 +1578,26 @@ impl MailProbe {
     ) -> std::result::Result<bool, mailbox::MailError> {
         let rows = mailbox::pull_pending(&self.db, &self.session_id, &self.owner_token, exclude)?;
         Ok(!rows.is_empty())
+    }
+}
+
+/// chela#43 P6-b: a read-only handle for [`ledger::digest`](crate::ledger::digest).
+pub struct LedgerProbe {
+    db: Connection,
+}
+
+impl LedgerProbe {
+    /// The ledger digest of `cwd` (the submitter's canonical directory) at the clock's now.
+    ///
+    /// # Errors
+    /// An unreadable clock, or as [`ledger::digest`](crate::ledger::digest).
+    pub fn digest(
+        &self,
+        cwd: &str,
+        clock: &dyn LedgerClock,
+    ) -> std::result::Result<crate::ledger::LedgerDigest, crate::ledger::LedgerError> {
+        let opts = crate::ledger::DigestOpts::new(clock.now_ms()?);
+        crate::ledger::digest(&self.db, cwd, &opts)
     }
 }
 

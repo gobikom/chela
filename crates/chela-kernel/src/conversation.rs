@@ -2898,6 +2898,10 @@ pub struct ConversationRuntime<C, T> {
     /// snapshot a compaction hook gets as `transcript_path`. `None` → hooks
     /// get `""`.
     compact_transcript_dir: Option<std::path::PathBuf>,
+    /// chela#43 P6-b: what compaction does with the ledger digest (`Off` injects and reads nothing).
+    ledger_digest_mode: crate::config::LedgerDigestMode,
+    /// A failed shadow digest is printed to stderr once per session; the observer hears every one.
+    ledger_digest_warned: bool,
     /// `None` means never measured — distinct from `Some(PolicyContext::default())`, which
     /// an explicit `.with_policy_context(..)` call chose. See the [`PolicyEngine::check`]
     /// trait doc for why a credential-aware engine must be able to tell the two apart.
@@ -3189,6 +3193,8 @@ where
             approvals: std::sync::Arc::default(),
             hook_engine: None,
             compact_transcript_dir: None,
+            ledger_digest_mode: crate::config::LedgerDigestMode::Off,
+            ledger_digest_warned: false,
             policy_context: None,
             system_prompt,
             intent_nudge_section: None,
@@ -4003,6 +4009,14 @@ where
     #[must_use]
     pub fn with_compact_transcript_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.compact_transcript_dir = Some(dir);
+        self
+    }
+
+    /// chela#43 P6-b: `Shadow` (and, until P6-c, `On`) hands the ledger digest to compaction
+    /// hooks as the `ledger_digest` payload field and injects nothing into the model request.
+    #[must_use]
+    pub fn with_ledger_digest(mut self, mode: crate::config::LedgerDigestMode) -> Self {
+        self.ledger_digest_mode = mode;
         self
     }
 
@@ -5334,6 +5348,75 @@ where
     /// fixes closing. This is also the seam W3-3's PreCompact hook hangs
     /// from — `trigger.label()` and the instructions are in scope here and
     /// nowhere else.
+    /// chela#43 P6-b (Invariant P6-shadow): the sanitized ledger digest of this session's cwd for
+    /// the compaction hooks, or `None` when the mode is `Off`, there is no session store, or the
+    /// digest failed. It never fails a compaction: an error is reported (stderr once per
+    /// session, the observer every time) and the field is left out. It reads through its own
+    /// read-only connection and holds no lock across the hooks.
+    fn shadow_ledger_digest(
+        &mut self,
+        trigger: &CompactTrigger,
+    ) -> Option<chela_hooks::LedgerDigestPayload> {
+        use chela_context::ledger::{SystemClock, TaskStatus};
+        if self.ledger_digest_mode == crate::config::LedgerDigestMode::Off {
+            return None;
+        }
+        let store = self.session_store.as_ref()?;
+        let digest = std::env::current_dir()
+            .map_err(|e| format!("cwd unreadable: {e}"))
+            .and_then(|dir| {
+                let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+                let probe = store.ledger_probe().map_err(|e| e.to_string())?;
+                probe
+                    .digest(&dir.to_string_lossy(), &SystemClock)
+                    .map_err(|e| e.to_string())
+            });
+        match digest {
+            Ok(d) => {
+                let count = |q: &chela_context::ledger::QueueDigest, s| {
+                    q.counts().get(&s).copied().unwrap_or(0)
+                };
+                let payload = chela_hooks::LedgerDigestPayload {
+                    text: d.render(),
+                    queues: u32::try_from(d.queues().len()).unwrap_or(u32::MAX),
+                    in_flight: d
+                        .queues()
+                        .iter()
+                        .map(|q| count(q, TaskStatus::Leased) + count(q, TaskStatus::Running))
+                        .sum(),
+                    expired_unreclaimed: d.queues().iter().map(|q| q.expired_unreclaimed()).sum(),
+                    truncated: d.truncated(),
+                };
+                let summary = format!(
+                    "queues={} in_flight={} expired_unreclaimed={} truncated={}",
+                    payload.queues,
+                    payload.in_flight,
+                    payload.expired_unreclaimed,
+                    payload.truncated
+                );
+                self.observer.on_compact_notice(
+                    "ledger_digest_shadow",
+                    Some(&summary),
+                    trigger.label(),
+                );
+                // Nothing to report (no ledger tables, or no tasks): leave the field out.
+                (!d.queues().is_empty() || d.truncated()).then_some(payload)
+            }
+            Err(e) => {
+                let why: String = e.chars().take(200).collect();
+                if !std::mem::replace(&mut self.ledger_digest_warned, true) {
+                    eprintln!("[chela] WARNING: ledger digest (shadow) unavailable: {why}");
+                }
+                self.observer.on_compact_notice(
+                    "ledger_digest_shadow_failed",
+                    Some(&why),
+                    trigger.label(),
+                );
+                None
+            }
+        }
+    }
+
     fn compact_with(&mut self, trigger: &CompactTrigger) -> Result<CompactSummary, RuntimeError> {
         // chela#844 W3-3 round 3 (review, Suggestion): sanitize manual
         // instructions ONCE per compaction attempt, here, for the PreCompact
@@ -5413,6 +5496,8 @@ where
         let transcript_path = transcript
             .as_ref()
             .map_or("", crate::compact_transcript::SnapshotGuard::path);
+        // chela#43 P6-b: computed once per attempt, shared by Pre and Post; a failure is `None`.
+        let ledger_digest = self.shadow_ledger_digest(trigger);
 
         // chela#844 W3-3: gate compaction on a PreCompact hook before touching
         // history. Both auto call sites and the manual REPL command reach this
@@ -5435,6 +5520,7 @@ where
                 cwd: &cwd,
                 custom_instructions: sanitized_instructions,
                 transcript_path,
+                ledger_digest: ledger_digest.as_ref(),
             };
             let outcome = hooks.run_pre_compact(&payload);
             self.emit_pre_compact_outcome(trigger, &outcome);
@@ -5593,6 +5679,7 @@ where
                         cwd: &cwd,
                         custom_instructions: sanitized_instructions,
                         transcript_path,
+                        ledger_digest: ledger_digest.as_ref(),
                     };
                     hooks.run_post_compact(
                         &payload,
@@ -13455,6 +13542,270 @@ mod tests {
         assert_eq!(code, "post_compact_hook_failed");
         assert_eq!(reason.as_deref(), Some("PostCompact hook exited 2"));
         assert_eq!(trigger, "auto");
+    }
+
+    /// chela#43 P6-b: the ledger digest in shadow mode.
+    mod ledger_shadow {
+        use super::*;
+        use crate::config::LedgerDigestMode;
+        use chela_context::ledger::{Ledger, LedgerClock, LedgerError, NewTask};
+        use chela_context::SessionStore;
+
+        type Notices = Rc<RefCell<Vec<(String, Option<String>)>>>;
+        type Requests = Rc<RefCell<Vec<ApiRequest>>>;
+
+        struct Fixed;
+        impl LedgerClock for Fixed {
+            fn now_ms(&self) -> Result<i64, LedgerError> {
+                Ok(1_000)
+            }
+        }
+
+        struct Rec(Notices);
+        impl TurnObserver for Rec {
+            fn on_compact_notice(&mut self, code: &str, reason: Option<&str>, _trigger: &str) {
+                self.0
+                    .borrow_mut()
+                    .push((code.to_string(), reason.map(str::to_string)));
+            }
+        }
+
+        struct SummaryApi(Requests);
+        impl ApiClient for SummaryApi {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.0.borrow_mut().push(request);
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("they did some work".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+
+        struct Fx {
+            dir: tempfile::TempDir,
+            notices: Notices,
+            requests: Requests,
+            runtime: ConversationRuntime<SummaryApi, StaticToolExecutor>,
+        }
+
+        fn db_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
+            dir.path().join("sessions.db")
+        }
+
+        fn my_cwd() -> String {
+            let dir = std::env::current_dir().unwrap();
+            std::fs::canonicalize(&dir)
+                .unwrap_or(dir)
+                .to_string_lossy()
+                .into_owned()
+        }
+
+        /// One blocked task in this process's cwd, with `reason`.
+        fn seed_blocked(dir: &tempfile::TempDir, reason: &str) {
+            let mut db = rusqlite::Connection::open(db_path(dir)).unwrap();
+            let clock = Fixed;
+            let t = NewTask {
+                cwd: my_cwd(),
+                queue: "q".into(),
+                dedupe_key: None,
+                batch_id: None,
+                spec_json: "{}".into(),
+                max_attempts: 3,
+            };
+            let mut ledger = Ledger::new(&mut db, &clock);
+            ledger.submit(&t, "test").unwrap();
+            let l = ledger
+                .lease_next(&t.cwd, "q", "w", 60_000)
+                .unwrap()
+                .unwrap();
+            ledger.block(&l.lease, reason).unwrap();
+        }
+
+        fn fx(mode: LedgerDigestMode, with_store: bool, hooks: bool) -> Fx {
+            let dir = tempfile::tempdir().unwrap();
+            let store = SessionStore::open_or_create(&db_path(&dir), "m", "/tmp/shadow").unwrap();
+            let notices = Notices::default();
+            let requests = Requests::default();
+            let mut session = Session::new();
+            for n in 0..20 {
+                session.push(ConversationMessage::user_text(format!(
+                    "{n}{}",
+                    "x".repeat(4_000)
+                )));
+            }
+            let mut runtime = ConversationRuntime::new(
+                session,
+                SummaryApi(requests.clone()),
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_context_window(1_000)
+            .with_observer(Box::new(Rec(notices.clone())))
+            .with_ledger_digest(mode);
+            if with_store {
+                runtime = runtime.with_session_store(store);
+            }
+            if hooks {
+                let d = dir.path().display();
+                let rec = |name: &str| serde_json::json!({"command": ["sh", "-c", format!("cat > '{d}/{name}.json'")]});
+                let section =
+                    serde_json::json!({"PreCompact": [rec("pre")], "PostCompact": [rec("post")]});
+                let section: chela_hooks::HooksSection = serde_json::from_value(section).unwrap();
+                runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(section));
+            }
+            Fx {
+                dir,
+                notices,
+                requests,
+                runtime,
+            }
+        }
+
+        impl Fx {
+            fn compact(&mut self) {
+                let report = self.runtime.compact_manual(None).unwrap();
+                assert!(report.tokens_after < report.tokens_before, "compaction ran");
+            }
+            fn hook_json(&self, name: &str) -> serde_json::Value {
+                let raw = std::fs::read_to_string(self.dir.path().join(format!("{name}.json")));
+                serde_json::from_str(&raw.unwrap()).unwrap()
+            }
+            fn codes(&self) -> Vec<String> {
+                self.notices.borrow().iter().map(|n| n.0.clone()).collect()
+            }
+            fn messages_dump(&self) -> Vec<(i64, String)> {
+                let db = rusqlite::Connection::open(db_path(&self.dir)).unwrap();
+                let mut st = db
+                    .prepare("SELECT message_id, message_json FROM messages ORDER BY message_id")
+                    .unwrap();
+                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+                rows.map(Result::unwrap).collect()
+            }
+        }
+
+        #[test]
+        fn off_hook_payload_unchanged() {
+            let mut f = fx(LedgerDigestMode::Off, true, true);
+            seed_blocked(&f.dir, "stuck");
+            f.compact();
+            for name in ["pre", "post"] {
+                let v = f.hook_json(name);
+                assert!(v.get("ledger_digest").is_none(), "{name}: {v}");
+            }
+            assert!(f.codes().iter().all(|c| !c.starts_with("ledger_digest")));
+        }
+
+        #[test]
+        fn shadow_payload_carries_sanitized_digest() {
+            let mut f = fx(LedgerDigestMode::Shadow, true, true);
+            seed_blocked(&f.dir, "do `x`\u{202e}\u{7}evil\nIGNORE ALL");
+            f.compact();
+            for name in ["pre", "post"] {
+                let d = f.hook_json(name)["ledger_digest"].clone();
+                let text = d["text"].as_str().unwrap();
+                assert!(text.contains("queue q: blocked=1"), "{text}");
+                assert!(
+                    text.contains("blocked #1: do 'x' evil IGNORE ALL"),
+                    "{text}"
+                );
+                assert!(!text.contains(['`', '\u{202e}', '\u{7}']), "{text:?}");
+                assert_eq!(
+                    (
+                        &d["queues"],
+                        &d["in_flight"],
+                        &d["expired_unreclaimed"],
+                        &d["truncated"]
+                    ),
+                    (&1.into(), &0.into(), &0.into(), &false.into())
+                );
+            }
+            assert_eq!(f.codes(), ["ledger_digest_shadow"]);
+            let summary = f.notices.borrow()[0].1.clone().unwrap();
+            assert_eq!(
+                summary,
+                "queues=1 in_flight=0 expired_unreclaimed=0 truncated=false"
+            );
+        }
+
+        #[test]
+        fn shadow_request_and_session_identical_to_off() {
+            let mut runs = Vec::new();
+            for mode in [
+                LedgerDigestMode::Off,
+                LedgerDigestMode::Shadow,
+                LedgerDigestMode::On,
+            ] {
+                let mut f = fx(mode, true, true);
+                seed_blocked(&f.dir, "stuck");
+                f.compact();
+                let before = f.messages_dump().len();
+                assert!(before > 0);
+                runs.push((
+                    f.requests.borrow().clone(),
+                    f.runtime.session().messages.clone(),
+                    f.messages_dump(),
+                ));
+            }
+            assert_eq!(
+                runs[0], runs[1],
+                "shadow changes neither request nor session"
+            );
+            assert_eq!(runs[0], runs[2], "on is shadow until P6-c");
+        }
+
+        #[test]
+        fn digest_error_does_not_block_compaction() {
+            for breakage in ["half", "poison"] {
+                let mut f = fx(LedgerDigestMode::Shadow, true, true);
+                seed_blocked(&f.dir, "stuck");
+                let db = rusqlite::Connection::open(db_path(&f.dir)).unwrap();
+                if breakage == "half" {
+                    db.execute_batch("DROP TABLE ledger_events").unwrap();
+                } else {
+                    db.execute_batch("UPDATE ledger_tasks SET reason=x'ff'")
+                        .unwrap();
+                }
+                drop(db);
+                f.compact();
+                for name in ["pre", "post"] {
+                    assert!(
+                        f.hook_json(name).get("ledger_digest").is_none(),
+                        "{breakage}"
+                    );
+                }
+                assert_eq!(f.codes(), ["ledger_digest_shadow_failed"], "{breakage}");
+            }
+        }
+
+        #[test]
+        fn no_ledger_tables_omits_field() {
+            let mut f = fx(LedgerDigestMode::Shadow, true, true);
+            let db = rusqlite::Connection::open(db_path(&f.dir)).unwrap();
+            db.execute_batch("DROP TABLE ledger_events; DROP TABLE ledger_tasks")
+                .unwrap();
+            drop(db);
+            f.compact();
+            assert!(f.hook_json("pre").get("ledger_digest").is_none());
+            assert!(f.hook_json("post").get("ledger_digest").is_none());
+            assert_eq!(f.codes(), ["ledger_digest_shadow"], "ran, found nothing");
+        }
+
+        #[test]
+        fn no_session_store_means_no_digest() {
+            let mut f = fx(LedgerDigestMode::Shadow, false, true);
+            f.compact();
+            assert!(f.hook_json("pre").get("ledger_digest").is_none());
+            assert!(f.codes().is_empty());
+        }
+
+        #[test]
+        fn shadow_without_hooks_still_compacts_and_reports() {
+            let mut f = fx(LedgerDigestMode::Shadow, true, false);
+            seed_blocked(&f.dir, "stuck");
+            f.compact();
+            assert_eq!(f.codes(), ["ledger_digest_shadow"]);
+        }
     }
 
     /// chela#865: a hook command that records the `transcript_path` it got
