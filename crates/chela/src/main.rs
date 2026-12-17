@@ -4268,7 +4268,7 @@ fn subagent_confinement(
     rendered: Option<std::ffi::OsString>,
     rendered_ids: Option<std::ffi::OsString>,
 ) -> Result<chela_tools::file_ops::ConfinementContext, String> {
-    use chela_kernel::capability::{root_ids, ROOT_IDS_ENV, TASK_STATE_ROOT_ENV};
+    use chela_kernel::capability::{root_id, ROOT_IDS_ENV, TASK_STATE_ROOT_ENV};
     let rendered = std::path::PathBuf::from(rendered.ok_or_else(|| {
         format!("subagent started without {TASK_STATE_ROOT_ENV}: launch it through the agent tool")
     })?);
@@ -4278,8 +4278,9 @@ fn subagent_confinement(
     })?;
     if own != rendered {
         let why = match std::fs::canonicalize(&rendered) {
-            Ok(c) if c == rendered => "HOME or CHELA_HOME differ from the parent's",
-            _ => "the root moved or became a symlink since the parent checked it",
+            Ok(c) if c == rendered => "HOME or CHELA_HOME differ from the parent's".to_owned(),
+            Ok(_) => "the root moved or became a symlink since the parent checked it".to_owned(),
+            Err(e) => format!("the parent's root does not resolve ({})", e.kind()),
         };
         return Err(format!(
             "subagent default trusted root {computed:?} resolves to {own:?}, not the parent's \
@@ -4290,11 +4291,22 @@ fn subagent_confinement(
     let roots: Vec<std::path::PathBuf> = std::iter::once(rendered)
         .chain(trusted.iter().map(std::path::PathBuf::from))
         .collect();
-    let ids = root_ids(&roots).map_err(|e| format!("subagent trusted roots: {e}"))?;
-    if rendered_ids.as_deref() != Some(std::ffi::OsStr::new(&ids)) {
+    let rendered_ids = rendered_ids.ok_or_else(|| {
+        format!("subagent started without {ROOT_IDS_ENV}: launch it through the agent tool")
+    })?;
+    let mut held = rendered_ids.to_str().unwrap_or_default().split(',');
+    for root in &roots {
+        let gone = |e: std::io::Error| format!("subagent trusted root {root:?}: {e}");
+        if held.next() != Some(root_id(root).map_err(gone)?.as_str()) {
+            return Err(format!(
+                "subagent trusted root {root:?} is not the object the parent checked \
+                 ({ROOT_IDS_ENV}): it was replaced since"
+            ));
+        }
+    }
+    if held.next().is_some() {
         return Err(format!(
-            "subagent trusted roots are not the objects the parent checked ({ROOT_IDS_ENV} \
-             differs): one was replaced since"
+            "{ROOT_IDS_ENV} names more roots than the subagent holds"
         ));
     }
     chela_tools::file_ops::ConfinementContext::from_verified(roots).map_err(|e| e.to_string())
@@ -5488,7 +5500,18 @@ fn build_runtime_with_emitter(
         .hermetic
         .as_ref()
         .map_or(task_state_root, |scratch| scratch.join("task-state"));
-    if let Err(error) = std::fs::create_dir_all(&task_state_root) {
+    use chela_kernel::capability as cap;
+    let rendered = std::env::var_os(cap::SUBAGENT_ENV).map(|_| {
+        let var = std::env::var_os;
+        (var(cap::TASK_STATE_ROOT_ENV), var(cap::ROOT_IDS_ENV))
+    });
+    // chela#114 A1: a subagent creates nothing under an unverified root; its parent already
+    // created and checked this one, so a missing one is refused by the check below.
+    let created = match rendered {
+        None => std::fs::create_dir_all(&task_state_root),
+        Some(_) => Ok(()),
+    };
+    if let Err(error) = created {
         return Err(fail(
             &emitter,
             ExitCode::Internal,
@@ -5499,11 +5522,6 @@ fn build_runtime_with_emitter(
             ),
         ));
     }
-    use chela_kernel::capability as cap;
-    let rendered = std::env::var_os(cap::SUBAGENT_ENV).map(|_| {
-        let var = std::env::var_os;
-        (var(cap::TASK_STATE_ROOT_ENV), var(cap::ROOT_IDS_ENV))
-    });
     let confinement = match startup_confinement(&task_state_root, &options.trusted_paths, rendered)
     {
         Ok(ctx) => ctx,
@@ -22764,18 +22782,24 @@ mod p3b1b_ceiling_tests {
     /// canonical string, so only the `dev:ino` the parent rendered catches it.
     #[test]
     fn root_inode_binding_mismatch_refused() {
-        let (_tmp, ts, real) = root_dirs();
-        let trusted = [real.display().to_string()];
-        let check = |rendered_ids: Option<std::ffi::OsString>| {
-            subagent_confinement(&ts, &trusted, Some(ts.clone().into()), rendered_ids).map(|_| ())
-        };
-        let held = ids(&[&ts, &real]);
-        assert_eq!(check(Some(held.clone())), Ok(()));
-        std::fs::rename(&real, real.with_extension("old")).unwrap();
-        std::fs::create_dir(&real).unwrap();
-        for stale in [Some(held), None] {
-            let err = check(stale).unwrap_err();
-            assert!(err.contains("CHELA_SUBAGENT_ROOT_IDS"), "{err}");
+        // The task-state root (index 0) and a trusted root, each swapped in turn (A1).
+        for swap in 0..2 {
+            let (_tmp, ts, real) = root_dirs();
+            let trusted = [real.display().to_string()];
+            let check = |rendered_ids: Option<std::ffi::OsString>| {
+                let ts_os = Some(ts.clone().into());
+                subagent_confinement(&ts, &trusted, ts_os, rendered_ids).map(|_| ())
+            };
+            let held = ids(&[&ts, &real]);
+            assert_eq!(check(Some(held.clone())), Ok(()));
+            let target = [&ts, &real][swap];
+            std::fs::rename(target, target.with_extension("old")).unwrap();
+            std::fs::create_dir(target).unwrap();
+            let err = check(Some(held)).unwrap_err();
+            let named = format!("{target:?} is not the object the parent checked");
+            assert!(err.contains(&named), "{err}");
+            let err = check(None).unwrap_err();
+            assert!(err.contains("without CHELA_SUBAGENT_ROOT_IDS"), "{err}");
         }
     }
 

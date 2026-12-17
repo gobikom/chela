@@ -1559,11 +1559,11 @@ impl SubagentContext {
             &self.parent_model,
         );
         let child_agent_id = safe_id(&format!("{}-{}", self.parent_agent_id, def.name));
-        let scratch = Scratch::new().map_err(|e| ToolError::new(format!("scratch dir: {e}")))?;
+        let failed = |what: String| ToolError::new(format!("{what}{charged}"));
+        let scratch = Scratch::new().map_err(|e| failed(format!("scratch dir: {e}")))?;
         let write = |name: &str, text: &str| -> Result<PathBuf, ToolError> {
             let path = scratch.0.join(name);
-            std::fs::write(&path, text)
-                .map_err(|e| ToolError::new(format!("cannot write {name}: {e}")))?;
+            std::fs::write(&path, text).map_err(|e| failed(format!("cannot write {name}: {e}")))?;
             Ok(path)
         };
         let prompt_file = write("prompt.md", &input.prompt)?;
@@ -1573,7 +1573,7 @@ impl SubagentContext {
         let full_text_path = scratch.0.join("full.txt");
 
         let stderr = std::fs::File::create(&stderr_path)
-            .map_err(|e| ToolError::new(format!("cannot create stderr log: {e}")))?;
+            .map_err(|e| failed(format!("cannot create stderr log: {e}")))?;
         let flags = [
             ("--prompt-file", prompt_file.into_os_string()),
             ("--result", result_path.clone().into_os_string()),
@@ -1644,9 +1644,9 @@ impl SubagentContext {
                 SpawnError::Io(e) => e,
                 refused => {
                     let bin = self.chela_bin.display();
-                    return ToolError::new(format!(
-                        "cannot start {bin}: refused: {refused}{charged}"
-                    ));
+                    let error = format!("cannot start {bin}: refused: {refused}");
+                    self.background.log(format!("[agents] {error}"));
+                    return failed(error);
                 }
             };
             // A retry that stopped because shutdown or a hard STOP began says so, not
@@ -1659,7 +1659,7 @@ impl SubagentContext {
                     return error;
                 }
             }
-            ToolError::new(format!("cannot start {}: {e}", self.chela_bin.display()))
+            failed(format!("cannot start {}: {e}", self.chela_bin.display()))
         })?;
         let pid = child.id();
         // chela#1440: from the spawn on, a panic in this frame must not orphan the child.
@@ -4834,8 +4834,9 @@ mod tests {
         ready: &'static str,
     ) -> Result<String, ToolError> {
         // The seam hook is process-global: two tests installing and clearing it would race.
-        static SEAM_LOCK: Mutex<()> = Mutex::new(());
-        let _seam = SEAM_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _seam = crate::SEAM_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let ctx = Arc::new(f.ctx());
         let test_thread = std::thread::current().id();
         let ready = f.dir.join(ready);

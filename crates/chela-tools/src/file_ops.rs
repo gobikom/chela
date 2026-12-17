@@ -1292,6 +1292,18 @@ fn open_confined(path: &str, ctx: &ConfinementContext) -> io::Result<(File, Path
     Ok((file, checked))
 }
 
+/// chela#114 A1: the whole content of a confined file, read from the verified handle (never
+/// by path again), with the checked path.
+pub(crate) fn read_confined_bytes(
+    path: &str,
+    ctx: &ConfinementContext,
+) -> io::Result<(Vec<u8>, PathBuf)> {
+    let (mut file, checked) = open_confined(path, ctx)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok((bytes, checked))
+}
+
 const PAID_BUDGET_FILES: [&str; 5] = [
     "config.toml",
     "budget.db",
@@ -1548,6 +1560,19 @@ fn create_file_confined_with_ctx(
 /// chela#1046: the directories this call really made are recorded in the returned
 /// [`CreatedDirs`], which removes them again (deepest first, empty ones only) when it is
 /// dropped armed: a create that fails afterwards leaves nothing behind.
+/// `mkdirat(dir, name)`: a directory made inside an already-verified handle.
+#[cfg(unix)]
+fn mkdir_in(dir: &File, name: &std::ffi::OsStr) -> io::Result<()> {
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    let name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: a live directory fd and a NUL-terminated name.
+    match unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 fn create_dirs_confined(
     parent: &Path,
     given: &str,
@@ -1579,7 +1604,12 @@ fn create_dirs_confined(
         let name = component.clone();
         current.push(component);
         refuse_git_internals(&current)?;
-        match fs::create_dir(&current) {
+        // chela#114 A1: made in the verified parent's fd, never by path again.
+        #[cfg(unix)]
+        let made = mkdir_in(&parent_handle, &name);
+        #[cfg(not(unix))]
+        let made = fs::create_dir(&current);
+        match made {
             Ok(()) => {
                 #[cfg(unix)]
                 created.record(parent_handle, &name)?;

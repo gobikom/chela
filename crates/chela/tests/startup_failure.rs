@@ -227,3 +227,33 @@ fn default_root_swapped_to_symlink_refused() {
         "stderr:\n{err}"
     );
 }
+
+/// chela#114 A1: a subagent creates nothing under an unverified default root. Its parent made
+/// and checked the root, so one missing here is refused (exit 10) and is not created.
+#[test]
+fn subagent_creates_no_default_root_before_the_check() {
+    let roots = std::env::temp_dir().join(format!("chela-114-nocreate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&roots);
+    std::fs::create_dir_all(roots.join("base/chela-home")).expect("chela home");
+    let base = roots.canonicalize().expect("canonical").join("base");
+    let (home, ts) = (base.join("chela-home"), base.join(".task-state"));
+    let env = [
+        ("CHELA_SUBAGENT", "1"),
+        ("CHELA_HOME", home.to_str().expect("utf-8")),
+        (
+            "CHELA_SUBAGENT_TASK_STATE_ROOT",
+            ts.to_str().expect("utf-8"),
+        ),
+    ];
+    let args = ["-p", "hi", "--output-format", "text"];
+    let out = chela_with(&roots.join("run"), &args, &env);
+    let created = ts.exists();
+    let _ = std::fs::remove_dir_all(&roots);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(10), "stderr:\n{err}");
+    assert!(
+        err.contains("[trusted_path]") && err.contains("does not resolve (entity not found)"),
+        "stderr:\n{err}"
+    );
+    assert!(!created, "the unverified default root was created");
+}

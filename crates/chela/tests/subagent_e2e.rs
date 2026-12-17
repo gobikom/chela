@@ -1045,3 +1045,18 @@ fn a_failed_ceiling_probe_leaves_the_agent_tool_unwired() {
     let unwired = "tool `agent` is not available in this session";
     assert!(bodies[1].contains(unwired), "{}", bodies[1]);
 }
+
+/// chela#114 A1: a real parent with a `--trusted-path` spawns a real child, which passes every
+/// root check (rendered default root, canonical trusted root, `dev:ino`) and reports back.
+#[test]
+fn a_child_spawned_with_a_trusted_path_starts_and_reports() {
+    let dir = std::env::temp_dir().join(format!("chela-114-trusted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("trusted root");
+    let root = dir.display().to_string();
+    let (stdout, bodies) = text_run("trusted", &["-p", "go", "--trusted-path", &root], None);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(stdout.contains("parent done"), "{stdout}");
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(bodies[1].contains("child report END"), "{}", bodies[1]);
+}

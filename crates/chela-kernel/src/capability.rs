@@ -22,13 +22,14 @@
 //! I2-roots (chela#114): the child's confinement roots are exactly these strings, its default
 //! task-state root included ([`TASK_STATE_ROOT_ENV`]): it stores them verbatim and never
 //! resolves a root a second time, and it refuses to start unless each still resolves to itself
-//! and has the `dev:ino` the parent saw ([`ROOT_IDS_ENV`]). A root replaced after that (by a
-//! symlink or a moved directory) is followed by the file tools' per-access walk and judged
-//! against the stored string, so it refuses access and never widens it. Threat model: the file
-//! tools cannot swap a root (they never create symlinks or rename directories); bash or an
-//! outside process can, and confined bash reaches a root's parent only when the workspace
-//! contains it. A same-uid process outside chela that renames a different real directory into
-//! place is outside the trust boundary: access stays under the stored string.
+//! and has the `dev:ino` the parent saw ([`ROOT_IDS_ENV`]). After startup, a root replaced by a
+//! symlink refuses access, never widens it, in every file tool that opens through the
+//! per-access walk and handle check (chela-tools `resolve_confined` and
+//! `verify_handle_matches_path`: read, write, edit, grep, glob, `content_store`). A real
+//! directory renamed into a root's path after startup is used: access stays under the stored
+//! string, which is not an escape. Threat model: the file tools cannot swap a root; confined
+//! bash can rename what its workspace contains (in scope, covered as above), an outside
+//! same-uid process is outside the trust boundary. fd-anchored roots: chela#115.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -560,19 +561,23 @@ fn utf8(p: &Path, shown: &str) -> Result<String, CeilingViolation> {
 /// # Errors
 /// A root that cannot be `lstat`-ed.
 pub fn root_ids<P: AsRef<Path>>(roots: &[P]) -> std::io::Result<String> {
+    let ids = roots.iter().map(|r| root_id(r.as_ref()));
+    Ok(ids.collect::<Result<Vec<_>, _>>()?.join(","))
+}
+
+/// One root's `dev:ino` for [`root_ids`] (empty off Unix).
+///
+/// # Errors
+/// The root cannot be `lstat`-ed.
+pub fn root_id(root: &Path) -> std::io::Result<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let id = |r: &P| std::fs::symlink_metadata(r).map(|m| format!("{}:{}", m.dev(), m.ino()));
-        Ok(roots
-            .iter()
-            .map(id)
-            .collect::<Result<Vec<_>, _>>()?
-            .join(","))
+        std::fs::symlink_metadata(root).map(|m| format!("{}:{}", m.dev(), m.ino()))
     }
     #[cfg(not(unix))]
     {
-        let _ = roots;
+        let _ = root;
         Ok(String::new())
     }
 }
@@ -920,13 +925,18 @@ impl PreparedSpawn {
         mut spawn: impl FnMut(&mut Spawner) -> std::io::Result<Child>,
     ) -> Result<Child, SpawnError> {
         let program = self.check_program(&req.program)?;
+        let mut ids = Vec::with_capacity(self.roots.len());
         for root in &self.roots {
-            let now = std::fs::canonicalize(root);
-            if now.as_deref().ok() != Some(Path::new(root)) {
+            let gone = |e: std::io::Error| SpawnError::RootUnresolved {
+                path: root.clone(),
+                kind: e.kind(),
+            };
+            if std::fs::canonicalize(root).map_err(gone)? != Path::new(root) {
                 return Err(SpawnError::RootMoved(root.clone()));
             }
+            ids.push(root_id(Path::new(root)).map_err(gone)?);
         }
-        let ids = root_ids(&self.roots).map_err(SpawnError::Io)?;
+        let ids = ids.join(",");
         check_args(&req.args)?;
         if let Some((key, _)) =
             (req.env.iter()).find(|(k, _)| !ALLOWED_CHILD_ENV.contains(&k.as_str()))
@@ -1168,8 +1178,13 @@ fn check_args(args: &[OsString]) -> Result<(), SpawnError> {
 #[derive(Debug)]
 pub enum SpawnError {
     /// A granted root no longer canonicalises to the canonical form recorded at admit (it
-    /// or a component was moved, swapped for a symlink, or removed).
+    /// or a component was moved or swapped for a symlink).
     RootMoved(String),
+    /// A granted root that no longer resolves or cannot be `lstat`-ed (removed, EACCES, ...).
+    RootUnresolved {
+        path: String,
+        kind: std::io::ErrorKind,
+    },
     /// A caller arg that is not one of the allowed flags.
     UnlistedFlag(String),
     /// An allowed flag with no value, or a value starting with `-`.
@@ -1222,6 +1237,10 @@ impl std::fmt::Display for SpawnError {
                 f,
                 "a granted root no longer resolves to itself: {r:?} (it moved or became a \
                  symlink since chela started: restore it or restart chela)"
+            ),
+            Self::RootUnresolved { path, kind } => write!(
+                f,
+                "a granted root does not resolve ({kind}): {path:?} (restore it or restart chela)"
             ),
             Self::UnlistedFlag(k) => write!(f, "child flag not allowed: {k:?}"),
             Self::FlagValue(k) => {
@@ -2458,10 +2477,13 @@ mod tests {
         );
         let held = launch(None, vec![outside.clone()]);
         std::fs::remove_dir(&outside).unwrap();
-        assert!(matches!(
-            refused(held, request(&[])),
-            SpawnError::RootMoved(_)
-        ));
+        // chela#114 A1: a root that no longer resolves keeps its cause, not "moved".
+        let gone = refused(held, request(&[]));
+        assert!(
+            matches!(&gone, SpawnError::RootUnresolved { path, kind }
+                if Path::new(path) == outside && *kind == std::io::ErrorKind::NotFound),
+            "{gone}"
+        );
         reached(
             launch(None, vec![root.with_file_name("moved")]),
             request(&[]),
