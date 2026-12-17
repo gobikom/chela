@@ -449,25 +449,30 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
         },
         // chela#517 A1: written fresh — no upstream equivalent. The await
         // half of the ping protocol: one call replaces the sleep+cat polling
-        // loop the kernel observed burning ~15K tokens. Read-only over the
-        // sender's own reply dir (created by agent_send).
+        // loop the kernel observed burning ~15K tokens. chela#131: confined to
+        // this agent's own reply root — an outside reply_dir is refused.
+        // `PermissionMode::ReadOnly` still holds: the only write is a fixed,
+        // idempotent `.consumed` marker inside that root, never a model-chosen
+        // path or content.
         ToolSpec {
             name: "await_reply".to_string(),
             description: "Wait for a reply to an agent_send delegation. Polls \\
                           {reply_dir}/reply.md at 5s intervals up to timeout_secs \\
                           (default 300), then returns the reply content. A \\
                           .consumed marker makes re-calls idempotent. Call \\
-                          agent_send FIRST and use its reply_dir here. NOTE: this \\
-                          call BLOCKS until the reply or timeout — while you have \\
-                          other work, keep timeout_secs modest (e.g. 60) and \\
-                          continue other tasks; only use long waits when there is \\
-                          nothing else to do.".to_string(),
+                          agent_send FIRST and use its reply_dir here. Confined to \\
+                          this agent's own ping-reply scope: a reply_dir outside it \\
+                          is refused (a relative value or bare uuid resolves under \\
+                          it). NOTE: this call BLOCKS until the reply or timeout — \\
+                          while you have other work, keep timeout_secs modest \\
+                          (e.g. 60) and continue other tasks; only use long waits \\
+                          when there is nothing else to do.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "reply_dir": {
                         "type": "string",
-                        "description": "Reply directory from agent_send's reply_dir field"
+                        "description": "Reply directory from agent_send's reply_dir field; must be inside this agent's own reply scope (a bare uuid resolves under it)"
                     },
                     "timeout_secs": {
                         "type": "integer",
@@ -1163,7 +1168,7 @@ fn run_agent_send(
     // chela#1307 B: one line, so no part of it can reach a REPL as its own command line.
     let message = agents::one_line(&message);
 
-    let agent_id = std::env::var("CHELA_AGENT_ID").unwrap_or_else(|_| "chela".to_string());
+    let agent_id = agents::agent_id_from_env()?;
 
     // Refused before any tmux command is built: not a missing tmux, not an
     // unknown session.
@@ -1243,7 +1248,10 @@ fn run_agent_send(
     let reply_uuid = agents::send_uuid();
     let home =
         std::env::var("HOME").map_err(|_| "HOME not set — cannot create reply dir".to_string())?;
-    let reply_scope = agents::reply_scope(&home);
+    if home.is_empty() || !std::path::Path::new(&home).is_absolute() {
+        return Err("HOME is not an absolute path — cannot create reply dir".to_string());
+    }
+    let reply_scope = agents::reply_scope(&home, &agent_id);
     let reply_dir = reply_scope.join(&reply_uuid).to_string_lossy().into_owned();
     let reply_root = format!("{home}/.task-state");
     // chela#316 R2: best effort; a sweep failure never blocks the send.
@@ -2619,7 +2627,13 @@ impl ToolExecutor for ChelaToolExecutor {
             let input_value: Value = serde_json::from_str(input)
                 .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
             let max_chars = self.budgets.for_tool(tool_name);
-            return await_reply::run_await_reply(&input_value, max_chars)
+            // chela#131 fix (Amendment A1): the reply root derives from the stored
+            // canonical task-state root the confinement holds, never from HOME.
+            let task_state_root = self
+                .confinement
+                .as_ref()
+                .and_then(ConfinementContext::task_state_root);
+            return await_reply::run_await_reply(&input_value, max_chars, task_state_root)
                 .map(|rendered| rendered.text)
                 .map_err(ToolError::new);
         }

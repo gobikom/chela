@@ -556,11 +556,39 @@ pub(crate) fn send_uuid() -> String {
     )
 }
 
+/// chela#131 fix (Amendment A1): the reply scope name allowlist: `[A-Za-z0-9._-]{1,64}`,
+/// and never `.` or `..`. Anything else would widen or move the per-agent scope.
+pub(crate) fn validate_agent_id(id: &str) -> Result<(), String> {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    if !id.is_empty() && id.len() <= 64 && id != "." && id != ".." && id.bytes().all(allowed) {
+        return Ok(());
+    }
+    Err(format!(
+        "CHELA_AGENT_ID {id:?} is not a reply scope name (allowed: [A-Za-z0-9._-]{{1,64}}, not `.` or `..`)"
+    ))
+}
+
+/// chela#131 fix: the scope name from `CHELA_AGENT_ID`: absent is `chela` (the ping-reply
+/// default), non-UTF-8 is refused (never silently defaulted), and any invalid value is
+/// refused by [`validate_agent_id`].
+pub(crate) fn agent_id_from_env() -> Result<String, String> {
+    match std::env::var("CHELA_AGENT_ID") {
+        Ok(id) => {
+            validate_agent_id(&id)?;
+            Ok(id)
+        }
+        Err(std::env::VarError::NotPresent) => Ok("chela".to_string()),
+        Err(std::env::VarError::NotUnicode(_)) => Err(
+            "CHELA_AGENT_ID is not valid UTF-8 — refused: the reply scope cannot be named"
+                .to_string(),
+        ),
+    }
+}
+
 /// chela#131: the scope holding this agent's own ping-reply dirs —
-/// `<HOME>/.task-state/ping-reply/<agent id>`. `agent_send` creates its reply dirs here
-/// (`<scope>/<uuid>`) and `await_reply` reads and writes only inside it.
-pub(crate) fn reply_scope(home: &str) -> std::path::PathBuf {
-    let agent_id = std::env::var("CHELA_AGENT_ID").unwrap_or_else(|_| "chela".to_string());
+/// `<home>/.task-state/ping-reply/<agent id>`. `agent_send` creates its reply dirs here
+/// (`<scope>/<uuid>`); `await_reply` confines to `<stored task-state>/ping-reply/<agent id>`.
+pub(crate) fn reply_scope(home: &str, agent_id: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(home)
         .join(".task-state/ping-reply")
         .join(agent_id)

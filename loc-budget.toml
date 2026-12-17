@@ -819,7 +819,8 @@ chela-kernel = 15682
 # 20654 -> 20671 (chela#43 P3-b1c fix round 1 A1, Refs #114, loc_bump): exact +17, content_store reads through the confined handle (read_confined_bytes, no second open), create_dirs_confined makes directories with mkdirat in the verified parent, and the spawn-budget note plus the the agents log log on every failure after the gate. Measured 20654 at be54f53a, 20671 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3b1c-root-trust merged with origin/main ca7fc1d5 (after #128): chela-tools 20821 -> 20867, the P3-b1c rows above (+46) on top of the P2-c2b cap. Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 20867 -> 21022 (chela#43 chela#131, loc_bump): exact +155, await_reply confined to the agent's own ping-reply root (file_ops single-root resolve/open/read/write helpers, agents::reply_scope, and the await_reply confinement). Measured 20867 at origin/main 146de83, 21022 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 21022
+# 21022 -> 21192 (chela#43 chela#131 fix round 1, Amendment A1, loc_bump): exact +170, the reply root from the stored task-state root (lstat no-follow checks, non-blocking non-regular refusal, relative error paths, marker-failure warning, agent id validation). Measured 21022 at origin/main 146de83, 21192 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 21192
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2356,7 +2357,8 @@ chela = 20332
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 101033
+max = 101203
+# 101033 -> 101203 (chela#43 chela#131 fix round 1, Amendment A1, loc_bump): exact +170, the chela-tools raise above. Measured 101033 at origin/main 146de83, 101203 at this head via scripts/loc-gate.sh. No cap lowered.
 # 100878 -> 101033 (chela#43 chela#131, loc_bump): exact +155, the chela-tools raise above. Measured 100878 at origin/main 146de83, 101033 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3b1c-root-trust-v2 merged with origin/main cbe81e17 (after #133): total 100630 -> 100878, the P3-b1c rows (+248). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P6-c0 fix round 1: total 100472 -> 100630 (+158, all chela-context). Measured via scripts/loc-gate.sh. No cap lowered.
