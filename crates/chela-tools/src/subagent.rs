@@ -2926,13 +2926,9 @@ mod tests {
         let mut ctx = f.ctx();
         ctx.ceiling = fixture_ceiling(&f.dir, |c| c.session_id = session.map(str::to_owned));
         let _lock = crate::test_env_lock();
-        let before = std::env::var_os(KEY);
-        std::env::set_var(KEY, "stale");
+        let stale = crate::TestEnvVar::set(KEY, "stale");
         let ran = ctx.run_blocking("toolu_sid", CALL);
-        match before {
-            Some(v) => std::env::set_var(KEY, v),
-            None => std::env::remove_var(KEY),
-        }
+        drop(stale);
         ran.expect("ok");
         let seen = std::fs::read_to_string(f.dir.join("sid")).expect("sid");
         (f.argv0(), seen)
@@ -7452,7 +7448,14 @@ mod tests {
         let _ = ctx
             .run_blocking("c", &input.to_string())
             .expect_err("no binary");
-        assert!(seen.lock().unwrap().notes.is_empty());
+        // Only the spawn refusal itself is noted ([agents], chela#114 A1), never the floor.
+        let notes = &seen.lock().unwrap().notes;
+        assert!(
+            notes
+                .iter()
+                .all(|(_, l)| l.starts_with("[agents] cannot start")),
+            "{notes:?}"
+        );
         let mut ctx = f.ctx();
         ctx.caller_timeout_floor = Duration::from_secs(95);
         ctx.chela_bin = f.dir.join("does-not-exist");

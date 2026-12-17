@@ -1389,10 +1389,12 @@ pub struct SessionHit {
     pub snippet: String,
 }
 
-/// `MATCH` failed. The string is the SQLite message, never the statement text.
+/// `MATCH` failed (the SQLite message, never the statement text), or a cwd was unreadable.
 #[derive(Debug)]
 pub enum SearchError {
     InvalidQuery(String),
+    /// A hit's stored cwd could not be compared (#92 item 2): never read as another directory.
+    Cwd(std::io::Error),
 }
 
 /// One stored message, in transcript order.
@@ -1455,7 +1457,8 @@ pub fn search(
     let mut hits = Vec::new();
     for row in rows {
         let hit = row.map_err(invalid_query)?;
-        if cwd.is_some_and(|want| !cwd_equivalent(&hit.cwd, want)) {
+        let same = cwd.map(|want| cwd_same(&hit.cwd, want).map_err(SearchError::Cwd));
+        if !same.transpose()?.unwrap_or(true) {
             continue;
         }
         hits.push(hit);
@@ -1467,21 +1470,28 @@ pub fn search(
 }
 
 /// Same directory: equal strings, or both canonicalize to one path (`/tmp` and
-/// `/private/tmp`, a trailing slash). A missing path does not match a different string.
-pub(crate) fn cwd_equivalent(stored: &str, want: &str) -> bool {
+/// `/private/tmp`, a trailing slash). A missing path does not match a different string; any
+/// other canonicalize failure is returned, so "another directory" never hides "could not
+/// tell" (#92 item 2).
+pub(crate) fn cwd_same(stored: &str, want: &str) -> std::io::Result<bool> {
     if stored == want {
-        return true;
+        return Ok(true);
     }
-    match (canonical_cwd(stored), canonical_cwd(want)) {
-        (Some(stored), Some(want)) => stored == want,
-        _ => false,
+    match (canonical_cwd(stored)?, canonical_cwd(want)?) {
+        (Some(stored), Some(want)) => Ok(stored == want),
+        _ => Ok(false),
     }
 }
 
-fn canonical_cwd(path: &str) -> Option<std::path::PathBuf> {
+fn canonical_cwd(path: &str) -> std::io::Result<Option<std::path::PathBuf>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     let trimmed = path.trim_end_matches('/');
     let candidate = if trimmed.is_empty() { path } else { trimmed };
-    std::fs::canonicalize(candidate).ok()
+    match std::fs::canonicalize(candidate) {
+        Ok(p) => Ok(Some(p)),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Messages of `session_id` in order. `Some(cwd)` refuses a session from elsewhere.
@@ -1501,8 +1511,11 @@ pub fn session_messages(
     let Some(stored) = stored else {
         return Err(SessionMessagesError::NoSuchSession);
     };
-    if cwd.is_some_and(|cwd| !cwd_equivalent(&stored, cwd)) {
-        return Err(SessionMessagesError::OtherCwd);
+    if let Some(cwd) = cwd {
+        let same = cwd_same(&stored, cwd).map_err(|e| SessionMessagesError::Store(e.into()))?;
+        if !same {
+            return Err(SessionMessagesError::OtherCwd);
+        }
     }
     let mut stmt = db
         .prepare(

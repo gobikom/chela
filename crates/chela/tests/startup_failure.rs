@@ -178,14 +178,15 @@ fn subagent_refuses_a_non_canonical_trusted_path() {
         "--trusted-path",
         &link,
     ];
-    // The default root as the parent renders it (`chela_with` pins CHELA_HOME to run/home).
-    let ts = roots
-        .canonicalize()
-        .expect("canonical")
-        .join("run/.task-state");
-    let ts = ts.to_str().expect("utf-8");
+    // The default root as its parent made and renders it (a subagent creates none, A1).
+    std::fs::create_dir_all(roots.join("base/chela-home")).expect("chela home");
+    std::fs::create_dir_all(roots.join("base/.task-state")).expect("default root");
+    let base = roots.canonicalize().expect("canonical").join("base");
+    let (home, ts) = (base.join("chela-home"), base.join(".task-state"));
+    let (home, ts) = (home.to_str().expect("utf-8"), ts.to_str().expect("utf-8"));
     let env = [
         ("CHELA_SUBAGENT", "1"),
+        ("CHELA_HOME", home),
         ("CHELA_SUBAGENT_TASK_STATE_ROOT", ts),
     ];
     let out = chela_with(&roots.join("run"), &args, &env);
