@@ -5,18 +5,19 @@
 //! not model fails closed with [`CeilingViolation::Unmodeled`]), and [`Granted::render`] turns it
 //! into a [`PreparedSpawn`]. [`PreparedSpawn::spawn_with`] is the guarded child spawn (P3-a1b,
 //! #48): it builds the `Command` itself from the rendered data and a plain-data [`SpawnRequest`]
-//! whose every flag and env key is on an allow-list; the caller never holds the `Command`. It is
-//! not yet the only spawn: the live `agent` launcher (chela-tools subagent.rs) still builds its
-//! own `Command` until P3-b1b wires it here.
+//! whose every flag and env key is on an allow-list; the caller never holds the `Command`. The
+//! live `agent` launcher (chela-tools subagent.rs `run_parsed_if`) spawns every child through it
+//! (P3-b1b).
 //!
 //! Trust boundary: the ceiling defends against adapter logic bugs and model- or ledger-supplied
 //! requests, not against hostile Rust code in this workspace (same as `TaskGuard` and policy).
 //! This slice has no budget: money is not an I2 capability here (P3-a2b adds the carve).
 //!
-//! Paths: `admit` compares a request with the roots the parent already holds and never resolves
-//! a parent root again to widen one; it grants each root in its canonical form (rendered and
-//! matched as such), and `spawn_with` refuses a root that now resolves elsewhere. The child's
-//! cwd is pinned by an fd and re-verified in the child right before exec.
+//! Paths: the parent holds its roots in the canonical form it resolved once at startup. `admit`
+//! grants that stored form and never a root's current target: a held root that no longer
+//! canonicalises to itself has moved and is refused (`RootMoved`), and a requested path is
+//! matched against the stored forms. `spawn_with` re-checks each granted root the same way.
+//! The child's cwd is pinned by an fd and re-verified in the child right before exec.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -134,8 +135,9 @@ pub struct Capabilities {
     /// `false` with `AllowAll` renders no `--policy` flag (an auto-detected allow-all, #750).
     pub policy_explicit: bool,
     pub profile: Option<String>,
-    /// The parent's roots as it resolved them once at startup (`ConfinementContext`); `admit`
-    /// never resolves them again.
+    /// The parent's roots in the canonical form it resolved once at startup
+    /// (`ConfinementContext`). `admit` grants this form and refuses a root that no longer
+    /// canonicalises to itself (`RootMoved`); it never grants a root's current target.
     pub trusted_paths: Vec<PathBuf>,
     pub sandbox: Option<String>,
     pub gh_flags: Vec<String>,
@@ -215,10 +217,15 @@ pub enum CeilingViolation {
     HeldRoot {
         why: HeldRootWhy,
     },
-    /// A held root that does not resolve at admit, so it has no canonical form to grant.
+    /// A held root that does not resolve at admit.
     RootUnresolved {
         path: String,
         kind: std::io::ErrorKind,
+    },
+    /// A held root that resolves, but not to itself: it (or a component) moved or became a
+    /// symlink since the parent resolved it, or it was never stored canonical.
+    RootMoved {
+        path: String,
     },
     /// A key the closed field set does not contain.
     Unmodeled(String),
@@ -271,6 +278,12 @@ impl std::fmt::Display for CeilingViolation {
                 write!(
                     f,
                     "a parent trusted root does not resolve ({kind}): {path:?}"
+                )
+            }
+            Self::RootMoved { path } => {
+                write!(
+                    f,
+                    "a parent trusted root no longer resolves to itself: {path:?}"
                 )
             }
             Self::Unmodeled(field) => write!(f, "field not modelled by the ceiling: {field:?}"),
@@ -387,18 +400,20 @@ impl Ceiling {
         };
 
         // Every held root is checked before either branch reads one (I1): an empty or relative
-        // root bounds nothing, so no request is admitted while the parent holds one.
+        // root bounds nothing, and a moved one is not the root the parent resolved, so no
+        // request is admitted while the parent holds one.
         let held: Vec<&str> = (p.trusted_paths.iter())
             .map(|r| held_root_ok(r))
+            .collect::<Result<_, _>>()?;
+        let held: Vec<String> = held
+            .into_iter()
+            .map(stored_root)
             .collect::<Result<_, _>>()?;
         // One canonical form from here on: rendered, re-checked before exec and matched by the
         // cwd check, so the child trusts exactly the path the parent checked.
         let trusted_paths = match &req.trusted_paths {
-            None => held
-                .into_iter()
-                .map(canonical_root)
-                .collect::<Result<_, _>>()?,
-            Some(list) => self.narrow_paths(list)?,
+            None => held,
+            Some(list) => self.narrow_paths(list, &held)?,
         };
 
         for s in [&p.sandbox, &req.sandbox].into_iter().flatten() {
@@ -431,10 +446,14 @@ impl Ceiling {
         })
     }
 
-    /// Every requested path, canonicalised, must sit under a parent root held as is; the canonical
-    /// form is rendered (a `..` or symlink cannot widen it, C8, C9). `admit` has already refused
-    /// any held root `held_root_ok` rejects.
-    fn narrow_paths(&self, list: &[String]) -> Result<Vec<String>, CeilingViolation> {
+    /// Every requested path, canonicalised, must sit under one of the parent's canonical roots
+    /// (`held`, checked by `stored_root`); the canonical form is rendered (a `..` or symlink
+    /// cannot widen it, C8, C9).
+    fn narrow_paths(
+        &self,
+        list: &[String],
+        held: &[String],
+    ) -> Result<Vec<String>, CeilingViolation> {
         list.iter()
             .map(|raw| {
                 let refuse = |why| CeilingViolation::Path {
@@ -443,9 +462,7 @@ impl Ceiling {
                 };
                 let canon = std::fs::canonicalize(raw)
                     .map_err(|e| refuse(PathWhy::Unresolvable(e.kind())))?;
-                self.parent
-                    .trusted_paths
-                    .iter()
+                held.iter()
                     .any(|r| canon.starts_with(r))
                     .then_some(())
                     .ok_or_else(|| refuse(PathWhy::Outside))?;
@@ -467,13 +484,19 @@ fn held_root_ok(root: &Path) -> Result<&str, CeilingViolation> {
     root.to_str().ok_or_else(|| refuse(HeldRootWhy::NotUtf8))
 }
 
-/// A held root's canonical form, resolved once at admit; one that does not resolve is refused.
-fn canonical_root(root: &str) -> Result<String, CeilingViolation> {
+/// A held root as the parent stored it, which must still be its own canonical form: the root
+/// is granted as stored, never resolved to a new target (chela#106).
+fn stored_root(root: &str) -> Result<String, CeilingViolation> {
     let canon = std::fs::canonicalize(root).map_err(|e| CeilingViolation::RootUnresolved {
         path: root.to_owned(),
         kind: e.kind(),
     })?;
-    utf8(&canon, root)
+    if canon != Path::new(root) {
+        return Err(CeilingViolation::RootMoved {
+            path: root.to_owned(),
+        });
+    }
+    Ok(root.to_owned())
 }
 
 fn utf8(p: &Path, shown: &str) -> Result<String, CeilingViolation> {
@@ -568,8 +591,8 @@ impl Granted {
     }
 
     /// The only producer of [`PreparedSpawn`] data (`--tools`, capability tail, mailbox env,
-    /// granted roots); P3-b1 wires the live launcher to it (chela#1405). Order is the legacy one
-    /// (`agent_child_args` + `child_passthrough`), so argv stays byte-identical.
+    /// granted roots), the live launcher's only source of them (chela#1405). Order is the legacy
+    /// one (`agent_child_args` + `child_passthrough`); the caller's own flags come first.
     #[must_use]
     pub fn render(self) -> PreparedSpawn {
         let mut tools = self.tools;
@@ -1419,22 +1442,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
         std::fs::create_dir_all(base.join("a/sub")).unwrap();
-        // A held root that is a symlink to `/` (retargeted after the parent started) or a
-        // relative path grants nothing: the ceiling never resolves a parent root again.
-        let link = base.join("data");
-        std::os::unix::fs::symlink("/", &link).unwrap();
+        // chela#106: a held root is granted in the form the parent stored, never resolved to a
+        // new target. Swapped for a symlink to `/` after the parent started, it is refused in
+        // every branch (the cause is the moved root, not the request).
+        let root = base.join("a");
         let mut p = parent();
-        p.trusted_paths = vec![link.clone()];
-        for want in [base.join("a/sub"), PathBuf::from("/tmp")] {
-            let r = req(json!({"trusted_paths": [want]}));
-            let got = admit(p.clone(), &r).unwrap_err();
-            assert!(matches!(
-                got,
-                CeilingViolation::Path {
-                    why: PathWhy::Outside,
-                    ..
-                }
-            ));
+        p.trusted_paths = vec![root.clone()];
+        let held = root.to_str().unwrap().to_owned();
+        assert!(argv(p.clone(), &Request::default()).contains(&held));
+        std::fs::rename(&root, base.join("moved")).unwrap();
+        std::os::unix::fs::symlink("/", &root).unwrap();
+        let moved = CeilingViolation::RootMoved { path: held };
+        for want in [Some(base.join("moved/sub")), Some("/tmp".into()), None] {
+            let r = match want {
+                Some(w) => req(json!({"trusted_paths": [w]})),
+                None => Request::default(),
+            };
+            assert_eq!(admit(p.clone(), &r).unwrap_err(), moved);
         }
         // chela#1414: an empty or relative held root admits nothing, in either branch, even
         // beside a usable root.
@@ -1442,7 +1466,7 @@ mod tests {
         for (root, why) in rows {
             let mut p = parent();
             p.trusted_paths = vec![base.clone(), PathBuf::from(root)];
-            let narrow = req(json!({"trusted_paths": [base.join("a/sub")]}));
+            let narrow = req(json!({"trusted_paths": [base.join("moved/sub")]}));
             for r in [
                 Request::default(),
                 narrow,
@@ -1452,12 +1476,6 @@ mod tests {
                 assert_eq!(got, CeilingViolation::HeldRoot { why }, "{root:?}");
             }
         }
-        let mut p = parent();
-        p.trusted_paths = vec![link.clone()];
-        // Inherited, the grant is its canonical form at admit, never the link as held.
-        let rendered = argv(p, &Request::default());
-        let link = link.to_str().unwrap().to_owned();
-        assert!(rendered.contains(&"/".to_owned()) && !rendered.contains(&link));
     }
 
     #[test]
@@ -2290,18 +2308,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn root_given_via_symlink_admits_and_spawns() {
-        let (_tmp, root, outside) = base_dirs();
+    fn held_root_not_stored_canonical_is_refused() {
+        let (_tmp, root, _) = base_dirs();
         let link = root.with_file_name("via-link");
         std::os::unix::fs::symlink(&root, &link).unwrap();
+        // chela#106: a held root is granted as stored, so one that is not its own canonical
+        // form is refused, inherited or narrowed (the cause is the root, not the request).
+        let narrow = req(json!({"trusted_paths": [root.join("sub")]}));
         for held in [link.clone(), root.join("sub/..")] {
-            reached(launch(None, vec![held]), request(&[]));
+            let mut p = parent();
+            p.trusted_paths = vec![held.clone()];
+            let moved = CeilingViolation::RootMoved {
+                path: held.display().to_string(),
+            };
+            for r in [&Request::default(), &narrow] {
+                assert_eq!(admit(p.clone(), r).unwrap_err(), moved);
+            }
         }
-        // The grant is the canonical root: retargeting the link after admit changes nothing.
-        let held = launch(None, vec![link.clone()]);
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
-        reached(held, request(&[]));
         let mut p = parent();
         p.trusted_paths = vec![root.join("nope")];
         let gone = CeilingViolation::RootUnresolved {
@@ -2309,19 +2332,6 @@ mod tests {
             kind: std::io::ErrorKind::NotFound,
         };
         assert_eq!(admit(p, &Request::default()).unwrap_err(), gone);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rendered_trusted_path_is_canonical() {
-        let (_tmp, root, _) = base_dirs();
-        let link = root.with_file_name("via-link");
-        std::os::unix::fs::symlink(&root, &link).unwrap();
-        for held in [link.clone(), root.join("sub/..")] {
-            let rendered = launch(None, vec![held]).argv().to_vec();
-            let want = strs(&["--trusted-path", root.to_str().unwrap()]);
-            assert!(rendered.windows(2).any(|w| w == want), "{rendered:?}");
-        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2332,7 +2342,7 @@ mod tests {
         std::os::unix::fs::symlink(&root, &link).unwrap();
         let mut dir = None;
         let req = with_cwd(&link.join("sub"));
-        let err = (launch(None, vec![link]).spawn_with(req, |s| {
+        let err = (launch(None, vec![root.clone()]).spawn_with(req, |s| {
             dir = s.cmd.get_current_dir().map(Path::to_owned);
             Err(std::io::Error::other("captured"))
         }))
