@@ -484,7 +484,9 @@ pub enum Event {
     /// | `"compact_blocked"` | `"compact_hook_failed"` | `"post_compact_hook_failed"`
     /// | `"compact_veto_overridden"` | `"post_compact_context_added"`
     /// | `"compact_transcript_unavailable"` (chela#986: the transcript snapshot
-    /// could not be written; the hooks got `transcript_path=""`).
+    /// could not be written; the hooks got `transcript_path=""`)
+    /// | `"ledger_digest_shadow"` | `"ledger_digest_shadow_failed"` (chela#43 P6-b: the
+    /// ledger digest for the compaction hooks was made, or its error kind).
     /// chela-tui renders it; without it those outcomes were invisible there (the
     /// child's stderr goes to a log file shown only on exit).
     ///

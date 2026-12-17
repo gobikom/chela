@@ -49,9 +49,9 @@ pub struct CompactHookPayload<'a> {
     /// it. Empty when there is no session text or the file could not be
     /// written — the hook then sees `""`, the same as "no transcript".
     pub transcript_path: &'a str,
-    /// chela#43 P6-b (shadow): the ledger digest, sanitized and bounded by the producer. `None`
-    /// leaves the hook JSON exactly as it was.
-    pub ledger_digest: Option<&'a LedgerDigestPayload>,
+    /// chela#43 P6-b (shadow): the ledger digest, or the kind of its failure. `None` means the
+    /// mode is off (or hermetic) and leaves the hook JSON exactly as it was.
+    pub ledger_digest: Option<&'a LedgerDigestField>,
 }
 
 /// The `ledger_digest` field of a compact hook's stdin JSON. Informational: no hook may rely on
@@ -64,6 +64,16 @@ pub struct LedgerDigestPayload {
     pub in_flight: u64,
     pub expired_unreclaimed: u64,
     pub truncated: bool,
+}
+
+/// The `ledger_digest` value: the digest, or `{"error": "<kind>"}` when it could not be made, so
+/// a comparator can tell a failed digest from an empty one. `kind` is a fixed token, never
+/// ledger text.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+pub enum LedgerDigestField {
+    Digest(LedgerDigestPayload),
+    Failed { error: &'static str },
 }
 
 /// `input` plus the optional `ledger_digest` key.
@@ -1651,13 +1661,13 @@ mod tests {
     fn shadow_payload_adds_only_the_digest_field() {
         let dir = capture_dir("shadow");
         let engine = capture_engine(&dir);
-        let digest = LedgerDigestPayload {
+        let digest = LedgerDigestField::Digest(LedgerDigestPayload {
             text: "queue q: queued=1\n".into(),
             queues: 1,
             in_flight: 2,
             expired_unreclaimed: 3,
             truncated: true,
-        };
+        });
         let p = CompactHookPayload {
             ledger_digest: Some(&digest),
             ..payload("auto")
@@ -1676,6 +1686,28 @@ mod tests {
             );
             assert_eq!(v["trigger"], "auto");
             assert_eq!(v["session_id"], "session-1");
+        }
+    }
+
+    #[test]
+    fn failed_digest_is_an_error_field_not_an_absent_one() {
+        let dir = capture_dir("failed");
+        let engine = capture_engine(&dir);
+        let field = LedgerDigestField::Failed {
+            error: "missing_db",
+        };
+        let p = CompactHookPayload {
+            ledger_digest: Some(&field),
+            ..payload("auto")
+        };
+        let _ = engine.run_pre_compact(&p);
+        let _ = engine.run_post_compact(&p, 10, 4, "compacted");
+        for name in ["pre", "post"] {
+            let v: serde_json::Value = serde_json::from_str(&captured(&dir, name)).unwrap();
+            assert_eq!(
+                v["ledger_digest"],
+                serde_json::json!({"error": "missing_db"})
+            );
         }
     }
 

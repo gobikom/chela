@@ -823,7 +823,10 @@ impl ChelaConfig {
                 key: "ledger_digest",
                 message: "expected a string".to_string(),
             })?;
-            self.ledger_digest = LedgerDigestMode::parse(raw, "ledger_digest")?;
+            // As in the env, an empty value means unset.
+            if !raw.trim().is_empty() {
+                self.ledger_digest = LedgerDigestMode::parse(raw, "ledger_digest")?;
+            }
         }
         if let Some(verify) = object.get("verify") {
             self.verify = parse_verify_config(verify)?;
@@ -1847,11 +1850,27 @@ mod tests {
                 config.apply_file(&file, Path::new("config.json")).unwrap();
                 assert_eq!(config.ledger_digest(), want);
             }
-            for bad in [json!("Shadow"), json!(true), json!("")] {
+            for bad in [json!("Shadow"), json!(true)] {
                 let file = json!({ "ledger_digest": bad });
                 let r = config.apply_file(&file, Path::new("config.json"));
                 assert!(r.is_err_and(|e| e.to_string().contains("ledger_digest")));
             }
+            // An empty value is unset, in the file as in the env.
+            config
+                .apply_file(&json!({ "ledger_digest": " " }), Path::new("config.json"))
+                .unwrap();
+            assert_eq!(config.ledger_digest(), LedgerDigestMode::Off);
+            config
+                .apply_file(&json!({ "ledger_digest": "on" }), Path::new("config.json"))
+                .unwrap();
+            config
+                .apply_file(&json!({ "ledger_digest": "" }), Path::new("config.json"))
+                .unwrap();
+            assert_eq!(
+                config.ledger_digest(),
+                LedgerDigestMode::On,
+                "empty leaves the earlier value"
+            );
         });
         with_env(&[(LEDGER_DIGEST_ENV, Some("shadow"))], || {
             let mut config = ChelaConfig::defaults_in(nowhere());

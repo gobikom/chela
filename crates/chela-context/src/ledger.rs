@@ -83,11 +83,12 @@ pub enum LedgerError {
         task_id: i64,
         status: String,
     },
-    /// A task row's `queue`, `status` or `reason` is not valid text (digest); names the task
-    /// and the column, never its bytes.
+    /// A task row's `queue`, `status` or `reason` is not valid text (digest); names the task,
+    /// the column and the cause (`not text`, `invalid UTF-8`), never its bytes.
     UnreadableField {
         task_id: i64,
         field: &'static str,
+        cause: &'static str,
     },
 }
 
@@ -115,9 +116,25 @@ impl Display for LedgerError {
             Self::UnreadableStatus { task_id, status } => {
                 write!(f, "ledger: task {task_id}: unreadable status \"{status}\"")
             }
-            Self::UnreadableField { task_id, field } => {
-                write!(f, "ledger: task {task_id}: {field} is not valid text")
-            }
+            Self::UnreadableField {
+                task_id,
+                field,
+                cause,
+            } => write!(f, "ledger: task {task_id}: {field} is unreadable ({cause})"),
+        }
+    }
+}
+
+impl LedgerError {
+    /// A fixed, non-secret token for the failure, for the ledger digest's `error` field.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Store(e) => e.kind(),
+            Self::Clock(_) => "clock",
+            Self::Inconsistent { .. } => "inconsistent",
+            Self::UnreadableStatus { .. } | Self::UnreadableField { .. } => "unreadable_field",
+            _ => "ledger",
         }
     }
 }
@@ -1253,6 +1270,29 @@ fn show_queue(raw: &str) -> String {
     }
 }
 
+/// A text column read: a value that is not text or not UTF-8 is `UnreadableField` (task, column,
+/// cause); any other failure (schema drift, a bad index, corruption) keeps its own SQL error.
+fn text_col(
+    got: rusqlite::Result<String>,
+    task_id: i64,
+    field: &'static str,
+) -> Result<String, LedgerError> {
+    let cause = match got {
+        Ok(s) => return Ok(s),
+        Err(rusqlite::Error::InvalidColumnType(..)) => "not text",
+        // A text value `String` cannot take is bytes that are not UTF-8.
+        Err(rusqlite::Error::Utf8Error(..) | rusqlite::Error::FromSqlConversionFailure(..)) => {
+            "invalid UTF-8"
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Err(LedgerError::UnreadableField {
+        task_id,
+        field,
+        cause,
+    })
+}
+
 fn count_col(r: &rusqlite::Row, idx: usize, task_id: i64) -> Result<u64, LedgerError> {
     let why = "negative row count";
     u64::try_from(r.get::<_, i64>(idx)?).map_err(|_| LedgerError::Inconsistent { task_id, why })
@@ -1268,7 +1308,7 @@ fn count_col(r: &rusqlite::Row, idx: usize, task_id: i64) -> Result<u64, LedgerE
 /// sanitized as `sanitize_cut` says; that is not a claim of prompt safety, the P6-c frame
 /// owns that. A status this build cannot read is `UnreadableStatus`, never skipped, also in a
 /// queue a cap leaves out. A `queue`, `status` or `reason` that is not valid text is
-/// `UnreadableField` (task id and column). A reason cut by the char cap, the SQL prefix or at a
+/// `UnreadableField` (task id, column and cause); any other column failure keeps its SQL error. A reason cut by the char cap, the SQL prefix or at a
 /// NUL byte ends in `…` and sets `truncated`.
 pub fn digest(db: &Connection, cwd: &str, opts: &DigestOpts) -> Result<LedgerDigest, LedgerError> {
     let tx = db.unchecked_transaction()?;
@@ -1297,13 +1337,9 @@ pub fn digest(db: &Connection, cwd: &str, opts: &DigestOpts) -> Result<LedgerDig
         let mut cur: Option<usize> = None;
         while let Some(r) = rows.next()? {
             let first_id: i64 = r.get(4)?;
-            let bad = |field| LedgerError::UnreadableField {
-                task_id: first_id,
-                field,
-            };
-            let queue: String = r.get(0).map_err(|_| bad("queue"))?;
+            let queue = text_col(r.get(0), first_id, "queue")?;
             // Parsed before any cap applies, so a queue a cap leaves out still fails closed.
-            let raw_status: String = r.get(1).map_err(|_| bad("status"))?;
+            let raw_status = text_col(r.get(1), first_id, "status")?;
             let status = TaskStatus::parse(&raw_status).ok_or_else(|| {
                 let status = sanitize(&raw_status, 64);
                 LedgerError::UnreadableStatus {
@@ -1352,10 +1388,10 @@ pub fn digest(db: &Connection, cwd: &str, opts: &DigestOpts) -> Result<LedgerDig
     )?;
     for (q, raw) in out.queues.iter_mut().zip(&raw_queues) {
         let rows = stmt.query_map(params![cwd, raw, limit, prefix], |r| {
-            // A column that is not valid text is `None`: the error below names the task.
+            // The text is classified below, once the overflow row is known, so it can name the task.
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, String>(1).ok(),
+                r.get::<_, String>(1),
                 r.get::<_, i64>(2)?,
             ))
         })?;
@@ -1365,10 +1401,7 @@ pub fn digest(db: &Connection, cwd: &str, opts: &DigestOpts) -> Result<LedgerDig
                 out.truncated = true;
                 break;
             }
-            let why = why.ok_or(LedgerError::UnreadableField {
-                task_id: id,
-                field: "reason",
-            })?;
+            let why = text_col(why, id, "reason")?;
             // `substr` stops at a NUL and at the prefix: fewer bytes than the column holds.
             let cut = i64::try_from(why.len()).map_or(true, |n| n < full_bytes);
             let (shown, cut) = sanitize_cut(&why, opts.max_reason_chars, cut);
@@ -4001,11 +4034,11 @@ mod tests {
     #[test]
     fn digest_poisoned_row_names_task_and_field() {
         // chela#113 (2): a column that is not valid text fails closed, and says where.
-        for (col, set, field) in [
-            ("reason", "x'ff'", "reason"),
-            ("reason", "CAST(x'c328' AS TEXT)", "reason"),
-            ("queue", "CAST(x'ff' AS TEXT)", "queue"),
-            ("status", "CAST(x'ff' AS TEXT)", "status"),
+        for (col, set, field, cause) in [
+            ("reason", "x'ff'", "reason", "not text"),
+            ("reason", "CAST(x'c328' AS TEXT)", "reason", "invalid UTF-8"),
+            ("queue", "CAST(x'ff' AS TEXT)", "queue", "invalid UTF-8"),
+            ("status", "CAST(x'ff' AS TEXT)", "status", "invalid UTF-8"),
         ] {
             let mut db = open(&format!("dg-poison-{col}"));
             let clock = FakeClock::new(1_000);
@@ -4019,17 +4052,52 @@ mod tests {
             .unwrap();
             let r = digest(&db, "/w", &DigestOpts::new(2_000));
             assert!(
-                matches!(&r, Err(LedgerError::UnreadableField { task_id, field: f })
-                    if *task_id >= 1 && *f == field),
+                matches!(&r, Err(LedgerError::UnreadableField { task_id, field: f, cause: c })
+                    if *task_id >= 1 && *f == field && *c == cause),
                 "{col}: {r:?}"
             );
             let shown = r.unwrap_err().to_string();
             assert!(
-                shown.contains("task ") && shown.ends_with("is not valid text"),
+                shown.contains("task ") && shown.ends_with(&format!("is unreadable ({cause})")),
                 "{shown}"
             );
             assert!(db.is_autocommit());
         }
+    }
+
+    #[test]
+    fn error_kinds_are_fixed_tokens() {
+        let busy = |code| {
+            let e = rusqlite::ffi::Error::new(code);
+            LedgerError::from(rusqlite::Error::SqliteFailure(
+                e,
+                Some("secret text".into()),
+            ))
+        };
+        assert_eq!(busy(rusqlite::ffi::SQLITE_BUSY).kind(), "locked");
+        assert_eq!(busy(rusqlite::ffi::SQLITE_LOCKED).kind(), "locked");
+        assert_eq!(busy(rusqlite::ffi::SQLITE_CORRUPT).kind(), "sql");
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(LedgerError::Store(missing.into()).kind(), "missing_db");
+        assert_eq!(LedgerError::Store(other.into()).kind(), "io");
+        assert_eq!(LedgerError::Clock("x").kind(), "clock");
+        let why = "w";
+        assert_eq!(
+            LedgerError::Inconsistent { task_id: 1, why }.kind(),
+            "inconsistent"
+        );
+        let field = LedgerError::UnreadableField {
+            task_id: 1,
+            field: "queue",
+            cause: "c",
+        };
+        assert_eq!(field.kind(), "unreadable_field");
+        let status = LedgerError::UnreadableStatus {
+            task_id: 1,
+            status: "s".into(),
+        };
+        assert_eq!(status.kind(), "unreadable_field");
     }
 
     #[test]

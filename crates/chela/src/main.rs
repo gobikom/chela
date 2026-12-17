@@ -6321,6 +6321,9 @@ fn build_runtime_with_emitter(
     // chela#43 P6-b: shadow mode hands the ledger digest to compaction hooks; hermetic runs
     // read no ledger.
     .with_ledger_digest(if hermetic {
+        if config.ledger_digest() != chela_kernel::config::LedgerDigestMode::Off {
+            eprintln!("[chela] note: hermetic mode forces ledger_digest off");
+        }
         chela_kernel::config::LedgerDigestMode::Off
     } else {
         config.ledger_digest()

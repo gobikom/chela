@@ -64,6 +64,25 @@ impl Display for StoreError {
         }
     }
 }
+impl StoreError {
+    /// A fixed, non-secret token for the failure, for the ledger digest's `error` field.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+        match self {
+            Self::Io(e) if e.kind() == std::io::ErrorKind::NotFound => "missing_db",
+            Self::Io(_) => "io",
+            Self::Sql(e)
+                if matches!(e.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked)) =>
+            {
+                "locked"
+            }
+            Self::Sql(_) => "sql",
+            Self::Clock(_) => "clock",
+            _ => "store",
+        }
+    }
+}
 impl std::error::Error for StoreError {}
 impl From<std::io::Error> for StoreError {
     fn from(e: std::io::Error) -> Self {
@@ -620,13 +639,21 @@ impl SessionStore {
         })
     }
 
-    /// chela#43 P6-b: a second, read-only connection for the ledger digest at compaction. It
-    /// waits at most 250 ms for a lock, so a stuck writer costs a compaction that long and no more.
+    /// chela#43 P6-b: a second connection for the ledger digest at compaction, opened
+    /// `SQLITE_OPEN_READ_ONLY` without create (plus `query_only`), so it never writes and a
+    /// database that has gone missing is an error (`NotFound`), not a fresh empty file. It waits
+    /// at most 250 ms for a lock, so a stuck writer costs a compaction that long and no more.
     ///
     /// # Errors
-    /// The database could not be opened.
+    /// The database file is gone (`Io` `NotFound`) or could not be opened.
     pub fn ledger_probe(&self) -> Result<LedgerProbe> {
-        let db = Connection::open(&self.db_path)?;
+        if !self.db_path.exists() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        }
+        let db = Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         db.pragma_update(None, "busy_timeout", 250)?;
         db.pragma_update(None, "query_only", 1)?;
         Ok(LedgerProbe { db })
@@ -4698,5 +4725,25 @@ mod tests {
             b'/',
             "a normal path keeps its first byte"
         );
+    }
+
+    /// chela#43 P6-b: the digest probe cannot write, and never creates a missing database.
+    #[test]
+    fn ledger_probe_is_read_only_and_never_creates_the_database() {
+        let path = temp_db("ledger-probe");
+        let store = SessionStore::open_or_create(&path, "m", "/w").unwrap();
+        let probe = store.ledger_probe().unwrap();
+        let write = probe.db.execute_batch("CREATE TABLE p6b_x (a)");
+        assert!(write.is_err(), "the probe must refuse a write");
+        assert!(probe.db.execute_batch("DELETE FROM sessions").is_err());
+        drop(probe);
+        std::fs::remove_file(&path).unwrap();
+        let gone = store.ledger_probe();
+        assert!(
+            matches!(&gone, Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound),
+            "{}",
+            gone.is_ok()
+        );
+        assert!(!path.exists(), "a missing database is not recreated");
     }
 }
