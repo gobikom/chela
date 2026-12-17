@@ -4207,7 +4207,17 @@ fn subagent_ceiling(
     let ceiling =
         chela_kernel::capability::Ceiling::new(caps, chela_tools::agent_defs::chela_tool_name);
     let ceiling = match budget {
-        Some(guard) => ceiling.with_budget(guard.clone(), config.subagent_budget_share()),
+        Some(guard) => {
+            let (ceiling, share) =
+                ceiling.with_budget(guard.clone(), config.subagent_budget_share());
+            if share.adjusted {
+                eprintln!(
+                    "[agents] WARNING: subagent budget share {} adjusted to {} (allowed range (0, 1])",
+                    share.requested, share.effective
+                );
+            }
+            ceiling
+        }
         None => ceiling,
     };
     for tool in ceiling.dropped_tools() {

@@ -3046,7 +3046,9 @@ mod tests {
         );
         let guard = Arc::new(TaskGuard::new(ledger, None, Some(0)));
         let mut ctx = f.ctx();
-        ctx.ceiling = fixture_ceiling(&f.dir, |_| {}).with_budget(guard.clone(), 0.25);
+        ctx.ceiling = fixture_ceiling(&f.dir, |_| {})
+            .with_budget(guard.clone(), 0.25)
+            .0;
         let error = ctx
             .run_blocking("c", CALL)
             .expect_err("no allowance left")
@@ -3083,7 +3085,9 @@ mod tests {
         let guard = Arc::new(TaskGuard::new(ledger, None, Some(100)));
         let f = Fixture::new("budget-refund", &writes("fine"));
         let mut ctx = f.ctx();
-        ctx.ceiling = fixture_ceiling(&f.dir, |_| {}).with_budget(guard.clone(), 0.5);
+        ctx.ceiling = fixture_ceiling(&f.dir, |_| {})
+            .with_budget(guard.clone(), 0.5)
+            .0;
         // `fake-chela` is the only approved program; this one is not approved: the spawn fails
         // before the child starts, so the carve the admit took is refunded.
         ctx.chela_bin = f.dir.join("not-the-fake-chela");
@@ -3099,7 +3103,9 @@ mod tests {
         assert_eq!(guard.remaining(), Some(100), "the carve is refunded");
         // The success path charges the same carve: remaining drops by it.
         let mut ctx = f.ctx();
-        ctx.ceiling = fixture_ceiling(&f.dir, |_| {}).with_budget(guard.clone(), 0.5);
+        ctx.ceiling = fixture_ceiling(&f.dir, |_| {})
+            .with_budget(guard.clone(), 0.5)
+            .0;
         ctx.run_blocking("c", CALL).expect("child runs");
         assert_eq!(guard.remaining(), Some(50), "the carve was charged");
         ctx.ceiling

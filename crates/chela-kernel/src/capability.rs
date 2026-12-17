@@ -12,9 +12,11 @@
 //! Trust boundary: the ceiling defends against adapter logic bugs and model- or ledger-supplied
 //! requests, not against hostile Rust code in this workspace (same as `TaskGuard` and policy).
 //! I2-budget (P3-a2b): with [`Ceiling::with_budget`], `admit` carves a share of the parent's
-//! remaining task allowance (D-a), `render` writes it render-owned as [`TASK_BUDGET_ENV`], and
+//! remaining task allowance (D-a), `render` writes the carve into [`TASK_BUDGET_ENV`], and
 //! `spawn_with` charges the carve on the final `Ok` or refunds it on every error, drop or
-//! panic. Without a task cap nothing is carved and the child is uncapped.
+//! panic. Without `with_budget` the key is pinned to the parent's value as before ("pinned
+//! unless rendered", chela#139 fix round 1 A1); a wired budget whose ledger has no task cap
+//! removes it, so the child is uncapped.
 //!
 //! Paths: the parent holds its roots in the canonical form it resolved once at startup. `admit`
 //! grants that stored form and never a root's current target: a held root that no longer
@@ -59,9 +61,10 @@ pub const TASK_STATE_ROOT_ENV: &str = "CHELA_SUBAGENT_TASK_STATE_ROOT";
 /// Render-owned: [`root_ids`] of the granted roots (task-state root first), taken by
 /// `spawn_with` right after its re-check; a subagent refuses to start unless its own match.
 pub const ROOT_IDS_ENV: &str = "CHELA_SUBAGENT_ROOT_IDS";
-/// Render-owned: the child's own task budget cap in USD as a plain decimal (`micros_to_usd`),
-/// set from the admitted carve by `render`; removed when no carve was admitted (no ledger or
-/// no task cap). A caller never sets it.
+/// Pinned unless rendered (chela#139 fix round 1, A1): with no budget ceiling wired, the key
+/// is pinned to the parent's value, as before the carve existed. With [`Ceiling::with_budget`]
+/// a carve is rendered as its plain decimal USD (`micros_to_usd`); a wired budget whose ledger
+/// has no task cap removes the key. A caller never sets it.
 pub const TASK_BUDGET_ENV: &str = "CHELA_TASK_BUDGET_USD";
 /// Default share of the parent's remaining task allowance carved for a child (D-a).
 pub const DEFAULT_SUBAGENT_BUDGET_SHARE: f64 = 0.25;
@@ -124,13 +127,19 @@ const DENIED_CHILD_ENV_PREFIX: &str = "CHELA_INNER_";
 /// Env set to the parent's own value (or removed when the parent has none). Each selects the
 /// config, trusted root and state the child loads, or is a restriction (confinement required,
 /// budget caps, no user instructions) that removing would widen; a caller never sets one.
-const PINNED_CHILD_ENV: [&str; 11] = [
+///
+/// [`TASK_BUDGET_ENV`] is here as "pinned unless rendered" (chela#139 fix round 1, A1): pinned
+/// to the parent's value when no budget ceiling is wired (the behaviour before the carve);
+/// overridden by `render` with the carve when a budget is wired and a carve admitted; removed
+/// by `render` when a budget is wired and the ledger has no task cap.
+const PINNED_CHILD_ENV: [&str; 12] = [
     "HOME",
     "CHELA_HOME",
     "CHELA_STORE_DIR",
     "CHELA_REQUIRE_CONFINEMENT",
     "CHELA_NO_USER_INSTRUCTIONS",
     "CHELA_RUN_BUDGET",
+    "CHELA_TASK_BUDGET_USD",
     "CHELA_BUDGET_MAX_OUTPUT_TOKENS",
     "CHELA_PAID_BUDGET_MODE",
     "CHELA_PAID_BUDGET_PERIOD",
@@ -263,6 +272,9 @@ pub enum CeilingViolation {
     Sandbox,
     /// No task allowance remains to carve a child's share (I2-budget, D-a).
     BudgetExhausted,
+    /// The task-budget guard refused a carve for a reason other than exhaustion (an amount
+    /// it rejects, or a ledger failure); the text names the cause (chela#139 fix round 1, A1).
+    Budget(String),
     /// A trusted root the parent holds cannot bound anything (chela#1414).
     HeldRoot {
         why: HeldRootWhy,
@@ -324,6 +336,7 @@ impl std::fmt::Display for CeilingViolation {
             Self::Path { path, why } => write!(f, "trusted path refused ({why}): {path:?}"),
             Self::Sandbox => f.write_str("sandbox must equal the parent's"),
             Self::BudgetExhausted => f.write_str("task budget exhausted: no allowance for a child"),
+            Self::Budget(reason) => write!(f, "task budget carve refused: {reason}"),
             Self::HeldRoot { why } => write!(f, "a parent trusted root is unusable: {why:?}"),
             Self::RootUnresolved { path, kind } => {
                 write!(
@@ -344,6 +357,19 @@ impl std::fmt::Display for CeilingViolation {
 }
 
 impl std::error::Error for CeilingViolation {}
+
+/// The share a wired budget ceiling asked for and the share it stored (chela#139 fix round 1,
+/// A1). D-a clamps an invalid share (NaN, non-positive, above 1) into (0, 1]; `adjusted` tells
+/// the caller to warn that it was changed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BudgetShare {
+    /// The share the caller passed.
+    pub requested: f64,
+    /// The share the ceiling stores and carves with.
+    pub effective: f64,
+    /// True when the requested share was invalid or out of (0, 1] and had to be adjusted.
+    pub adjusted: bool,
+}
 
 /// The parent's ceiling. `normalize` maps tool aliases (`Bash`, `Read`) to chela names; the
 /// kernel cannot depend on chela-tools, so the caller injects it.
@@ -432,13 +458,23 @@ impl Ceiling {
     /// Carve each admitted child's task budget from `guard` (I2-budget, D-a). `share` is the
     /// child's fraction of the parent's remaining task allowance, clamped into (0, 1]: a NaN
     /// or non-positive share is [`DEFAULT_SUBAGENT_BUDGET_SHARE`], anything above one is one.
-    /// A ledger with no task cap leaves the child uncapped. Only the paid-API `TaskGuard` is
-    /// carved; `ProactiveBudget.max_usd` is a different budget (the session USD for proactive
-    /// mode) and is not folded in (D-c).
+    /// A ledger with no task cap leaves the child uncapped (and removes the key). Only the
+    /// paid-API `TaskGuard` is carved; `ProactiveBudget.max_usd` is a different budget (the
+    /// session USD for proactive mode) and is not folded in (D-c).
+    ///
+    /// Returns the ceiling and a [`BudgetShare`] recording the requested and effective share
+    /// and whether the input was adjusted, so a caller can warn on an invalid value
+    /// (chela#139 fix round 1, A1).
     #[must_use]
-    pub fn with_budget(mut self, guard: Arc<TaskGuard>, share: f64) -> Self {
-        self.budget = Some((guard, clamp_subagent_budget_share(share)));
-        self
+    pub fn with_budget(mut self, guard: Arc<TaskGuard>, share: f64) -> (Self, BudgetShare) {
+        let effective = clamp_subagent_budget_share(share);
+        self.budget = Some((guard, effective));
+        let outcome = BudgetShare {
+            requested: share,
+            effective,
+            adjusted: effective != share,
+        };
+        (self, outcome)
     }
 
     /// Mint a [`Granted`] iff `req ⊑ ceiling`; fail closed otherwise.
@@ -518,7 +554,7 @@ impl Ceiling {
             _ => return Err(CeilingViolation::Sandbox),
         };
 
-        let carve = self.carve_budget()?;
+        let budget = self.carve_budget()?;
         Ok(Granted {
             tools,
             policy,
@@ -537,20 +573,23 @@ impl Ceiling {
                 .map(|parent_session_id| ParentChannel { parent_session_id }),
             programs: self.programs.clone(),
             exe: self.exe.clone(),
-            carve,
+            budget,
         })
     }
 
     /// The child's default carve (D-a): `floor(remaining * share)`, at least 1 micro while
-    /// `remaining > 0`, and `BudgetExhausted` at 0. No ledger or no task cap: no carve, so the
-    /// child is uncapped. The guard's check under its lock admits the sum within the cap; a
-    /// concurrent take can only turn this into `BudgetExhausted`, never past the cap.
-    fn carve_budget(&self) -> Result<Option<Carve>, CeilingViolation> {
+    /// `remaining > 0`, and `BudgetExhausted` at 0. No budget ceiling wired: `NotWired` (the
+    /// pinned key passes the parent's value through). A wired budget whose ledger has no task
+    /// cap: `Uncapped` (the key is removed). The guard's check under its lock admits the sum
+    /// within the cap; a concurrent take can only turn this into `BudgetExhausted`, never
+    /// past the cap. A guard error other than `TaskExhausted` is `CeilingViolation::Budget`,
+    /// never `BudgetExhausted` (chela#139 fix round 1, A1).
+    fn carve_budget(&self) -> Result<GrantedBudget, CeilingViolation> {
         let Some((guard, share)) = &self.budget else {
-            return Ok(None);
+            return Ok(GrantedBudget::NotWired);
         };
         let Some(remaining) = guard.remaining() else {
-            return Ok(None);
+            return Ok(GrantedBudget::Uncapped);
         };
         if remaining <= 0 {
             return Err(CeilingViolation::BudgetExhausted);
@@ -559,8 +598,8 @@ impl Ceiling {
         let amount = share_of.clamp(1, remaining);
         guard
             .carve(Some(amount))
-            .map(Some)
-            .map_err(|_| CeilingViolation::BudgetExhausted)
+            .map(GrantedBudget::Carved)
+            .map_err(carve_violation)
     }
 
     /// Every requested path, canonicalised, must sit under one of the parent's canonical roots
@@ -586,6 +625,17 @@ impl Ceiling {
                 utf8(&canon, raw)
             })
             .collect()
+    }
+}
+
+/// The ceiling violation for a task-budget guard error (chela#139 fix round 1, A1): the
+/// lock-side refusal (`TaskExhausted`) is `BudgetExhausted`; every other error (an amount the
+/// guard rejects, a ledger failure) keeps its cause as `CeilingViolation::Budget`.
+fn carve_violation(error: chela_context::paid_budget::BudgetError) -> CeilingViolation {
+    use chela_context::paid_budget::BudgetError;
+    match error {
+        BudgetError::TaskExhausted => CeilingViolation::BudgetExhausted,
+        other => CeilingViolation::Budget(other.to_string()),
     }
 }
 
@@ -660,6 +710,20 @@ pub struct ParentChannel {
     pub parent_session_id: String,
 }
 
+/// The task-budget outcome of an admitted grant (chela#43 P3-a2b, I2-budget; chela#139 fix
+/// round 1, A1). It decides what `render` does with [`TASK_BUDGET_ENV`]:
+///
+/// - `NotWired`: no budget ceiling (`with_budget` never called) -> the key is left to the
+///   pinned pass, so a parent capped via the environment keeps its child capped;
+/// - `Uncapped`: a budget is wired and the ledger has no task cap -> `render` removes the key;
+/// - `Carved`: `render` sets the key to the carve's decimal USD.
+#[derive(Debug)]
+enum GrantedBudget {
+    NotWired,
+    Uncapped,
+    Carved(Carve),
+}
+
 /// A sealed grant: private fields, no `Default`, not `Clone`. Only [`Ceiling::admit`] makes one.
 ///
 /// ```compile_fail
@@ -716,9 +780,10 @@ pub struct Granted {
     mailbox: Option<ParentChannel>,
     programs: Vec<PathBuf>,
     exe: Result<PathBuf, std::io::ErrorKind>,
-    /// The task allowance taken for this child (I2-budget, D-a); charged by `spawn_with` on
-    /// its final `Ok` and refunded by drop on every other exit.
-    carve: Option<Carve>,
+    /// The task-budget outcome for this child (I2-budget, D-a; chela#139 fix round 1, A1).
+    /// A carve is charged by `spawn_with` on its final `Ok` and refunded by drop on every
+    /// other exit; the other outcomes only decide what `render` does with the env key.
+    budget: GrantedBudget,
 }
 
 impl Granted {
@@ -733,7 +798,8 @@ impl Granted {
     }
 
     /// Keep only the granted tools also in `keep` (a definition's list): shrink only, a name not
-    /// already granted is ignored. Consumes `self`, so narrowing never duplicates a grant.
+    /// already granted is ignored. Consumes `self`, so narrowing never duplicates a grant, and
+    /// the admitted task-budget outcome (a carve, or the key decision) moves with the grant.
     #[must_use]
     pub fn narrow_tools(mut self, keep: &BTreeSet<String>) -> Self {
         self.tools.retain(|t| keep.contains(t));
@@ -743,6 +809,11 @@ impl Granted {
     /// The only producer of [`PreparedSpawn`] data (`--tools`, capability tail, mailbox env,
     /// granted roots), the live launcher's only source of them (chela#1405). Order is the legacy
     /// one (chela's test-only `agent_child_args` + `child_passthrough`); caller flags come first.
+    ///
+    /// It also renders the task-budget decision (chela#43 P3-a2b, I2-budget; pinned unless
+    /// rendered): a carve sets [`TASK_BUDGET_ENV`] to the carve's decimal USD and moves the
+    /// `Carve` into the [`PreparedSpawn`]; a wired budget with no task cap removes the key; no
+    /// wired budget leaves the key to the pinned pass in `spawn_with`.
     #[must_use]
     pub fn render(self) -> PreparedSpawn {
         let mut tools = self.tools;
@@ -790,12 +861,19 @@ impl Granted {
             Some(root) => env_set.push((TASK_STATE_ROOT_ENV.to_owned(), root.clone())),
             None => env_remove.push(TASK_STATE_ROOT_ENV.to_owned()),
         }
-        match &self.carve {
-            Some(carve) => {
-                env_set.push((TASK_BUDGET_ENV.to_owned(), micros_to_usd(carve.micros())))
+        let carve = match self.budget {
+            GrantedBudget::Carved(carve) => {
+                env_set.push((TASK_BUDGET_ENV.to_owned(), micros_to_usd(carve.micros())));
+                Some(carve)
             }
-            None => env_remove.push(TASK_BUDGET_ENV.to_owned()),
-        }
+            GrantedBudget::Uncapped => {
+                env_remove.push(TASK_BUDGET_ENV.to_owned());
+                None
+            }
+            // No budget wired: the key is pinned to the parent's value by `spawn_with`, as it
+            // was before the carve existed (chela#139 fix round 1, A1).
+            GrantedBudget::NotWired => None,
+        };
         env_set.push((SUBAGENT_ENV.to_owned(), "1".to_owned()));
         PreparedSpawn {
             argv,
@@ -806,7 +884,7 @@ impl Granted {
                 .collect(),
             programs: self.programs,
             exe: self.exe,
-            carve: self.carve,
+            carve,
         }
     }
 }
@@ -997,7 +1075,10 @@ impl PreparedSpawn {
     /// allow-list, a `cwd` outside the granted roots and the parent's own working directory.
     /// The inherited env loses every denied key (unless rendered) and keeps the parent's value
     /// of every pinned one. The returned child must be the one the `Spawner` started; one it
-    /// started but that is not returned is killed and reaped.
+    /// started but that is not returned is killed and reaped. A task-budget carve admitted at
+    /// render is charged on the final `Ok`, after the child identity check; every error, drop
+    /// or panic before that point drops the `PreparedSpawn` and refunds it (chela#43 P3-a2b,
+    /// I2-budget).
     ///
     /// One canonical form: roots are canonical from admit, the cwd is matched canonically and
     /// the program runs from the canonical path it was approved by. The cwd is opened as a
@@ -1846,12 +1927,9 @@ mod tests {
         let none = admit(parent(), &Request::default()).unwrap().render();
         assert!(!none.argv()[1].contains("msg_send"));
         let scrub: Vec<String> = SCRUBBED_ENV.iter().map(|k| (*k).to_owned()).collect();
-        // No task-state root held and no budget carve here: both render-owned keys removed.
-        let scrub = [
-            scrub,
-            vec![TASK_STATE_ROOT_ENV.to_owned(), TASK_BUDGET_ENV.to_owned()],
-        ]
-        .concat();
+        // No task-state root held: its render-owned key is removed. No budget is wired, so
+        // CHELA_TASK_BUDGET_USD is pinned unless rendered: neither set nor removed here.
+        let scrub = [scrub, vec![TASK_STATE_ROOT_ENV.to_owned()]].concat();
         let with_parent = [vec![PARENT_SESSION_ENV.to_owned()], scrub.clone()].concat();
         assert_eq!(none.env_remove(), with_parent);
         let marker = (SUBAGENT_ENV.to_owned(), "1".to_owned());
@@ -2030,7 +2108,7 @@ mod tests {
         ),
         (
             "--run-budget",
-            "a budget (the task cap is render-owned, not a flag)",
+            "a run token budget (not the task cap; not passed by the live launch)",
         ),
         ("--mcp --recall", "starts MCP or memory servers"),
         ("--session-dir", "moves the session store"),
@@ -2256,10 +2334,10 @@ mod tests {
             want_env.extend(PINNED_CHILD_ENV.map(|k| (k.to_owned(), parent(k))));
             want_env.extend(session.map(|s| (PARENT_SESSION_ENV.into(), Some(s.into()))));
             want_env.extend([(SUBAGENT_ENV.into(), Some("1".into()))]);
-            // No task-state root held: its key removed, and no roots to bind. No budget
-            // carve either: the render-owned budget key is removed.
+            // No task-state root held: its key removed, and no roots to bind. No budget is
+            // wired: CHELA_TASK_BUDGET_USD is pinned to the parent's value (in
+            // PINNED_CHILD_ENV, added above), not removed.
             want_env.extend([(TASK_STATE_ROOT_ENV.into(), None)]);
-            want_env.extend([(TASK_BUDGET_ENV.into(), None)]);
             want_env.extend([(ROOT_IDS_ENV.into(), Some(String::new()))]);
             let mut r = request(&caller);
             r.env = vec![("CHELA_EVENT_LOG".into(), "1".into())];
@@ -2408,13 +2486,16 @@ mod tests {
         let denied: Vec<&str> = "CHELA_TRUSTED_PATHS CHELA_POLICY_OVERRIDE \
             CHELA_SANDBOX_ALLOWED_MOUNTS CHELA_SANDBOX_FILESYSTEM_MODE CHELA_SANDBOX_INNER_NAMES \
             CHELA_ALLOW_PRIVATE_FETCH CHELA_VERIFY_COMMANDS CHELA_TEST_AFTER_EDIT CHELA_BIN \
-            CHELA_SUBAGENT_PARENT_PID CHELA_INNER_LD_PRELOAD CHELA_TASK_BUDGET_USD"
+            CHELA_SUBAGENT_PARENT_PID CHELA_INNER_LD_PRELOAD"
             .split_whitespace()
             .collect();
+        // Pinned unless rendered (chela#139 fix round 1, A1): with no budget wired, the
+        // parent's task cap reaches the child as before the carve existed.
         let kept = [
             "CHELA_REQUIRE_CONFINEMENT",
             "CHELA_PAID_BUDGET_MODE",
             "CHELA_MAX_ITERATIONS",
+            "CHELA_TASK_BUDGET_USD",
         ];
         let vars: Vec<(&str, &str)> = denied.iter().chain(&kept).map(|k| (*k, "1")).collect();
         let (env, _) = child_env(&vars);
@@ -3070,12 +3151,14 @@ mod tests {
         assert!(reads.contains("CHELA_REQUIRE_CONFINEMENT"), "{reads:?}");
         // Classes: RenderOwned (may be read by the child only), Allowed + Removed, Pinned,
         // Inert, TestOnly, Prefix; each key in one class, every non-rendered one still found.
+        // CHELA_TASK_BUDGET_USD is "pinned unless rendered" (chela#139 fix round 1, A1): it is
+        // pinned in PINNED_CHILD_ENV when no budget ceiling is wired, set from the carve when
+        // wired, and removed when wired and the ledger has no task cap.
         let render_owned = [
             PARENT_SESSION_ENV,
             SUBAGENT_ENV,
             TASK_STATE_ROOT_ENV,
             ROOT_IDS_ENV,
-            TASK_BUDGET_ENV,
         ];
         let rendered = [&SCRUBBED_ENV[..], &render_owned].concat();
         let pinned = PINNED_CHILD_ENV
@@ -3126,7 +3209,9 @@ mod tests {
     }
 
     fn budget_ceiling(guard: &std::sync::Arc<TaskGuard>, share: f64) -> Ceiling {
-        Ceiling::new(parent(), norm).with_budget(guard.clone(), share)
+        Ceiling::new(parent(), norm)
+            .with_budget(guard.clone(), share)
+            .0
     }
 
     fn usd_of(p: &PreparedSpawn) -> Option<String> {
@@ -3347,46 +3432,107 @@ mod tests {
         assert_eq!(guard.balance().spent, 5);
     }
 
+    /// chela#139 fix round 1 (A1): with NO budget wired the key is pinned to the parent's
+    /// value, as before the carve existed (a parent with 999 gives a child with 999; a parent
+    /// without the key gives a child without it). Mutation: removing the key when nothing is
+    /// wired reds this.
     #[cfg(unix)]
     #[test]
-    fn uncapped_parent_child_uncapped_key_removed() {
+    fn no_budget_wired_key_pinned_to_parent() {
         let _lock = crate::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("env.txt");
         let path = dir.path().canonicalize().unwrap().join("dump.sh");
         drop(script(&path, &format!("env > '{}'", out.display())));
-        // B1: no ledger; B2: a ledger with no task cap. Both remove the key (never "0").
-        for guard in [None, Some(budget_guard(None))] {
-            let mut ceiling = Ceiling::new(parent(), norm);
-            if let Some(guard) = &guard {
-                ceiling = ceiling.with_budget(guard.clone(), 0.25);
-            }
-            let prepared = ceiling
-                .with_programs(std::slice::from_ref(&path))
+        let spawn = |path: &PathBuf, vars: &[(&str, &str)]| {
+            let prepared = Ceiling::new(parent(), norm)
+                .with_programs(std::slice::from_ref(path))
                 .unwrap()
                 .admit(&Request::default())
                 .unwrap()
                 .render();
-            assert!(prepared.env_remove().contains(&TASK_BUDGET_ENV.to_owned()));
+            assert!(
+                !prepared.env_remove().contains(&TASK_BUDGET_ENV.to_owned()),
+                "the pinned key is not removed when no budget is wired"
+            );
             assert_eq!(usd_of(&prepared), None);
             let _ = std::fs::remove_file(&out);
-            let env_guard = EnvGuard::set(&[(TASK_BUDGET_ENV, "999")]);
+            let env_guard = EnvGuard::set(vars);
             let spawned =
-                prepared.spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || false, || {}));
+                prepared.spawn_with(SpawnRequest::new(path), |s| live_retry(s, || false, || {}));
             drop(env_guard);
             assert!(spawned.unwrap().wait().unwrap().success());
-            let env = read_env(&out);
-            assert!(
-                !env.contains_key(TASK_BUDGET_ENV),
-                "guard={}",
-                guard.is_some()
-            );
-            if let Some(guard) = &guard {
-                let b = guard.balance();
-                assert_eq!((b.spent, b.carved, b.live), (0, 0, 0));
-                assert_eq!(guard.remaining(), None);
-            }
-        }
+            read_env(&out)
+        };
+        let env = spawn(&path, &[(TASK_BUDGET_ENV, "999")]);
+        assert_eq!(env.get(TASK_BUDGET_ENV).map(String::as_str), Some("999"));
+        // Parent without the key: the child does not get one either.
+        let env = spawn(&path, &[]);
+        assert!(!env.contains_key(TASK_BUDGET_ENV));
+    }
+
+    /// chela#139 fix round 1 (A1): a wired budget whose ledger has no task cap removes the key
+    /// (never "0"); the parent is uncapped, so nothing is widened and nothing is carved.
+    #[cfg(unix)]
+    #[test]
+    fn wired_uncapped_key_removed() {
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("env.txt");
+        let path = dir.path().canonicalize().unwrap().join("dump.sh");
+        drop(script(&path, &format!("env > '{}'", out.display())));
+        let guard = budget_guard(None);
+        let prepared = budget_ceiling(&guard, 0.25)
+            .with_programs(std::slice::from_ref(&path))
+            .unwrap()
+            .admit(&Request::default())
+            .unwrap()
+            .render();
+        assert!(prepared.env_remove().contains(&TASK_BUDGET_ENV.to_owned()));
+        assert_eq!(usd_of(&prepared), None);
+        let env_guard = EnvGuard::set(&[(TASK_BUDGET_ENV, "999")]);
+        let spawned =
+            prepared.spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || false, || {}));
+        drop(env_guard);
+        assert!(spawned.unwrap().wait().unwrap().success());
+        let env = read_env(&out);
+        assert!(!env.contains_key(TASK_BUDGET_ENV));
+        let b = guard.balance();
+        assert_eq!((b.spent, b.carved, b.live), (0, 0, 0));
+        assert_eq!(guard.remaining(), None);
+    }
+
+    /// chela#139 fix round 1 (A1): a wired budget with a carve renders the carve as the
+    /// child's env cap (overriding the parent's own pinned value, never inherited).
+    #[cfg(unix)]
+    #[test]
+    fn wired_capped_key_is_carve() {
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("env.txt");
+        let path = dir.path().canonicalize().unwrap().join("dump.sh");
+        drop(script(&path, &format!("env > '{}'", out.display())));
+        let guard = budget_guard(Some(10));
+        let prepared = budget_ceiling(&guard, 0.5)
+            .with_programs(std::slice::from_ref(&path))
+            .unwrap()
+            .admit(&Request::default())
+            .unwrap()
+            .render();
+        assert_eq!(usd_of(&prepared).as_deref(), Some("0.000005"));
+        assert!(!prepared.env_remove().contains(&TASK_BUDGET_ENV.to_owned()));
+        let env_guard = EnvGuard::set(&[(TASK_BUDGET_ENV, "999")]);
+        let spawned =
+            prepared.spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || false, || {}));
+        drop(env_guard);
+        assert!(spawned.unwrap().wait().unwrap().success());
+        let env = read_env(&out);
+        assert_eq!(
+            env.get(TASK_BUDGET_ENV).map(String::as_str),
+            Some("0.000005")
+        );
+        let b = guard.balance();
+        assert_eq!((b.spent, b.carved, b.live), (5, 0, 0));
     }
 
     #[cfg(unix)]
@@ -3405,8 +3551,8 @@ mod tests {
         ) -> PreparedSpawn {
             let mut p = parent();
             p.trusted_paths = roots;
-            Ceiling::new(p, norm)
-                .with_budget(guard.clone(), 0.5)
+            let (ceiling, _) = Ceiling::new(p, norm).with_budget(guard.clone(), 0.5);
+            ceiling
                 .with_programs(&[program.into()])
                 .unwrap()
                 .admit(&Request::default())
@@ -3626,5 +3772,99 @@ mod tests {
         drop(held);
         let b = guard.balance();
         assert_eq!((b.spent, b.carved, b.live), (0, 0, 0));
+    }
+
+    /// chela#139 fix round 1 (A1): `with_budget` returns a typed outcome naming the requested
+    /// and effective share and whether the invalid input was adjusted.
+    #[test]
+    fn with_budget_reports_an_adjusted_share() {
+        let guard = budget_guard(Some(100));
+        for (given, effective, adjusted) in [
+            (0.25, 0.25, false),
+            (0.5, 0.5, false),
+            (1.0, 1.0, false),
+            (1.5, 1.0, true),
+            (0.0, 0.25, true),
+            (-1.0, 0.25, true),
+            (f64::NAN, 0.25, true),
+            (f64::INFINITY, 1.0, true),
+        ] {
+            let (_ceiling, share) = Ceiling::new(parent(), norm).with_budget(guard.clone(), given);
+            assert_eq!(share.requested.to_bits(), given.to_bits(), "{given}");
+            assert_eq!(share.effective, effective, "{given}");
+            assert_eq!(share.adjusted, adjusted, "{given}");
+            assert_eq!(share.adjusted, share.effective != given, "{given}");
+        }
+    }
+
+    /// chela#139 fix round 1 (A1): `carve_budget` maps a guard refusal per kind: exhaustion is
+    /// `BudgetExhausted`; every other error keeps its cause as `Budget`, never "exhausted".
+    #[test]
+    fn carve_violation_maps_exhaustion_and_other_errors_separately() {
+        use chela_context::paid_budget::BudgetError;
+        assert_eq!(
+            carve_violation(BudgetError::TaskExhausted),
+            CeilingViolation::BudgetExhausted
+        );
+        for other in [
+            BudgetError::InvalidAmount,
+            BudgetError::Exhausted,
+            BudgetError::Clock,
+            BudgetError::UnknownPricing,
+        ] {
+            let mapped = carve_violation(other);
+            assert!(matches!(mapped, CeilingViolation::Budget(_)), "{mapped:?}");
+            assert_ne!(mapped, CeilingViolation::BudgetExhausted);
+        }
+        let text = CeilingViolation::Budget("invalid amount".into()).to_string();
+        assert!(text.contains("task budget carve refused"), "{text}");
+        assert!(text.contains("invalid amount"), "{text}");
+    }
+
+    /// chela#139 fix round 1 (A1, strengthens B7): a competing carve that lands between the
+    /// `remaining()` read and the `carve()` call (the window the concurrency storm exercises)
+    /// leaves the stale amount larger than what is left. The lock-side check in
+    /// `TaskGuard::carve` must refuse it. Removing that check lets this admit succeed with
+    /// `carved` past the cap, so the assertions fail.
+    #[test]
+    fn stale_remaining_is_refused_by_the_lock_side_check() {
+        let competitor: std::sync::Arc<
+            std::sync::Mutex<Option<chela_context::paid_budget::Carve>>,
+        > = std::sync::Arc::default();
+        let slot = competitor.clone();
+        let guard = std::sync::Arc::new_cyclic(|weak: &std::sync::Weak<TaskGuard>| {
+            let weak = weak.clone();
+            TaskGuard::new(
+                BudgetLedger::new(
+                    PathBuf::from("/nonexistent/chela-kernel-budget.db"),
+                    1_000_000,
+                ),
+                None,
+                Some(100),
+            )
+            .with_after_remaining_hook(move || {
+                if let Some(g) = weak.upgrade() {
+                    if let Ok(mut slot) = slot.lock() {
+                        if slot.is_none() {
+                            // Take 60 of the 100 the ceiling just read: the ceiling's stale
+                            // amount (floor(100 x 0.5) = 50) no longer fits.
+                            *slot = Some(g.carve(Some(60)).expect("competitor carve fits"));
+                        }
+                    }
+                }
+            })
+        });
+        let ceiling = budget_ceiling(&guard, 0.5);
+        assert_eq!(
+            ceiling.admit(&Request::default()).unwrap_err(),
+            CeilingViolation::BudgetExhausted
+        );
+        let b = guard.balance();
+        assert_eq!((b.carved, b.live), (60, 1));
+        assert!(b.carved <= 100, "the lock-side check admitted past the cap");
+        // The hook's closure still holds a clone of the slot: release the competing carve.
+        *competitor.lock().unwrap() = None;
+        let b = guard.balance();
+        assert_eq!((b.carved, b.live), (0, 0));
     }
 }
