@@ -77,6 +77,12 @@ pub enum LedgerError {
         task_id: i64,
         why: &'static str,
     },
+    /// A task row's status is one this build cannot read (digest). `status` is sanitized and
+    /// capped, never the raw column.
+    UnreadableStatus {
+        task_id: i64,
+        status: String,
+    },
 }
 
 impl Display for LedgerError {
@@ -100,6 +106,9 @@ impl Display for LedgerError {
             Self::Store(e) => write!(f, "{e}"),
             Self::Clock(why) => write!(f, "ledger: clock unreadable: {why}"),
             Self::Inconsistent { task_id, why } => write!(f, "ledger: task {task_id}: {why}"),
+            Self::UnreadableStatus { task_id, status } => {
+                write!(f, "ledger: task {task_id}: unreadable status \"{status}\"")
+            }
         }
     }
 }
@@ -127,6 +136,7 @@ impl From<rusqlite::Error> for LedgerError {
     }
 }
 
+/// `Ord` is declaration order, which also orders `LedgerDigest::render`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TaskStatus {
     Queued,
@@ -1101,27 +1111,56 @@ impl DigestOpts {
 
 const MAX_QUEUE_CHARS: usize = 64;
 
+/// Built only by [`digest`]: the fields are private so `render` never prints unsanitized text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueDigest {
-    /// Sanitized and capped at 64 chars.
-    pub queue: String,
-    pub counts: BTreeMap<TaskStatus, u64>,
-    /// Earliest `lease_expires_ms` among `leased`/`running` rows.
-    pub earliest_lease_expiry_ms: Option<i64>,
-    /// `leased`/`running` rows whose lease expired at or before `now_ms` (what `reclaim_expired` takes) and were not reclaimed.
-    pub expired_unreclaimed: u64,
-    /// Oldest blocked tasks first: `(id, sanitized reason)`.
-    pub blocked: Vec<(i64, String)>,
+    queue: String,
+    counts: BTreeMap<TaskStatus, u64>,
+    earliest_lease_expiry_ms: Option<i64>,
+    expired_unreclaimed: u64,
+    blocked: Vec<(i64, String)>,
 }
 
+impl QueueDigest {
+    /// Sanitized, at most 64 chars; a name that sanitizing changed ends in `~`.
+    pub fn queue(&self) -> &str {
+        &self.queue
+    }
+    /// Rows per status, in `TaskStatus` declaration order.
+    pub fn counts(&self) -> &BTreeMap<TaskStatus, u64> {
+        &self.counts
+    }
+    /// Earliest `lease_expires_ms` among `leased`/`running` rows.
+    pub fn earliest_lease_expiry_ms(&self) -> Option<i64> {
+        self.earliest_lease_expiry_ms
+    }
+    /// `leased`/`running` rows whose lease expired at or before `now_ms` (the `<=` that
+    /// `reclaim_expired` applies) and are still not reclaimed.
+    pub fn expired_unreclaimed(&self) -> u64 {
+        self.expired_unreclaimed
+    }
+    /// Blocked tasks in id order: `(id, sanitized reason)`.
+    pub fn blocked(&self) -> &[(i64, String)] {
+        &self.blocked
+    }
+}
+
+/// Built only by [`digest`], so its text is always sanitized.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LedgerDigest {
-    pub queues: Vec<QueueDigest>,
-    /// Some queue or blocked task was left out by a cap.
-    pub truncated: bool,
+    queues: Vec<QueueDigest>,
+    truncated: bool,
 }
 
 impl LedgerDigest {
+    pub fn queues(&self) -> &[QueueDigest] {
+        &self.queues
+    }
+    /// A cap left out a queue or a blocked task, or a reason was cut short.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
     /// Deterministic compact text (queues by raw name, statuses in enum order). No framing.
     pub fn render(&self) -> String {
         if self.queues.is_empty() && !self.truncated {
@@ -1156,12 +1195,19 @@ fn unsafe_char(c: char) -> bool {
         || matches!(
             c,
             '\u{AD}' | '\u{61C}' | '\u{180E}' | '\u{FEFF}' | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{E0000}'..='\u{E007F}'
+                | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FE00}'..='\u{FE0F}'
+                | '\u{E0000}'..='\u{E007F}' | '\u{E0100}'..='\u{E01EF}'
         )
 }
 
-/// Untrusted worker text to one prompt-safe line of at most `cap` chars (an ellipsis counts).
-fn sanitize(s: &str, cap: usize) -> String {
+/// Untrusted text to one line of at most `cap` chars (an ellipsis counts; `cap == 0` is empty).
+/// It strips what it lists (controls, bidi, zero-width, tag and variation selectors) and turns
+/// backtick and `~` into `'` and `-`; it does not make text safe for any prompt, the frame that
+/// carries it must do that. `cut`: the caller already dropped text, so the ellipsis is forced.
+fn sanitize_cut(s: &str, cap: usize, cut: bool) -> String {
+    if cap == 0 {
+        return String::new();
+    }
     let mapped: String = s
         .chars()
         .map(|c| match c {
@@ -1172,31 +1218,61 @@ fn sanitize(s: &str, cap: usize) -> String {
         })
         .collect();
     let one = mapped.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one.chars().count() <= cap {
+    if !cut && one.chars().count() <= cap {
         return one;
     }
-    let keep = cap.saturating_sub(1);
-    let mut cut: String = one.chars().take(keep).collect();
-    cut.truncate(cut.trim_end().len());
-    cut.push('…');
-    cut
+    let mut out: String = one.chars().take(cap - 1).collect();
+    out.truncate(out.trim_end().len());
+    out.push('…');
+    out
 }
 
-/// Per-queue and per-status summary of the ledger rows of `cwd`. A missing ledger gives an empty
-/// digest. A reason is cut at its first NUL byte (SQLite `substr`), which only shortens it.
-///
-/// **Invariant P6-digest (chela#43 P6-a).** [`digest`] reads only rows of the given `cwd`, in one
-/// deferred (read) transaction: it takes no write lock and changes no row. Its output is bounded
-/// by [`DigestOpts`] and every text in it (queue names, blocked reasons) is sanitized: control
-/// and bidi characters become spaces, whitespace collapses, backticks and `~` are neutralized,
-/// length is capped. A status this build cannot read is `Inconsistent`, never skipped. `cwd` is
-/// matched as stored, i.e. as the submitter's canonical directory.
-pub fn digest(db: &Connection, cwd: &str, opts: &DigestOpts) -> Result<LedgerDigest, LedgerError> {
-    let mut out = LedgerDigest::default();
-    if !tables_present(db)? {
-        return Ok(out);
+fn sanitize(s: &str, cap: usize) -> String {
+    sanitize_cut(s, cap, false)
+}
+
+/// The queue name as shown: a name that sanitizing changed ends in `~` (which sanitizing never
+/// leaves in text), so it cannot pass for an unchanged name.
+fn show_queue(raw: &str) -> String {
+    let s = sanitize(raw, MAX_QUEUE_CHARS);
+    if s == raw {
+        s
+    } else {
+        sanitize(raw, MAX_QUEUE_CHARS - 1) + "~"
     }
+}
+
+fn count_col(r: &rusqlite::Row, idx: usize, task_id: i64) -> Result<u64, LedgerError> {
+    let why = "negative row count";
+    u64::try_from(r.get::<_, i64>(idx)?).map_err(|_| LedgerError::Inconsistent { task_id, why })
+}
+
+/// Per-queue and per-status summary of the ledger rows of `cwd`. No ledger table at all gives an
+/// empty digest; exactly one of the two is `Inconsistent`, as for `chela tasks`.
+///
+/// **Invariant P6-digest (chela#43 P6-a).** `digest` reads only rows whose `cwd` equals the
+/// argument byte for byte, the way intake stored it (it does not canonicalize), in one deferred
+/// (read) transaction: it takes no write lock and changes no row (in WAL mode it does not wait
+/// for a writer). Its output is bounded by [`DigestOpts`], and queue names and reasons are
+/// sanitized as `sanitize_cut` says; that is not a claim of prompt safety, the P6-c frame
+/// owns that. A status this build cannot read is `UnreadableStatus`, never skipped, also in a
+/// queue a cap leaves out. A reason cut by the SQL prefix or at a NUL byte ends in `…` and
+/// sets `truncated`.
+pub fn digest(db: &Connection, cwd: &str, opts: &DigestOpts) -> Result<LedgerDigest, LedgerError> {
     let tx = db.unchecked_transaction()?;
+    let has = |name: &str| -> rusqlite::Result<bool> {
+        let sql = "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name = ?1 COLLATE NOCASE";
+        tx.query_row(sql, [name], |r| r.get(0))
+    };
+    match (has("ledger_tasks")?, has("ledger_events")?) {
+        (false, false) => return Ok(LedgerDigest::default()),
+        (true, true) => {}
+        _ => {
+            let why = "only one of the two ledger tables exists";
+            return Err(LedgerError::Inconsistent { task_id: 0, why });
+        }
+    }
+    let mut out = LedgerDigest::default();
     let mut raw_queues: Vec<String> = Vec::new();
     {
         let mut stmt = tx.prepare(
@@ -1206,63 +1282,77 @@ pub fn digest(db: &Connection, cwd: &str, opts: &DigestOpts) -> Result<LedgerDig
         )?;
         let mut rows = stmt.query(params![cwd, opts.now_ms])?;
         let mut last: Option<String> = None;
+        let mut cur: Option<usize> = None;
         while let Some(r) = rows.next()? {
             let queue: String = r.get(0)?;
             let first_id: i64 = r.get(4)?;
-            let why = "unreadable status in the ledger";
-            let status = status_col(r, 1).map_err(|_| LedgerError::Inconsistent {
-                task_id: first_id,
-                why,
+            // Parsed before any cap applies, so a queue a cap leaves out still fails closed.
+            let raw_status: String = r.get(1)?;
+            let status = TaskStatus::parse(&raw_status).ok_or_else(|| {
+                let status = sanitize(&raw_status, 64);
+                LedgerError::UnreadableStatus {
+                    task_id: first_id,
+                    status,
+                }
             })?;
             if last.as_deref() != Some(queue.as_str()) {
-                if raw_queues.len() >= opts.max_queues {
+                cur = if raw_queues.len() >= opts.max_queues {
                     out.truncated = true;
+                    None
                 } else {
                     raw_queues.push(queue.clone());
                     out.queues.push(QueueDigest {
-                        queue: sanitize(&queue, MAX_QUEUE_CHARS),
+                        queue: show_queue(&queue),
                         counts: BTreeMap::new(),
                         earliest_lease_expiry_ms: None,
                         expired_unreclaimed: 0,
                         blocked: Vec::new(),
                     });
-                }
+                    Some(out.queues.len() - 1)
+                };
                 last = Some(queue);
             }
-            if last.as_deref() != raw_queues.last().map(String::as_str) {
+            let Some(q) = cur.and_then(|i| out.queues.get_mut(i)) else {
                 continue;
-            }
-            let q = out.queues.last_mut().ok_or(LedgerError::NotFound)?;
-            let n: i64 = r.get(2)?;
-            q.counts.insert(status, u64::try_from(n).unwrap_or(0));
+            };
+            q.counts.insert(status, count_col(r, 2, first_id)?);
             if matches!(status, TaskStatus::Leased | TaskStatus::Running) {
                 let exp: Option<i64> = r.get(3)?;
                 q.earliest_lease_expiry_ms = match (q.earliest_lease_expiry_ms, exp) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
-                let late: i64 = r.get(5)?;
-                q.expired_unreclaimed += u64::try_from(late).unwrap_or(0);
+                q.expired_unreclaimed += count_col(r, 5, first_id)?;
             }
         }
     }
+    // The SQL prefix is 4x the cap so whitespace collapsing rarely starves the text; one extra
+    // row (LIMIT +1) says whether the blocked list was cut.
     let prefix = i64::try_from(opts.max_reason_chars.saturating_mul(4)).unwrap_or(i64::MAX);
     let limit = i64::try_from(opts.max_blocked_per_queue.saturating_add(1)).unwrap_or(i64::MAX);
     let mut stmt = tx.prepare(
-        "SELECT id, COALESCE(substr(reason, 1, ?4), '') FROM ledger_tasks \
-         WHERE cwd=?1 AND queue=?2 AND status='blocked' ORDER BY id LIMIT ?3",
+        "SELECT id, COALESCE(substr(reason, 1, ?4), ''), COALESCE(length(CAST(reason AS BLOB)), 0) \
+         FROM ledger_tasks WHERE cwd=?1 AND queue=?2 AND status='blocked' ORDER BY id LIMIT ?3",
     )?;
     for (q, raw) in out.queues.iter_mut().zip(&raw_queues) {
         let rows = stmt.query_map(params![cwd, raw, limit, prefix], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
         })?;
         for row in rows {
-            let (id, why) = row?;
+            let (id, why, full_bytes) = row?;
             if q.blocked.len() >= opts.max_blocked_per_queue {
                 out.truncated = true;
                 break;
             }
-            q.blocked.push((id, sanitize(&why, opts.max_reason_chars)));
+            // `substr` stops at a NUL and at the prefix: fewer bytes than the column holds.
+            let cut = i64::try_from(why.len()).map_or(true, |n| n < full_bytes);
+            out.truncated |= cut;
+            q.blocked
+                .push((id, sanitize_cut(&why, opts.max_reason_chars, cut)));
         }
     }
     drop(stmt);
@@ -3698,7 +3788,7 @@ mod tests {
         let mut db = open("dg-san");
         let clock = FakeClock::new(1_000);
         let evil = format!(
-            "x\u{1b}[31m\r\ny\t```rust\n~~~\u{202e}z\u{e0041}\u{ad}{}\u{0}tail",
+            "x\u{1b}[31m\r\ny\t```rust\n~~~\u{202e}z\u{fe0f}\u{e0100}\u{e0041}\u{ad}{}\u{0}tail",
             "A".repeat(10_000)
         );
         block_one(&mut db, &clock, &evil);
@@ -3706,7 +3796,8 @@ mod tests {
         let why = &only_queue(&d).blocked[0].1;
         assert!(why.starts_with("x [31m y '''rust --- z"), "{why}");
         assert!(!why.chars().any(|c| c.is_control() || c == '`' || c == '~'));
-        assert!(!why.contains('\u{202e}'));
+        assert!(!why.contains(['\u{202e}', '\u{fe0f}', '\u{e0100}']));
+        assert_eq!(sanitize("ok\u{fe00}\u{e01ef}x", 50), "ok x");
         assert_eq!(why.chars().count(), 200);
         assert!(why.ends_with('…'));
         assert!(!d.render().contains("\n\n"));
@@ -3765,9 +3856,124 @@ mod tests {
             .unwrap();
         let r = digest(&db, "/w", &DigestOpts::new(2_000));
         assert!(
-            matches!(r, Err(LedgerError::Inconsistent { task_id, .. }) if task_id == id),
+            matches!(&r, Err(LedgerError::UnreadableStatus { task_id, status })
+                if *task_id == id && status == "leasing"),
             "{r:?}"
         );
+        let shown = r.unwrap_err().to_string();
+        assert!(shown.ends_with("unreadable status \"leasing\""), "{shown}");
+        // The offending value is sanitized and capped in the error.
+        let sql = "UPDATE ledger_tasks SET status=?2 WHERE id=?1";
+        let evil = format!("a`\n{}", "z".repeat(500));
+        db.execute(sql, params![id, evil]).unwrap();
+        let shown = digest(&db, "/w", &DigestOpts::new(2_000))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !shown.contains(['`', '\n']) && shown.chars().count() < 120,
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn digest_unknown_status_in_a_cut_queue_still_fails() {
+        let mut db = open("dg-bad-cut");
+        for q in ["a", "b", "c"] {
+            let mut t = task(None, "{}");
+            t.queue = q.into();
+            submit(&mut db, &t).unwrap();
+        }
+        db.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        db.execute(
+            "UPDATE ledger_tasks SET status='leasing' WHERE queue='c'",
+            [],
+        )
+        .unwrap();
+        let mut opts = DigestOpts::new(2_000);
+        opts.max_queues = 2;
+        let r = digest(&db, "/w", &opts);
+        assert!(
+            matches!(r, Err(LedgerError::UnreadableStatus { .. })),
+            "{r:?}"
+        );
+        opts.max_queues = 0;
+        assert!(digest(&db, "/w", &opts).is_err());
+    }
+
+    #[test]
+    fn digest_half_present_ledger_is_an_error() {
+        for (drop, keep) in [("ledger_events", "tasks"), ("ledger_tasks", "events")] {
+            let db = open(&format!("dg-half-{keep}"));
+            db.execute_batch(&format!("DROP TABLE {drop}")).unwrap();
+            let r = digest(&db, "/w", &DigestOpts::new(2_000));
+            assert!(
+                matches!(r, Err(LedgerError::Inconsistent { .. })),
+                "only {keep}: {r:?}"
+            );
+            assert!(db.is_autocommit(), "the failed digest left no transaction");
+        }
+    }
+
+    #[test]
+    fn digest_blocked_reasons_stay_in_their_cwd() {
+        let mut db = open("dg-q2-cwd");
+        let clock = FakeClock::new(1_000);
+        block_one(&mut db, &clock, "mine");
+        let mut other = task(None, "{}");
+        other.cwd = "/other".into();
+        submit(&mut db, &other).unwrap();
+        let l = lg(&mut db, &clock)
+            .lease_next("/other", "q", "w1", TTL)
+            .unwrap()
+            .unwrap();
+        lg(&mut db, &clock).block(&l.lease, "theirs").unwrap();
+        let opts = DigestOpts::new(2_000);
+        let w = digest(&db, "/w", &opts).unwrap();
+        assert_eq!(only_queue(&w).blocked, [(1, "mine".to_string())]);
+        let o = digest(&db, "/other", &opts).unwrap();
+        assert_eq!(only_queue(&o).blocked, [(2, "theirs".to_string())]);
+        assert_eq!(only_queue(&w).blocked(), only_queue(&w).blocked.as_slice());
+    }
+
+    #[test]
+    fn digest_marks_cut_reasons_and_zero_cap() {
+        let mut db = open("dg-cut");
+        let clock = FakeClock::new(1_000);
+        // Whitespace first: the SQL prefix keeps only blanks, which must not read as "empty".
+        block_one(&mut db, &clock, &format!("{}real", " ".repeat(900)));
+        block_one(&mut db, &clock, "abc\u{0}def");
+        block_one(&mut db, &clock, "plain");
+        let d = digest(&db, "/w", &DigestOpts::new(2_000)).unwrap();
+        let why: Vec<_> = only_queue(&d)
+            .blocked
+            .iter()
+            .map(|b| b.1.as_str())
+            .collect();
+        assert_eq!(why, ["…", "abc…", "plain"]);
+        assert!(d.truncated);
+        let mut zero = DigestOpts::new(2_000);
+        zero.max_reason_chars = 0;
+        let z = digest(&db, "/w", &zero).unwrap();
+        assert!(only_queue(&z).blocked.iter().all(|b| b.1.is_empty()));
+        assert_eq!(sanitize("anything", 0), "");
+    }
+
+    #[test]
+    fn digest_marks_renamed_queues() {
+        let mut db = open("dg-rename");
+        for q in ["a'b", "a`b", "a\nb", "ok"] {
+            let mut t = task(None, "{}");
+            t.queue = q.into();
+            submit(&mut db, &t).unwrap();
+        }
+        let d = digest(&db, "/w", &DigestOpts::new(2_000)).unwrap();
+        let names: Vec<_> = d.queues().iter().map(QueueDigest::queue).collect();
+        // Order is by raw name: "a\nb" < "a'b" < "a`b" < "ok".
+        assert_eq!(names, ["a b~", "a'b", "a'b~", "ok"]);
+        let long = show_queue(&format!("{}`", "n".repeat(100)));
+        assert_eq!(long.chars().count(), 64);
+        assert!(long.ends_with("…~"));
     }
 
     #[test]

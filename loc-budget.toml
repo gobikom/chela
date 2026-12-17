@@ -1135,7 +1135,8 @@ chela-providers = 12599
 # 9891 -> 9945 (chela#43 P2-c1, loc_bump): exact +54, mailbox::list (cwd visibility in SQL before LIMIT), stranded (down-chain walk, 32 hops) and delivered_message_present in mailbox.rs. Measured 9758 at origin/main f5ddb34c and 9812 at bfe66e78; 9891 at origin/main a22708c7, 9945 on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 9945 -> 9977 (chela#43 P2-c2a mail probe (was 9891 -> 9923 before P2-c1 merged), loc_bump): exact +32, SessionStore::mail_probe and MailProbe::eligible (the pull_pending query on its own connection, owner token kept private) in store.rs. Measured 9891 at origin/main a22708c7, 9923 at this head via scripts/loc-gate.sh. No cap lowered.
 # 9977 -> 10159 (chela#43 P6-a, loc_bump): exact +182, ledger::digest (DigestOpts, LedgerDigest, QueueDigest, render, sanitize): one grouped read query plus a per-queue blocked query in a deferred transaction. Measured 9977 at origin/main 563e437, 10159 at this head via scripts/loc-gate.sh.
-chela-context = 10159
+# 10159 -> 10244 (chela#43 P6-a fix round 1, loc_bump): exact +85, half-present ledger error, UnreadableStatus, private digest fields with getters, cut-reason and renamed-queue markers. Measured 10159 at b8caf876, 10244 at this head via scripts/loc-gate.sh.
+chela-context = 10244
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2329,7 +2330,8 @@ chela = 20120
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 99310
+max = 99395
+# feat/1388-p6a-ledger-digest fix round 1: total 99310 -> 99395, the chela-context raise above (+85). Measured 99310 at b8caf876, 99395 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p6a-ledger-digest: total 99128 -> 99310, the chela-context raise above (+182). Measured 99128 at origin/main 563e437, 99310 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3b1a-spawn-hardening incl. fix round 1: total 98833 -> 99128, the chela-kernel raise above (+295). Measured 98833 at origin/main 1275dbcb, 99128 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3a1b-guarded-spawn merged with origin/main ebeb58ea, incl. fix round 1: total 98525 -> 98833, the chela-kernel raise above (+308). Measured 98525 at origin/main ebeb58ea, 98833 at this head via scripts/loc-gate.sh. No cap lowered.
