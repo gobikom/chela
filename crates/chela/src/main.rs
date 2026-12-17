@@ -6494,14 +6494,11 @@ fn build_runtime_with_emitter(
     .with_compact_transcript_dir(config.home().join("compact-transcripts"))
     // chela#43 P6-b: shadow mode hands the ledger digest to compaction hooks; hermetic runs
     // read no ledger.
-    .with_ledger_digest(if hermetic {
-        if config.ledger_digest() != chela_kernel::config::LedgerDigestMode::Off {
-            eprintln!("[chela] note: hermetic mode forces ledger_digest off");
-        }
-        chela_kernel::config::LedgerDigestMode::Off
-    } else {
-        config.ledger_digest()
-    })
+    .with_ledger_digest(effective_ledger_digest(
+        config.ledger_digest(),
+        hermetic,
+        &mut std::io::stderr(),
+    ))
     .with_max_iterations(config.loop_config().max_iterations)
     .with_max_retries(config.loop_config().max_retries)
     .with_verify_config(config.verify_config().clone())
@@ -7042,6 +7039,24 @@ fn fallback_one_shot_emitter(format: OutputFormat) -> StreamEmitter {
     match format {
         OutputFormat::Text => StreamEmitter::log_only(None, &agent_id),
         OutputFormat::StreamJson => StreamEmitter::stdout(&agent_id),
+    }
+}
+
+/// chela#43 P6-b: the ledger digest mode a run uses. A hermetic run reads no ledger, so it
+/// forces `off` (saying so on `err` when the configuration asked for more).
+fn effective_ledger_digest(
+    configured: chela_kernel::config::LedgerDigestMode,
+    hermetic: bool,
+    err: &mut dyn std::io::Write,
+) -> chela_kernel::config::LedgerDigestMode {
+    use chela_kernel::config::LedgerDigestMode::Off;
+    if hermetic && configured != Off {
+        let _ = writeln!(err, "[chela] note: hermetic mode forces ledger_digest off");
+    }
+    if hermetic {
+        Off
+    } else {
+        configured
     }
 }
 
@@ -11107,6 +11122,25 @@ fn wake_gate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hermetic_forces_the_ledger_digest_off() {
+        use chela_kernel::config::LedgerDigestMode::{Off, On, Shadow};
+        for (mode, hermetic, want, says) in [
+            (Shadow, true, Off, true),
+            (On, true, Off, true),
+            (Off, true, Off, false),
+            (Shadow, false, Shadow, false),
+            (On, false, On, false),
+        ] {
+            let mut err = Vec::new();
+            assert_eq!(
+                crate::effective_ledger_digest(mode, hermetic, &mut err),
+                want
+            );
+            assert_eq!(!err.is_empty(), says, "{mode:?} {hermetic}");
+        }
+    }
+
     #[test]
     fn paid_budget_startup_warning_requires_a_cap_and_exposure() {
         use std::path::PathBuf;
