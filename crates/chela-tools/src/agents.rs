@@ -585,13 +585,15 @@ pub(crate) fn agent_id_from_env() -> Result<String, String> {
     }
 }
 
-/// chela#131: the scope holding this agent's own ping-reply dirs —
-/// `<home>/.task-state/ping-reply/<agent id>`. `agent_send` creates its reply dirs here
-/// (`<scope>/<uuid>`); `await_reply` confines to `<stored task-state>/ping-reply/<agent id>`.
-pub(crate) fn reply_scope(home: &str, agent_id: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(home)
-        .join(".task-state/ping-reply")
-        .join(agent_id)
+/// chela#131 (Amendment A2): the one definition of the reply scope path —
+/// `<stored task-state root>/ping-reply/<agent id>`. `agent_send` creates its reply dirs
+/// here (`<scope>/<uuid>`) and `await_reply` confines to the same scope; both take the
+/// task-state root from the executor's confinement (`task_state_root()`), never from HOME.
+pub(crate) const PING_REPLY_DIR: &str = "ping-reply";
+
+/// chela#131 (Amendment A2): the reply scope — `task_state_root/ping-reply/<agent id>`.
+pub(crate) fn reply_scope(task_state_root: &std::path::Path, agent_id: &str) -> std::path::PathBuf {
+    task_state_root.join(PING_REPLY_DIR).join(agent_id)
 }
 
 /// Parsed top-level fields of one agent YAML. See the module docs for the
@@ -1313,10 +1315,13 @@ mod tests {
         }
         let _reset = Reset;
         FORCE_UNSUPPORTED.with(|f| f.set(true));
+        // chela#131 A2: a stored root (a path that need not exist) reaches the tmux gate.
+        let ts = std::env::temp_dir().join(format!("chela-a2-ts-{}", std::process::id()));
         let send = crate::run_agent_send(
             &serde_json::json!({"target": "peer", "message": "hi"}),
             4096,
             None,
+            Some(&ts),
         );
         assert!(
             send.is_err_and(|e| e == TMUX_REFUSED),

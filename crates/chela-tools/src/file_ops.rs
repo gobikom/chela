@@ -1175,8 +1175,10 @@ pub(crate) fn single_root_context(
             ),
         ));
     }
-    let ping_reply = task_state_root.join("ping-reply");
-    let root = ping_reply.join(agent_id);
+    crate::agents::validate_agent_id(agent_id)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    let ping_reply = task_state_root.join(crate::agents::PING_REPLY_DIR);
+    let root = crate::agents::reply_scope(task_state_root, agent_id);
     for dir in [&ping_reply, &root] {
         let relative = dir.strip_prefix(task_state_root).unwrap_or(dir);
         match fs::symlink_metadata(dir) {
@@ -1214,13 +1216,33 @@ pub(crate) fn single_root_context(
 }
 
 /// chela#131 fix: a path as the model sees it — relative to the reply root when it is under
-/// it, else the spelling as given.
-fn shown_path(ctx: &ConfinementContext, path: &Path) -> String {
+/// it, else the spelling as given. Error strings never carry the absolute root.
+pub(crate) fn shown_path(ctx: &ConfinementContext, path: &Path) -> String {
     match path.strip_prefix(&ctx.root) {
         Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
         Ok(rel) => rel.display().to_string(),
         Err(_) => path.display().to_string(),
     }
+}
+
+/// The payload of [`outside_single_root`]: a marker type (like [`Escape`]), so a caller
+/// tells an outside-the-root refusal without matching the message text (chela#131 A2).
+#[derive(Debug)]
+struct OutsideReplyRoot(String);
+
+impl std::fmt::Display for OutsideReplyRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OutsideReplyRoot {}
+
+/// Whether `error` is an [`outside_single_root`] refusal.
+pub(crate) fn outside_reply_root(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<OutsideReplyRoot>())
 }
 
 /// chela#131 fix: rewrite an [`Escape`] refusal to the reply-root wording; other errors pass.
@@ -1230,11 +1252,11 @@ fn outside_single_root(given: &str, ctx: &ConfinementContext, error: io::Error) 
     }
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        format!(
+        OutsideReplyRoot(format!(
             "{} is outside the allowed reply root — await_reply reads and writes only inside \
              the reply_dir agent_send returned",
             shown_path(ctx, Path::new(given))
-        ),
+        )),
     )
 }
 
@@ -1264,7 +1286,25 @@ fn open_file_in_single_root(
 ) -> io::Result<Option<(File, String)>> {
     let checked = match normalize_path(path, ctx) {
         Ok(checked) => checked,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // A dangling symlink resolves to NotFound; name it instead of treating it as
+            // "not there yet" and polling to the timeout (chela#131 A2 review).
+            let spelled = if Path::new(path).is_absolute() {
+                PathBuf::from(path)
+            } else {
+                ctx.root.join(path)
+            };
+            if fs::symlink_metadata(&spelled).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "{} is a dangling symlink — refused",
+                        shown_path(ctx, &spelled)
+                    ),
+                ));
+            }
+            return Ok(None);
+        }
         Err(error) => return Err(outside_single_root(path, ctx, error)),
     };
     let relative = shown_path(ctx, &checked);
@@ -1338,25 +1378,122 @@ pub(crate) fn read_file_in_single_root(
     Ok(Some(text))
 }
 
-/// chela#131 fix: create-or-overwrite a regular file under a single root (write_file's
-/// `openat` path); a non-regular existing leaf is refused, naming it.
+/// chela#131 fix (Amendment A2): write a regular file under a single root with no
+/// truncate window. The bytes go to a fresh unique temp file beside the leaf (openat
+/// O_CREAT|O_EXCL|O_NOFOLLOW in the verified parent), then `renameat` puts it in place, so
+/// a failure never leaves a zero-byte or half-written file. A non-regular existing leaf
+/// (a FIFO, a directory, a symlink) is refused, naming it; an outside symlink is the
+/// usual escape refusal.
 pub(crate) fn write_in_single_root(
     path: &str,
     bytes: &[u8],
     ctx: &ConfinementContext,
 ) -> io::Result<()> {
-    let (mut file, checked, _) = create_file_confined_with_ctx(path, ctx)
+    let (existing, mut missing) = resolve_confined(Path::new(path), path, ctx, Tail::MayBeMissing)
         .map_err(|error| outside_single_root(path, ctx, error))?;
-    let relative = shown_path(ctx, &checked);
-    let meta = file
-        .metadata()
-        .map_err(|error| io::Error::new(error.kind(), format!("stat {relative}: {error}")))?;
-    if !meta.is_file() {
-        return Err(not_regular(&relative));
+    if missing.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{}: directory does not exist",
+                shown_path(ctx, Path::new(path))
+            ),
+        ));
     }
-    file.set_len(0)?;
-    file.seek(io::SeekFrom::Start(0))?;
-    file.write_all(bytes)
+    let target = match missing.pop() {
+        Some(leaf) => existing.join(leaf),
+        None => existing,
+    };
+    let relative = shown_path(ctx, &target);
+    let (dir, leaf) = match (target.parent(), target.file_name()) {
+        (Some(dir), Some(leaf)) => (dir.to_path_buf(), leaf.to_os_string()),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path has no filename",
+            ))
+        }
+    };
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(not_regular(&relative)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("stat {relative}: {error}"),
+            ))
+        }
+    }
+    let parent = File::open(&dir)
+        .map_err(|error| io::Error::new(error.kind(), format!("write {relative}: {error}")))?;
+    verify_handle_matches_path(&parent, &dir, ctx)
+        .map_err(|error| io::Error::new(error.kind(), format!("write {relative}: {error}")))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut temp = leaf.clone();
+    temp.push(format!(".tmp-{}-{nanos}", std::process::id()));
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let fail =
+            |error: io::Error| io::Error::new(error.kind(), format!("write {relative}: {error}"));
+        let c_temp = CString::new(temp.as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "filename contains a NUL byte")
+        })?;
+        let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "filename contains a NUL byte")
+        })?;
+        // SAFETY: a live verified parent fd, a fresh unique name, O_CREAT|O_EXCL|O_NOFOLLOW.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                c_temp.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(fail(io::Error::last_os_error()));
+        }
+        // SAFETY: fd is a fresh owned descriptor from a successful openat.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let written = file.write_all(bytes).and_then(|()| file.flush());
+        drop(file);
+        let renamed = written.and_then(|()| {
+            // SAFETY: both names are NUL-terminated and both are in the one verified parent fd.
+            let rc = unsafe {
+                libc::renameat(
+                    parent.as_raw_fd(),
+                    c_temp.as_ptr(),
+                    parent.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+        if renamed.is_err() {
+            // SAFETY: unlink the temp file we just made in the verified parent.
+            unsafe { libc::unlinkat(parent.as_raw_fd(), c_temp.as_ptr(), 0) };
+        }
+        renamed.map_err(fail)
+    }
+    #[cfg(not(unix))]
+    {
+        let temp_path = dir.join(&temp);
+        fs::write(&temp_path, bytes)
+            .map_err(|error| io::Error::new(error.kind(), format!("write {relative}: {error}")))?;
+        fs::rename(&temp_path, &target)
+            .map_err(|error| io::Error::new(error.kind(), format!("write {relative}: {error}")))
+    }
 }
 
 /// chela#992: resolve `target` (relative to the root) by hand, one component at a time,

@@ -23,16 +23,18 @@
 //! loop wakes within one poll tick of cancellation and returns an
 //! `interrupted` result instead.
 //!
-//! chela#131 (security; fix round 1, Amendment A1): reads and writes only inside this
-//! agent's own reply root, `<stored task-state root>/ping-reply/<agent id>`, built from
-//! the task-state root the file tools already verify and never resolved again
-//! ([`crate::agents::reply_scope`] is the `agent_send` side). `ping-reply` and `<agent id>`
-//! must be real directories (a symlinked one is refused). A path outside the root
-//! (absolute, `..`, or a symlink that points outside it) is refused before any read or
-//! write; only a symlink pointing outside the root is refused (a link that resolves inside
-//! it follows the usual per-access rule), and the dir is re-resolved on every poll. A
-//! non-regular `reply.md` or `.consumed` (a FIFO, a directory) is refused at once and never
-//! blocks on open. A relative `reply_dir` (a bare uuid) resolves under the root.
+//! chela#131 (security; fix rounds 1-2, Amendments A1/A2): reads and writes only inside
+//! this agent's own reply root, `<stored task-state root>/ping-reply/<agent id>`. The
+//! stored task-state root is the one the executor's confinement holds (the same source
+//! `agent_send` uses, `crate::agents::reply_scope`); it is never resolved again and HOME is
+//! never read. `ping-reply` and `<agent id>` must be real directories (a symlinked one is
+//! refused). A path outside the root (absolute, `..`, or a symlink that points outside it)
+//! is refused before any read or write — only such a link is refused; one that resolves
+//! inside the root follows the usual per-access rule. `reply.md` and `.consumed` are
+//! opened without blocking, and a non-regular file (a FIFO, a directory) is refused at
+//! once. A relative `reply_dir` (a bare uuid) resolves under the root. The `.consumed`
+//! marker is written to a fresh temp file beside it and renamed into place, so a failed
+//! write never leaves a truncated marker.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -111,7 +113,8 @@ fn run_await_reply_in(
         return match read_in_reply_dir(&dir_path, "reply.md", &ctx)? {
             Some(content) => render_envelope("consumed", &content, max_chars, None),
             None => Err(format!(
-                "reply dir `{}` was already consumed but reply.md is gone",
+                "reply dir `{}` was already consumed and reply.md is gone — re-send the ping; \
+                 the earlier reply was already read",
                 shown(&ctx, &dir_path)
             )),
         };
@@ -123,9 +126,19 @@ fn run_await_reply_in(
         // directory swapped to a symlink out of the root is refused on this access.
         let dir_now = confined_dir(dir, &ctx)?;
         if let Some(content) = read_in_reply_dir(&dir_now, "reply.md", &ctx)? {
-            // Marker AFTER the read. A failed marker write never discards the reply:
-            // it is returned with a warning (chela#131 fix, Amendment A1).
-            let warning = write_consumed_marker(&dir_now, &ctx).err();
+            // Marker AFTER the read. A failed marker write never discards the reply: the
+            // reply is returned with a warning naming the error kind (no path), and one
+            // `[await_reply] warning` line is logged (chela#131 A1/A2).
+            let warning = match write_consumed_marker(&dir_now, &ctx) {
+                Ok(()) => None,
+                Err(error) => {
+                    log_marker_failure(&error);
+                    Some(format!(
+                        "could not write .consumed ({:?}); the reply is returned — a re-call may deliver it again",
+                        error.kind()
+                    ))
+                }
+            };
             return render_envelope("delivered", &content, max_chars, warning.as_deref());
         }
         // chela#827 PR-C: this deadline check only
@@ -161,14 +174,10 @@ fn run_await_reply_in(
     }
 }
 
-/// chela#131 fix: a path as the model sees it — relative to the reply root when it is
-/// under it, else the spelling as given. Error strings never carry the absolute root.
+/// A path relative to the reply root (or as spelled when outside it); the one form the
+/// error strings and warnings use (`file_ops::shown_path`, shared with the write helper).
 fn shown(ctx: &ConfinementContext, path: &Path) -> String {
-    match path.strip_prefix(&ctx.root) {
-        Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
-        Ok(rel) => rel.display().to_string(),
-        Err(_) => path.display().to_string(),
-    }
+    crate::file_ops::shown_path(ctx, path)
 }
 
 /// Resolve the reply dir inside the fixed root and require an existing real directory.
@@ -179,9 +188,7 @@ fn confined_dir(dir: &str, ctx: &ConfinementContext) -> Result<PathBuf, String> 
     let resolved = match crate::file_ops::resolve_in_single_root(dir, ctx) {
         Ok(resolved) => resolved,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(missing()),
-        Err(error) if error.to_string().contains("outside the allowed reply root") => {
-            return Err(error.to_string())
-        }
+        Err(error) if crate::file_ops::outside_reply_root(&error) => return Err(error.to_string()),
         Err(error) => return Err(format!("reply dir `{relative}`: {error}")),
     };
     match std::fs::symlink_metadata(&resolved) {
@@ -206,12 +213,34 @@ fn read_in_reply_dir(
         .map_err(|error| error.to_string())
 }
 
-/// Write the `.consumed` marker inside the resolved reply dir, as `write_file` would.
-fn write_consumed_marker(dir: &Path, ctx: &ConfinementContext) -> Result<(), String> {
+/// Write the `.consumed` marker inside the resolved reply dir: a fresh temp file beside
+/// it, then a rename into place (no truncate window; chela#131 A2).
+fn write_consumed_marker(dir: &Path, ctx: &ConfinementContext) -> std::io::Result<()> {
     let path = dir.join(".consumed");
-    let relative = shown(ctx, &path);
     crate::file_ops::write_in_single_root(&path.to_string_lossy(), b"await_reply consumed\n", ctx)
-        .map_err(|error| format!("could not write {relative}: {error}"))
+}
+
+/// One `[await_reply] warning` line when the marker write fails (chela#131 A2): the error
+/// kind only, never a path; once per process.
+fn log_marker_failure(error: &std::io::Error) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[await_reply] warning: could not write the .consumed marker ({:?})",
+            error.kind()
+        );
+    }
+}
+
+/// The envelope: `status`, then the optional `warning` BEFORE `content`, so a truncated
+/// large reply cannot drop the warning (chela#131 A2 review).
+#[derive(serde::Serialize)]
+struct Envelope<'a> {
+    status: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'a str>,
+    content: &'a str,
 }
 
 fn render_envelope(
@@ -220,14 +249,14 @@ fn render_envelope(
     max_chars: usize,
     warning: Option<&str>,
 ) -> Result<RenderedOutput, String> {
-    let mut value = serde_json::json!({
-        "status": status,
-        "content": content,
-    });
-    if let Some(warning) = warning {
-        value["warning"] = serde_json::Value::String(warning.to_string());
-    }
-    crate::render(&value, max_chars)
+    crate::render(
+        &Envelope {
+            status,
+            warning,
+            content,
+        },
+        max_chars,
+    )
 }
 
 #[cfg(test)]
@@ -614,10 +643,99 @@ mod tests {
         assert!(out.text.contains("\"delivered\""), "{}", out.text);
         assert!(out.text.contains("\"warning\""), "{}", out.text);
         assert!(
-            out.text.contains("could not write") && out.text.contains("u1/.consumed"),
-            "{}",
+            out.text
+                .contains("could not write .consumed (PermissionDenied)"),
+            "the warning names the error kind only: {}",
             out.text
         );
+        assert!(
+            !out.text.contains(&scratch.to_string_lossy().to_string()),
+            "no absolute path in the warning: {}",
+            out.text
+        );
+        assert!(!dir.join(".consumed").exists());
+        // The atomic write leaves no temp file behind on failure.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "reply.md")
+            .collect();
+        assert!(leftovers.is_empty(), "leftover files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    /// chela#131 A2: a `.consumed` marker that exists while reply.md is gone gives a
+    /// next step instead of a bare error.
+    #[test]
+    fn consumed_without_reply_md_gives_the_recovery_hint() {
+        let scratch = scratch("consumed-gone");
+        let (ts, root) = task_state(&scratch);
+        let dir = root.join("u1");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".consumed"), b"x").unwrap();
+        let err = run(&input(&dir, Some(0)), &ts).expect_err("reply.md is gone");
+        assert!(err.contains("re-send the ping"), "{err}");
+        assert!(err.contains("the earlier reply was already read"), "{err}");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    /// chela#131 A2: the marker write leaves no truncate window — a successful write is
+    /// the whole `await_reply consumed\n` in one rename, and nothing else is left beside it.
+    #[test]
+    fn consumed_marker_is_written_atomically() {
+        let scratch = scratch("atomic-marker");
+        let (ts, dir) = reply_in(&scratch, "u1", "BODY");
+        let out = run(&input(&dir, Some(0)), &ts).unwrap();
+        assert!(out.text.contains("BODY"), "{}", out.text);
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&".consumed".to_string()), "{names:?}");
+        assert!(names.contains(&"reply.md".to_string()), "{names:?}");
+        assert_eq!(names.len(), 2, "only reply.md and .consumed: {names:?}");
+        assert_eq!(
+            fs::read_to_string(dir.join(".consumed")).unwrap(),
+            "await_reply consumed\n"
+        );
+        // An existing marker is replaced whole (still one file, the same text).
+        fs::write(dir.join(".consumed"), b"old").unwrap();
+        let ctx = crate::file_ops::single_root_context(&ts, AGENT).unwrap();
+        crate::file_ops::write_in_single_root(
+            &dir.join(".consumed").to_string_lossy(),
+            b"await_reply consumed\n",
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join(".consumed")).unwrap(),
+            "await_reply consumed\n"
+        );
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "no temp file left: {names:?}");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    /// chela#131 A2: a dangling `reply.md` symlink is named as an error, not polled to the
+    /// timeout as "not yet".
+    #[cfg(unix)]
+    #[test]
+    fn await_reply_dangling_reply_md_symlink_named() {
+        let scratch = scratch("dangling");
+        let (ts, root) = task_state(&scratch);
+        let dir = root.join("u1");
+        fs::create_dir_all(&dir).unwrap();
+        // The target is inside the reply root (an outside target is the escape refusal).
+        std::os::unix::fs::symlink(dir.join("missing-target"), dir.join("reply.md")).unwrap();
+        let err = run(&input(&dir, Some(30)), &ts).expect_err("a dangling symlink");
+        assert!(err.contains("dangling symlink"), "{err}");
+        assert!(err.contains("u1/reply.md"), "{err}");
         assert!(!dir.join(".consumed").exists());
         let _ = fs::remove_dir_all(&scratch);
     }
