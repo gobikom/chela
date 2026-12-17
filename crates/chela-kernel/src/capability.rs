@@ -341,8 +341,10 @@ impl Ceiling {
     }
 
     /// Approve more absolute programs a child may run (e.g. a test's fake chela). Only the
-    /// parent's construction calls this; a grant cannot add one. A program need not exist: a
-    /// missing one is approved as written and its spawn fails with `SpawnError::Io`.
+    /// parent's construction calls this; a grant cannot add one. Each is resolved once, here
+    /// (#106): the file it names now is the one approved, so a symlink retargeted later is
+    /// refused. A program need not exist: a missing one is approved as written and its spawn
+    /// fails with `SpawnError::Io`.
     ///
     /// # Errors
     /// A relative program, `InvalidInput` (a relative path would resolve under the child's cwd).
@@ -351,7 +353,8 @@ impl Ceiling {
             let msg = format!("child program must be absolute: {}", rel.display());
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg));
         }
-        self.programs.extend(programs.iter().cloned());
+        let resolved = |p: &PathBuf| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        self.programs.extend(programs.iter().map(resolved));
         Ok(self)
     }
 
@@ -913,9 +916,9 @@ impl PreparedSpawn {
         Ok(child)
     }
 
-    /// The canonical program to exec: `program` must be absolute and an approved program, as
-    /// written or canonically. An approved one that does not resolve is `Io` (its spawn would
-    /// fail the same way).
+    /// The canonical program to exec: `program` must be absolute and resolve to an approved
+    /// program as it was resolved when approved. An approved one that does not resolve (matched
+    /// as written) is `Io` (its spawn would fail the same way).
     fn check_program(&self, program: &Path) -> Result<PathBuf, SpawnError> {
         let refuse = |why| SpawnError::Program {
             path: program.display().to_string(),
@@ -925,10 +928,7 @@ impl PreparedSpawn {
             return Err(refuse(ProgramWhy::Relative));
         }
         let canon = std::fs::canonicalize(program);
-        let same = |p: &PathBuf| {
-            p == program
-                || (canon.as_ref()).is_ok_and(|c| std::fs::canonicalize(p).is_ok_and(|q| q == *c))
-        };
+        let same = |p: &PathBuf| canon.as_ref().map_or(p == program, |c| c == p);
         if !(self.exe.as_ref().is_ok_and(same) || self.programs.iter().any(same)) {
             return Err(match self.exe {
                 Err(kind) => SpawnError::NoApprovedProgram(std::io::Error::new(
@@ -2359,6 +2359,37 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, SpawnError::Io(_)), "{err}");
         assert_eq!(dir, Some(root.join("sub")));
+    }
+
+    /// #106 item 3: an approved program is resolved when added, not at check time.
+    #[cfg(unix)]
+    #[test]
+    fn approved_program_resolved_once_when_added() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (a, b, link) = (base.join("a.sh"), base.join("b.sh"), base.join("chela"));
+        drop((script(&a, "exit 0"), script(&b, "exit 0")));
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let ceiling = Ceiling::new(parent(), norm).with_programs(std::slice::from_ref(&link));
+        let launch = || {
+            ceiling
+                .as_ref()
+                .unwrap()
+                .admit(&Request::default())
+                .unwrap()
+                .render()
+        };
+        reached(launch(), SpawnRequest::new(&link));
+        reached(launch(), SpawnRequest::new(&a));
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&b, &link).unwrap();
+        // The approved file itself swapped for a symlink: its name no longer names it.
+        std::fs::remove_file(&a).unwrap();
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        for program in [&link, &b, &a] {
+            let err = refused(launch(), SpawnRequest::new(program));
+            assert!(err.to_string().contains("not an approved program"), "{err}");
+        }
     }
 
     #[cfg(unix)]

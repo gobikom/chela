@@ -4157,8 +4157,8 @@ fn known_credential_paths() -> HashSet<std::path::PathBuf> {
 /// the only source of a child's `--tools` and capability flags (`admit` → `render`). Roots are
 /// the confinement's canonical ones minus the default task-state root (first): the operator's
 /// own, canonical (the legacy argv passed them as typed). The sandbox is the effective one,
-/// flag over config (R4). No session yet: no mailbox (P3-b1b-2). The child program is the
-/// running binary, the ceiling's default approved one, so no `with_programs`.
+/// flag over config (R4). `session` (the parent's final store) gives the child its mailbox, else
+/// a stale inherited id is removed (C28). The child program is the running binary (approved).
 #[allow(clippy::too_many_arguments)]
 fn subagent_ceiling(
     options: &CommonOptions,
@@ -4169,6 +4169,7 @@ fn subagent_ceiling(
     gh: &SandboxGh,
     tmux: &SandboxTmux,
     approval_tools: BTreeSet<String>,
+    session: Option<&SessionStore>,
 ) -> chela_kernel::capability::Ceiling {
     use chela_kernel::capability::PolicyLevel;
     let roots = &confinement.trusted_paths;
@@ -4187,7 +4188,7 @@ fn subagent_ceiling(
         approval_tools,
         attended: options.approval_channel || options.approval_parent_tools.is_some(),
         subscription_auth: options.auth == Some(AuthChoice::Subscription),
-        session_id: None,
+        session_id: session.map(|s| s.session_id().to_owned()),
     };
     chela_kernel::capability::Ceiling::new(caps, chela_tools::agent_defs::chela_tool_name)
 }
@@ -5864,62 +5865,6 @@ fn build_runtime_with_emitter(
             options.proactive_limits.clone(),
         ))
     });
-    let executor = match (&agent_spec, &background) {
-        (Some(_), Some(background)) => {
-            // chela#1202: computed once; the spawn gate and the child's argv carry the same set.
-            let approval_tools = spawn_approval_tools(
-                &allowed,
-                &base_chain_for(match policy_choice {
-                    PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
-                    PolicyChoice::Headless => Box::new(HeadlessPolicy),
-                }),
-            );
-            let ceiling = subagent_ceiling(
-                &options,
-                &config,
-                &allowed,
-                policy_choice,
-                &confinement,
-                &sandbox_gh,
-                &sandbox_tmux,
-                approval_tools,
-            );
-            // Probe once: a field that cannot be granted refuses every spawn, so say so now.
-            if let Err(v) = ceiling.admit(&chela_kernel::capability::Request::default()) {
-                eprintln!("[agents] WARNING: every agent spawn will be refused: {v} (fix the trusted paths, profile or sandbox and restart chela)");
-            }
-            match std::env::current_exe() {
-                Ok(chela_bin) => executor.with_subagents(chela_tools::subagent::SubagentContext {
-                    chela_bin,
-                    parent_model: model.clone(),
-                    parent_agent_id: agent_id.clone(),
-                    ceiling,
-                    registry: agent_registry,
-                    stall: chela_tools::subagent::STALL,
-                    caller_timeout_floor: chela_tools::subagent::caller_timeout_floor(
-                        std::env::var_os("CHELA_AGENT_MIN_TIMEOUT_SECS").as_deref(),
-                    ),
-                    logs_dir: None,
-                    cancel: None,
-                    on_note: Some(subagent_event_sink(
-                        emitter.clone(),
-                        wake_hub.clone(),
-                        secret_redactor.clone(),
-                    )),
-                    attendance: unattended
-                        .as_ref()
-                        .map(proposals::Unattended::spawn_attendance),
-                    background: Arc::clone(background),
-                    budget: budget.clone(),
-                }),
-                Err(error) => {
-                    eprintln!("[agents] agent tool unavailable: cannot resolve own path: {error}");
-                    executor
-                }
-            }
-        }
-        _ => executor,
-    };
     // chela#999 PR-1: one hub per --proactive session; armed later by the REPL.
     let executor = match &wake_hub {
         Some(hub) => executor.with_wake(Arc::clone(hub)),
@@ -6304,6 +6249,65 @@ fn build_runtime_with_emitter(
         }
     } else {
         (Session::new(), 0)
+    };
+
+    // chela#43 P3-b1b-2 (I2-live): after the last store re-open, so a child mails the FINAL session.
+    let executor = match &background {
+        Some(background) => {
+            // chela#1202: computed once; the spawn gate and the child's argv carry the same set.
+            let approval_tools = spawn_approval_tools(
+                &allowed,
+                &base_chain_for(match policy_choice {
+                    PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
+                    PolicyChoice::Headless => Box::new(HeadlessPolicy),
+                }),
+            );
+            let ceiling = subagent_ceiling(
+                &options,
+                &config,
+                &allowed,
+                policy_choice,
+                &confinement,
+                &sandbox_gh,
+                &sandbox_tmux,
+                approval_tools,
+                session_store.as_ref(),
+            );
+            // Probe once: a field that cannot be granted refuses every spawn, so say so now.
+            if let Err(v) = ceiling.admit(&chela_kernel::capability::Request::default()) {
+                eprintln!("[agents] WARNING: every agent spawn will be refused: {v} (fix the trusted paths, profile or sandbox and restart chela)");
+            }
+            match std::env::current_exe() {
+                Ok(chela_bin) => executor.with_subagents(chela_tools::subagent::SubagentContext {
+                    chela_bin,
+                    parent_model: model_for_pricing.clone(),
+                    parent_agent_id: agent_id.clone(),
+                    ceiling,
+                    registry: agent_registry,
+                    stall: chela_tools::subagent::STALL,
+                    caller_timeout_floor: chela_tools::subagent::caller_timeout_floor(
+                        std::env::var_os("CHELA_AGENT_MIN_TIMEOUT_SECS").as_deref(),
+                    ),
+                    logs_dir: None,
+                    cancel: None,
+                    on_note: Some(subagent_event_sink(
+                        emitter.clone(),
+                        wake_hub.clone(),
+                        secret_redactor.clone(),
+                    )),
+                    attendance: unattended
+                        .as_ref()
+                        .map(proposals::Unattended::spawn_attendance),
+                    background: Arc::clone(background),
+                    budget: budget.clone(),
+                }),
+                Err(error) => {
+                    eprintln!("[agents] agent tool unavailable: cannot resolve own path: {error}");
+                    executor
+                }
+            }
+        }
+        None => executor,
     };
 
     let mut runtime = ConversationRuntime::new(
@@ -22226,6 +22230,10 @@ mod p3b1b_ceiling_tests {
     /// `subagent_ceiling` with the policy auto-detected allow-all, no roots and no gh, tmux or
     /// approval set.
     fn plain(tools: &BTreeSet<String>) -> Ceiling {
+        plain_in(tools, None)
+    }
+
+    fn plain_in(tools: &BTreeSet<String>, session: Option<&SessionStore>) -> Ceiling {
         let (gh, tmux, c) = (SandboxGh::default(), SandboxTmux::default(), config());
         let roots = confinement(Path::new("/"), &[]);
         let o = interactive(&[]);
@@ -22238,6 +22246,7 @@ mod p3b1b_ceiling_tests {
             &gh,
             &tmux,
             set(&[]),
+            session,
         )
     }
 
@@ -22360,6 +22369,7 @@ mod p3b1b_ceiling_tests {
                 &gh[row[5]],
                 &tmux,
                 approval.clone(),
+                None,
             );
             let legacy = agent_child_args(
                 &o.trusted_paths,
@@ -22476,6 +22486,7 @@ mod p3b1b_ceiling_tests {
                 &gh,
                 &tmux,
                 approval.clone(),
+                None,
             );
             assert_eq!(rendered(c, &dump_script(&base), None), want);
         }
@@ -22494,6 +22505,40 @@ mod p3b1b_ceiling_tests {
         let ceiling = plain(&allowed);
         allowed.retain(|t| t != "agent" && t != "msg_send");
         assert_eq!(ceiling.tools(), &allowed);
+    }
+
+    /// P3-b1b-2 (I2-live, mutation f): the ceiling is built from the parent's FINAL session
+    /// store: after every select / re-open, and the store is never replaced afterwards.
+    #[test]
+    fn ceiling_built_after_final_session_store() {
+        const SRC: &str = include_str!("main.rs");
+        let body = SRC.split("fn build_runtime_with_emitter(").nth(1).unwrap();
+        let body = body.split("\n}\n").next().unwrap();
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s}"));
+        let ceiling = at("subagent_ceiling(");
+        assert!(at("select_session_store(") < ceiling);
+        assert!(body.rfind("open_fresh_session_store(").unwrap() < ceiling);
+        assert!(ceiling < at("ConversationRuntime::new("));
+        let call = body[ceiling..].split(");").next().unwrap();
+        assert!(call.contains("session_store.as_ref()"), "{call}");
+        assert!(
+            !body[ceiling..].contains("session_store ="),
+            "re-opened after"
+        );
+        // A re-opened store (the load-failure path) is a new session: the child gets its id.
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, cwd) = (tmp.path().join("s.db"), tmp.path().display().to_string());
+        let first = SessionStore::open_or_create(&db, "m", &cwd).unwrap();
+        let last = SessionStore::open_or_create(&db, "m", &cwd).unwrap();
+        assert_ne!(first.session_id(), last.session_id());
+        let dump = tmp.path().canonicalize().unwrap().join("dump-sid");
+        let sh = "#!/bin/sh\nprintf '%s\\0' \"$@\" \"${CHELA_PARENT_SESSION_ID-unset}\"\n";
+        std::fs::write(&dump, sh).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dump, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let argv = rendered(plain_in(&set(&["bash"]), Some(&last)), &dump, None);
+        assert_eq!(argv[..2], ["--tools", "bash,msg_send"]);
+        assert_eq!(argv.last().map(String::as_str), Some(last.session_id()));
     }
 
     /// A1: a subagent's roots must be canonical (a root swapped after its parent's check is
