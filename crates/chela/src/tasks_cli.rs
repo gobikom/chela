@@ -156,7 +156,7 @@ fn scope_cwd(
         }
     };
     match ledger::canonical_cwd(&dir) {
-        Ok(canonical) => Some(canonical.to_string_lossy().into_owned()),
+        Ok(canonical) => Some(canonical.as_str().to_owned()),
         Err(e) => {
             let msg = format!("chela tasks: cannot resolve the current directory: {e}");
             say(r, err, &msg);

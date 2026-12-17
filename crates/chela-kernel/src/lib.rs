@@ -80,3 +80,22 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+/// Restores the process cwd on drop (also when the test panics). Take [`test_env_lock`] first and
+/// keep it for as long as this guard lives.
+#[cfg(test)]
+pub(crate) struct CwdGuard(std::path::PathBuf);
+
+#[cfg(test)]
+impl CwdGuard {
+    pub(crate) fn new() -> Self {
+        Self(std::env::current_dir().expect("the test starts in a live cwd"))
+    }
+}
+
+#[cfg(test)]
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        std::env::set_current_dir(&self.0).expect("restore the test cwd");
+    }
+}
