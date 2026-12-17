@@ -6,8 +6,12 @@
 //! consumed, after the STOP-file check (Invariant PROACTIVE-BOUNDED).
 //! Every time-dependent method takes `now`, so tests need no sleep.
 
+use std::collections::HashSet;
+use std::io::Write;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+use crate::conversation::MailStatus;
 
 /// The minimum time between two wake turns.
 pub const MIN_WAKE_GAP: Duration = Duration::from_secs(30);
@@ -23,8 +27,12 @@ const LABEL_MAX: usize = 80;
 /// Why a wake turn starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WakeSource {
-    Timer { label: String },
+    Timer {
+        label: String,
+    },
     BackgroundDone,
+    /// chela#43 P2-c2a: eligible mail is waiting ([`MailTrigger`]).
+    Mail,
 }
 
 /// The coalesced wakes one turn consumes.
@@ -172,7 +180,7 @@ impl WakeHub {
         Ok(state.timers.len())
     }
 
-    /// Add a wake reason. A second `BackgroundDone` is not added twice;
+    /// Add a wake reason. A second `BackgroundDone` or `Mail` is not added twice;
     /// past `MAX_PENDING` the new source is dropped and counted.
     pub fn offer(&self, source: WakeSource) {
         offer_locked(&mut self.lock(), source);
@@ -234,7 +242,8 @@ impl WakeHub {
 }
 
 fn offer_locked(state: &mut HubState, source: WakeSource) {
-    if source == WakeSource::BackgroundDone && state.pending.contains(&source) {
+    let once = matches!(source, WakeSource::BackgroundDone | WakeSource::Mail);
+    if once && state.pending.contains(&source) {
         return;
     }
     if state.pending.len() >= MAX_PENDING {
@@ -286,6 +295,7 @@ pub fn render(event: &WakeEvent) -> String {
         .map(|source| match source {
             WakeSource::Timer { label } => format!("timer \"{label}\""),
             WakeSource::BackgroundDone => "background agent finished".to_string(),
+            WakeSource::Mail => "mail pending".to_string(),
         })
         .collect();
     let mut text = format!(
@@ -310,21 +320,121 @@ pub fn render_with(event: &WakeEvent, self_check: bool) -> String {
     }
 }
 
-/// The `wake_source` value on `TaskStart`: `timer`, `background_done`, or
-/// both joined with `+`.
+/// The `wake_source` value on `TaskStart`: `timer`, `background_done`, `mail`, or those
+/// present joined with `+` in that order.
 #[must_use]
 pub fn source_tag(event: &WakeEvent) -> String {
-    let timer = event
-        .sources
-        .iter()
-        .any(|s| matches!(s, WakeSource::Timer { .. }));
-    let done = event.sources.contains(&WakeSource::BackgroundDone);
-    match (timer, done) {
-        (true, true) => "timer+background_done",
-        (false, true) => "background_done",
-        _ => "timer",
+    let has = |f: fn(&WakeSource) -> bool| event.sources.iter().any(f);
+    let tags = [
+        (has(|s| matches!(s, WakeSource::Timer { .. })), "timer"),
+        (has(|s| *s == WakeSource::BackgroundDone), "background_done"),
+        (has(|s| *s == WakeSource::Mail), "mail"),
+    ];
+    let on: Vec<&str> = tags.iter().filter(|t| t.0).map(|t| t.1).collect();
+    if on.is_empty() {
+        "timer".to_string()
+    } else {
+        on.join("+")
     }
-    .to_string()
+}
+
+/// The mail probe runs at most this often, and it is the shortest gap between two offers.
+pub const MAIL_CHECK: Duration = Duration::from_secs(5);
+/// The longest mail backoff.
+pub const MAIL_BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+/// chela#43 P2-c2a: the mail level trigger (parent plan R2 F2-A). **Invariant I5-wake:** an
+/// idle session with eligible pending mail is offered [`WakeSource::Mail`] within one backoff
+/// period, and again while the backlog stays eligible (a level, never a watermark). After a
+/// turn that acks nothing the interval doubles from 5 s to 300 s; any ack resets it. A
+/// disabled session gets no offer. A fault (the kernel's [`MailStatus::fault`], or a probe
+/// that fails here) pins the interval at 300 s but still offers when mail is eligible, so the
+/// wake turn can clear it (A1); its clearing resets the backoff. No state offers more often
+/// than every 5 s. A failing probe is logged once per transition and probed every 300 s.
+#[derive(Debug)]
+pub struct MailTrigger {
+    backoff: Duration,
+    next_offer: Option<Instant>,
+    next_check: Option<Instant>,
+    seen_turns: Option<u64>,
+    seen_acks: Option<u64>,
+    offered: bool,
+    probe_failing: bool,
+    was_faulted: bool,
+}
+
+impl Default for MailTrigger {
+    fn default() -> Self {
+        Self {
+            backoff: MAIL_CHECK,
+            next_offer: None,
+            next_check: None,
+            seen_turns: None,
+            seen_acks: None,
+            offered: false,
+            probe_failing: false,
+            was_faulted: false,
+        }
+    }
+}
+
+impl MailTrigger {
+    /// One poll. `eligible` is asked only when the session is idle and an offer is due; it
+    /// gets the published exclusion. True when `Mail` was offered to `hub`.
+    pub fn poll<E: std::fmt::Display>(
+        &mut self,
+        now: Instant,
+        status: &MailStatus,
+        hub: &WakeHub,
+        eligible: impl FnOnce(&HashSet<i64>) -> Result<bool, E>,
+    ) -> bool {
+        let ended = self.seen_turns.replace(status.turns_ended);
+        let acked = self.seen_acks.replace(status.acks_total);
+        if acked.is_some_and(|a| a != status.acks_total) {
+            self.backoff = MAIL_CHECK;
+            self.next_offer = Some(now + MAIL_CHECK);
+            self.offered = false;
+        } else if ended.is_some_and(|t| t != status.turns_ended)
+            && std::mem::take(&mut self.offered)
+        {
+            self.next_offer = Some(now + self.backoff);
+            self.backoff = (self.backoff * 2).min(MAIL_BACKOFF_MAX);
+        }
+        let faulted = status.fault.any() || self.probe_failing;
+        if faulted {
+            self.backoff = MAIL_BACKOFF_MAX;
+        } else if std::mem::take(&mut self.was_faulted) {
+            self.backoff = MAIL_CHECK;
+            self.next_offer = self.next_offer.map(|at| at.min(now + MAIL_CHECK));
+        }
+        self.was_faulted = faulted;
+        let due = |at: Option<Instant>| at.is_none_or(|at| now >= at);
+        if status.disabled || !status.idle || !due(self.next_offer) || !due(self.next_check) {
+            return false;
+        }
+        self.next_check = Some(now + MAIL_CHECK);
+        match eligible(&status.excluded.iter().copied().collect()) {
+            Err(error) => {
+                if !std::mem::replace(&mut self.probe_failing, true) {
+                    let _ = writeln!(std::io::stderr(), "[chela] mail probe failing: {error}");
+                }
+                self.next_check = Some(now + MAIL_BACKOFF_MAX);
+                return false;
+            }
+            Ok(eligible) => {
+                if std::mem::take(&mut self.probe_failing) {
+                    let _ = writeln!(std::io::stderr(), "[chela] mail probe recovered");
+                }
+                if !eligible {
+                    return false;
+                }
+            }
+        }
+        hub.offer(WakeSource::Mail);
+        self.offered = true;
+        self.next_offer = Some(now + self.backoff);
+        true
+    }
 }
 
 /// `90`, `90s`, `5m`, `1h`; at most 24h.
@@ -587,5 +697,190 @@ mod tests {
         for bad in ["", "25h", "0", "m", "-5m", "5x", "1.5h"] {
             assert_eq!(parse_dur(bad), None, "{bad}");
         }
+    }
+
+    /// The trigger alone on a fake clock (250 ms ticks): a turn runs after every offer and
+    /// ends acking `acks(k)` for the k-th offer. Returns the offer times in seconds.
+    fn drive(status: &mut MailStatus, secs: u64, acks: impl Fn(usize) -> u32) -> Vec<f64> {
+        let (hub, t0) = armed();
+        let mut trig = MailTrigger::default();
+        let mut at = Vec::new();
+        for tick in 0..secs * 4 {
+            let now = t0 + Duration::from_millis(250 * tick);
+            if trig.poll(now, status, &hub, yes) {
+                at.push((250 * tick) as f64 / 1000.0);
+                status.turns_ended += 1;
+                status.acks_this_turn = acks(at.len());
+                status.acks_total += u64::from(status.acks_this_turn);
+                assert!(!trig.poll(now, status, &hub, yes), "the turn end is seen");
+            }
+        }
+        at
+    }
+
+    fn yes(_: &HashSet<i64>) -> Result<bool, std::convert::Infallible> {
+        Ok(true)
+    }
+
+    fn idle() -> MailStatus {
+        MailStatus {
+            idle: true,
+            ..MailStatus::default()
+        }
+    }
+
+    /// I5-wake: wake turns that ack nothing double the interval from 5 s up to 300 s; an ack
+    /// resets it to 5 s.
+    #[test]
+    fn backoff_doubles_to_300_and_resets_on_ack() {
+        let at = drive(&mut idle(), 1_200, |_| 0);
+        let gaps: Vec<f64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(
+            gaps[..8],
+            [5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0, 300.0]
+        );
+        let at = drive(&mut idle(), 200, |k| u32::from(k == 4));
+        let gaps: Vec<f64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(gaps[..6], [5.0, 10.0, 20.0, 5.0, 5.0, 10.0]);
+    }
+
+    /// B27 (persistent DB error): every wake turn fails to ack; over 30 simulated minutes the
+    /// trigger offers at most 12 times and probes at most every 5 s.
+    #[test]
+    fn persistent_db_error_at_most_12_offers_in_30_min() {
+        let at = drive(&mut idle(), 1_800, |_| 0);
+        assert!(at.len() <= 12, "{at:?}");
+        let (hub, t0) = armed();
+        let (mut trig, mut probes, st) = (MailTrigger::default(), 0, idle());
+        for tick in 0..1_800 * 4 {
+            let now = t0 + Duration::from_millis(250 * tick);
+            trig.poll(now, &st, &hub, |_| {
+                probes += 1;
+                Ok::<_, std::convert::Infallible>(false)
+            });
+        }
+        assert_eq!(probes, 1_800 / 5);
+    }
+
+    /// A1: the reset follows `acks_total`, so an archive turn that zeroes `acks_this_turn`
+    /// before the poll cannot hide an ack (two turn ends, the second with no acks).
+    #[test]
+    fn ack_hidden_by_archive_turn_still_resets() {
+        let (hub, t0) = armed();
+        let (mut trig, mut st, mut at) = (MailTrigger::default(), idle(), Vec::new());
+        for s in 0..200 {
+            if trig.poll(t0 + Duration::from_secs(s), &st, &hub, yes) {
+                at.push(s);
+                st.turns_ended += 2;
+                st.acks_total += u64::from(at.len() == 4);
+            }
+        }
+        assert_eq!(at[..5], [0, 6, 17, 38, 44]);
+    }
+
+    /// A disabled session or a running turn gets no offer (the probe is not even asked).
+    #[test]
+    fn disabled_stops_offers() {
+        let (hub, t0) = armed();
+        let mut trig = MailTrigger::default();
+        let disabled = MailStatus {
+            disabled: true,
+            ..idle()
+        };
+        for (k, st) in [disabled, MailStatus::default()].iter().enumerate() {
+            for s in 0..600 {
+                let now = t0 + Duration::from_secs(600 * k as u64 + s);
+                let never =
+                    |_: &HashSet<i64>| -> Result<bool, std::convert::Infallible> { unreachable!() };
+                assert!(!trig.poll(now, st, &hub, never));
+            }
+        }
+        assert!(trig.poll(t0 + Duration::from_secs(1_200), &idle(), &hub, yes));
+    }
+
+    /// Offer times (whole seconds) over `secs` while `status_at(s)` holds; every offer's turn
+    /// ends at once acking nothing; `probe(s)` answers the probe.
+    fn offers(
+        secs: u64,
+        status_at: impl Fn(u64) -> MailStatus,
+        probe: impl Fn(u64) -> Result<bool, String>,
+    ) -> (MailTrigger, Vec<u64>) {
+        let (hub, t0) = armed();
+        let (mut trig, mut at, mut ended) = (MailTrigger::default(), Vec::new(), 0);
+        for s in 0..secs {
+            let now = t0 + Duration::from_secs(s);
+            let st = |ended| MailStatus {
+                turns_ended: ended,
+                ..status_at(s)
+            };
+            if trig.poll(now, &st(ended), &hub, |_| probe(s)) {
+                at.push(s);
+                ended += 1;
+                assert!(!trig.poll(now, &st(ended), &hub, |_| probe(s)));
+            }
+        }
+        (trig, at)
+    }
+
+    /// A1 (I5-wake): a fault pins the interval at 300 s but still offers eligible mail, so the
+    /// wake turn can clear it; its clearing resets the backoff to 5 s. Mutation r1 reds this.
+    #[test]
+    fn fault_offers_every_300_and_recovery_resets() {
+        let faulted = |s| MailStatus {
+            fault: crate::conversation::MailFaults {
+                pull: s < 700,
+                clock: s < 400,
+            },
+            ..idle()
+        };
+        let (_, at) = offers(721, faulted, |_| Ok(true));
+        assert_eq!(at, [0, 300, 600, 705, 710, 720]);
+    }
+
+    /// A1: a probe error is a poller fault: logged once per transition (the error text is
+    /// formatted once), probed every 300 s, and when it reads again it offers and the backoff
+    /// resets. Mutation r2 (an error as "not eligible", no fault) reds this.
+    #[test]
+    fn probe_error_sets_fault_and_logs_once() {
+        let logged = std::cell::Cell::new(0);
+        struct Boom<'a>(&'a std::cell::Cell<u32>);
+        impl std::fmt::Display for Boom<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.set(self.0.get() + 1);
+                f.write_str("boom")
+            }
+        }
+        let (hub, t0) = armed();
+        let (mut trig, mut probes) = (MailTrigger::default(), 0);
+        for s in 0..900 {
+            let now = t0 + Duration::from_secs(s);
+            assert!(!trig.poll(now, &idle(), &hub, |_| {
+                probes += 1;
+                Err::<bool, _>(Boom(&logged))
+            }));
+        }
+        assert_eq!((probes, logged.get(), trig.probe_failing), (3, 1, true));
+        let (_, at) = offers(
+            1_000,
+            |_| idle(),
+            |s| if s < 900 { Err("x".into()) } else { Ok(true) },
+        );
+        assert_eq!(at[..3], [900, 905, 910]);
+    }
+
+    /// `Mail` coalesces like `BackgroundDone` and has its own render and tag.
+    #[test]
+    fn mail_source_coalesces_renders_and_tags() {
+        let (hub, t0) = armed();
+        hub.offer(WakeSource::Mail);
+        hub.offer(WakeSource::Mail);
+        hub.offer(WakeSource::BackgroundDone);
+        let event = hub.take(t0, &Stop::None).expect("wake");
+        assert_eq!(event.sources.len(), 2);
+        assert_eq!(source_tag(&event), "background_done+mail");
+        assert_eq!(
+            render(&event),
+            "[chela wake] 2 event(s): mail pending; background agent finished"
+        );
     }
 }

@@ -608,6 +608,18 @@ impl SessionStore {
         mailbox::bump_attempt(&mut self.db, id, &self.session_id, &self.owner_token)
     }
 
+    /// chela#43 P2-c2a: a second connection for the mail wake poller (as the ledger), bound
+    /// to this session id and owner token; the token never leaves it.
+    pub fn mail_probe(&self) -> Result<MailProbe> {
+        let db = Connection::open(&self.db_path)?;
+        db.pragma_update(None, "busy_timeout", 5000)?;
+        Ok(MailProbe {
+            db,
+            session_id: self.session_id.clone(),
+            owner_token: self.owner_token.clone(),
+        })
+    }
+
     /// chela#999 PR-3: a second connection for the `--proactive` budget (own handle, as the
     /// heartbeat thread has), bound to this session id and owner token.
     pub fn proactive_ledger(&self) -> Result<ProactiveLedger> {
@@ -1532,6 +1544,29 @@ pub struct StoredProactive {
     pub max_forks: u32,
     pub max_usd: Option<f64>,
     pub max_tokens: Option<u64>,
+}
+
+/// chela#43 P2-c2a: the poller's read-only view of this session's mail.
+pub struct MailProbe {
+    db: Connection,
+    session_id: String,
+    owner_token: String,
+}
+
+impl MailProbe {
+    /// Whether a pull now would return a row outside `exclude`: the very query of
+    /// [`mailbox::pull_pending`] (route authority, owner token, cwd rule), so it never
+    /// disagrees with the drain.
+    ///
+    /// # Errors
+    /// The database could not be read.
+    pub fn eligible(
+        &self,
+        exclude: &HashSet<i64>,
+    ) -> std::result::Result<bool, mailbox::MailError> {
+        let rows = mailbox::pull_pending(&self.db, &self.session_id, &self.owner_token, exclude)?;
+        Ok(!rows.is_empty())
+    }
 }
 
 /// chela#999 PR-3: write-through store of one session's budget (PROACTIVE-DURABLE). Every

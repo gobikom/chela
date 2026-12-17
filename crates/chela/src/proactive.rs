@@ -13,10 +13,13 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use chela_context::store::GoalRow;
+use chela_context::store::{GoalRow, MailProbe};
 use chela_context::SessionStore;
+use chela_kernel::conversation::MailStatus;
 use chela_kernel::interrupt::CancellationToken;
-use chela_kernel::wake::{self, GoalState, Stop, WakeEvent, WakeHub, WakeSource, MIN_WAKE_GAP};
+use chela_kernel::wake::{
+    self, GoalState, MailTrigger, Stop, WakeEvent, WakeHub, WakeSource, MIN_WAKE_GAP,
+};
 use chela_kernel::ConversationRuntime;
 use chela_tools::budget::{Kind, ProactiveBudget, UnsavedNote};
 use chela_tools::subagent::Background;
@@ -40,6 +43,54 @@ pub(crate) struct Proactive {
     pub(crate) goal_held: Arc<AtomicBool>,
     /// chela#1041: the hard STOP latch, shared with the REPL's `/proactive resume`.
     pub(crate) halt: Arc<HaltLatch>,
+    /// chela#43 P2-c2a: the mail wake poller; `None` without a session store.
+    pub(crate) mail: Option<Arc<Mutex<MailPoll>>>,
+}
+
+/// chela#43 P2-c2a: what the wake thread needs to offer [`WakeSource::Mail`]: the kernel's
+/// published [`MailStatus`], this session's probe and the level trigger.
+pub(crate) struct MailPoll {
+    status: Arc<Mutex<MailStatus>>,
+    probe: MailProbe,
+    trigger: MailTrigger,
+}
+
+impl MailPoll {
+    pub(crate) fn new(status: Arc<Mutex<MailStatus>>, probe: MailProbe) -> Self {
+        let trigger = MailTrigger::default();
+        Self {
+            status,
+            probe,
+            trigger,
+        }
+    }
+
+    /// The poller for `runtime`'s session store; `None` without one (said once if it fails).
+    pub(crate) fn of<C, T>(runtime: &ConversationRuntime<C, T>) -> Option<Self>
+    where
+        C: chela_kernel::ApiClient,
+        T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+    {
+        match runtime.session_store()?.mail_probe() {
+            Ok(probe) => Some(Self::new(runtime.mail_status(), probe)),
+            Err(e) => {
+                elog!("chela: [proactive] mail wake off: {e}");
+                None
+            }
+        }
+    }
+
+    /// One trigger poll; a probe error is the trigger's fault (logged per transition).
+    fn poll(&mut self, now: Instant, hub: &WakeHub) {
+        let status = self
+            .status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let probe = &self.probe;
+        self.trigger
+            .poll(now, &status, hub, |ex| probe.eligible(ex));
+    }
 }
 
 /// The hub idle Ctrl-C clears (the signal thread starts before the hub).
@@ -294,6 +345,7 @@ pub(crate) fn setup(
         budget,
         goal_held: Arc::new(AtomicBool::new(false)),
         halt,
+        mail: None,
     })
 }
 
@@ -507,6 +559,10 @@ fn wake_tick(
     {
         proactive.hub.offer(WakeSource::BackgroundDone);
     }
+    if let Some(mail) = &proactive.mail {
+        let mut mail = mail.lock().unwrap_or_else(PoisonError::into_inner);
+        mail.poll(now, &proactive.hub);
+    }
     // chela#999 PR-4 (G19): a held goal gets no nudge; a STOP level change still does.
     if !changed && proactive.goal_held.load(Ordering::SeqCst) {
         return Ok(());
@@ -526,8 +582,9 @@ pub(crate) fn spawn_wake_thread(
     turn_running: Arc<AtomicBool>,
     sender: Sender<PlainInput>,
     token: CancellationToken,
+    mail: Option<MailPoll>,
 ) -> Result<(), String> {
-    let proactive = Proactive {
+    let mut proactive = Proactive {
         hub: Arc::clone(&proactive.hub),
         background: proactive.background.clone(),
         home: proactive.home.clone(),
@@ -536,6 +593,7 @@ pub(crate) fn spawn_wake_thread(
         budget: proactive.budget.clone(),
         goal_held: Arc::clone(&proactive.goal_held),
         halt: Arc::clone(&proactive.halt),
+        mail: mail.map(|m| Arc::new(Mutex::new(m))),
     };
     std::thread::Builder::new()
         .name("chela-wake".to_string())
@@ -545,17 +603,20 @@ pub(crate) fn spawn_wake_thread(
                 cancelled: false,
             };
             loop {
-                if wake_tick(
-                    &proactive,
-                    &turn_running,
-                    &sender,
-                    &token,
-                    &mut seen,
-                    Instant::now(),
-                )
-                .is_err()
-                {
-                    return;
+                // A1: a panic is logged and the loop goes on without mail (the newest
+                // code here); STOP enforcement runs first on every tick, so it continues.
+                let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let now = Instant::now();
+                    wake_tick(&proactive, &turn_running, &sender, &token, &mut seen, now)
+                }));
+                match tick {
+                    Ok(Ok(())) => {}
+                    Ok(Err(())) => return,
+                    Err(_) => {
+                        if proactive.mail.take().is_some() {
+                            elog!("chela: [proactive] wake thread panicked; mail wake off");
+                        }
+                    }
                 }
                 std::thread::sleep(POLL);
             }
@@ -967,6 +1028,7 @@ pub(crate) fn announce(event: &WakeEvent) -> String {
         .map(|source| match source {
             WakeSource::Timer { label } => format!("timer: {label}"),
             WakeSource::BackgroundDone => "background agent finished".to_string(),
+            WakeSource::Mail => "mail pending".to_string(),
         })
         .collect();
     format!("[wake] {}", parts.join("; "))
@@ -1071,6 +1133,7 @@ mod tests {
             budget: None,
             goal_held: Arc::new(AtomicBool::new(false)),
             halt: Arc::new(HaltLatch::new(false)),
+            mail: None,
         }
     }
 
@@ -1610,6 +1673,44 @@ mod tests {
             wake_tick(&p, &running, &tx, &token, &mut seen, now).is_err(),
             "REPL gone"
         );
+    }
+
+    /// chela#43 P2-c2a: the wake thread offers `Mail` only while idle with eligible mail
+    /// (the probe reads this session's pending row), and nudges the REPL once.
+    #[test]
+    fn wake_tick_offers_mail_when_idle_and_eligible() {
+        let home = tempfile::tempdir().expect("tmp");
+        let path = home.path().join("s.db");
+        let store = SessionStore::open_or_create(&path, "m", "/w").expect("store");
+        let sql = "INSERT INTO mail_messages (addressed_session_id, sender, cwd, body, \
+                   created_ms) VALUES (?1, 'kid', '/w', 'hi', 1)";
+        let mut db = chela_context::mailbox::MailStore::open_writer(&path).expect("db");
+        db.conn().execute(sql, [store.session_id()]).expect("put");
+        let status = MailStatus {
+            idle: true,
+            ..MailStatus::default()
+        };
+        let status = Arc::new(Mutex::new(status));
+        let poll = MailPoll::new(Arc::clone(&status), store.mail_probe().expect("probe"));
+        let mut p = proactive(home.path(), None);
+        p.mail = Some(Arc::new(Mutex::new(poll)));
+        let (tx, rx) = mpsc::channel();
+        let (running, token, now) = (
+            AtomicBool::new(true),
+            CancellationToken::new(),
+            Instant::now(),
+        );
+        let mut seen = idle_seen();
+        wake_tick(&p, &running, &tx, &token, &mut seen, now).expect("tick");
+        status.lock().expect("status").idle = false;
+        running.store(false, Ordering::SeqCst);
+        wake_tick(&p, &running, &tx, &token, &mut seen, now).expect("tick");
+        assert!(rx.try_recv().is_err(), "no mail wake while a turn runs");
+        status.lock().expect("status").idle = true;
+        wake_tick(&p, &running, &tx, &token, &mut seen, now).expect("tick");
+        assert!(matches!(rx.try_recv(), Ok(PlainInput::Wake)));
+        let event = p.hub.take(now, &Stop::None).expect("wake");
+        assert_eq!(event.sources, [WakeSource::Mail]);
     }
 
     /// T8 (B8) thread part: with a STOP file one nudge per STOP period.

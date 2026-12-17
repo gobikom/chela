@@ -30,7 +30,7 @@ use crate::prompt::{render_goal, render_task_state};
 use crate::wake::{clean_why, parse_goal_state, GoalState};
 
 mod inbound;
-pub use inbound::MailStatus;
+pub use inbound::{MailFaults, MailStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiRequest {
@@ -5156,6 +5156,12 @@ where
         self.tool_executor.clear_ping_context();
         self.api_client.clear_ping_context();
 
+        // #97: an archive between turns is its own mail turn, so its re-offers end with it and
+        // its outcome (acks, exclusion, a lost owner) is published to the poller.
+        let own_turn = self.mail.idle();
+        if own_turn {
+            self.mail.turn_start();
+        }
         if let Some(store) = &mut self.session_store {
             let source = self.api_client.active_model().map_or("builtin", |m| {
                 pricing_for(m, self.model_table.as_deref())
@@ -5175,6 +5181,9 @@ where
                 );
                 store.mark_degraded();
             }
+        }
+        if own_turn {
+            self.mail.turn_end();
         }
     }
 

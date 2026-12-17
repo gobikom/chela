@@ -8031,11 +8031,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     };
     match &proactive {
         Some(p) => {
+            // chela#43 P2-c2a: the wake thread also offers mail (its own probe).
             if let Err(error) = proactive::spawn_wake_thread(
                 p,
                 turn_running.clone(),
                 wake_sender,
                 interrupt_token.clone(),
+                proactive::MailPoll::of(&runtime),
             ) {
                 return fail_startup("wake_thread_spawn_failed", error);
             }
