@@ -888,6 +888,32 @@ mod tests {
         }
     }
 
+    /// B8 (D1 upgrade): a row shown under the pre-fence format and not acked is not covered
+    /// by the new render, so it is re-offered and delivered exactly once, fenced.
+    #[test]
+    fn upgrade_old_format_pending_reinjected_once() {
+        let mut h = h();
+        h.sql(FAIL_SAVES);
+        let m = h.put("hello");
+        h.turn(vec![Step::Text]).unwrap();
+        h.sql(SAVES_OK);
+        h.rt.mail.turn_start();
+        let old = format!("[chela mail #{m} from kid]\nhello");
+        let msgs = &mut h.rt.session.messages;
+        let msg = msgs.iter_mut().find(|x| !x.mail_ids.is_empty()).unwrap();
+        msg.blocks = vec![chela_context::ContentBlock::Text { text: old }];
+        h.rt.persist_session();
+        assert_eq!(h.row(m).state, MailState::Pending);
+        h.rt.mail.turn_end();
+        h.turn(vec![Step::Text]).unwrap();
+        h.delivered(m);
+        h.turn(vec![Step::Text]).unwrap();
+        let block = mailbox::render_mail_block(&h.row(m));
+        let msgs = h.rt.session.messages.iter();
+        let fenced = msgs.filter(|x| x.plain_text().contains(&block)).count();
+        assert_eq!((h.shown(m), fenced), (2, 1));
+    }
+
     /// B48 + B49: compaction drops M's message every turn. Within the turn M is excluded; at
     /// turn end it is eligible (published); each turn charges one attempt, so M is poisoned
     /// after 5 and never pulled again. Mutations (q) and (r) red this.

@@ -812,7 +812,8 @@ chela-kernel = 15582
 # 20521 -> 20534 (chela#1433 review round 1, loc_bump): exact +13; fixed root refusal texts, root re-checks after the open and before return, walk seam, pin result.
 # 20429 -> 20473 (chela#1438 chela#1440): exact +44, monitor note routing and the panic kill guard.
 # 20473 -> 20531 (chela#1444 round 1): exact +58, panic guard never acts on a reaped child.
-chela-tools = 20636
+# 20636 -> 20821 (chela#43 P2-c2b v2, loc_bump): cap +185, measured +196 over 20625, msg_send.rs (the msg_send spec with no recipient field, MailboxSender with the parent-call-scoped dedupe key, model-facing texts split transient from permanent with a key-aware retry hint, the unreachable path logged until written) and the executor route (with_mailbox, send_mail behind the enabled gate, the execute_call and execute arms). Measured 20625 at origin/main 82936afc and 20821 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 20821
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1141,8 +1142,9 @@ chela-providers = 12599
 # 10159 -> 10244 (chela#43 P6-a fix round 1, loc_bump): exact +85, half-present ledger error, UnreadableStatus, private digest fields with getters, cut-reason and renamed-queue markers. Measured 10159 at b8caf876, 10244 at this head via scripts/loc-gate.sh.
 # 10244 -> 10294 (chela#43 P6-b, loc_bump): exact +50, SessionStore::ledger_probe and LedgerProbe::digest (read-only, 250 ms busy timeout) in store.rs; the #113 fixes in ledger.rs (a char-cap cut sets truncated, UnreadableField names the task and column of a poisoned row). Measured 10244 at origin/main e64d496b, 10294 at this head via scripts/loc-gate.sh.
 # 10294 -> 10352 (chela#43 P6-b fix round 1 for #119, loc_bump): exact +58, the error kind tokens (LedgerError::kind, StoreError::kind), UnreadableField keeping its cause (text_col) and a read-only no-create ledger_probe. Measured 10294 at 53b8c2eb, 10352 at this head via scripts/loc-gate.sh.
-# 10352 -> 10434 (chela#112 v2, loc_bump): exact +82, typed CwdError keeping the cause, canonical_cwd/canon_str at intake, lease_next, reclaim_expired, digest and list, and the invalid_cwd kind token. No migration. Measured 10352 at origin/main 82936afc, 10434 at this head via scripts/loc-gate.sh.
-chela-context = 10434
+# 10352 -> 10434 (chela#112 v2, loc_bump): exact +82, typed CwdError, canonical_cwd at intake and readers.
+# 10434 -> 10600 (chela#43 P2-c2b v2 resynced onto main 2143dad2 after #126, loc_bump): +166, the D1 mail fence, skeleton matching, sender hardening and harness-marker neutralisation. Measured on the merged tree via scripts/loc-gate.sh.
+chela-context = 10600
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1965,7 +1967,8 @@ chela-tui = 4500
 # 20120 -> 20136 (chela#43 P3-b1b-1 fix round 1 A1, loc_bump): exact +16 net, subagent_ceiling (the call site's Capabilities from the parsed options, config and confinement), the startup admit probe, and subagent_roots_canonical (a subagent refuses a non-canonical trusted root); the legacy argv builders moved to cfg(test). Measured 20120 at origin/main 563e437d and 20136 at this head via scripts/loc-gate.sh. No cap lowered.
 # 20136 -> 20139 (chela#43 P3-b1b-2, loc_bump): exact +3, subagent_ceiling's final-session parameter, its call-site argument, and the comment on the with_subagents block moved after the last session-store re-open.
 # 20139 -> 20149 (chela#43 P6-b incl. fix round 1, resynced onto main d021c0a4 after #117): exact +10, main.rs hands config.ledger_digest() (off when hermetic) to the runtime (+7) and the hermetic-forces-off note (+3). Measured on the merged tree via scripts/loc-gate.sh.
-chela = 20149
+# 20149 -> 20211 (chela#43 P2-c2b v2, Refs #118 item 3, loc_bump): exact +62, child_mailbox and its registration, spec push and executor wiring, the parent startup warning msg_send_tier_warning (B14), the agents note when the parent has no session store, and the sessions search cwd error arm. Measured 20149 at origin/main 82936afc and 20211 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 20211
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2343,8 +2346,8 @@ chela = 20149
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 99808
-# feat/112-ledger-canonical-cwd-v2: total 99727 -> 99808, the chela-context raise above (+82) less chela -1 under its own cap. Measured 99727 at origin/main 82936afc, 99808 at this head via scripts/loc-gate.sh. No cap lowered.
+max = 100232
+# feat/1388-p2c2b-child-msg-send-v2 merged with origin/main 2143dad2 (after #126): total 99808 -> 100232, the P2-c2b raises (context +166, tools +196, chela +62). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p6b-digest-shadow-v2 merged with origin/main d021c0a4 (after #117): total 99431 -> 99727, the P6-b raises (+296: context, hooks, kernel, transport, chela). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p6a-ledger-digest rebuilt on origin/main de1b1f1f (after #107): total 99161 -> 99428, the chela-context raise above (+267). Measured via scripts/loc-gate.sh on this tree. No cap lowered.
 # feat/1388-p3b1b1-ceiling-argv incl. fix round 1: total 99128 -> 99161, the measured total at this head (chela-kernel +28, chela +16, chela-tools -11). Measured 99128 at origin/main 563e437d, 99161 at this head via scripts/loc-gate.sh. No cap lowered.

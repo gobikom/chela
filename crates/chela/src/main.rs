@@ -38,6 +38,7 @@ use chela_policy::{
 };
 use chela_providers::model_registry::{self, Lookup, Registry};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
+use chela_tools::msg_send::MSG_SEND_TOOL;
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
@@ -4781,6 +4782,39 @@ fn push_wake_tool(extra_tools: &mut Vec<chela_rpc::McpToolDef>, allowed: &BTreeS
     }
 }
 
+/// chela#43 P2-c2b (B10): the child's `msg_send` route, only with the subagent marker, a
+/// non-empty parent session id, `msg_send` in `--tools` and the parent's call id (the dedupe
+/// namespace, B9). Mail goes to the session DB this process uses, as `sender`, from `cwd`.
+fn child_mailbox(
+    subagent: bool,
+    tools: Option<&[String]>,
+    parent_session: Option<String>,
+    parent_call: Option<String>,
+    (db_path, cwd, sender): (&Path, &str, &str),
+) -> Option<chela_tools::msg_send::MailboxSender> {
+    let granted = tools.is_some_and(|t| t.iter().any(|t| t == MSG_SEND_TOOL));
+    let parent_session_id = parent_session.filter(|s| !s.is_empty() && subagent && granted)?;
+    Some(chela_tools::msg_send::MailboxSender {
+        parent_session_id,
+        sender: sender.to_owned(),
+        cwd: cwd.to_owned(),
+        parent_call_id: parent_call?,
+        db_path: db_path.to_path_buf(),
+    })
+}
+
+/// #122 R2 (B14): the parent's startup warning when it offers `agent` and the shared config
+/// does not auto-allow `msg_send`: its children cannot ask for approval, so their mail is
+/// refused. The parent says so, since a child's stderr is not shown.
+fn msg_send_tier_warning(
+    agent_offered: bool,
+    tier: Option<chela_policy::ToolTier>,
+    default: chela_policy::ToolTier,
+) -> Option<&'static str> {
+    let refused = tier.unwrap_or(default) != chela_policy::ToolTier::AutoAllow;
+    (agent_offered && refused).then_some("[agents] WARNING: tool_tiers does not auto-allow `msg_send`; a subagent cannot ask for approval, so its mail to this session will be refused")
+}
+
 /// chela#750: the parent's `agent` tool_use id, when this process is a subagent.
 fn parent_call_id() -> Option<String> {
     std::env::var("CHELA_PARENT_CALL_ID")
@@ -5558,6 +5592,15 @@ fn build_runtime_with_emitter(
         allowed.insert(chela_tools::agent_defs::AGENT_TOOL.to_string());
     }
     allowed.extend(proactive_tool_names(options.proactive));
+    // chela#43 P2-c2b (I5-child-mail): a child launched with its parent's session mails it.
+    let mailbox = child_mailbox(
+        subagent,
+        options.tools.as_deref(),
+        std::env::var(chela_kernel::capability::PARENT_SESSION_ENV).ok(),
+        parent_call_id(),
+        (&store_path, &cwd.to_string_lossy(), &agent_id),
+    );
+    allowed.extend(mailbox.as_ref().map(|_| MSG_SEND_TOOL.to_string()));
     allowed.retain(|name| !hermetic || name == "bash"); // chela#625: --self-test offers the probe tool only
 
     for tool_name in config.tool_tiers().keys() {
@@ -5567,6 +5610,11 @@ fn build_runtime_with_emitter(
                  with that name exists — the tier will never match. Check for typos."
             );
         }
+    }
+
+    let mail_tier = config.tool_tiers().get(MSG_SEND_TOOL).copied();
+    if let Some(w) = msg_send_tier_warning(agent_tool_offered, mail_tier, config.default_tier()) {
+        eprintln!("{w}");
     }
 
     // MCP server startup
@@ -5764,6 +5812,7 @@ fn build_runtime_with_emitter(
             .with_confinement(confinement.clone())
             .with_content_store(content_store.clone())
             .with_redactor(secret_redactor.clone())
+            .with_mailbox(mailbox.clone())
     };
     // The bridge's policy chain: the direct path's base chain (GitSafety → Budget →
     // [profile Tier] → [config Tier] → selected), under overrides and PhasePolicyLayer.
@@ -5891,6 +5940,14 @@ fn build_runtime_with_emitter(
     // Add skill tool spec to extra_tools so the provider sends it to the model.
     let mut extra_tools = extra_tools;
     push_wake_tool(&mut extra_tools, &allowed);
+    if mailbox.is_some() && allowed.contains(MSG_SEND_TOOL) {
+        let spec = chela_tools::msg_send::msg_send_spec();
+        extra_tools.push(chela_rpc::McpToolDef {
+            name: spec.name,
+            description: spec.description,
+            input_schema: spec.input_schema,
+        });
+    }
     if let Some(spec) = agent_spec {
         extra_tools.push(chela_rpc::McpToolDef {
             name: spec.name,
@@ -6254,6 +6311,9 @@ fn build_runtime_with_emitter(
     // chela#43 P3-b1b-2 (I2-live): after the last store re-open, so a child mails the FINAL session.
     let executor = match &background {
         Some(background) => {
+            if session_store.is_none() {
+                eprintln!("[agents] note: this session has no session store (--no-persist or it could not open), so sub-agents get no mailbox to send to");
+            }
             // chela#1202: computed once; the spawn gate and the child's argv carry the same set.
             let approval_tools = spawn_approval_tools(
                 &allowed,
@@ -22515,6 +22575,47 @@ mod p3b1b_ceiling_tests {
         let ceiling = plain(&allowed);
         allowed.retain(|t| t != "agent" && t != "msg_send");
         assert_eq!(ceiling.tools(), &allowed);
+    }
+
+    /// #122 R2 (B14): the parent warns at startup when it offers `agent` and `msg_send` is not
+    /// auto-allowed (named or by the default tier); never without the agent tool.
+    #[test]
+    fn parent_warns_when_children_mail_needs_approval() {
+        use chela_policy::ToolTier::{AutoAllow, Forbidden, RequireApproval};
+        assert!(msg_send_tier_warning(true, Some(RequireApproval), AutoAllow).is_some());
+        assert!(msg_send_tier_warning(true, Some(Forbidden), AutoAllow).is_some());
+        assert!(msg_send_tier_warning(true, None, RequireApproval).is_some());
+        assert!(msg_send_tier_warning(true, Some(AutoAllow), RequireApproval).is_none());
+        assert!(msg_send_tier_warning(true, None, AutoAllow).is_none());
+        assert!(msg_send_tier_warning(false, Some(RequireApproval), AutoAllow).is_none());
+    }
+
+    /// I5-child-mail (B10): `msg_send` is registered only with the subagent marker, a
+    /// non-empty parent session id, `msg_send` in `--tools` and the parent's call id; the route
+    /// is the launch's, never the model's. Mutation f5 (no marker check) reds this.
+    #[test]
+    fn msg_send_only_registered_with_marker_and_env_and_grant() {
+        let tools = ["read_file".to_owned(), "msg_send".to_owned()];
+        let at = (Path::new("/db/s.db"), "/w", "parent-rev");
+        let sid = || Some("S1".to_owned());
+        let call = || Some("toolu_7".to_owned());
+        let m = child_mailbox(true, Some(&tools), sid(), call(), at).expect("registered");
+        let got = (
+            m.parent_session_id.as_str(),
+            m.parent_call_id.as_str(),
+            m.sender.as_str(),
+        );
+        assert_eq!(got, ("S1", "toolu_7", "parent-rev"));
+        assert_eq!((m.cwd.as_str(), m.db_path.as_path()), ("/w", at.0));
+        let refused = [
+            child_mailbox(false, Some(&tools), sid(), call(), at),
+            child_mailbox(true, Some(&tools[..1]), sid(), call(), at),
+            child_mailbox(true, None, sid(), call(), at),
+            child_mailbox(true, Some(&tools), None, call(), at),
+            child_mailbox(true, Some(&tools), Some(String::new()), call(), at),
+            child_mailbox(true, Some(&tools), sid(), None, at),
+        ];
+        assert!(refused.iter().all(Option::is_none));
     }
 
     /// P3-b1b-2 (I2-live, mutation f): the ceiling is built from the parent's FINAL session
