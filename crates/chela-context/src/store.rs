@@ -2352,14 +2352,22 @@ pub(crate) fn install_ledger(db: &Connection, triggers: &[(&str, &str)]) -> Resu
     Ok(())
 }
 
-/// Invariant I1-cwd-migration (chela#112): once per database (`PRAGMA user_version` 0 -> 1, set in
-/// the same `BEGIN IMMEDIATE` transaction as the rewrites), every `ledger_tasks.cwd` that resolves
-/// is rewritten to its canonical spelling by a plain `UPDATE`, so the append-only triggers stay
-/// installed and in force. A row that cannot be rewritten (its cwd does not resolve; it is terminal
-/// and so final; the canonical identity is already taken) keeps its cwd and gets one
-/// `migrated_unresolved` event (payload names the reason, never the path), so it is flagged,
-/// never deleted, and a canonical reader never matches it. Run twice, the second pass changes
-/// nothing.
+/// Invariant I1-cwd-migration (chela#112). Every `ledger_tasks.cwd` is classified three ways:
+/// **resolved** (`canonical_cwd` succeeds), **definitely unresolvable** (NotFound, or a stored
+/// cwd that is not absolute: a stored path is never resolved against the opener's directory), or
+/// **transient/unknown** (any other io error: EACCES, ELOOP, a mount not up yet).
+/// - A resolved non-terminal row is rewritten by a plain `UPDATE`, so the append-only triggers
+///   stay in force. A canonical identity already taken (checked in SQL, terminal holders
+///   included) keeps the row's cwd and flags it `conflict`; any other `UPDATE` error aborts and
+///   rolls back the whole migration.
+/// - A terminal row is final and never rewritten; one that is not canonical is flagged `terminal`.
+/// - A definitely unresolvable row keeps its cwd and is flagged `unresolved`.
+///
+/// A flag is one `migrated_unresolved` event (payload names the reason, never the path; at most
+/// one per task), so after the migration every non-terminal row is canonical or flagged, and no
+/// row is deleted. A transient row is never finalised: `PRAGMA user_version` goes 0 -> 1 (in the
+/// same `BEGIN IMMEDIATE` transaction) only when no row was transient; otherwise the pass commits
+/// what it did, says so on stderr, and the next open retries. Re-running changes nothing more.
 pub(crate) fn migrate_ledger_cwd(db: &Connection) -> Result<()> {
     let err = |what: &str, e: rusqlite::Error| ledger_err(&format!("cwd migration {what}"), &e);
     let version = |db: &Connection| db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
@@ -2369,27 +2377,38 @@ pub(crate) fn migrate_ledger_cwd(db: &Connection) -> Result<()> {
     db.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| err("begin", e))?;
     let r = migrate_ledger_cwd_locked(db, &err);
-    if r.is_ok() {
-        return db.execute_batch("COMMIT").map_err(|e| err("commit", e));
+    if let Ok((flagged, transient)) = r {
+        db.execute_batch("COMMIT").map_err(|e| err("commit", e))?;
+        if flagged + transient > 0 {
+            let _ = writeln!(
+                stderr(),
+                "chela: ledger cwd migration: {flagged} task(s) kept a non-canonical cwd (see \
+                 `migrated_unresolved` events), {transient} could not be resolved now and will \
+                 be retried on the next open"
+            );
+        }
+        return Ok(());
     }
     if let Err(re) = db.execute_batch("ROLLBACK") {
         if !db.is_autocommit() {
             return Err(err("rollback", re));
         }
     }
-    r
+    r.map(|_| ())
 }
 
+/// `(flagged, transient)` counts of this pass.
 fn migrate_ledger_cwd_locked(
     db: &Connection,
     err: &dyn Fn(&str, rusqlite::Error) -> StoreError,
-) -> Result<()> {
+) -> Result<(usize, usize)> {
+    use crate::ledger::{canonical_cwd, CwdError};
     // Another opener may have finished while this one waited for the lock.
     let v: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| err("version", e))?;
     if v != 0 {
-        return Ok(());
+        return Ok((0, 0));
     }
     let rows: Vec<(i64, String, String, i64)> = db
         .prepare("SELECT id, cwd, status, attempt FROM ledger_tasks ORDER BY id")
@@ -2399,29 +2418,49 @@ fn migrate_ledger_cwd_locked(
         })
         .map_err(|e| err("read", e))?;
     let now = LedgerClock::now_ms(&SystemClock).map_err(|e| StoreError::Clock(e.to_string()))?;
+    let (mut flagged, mut transient) = (0, 0);
     for (id, cwd, status, attempt) in rows {
-        let real = crate::ledger::canonical_cwd(std::path::Path::new(&cwd))
-            .ok()
-            .and_then(|p| p.into_os_string().into_string().ok());
-        if real.as_deref() == Some(cwd.as_str()) {
-            continue;
-        }
+        let path = std::path::Path::new(&cwd);
+        let res = if path.is_absolute() {
+            canonical_cwd(path).and_then(|p| {
+                (p.into_os_string().into_string())
+                    .map_err(|_| CwdError::Other(std::io::ErrorKind::InvalidData))
+            })
+        } else {
+            Err(CwdError::NotAbsolute)
+        };
+        let real = match res {
+            Ok(c) if c == cwd => continue,
+            Ok(c) => Some(c),
+            Err(CwdError::NotFound | CwdError::NotAbsolute) => None,
+            Err(_) => {
+                transient += 1;
+                continue;
+            }
+        };
         let terminal = matches!(status.as_str(), "done" | "failed" | "cancelled");
         let why = match &real {
             None => "unresolved",
             Some(_) if terminal => "terminal",
-            Some(c) => match db
-                .execute("UPDATE ledger_tasks SET cwd=?2 WHERE id=?1", params![id, c])
-            {
-                Ok(_) => continue,
-                Err(e)
-                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) =>
-                {
-                    "conflict"
+            Some(c) => {
+                let taken = db
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM ledger_tasks t, ledger_tasks o WHERE \
+                         t.id=?1 AND o.id<>t.id AND o.cwd=?2 AND o.queue=t.queue AND \
+                         t.dedupe_key IS NOT NULL AND o.dedupe_key=t.dedupe_key)",
+                        params![id, c],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(|e| err("identity", e))?;
+                if !taken {
+                    db.execute("UPDATE ledger_tasks SET cwd=?2 WHERE id=?1", params![id, c])
+                        .map_err(|e| err("update", e))?;
+                    continue;
                 }
-                Err(e) => return Err(err("update", e)),
-            },
+                "conflict"
+            }
         };
+        flagged += 1;
         db.execute(
             "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, at_ms, \
              kind, idempotency_key, payload_json) SELECT ?1, ?2, ?2, ?3, 'cwd-migration', ?4, \
@@ -2431,9 +2470,11 @@ fn migrate_ledger_cwd_locked(
         )
         .map_err(|e| err("flag", e))?;
     }
-    db.pragma_update(None, "user_version", 1)
-        .map_err(|e| err("mark", e))?;
-    Ok(())
+    if transient == 0 {
+        db.pragma_update(None, "user_version", 1)
+            .map_err(|e| err("mark", e))?;
+    }
+    Ok((flagged, transient))
 }
 
 fn ledger_err(what: &str, e: &rusqlite::Error) -> StoreError {

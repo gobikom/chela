@@ -30,11 +30,13 @@
 //! canonical directory. Dedupe never spans it: the same queue name in two cwds is two queues.
 //!
 //! **Invariant I1-cwd (chela#112).** Intake stores `cwd` only as [`canonical_cwd`] resolves it
-//! (`fs::canonicalize`, UTF-8); a cwd that does not resolve is `InvalidCwd` and writes nothing.
+//! (`fs::canonicalize`, UTF-8); a cwd that does not resolve is `InvalidCwd(cause)` and writes
+//! nothing.
 //! `lease_next`, `reclaim_expired` and `digest` resolve the cwd they are given the same way
 //! before matching, so an alias (`/a/../b`, a symlink) reads the rows of its real directory and
-//! a planted spelling matches nothing. Rows older than this rule are handled once, at schema
-//! open, by `store::migrate_ledger_cwd`.
+//! a planted spelling matches nothing. Rows older than this rule are handled at schema open by
+//! `store::migrate_ledger_cwd`: every non-terminal row ends canonical or carrying a
+//! `migrated_unresolved` event; a terminal row (final by I1) is never rewritten.
 //!
 //! Intake duplicate rule: identity = `(cwd, queue, dedupe_key)`; match = byte-equal `spec_json`
 //! AND equal `batch_id` AND equal `max_attempts`. Existing identity + match → reuse
@@ -53,11 +55,50 @@ use crate::store::StoreError;
 
 const MAX_SPEC_BYTES: usize = 64 * 1024;
 
+/// Why a cwd did not resolve. Keeps the cause and never the path (chela#112).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CwdError {
+    NotFound,
+    /// The path is not absolute (a stored cwd is never resolved against the opener's directory).
+    NotAbsolute,
+    PermissionDenied,
+    Loop,
+    /// Any other io error, or a canonical path that is not UTF-8 (`InvalidData`).
+    Other(std::io::ErrorKind),
+}
+
+impl CwdError {
+    fn from_io(e: &std::io::Error) -> Self {
+        // ELOOP: `ErrorKind::FilesystemLoop` is not stable yet.
+        const ELOOP: i32 = if cfg!(target_os = "linux") { 40 } else { 62 };
+        match e.kind() {
+            _ if e.raw_os_error() == Some(ELOOP) => Self::Loop,
+            std::io::ErrorKind::NotFound => Self::NotFound,
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            k => Self::Other(k),
+        }
+    }
+}
+
+impl Display for CwdError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "does not exist"),
+            Self::NotAbsolute => write!(f, "is not absolute"),
+            Self::PermissionDenied => write!(f, "permission denied"),
+            Self::Loop => write!(f, "symlink loop"),
+            Self::Other(k) => write!(f, "{k}"),
+        }
+    }
+}
+
 /// The canonical (absolute, symlink-free) spelling of `cwd`, as the one string every ledger
-/// intake and scheduling read uses. A missing or non-UTF-8 path is `InvalidCwd`.
-pub fn canonical_cwd(cwd: &std::path::Path) -> Result<std::path::PathBuf, LedgerError> {
-    let real = std::fs::canonicalize(cwd).map_err(|_| LedgerError::InvalidCwd)?;
-    real.to_str().ok_or(LedgerError::InvalidCwd)?;
+/// intake and scheduling read uses. A relative `cwd` resolves against this process's directory
+/// (the caller's own); the cause of a failure is kept, a non-UTF-8 result is `Other(InvalidData)`.
+pub fn canonical_cwd(cwd: &std::path::Path) -> Result<std::path::PathBuf, CwdError> {
+    let real = std::fs::canonicalize(cwd).map_err(|e| CwdError::from_io(&e))?;
+    real.to_str()
+        .ok_or(CwdError::Other(std::io::ErrorKind::InvalidData))?;
     Ok(real)
 }
 
@@ -65,7 +106,7 @@ fn canon_str(cwd: &str) -> Result<String, LedgerError> {
     let real = canonical_cwd(std::path::Path::new(cwd))?;
     real.into_os_string()
         .into_string()
-        .map_err(|_| LedgerError::InvalidCwd)
+        .map_err(|_| CwdError::Other(std::io::ErrorKind::InvalidData).into())
 }
 
 #[derive(Debug)]
@@ -88,9 +129,8 @@ pub enum LedgerError {
         source: Box<LedgerError>,
     },
     InvalidSpec(String),
-    /// A cwd that does not exist, is not UTF-8, or cannot be canonicalized (chela#112). Names no
-    /// path: the submitter's string is data, not a message.
-    InvalidCwd,
+    /// A cwd that cannot be canonicalized (chela#112); the cause is kept, the path never.
+    InvalidCwd(CwdError),
     SpecTooLarge,
     InvalidTtl,
     Entropy(std::io::Error),
@@ -130,9 +170,11 @@ impl Display for LedgerError {
                 f,
                 "ledger: key already used by row {id} with a different spec, batch, max_attempts or kind"
             ),
-            Self::Batch { index, .. } => write!(f, "ledger: batch item {index} failed"),
+            Self::Batch { index, source } => {
+                write!(f, "ledger: batch item {index} failed: {source}")
+            }
             Self::InvalidSpec(why) => write!(f, "ledger: invalid task: {why}"),
-            Self::InvalidCwd => write!(f, "ledger: cwd does not exist or cannot be canonicalized"),
+            Self::InvalidCwd(c) => write!(f, "ledger: cwd cannot be resolved: {c}"),
             Self::SpecTooLarge => write!(f, "ledger: spec_json exceeds {MAX_SPEC_BYTES} bytes"),
             Self::InvalidTtl => write!(f, "ledger: lease ttl must be positive and not overflow"),
             Self::Entropy(e) => write!(f, "ledger: no OS entropy for a lease token: {e}"),
@@ -158,7 +200,8 @@ impl LedgerError {
         match self {
             Self::Store(e) => e.kind(),
             Self::Clock(_) => "clock",
-            Self::InvalidCwd => "invalid_cwd",
+            Self::InvalidCwd(_) => "invalid_cwd",
+            Self::Batch { source, .. } => source.kind(),
             Self::Inconsistent { .. } => "inconsistent",
             Self::UnreadableStatus { .. } | Self::UnreadableField { .. } => "unreadable_field",
             _ => "ledger",
@@ -174,6 +217,12 @@ impl std::error::Error for LedgerError {
             Self::Store(e) => Some(e),
             _ => None,
         }
+    }
+}
+
+impl From<CwdError> for LedgerError {
+    fn from(e: CwdError) -> Self {
+        Self::InvalidCwd(e)
     }
 }
 
@@ -336,7 +385,8 @@ pub struct EventRow {
     pub actor: String,
     pub detail: Option<String>,
     pub at_ms: i64,
-    /// `None` for a transition; else the [`EventKind`] name. The payload is not read here.
+    /// `None` for a transition; else the [`EventKind`] name, or `migrated_unresolved` (written by
+    /// the cwd migration). The payload is not read here.
     pub kind: Option<String>,
     pub dispatch_id: Option<String>,
 }
@@ -1337,7 +1387,7 @@ fn count_col(r: &rusqlite::Row, idx: usize, task_id: i64) -> Result<u64, LedgerE
 ///
 /// **Invariant P6-digest (chela#43 P6-a).** `digest` reads only rows whose `cwd` equals the
 /// canonical spelling of the argument ([`canonical_cwd`], chela#112; a cwd that does not resolve
-/// is `InvalidCwd`), the way intake stored it, in one deferred
+/// is `InvalidCwd(cause)`), the way intake stored it, in one deferred
 /// (read) transaction: it takes no write lock and changes no row (in WAL mode it does not wait
 /// for a writer). Its output is bounded by [`DigestOpts`], and queue names and reasons are
 /// sanitized as `sanitize_cut` says; that is not a claim of prompt safety, the P6-c frame
@@ -4292,7 +4342,7 @@ mod tests {
         let gone = format!("{}/does-not-exist", cwd_dir("ms"));
         assert!(matches!(
             submit(&mut db, &at(&gone)),
-            Err(LedgerError::InvalidCwd)
+            Err(LedgerError::InvalidCwd(CwdError::NotFound))
         ));
         let r = batch(&mut db, &[task(None, "{}"), at(&gone)]);
         assert!(matches!(r, Err(LedgerError::Batch { index: 1, .. })));
@@ -4326,12 +4376,18 @@ mod tests {
         let gone = format!("{real}/nope");
         assert!(matches!(
             digest(&db, &gone, &opts),
-            Err(LedgerError::InvalidCwd)
+            Err(LedgerError::InvalidCwd(CwdError::NotFound))
         ));
         let r = lg(&mut db, &clock).lease_next(&gone, "q", "w", TTL);
-        assert!(matches!(r, Err(LedgerError::InvalidCwd)));
+        assert!(matches!(
+            r,
+            Err(LedgerError::InvalidCwd(CwdError::NotFound))
+        ));
         let r = lg(&mut db, &clock).reclaim_expired(&gone, "q", "s");
-        assert!(matches!(r, Err(LedgerError::InvalidCwd)));
+        assert!(matches!(
+            r,
+            Err(LedgerError::InvalidCwd(CwdError::NotFound))
+        ));
     }
 
     fn snapshot_all(db: &Connection) -> Vec<(i64, String, i64)> {
@@ -4412,5 +4468,154 @@ mod tests {
         assert_eq!(only_queue(&d).counts[&TaskStatus::Queued], 1);
         rerun_migration(&db);
         assert_eq!(migrated_events(&db, id).len(), 1);
+    }
+
+    fn version(db: &Connection) -> i64 {
+        db.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn cwd_error_keeps_cause() {
+        let base = cwd_dir("ce");
+        let gone = format!("{base}/nope");
+        let e = canonical_cwd(std::path::Path::new(&gone)).unwrap_err();
+        assert_eq!(e, CwdError::NotFound);
+        let link = std::path::Path::new(&base).join("selfloop");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&link, &link).unwrap();
+        assert_eq!(canonical_cwd(&link).unwrap_err(), CwdError::Loop);
+        let mut db = open("cwd-cause");
+        let msg = match submit(&mut db, &at(&gone)) {
+            Err(e) => (e.kind(), e.to_string()),
+            Ok(_) => panic!("intake accepted a missing cwd"),
+        };
+        assert_eq!(msg.0, "invalid_cwd");
+        assert!(
+            msg.1.contains("does not exist") && !msg.1.contains(&base),
+            "{}",
+            msg.1
+        );
+        // A batch keeps the cause in its text and its kind token.
+        let e = batch(&mut db, &[task(None, "{}"), at(&gone)]).unwrap_err();
+        assert_eq!(e.kind(), "invalid_cwd");
+        assert!(e.to_string().contains("item 1") && e.to_string().contains("does not exist"));
+        let e = submit(&mut db, &at(link.to_str().unwrap())).unwrap_err();
+        assert!(matches!(e, LedgerError::InvalidCwd(CwdError::Loop)), "{e}");
+    }
+
+    #[test]
+    fn migration_marker_stops_a_second_pass() {
+        let db = open("cwd-mig-marker");
+        let real = cwd_dir("mk");
+        cwd_dir("mk/x");
+        assert_eq!(version(&db), 1, "a fresh open completes the migration");
+        let late = insert_raw(&db, &format!("{real}/x/.."), Some("late"));
+        migrate_ledger_cwd(&db).unwrap();
+        assert_eq!(
+            cwd_of(&db, late),
+            format!("{real}/x/.."),
+            "marker set: nothing runs"
+        );
+        rerun_migration(&db);
+        assert_eq!(cwd_of(&db, late), real);
+    }
+
+    #[test]
+    fn migration_flags_terminal_identity_collision() {
+        let db = open("cwd-mig-term");
+        let real = cwd_dir("mt");
+        cwd_dir("mt/x");
+        let held = insert_raw(&db, &real, Some("k"));
+        db.execute(
+            "UPDATE ledger_tasks SET status='done', terminal_ms=2 WHERE id=?1",
+            [held],
+        )
+        .unwrap();
+        // The terminal row holds the canonical identity: the trigger would abort an UPDATE.
+        let clash = insert_raw(&db, &format!("{real}/x/.."), Some("k"));
+        rerun_migration(&db);
+        assert_eq!(migrated_events(&db, clash), [r#"{"why":"conflict"}"#]);
+        assert_eq!(cwd_of(&db, clash), format!("{real}/x/.."));
+        assert_eq!(version(&db), 1);
+    }
+
+    #[test]
+    fn migration_rolls_back_on_other_constraint_errors() {
+        let db = open("cwd-mig-rollback");
+        let real = cwd_dir("rb");
+        cwd_dir("rb/x");
+        let gone = insert_raw(&db, &format!("{real}/nope"), Some("g"));
+        let alias = insert_raw(&db, &format!("{real}/x/.."), Some("a"));
+        db.execute_batch(
+            "CREATE TRIGGER t_refuse BEFORE UPDATE OF cwd ON ledger_tasks \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .unwrap();
+        db.pragma_update(None, "user_version", 0).unwrap();
+        assert!(migrate_ledger_cwd(&db).is_err());
+        // Neither the flag written for `gone` nor any rewrite persisted, and it will retry.
+        assert!(migrated_events(&db, gone).is_empty());
+        assert_eq!(cwd_of(&db, alias), format!("{real}/x/.."));
+        assert_eq!(version(&db), 0);
+        assert!(db.is_autocommit());
+    }
+
+    #[test]
+    fn migration_runs_after_an_old_trigger_body_is_repaired() {
+        let db = open("cwd-mig-oldtrg");
+        let (name, sql) = LEDGER_TRIGGERS[7];
+        assert_eq!(name, "ledger_events_typed_no_transition");
+        let old = sql.replace(",'migrated_unresolved'", "");
+        assert_ne!(old, sql);
+        db.execute_batch(&format!("DROP TRIGGER {name}; {old}"))
+            .unwrap();
+        let id = insert_raw(&db, &format!("{}/nope", cwd_dir("ot")), Some("k"));
+        db.pragma_update(None, "user_version", 0).unwrap();
+        ensure_schema(&db).unwrap();
+        assert_eq!(trigger_sql(&db, name), sql);
+        assert_eq!(migrated_events(&db, id), [r#"{"why":"unresolved"}"#]);
+    }
+
+    #[test]
+    fn migration_never_resolves_a_relative_cwd_against_the_opener() {
+        let db = open("cwd-mig-rel");
+        // `src` exists relative to the test process's directory.
+        assert!(std::path::Path::new("src").is_dir());
+        let id = insert_raw(&db, "src", Some("k"));
+        rerun_migration(&db);
+        assert_eq!(cwd_of(&db, id), "src");
+        assert_eq!(migrated_events(&db, id), [r#"{"why":"unresolved"}"#]);
+        assert_eq!(version(&db), 1);
+    }
+
+    #[test]
+    fn migration_retries_a_transient_row_and_does_not_finalize_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let db = open("cwd-mig-transient");
+        let locked = cwd_dir("tr/locked");
+        cwd_dir("tr/locked/inner");
+        let alias = format!("{locked}/inner/../inner");
+        let id = insert_raw(&db, &alias, Some("k"));
+        let set = |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
+        set(0o000).unwrap();
+        let blocked = canonical_cwd(std::path::Path::new(&alias));
+        if blocked != Err(CwdError::PermissionDenied) {
+            set(0o755).unwrap();
+            return; // running as a user that ignores directory modes (root)
+        }
+        db.pragma_update(None, "user_version", 0).unwrap();
+        let first = migrate_ledger_cwd(&db);
+        set(0o755).unwrap();
+        first.unwrap();
+        assert_eq!(cwd_of(&db, id), alias, "transient: not rewritten");
+        assert!(
+            migrated_events(&db, id).is_empty(),
+            "transient: not flagged"
+        );
+        assert_eq!(version(&db), 0, "transient: not finalized");
+        migrate_ledger_cwd(&db).unwrap();
+        assert_eq!(cwd_of(&db, id), format!("{locked}/inner"));
+        assert_eq!(version(&db), 1);
     }
 }

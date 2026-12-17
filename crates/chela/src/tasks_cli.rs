@@ -4,7 +4,7 @@
 //! `ensure_schema`); only tasks whose `cwd` equals the canonical current directory are shown
 //! unless `--all-cwd`; `spec_json`/`result_json` appear only in `show`, and a lease token or
 //! an event payload never; every printed string goes through the session redactor.
-//! The current directory is `canonicalize`d; a failure keeps the raw path, with a stderr note.
+//! The current directory is `canonicalize`d; a failure is an error (exit non-zero), never a raw-path scope.
 //! Invariant T-RO-diag: every failure exits non-zero with a stderr line naming the step and the
 //! (redacted) cause; none reads as "no tasks", "not found" or "no ledger".
 
@@ -136,7 +136,7 @@ fn redactor_or_pattern(
 }
 
 /// The cwd scope. An unreadable cwd is an error (never an empty scope) unless `--all-cwd`, which
-/// does not use it; a `canonicalize` failure keeps the raw path, with a note.
+/// does not use it; a cwd that does not canonicalize is an error too (never a raw-path scope).
 fn scope_cwd(
     dir: std::io::Result<PathBuf>,
     all_cwd: bool,
@@ -155,15 +155,14 @@ fn scope_cwd(
             return None;
         }
     };
-    let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|e| {
-        let msg = format!(
-            "chela tasks: cannot canonicalize {} ({e}); scoping to the raw path",
-            dir.display()
-        );
-        say(r, err, &msg);
-        dir.clone()
-    });
-    Some(canonical.to_string_lossy().into_owned())
+    match ledger::canonical_cwd(&dir) {
+        Ok(canonical) => Some(canonical.to_string_lossy().into_owned()),
+        Err(e) => {
+            let msg = format!("chela tasks: cannot resolve the current directory: {e}");
+            say(r, err, &msg);
+            None
+        }
+    }
 }
 
 fn say(r: &SecretRedactor, err: &mut dyn Write, msg: &str) {
@@ -831,23 +830,19 @@ mod tests {
     }
 
     #[test]
-    fn canonicalize_fallback_noted() {
-        let gone = temp_home("gone").join("gone");
-        let (got, note) = scope(Ok(gone.clone()), false);
-        assert_eq!(got.as_deref(), Some(&*gone.to_string_lossy()));
-        assert!(
-            note.starts_with("chela tasks: cannot canonicalize ")
-                && note.ends_with("; scoping to the raw path\n"),
-            "{note}"
-        );
-    }
-
-    #[test]
     fn cwd_error_is_reported() {
         let gone = || Err(std::io::Error::other("cwd-gone"));
         let want = "chela tasks: cannot read the current directory: cwd-gone\n".to_string();
         assert_eq!(scope(gone(), false), (None, want));
         assert_eq!(scope(gone(), true), (Some(String::new()), String::new()));
+    }
+
+    #[test]
+    fn unresolvable_cwd_is_refused_not_scoped_raw() {
+        let gone = std::env::temp_dir().join("chela-tasks-cwd/never-created-112");
+        let want = "chela tasks: cannot resolve the current directory: does not exist\n";
+        assert_eq!(scope(Ok(gone.clone()), false), (None, want.to_string()));
+        assert_eq!(scope(Ok(gone), true), (Some(String::new()), String::new()));
     }
 
     #[test]
