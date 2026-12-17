@@ -4153,7 +4153,65 @@ fn known_credential_paths() -> HashSet<std::path::PathBuf> {
     paths
 }
 
+/// chela#43 P3-b1b (I2): the subagent ceiling over the parent's FINAL effective capabilities,
+/// the only source of a child's `--tools` and capability flags (`admit` → `render`). Roots are
+/// the confinement's canonical ones minus the default task-state root (first): the operator's
+/// own, canonical (the legacy argv passed them as typed). The sandbox is the effective one,
+/// flag over config (R4). No session yet: no mailbox (P3-b1b-2). The child program is the
+/// running binary, the ceiling's default approved one, so no `with_programs`.
+#[allow(clippy::too_many_arguments)]
+fn subagent_ceiling(
+    options: &CommonOptions,
+    config: &chela_kernel::ChelaConfig,
+    allowed: &BTreeSet<String>,
+    policy: PolicyChoice,
+    confinement: &chela_tools::file_ops::ConfinementContext,
+    gh: &SandboxGh,
+    tmux: &SandboxTmux,
+    approval_tools: BTreeSet<String>,
+) -> chela_kernel::capability::Ceiling {
+    use chela_kernel::capability::PolicyLevel;
+    let roots = &confinement.trusted_paths;
+    debug_assert_eq!(roots.len(), 1 + options.trusted_paths.len());
+    let caps = chela_kernel::capability::Capabilities {
+        tools: allowed.clone(),
+        policy: [PolicyLevel::AllowAll, PolicyLevel::Headless]
+            [usize::from(policy == PolicyChoice::Headless)],
+        policy_explicit: options.policy.is_some(),
+        profile: options.profile.clone(),
+        trusted_paths: roots.iter().skip(1).cloned().collect(),
+        sandbox: (options.sandbox_preset.or(config.sandbox_preset()))
+            .map(|s| s.as_str().to_owned()),
+        gh_flags: gh.flags(),
+        tmux_flags: tmux.flags(),
+        approval_tools,
+        attended: options.approval_channel || options.approval_parent_tools.is_some(),
+        subscription_auth: options.auth == Some(AuthChoice::Subscription),
+        session_id: None,
+    };
+    chela_kernel::capability::Ceiling::new(caps, chela_tools::agent_defs::chela_tool_name)
+}
+
+/// chela#43 P3-b1b A1 (I2): a subagent (the kernel's render sets
+/// [`chela_kernel::capability::SUBAGENT_ENV`]) takes `--trusted-path` roots only in the canonical
+/// form its parent checked just before exec. One that resolves elsewhere now was swapped after
+/// that check: refused before any tool runs. A swap after this check is this process's own
+/// runtime, as for any process. Without the marker, typed (relative, symlinked) roots stay valid.
+/// (`Path` equality ignores `.` components and a trailing `/`, which cannot redirect a root.)
+fn subagent_roots_canonical(subagent: bool, roots: &[String]) -> Result<(), String> {
+    match roots.iter().filter(|_| subagent).find(|r| {
+        std::fs::canonicalize(r).ok().as_deref() != Some(std::path::Path::new(r.as_str()))
+    }) {
+        Some(r) => Err(format!(
+            "subagent trusted path is not canonical (moved since the parent checked it): {r:?}"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// chela#750: a child gets the parent's resolved policy (an auto-detected allow-all passes none).
+/// The legacy argv builders below are the parity oracle for `subagent_ceiling` + `render`.
+#[cfg(test)]
 fn child_policy_args(explicit: Option<PolicyChoice>, resolved: PolicyChoice) -> Vec<String> {
     match (explicit, resolved) {
         (None, PolicyChoice::AllowAll) => Vec::new(),
@@ -4161,6 +4219,7 @@ fn child_policy_args(explicit: Option<PolicyChoice>, resolved: PolicyChoice) -> 
     }
 }
 
+#[cfg(test)]
 fn agent_child_args(
     trusted_paths: &[String],
     mut policy_args: Vec<String>,
@@ -4192,6 +4251,7 @@ fn agent_child_args(
 /// chela#1202: the child's argv tail. `--approval-parent-tools` carries the parent's approval set
 /// iff the parent is attended (`--approval-channel`) or is itself such a child (nesting), so an
 /// unattended parent's argv is byte-identical to before.
+#[cfg(test)]
 fn child_passthrough(
     mut args: Vec<String>,
     attended: bool,
@@ -5073,6 +5133,7 @@ fn build_runtime_with_emitter(
 
     let sandbox_gh = options
         .sandbox_gh
+        .clone()
         .resolve(config.sandbox_gh())
         .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_gh_conflict", error))?;
 
@@ -5085,6 +5146,7 @@ fn build_runtime_with_emitter(
     // so a child that moved into the target server refuses too.
     let mut sandbox_tmux = options
         .sandbox_tmux
+        .clone()
         .resolve(config.sandbox_tmux())
         .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_tmux_invalid", error))?;
     sandbox_tmux
@@ -5198,7 +5260,7 @@ fn build_runtime_with_emitter(
     let policy_engine = propose_wrap(unattended.as_ref(), policy_engine);
 
     let model = {
-        let raw = options.model.unwrap_or_else(|| {
+        let raw = options.model.clone().unwrap_or_else(|| {
             options
                 .registry
                 .as_ref()
@@ -5345,6 +5407,10 @@ fn build_runtime_with_emitter(
                 task_state_root.display()
             ),
         ));
+    }
+    let subagent = std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some();
+    if let Err(error) = subagent_roots_canonical(subagent, &options.trusted_paths) {
+        return Err(fail(&emitter, ExitCode::Internal, "trusted_path", &error));
     }
     let mut trusted_roots: Vec<std::path::PathBuf> = vec![task_state_root];
     trusted_roots.extend(options.trusted_paths.iter().map(std::path::PathBuf::from));
@@ -5808,26 +5874,26 @@ fn build_runtime_with_emitter(
                     PolicyChoice::Headless => Box::new(HeadlessPolicy),
                 }),
             );
-            let passthrough = child_passthrough(
-                agent_child_args(
-                    &options.trusted_paths,
-                    child_policy_args(options.policy, policy_choice),
-                    options.profile.as_deref(),
-                    options.auth,
-                    sandbox_preset,
-                    &sandbox_gh,
-                    &sandbox_tmux,
-                ),
-                options.approval_channel || options.approval_parent_tools.is_some(),
-                &approval_tools,
+            let ceiling = subagent_ceiling(
+                &options,
+                &config,
+                &allowed,
+                policy_choice,
+                &confinement,
+                &sandbox_gh,
+                &sandbox_tmux,
+                approval_tools,
             );
+            // Probe once: a field that cannot be granted refuses every spawn, so say so now.
+            if let Err(v) = ceiling.admit(&chela_kernel::capability::Request::default()) {
+                eprintln!("[agents] WARNING: every agent spawn will be refused: {v} (fix the trusted paths, profile or sandbox and restart chela)");
+            }
             match std::env::current_exe() {
                 Ok(chela_bin) => executor.with_subagents(chela_tools::subagent::SubagentContext {
                     chela_bin,
                     parent_model: model.clone(),
                     parent_agent_id: agent_id.clone(),
-                    enabled: allowed.clone(),
-                    passthrough,
+                    ceiling,
                     registry: agent_registry,
                     stall: chela_tools::subagent::STALL,
                     caller_timeout_floor: chela_tools::subagent::caller_timeout_floor(
@@ -5840,7 +5906,6 @@ fn build_runtime_with_emitter(
                         wake_hub.clone(),
                         secret_redactor.clone(),
                     )),
-                    approval_tools,
                     attendance: unattended
                         .as_ref()
                         .map(proposals::Unattended::spawn_attendance),
@@ -12242,6 +12307,31 @@ mod tests {
         spawn_replay(false, true, true);
     }
 
+    /// The parent ceiling the spawn tests run under: `read_file`, `bash`, `agent`; `bash`
+    /// needs approval; `child` (a fake chela) approved.
+    #[cfg(unix)]
+    fn test_ceiling(child: &std::path::Path) -> chela_kernel::capability::Ceiling {
+        let caps = chela_kernel::capability::Capabilities {
+            tools: ["read_file".into(), "bash".into(), "agent".into()].into(),
+            policy: chela_kernel::capability::PolicyLevel::AllowAll,
+            policy_explicit: false,
+            profile: None,
+            trusted_paths: vec![],
+            sandbox: None,
+            gh_flags: vec![],
+            tmux_flags: vec![],
+            approval_tools: ["bash".into()].into(),
+            attended: false,
+            subscription_auth: false,
+            session_id: None,
+        };
+        let ceiling =
+            chela_kernel::capability::Ceiling::new(caps, chela_tools::agent_defs::chela_tool_name);
+        ceiling
+            .with_programs(&[child.to_owned()])
+            .expect("absolute")
+    }
+
     #[cfg(unix)]
     fn spawn_replay(deny: bool, always_unattended: bool, different_input: bool) {
         use chela_kernel::{ApiClient, ApiRequest, RuntimeError, StreamOutcome, ToolExecutor};
@@ -12277,8 +12367,7 @@ mod tests {
             chela_bin: child.clone(),
             parent_model: "m".into(),
             parent_agent_id: "p".into(),
-            enabled: ["read_file".into(), "bash".into(), "agent".into()].into(),
-            passthrough: vec![],
+            ceiling: test_ceiling(&child),
             registry: Default::default(),
             stall: STALL,
             caller_timeout_floor: STALL,
@@ -12291,7 +12380,6 @@ mod tests {
             )),
             background: Arc::default(),
             budget: Some(budget.clone()),
-            approval_tools: ["bash".into()].into(),
             attendance: Some(unattended.spawn_attendance()),
         };
         let mut tool = chela_tools::ChelaToolExecutor::new().with_subagents(spawn_context());
@@ -12458,11 +12546,10 @@ mod tests {
             ..Limits::default()
         }));
         let ctx = SubagentContext {
-            chela_bin: child,
+            chela_bin: child.clone(),
             parent_model: "m".into(),
             parent_agent_id: "p".into(),
-            enabled: ["read_file".into(), "bash".into(), "agent".into()].into(),
-            passthrough: vec![],
+            ceiling: test_ceiling(&child),
             registry: Default::default(),
             stall: STALL,
             caller_timeout_floor: STALL,
@@ -12476,7 +12563,6 @@ mod tests {
             // Three run at once, so items 3 and 4 are queued and gated at their start.
             background: Arc::new(Background::with_limits(3, 8)),
             budget: Some(budget.clone()),
-            approval_tools: ["bash".into()].into(),
             attendance,
         };
         (ctx, recorder, emitter, budget)
@@ -15114,12 +15200,16 @@ mod tests {
         }
     }
 
+    /// Production code in this file ends where the unit-test module begins; a `#[cfg(test)]`
+    /// item above it (the legacy argv oracle) is not where production ends.
+    const TESTS_MOD: &str = "\n#[cfg(test)]\nmod tests {";
+
     /// chela#1223 M3: the one-shot `--continue` path runs the shared fail-closed HEAD check,
     /// not its own inline `rev-parse` (which skipped the check when the head was unreadable).
     #[test]
     fn continue_path_uses_the_shared_head_check() {
         const SRC: &str = include_str!("main.rs");
-        let prod = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        let prod = SRC.split(TESTS_MOD).next().expect("test mod exists");
         let helper = concat!("continue_session::verify_handoff_head", "(");
         let inline = concat!("\"rev-parse\", ", "\"HEAD\"");
         assert_eq!(prod.matches(helper).count(), 1);
@@ -15187,7 +15277,7 @@ mod tests {
     #[test]
     fn proactive_resume_wiring_and_help() {
         const SRC: &str = include_str!("main.rs");
-        let prod = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        let prod = SRC.split(TESTS_MOD).next().expect("test mod exists");
         assert_eq!(prod.matches("forced exit may leave").count(), 0);
         assert_eq!(prod.matches("proactive::repl_command(").count(), 1);
         assert_eq!(prod.matches("proactive::command(").count(), 0);
@@ -15203,7 +15293,7 @@ mod tests {
     #[test]
     fn status_block_refresh_wiring_and_help() {
         const SRC: &str = include_str!("main.rs");
-        let prod = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        let prod = SRC.split(TESTS_MOD).next().expect("test mod exists");
         assert_eq!(
             prod.matches("refresh_status_block(&text_renderer)").count(),
             2
@@ -15220,7 +15310,7 @@ mod tests {
     #[test]
     fn production_heartbeat_guards_are_inside_panic_catcher_closures() {
         const SRC: &str = include_str!("main.rs");
-        let prod = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        let prod = SRC.split(TESTS_MOD).next().expect("test mod exists");
         let bytes = prod.as_bytes();
         let mut sites = 0usize;
         let legacy = "run_turn_catching_panic(";
@@ -15442,7 +15532,7 @@ mod tests {
     #[test]
     fn run_turn_production_calls_are_wrapped_by_panic_catcher() {
         const SRC: &str = include_str!("main.rs");
-        let prod: &str = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        let prod: &str = SRC.split(TESTS_MOD).next().expect("test mod exists");
         let mut wrapped = 0usize;
         let mut direct = 0usize;
         for line in prod.lines() {
@@ -22092,5 +22182,434 @@ mod t1202_tests {
             &redactor,
         );
         assert!(plain.contains("QaOrdinaryBlueMaple7174"), "{plain}");
+    }
+}
+
+/// chela#43 P3-b1b (I2): the subagent ceiling built from the parent's effective state renders
+/// what the legacy argv builders did, and only main.rs mints one.
+#[cfg(test)]
+#[cfg(unix)]
+mod p3b1b_ceiling_tests {
+    use super::*;
+    use chela_kernel::capability::{Ceiling, Request, SpawnRequest};
+    use chela_tools::file_ops::ConfinementContext;
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    fn interactive(flags: &[&str]) -> CommonOptions {
+        let argv: Vec<String> = ["--interactive"]
+            .iter()
+            .chain(flags)
+            .map(|a| (*a).into())
+            .collect();
+        match Cli::parse_with_arm(&argv, &mut None, |_, _| Ok(())) {
+            Ok(Cli::Interactive(o)) => o,
+            other => panic!("interactive options: {other:?}"),
+        }
+    }
+
+    fn set(tools: &[&str]) -> BTreeSet<String> {
+        tools.iter().map(|t| (*t).to_owned()).collect()
+    }
+
+    fn config() -> chela_kernel::ChelaConfig {
+        chela_kernel::ChelaConfig::defaults_in("/tmp/chela-config-test")
+    }
+
+    /// The real confinement over `typed` (the default root `ts` first), as startup builds it.
+    fn confinement(ts: &Path, typed: &[String]) -> ConfinementContext {
+        let roots = std::iter::once(ts.to_owned()).chain(typed.iter().map(PathBuf::from));
+        ConfinementContext::with_trusted(roots.collect()).unwrap()
+    }
+
+    /// `subagent_ceiling` with the policy auto-detected allow-all, no roots and no gh, tmux or
+    /// approval set.
+    fn plain(tools: &BTreeSet<String>) -> Ceiling {
+        let (gh, tmux, c) = (SandboxGh::default(), SandboxTmux::default(), config());
+        let roots = confinement(Path::new("/"), &[]);
+        let o = interactive(&[]);
+        subagent_ceiling(
+            &o,
+            &c,
+            tools,
+            PolicyChoice::AllowAll,
+            &roots,
+            &gh,
+            &tmux,
+            set(&[]),
+        )
+    }
+
+    /// A `/bin/sh` stand-in for chela that prints its argv, NUL-separated.
+    fn dump_script(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("dump");
+        std::fs::write(&path, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// The argv the inheriting grant (narrowed to `keep`) execs, through the guarded spawn.
+    fn rendered(ceiling: Ceiling, dump: &Path, keep: Option<&BTreeSet<String>>) -> Vec<String> {
+        let ceiling = ceiling.with_programs(&[dump.into()]).unwrap();
+        let mut grant = ceiling.admit(&Request::default()).expect("admit");
+        if let Some(keep) = keep {
+            grant = grant.narrow_tools(keep);
+        }
+        let mut req = SpawnRequest::new(dump);
+        (req.stdin, req.stdout) = (Some(Stdio::null()), Some(Stdio::piped()));
+        // ETXTBSY: another test's fork may briefly hold the just-written script open.
+        let child = grant.render().spawn_with(req, |s| loop {
+            match s.spawn() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                other => return other,
+            }
+        });
+        let out = child.expect("spawn").wait_with_output().unwrap().stdout;
+        let out = String::from_utf8(out).unwrap();
+        out.split_terminator('\0').map(str::to_owned).collect()
+    }
+
+    /// A greedy pairwise cover: every pair of values of any two axes is in some row.
+    fn pairwise(radix: &[usize]) -> Vec<Vec<usize>> {
+        let digits = |mut i: usize| radix.iter().map(|r| (i % r, i /= r).0).collect::<Vec<_>>();
+        let all: Vec<Vec<usize>> = (0..radix.iter().product()).map(digits).collect();
+        let pairs = |row: &[usize]| -> Vec<[usize; 4]> {
+            let n = row.len();
+            (0..n)
+                .flat_map(|a| (a + 1..n).map(move |b| [a, row[a], b, row[b]]))
+                .collect()
+        };
+        let covers: Vec<Vec<[usize; 4]>> = all.iter().map(|r| pairs(r)).collect();
+        let mut open: HashSet<[usize; 4]> = covers.iter().flatten().copied().collect();
+        let mut rows = Vec::new();
+        while !open.is_empty() {
+            let best = (0..all.len())
+                .max_by_key(|&i| covers[i].iter().filter(|p| open.contains(*p)).count())
+                .unwrap();
+            open.retain(|p| !covers[best].contains(p));
+            rows.push(all[best].clone());
+        }
+        rows
+    }
+
+    /// The ceiling renders, byte for byte, `--tools` + the legacy `child_passthrough(
+    /// agent_child_args(..))` over a pairwise cover of every input axis.
+    #[test]
+    fn granted_argv_matches_legacy_builder_matrix() {
+        use PolicyChoice::{AllowAll, Headless};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let dirs = ["task-state", "a", "b"].map(|d| base.join(d));
+        dirs.iter()
+            .for_each(|d| std::fs::create_dir_all(d).unwrap());
+        let dump = dump_script(&base);
+        let policies = [
+            (None, AllowAll),
+            (None, Headless),
+            (Some(AllowAll), AllowAll),
+            (Some(Headless), Headless),
+        ];
+        let presets = [
+            None,
+            Some(SandboxPreset::ReadOnly),
+            Some(SandboxPreset::WorkspaceWrite),
+            Some(SandboxPreset::DangerFullAccess),
+        ];
+        let gh = [
+            SandboxGh::default(),
+            SandboxGh {
+                enabled: Some(false),
+                token_file: None,
+            },
+            SandboxGh {
+                enabled: None,
+                token_file: Some("/t".into()),
+            },
+        ];
+        let allowed = set(&["agent", "bash", "msg_send", "read_file"]);
+        let rows = pairwise(&[4, 2, 2, 3, 4, 3, 2, 3, 2]);
+        assert!((16..=24).contains(&rows.len()), "{}", rows.len());
+        for row in rows {
+            let (explicit, policy) = policies[row[0]];
+            let mut o = interactive(&[]);
+            o.policy = explicit;
+            o.profile = (row[1] == 1).then(|| "plan".to_owned());
+            o.auth = (row[2] == 1).then_some(AuthChoice::Subscription);
+            o.trusted_paths = dirs[1..=row[3]]
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect();
+            o.sandbox_preset = presets[row[4]];
+            let tmux = SandboxTmux {
+                socket: (row[6] == 1).then(|| "/sock".to_owned()),
+            };
+            o.approval_channel = row[7] == 1;
+            o.approval_parent_tools = (row[7] == 2).then(|| set(&["bash"]));
+            let approval = [set(&[]), set(&["bash", "write_file"])][row[8]].clone();
+            let roots = confinement(&dirs[0], &o.trusted_paths);
+            let ceiling = subagent_ceiling(
+                &o,
+                &config(),
+                &allowed,
+                policy,
+                &roots,
+                &gh[row[5]],
+                &tmux,
+                approval.clone(),
+            );
+            let legacy = agent_child_args(
+                &o.trusted_paths,
+                child_policy_args(explicit, policy),
+                o.profile.as_deref(),
+                o.auth,
+                o.sandbox_preset,
+                &gh[row[5]],
+                &tmux,
+            );
+            let legacy = child_passthrough(legacy, row[7] != 0, &approval);
+            let want = [
+                vec!["--tools".to_owned(), "bash,read_file".to_owned()],
+                legacy,
+            ]
+            .concat();
+            assert_eq!(rendered(ceiling, &dump, None), want, "row {row:?}");
+        }
+        // An empty intersection still passes the flag, with an empty list.
+        assert_eq!(
+            rendered(plain(&allowed), &dump, Some(&set(&[]))),
+            ["--tools", ""]
+        );
+    }
+
+    /// The call site's inputs as startup builds them (parsed flags, a config file, the real
+    /// confinement over a symlinked and a `..` trusted path) land in the right fields: roots
+    /// canonical, not as typed (the one intended difference from the legacy argv), and R4: a
+    /// sandbox set only in config reaches the child, while the flag still wins.
+    #[test]
+    fn subagent_ceiling_wires_the_parsed_options() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (real, link, ts) = (base.join("real"), base.join("link"), base.join("ts"));
+        [&real, &ts]
+            .iter()
+            .for_each(|d| std::fs::create_dir_all(d).unwrap());
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (link, dotted) = (
+            link.display().to_string(),
+            format!("{}/../real", real.display()),
+        );
+        let flags = [
+            "--trusted-path",
+            &link,
+            "--trusted-path",
+            &dotted,
+            "--policy",
+            "headless",
+        ];
+        let more = [
+            "--profile",
+            "plan",
+            "--auth",
+            "subscription",
+            "--approval-parent-tools",
+            "",
+        ];
+        let mut o = interactive(&[&flags[..], &more].concat());
+        let mut config = config();
+        let preset = serde_json::json!({"sandbox": {"preset": "read-only"}});
+        config
+            .apply_file(&preset, Path::new("config.json"))
+            .unwrap();
+        let gh = SandboxGh {
+            enabled: Some(false),
+            token_file: None,
+        };
+        let tmux = SandboxTmux {
+            socket: Some("/sock".into()),
+        };
+        let roots = confinement(&ts, &o.trusted_paths);
+        let (tools, approval) = (set(&["agent", "bash", "read_file"]), set(&["bash"]));
+        let real = real.display().to_string();
+        let mut want = [
+            "--tools",
+            "bash,read_file",
+            "--trusted-path",
+            &real,
+            "--trusted-path",
+            &real,
+            "--sandbox",
+            "read-only",
+        ]
+        .map(String::from)
+        .to_vec();
+        want.extend(
+            [
+                "--no-gh",
+                "--allow-tmux",
+                "/sock",
+                "--policy",
+                "headless",
+                "--profile",
+                "plan",
+            ]
+            .map(String::from),
+        );
+        want.extend(
+            ["--auth", "subscription", "--approval-parent-tools", "bash"].map(String::from),
+        );
+        for (flag, preset) in [
+            (None, "read-only"),
+            (Some(SandboxPreset::WorkspaceWrite), "workspace-write"),
+        ] {
+            o.sandbox_preset = flag;
+            want[7] = preset.to_owned();
+            let c = subagent_ceiling(
+                &o,
+                &config,
+                &tools,
+                PolicyChoice::Headless,
+                &roots,
+                &gh,
+                &tmux,
+                approval.clone(),
+            );
+            assert_eq!(rendered(c, &dump_script(&base), None), want);
+        }
+    }
+
+    /// Every tool the parent registers reaches the ceiling unchanged (no normalisation or
+    /// token check drops one), except `agent` and `msg_send`, which a child never holds.
+    #[test]
+    fn ceiling_matches_parent_registry() {
+        let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        allowed.extend(proactive_tool_names(true));
+        allowed.extend(["agent", "msg_send", "skill", "x_search"].map(String::from));
+        let ceiling = plain(&allowed);
+        allowed.retain(|t| t != "agent" && t != "msg_send");
+        assert_eq!(ceiling.tools(), &allowed);
+    }
+
+    /// A1: a subagent's roots must be canonical (a root swapped after its parent's check is
+    /// refused); without the marker, typed roots are unchanged CLI behaviour.
+    #[test]
+    fn subagent_trusted_roots_must_be_canonical() {
+        let tail = |p: &str| p.rsplit('/').next().unwrap_or_default().to_owned();
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().canonicalize().unwrap();
+        let link = real.with_extension("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (real, link) = (real.display().to_string(), link.display().to_string());
+        assert_eq!(
+            subagent_roots_canonical(true, std::slice::from_ref(&real)),
+            Ok(())
+        );
+        for typed in [
+            link.clone(),
+            "rel".into(),
+            format!("{real}/../{}", tail(&real)),
+        ] {
+            let err = subagent_roots_canonical(true, &[real.clone(), typed.clone()]).unwrap_err();
+            assert!(
+                err.contains("not canonical") && err.contains(&typed),
+                "{err}"
+            );
+            assert_eq!(subagent_roots_canonical(false, &[typed]), Ok(()));
+        }
+        let _ = std::fs::remove_file(&link);
+    }
+
+    /// The lines of `src` outside `#[cfg(test)]` items, by rustfmt's layout (`cargo fmt
+    /// --check` gates it): a multi-line item ends at the first later line at the attribute's
+    /// indent that closes it (`}`, or `)`/`]` ending a statement); a signature continuation
+    /// (`) -> T {`, `where`, `{`) stays inside, and any other line starts the next item.
+    fn production_lines(src: &str) -> Vec<&str> {
+        let indent = |l: &str| l.len() - l.trim_start().len();
+        let (mut out, mut skip) = (Vec::new(), None::<usize>);
+        let mut lines = src.lines().peekable();
+        while let Some(line) = lines.next() {
+            let t = line.trim_start();
+            if let Some(at) = skip {
+                let statement_end = t.starts_with([')', ']']) && t.ends_with([';', ',']);
+                let inside = t.starts_with([')', ']', '{']) || t.starts_with("where");
+                if t.is_empty() || indent(line) > at || (inside && !statement_end) {
+                    continue;
+                }
+                skip = None;
+                if t.starts_with('}') || statement_end {
+                    continue;
+                }
+            }
+            if t.starts_with("#[cfg(test)]") || t.starts_with("#[cfg(all(test") {
+                let at = indent(line);
+                while lines
+                    .peek()
+                    .is_some_and(|l| l.trim_start().starts_with("#["))
+                {
+                    lines.next();
+                }
+                let header = lines.next().unwrap_or_default().trim_end();
+                if !(header.ends_with(';') || header.ends_with(',')) {
+                    skip = Some(at);
+                }
+                continue;
+            }
+            out.push(line);
+        }
+        out
+    }
+
+    fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// I2: a ceiling is built from the parent's real state only in main.rs. Outside
+    /// `#[cfg(test)]` code no other source file under `crates/*/src` names `Ceiling::new(`
+    /// or a `Capabilities {` literal (capability.rs defines them).
+    #[test]
+    fn capabilities_minted_only_in_main() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut files = Vec::new();
+        for krate in std::fs::read_dir(crates).unwrap() {
+            let src = krate.unwrap().path().join("src");
+            if src.is_dir() {
+                rust_files(&src, &mut files);
+            }
+        }
+        let mut minting = Vec::new();
+        for file in &files {
+            let text = std::fs::read_to_string(file).unwrap();
+            let prod = production_lines(&text);
+            let hits = |needle: &str| prod.iter().filter(|l| l.contains(needle)).count();
+            if hits("Ceiling::new(") + hits("Capabilities {") > 0 {
+                minting.push(file.strip_prefix(crates).unwrap().display().to_string());
+            }
+        }
+        minting.sort();
+        assert_eq!(
+            minting,
+            ["chela-kernel/src/capability.rs", "chela/src/main.rs"]
+        );
+        let main = std::fs::read_to_string(crates.join("chela/src/main.rs")).unwrap();
+        let prod = production_lines(&main);
+        assert!(
+            prod.iter().any(|l| l.contains("Ceiling::new(")),
+            "the scan sees main's mint"
+        );
+        let src = "#[cfg(test)]\nfn t(\n    a: u8,\n) -> u8 {\n    Ceiling::new(x)\n}\nfn p() {}\n";
+        assert_eq!(production_lines(src), ["fn p() {}"]);
     }
 }

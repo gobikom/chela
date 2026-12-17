@@ -417,7 +417,8 @@
 # 14767 -> 14807 (chela#43 P2-c2a fix round 1, Amendment A1, loc_bump): exact +40, a fault paces the mail trigger at 300 s instead of blocking it, the probe-error fault logged per transition, the recovery reset, the cumulative acks_total signal and the MailFaults flag set replacing the single-slot MailFault, clock fault cleared on any clock read, pull fault logged per transition (DRAIN_FAILED latch removed). Measured 14767 at 1545630d, 14807 at this head via scripts/loc-gate.sh. No cap lowered.
 # 14807 -> 15115 (chela#43 P3-a1b chela#48, loc_bump, merged with origin/main ebeb58ea, incl. fix round 1 security re-plan A1): exact +308, capability.rs guarded child spawn PreparedSpawn::spawn_with over a plain-data SpawnRequest (allow-listed flag/value pairs and env keys, cwd inside the granted roots or the parent cwd, granted roots re-checked before exec, inherited capability env scrubbed, HOME/CHELA_HOME and restriction env pinned to the parent, stdio/process group/pre_exec), Spawner (spawn only), SpawnError, Granted::narrow_tools (shrink only). Measured 14807 at origin/main ebeb58ea and 15115 at this head via scripts/loc-gate.sh. No cap lowered.
 # 15115 -> 15410 (chela#43 P3-b1a, Refs #102, loc_bump, incl. fix round 1 re-plan A1): exact +295, capability.rs guarded-spawn hardening before the live wiring: one canonical form for roots (resolved at admit, rendered, re-checked before exec, matched by the cwd check; RootUnresolved at admit), child cwd pinned by a directory fd (fchdir) and re-verified in the child right before exec (Linux; a cwd is refused elsewhere), kernel-owned die_with_parent (Linux PR_SET_PDEATHSIG fail-closed, macOS parent-pid env) replacing the unsafe pre_exec hook, approved absolute program exec'd from its checked canonical path (Ceiling::with_programs, NoApprovedProgram keeps a current_exe failure), Spawner one child per launch with an unreturned child killed and reaped plus the returned-pid check (ForeignChild keeps the cleanup error), Ceiling::tools/approval_tools, ProgramWhy. Measured 15115 at origin/main 1275dbcb and 15410 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 15410
+# 15410 -> 15438 (chela#43 P3-b1b-1, Refs #106 item 1, loc_bump, incl. fix round 1 A1): exact +28, capability.rs CeilingViolation::RootMoved and stored_root (admit grants a held root in the canonical form the parent stored and refuses one that no longer canonicalises to itself, never its new target; narrow_paths matches requests against those verified roots) and the render-owned SUBAGENT_ENV marker. Measured 15410 at origin/main 563e437d and 15438 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 15438
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1950,7 +1951,8 @@ chela-tui = 4500
 # 20051 -> 20060 (chela#43 P2-c1 cancel scope, loc_bump): exact +9, `chela msg cancel` follows the show visibility rule (a hidden id reads as the absent NotFound, nothing changed) with --all-cwd. Measured 20051 at dec2449f, 20060 at this head via scripts/loc-gate.sh. No cap lowered.
 # 20060 -> 20117 (chela#43 P2-c2a mail wake wiring (was 19762 -> 19819 before P2-c1 merged), loc_bump): exact +57, MailPoll (status, probe, trigger) polled by the chela-wake thread, the Mail announce arm and the spawn_wake_thread wiring in proactive.rs and main.rs. Measured 19762 at origin/main a22708c7, 19819 at this head via scripts/loc-gate.sh. No cap lowered.
 # 20117 -> 20120 (chela#43 P2-c2a fix round 1, Amendment A1, loc_bump): exact +3, the chela-wake loop under catch_unwind (log once, mail wake off, STOP enforcement goes on) and the probe Result handed to the trigger. Measured 20117 at the merge 39c24e6, 20120 at this head via scripts/loc-gate.sh. No cap lowered.
-chela = 20120
+# 20120 -> 20136 (chela#43 P3-b1b-1 fix round 1 A1, loc_bump): exact +16 net, subagent_ceiling (the call site's Capabilities from the parsed options, config and confinement), the startup admit probe, and subagent_roots_canonical (a subagent refuses a non-canonical trusted root); the legacy argv builders moved to cfg(test). Measured 20120 at origin/main 563e437d and 20136 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 20136
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2328,7 +2330,8 @@ chela = 20120
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 99128
+max = 99161
+# feat/1388-p3b1b1-ceiling-argv incl. fix round 1: total 99128 -> 99161, the measured total at this head (chela-kernel +28, chela +16, chela-tools -11). Measured 99128 at origin/main 563e437d, 99161 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3b1a-spawn-hardening incl. fix round 1: total 98833 -> 99128, the chela-kernel raise above (+295). Measured 98833 at origin/main 1275dbcb, 99128 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3a1b-guarded-spawn merged with origin/main ebeb58ea, incl. fix round 1: total 98525 -> 98833, the chela-kernel raise above (+308). Measured 98525 at origin/main ebeb58ea, 98833 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p2c2a-mail-wake fix round 1: total 98482 -> 98525, the chela-kernel (+40) and chela (+3) raises above (+43). Measured 98482 at the merge 39c24e6, 98525 at this head via scripts/loc-gate.sh. No cap lowered.

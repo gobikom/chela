@@ -3,7 +3,8 @@
 //! One call = one isolated `chela -p` child process: the definition body as its system
 //! prompt, `--tools` the intersection of the definition and the parent's final enabled
 //! set (never `agent`), the parent's policy flags (`--policy`, `--trusted-path`,
-//! `--profile`, passed through as `passthrough`), no approval channel (a child has no human
+//! `--profile`, all rendered and spawned only by the parent's [`Ceiling`], chela#1388 I2), no
+//! approval channel (a child has no human
 //! to ask, so a tool that needs approval is denied at once; an attended parent's child also
 //! gets `--approval-parent-tools` and a refusing gate, chela#1202), its own events log linked by
 //! `CHELA_PARENT_CALL_ID`. The child's final
@@ -11,16 +12,15 @@
 //! an error. No default wall-clock cap: a child is killed only when its events log shows no
 //! progress for [`STALL`] (heartbeats do not count), or when the caller set `timeout_secs`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io::Read;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use chela_kernel::capability::{Ceiling, Request, SpawnError, SpawnRequest, Spawner};
 use chela_kernel::interrupt::CancellationToken;
 #[cfg(unix)]
 use chela_kernel::interrupt::TERM_GRACE;
@@ -118,14 +118,10 @@ pub struct SubagentContext {
     pub chela_bin: PathBuf,
     pub parent_model: String,
     pub parent_agent_id: String,
-    /// The parent's FINAL enabled tool set: a child can never exceed it.
-    pub enabled: BTreeSet<String>,
-    /// The parent's policy and scope flags for the child (`--policy`, `--trusted-path`,
-    /// `--profile`, ...). The runner adds no `--policy` of its own: the child is never
-    /// looser than the parent. It is never given `--approval-channel` (it has no human);
-    /// an attended parent adds `--approval-parent-tools <csv>` instead, so the child
-    /// refuses through a `RefuseGate` every tool the parent asks a human about (#1202).
-    pub passthrough: Vec<String>,
+    /// The parent's FINAL capabilities (enabled tools, policy and scope flags, approval set):
+    /// the only source of a child's `--tools` and capability flags (an attended parent's
+    /// adds `--approval-parent-tools`, #1202). The runner adds none of its own.
+    pub ceiling: Ceiling,
     pub registry: AgentRegistry,
     /// No-progress limit ([`STALL`] in production; tests shrink it).
     pub stall: Duration,
@@ -140,7 +136,6 @@ pub struct SubagentContext {
     pub background: Arc<Background>,
     /// chela#999 PR-2: the `--proactive` session budget; `None` outside that mode.
     pub budget: Option<Arc<ProactiveBudget>>,
-    pub approval_tools: BTreeSet<String>,
     pub attendance: Option<SpawnAttendance>,
 }
 
@@ -1139,9 +1134,9 @@ impl SubagentContext {
             cap_room: true,
             unattended: !approved && attendance.is_some_and(|a| a.attendance.unattended()),
             write_capable: def.as_ref().is_ok_and(|d| {
-                !allowed_for(d, &self.enabled)
+                !allowed_for(d, self.ceiling.tools())
                     .0
-                    .is_disjoint(&self.approval_tools)
+                    .is_disjoint(self.ceiling.approval_tools())
             }),
             chosen,
         });
@@ -1545,7 +1540,13 @@ impl SubagentContext {
             return Err(ToolError::new(ProactiveBudget::limit_error(&reason)));
         }
         let def = self.definition(&input.subagent_type)?;
-        let (tools, dropped) = allowed_for(&def, &self.enabled);
+        let grant = self.ceiling.admit(&Request::default()).map_err(|v| {
+            let error = format!("subagent refused by capability ceiling: {v} ({CEILING_REMEDY})");
+            self.background.log(format!("[agents] {error}"));
+            ToolError::new(error)
+        })?;
+        let (tools, dropped) = allowed_for(&def, grant.tools());
+        let launch = grant.narrow_tools(&tools).render();
         let model = resolve_model(
             input.model.as_deref(),
             def.model.as_deref(),
@@ -1565,27 +1566,25 @@ impl SubagentContext {
         let stderr_path = scratch.0.join("stderr.log");
         let full_text_path = scratch.0.join("full.txt");
 
-        let mut cmd = Command::new(&self.chela_bin);
-        cmd.arg("--prompt-file").arg(&prompt_file);
-        cmd.arg("--result").arg(&result_path);
-        cmd.arg("--model").arg(&model);
-        cmd.arg("--tools")
-            .arg(tools.iter().cloned().collect::<Vec<_>>().join(","));
-        cmd.arg("--system-prompt-file").arg(&system_file);
-        cmd.args(&self.passthrough);
-        cmd.env("CHELA_EVENT_LOG", "1")
-            .env("CHELA_SUBAGENT_FULL_TEXT", &full_text_path)
-            .env("CHELA_PARENT_CALL_ID", call_id)
-            .env("CHELA_AGENT_ID", &child_agent_id)
-            .env("CHELA_SESSION_NAME", &child_agent_id);
         let stderr = std::fs::File::create(&stderr_path)
             .map_err(|e| ToolError::new(format!("cannot create stderr log: {e}")))?;
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(stderr);
-        #[cfg(unix)]
-        cmd.process_group(0);
-        die_with_parent(&mut cmd)?;
+        let flags = [
+            ("--prompt-file", prompt_file.into_os_string()),
+            ("--result", result_path.clone().into_os_string()),
+            ("--model", model.clone().into()),
+            ("--system-prompt-file", system_file.into_os_string()),
+        ];
+        let env = vec![
+            ("CHELA_EVENT_LOG".into(), "1".into()),
+            (
+                "CHELA_SUBAGENT_FULL_TEXT".into(),
+                full_text_path.clone().into(),
+            ),
+            ("CHELA_PARENT_CALL_ID".into(), call_id.into()),
+            ("CHELA_AGENT_ID".into(), child_agent_id.clone().into()),
+            ("CHELA_SESSION_NAME".into(), child_agent_id.clone().into()),
+        ];
+        let req = child_request(&self.chela_bin, flags, env, stderr);
 
         if let Some((_, error)) = self.launch_refusal() {
             return Err(error);
@@ -1622,18 +1621,26 @@ impl SubagentContext {
             end("error", None, None);
             return Err(self.shutdown_error());
         }
-        let mut child = spawn_with_retry(&mut cmd, || {
+        let cancelled = || {
             self.launch_refusal().is_some()
                 || chela_providers::process_group::shutting_down()
                 || (!approved
-                    && !tools.is_disjoint(&self.approval_tools)
+                    && !tools.is_disjoint(self.ceiling.approval_tools())
                     && self
                         .attendance
                         .as_ref()
                         .is_some_and(|a| a.attendance.unattended()))
-        })
-        .map_err(|e| {
+        };
+        let spawned = launch.spawn_with(req, |s| spawn_with_retry(s, cancelled));
+        let mut child = spawned.map_err(|e| {
             end("error", None, None);
+            let e = match e {
+                SpawnError::Io(e) => e,
+                refused => {
+                    let bin = self.chela_bin.display();
+                    return ToolError::new(format!("cannot start {bin}: refused: {refused}"));
+                }
+            };
             // A retry that stopped because shutdown or a hard STOP began says so, not
             // "spawn interrupted". Only those stops: a real spawn error keeps its cause.
             if e.kind() == std::io::ErrorKind::Interrupted {
@@ -2040,60 +2047,12 @@ enum Wait {
     Failed(String),
 }
 
-/// A SIGKILLed or crashed parent runs no handler, and the child is in its own process
-/// group, so nothing else would signal it. On Linux the kernel does it: SIGKILL to the
-/// child when the parent thread that spawned it exits. That thread is the tool-executor
-/// thread, which lives as long as the blocking call.
-/// chela#1234: a negative `prctl` must fail the spawn. Ignoring it starts a child that
-/// can outlive its parent.
-#[cfg(target_os = "linux")]
-fn pdeathsig_result(rc: libc::c_int) -> std::io::Result<()> {
-    if rc < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn die_with_parent(cmd: &mut Command) -> Result<(), ToolError> {
-    // SAFETY: only async-signal-safe calls (prctl, getppid, _exit) between fork and exec.
-    unsafe {
-        let parent = libc::getpid();
-        cmd.pre_exec(move || {
-            pdeathsig_result(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL))?;
-            // The parent may have died before prctl took effect.
-            if libc::getppid() != parent {
-                libc::_exit(1);
-            }
-            Ok(())
-        });
-    }
-    Ok(())
-}
-
-/// chela#1008: macOS has no `PR_SET_PDEATHSIG`. The child watches its parent itself
-/// ([`watch_parent_from_env`], armed first thing in `main`), so a parent that dies by any
-/// means (a signal, SIGKILL, a panic, a crash) takes the subagent and its groups down.
-#[cfg(target_os = "macos")]
-fn die_with_parent(cmd: &mut Command) -> Result<(), ToolError> {
-    cmd.env(PARENT_PID_ENV, std::process::id().to_string());
-    Ok(())
-}
-
-/// No parent-death mechanism here, so no subagent: one could outlive its parent (fail closed).
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn die_with_parent(_cmd: &mut Command) -> Result<(), ToolError> {
-    Err(ToolError::new(
-        "subagents are refused on this OS: there is no way to stop one outliving its parent",
-    ))
-}
-
-/// The pid a macOS subagent watches (chela#1008); set only by [`die_with_parent`].
+/// The pid a macOS subagent watches (chela#1008); set only by the kernel's `die_with_parent`
+/// (`SpawnRequest::die_with_parent`).
 #[cfg(target_os = "macos")]
 pub const PARENT_PID_ENV: &str = "CHELA_SUBAGENT_PARENT_PID";
 
-/// chela#1008: the child half of the macOS [`die_with_parent`]. With [`PARENT_PID_ENV`]
+/// chela#1008: the child half of the kernel's macOS `die_with_parent`. With [`PARENT_PID_ENV`]
 /// set, a kqueue `EVFILT_PROC`/`NOTE_EXIT` watch on that pid SIGKILLs this process's
 /// tracked groups and its own group when the parent exits; a parent already gone (or a
 /// watch that breaks) does the same. Call before any thread exists (it removes the var)
@@ -2372,8 +2331,36 @@ thread_local! {
     static SUBAGENT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// What an admit refusal tells the model and the log to do about it.
+const CEILING_REMEDY: &str = "the parent's trusted roots, profile or sandbox are unusable or \
+     changed since chela started: restore them or restart chela";
+
+/// The live launch's request: only the operational flags and env (every capability comes from
+/// `render`), stdio null/null/`stderr`, its own process group (the group kill reaps the tree)
+/// and the kernel's die-with-parent. `PR_SET_PDEATHSIG` fires when the spawning thread exits:
+/// `run_parsed_if` spawns and reaps on one thread (the tool executor or the agent's worker).
+fn child_request(
+    bin: &Path,
+    flags: [(&str, std::ffi::OsString); 4],
+    env: Vec<(String, std::ffi::OsString)>,
+    stderr: std::fs::File,
+) -> SpawnRequest {
+    let mut req = SpawnRequest::new(bin);
+    req.args = flags.into_iter().flat_map(|(k, v)| [k.into(), v]).collect();
+    req.env = env;
+    req.stdin = Some(Stdio::null());
+    req.stdout = Some(Stdio::null());
+    req.stderr = Some(stderr.into());
+    #[cfg(unix)]
+    {
+        req.process_group = Some(0);
+    }
+    req.die_with_parent = true;
+    req
+}
+
 /// ETXTBSY: another thread's fork can briefly hold a just-written script open.
-fn spawn_with_retry(cmd: &mut Command, cancelled: impl Fn() -> bool) -> std::io::Result<Child> {
+fn spawn_with_retry(s: &mut Spawner, cancelled: impl Fn() -> bool) -> std::io::Result<Child> {
     let mut tries = 0;
     // Once per call, not per ETXTBSY retry: a retry is the same attempt.
     #[cfg(test)]
@@ -2386,7 +2373,7 @@ fn spawn_with_retry(cmd: &mut Command, cancelled: impl Fn() -> bool) -> std::io:
                 "spawn interrupted",
             ));
         }
-        match cmd.spawn() {
+        match s.spawn() {
             #[cfg(unix)]
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 5 => {
                 tries += 1;
@@ -2716,8 +2703,36 @@ fn fallback_warning(read_error: Option<&std::io::Error>, stderr_path: &Path) -> 
 mod tests {
     #![cfg(unix)]
     use super::*;
+    use crate::agent_defs::chela_tool_name;
+    use chela_kernel::capability::{Capabilities, PolicyLevel};
+    use std::collections::BTreeSet;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
+
+    /// The ceiling of a fixture runner in `dir`: `read_file`, `bash` and `agent`, the canonical
+    /// `proj` as its one trusted root, no policy flag (an auto-detected allow-all), the fake
+    /// chela approved. `edit` adjusts the capabilities first.
+    fn fixture_ceiling(dir: &Path, edit: impl FnOnce(&mut Capabilities)) -> Ceiling {
+        let mut caps = Capabilities {
+            tools: ["read_file", "bash", "agent"].map(String::from).into(),
+            policy: PolicyLevel::AllowAll,
+            policy_explicit: false,
+            profile: None,
+            trusted_paths: vec![dir.join("proj").canonicalize().expect("root")],
+            sandbox: None,
+            gh_flags: vec![],
+            tmux_flags: vec![],
+            approval_tools: BTreeSet::new(),
+            attended: false,
+            subscription_auth: false,
+            session_id: None,
+        };
+        edit(&mut caps);
+        let ceiling = Ceiling::new(caps, chela_tool_name);
+        ceiling
+            .with_programs(&[dir.join("fake-chela")])
+            .expect("absolute")
+    }
 
     #[test]
     fn t_proposal_payload_is_canonical() {
@@ -2760,7 +2775,7 @@ mod tests {
             std::fs::write(
                 &bin,
                 format!(
-                    "#!/bin/sh\necho \"$@\" > \"{}/argv\"\n{script}\n",
+                    "#!/bin/sh\necho \"$@\" > \"{0}/argv\"\nprintf '%s\\0' \"$@\" > \"{0}/argv0\"\n{script}\n",
                     dir.display()
                 ),
             )
@@ -2774,11 +2789,7 @@ mod tests {
                 chela_bin: self.dir.join("fake-chela"),
                 parent_model: "claude-sonnet-5".to_string(),
                 parent_agent_id: "parent".to_string(),
-                enabled: ["read_file", "bash", "agent"]
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-                passthrough: vec!["--trusted-path".to_string(), "/x".to_string()],
+                ceiling: fixture_ceiling(&self.dir, |_| {}),
                 registry: AgentRegistry::discover(&self.dir.join("proj"), None),
                 stall: Duration::from_secs(20),
                 caller_timeout_floor: caller_timeout_floor(None),
@@ -2787,13 +2798,23 @@ mod tests {
                 on_note: None,
                 background: Arc::default(),
                 budget: None,
-                approval_tools: BTreeSet::new(),
                 attendance: None,
             }
         }
 
         fn argv(&self) -> String {
             std::fs::read_to_string(self.dir.join("argv")).expect("argv")
+        }
+
+        /// The exact argv of the last fake-chela run.
+        fn argv0(&self) -> Vec<String> {
+            let raw = std::fs::read_to_string(self.dir.join("argv0")).expect("argv0");
+            raw.split_terminator('\0').map(str::to_owned).collect()
+        }
+
+        fn root(&self) -> String {
+            let root = self.dir.join("proj").canonicalize().expect("root");
+            root.to_str().expect("utf-8").to_owned()
         }
     }
 
@@ -2828,13 +2849,105 @@ mod tests {
         assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before + 1);
     }
 
+    /// C17: a definition tool the parent lacks (`Write`) is dropped with a warning, never
+    /// passed down; the grant is narrowed to the definition's tools.
     #[test]
-    fn child_success_returns_summary_with_header_and_dropped_warning() {
+    fn def_tool_parent_lacks_is_dropped_with_warning() {
         let f = Fixture::new("ok", &writes("all good"));
         let out = f.ctx().run_blocking("toolu_1", CALL).expect("ok");
         assert!(out.starts_with("[subagent rev · claude-sonnet-5"), "{out}");
         assert!(out.contains("dropped: write_file"), "{out}");
         assert!(out.ends_with("all good"), "{out}");
+        let argv = f.argv0();
+        assert!(
+            argv.windows(2).any(|w| w == ["--tools", "read_file"]),
+            "{argv:?}"
+        );
+    }
+
+    /// C15 (I2): the child's argv is the caller's operational flags, then exactly what the
+    /// ceiling renders for the narrowed grant (the same launch spawned bare records it).
+    #[test]
+    fn child_argv_tail_equals_render() {
+        let f = Fixture::new("c15", &writes("x"));
+        let edit = |c: &mut Capabilities| {
+            c.policy = PolicyLevel::Headless;
+            c.profile = Some("plan".into());
+            c.gh_flags = vec!["--no-gh".into()];
+            c.tmux_flags = vec!["--allow-tmux".into(), "/s".into()];
+            c.approval_tools = ["bash".to_string()].into();
+            (c.attended, c.subscription_auth) = (true, true);
+        };
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, edit);
+        ctx.run_blocking("toolu_c15", CALL).expect("ok");
+        let live = f.argv0();
+        let grant = fixture_ceiling(&f.dir, edit)
+            .admit(&Request::default())
+            .unwrap();
+        let bare = grant
+            .narrow_tools(&["read_file".to_string()].into())
+            .render();
+        let req = SpawnRequest::new(f.dir.join("fake-chela"));
+        let mut child = bare
+            .spawn_with(req, |s| spawn_with_retry(s, || false))
+            .unwrap();
+        child.wait().expect("bare run");
+        let flags: Vec<&str> = live.iter().step_by(2).take(4).map(String::as_str).collect();
+        let want = [
+            "--prompt-file",
+            "--result",
+            "--model",
+            "--system-prompt-file",
+        ];
+        assert_eq!(flags, want, "{live:?}");
+        assert_eq!(live[8..], f.argv0()[..], "the tail is render's");
+        assert!(
+            live.windows(2).any(|w| w == ["--profile", "plan"]),
+            "{live:?}"
+        );
+    }
+
+    /// I2-live: the child is its own process-group leader (the group kill reaps the tree)
+    /// and dies with its parent; both are set on the request the live path builds.
+    #[test]
+    fn live_request_dies_with_parent_in_its_own_group() {
+        let f = Fixture::new("req", "exit 0");
+        let stderr = std::fs::File::create(f.dir.join("stderr")).expect("stderr");
+        let flags = [
+            "--prompt-file",
+            "--result",
+            "--model",
+            "--system-prompt-file",
+        ];
+        let req = child_request(
+            Path::new("/c"),
+            flags.map(|k| (k, "v".into())),
+            vec![],
+            stderr,
+        );
+        assert!(req.die_with_parent);
+        assert_eq!(req.process_group, Some(0));
+        assert_eq!(req.args.len(), 8);
+    }
+
+    #[test]
+    fn admit_violation_surfaces_as_tool_error() {
+        let f = Fixture::new("violation", &writes("x"));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |c| c.trusted_paths = vec!["rel".into()]);
+        let error = ctx
+            .run_blocking("c", CALL)
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            error.contains(
+                "subagent refused by capability ceiling: a parent trusted root is unusable"
+            ),
+            "{error}"
+        );
+        assert!(error.contains("restart chela"), "a remedy: {error}");
+        assert!(!f.dir.join("argv").exists(), "no child may start");
     }
 
     #[test]
@@ -2985,8 +3098,9 @@ mod tests {
         let argv = f.argv();
         // Exactly `read_file`: the definition's `Write` is not in the parent set, `bash`
         // is not in the definition, and `agent` is never passed down.
+        let root = f.root();
         assert!(
-            argv.contains("--tools read_file --system-prompt-file"),
+            argv.contains(&format!("--tools read_file --trusted-path {root}")),
             "{argv}"
         );
         assert!(argv.contains("--system-prompt-file"), "{argv}");
@@ -2994,7 +3108,6 @@ mod tests {
             argv.contains("--model claude-sonnet-5"),
             "model alias resolved: {argv}"
         );
-        assert!(argv.contains("--trusted-path /x"), "{argv}");
         assert!(
             argv.contains("--prompt-file"),
             "prompt stays out of argv: {argv}"
@@ -3007,28 +3120,28 @@ mod tests {
     }
 
     #[test]
-    fn child_argv_carries_the_parents_policy_flags_verbatim() {
-        for flags in [
-            vec!["--policy", "allow-all", "--profile", "readonly"],
-            vec!["--policy", "headless", "--trusted-path", "/x"],
-        ] {
-            let f = Fixture::new("policy", &writes("x"));
-            let mut ctx = f.ctx();
-            ctx.passthrough = flags.iter().map(ToString::to_string).collect();
-            ctx.run_blocking("toolu_p", CALL).expect("ok");
-            let argv = f.argv();
-            assert!(argv.contains(&flags.join(" ")), "{flags:?} in {argv}");
-            assert_eq!(argv.matches("--policy").count(), 1, "one policy: {argv}");
-        }
+    fn child_argv_carries_the_parents_policy_flags() {
+        let f = Fixture::new("policy", &writes("x"));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |c| {
+            (c.policy, c.policy_explicit) = (PolicyLevel::Headless, true);
+            c.profile = Some("plan".into());
+        });
+        ctx.run_blocking("toolu_p", CALL).expect("ok");
+        let argv = f.argv();
+        let want = format!(
+            "--trusted-path {} --policy headless --profile plan",
+            f.root()
+        );
+        assert!(argv.contains(&want), "{want} in {argv}");
+        assert_eq!(argv.matches("--policy").count(), 1, "one policy: {argv}");
     }
 
     #[test]
     fn child_gets_no_policy_flag_the_parent_did_not_have() {
         // The runner itself never adds `--policy`: with none passed down, none is sent.
         let f = Fixture::new("nopolicy", &writes("x"));
-        let mut ctx = f.ctx();
-        ctx.passthrough.clear();
-        ctx.run_blocking("toolu_n", CALL).expect("ok");
+        f.ctx().run_blocking("toolu_n", CALL).expect("ok");
         assert!(!f.argv().contains("--policy"), "{}", f.argv());
     }
 
@@ -3946,13 +4059,6 @@ mod tests {
         assert!(!alive(&pid.to_string()), "child survived");
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn pdeathsig_result_fails_closed_on_a_negative_prctl() {
-        assert!(pdeathsig_result(0).is_ok());
-        assert!(pdeathsig_result(-1).is_err());
-    }
-
     /// chela#1173 (C3): a later fatal with a non-string message keeps the earlier string.
     #[test]
     fn c3_non_string_fatal_message_keeps_the_earlier_string() {
@@ -4202,7 +4308,7 @@ mod tests {
         assert!(out.contains("done"), "{out}");
         let argv = f.argv();
         assert!(
-            argv.contains("--tools bash,read_file --system-prompt-file"),
+            argv.contains("--tools bash,read_file --trusted-path"),
             "{argv}"
         );
     }
@@ -5580,7 +5686,7 @@ mod tests {
         let f = Fixture::new("gate-read", &writes("done"));
         let (mut ctx, budget, seen) = budgeted(&f, with_spawns(1));
         let config = Arc::get_mut(&mut ctx).unwrap();
-        config.approval_tools.insert("bash".into());
+        config.ceiling = fixture_ceiling(&f.dir, |c| c.approval_tools = ["bash".into()].into());
         config.attendance = Some(SpawnAttendance {
             replay: SpawnReplay::default(),
             attendance: Arc::new(Unattended),
@@ -5625,7 +5731,8 @@ mod tests {
             rows: Mutex::default(),
         });
         let ctx = Arc::get_mut(ctx).unwrap();
-        ctx.approval_tools.insert("bash".into());
+        let dir = ctx.chela_bin.parent().expect("fixture dir");
+        ctx.ceiling = fixture_ceiling(dir, |c| c.approval_tools = ["bash".into()].into());
         ctx.attendance = Some(SpawnAttendance {
             replay: SpawnReplay::default(),
             attendance: probe.clone(),
