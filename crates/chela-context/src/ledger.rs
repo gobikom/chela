@@ -258,7 +258,15 @@ impl LedgerError {
             Self::UnreadableStatus { .. } | Self::UnreadableField { .. } => {
                 LedgerErrorKind::UnreadableField
             }
-            _ => LedgerErrorKind::Ledger,
+            Self::NotFound
+            | Self::AlreadyTerminal
+            | Self::StaleLease
+            | Self::InvalidTransition { .. }
+            | Self::DedupeConflict { .. }
+            | Self::InvalidSpec(_)
+            | Self::SpecTooLarge
+            | Self::InvalidTtl
+            | Self::Entropy(_) => LedgerErrorKind::Ledger,
         }
     }
 }
@@ -1228,7 +1236,8 @@ pub fn get(db: &Connection, id: i64) -> Result<Option<TaskRow>, LedgerError> {
     Ok(db.query_row(&sql, [id], task_row).optional()?)
 }
 
-/// Tasks matching every `Some` filter, newest first, at most `clamp(limit, 1, 1000)`.
+/// Tasks matching every `Some` filter, newest first, at most `limit` (1 to 1000; a limit outside
+/// it is `InvalidSpec`, never silently clamped).
 pub fn list(db: &Connection, f: &ListFilter) -> Result<Vec<TaskRow>, LedgerError> {
     let sql = format!(
         "SELECT {TASK_COLS} FROM ledger_tasks WHERE (?1 IS NULL OR cwd=?1) \
@@ -1236,7 +1245,10 @@ pub fn list(db: &Connection, f: &ListFilter) -> Result<Vec<TaskRow>, LedgerError
          AND (?4 IS NULL OR batch_id=?4) ORDER BY id DESC LIMIT ?5"
     );
     let status = f.status.map(TaskStatus::as_str);
-    let limit = f.limit.clamp(1, 1000);
+    if !(1..=1000).contains(&f.limit) {
+        return Err(LedgerError::InvalidSpec("limit must be 1..=1000".into()));
+    }
+    let limit = f.limit;
     let cwd = f.cwd.as_deref().map(canon_str).transpose()?;
     if let Some(c) = &cwd {
         note_hidden_legacy(db, c);
@@ -1342,6 +1354,8 @@ impl QueueDigest {
 pub struct LedgerDigest {
     queues: Vec<QueueDigest>,
     truncated: bool,
+    clamped: bool,
+    hidden: HiddenLegacy,
 }
 
 impl LedgerDigest {
@@ -1352,10 +1366,18 @@ impl LedgerDigest {
     pub fn truncated(&self) -> bool {
         self.truncated
     }
+    /// A [`DigestOpts`] cap was above its ceiling and the ceiling was used.
+    pub fn clamped(&self) -> bool {
+        self.clamped
+    }
+    /// Rows under another spelling of this directory that no canonical read sees.
+    pub fn hidden_legacy(&self) -> &HiddenLegacy {
+        &self.hidden
+    }
 
     /// Deterministic compact text (queues by raw name, statuses in enum order). No framing.
     pub fn render(&self) -> String {
-        if self.queues.is_empty() && !self.truncated {
+        if self.queues.is_empty() && !self.truncated && self.hidden.is_clear() {
             return "ledger: no tasks\n".into();
         }
         let mut out = String::new();
@@ -1377,6 +1399,13 @@ impl LedgerDigest {
             for (id, why) in &q.blocked {
                 out.push_str(&format!("  blocked #{id}: {why}\n"));
             }
+        }
+        if let Some(line) = self.hidden.marker() {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        if self.clamped {
+            out.push_str("(caps clamped)\n");
         }
         if self.truncated {
             out.push_str("(truncated)\n");
@@ -1434,11 +1463,27 @@ fn safe_text(s: &str, cap: usize) -> String {
     crate::mailbox::escape_forged_openers(&sanitize(s, cap))
 }
 
-/// The queue name as shown. `:` and `=` become `_` (a name cannot forge `queue x: done=9` on the
+/// A character that reads as `:` or `=` after folding: one whose NFKC form holds either (the
+/// full-width and small forms, `⩴`) or a look-alike NFKC leaves alone (ratio, modifier colon).
+fn colon_or_equals(c: char) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    matches!(
+        c,
+        '\u{2d0}' | '\u{589}' | '\u{2236}' | '\u{a789}' | '\u{a78a}' | '\u{fe66}' | '\u{1f7f0}'
+    ) || std::iter::once(c).nfkc().any(|f| f == ':' || f == '=')
+}
+
+/// The queue name as shown. `:` and `=` (and what folds to them) become `_` (a name cannot forge `queue x: done=9` on the
 /// render line) and forged mail openers are escaped; a name any of that changed ends in `~`
 /// (which sanitizing never leaves in text), so it cannot pass for an unchanged name.
 fn show_queue(raw: &str) -> String {
-    let flat = |cap| safe_text(&raw.replace([':', '='], "_"), cap);
+    let flat = |cap| {
+        let calm: String = raw
+            .chars()
+            .map(|c| if colon_or_equals(c) { '_' } else { c })
+            .collect();
+        safe_text(&calm, cap)
+    };
     let s = flat(MAX_QUEUE_CHARS);
     if s == raw {
         s
@@ -1493,12 +1538,17 @@ pub fn digest(
     opts: &DigestOpts,
 ) -> Result<LedgerDigest, LedgerError> {
     let cwd = canon.as_str();
+    let clamped = opts.max_queues > MAX_QUEUES_CAP
+        || opts.max_blocked_per_queue > MAX_BLOCKED_CAP
+        || opts.max_reason_chars > MAX_REASON_CAP;
     let opts = &DigestOpts {
         max_queues: opts.max_queues.min(MAX_QUEUES_CAP),
         max_blocked_per_queue: opts.max_blocked_per_queue.min(MAX_BLOCKED_CAP),
         max_reason_chars: opts.max_reason_chars.min(MAX_REASON_CAP),
         ..opts.clone()
     };
+    // Before the read transaction: the scan touches the file system and must not pin a snapshot.
+    let hidden = scan_hidden_legacy(db, canon);
     let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Deferred)?;
     let has = |name: &str| -> rusqlite::Result<bool> {
         let sql = "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name = ?1 COLLATE NOCASE";
@@ -1512,8 +1562,12 @@ pub fn digest(
             return Err(LedgerError::Inconsistent { task_id: 0, why });
         }
     }
-    note_hidden_legacy(&tx, canon);
-    let mut out = LedgerDigest::default();
+    with_note(|n| n.announce(&hidden, &mut std::io::stderr()));
+    let mut out = LedgerDigest {
+        clamped,
+        hidden,
+        ..LedgerDigest::default()
+    };
     let mut raw_queues: Vec<String> = Vec::new();
     {
         let mut stmt = tx.prepare(
@@ -1618,51 +1672,159 @@ pub fn digest(
     Ok(out)
 }
 
-/// Distinct stored cwds one [`hidden_legacy_rows`] scan looks at.
-const LEGACY_SCAN_CWDS: i64 = 256;
+/// Stored cwds one [`scan_hidden_legacy`] resolves; a ledger with more is reported as capped.
+const LEGACY_SCAN_CWDS: usize = 256;
 
-/// Rows stored under another spelling of `cwd` (an alias or a symlink an earlier version wrote
-/// raw): the canonical readers never match them (I1-cwd). One grouped query over the stored
-/// cwds, each resolved once; a cwd that no longer resolves, or is relative, is not counted.
-fn hidden_legacy_rows(db: &Connection, cwd: &CanonCwd) -> rusqlite::Result<u64> {
-    let mut stmt =
-        db.prepare("SELECT cwd, COUNT(*) FROM ledger_tasks WHERE cwd <> ?1 GROUP BY cwd LIMIT ?2")?;
-    let groups = stmt
-        .query_map(params![cwd.0, LEGACY_SCAN_CWDS], |r| {
+/// What a scoped read cannot see (chela#127): rows stored under another spelling of its directory.
+/// `unknown` rows sit under a cwd that no longer resolves, so they may or may not be this
+/// directory's; they are never counted as "not hidden". `failed` is a scan that did not finish.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HiddenLegacy {
+    pub rows: u64,
+    pub unknown: u64,
+    /// More than [`LEGACY_SCAN_CWDS`] other cwds exist, so the counts are lower bounds.
+    pub capped: bool,
+    pub failed: Option<StoreErrorKind>,
+}
+
+impl HiddenLegacy {
+    pub fn is_clear(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The fixed digest line that keeps hidden work from reading as none; `None` when clear.
+    pub fn marker(&self) -> Option<String> {
+        if self.is_clear() {
+            return None;
+        }
+        let at_least = if self.capped { "\u{2265}" } else { "" };
+        let mut out = format!("hidden_legacy_rows: {at_least}{}", self.rows);
+        if self.unknown > 0 {
+            out.push_str(&format!(" unknown={}", self.unknown));
+        }
+        if let Some(kind) = self.failed {
+            out.push_str(&format!(" scan_failed={}", kind.as_str()));
+        }
+        let capped = if self.capped { "scan capped; " } else { "" };
+        out.push_str(&format!(" ({capped}see chela tasks list --all-cwd)"));
+        Some(out)
+    }
+}
+
+/// One query over the stored cwds other than `cwd` (ordered, so the cap is stable), each resolved
+/// once. A scan that fails reports it in `failed`, never as "nothing hidden".
+fn scan_hidden_legacy(db: &Connection, cwd: &CanonCwd) -> HiddenLegacy {
+    #[cfg(test)]
+    SCANS.with(|c| c.set(c.get() + 1));
+    let groups = (|| {
+        let mut stmt = db.prepare(
+            "SELECT cwd, COUNT(*) FROM ledger_tasks WHERE cwd <> ?1 GROUP BY cwd ORDER BY cwd LIMIT ?2",
+        )?;
+        let limit = i64::try_from(LEGACY_SCAN_CWDS + 1).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![cwd.0, limit], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let same = |c: &str| CanonCwd::resolve(std::path::Path::new(c)).is_ok_and(|r| r == *cwd);
-    let hidden = groups.iter().filter(|(c, _)| same(c));
-    Ok(hidden.map(|(_, n)| u64::try_from(*n).unwrap_or(0)).sum())
-}
-
-fn hidden_legacy_message(n: u64) -> String {
-    format!(
-        "[chela] ledger: {n} row(s) stored under a non-canonical spelling of this directory are          hidden from scoped reads; see `chela tasks list --all-cwd`"
-    )
-}
-
-/// The one-time diagnostic (chela#127): the first scoped read of this process runs
-/// [`hidden_legacy_rows`] and says so on `out` when it finds any; `checked` makes it once, so
-/// it costs one query per process. A failed scan is not a failed read: it says nothing.
-fn warn_hidden_legacy(
-    checked: &std::sync::atomic::AtomicBool,
-    db: &Connection,
-    cwd: &CanonCwd,
-    out: &mut dyn std::io::Write,
-) {
-    if checked.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return;
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    })();
+    let mut out = HiddenLegacy::default();
+    let groups = match groups {
+        Ok(g) => g,
+        Err(e) => {
+            out.failed = Some(StoreError::from(e).kind());
+            return out;
+        }
+    };
+    out.capped = groups.len() > LEGACY_SCAN_CWDS;
+    for (stored, n) in groups.iter().take(LEGACY_SCAN_CWDS) {
+        let n = u64::try_from(*n).unwrap_or(0);
+        match CanonCwd::resolve(std::path::Path::new(stored)) {
+            Ok(real) if real == *cwd => out.rows += n,
+            Ok(_) => {}
+            Err(_) => out.unknown += n,
+        }
     }
-    if let Ok(n @ 1..) = hidden_legacy_rows(db, cwd) {
-        let _ = writeln!(out, "{}", hidden_legacy_message(n));
+    out
+}
+
+fn hidden_legacy_message(h: &HiddenLegacy) -> String {
+    let marker = h.marker().unwrap_or_default();
+    format!("[chela] ledger: rows are hidden from scoped reads: {marker}")
+}
+
+/// The once-per-process stderr notice. It is spent only by a finished scan; a failed scan says
+/// so on one line and is tried again by the next read, at most `MAX_FAILED_SCANS` times.
+struct LegacyNote {
+    done: std::sync::atomic::AtomicBool,
+    failed: std::sync::atomic::AtomicU32,
+}
+
+const MAX_FAILED_SCANS: u32 = 3;
+
+impl LegacyNote {
+    const fn new() -> Self {
+        Self {
+            done: std::sync::atomic::AtomicBool::new(false),
+            failed: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    fn reset(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.done.store(false, Relaxed);
+        self.failed.store(0, Relaxed);
+    }
+
+    fn spent(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.done.load(Relaxed) || self.failed.load(Relaxed) >= MAX_FAILED_SCANS
+    }
+
+    fn announce(&self, h: &HiddenLegacy, out: &mut dyn std::io::Write) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.spent() {
+            return;
+        }
+        if let Some(kind) = h.failed {
+            let n = self.failed.fetch_add(1, Relaxed) + 1;
+            let _ = writeln!(
+                out,
+                "[chela] ledger: could not check for hidden legacy rows ({}), attempt {n} of {MAX_FAILED_SCANS}",
+                kind.as_str()
+            );
+            return;
+        }
+        self.done.store(true, Relaxed);
+        if !h.is_clear() {
+            let _ = writeln!(out, "{}", hidden_legacy_message(h));
+        }
     }
 }
 
+#[cfg(not(test))]
+fn with_note<R>(f: impl FnOnce(&LegacyNote) -> R) -> R {
+    static NOTE: LegacyNote = LegacyNote::new();
+    f(&NOTE)
+}
+
+/// Per thread in tests, so parallel tests do not spend each other's notice.
+#[cfg(test)]
+fn with_note<R>(f: impl FnOnce(&LegacyNote) -> R) -> R {
+    thread_local!(static NOTE: LegacyNote = const { LegacyNote::new() });
+    NOTE.with(f)
+}
+
+#[cfg(test)]
+thread_local!(static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// The notice for a reader that does not digest: scans only while the notice is unspent. The
+/// writers call it before they take the write lock.
 fn note_hidden_legacy(db: &Connection, cwd: &CanonCwd) {
-    static CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    warn_hidden_legacy(&CHECKED, db, cwd, &mut std::io::stderr());
+    with_note(|n| {
+        if !n.spent() {
+            n.announce(&scan_hidden_legacy(db, cwd), &mut std::io::stderr());
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2574,7 +2736,7 @@ mod tests {
     }
 
     #[test]
-    fn list_limit_is_clamped() {
+    fn list_limit_outside_its_range_is_refused_not_clamped() {
         let mut db = open("rd-limit");
         let ts: Vec<NewTask> = (0..1001).map(|_| task(None, "{}")).collect();
         batch(&mut db, &ts).unwrap();
@@ -2586,12 +2748,15 @@ mod tests {
                     ..ListFilter::default()
                 },
             )
-            .unwrap()
-            .len()
+            .map(|rows| rows.len())
         };
-        assert_eq!(n(0), 1);
-        assert_eq!(n(5000), 1000);
-        assert_eq!(n(7), 7);
+        for bad in [0, 1001, 5000] {
+            assert!(matches!(n(bad), Err(LedgerError::InvalidSpec(_))), "{bad}");
+        }
+        assert_eq!(
+            (n(1000).unwrap(), n(7).unwrap(), n(1).unwrap()),
+            (1000, 7, 1)
+        );
     }
 
     #[test]
@@ -4372,7 +4537,17 @@ mod tests {
             assert_eq!(token(wal), "readonly_wal", "{wal}");
         }
         assert_eq!(token(ffi::SQLITE_CANTOPEN), "cannot_open");
-        assert_eq!(token(ffi::SQLITE_IOERR), "sql");
+        assert_eq!(token(ffi::SQLITE_IOERR), "io_failure");
+        assert_eq!(token(ffi::SQLITE_IOERR_SHORT_READ), "io_failure");
+        assert_eq!(token(ffi::SQLITE_FULL), "disk_full");
+        assert_eq!(token(ffi::SQLITE_TOOBIG), "other");
+        let other = sql(ffi::SQLITE_TOOBIG).kind();
+        assert_eq!(
+            other,
+            LedgerErrorKind::Store(StoreErrorKind::Other(ffi::SQLITE_TOOBIG))
+        );
+        let plain = LedgerError::from(rusqlite::Error::QueryReturnedNoRows);
+        assert_eq!(plain.kind().as_str(), "sql");
         let typed = sql(ffi::SQLITE_CORRUPT).kind();
         assert_eq!(typed, LedgerErrorKind::Store(StoreErrorKind::Corrupt));
         let io = |k| LedgerError::Store(std::io::Error::from(k).into());
@@ -4734,9 +4909,9 @@ mod tests {
         assert_eq!(counts(&db), (1, 1));
     }
 
-    #[test]
-    fn hidden_legacy_rows_are_counted_and_said_once() {
-        let db = open("cwd-hidden");
+    /// A db with 2 alias rows of `cw("hid")`, one canonical, one other-project, one relative, one gone.
+    fn legacy_db(name: &str) -> Connection {
+        let db = open(name);
         let real = cwd_dir("hid");
         cwd_dir("hid/x");
         insert_raw(&db, &format!("{real}/x/.."), Some("a"));
@@ -4744,28 +4919,138 @@ mod tests {
         insert_raw(&db, &real, Some("canonical"));
         insert_raw(&db, &cwd_dir("hid-other"), Some("other"));
         insert_raw(&db, "relative/legacy", Some("rel"));
+        insert_raw(&db, &format!("{real}/deleted"), Some("gone"));
+        db
+    }
+
+    #[test]
+    fn hidden_legacy_scan_counts_hidden_and_unknown_rows() {
+        let db = legacy_db("cwd-hidden");
+        let h = scan_hidden_legacy(&db, &cw("hid"));
+        assert_eq!((h.rows, h.unknown, h.capped, h.failed), (2, 2, false, None));
+        let line = h.marker().unwrap();
+        assert_eq!(
+            line,
+            "hidden_legacy_rows: 2 unknown=2 (see chela tasks list --all-cwd)"
+        );
+        let other = scan_hidden_legacy(&db, &cw("hid-other"));
+        assert_eq!((other.rows, other.unknown), (0, 2));
+        let clean = scan_hidden_legacy(&open("cwd-clean"), &cw("hid"));
+        assert!(clean.is_clear() && clean.marker().is_none());
+    }
+
+    #[test]
+    fn hidden_legacy_scan_caps_in_a_stable_order_and_says_so() {
+        let db = open("cwd-cap");
+        let real = cwd_dir("capd");
+        cwd_dir("capd/x");
+        // 300 unrelated stored cwds sort after the alias: the ordered scan still reaches it.
+        insert_raw(&db, &format!("{real}/x/.."), Some("alias"));
+        for i in 0..300 {
+            insert_raw(&db, &format!("/zz-legacy-{i:03}"), None);
+        }
+        let h = scan_hidden_legacy(&db, &cw("capd"));
+        assert_eq!((h.rows, h.capped), (1, true));
+        let line = h.marker().unwrap();
+        assert!(line.starts_with("hidden_legacy_rows: \u{2265}1 "), "{line}");
+        assert!(line.contains("scan capped"), "{line}");
+    }
+
+    #[test]
+    fn hidden_legacy_scan_failure_is_reported_not_clear() {
+        let bare = Connection::open_in_memory().unwrap();
+        let h = scan_hidden_legacy(&bare, &cw("hid"));
+        assert!(h.failed.is_some() && !h.is_clear());
+        assert!(h.marker().unwrap().contains("scan_failed="));
+    }
+
+    #[test]
+    fn hidden_legacy_notice_is_spent_only_by_a_finished_scan() {
+        let db = legacy_db("cwd-notice");
+        let bare = Connection::open_in_memory().unwrap();
+        let note = LegacyNote::new();
+        let mut out = Vec::new();
         let here = cw("hid");
-        assert_eq!(hidden_legacy_rows(&db, &here).unwrap(), 2);
-        assert_eq!(hidden_legacy_rows(&db, &cw("hid-other")).unwrap(), 0);
-        let (flag, mut out) = (std::sync::atomic::AtomicBool::new(false), Vec::new());
-        warn_hidden_legacy(&flag, &db, &here, &mut out);
-        warn_hidden_legacy(&flag, &db, &here, &mut out);
+        // Three failed scans print one line each and are the last ones tried.
+        for _ in 0..3 {
+            note.announce(&scan_hidden_legacy(&bare, &here), &mut out);
+        }
+        note.announce(&scan_hidden_legacy(&bare, &here), &mut out);
+        let said = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        assert_eq!(said.lines().count(), 3, "{said}");
+        assert!(said.contains("attempt 3 of 3"), "{said}");
+        assert!(note.spent());
+        // A failure then a success: the failure does not spend it, the success does, once.
+        let note = LegacyNote::new();
+        note.announce(&scan_hidden_legacy(&bare, &here), &mut out);
+        assert!(!note.spent());
+        note.announce(&scan_hidden_legacy(&db, &here), &mut out);
+        note.announce(&scan_hidden_legacy(&db, &here), &mut out);
         let said = String::from_utf8(out).unwrap();
-        assert_eq!(said.lines().count(), 1, "{said}");
+        assert_eq!(said.lines().count(), 2, "{said}");
+        let last = said.lines().last().unwrap();
+        assert_eq!(
+            last,
+            "[chela] ledger: rows are hidden from scoped reads: hidden_legacy_rows: 2 unknown=2 (see chela tasks list --all-cwd)"
+        );
+        // A clean ledger spends it and says nothing.
+        let (note, mut out) = (LegacyNote::new(), Vec::new());
+        note.announce(&scan_hidden_legacy(&open("cwd-q"), &here), &mut out);
+        assert!(out.is_empty() && note.spent());
+    }
+
+    /// Each of the four scoped readers runs the scan (the notice is reset before each call).
+    #[test]
+    fn every_scoped_reader_runs_the_hidden_legacy_scan() {
+        let mut db = legacy_db("cwd-wiring");
+        let (real, clock) = (cwd_dir("hid"), FakeClock::new(1_000));
+        let scans = || SCANS.with(std::cell::Cell::get);
+        let reset = || with_note(LegacyNote::reset);
+        let mut check = |name: &str, run: &mut dyn FnMut(&mut Connection)| {
+            reset();
+            let before = scans();
+            run(&mut db);
+            assert_eq!(scans(), before + 1, "{name}");
+        };
+        check("lease_next", &mut |db| {
+            lg(db, &clock).lease_next(&real, "q", "w", TTL).unwrap();
+        });
+        check("reclaim_expired", &mut |db| {
+            lg(db, &clock).reclaim_expired(&real, "q", "s").unwrap();
+        });
+        check("list", &mut |db| {
+            let f = ListFilter {
+                cwd: Some(real.clone()),
+                ..ListFilter::default()
+            };
+            list(db, &f).unwrap();
+        });
+        check("digest", &mut |db| {
+            let d = digest(db, &cw("hid"), &DigestOpts::new(2_000)).unwrap();
+            assert_eq!(d.hidden_legacy().rows, 2);
+        });
+    }
+
+    /// The digest the model reads says hidden work exists; "no tasks" is only for a clear ledger.
+    #[test]
+    fn digest_carries_the_hidden_legacy_marker() {
+        let db = legacy_db("cwd-marker");
+        let d = digest(&db, &cw("hid"), &DigestOpts::new(2_000)).unwrap();
+        let text = d.render();
         assert!(
-            said.contains("2 row(s)") && said.contains("--all-cwd"),
-            "{said}"
+            text.contains("hidden_legacy_rows: 2 unknown=2 (see chela tasks list --all-cwd)\n"),
+            "{text}"
         );
-        // A clean ledger says nothing, and a failed scan is not an error.
-        let (flag, mut out) = (std::sync::atomic::AtomicBool::new(false), Vec::new());
-        warn_hidden_legacy(&flag, &db, &cw("hid-other"), &mut out);
-        warn_hidden_legacy(
-            &flag,
-            &Connection::open_in_memory().unwrap(),
-            &here,
-            &mut out,
-        );
-        assert!(out.is_empty());
+        assert!(!text.contains("no tasks"));
+        let alone = digest(&db, &cw("hid-other"), &DigestOpts::new(2_000)).unwrap();
+        assert!(alone.render().contains("hidden_legacy_rows: 0 unknown=2"));
+        let clean = digest(
+            &open("cwd-marker-clean"),
+            &cw("hid"),
+            &DigestOpts::new(2_000),
+        )
+        .unwrap();
+        assert_eq!(clean.render(), "ledger: no tasks\n");
     }
 
     #[test]
@@ -4802,6 +5087,18 @@ mod tests {
         // One `name:` and one count section: no count can come from the name.
         assert_eq!(line.matches(':').count(), 1, "{line}");
         assert_eq!(line.matches('=').count(), 1, "{line}");
+        // Full-width and look-alike colons and equals signs fold to the ASCII ones' fate.
+        for c in [
+            '\u{ff1a}', '\u{ff1d}', '\u{2236}', '\u{a789}', '\u{fe55}', '\u{a78a}', '\u{2a74}',
+        ] {
+            let name = format!("build{c} done{c}40");
+            let shown = show_queue(&name);
+            assert!(
+                shown.ends_with('~') && !shown.contains(c),
+                "U+{:04X}: {shown}",
+                c as u32
+            );
+        }
         assert_eq!(show_queue("plain_q"), "plain_q");
         assert!(show_queue("a:b").ends_with('~'));
     }
@@ -4839,6 +5136,10 @@ mod tests {
         };
         let d = digest(&db, &cw("w"), &huge).unwrap();
         assert_eq!(d.queues.len(), 30, "under the ceiling, all shown");
+        // The ceilings were used instead of the asked caps, and the digest says so.
+        assert!(d.clamped() && d.render().contains("(caps clamped)\n"));
+        let within = digest(&db, &cw("w"), &DigestOpts::new(2_000)).unwrap();
+        assert!(!within.clamped() && !within.render().contains("clamped"));
         for i in 30..70 {
             let mut t = task(None, "{}");
             t.queue = format!("q{i:02}");
@@ -4859,7 +5160,7 @@ mod tests {
             .flat_map(|q| &q.blocked)
             .map(|b| b.1.chars().count());
         assert_eq!(longest.max(), Some(MAX_REASON_CAP));
-        // The read is one DEFERRED transaction: it leaves the connection in autocommit.
+        // The digest's own transaction is closed again (autocommit); that is all this checks.
         assert!(db.is_autocommit());
     }
 

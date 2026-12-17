@@ -1146,7 +1146,8 @@ chela-providers = 12599
 # 10352 -> 10434 (chela#112 v2, loc_bump): exact +82, typed CwdError, canonical_cwd at intake and readers.
 # 10434 -> 10600 (chela#43 P2-c2b v2 resynced onto main 2143dad2 after #126, loc_bump): +166, the D1 mail fence, skeleton matching, sender hardening and harness-marker neutralisation. Measured on the merged tree via scripts/loc-gate.sh.
 # 10600 -> 10820 (chela#43 P6-c0, loc_bump): exact +220 over 10600, CanonCwd, typed error kinds, digest hardening.
-chela-context = 10820
+# 10820 -> 10978 (chela#43 P6-c0 fix round 1, loc_bump): exact +158 over 10820, hidden-legacy scan and digest marker, retry notice, fold guard, kind mappers.
+chela-context = 10978
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2349,7 +2350,8 @@ chela = 20224
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 100472
+max = 100630
+# chela#43 P6-c0 fix round 1: total 100472 -> 100630 (+158, all chela-context). Measured via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P6-c0: total 100232 -> 100472 (+240 over 100232: context +220, kernel +6, chela +14). Measured on this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p2c2b-child-msg-send-v2 merged with origin/main 2143dad2 (after #126): total 99808 -> 100232, the P2-c2b raises (context +166, tools +196, chela +62). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p6b-digest-shadow-v2 merged with origin/main d021c0a4 (after #117): total 99431 -> 99727, the P6-b raises (+296: context, hooks, kernel, transport, chela). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.

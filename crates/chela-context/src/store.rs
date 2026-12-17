@@ -44,6 +44,12 @@ pub struct ArchivedTaskRecord {
 pub enum StoreError {
     Io(std::io::Error),
     Sql(rusqlite::Error),
+    /// A read-only open that failed: the SQLite error (extended code kept) and whether a `stat`
+    /// afterwards found no file there. The `stat` only refines the kind; it never replaces the error.
+    Open {
+        sql: rusqlite::Error,
+        gone: bool,
+    },
     Session(SessionError),
     OwnershipLost,
     /// A model `set_goal` tried to replace a goal the operator (or a parent session) set.
@@ -56,7 +62,7 @@ impl Display for StoreError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(e) => write!(f, "{e}"),
-            Self::Sql(e) => write!(f, "{e}"),
+            Self::Sql(e) | Self::Open { sql: e, .. } => write!(f, "{e}"),
             Self::Session(e) => write!(f, "{e}"),
             Self::Clock(e) => write!(f, "ledger clock: {e}"),
             Self::GoalProtected => write!(f, "the session goal was set by the operator or a parent session; set_goal cannot replace it — ask the operator to change it with /goal"),
@@ -80,9 +86,15 @@ pub enum StoreErrorKind {
     Corrupt,
     /// SQLite could not open the file for a reason the OS error does not name.
     CannotOpen,
+    /// The disk is full.
+    DiskFull,
+    /// The OS failed a read, write, sync or lock under SQLite (`IOERR*`).
+    IoFailure,
     /// Any other io error.
     Io,
-    /// Any other SQLite error.
+    /// An SQLite result code with no kind of its own; the code is kept.
+    Other(i32),
+    /// An rusqlite error that is not an SQLite failure (a conversion, a missing row).
     Sql,
     Clock,
     /// Anything else from the session store.
@@ -99,7 +111,10 @@ impl StoreErrorKind {
             Self::ReadonlyWal => "readonly_wal",
             Self::Corrupt => "corrupt",
             Self::CannotOpen => "cannot_open",
+            Self::DiskFull => "disk_full",
+            Self::IoFailure => "io_failure",
             Self::Io => "io",
+            Self::Other(_) => "other",
             Self::Sql => "sql",
             Self::Clock => "clock",
             Self::Store => "store",
@@ -107,39 +122,47 @@ impl StoreErrorKind {
     }
 }
 
+/// The kind of one rusqlite error: a closed match over the result codes it names, and
+/// `Other(code)` (the code kept) for one it does not.
+fn sql_kind(e: &rusqlite::Error) -> StoreErrorKind {
+    use rusqlite::ffi::{self, ErrorCode as C};
+    use StoreErrorKind as K;
+    let rusqlite::Error::SqliteFailure(f, _) = e else {
+        return K::Sql;
+    };
+    match f.extended_code {
+        // A read-only handle that cannot recover, lock, create or place the WAL / -shm.
+        ffi::SQLITE_READONLY_RECOVERY
+        | ffi::SQLITE_READONLY_CANTLOCK
+        | ffi::SQLITE_READONLY_CANTINIT
+        | ffi::SQLITE_READONLY_DIRECTORY => return K::ReadonlyWal,
+        _ => {}
+    }
+    match f.code {
+        C::DatabaseBusy | C::DatabaseLocked => K::Locked,
+        C::DatabaseCorrupt | C::NotADatabase => K::Corrupt,
+        C::PermissionDenied | C::ReadOnly | C::AuthorizationForStatementDenied => K::Permission,
+        C::CannotOpen => K::CannotOpen,
+        C::DiskFull => K::DiskFull,
+        C::SystemIoFailure | C::NoLargeFileSupport => K::IoFailure,
+        // Every other code (the enum is non-exhaustive) keeps its number.
+        _ => K::Other(f.extended_code),
+    }
+}
+
 impl StoreError {
     /// The failure's kind (never its text, which can quote a path or a statement).
     #[must_use]
     pub fn kind(&self) -> StoreErrorKind {
-        use rusqlite::ffi;
         use std::io::ErrorKind::{NotFound, PermissionDenied};
         match self {
             Self::Io(e) if e.kind() == NotFound => StoreErrorKind::MissingDb,
             Self::Io(e) if e.kind() == PermissionDenied => StoreErrorKind::Permission,
             Self::Io(_) => StoreErrorKind::Io,
-            Self::Sql(rusqlite::Error::SqliteFailure(e, _)) => match e.extended_code {
-                // A read-only handle that cannot recover, lock, create or place the WAL / -shm.
-                ffi::SQLITE_READONLY_RECOVERY
-                | ffi::SQLITE_READONLY_CANTLOCK
-                | ffi::SQLITE_READONLY_CANTINIT
-                | ffi::SQLITE_READONLY_DIRECTORY => StoreErrorKind::ReadonlyWal,
-                _ => match e.code {
-                    ffi::ErrorCode::DatabaseBusy | ffi::ErrorCode::DatabaseLocked => {
-                        StoreErrorKind::Locked
-                    }
-                    ffi::ErrorCode::DatabaseCorrupt | ffi::ErrorCode::NotADatabase => {
-                        StoreErrorKind::Corrupt
-                    }
-                    ffi::ErrorCode::PermissionDenied
-                    | ffi::ErrorCode::ReadOnly
-                    | ffi::ErrorCode::AuthorizationForStatementDenied => StoreErrorKind::Permission,
-                    ffi::ErrorCode::CannotOpen => StoreErrorKind::CannotOpen,
-                    _ => StoreErrorKind::Sql,
-                },
-            },
-            Self::Sql(_) => StoreErrorKind::Sql,
+            Self::Open { gone: true, .. } => StoreErrorKind::MissingDb,
+            Self::Open { sql, .. } | Self::Sql(sql) => sql_kind(sql),
             Self::Clock(_) => StoreErrorKind::Clock,
-            _ => StoreErrorKind::Store,
+            Self::Session(_) | Self::OwnershipLost | Self::GoalProtected => StoreErrorKind::Store,
         }
     }
 }
@@ -701,22 +724,21 @@ impl SessionStore {
 
     /// chela#43 P6-b: a second connection for the ledger digest at compaction, opened
     /// `SQLITE_OPEN_READ_ONLY` without create (plus `query_only`), so it never writes and a
-    /// database that has gone missing is an error (`NotFound`), not a fresh empty file. The
-    /// 250 ms `busy_timeout` applies to each statement, not to the probe as a whole: a stuck
-    /// writer can cost each of the digest's statements that long.
+    /// database that has gone missing is an error, not a fresh empty file. The 250 ms
+    /// `busy_timeout` applies to each statement, not to the probe as a whole: a stuck writer can
+    /// cost each of the digest's statements that long.
     ///
     /// # Errors
-    /// The open failed. A `CANTOPEN` is classified from the OS error: `Io` `NotFound` (the file
-    /// is gone, also when it went between two calls) or `Io` `PermissionDenied`; any other
-    /// failure keeps its SQLite error.
+    /// The open failed: `StoreError::Open` keeps the SQLite error and its extended code, and
+    /// `gone` is set when a `stat` of the path then finds nothing (kind `missing_db`; the stat only
+    /// refines the kind). A file the process may not read is `cannot_open`: SQLite does not say
+    /// whether it is missing or denied, and the probe does not open the file a second time to ask.
     pub fn ledger_probe(&self) -> Result<LedgerProbe> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let db = Connection::open_with_flags(&self.db_path, flags).map_err(|e| {
-            let cant_open = e.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen);
-            match std::fs::File::open(&self.db_path) {
-                Err(io) if cant_open => StoreError::Io(io),
-                _ => StoreError::Sql(e),
-            }
+        let db = Connection::open_with_flags(&self.db_path, flags).map_err(|sql| {
+            let gone = std::fs::symlink_metadata(&self.db_path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            StoreError::Open { sql, gone }
         })?;
         db.pragma_update(None, "busy_timeout", 250)?;
         db.pragma_update(None, "query_only", 1)?;
@@ -4817,15 +4839,17 @@ mod tests {
         drop(probe);
         std::fs::remove_file(&path).unwrap();
         let gone = store.ledger_probe();
-        assert!(
-            matches!(&gone, Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound),
-            "{}",
-            gone.is_ok()
+        let kept = matches!(&gone, Err(StoreError::Open { sql, gone: true })
+            if sql.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen));
+        assert!(kept, "the SQLite error is kept, with the stat as a hint");
+        assert_eq!(
+            gone.err().map(|e| e.kind()),
+            Some(StoreErrorKind::MissingDb)
         );
         assert!(!path.exists(), "a missing database is not recreated");
     }
 
-    /// chela#121: the probe's open failure is classified from the OS error, not from `exists()`.
+    /// chela#121: the probe classifies from the SQLite open error, with no second open.
     #[test]
     fn ledger_probe_classifies_open_failures() {
         use std::os::unix::fs::PermissionsExt;
@@ -4833,12 +4857,13 @@ mod tests {
         let store = SessionStore::open_or_create(&path, "m", "/w").unwrap();
         let mode = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m));
         mode(0o000).unwrap();
-        let unreadable = std::fs::File::open(&path).is_err(); // false when the tests run as root
         let denied = store.ledger_probe().err();
         mode(0o600).unwrap();
-        if unreadable {
-            let kind = denied.as_ref().map(StoreError::kind);
-            assert_eq!(kind, Some(StoreErrorKind::Permission), "{denied:?}");
+        // As root the open succeeds and there is nothing to classify; otherwise the SQLite
+        // error is kept and the kind is `cannot_open`, not `missing_db`.
+        if let Some(e) = &denied {
+            assert!(matches!(e, StoreError::Open { gone: false, .. }), "{e:?}");
+            assert_eq!(e.kind(), StoreErrorKind::CannotOpen);
         }
         assert!(store.ledger_probe().is_ok());
         // A file that is not a database is `corrupt`, not a generic `sql`.
