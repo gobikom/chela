@@ -34,7 +34,7 @@
 //! (`created: false`, whatever the row's status); existing identity + no match →
 //! `DedupeConflict`. A `None` key never dedupes.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::{Display, Formatter};
 #[cfg(test)]
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -127,7 +127,7 @@ impl From<rusqlite::Error> for LedgerError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TaskStatus {
     Queued,
     Leased,
@@ -1077,6 +1077,197 @@ pub fn tables_present(db: &Connection) -> Result<bool, LedgerError> {
         |r| r.get(0),
     )?;
     Ok(n == 2)
+}
+
+/// Bounds and clock for [`digest`]; `now_ms` is the caller's clock, the ledger's own is not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestOpts {
+    pub now_ms: i64,
+    pub max_queues: usize,
+    pub max_blocked_per_queue: usize,
+    pub max_reason_chars: usize,
+}
+
+impl DigestOpts {
+    pub fn new(now_ms: i64) -> Self {
+        Self {
+            now_ms,
+            max_queues: 16,
+            max_blocked_per_queue: 5,
+            max_reason_chars: 200,
+        }
+    }
+}
+
+const MAX_QUEUE_CHARS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueDigest {
+    /// Sanitized and capped at 64 chars.
+    pub queue: String,
+    pub counts: BTreeMap<TaskStatus, u64>,
+    /// Earliest `lease_expires_ms` among `leased`/`running` rows.
+    pub earliest_lease_expiry_ms: Option<i64>,
+    /// `leased`/`running` rows whose lease expired at or before `now_ms` (what `reclaim_expired` takes) and were not reclaimed.
+    pub expired_unreclaimed: u64,
+    /// Oldest blocked tasks first: `(id, sanitized reason)`.
+    pub blocked: Vec<(i64, String)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LedgerDigest {
+    pub queues: Vec<QueueDigest>,
+    /// Some queue or blocked task was left out by a cap.
+    pub truncated: bool,
+}
+
+impl LedgerDigest {
+    /// Deterministic compact text (queues by raw name, statuses in enum order). No framing.
+    pub fn render(&self) -> String {
+        if self.queues.is_empty() && !self.truncated {
+            return "ledger: no tasks\n".into();
+        }
+        let mut out = String::new();
+        for q in &self.queues {
+            out.push_str(&format!("queue {}:", q.queue));
+            for (s, n) in &q.counts {
+                out.push_str(&format!(" {s}={n}"));
+            }
+            if q.expired_unreclaimed > 0 {
+                out.push_str(&format!(" expired_unreclaimed={}", q.expired_unreclaimed));
+            }
+            if let Some(t) = q.earliest_lease_expiry_ms {
+                out.push_str(&format!(" earliest_lease_expiry_ms={t}"));
+            }
+            out.push('\n');
+            for (id, why) in &q.blocked {
+                out.push_str(&format!("  blocked #{id}: {why}\n"));
+            }
+        }
+        if self.truncated {
+            out.push_str("(truncated)\n");
+        }
+        out
+    }
+}
+
+fn unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{AD}' | '\u{61C}' | '\u{180E}' | '\u{FEFF}' | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+/// Untrusted worker text to one prompt-safe line of at most `cap` chars (an ellipsis counts).
+fn sanitize(s: &str, cap: usize) -> String {
+    let mapped: String = s
+        .chars()
+        .map(|c| match c {
+            '`' => '\'',
+            '~' => '-',
+            c if unsafe_char(c) => ' ',
+            c => c,
+        })
+        .collect();
+    let one = mapped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() <= cap {
+        return one;
+    }
+    let keep = cap.saturating_sub(1);
+    let mut cut: String = one.chars().take(keep).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('…');
+    cut
+}
+
+/// Per-queue and per-status summary of the ledger rows of `cwd`. A missing ledger gives an empty
+/// digest. A reason is cut at its first NUL byte (SQLite `substr`), which only shortens it.
+///
+/// **Invariant P6-digest (chela#43 P6-a).** [`digest`] reads only rows of the given `cwd`, in one
+/// deferred (read) transaction: it takes no write lock and changes no row. Its output is bounded
+/// by [`DigestOpts`] and every text in it (queue names, blocked reasons) is sanitized: control
+/// and bidi characters become spaces, whitespace collapses, backticks and `~` are neutralized,
+/// length is capped. A status this build cannot read is `Inconsistent`, never skipped. `cwd` is
+/// matched as stored, i.e. as the submitter's canonical directory.
+pub fn digest(db: &Connection, cwd: &str, opts: &DigestOpts) -> Result<LedgerDigest, LedgerError> {
+    let mut out = LedgerDigest::default();
+    if !tables_present(db)? {
+        return Ok(out);
+    }
+    let tx = db.unchecked_transaction()?;
+    let mut raw_queues: Vec<String> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT queue, status, COUNT(*), MIN(lease_expires_ms), MIN(id), \
+             COALESCE(SUM(lease_expires_ms IS NOT NULL AND lease_expires_ms <= ?2), 0) \
+             FROM ledger_tasks WHERE cwd=?1 GROUP BY queue, status ORDER BY queue, status",
+        )?;
+        let mut rows = stmt.query(params![cwd, opts.now_ms])?;
+        let mut last: Option<String> = None;
+        while let Some(r) = rows.next()? {
+            let queue: String = r.get(0)?;
+            let first_id: i64 = r.get(4)?;
+            let why = "unreadable status in the ledger";
+            let status = status_col(r, 1).map_err(|_| LedgerError::Inconsistent {
+                task_id: first_id,
+                why,
+            })?;
+            if last.as_deref() != Some(queue.as_str()) {
+                if raw_queues.len() >= opts.max_queues {
+                    out.truncated = true;
+                } else {
+                    raw_queues.push(queue.clone());
+                    out.queues.push(QueueDigest {
+                        queue: sanitize(&queue, MAX_QUEUE_CHARS),
+                        counts: BTreeMap::new(),
+                        earliest_lease_expiry_ms: None,
+                        expired_unreclaimed: 0,
+                        blocked: Vec::new(),
+                    });
+                }
+                last = Some(queue);
+            }
+            if last.as_deref() != raw_queues.last().map(String::as_str) {
+                continue;
+            }
+            let q = out.queues.last_mut().ok_or(LedgerError::NotFound)?;
+            let n: i64 = r.get(2)?;
+            q.counts.insert(status, u64::try_from(n).unwrap_or(0));
+            if matches!(status, TaskStatus::Leased | TaskStatus::Running) {
+                let exp: Option<i64> = r.get(3)?;
+                q.earliest_lease_expiry_ms = match (q.earliest_lease_expiry_ms, exp) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let late: i64 = r.get(5)?;
+                q.expired_unreclaimed += u64::try_from(late).unwrap_or(0);
+            }
+        }
+    }
+    let prefix = i64::try_from(opts.max_reason_chars.saturating_mul(4)).unwrap_or(i64::MAX);
+    let limit = i64::try_from(opts.max_blocked_per_queue.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut stmt = tx.prepare(
+        "SELECT id, COALESCE(substr(reason, 1, ?4), '') FROM ledger_tasks \
+         WHERE cwd=?1 AND queue=?2 AND status='blocked' ORDER BY id LIMIT ?3",
+    )?;
+    for (q, raw) in out.queues.iter_mut().zip(&raw_queues) {
+        let rows = stmt.query_map(params![cwd, raw, limit, prefix], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, why) = row?;
+            if q.blocked.len() >= opts.max_blocked_per_queue {
+                out.truncated = true;
+                break;
+            }
+            q.blocked.push((id, sanitize(&why, opts.max_reason_chars)));
+        }
+    }
+    drop(stmt);
+    tx.commit()?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -3430,5 +3621,209 @@ mod tests {
             "Clock",
         );
         assert_eq!(counts(&db), (0, 0));
+    }
+
+    // ---- P6-a: read-only digest ----
+
+    fn block_one(db: &mut Connection, clock: &FakeClock, reason: &str) -> i64 {
+        add(db, "{}", 3);
+        let l = take(db, clock);
+        lg(db, clock).block(&l.lease, reason).unwrap();
+        l.lease.task_id
+    }
+
+    fn only_queue(d: &LedgerDigest) -> &QueueDigest {
+        assert_eq!(d.queues.len(), 1, "{d:?}");
+        &d.queues[0]
+    }
+
+    #[test]
+    fn digest_empty_and_missing_tables() {
+        let opts = DigestOpts::new(5_000);
+        let bare = Connection::open_in_memory().unwrap();
+        assert_eq!(digest(&bare, "/w", &opts).unwrap(), LedgerDigest::default());
+        let db = open("dg-empty");
+        let d = digest(&db, "/w", &opts).unwrap();
+        assert_eq!(d, LedgerDigest::default());
+        assert_eq!(d.render(), "ledger: no tasks\n");
+    }
+
+    #[test]
+    fn digest_terminal_rows_have_counts_only() {
+        let mut db = open("dg-term");
+        let clock = FakeClock::new(1_000);
+        add(&mut db, "{}", 3);
+        let l = take(&mut db, &clock);
+        lg(&mut db, &clock).start(&l.lease).unwrap();
+        let done = Outcome::Done {
+            result_json: "{}".into(),
+        };
+        lg(&mut db, &clock).complete(&l.lease, done).unwrap();
+        add(&mut db, "{}", 3);
+        let d = digest(&db, "/w", &DigestOpts::new(9_000_000)).unwrap();
+        let q = only_queue(&d);
+        assert_eq!(q.counts[&TaskStatus::Done], 1);
+        assert_eq!(q.counts[&TaskStatus::Queued], 1);
+        assert_eq!(
+            (q.earliest_lease_expiry_ms, q.expired_unreclaimed),
+            (None, 0)
+        );
+        assert!(q.blocked.is_empty() && !d.truncated);
+    }
+
+    #[test]
+    fn digest_counts_expired_lease_and_changes_nothing() {
+        let mut db = open("dg-expired");
+        let clock = FakeClock::new(1_000);
+        add(&mut db, "{}", 3);
+        let l = take(&mut db, &clock);
+        let before = state(&db, l.lease.task_id);
+        let events_before = all_events(&db);
+        let d = digest(&db, "/w", &DigestOpts::new(1_000 + TTL + 1)).unwrap();
+        let q = only_queue(&d);
+        assert_eq!(q.expired_unreclaimed, 1);
+        assert_eq!(q.earliest_lease_expiry_ms, Some(1_000 + TTL));
+        assert_eq!(q.counts[&TaskStatus::Leased], 1);
+        assert_eq!(state(&db, l.lease.task_id), before);
+        assert_eq!(all_events(&db), events_before);
+        let live = digest(&db, "/w", &DigestOpts::new(1_000 + TTL - 1)).unwrap();
+        assert_eq!(only_queue(&live).expired_unreclaimed, 0);
+        // The boundary matches reclaim_expired (`<= now`).
+        let edge = digest(&db, "/w", &DigestOpts::new(1_000 + TTL)).unwrap();
+        assert_eq!(only_queue(&edge).expired_unreclaimed, 1);
+    }
+
+    #[test]
+    fn digest_sanitizes_and_caps_reasons() {
+        let mut db = open("dg-san");
+        let clock = FakeClock::new(1_000);
+        let evil = format!(
+            "x\u{1b}[31m\r\ny\t```rust\n~~~\u{202e}z\u{e0041}\u{ad}{}\u{0}tail",
+            "A".repeat(10_000)
+        );
+        block_one(&mut db, &clock, &evil);
+        let d = digest(&db, "/w", &DigestOpts::new(2_000)).unwrap();
+        let why = &only_queue(&d).blocked[0].1;
+        assert!(why.starts_with("x [31m y '''rust --- z"), "{why}");
+        assert!(!why.chars().any(|c| c.is_control() || c == '`' || c == '~'));
+        assert!(!why.contains('\u{202e}'));
+        assert_eq!(why.chars().count(), 200);
+        assert!(why.ends_with('…'));
+        assert!(!d.render().contains("\n\n"));
+        let q = sanitize(&format!("q`\n{}", "n".repeat(500)), MAX_QUEUE_CHARS);
+        assert_eq!(q.chars().count(), 64);
+        assert!(!q.contains('`') && !q.contains('\n'));
+    }
+
+    #[test]
+    fn digest_caps_blocked_list() {
+        let mut db = open("dg-cap");
+        let clock = FakeClock::new(1_000);
+        for i in 0..12 {
+            block_one(&mut db, &clock, &format!("why {i}"));
+        }
+        let d = digest(&db, "/w", &DigestOpts::new(2_000)).unwrap();
+        let q = only_queue(&d);
+        assert_eq!(q.blocked.len(), 5);
+        assert_eq!(q.counts[&TaskStatus::Blocked], 12);
+        assert!(d.truncated);
+        assert_eq!(q.blocked[0].1, "why 0");
+        let mut wide = DigestOpts::new(2_000);
+        wide.max_blocked_per_queue = 12;
+        let all = digest(&db, "/w", &wide).unwrap();
+        assert!(!all.truncated && only_queue(&all).blocked.len() == 12);
+    }
+
+    #[test]
+    fn digest_caps_queue_count() {
+        let mut db = open("dg-queues");
+        for q in ["a", "b", "c"] {
+            let mut t = task(None, "{}");
+            t.queue = q.into();
+            submit(&mut db, &t).unwrap();
+        }
+        let mut opts = DigestOpts::new(2_000);
+        opts.max_queues = 2;
+        let d = digest(&db, "/w", &opts).unwrap();
+        let names: Vec<_> = d.queues.iter().map(|q| q.queue.as_str()).collect();
+        assert_eq!((names, d.truncated), (vec!["a", "b"], true));
+        assert!(d.render().ends_with("(truncated)\n"));
+        opts.max_queues = 0;
+        let none = digest(&db, "/w", &opts).unwrap();
+        assert!(none.queues.is_empty() && none.truncated);
+        assert_eq!(none.render(), "(truncated)\n");
+    }
+
+    #[test]
+    fn digest_unknown_status_fails_closed() {
+        let mut db = open("dg-bad");
+        let id = add(&mut db, "{}", 3);
+        add(&mut db, "{}", 3);
+        db.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        db.execute("UPDATE ledger_tasks SET status='leasing' WHERE id=?1", [id])
+            .unwrap();
+        let r = digest(&db, "/w", &DigestOpts::new(2_000));
+        assert!(
+            matches!(r, Err(LedgerError::Inconsistent { task_id, .. }) if task_id == id),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn digest_does_not_wait_for_the_write_lock() {
+        let path = temp_db("dg-lock");
+        let mut writer = Connection::open(&path).unwrap();
+        ensure_schema(&writer).unwrap();
+        add(&mut writer, "{}", 3);
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        let t = std::time::Instant::now();
+        let d = digest(&reader, "/w", &DigestOpts::new(2_000)).unwrap();
+        assert_eq!(only_queue(&d).counts[&TaskStatus::Queued], 1);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        assert!(!writer.is_autocommit());
+        assert!(reader.is_autocommit(), "the digest transaction is closed");
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn digest_isolates_cwds() {
+        let mut db = open("dg-cwd");
+        add(&mut db, "{}", 3);
+        let mut other = task(None, "{}");
+        other.cwd = "/other".into();
+        submit(&mut db, &other).unwrap();
+        submit(&mut db, &other).unwrap();
+        let opts = DigestOpts::new(2_000);
+        let w = digest(&db, "/w", &opts).unwrap();
+        let o = digest(&db, "/other", &opts).unwrap();
+        assert_eq!(only_queue(&w).counts[&TaskStatus::Queued], 1);
+        // No dedupe key: the two submissions are two rows.
+        assert_eq!(only_queue(&o).counts[&TaskStatus::Queued], 2);
+        assert!(digest(&db, "/nowhere", &opts).unwrap().queues.is_empty());
+    }
+
+    #[test]
+    fn digest_render_is_deterministic() {
+        let mut db = open("dg-render");
+        let clock = FakeClock::new(1_000);
+        block_one(&mut db, &clock, "needs gate");
+        add(&mut db, "{}", 3);
+        let l = take(&mut db, &clock);
+        let opts = DigestOpts::new(1_000 + TTL + 1);
+        let a = digest(&db, "/w", &opts).unwrap().render();
+        let b = digest(&db, "/w", &opts).unwrap().render();
+        assert_eq!(a, b);
+        let want = format!(
+            "queue q: leased=1 blocked=1 expired_unreclaimed=1 earliest_lease_expiry_ms={}\n  \
+             blocked #1: needs gate\n",
+            1_000 + TTL
+        );
+        assert_eq!(a, want);
+        let _ = l;
     }
 }
