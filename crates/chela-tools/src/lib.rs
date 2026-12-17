@@ -11093,6 +11093,44 @@ mod tests {
             );
         }
 
+        /// chela#114 B3 (I2-roots): a root stored verbatim (`from_verified`, as a subagent
+        /// does) and replaced afterwards by a symlink to an outside dir is followed by the
+        /// per-access walk and refused by every file tool: read, write over a file, create,
+        /// edit, grep, glob. The outside dir is checked directly, not through the tools.
+        #[cfg(unix)]
+        #[test]
+        fn stored_root_replaced_by_symlink_refuses_read_write_create_grep() {
+            let fx = Fixture::new("swapped");
+            std::fs::write(fx.outside.join("note.txt"), "outside note\n").expect("seed");
+            let ctx = ConfinementContext::from_verified(vec![fx.root.clone()]).expect("ctx");
+            let mut ex = ChelaToolExecutor::new().with_confinement(ctx);
+            run(&mut ex, "read_file", &json!({"path": fx.note()})).expect("before the swap");
+            std::fs::rename(&fx.root, fx.root.with_extension("moved")).expect("move");
+            std::os::unix::fs::symlink(&fx.outside, &fx.root).expect("swap");
+            let at = |name: &str| fx.root.join(name).to_string_lossy().into_owned();
+            let root = at("");
+            let mut edit = json!({"old_string": "outside", "new_string": "x"});
+            edit["path"] = json!(at("secret.txt"));
+            for (tool, input) in [
+                ("read_file", json!({"path": at("secret.txt")})),
+                (
+                    "write_file",
+                    json!({"path": at("note.txt"), "content": "x"}),
+                ),
+                ("write_file", json!({"path": at("new.txt"), "content": "x"})),
+                ("edit_file", edit),
+                ("grep_search", json!({"pattern": "needle", "path": root})),
+                ("glob_search", json!({"pattern": "*.txt", "path": root})),
+            ] {
+                refused(run(&mut ex, tool, &input), tool);
+            }
+            let read = |name: &str| std::fs::read_to_string(fx.outside.join(name)).ok();
+            assert_eq!(read("note.txt").as_deref(), Some("outside note\n"));
+            assert_eq!(read("secret.txt").as_deref(), Some("outside needle\n"));
+            assert_eq!(read("new.txt"), None, "nothing created outside");
+            let _ = std::fs::remove_file(&fx.root);
+        }
+
         /// Review r1 (#934): a symlink inside the trusted root that points outside it, passed
         /// DIRECTLY as the path, is refused by read_file, edit_file and grep_search (the
         /// directory walk skips symlinks, so only a direct path exercises the check).

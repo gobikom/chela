@@ -1027,8 +1027,9 @@ fn workspace_root() -> io::Result<PathBuf> {
 pub struct ConfinementContext {
     /// Canonicalized workspace root (cwd at construction).
     pub root: PathBuf,
-    /// Canonicalized operator-sanctioned write roots outside the workspace.
-    /// Empty means workspace-only — byte-identical behaviour to pre-#301.
+    /// Canonical operator-sanctioned write roots outside the workspace, never resolved
+    /// again after construction. Empty means workspace-only — byte-identical behaviour to
+    /// pre-#301.
     pub trusted_paths: Vec<PathBuf>,
     pub paid_budget_dir: Option<PathBuf>,
 }
@@ -1068,6 +1069,27 @@ impl ConfinementContext {
         Ok(Self {
             root: workspace_root()?,
             trusted_paths: canonical_trusted,
+            paid_budget_dir: None,
+        })
+    }
+
+    /// chela#114 (I2-roots): workspace plus roots a parent already verified canonical, stored
+    /// verbatim with no second resolution, so a root swapped since that check is never
+    /// trusted under its new target. Safety rests on the per-access walk
+    /// ([`resolve_confined`]): a stored root that was later replaced by a symlink is followed
+    /// there and its target judged against the stored strings, so access is refused rather
+    /// than widened.
+    ///
+    /// # Errors
+    /// `InvalidInput` for a relative root; a workspace root that does not resolve.
+    pub fn from_verified(trusted_paths: Vec<PathBuf>) -> io::Result<Self> {
+        if let Some(rel) = trusted_paths.iter().find(|p| !p.is_absolute()) {
+            let msg = format!("verified trusted path {} is not absolute", rel.display());
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+        }
+        Ok(Self {
+            root: workspace_root()?,
+            trusted_paths,
             paid_budget_dir: None,
         })
     }
@@ -1667,10 +1689,10 @@ pub fn write_file(path: &str, content: &str) -> io::Result<WriteFileOutput> {
 ///
 /// Identical discipline to [`write_file`] — `create_file_confined`'s `openat`
 /// create, handle verification, update-vs-create reporting — with the root set
-/// widened to include `ctx.trusted_paths`. The trusted roots are canonicalized
-/// at construction (see [`ConfinementContext::with_trusted`]), so a symlink
-/// swapped into a configured trusted path AFTER construction still resolves to
-/// wherever it points and is re-checked by [`verify_handle_matches_path`] here.
+/// widened to include `ctx.trusted_paths`. The trusted roots are canonical
+/// strings fixed at construction and never resolved again, so a root replaced by
+/// a symlink AFTER construction is followed by [`resolve_confined`] and its
+/// target judged against those strings: refused unless it lands inside a root.
 ///
 /// # Errors
 /// `PermissionDenied` when the path is outside both the workspace and every

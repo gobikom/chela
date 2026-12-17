@@ -1540,8 +1540,14 @@ impl SubagentContext {
             return Err(ToolError::new(ProactiveBudget::limit_error(&reason)));
         }
         let def = self.definition(&input.subagent_type)?;
+        // The gate charged the spawn budget before this point: a refusal keeps that charge.
+        let charged = match self.budget {
+            Some(_) => "; spawn budget charge applied, no subagent started",
+            None => "",
+        };
         let grant = self.ceiling.admit(&Request::default()).map_err(|v| {
-            let error = format!("subagent refused by capability ceiling: {v} ({CEILING_REMEDY})");
+            let error =
+                format!("subagent refused by capability ceiling: {v} ({CEILING_REMEDY}){charged}");
             self.background.log(format!("[agents] {error}"));
             ToolError::new(error)
         })?;
@@ -1638,7 +1644,9 @@ impl SubagentContext {
                 SpawnError::Io(e) => e,
                 refused => {
                     let bin = self.chela_bin.display();
-                    return ToolError::new(format!("cannot start {bin}: refused: {refused}"));
+                    return ToolError::new(format!(
+                        "cannot start {bin}: refused: {refused}{charged}"
+                    ));
                 }
             };
             // A retry that stopped because shutdown or a hard STOP began says so, not
@@ -2719,6 +2727,7 @@ mod tests {
             policy_explicit: false,
             profile: None,
             trusted_paths: vec![dir.join("proj").canonicalize().expect("root")],
+            task_state_root: None,
             sandbox: None,
             gh_flags: vec![],
             tmux_flags: vec![],
@@ -2994,6 +3003,14 @@ mod tests {
         );
         assert!(error.contains("restart chela"), "a remedy: {error}");
         assert!(!f.dir.join("argv").exists(), "no child may start");
+        // chela#114 R2: the gate charged the spawn budget first; the refusal says it stays.
+        assert!(!error.contains("spawn budget"), "{error}");
+        let budget = Arc::new(ProactiveBudget::new(crate::budget::Limits::default()));
+        ctx.budget = Some(Arc::clone(&budget));
+        let error = ctx.run_blocking("c", CALL).expect_err("refused").to_string();
+        let charged = "spawn budget charge applied, no subagent started";
+        assert!(error.contains(charged), "{error}");
+        assert_eq!(budget.spent().spawns, 1, "{error}");
     }
 
     #[test]

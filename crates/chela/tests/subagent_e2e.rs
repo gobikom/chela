@@ -1024,3 +1024,24 @@ fn agent_progress_changes_nothing_the_model_sees_in_an_interactive_session() {
     assert_eq!(on, off);
     assert_eq!(on_bodies, off_bodies);
 }
+
+/// chela#114 R2: a parent whose ceiling probe fails at startup (here a trusted root whose
+/// canonical form is not UTF-8, which no grant can render) does not wire the `agent` tool:
+/// the call is answered "not available" and no child starts.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_ceiling_probe_leaves_the_agent_tool_unwired() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::env::temp_dir().join(format!("chela-114-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let odd = dir.join(std::ffi::OsStr::from_bytes(b"root-\xff"));
+    std::fs::create_dir_all(&odd).expect("non-UTF-8 root");
+    std::os::unix::fs::symlink(&odd, dir.join("link")).expect("link");
+    let link = dir.join("link").display().to_string();
+    let (stdout, bodies) = text_run("probe", &["-p", "go", "--trusted-path", &link], None);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(stdout.contains("parent done"), "{stdout}");
+    assert_eq!(bodies.len(), 2, "no child asked the model: {bodies:?}");
+    let unwired = "tool `agent` is not available in this session";
+    assert!(bodies[1].contains(unwired), "{}", bodies[1]);
+}
