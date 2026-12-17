@@ -541,7 +541,15 @@ fn fence_text(text: &str, nonce: &str) -> String {
     for at in hits.into_iter().rev() {
         clean.replace_range(at..at + nonce.len(), "(nonce)");
     }
-    let chars: Vec<char> = clean.chars().collect();
+    escape_forged_openers(&clean)
+}
+
+/// The shared skeleton escape (P2-c2b, reused by the P6 ledger digest): every opener that
+/// [`forged_at`] finds in `text`, a look-alike of a `[chela mail` header or `[/chela mail`
+/// footer or of one of the harness's own markers, becomes the one character `⟦`. One character
+/// in, one out, so the char count (and any cap on it) is unchanged.
+pub(crate) fn escape_forged_openers(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
     let forged = forged_at(&chars);
     let escape = |(i, c): (usize, char)| match forged.binary_search(&i) {
         Ok(_) => ESCAPE,
