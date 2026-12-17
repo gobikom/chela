@@ -783,7 +783,8 @@ model request or the session, so a hook can compare it with its own task state. 
 text: treat it as untrusted and never echo it into a prompt. `in_flight` counts leased and running
 tasks. With no ledger tables or no tasks the digest is present and empty (`"queues": 0`). If the
 digest cannot be made the field is `{"error": "<kind>"}` with a fixed kind (`no_session_store`,
-`cwd_unresolved`, `invalid_cwd`, `missing_db`, `locked`, `inconsistent`, `unreadable_field`, `clock`, `sql`, `io`),
+`cwd_unresolved`, `invalid_cwd`, `missing_db`, `permission`, `locked`, `readonly_wal`, `corrupt`,
+`cannot_open`, `inconsistent`, `unreadable_field`, `clock`, `sql`, `io`, `store`, `ledger`),
 so an absent field means only that the mode is off. A failure never blocks compaction; it is
 reported as a `ledger_digest_shadow_failed` notice and once per session on stderr. A successful
 digest is reported as `ledger_digest_shadow` with its counts.
