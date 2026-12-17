@@ -65,6 +65,7 @@ pub mod fallback_client;
 pub mod file_ops;
 pub mod http;
 pub mod monitor;
+pub mod msg_send;
 pub mod sandbox;
 pub mod spawn_gate;
 pub mod subagent;
@@ -1735,6 +1736,9 @@ pub struct ChelaToolExecutor {
     /// chela#1142: the display of the call `execute` just ran, built from its complete
     /// pre-budget output; reset at every call, drained by `take_display`.
     last_display: Option<chela_context::ToolDisplay>,
+    /// chela#43 P2-c2b: a subagent child's route to its parent; `None` leaves `msg_send`
+    /// unavailable.
+    mailbox: Option<msg_send::MailboxSender>,
 }
 
 impl std::fmt::Debug for ChelaToolExecutor {
@@ -1792,6 +1796,27 @@ impl ChelaToolExecutor {
     /// display-capable subagent context exists, else raw stderr (byte-identical to main).
     fn note_tool_path(&self, line: String) {
         emit_tool_path_note(self.subagents.as_ref().map(|c| c.background.as_ref()), line);
+    }
+
+    /// chela#43 P2-c2b: route `msg_send` to the parent's session.
+    #[must_use]
+    pub fn with_mailbox(mut self, sender: Option<msg_send::MailboxSender>) -> Self {
+        self.mailbox = sender;
+        self
+    }
+
+    /// chela#43 P2-c2b: `msg_send` behind the same enabled gate; never cached (it writes).
+    fn send_mail(&mut self, call_id: Option<&str>, input: &str) -> Result<String, ToolError> {
+        let enabled = self.allowed_tools.as_ref();
+        if enabled.is_some_and(|a| !a.contains(msg_send::MSG_SEND_TOOL)) {
+            return Err(ToolError::new("tool `msg_send` is not enabled"));
+        }
+        match &self.mailbox {
+            Some(sender) => sender.send(call_id, input),
+            None => Err(ToolError::new(
+                "tool `msg_send` is not available in this session",
+            )),
+        }
     }
 
     /// chela#999 PR-1: route `wake_after` to the session's wake hub.
@@ -2349,6 +2374,9 @@ impl ToolExecutor for ChelaToolExecutor {
         input: &str,
     ) -> Result<String, ToolError> {
         self.last_display = None;
+        if tool_name == msg_send::MSG_SEND_TOOL {
+            return self.send_mail(Some(call_id), input);
+        }
         if tool_name != agent_defs::AGENT_TOOL {
             return self.execute(tool_name, input);
         }
@@ -2589,6 +2617,9 @@ impl ToolExecutor for ChelaToolExecutor {
         // minutes and mutates (.consumed marker). Intercepted before the
         // cache like ping_reply/agent_send.
         // chela#999 PR-1: wake_after mutates the hub; never cached.
+        if tool_name == msg_send::MSG_SEND_TOOL {
+            return self.send_mail(None, input);
+        }
         if tool_name == "wake_after" {
             let Some(hub) = &self.wake else {
                 return Err(ToolError::new(

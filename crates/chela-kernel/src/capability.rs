@@ -30,7 +30,7 @@ use std::process::{Child, Command, Stdio};
 const AGENT_TOOL: &str = "agent";
 /// The mailbox tool: granted only through [`Granted::mailbox`], never requested.
 const MAILBOX_TOOL: &str = "msg_send";
-const PARENT_SESSION_ENV: &str = "CHELA_PARENT_SESSION_ID";
+pub const PARENT_SESSION_ENV: &str = "CHELA_PARENT_SESSION_ID";
 /// Set to `1` on every rendered launch, last, so no caller sets or clears it: the child knows
 /// it is a subagent and takes its `--trusted-path` roots only in canonical form (chela main).
 pub const SUBAGENT_ENV: &str = "CHELA_SUBAGENT";
@@ -916,9 +916,9 @@ impl PreparedSpawn {
         Ok(child)
     }
 
-    /// The canonical program to exec: `program` must be absolute and resolve to an approved
-    /// program as it was resolved when approved. An approved one that does not resolve (matched
-    /// as written) is `Io` (its spawn would fail the same way).
+    /// The canonical program to exec: absolute, and its canonical form (its text if it does not
+    /// resolve) equals the running binary or an approved program, each canonicalised once when
+    /// added. An approved one that does not resolve is `Io` (its spawn would fail the same way).
     fn check_program(&self, program: &Path) -> Result<PathBuf, SpawnError> {
         let refuse = |why| SpawnError::Program {
             path: program.display().to_string(),
@@ -2361,7 +2361,8 @@ mod tests {
         assert_eq!(dir, Some(root.join("sub")));
     }
 
-    /// #106 item 3: an approved program is resolved when added, not at check time.
+    /// #106 item 3: an approved program is canonicalised once, when added; at check time only
+    /// the request is canonicalised, and it must equal that stored form.
     #[cfg(unix)]
     #[test]
     fn approved_program_resolved_once_when_added() {
@@ -2560,7 +2561,7 @@ mod tests {
         let err = refused(spawn, request(&[]));
         let kept = matches!(&err, SpawnError::NoApprovedProgram(e) if e.kind() == std::io::ErrorKind::NotFound);
         assert!(kept, "{err}");
-        // Approved as written, or canonically (a symlink to the running binary).
+        // A symlink to the running binary canonicalises to it: approved.
         let link = tmp.path().join("chela");
         std::os::unix::fs::symlink(exe(), &link).unwrap();
         reached(launch(None, vec![]), SpawnRequest::new(&link));
