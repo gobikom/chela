@@ -1181,13 +1181,15 @@ pub(crate) fn single_root_context(
         let relative = dir.strip_prefix(task_state_root).unwrap_or(dir);
         match fs::symlink_metadata(dir) {
             Ok(meta) if meta.is_dir() => {}
-            Ok(meta) if meta.file_type().is_symlink() => return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
                     "{} is a symlink — refused: the reply root is fixed under the task-state root",
                     relative.display()
                 ),
-            )),
+                ))
+            }
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::NotADirectory,
@@ -1279,8 +1281,17 @@ fn open_file_in_single_root(
     }
     let file = open_nonblocking_nofollow(&checked)
         .map_err(|error| io::Error::new(error.kind(), format!("open {relative}: {error}")))?;
-    verify_handle_matches_path(&file, &checked, ctx)
-        .map_err(|error| io::Error::new(error.kind(), format!("open {relative}: {error}")))?;
+    // The shared verifier's refusal names the absolute path; the reply tools show only the
+    // relative one (chela#131 fix, Amendment A1).
+    verify_handle_matches_path(&file, &checked, ctx).map_err(|error| {
+        let kind = error.kind();
+        let why = if kind == io::ErrorKind::PermissionDenied {
+            "it is no longer the confined file — refused".to_string()
+        } else {
+            error.to_string()
+        };
+        io::Error::new(kind, format!("open {relative}: {why}"))
+    })?;
     let meta = file
         .metadata()
         .map_err(|error| io::Error::new(error.kind(), format!("stat {relative}: {error}")))?;
@@ -1744,6 +1755,19 @@ fn create_file_confined_with_ctx(
     }
 }
 
+/// `mkdirat(dir, name)`: a directory made inside an already-verified handle.
+#[cfg(unix)]
+fn mkdir_in(dir: &File, name: &std::ffi::OsStr) -> io::Result<()> {
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    let name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: a live directory fd and a NUL-terminated name.
+    match unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// chela#290 cycle 2: create `parent`'s missing directories ONE COMPONENT at a
 /// time, canonicalizing and confining after every `mkdir`, and return it resolved.
 ///
@@ -1758,19 +1782,6 @@ fn create_file_confined_with_ctx(
 /// chela#1046: the directories this call really made are recorded in the returned
 /// [`CreatedDirs`], which removes them again (deepest first, empty ones only) when it is
 /// dropped armed: a create that fails afterwards leaves nothing behind.
-/// `mkdirat(dir, name)`: a directory made inside an already-verified handle.
-#[cfg(unix)]
-fn mkdir_in(dir: &File, name: &std::ffi::OsStr) -> io::Result<()> {
-    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
-    let name = std::ffi::CString::new(name.as_bytes())
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    // SAFETY: a live directory fd and a NUL-terminated name.
-    match unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
-
 fn create_dirs_confined(
     parent: &Path,
     given: &str,
@@ -1815,9 +1826,22 @@ fn create_dirs_confined(
                 created.record(current.clone());
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            // Keep the OS error itself: callers match on `raw_os_error` (b17 tests).
             Err(error) => return Err(error),
         }
-        current = confine(&current.canonicalize()?, ctx)?;
+        // chela#132: a bare ENOENT here means the verified parent changed during the create.
+        current = confine(
+            &current.canonicalize().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot create {}: the parent changed during the create: {error}",
+                        current.display()
+                    ),
+                )
+            })?,
+            ctx,
+        )?;
     }
     Ok((current, created))
 }
