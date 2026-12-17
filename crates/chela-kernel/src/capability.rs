@@ -31,6 +31,9 @@ const AGENT_TOOL: &str = "agent";
 /// The mailbox tool: granted only through [`Granted::mailbox`], never requested.
 const MAILBOX_TOOL: &str = "msg_send";
 const PARENT_SESSION_ENV: &str = "CHELA_PARENT_SESSION_ID";
+/// Set to `1` on every rendered launch, last, so no caller sets or clears it: the child knows
+/// it is a subagent and takes its `--trusted-path` roots only in canonical form (chela main).
+pub const SUBAGENT_ENV: &str = "CHELA_SUBAGENT";
 /// Env the rendered launch data lists for removal, since each can undo a narrowed grant (the
 /// sandbox ones steer mounts and filesystem mode). `spawn_with` applies it.
 const SCRUBBED_ENV: [&str; 5] = [
@@ -42,7 +45,7 @@ const SCRUBBED_ENV: [&str; 5] = [
 ];
 
 /// The flags a caller may pass, each with one value: exactly what the live `agent` launch
-/// passes besides the rendered ones (chela-tools subagent.rs `run_one`). Any other token is
+/// passes besides the rendered ones (chela-tools subagent.rs `run_parsed_if`). Any other token is
 /// refused, so a capability flag the child parser accepts cannot be smuggled in.
 const ALLOWED_CHILD_FLAGS: [&str; 4] = [
     "--prompt-file",
@@ -51,7 +54,7 @@ const ALLOWED_CHILD_FLAGS: [&str; 4] = [
     "--system-prompt-file",
 ];
 
-/// The env keys a caller may set: the live launch's operational keys (subagent.rs `run_one`).
+/// The env keys a caller may set: the live launch's operational keys (subagent.rs `run_parsed_if`).
 /// A caller cannot set any other key, nor remove or clear any.
 const ALLOWED_CHILD_ENV: [&str; 5] = [
     "CHELA_EVENT_LOG",
@@ -592,7 +595,7 @@ impl Granted {
 
     /// The only producer of [`PreparedSpawn`] data (`--tools`, capability tail, mailbox env,
     /// granted roots), the live launcher's only source of them (chela#1405). Order is the legacy
-    /// one (`agent_child_args` + `child_passthrough`); the caller's own flags come first.
+    /// one (chela's test-only `agent_child_args` + `child_passthrough`); caller flags come first.
     #[must_use]
     pub fn render(self) -> PreparedSpawn {
         let mut tools = self.tools;
@@ -628,7 +631,7 @@ impl Granted {
                 .join(",");
             argv.extend(["--approval-parent-tools".to_owned(), set]);
         }
-        let (env_set, mut env_remove) = match self.mailbox {
+        let (mut env_set, mut env_remove) = match self.mailbox {
             Some(c) => (
                 vec![(PARENT_SESSION_ENV.to_owned(), c.parent_session_id)],
                 vec![],
@@ -636,6 +639,7 @@ impl Granted {
             None => (vec![], vec![PARENT_SESSION_ENV.to_owned()]),
         };
         env_remove.extend(SCRUBBED_ENV.iter().map(|k| (*k).to_owned()));
+        env_set.push((SUBAGENT_ENV.to_owned(), "1".to_owned()));
         PreparedSpawn {
             argv,
             env_set,
@@ -828,9 +832,10 @@ impl PreparedSpawn {
     /// the program runs from the canonical path it was approved by. The cwd is opened as a
     /// directory fd at check time; the child `fchdir`s to it and re-reads its real path right
     /// before exec, failing with `ESTALE` unless it is still the checked path (Linux; a cwd is
-    /// refused on other systems). Remaining
-    /// window: a rename or retarget of a component of a checked canonical path (cwd, root or
-    /// program) between the parent's check and the child's own use after exec.
+    /// refused on other systems). A root swapped between this check and the child's startup
+    /// is refused by the child itself ([`SUBAGENT_ENV`]: its roots must still be canonical).
+    /// Remaining window: a rename or retarget of a component of a checked canonical path
+    /// (cwd, root or program) after the child's own check, i.e. in the child's own runtime.
     ///
     /// # Errors
     /// A [`SpawnError`] refusal, or `Io` (see [`SpawnError::Io`]).
@@ -956,7 +961,7 @@ impl PreparedSpawn {
     }
 }
 
-/// Linux: `PR_SET_PDEATHSIG` SIGKILL in the child, fail closed (chela-tools `die_with_parent`).
+/// Linux: `PR_SET_PDEATHSIG` SIGKILL in the child, fail closed (was chela-tools' own).
 #[cfg(target_os = "linux")]
 fn die_with_parent(cmd: &mut Command) -> Result<(), SpawnError> {
     // SAFETY: getpid has no preconditions.
@@ -1650,13 +1655,14 @@ mod tests {
         let scrub: Vec<String> = SCRUBBED_ENV.iter().map(|k| (*k).to_owned()).collect();
         let with_parent = [vec![PARENT_SESSION_ENV.to_owned()], scrub.clone()].concat();
         assert_eq!(none.env_remove(), with_parent);
-        assert!(none.env_set().is_empty());
+        let marker = (SUBAGENT_ENV.to_owned(), "1".to_owned());
+        assert_eq!(none.env_set(), std::slice::from_ref(&marker));
         // chela#1414: an empty session id is no channel.
         let mut p = parent();
         p.session_id = Some(String::new());
         let empty = admit(p, &req(json!({"tools": []}))).unwrap().render();
         assert_eq!(empty.argv()[..2], strs(&["--tools", ""]));
-        assert!(empty.env_set().is_empty());
+        assert_eq!(empty.env_set(), std::slice::from_ref(&marker));
         assert_eq!(empty.env_remove(), with_parent);
         let mut p = parent();
         p.session_id = Some("Y".into());
@@ -1666,7 +1672,10 @@ mod tests {
         assert_eq!(with.argv()[..2], strs(&["--tools", "msg_send"]));
         assert_eq!(
             with.env_set(),
-            [("CHELA_PARENT_SESSION_ID".to_owned(), "Y".to_owned())]
+            [
+                ("CHELA_PARENT_SESSION_ID".to_owned(), "Y".to_owned()),
+                marker
+            ]
         );
         assert_eq!(with.env_remove(), scrub);
     }
@@ -2042,6 +2051,7 @@ mod tests {
             );
             want_env.extend(PINNED_CHILD_ENV.map(|k| (k.to_owned(), parent(k))));
             want_env.extend(session.map(|s| (PARENT_SESSION_ENV.into(), Some(s.into()))));
+            want_env.extend([(SUBAGENT_ENV.into(), Some("1".into()))]);
             let mut r = request(&caller);
             r.env = vec![("CHELA_EVENT_LOG".into(), "1".into())];
             let mut got = None;
@@ -2749,7 +2759,7 @@ mod tests {
         assert!(reads.contains("CHELA_REQUIRE_CONFINEMENT"), "{reads:?}");
         // Classes: RenderOwned (may be read by the child only), Allowed + Removed, Pinned,
         // Inert, TestOnly, Prefix; each key in one class, every non-rendered one still found.
-        let rendered = [&SCRUBBED_ENV[..], &[PARENT_SESSION_ENV]].concat();
+        let rendered = [&SCRUBBED_ENV[..], &[PARENT_SESSION_ENV, SUBAGENT_ENV]].concat();
         let pinned = PINNED_CHILD_ENV
             .into_iter()
             .filter(|k| k.starts_with("CHELA_"));

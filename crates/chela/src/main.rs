@@ -4153,43 +4153,64 @@ fn known_credential_paths() -> HashSet<std::path::PathBuf> {
     paths
 }
 
-/// chela#43 P3-b1b (I2): the parent's FINAL effective capabilities, the only source of a
-/// subagent's `--tools` and capability flags (`Ceiling::admit` → `render`). `roots` are the
-/// confinement's canonical trusted roots, the default task-state root first: the child gets the
-/// operator's own, canonical (the legacy argv passed them as typed). The sandbox is the
-/// effective one, flag over config (R4). No session yet: no mailbox (P3-b1b-2).
+/// chela#43 P3-b1b (I2): the subagent ceiling over the parent's FINAL effective capabilities,
+/// the only source of a child's `--tools` and capability flags (`admit` → `render`). Roots are
+/// the confinement's canonical ones minus the default task-state root (first): the operator's
+/// own, canonical (the legacy argv passed them as typed). The sandbox is the effective one,
+/// flag over config (R4). No session yet: no mailbox (P3-b1b-2). The child program is the
+/// running binary, the ceiling's default approved one, so no `with_programs`.
 #[allow(clippy::too_many_arguments)]
-fn subagent_capabilities(
+fn subagent_ceiling(
     options: &CommonOptions,
+    config: &chela_kernel::ChelaConfig,
     allowed: &BTreeSet<String>,
     policy: PolicyChoice,
-    roots: &[std::path::PathBuf],
-    config_sandbox: Option<SandboxPreset>,
+    confinement: &chela_tools::file_ops::ConfinementContext,
     gh: &SandboxGh,
     tmux: &SandboxTmux,
     approval_tools: BTreeSet<String>,
-) -> chela_kernel::capability::Capabilities {
+) -> chela_kernel::capability::Ceiling {
     use chela_kernel::capability::PolicyLevel;
+    let roots = &confinement.trusted_paths;
     debug_assert_eq!(roots.len(), 1 + options.trusted_paths.len());
-    chela_kernel::capability::Capabilities {
+    let caps = chela_kernel::capability::Capabilities {
         tools: allowed.clone(),
         policy: [PolicyLevel::AllowAll, PolicyLevel::Headless]
             [usize::from(policy == PolicyChoice::Headless)],
         policy_explicit: options.policy.is_some(),
         profile: options.profile.clone(),
         trusted_paths: roots.iter().skip(1).cloned().collect(),
-        sandbox: (options.sandbox_preset.or(config_sandbox)).map(|s| s.as_str().to_owned()),
+        sandbox: (options.sandbox_preset.or(config.sandbox_preset()))
+            .map(|s| s.as_str().to_owned()),
         gh_flags: gh.flags(),
         tmux_flags: tmux.flags(),
         approval_tools,
         attended: options.approval_channel || options.approval_parent_tools.is_some(),
         subscription_auth: options.auth == Some(AuthChoice::Subscription),
         session_id: None,
+    };
+    chela_kernel::capability::Ceiling::new(caps, chela_tools::agent_defs::chela_tool_name)
+}
+
+/// chela#43 P3-b1b A1 (I2): a subagent (the kernel's render sets
+/// [`chela_kernel::capability::SUBAGENT_ENV`]) takes `--trusted-path` roots only in the canonical
+/// form its parent checked just before exec. One that resolves elsewhere now was swapped after
+/// that check: refused before any tool runs. A swap after this check is this process's own
+/// runtime, as for any process. Without the marker, typed (relative, symlinked) roots stay valid.
+/// (`Path` equality ignores `.` components and a trailing `/`, which cannot redirect a root.)
+fn subagent_roots_canonical(subagent: bool, roots: &[String]) -> Result<(), String> {
+    match roots.iter().filter(|_| subagent).find(|r| {
+        std::fs::canonicalize(r).ok().as_deref() != Some(std::path::Path::new(r.as_str()))
+    }) {
+        Some(r) => Err(format!(
+            "subagent trusted path is not canonical (moved since the parent checked it): {r:?}"
+        )),
+        None => Ok(()),
     }
 }
 
 /// chela#750: a child gets the parent's resolved policy (an auto-detected allow-all passes none).
-/// The legacy argv builders below are the parity oracle for `subagent_capabilities` + `render`.
+/// The legacy argv builders below are the parity oracle for `subagent_ceiling` + `render`.
 #[cfg(test)]
 fn child_policy_args(explicit: Option<PolicyChoice>, resolved: PolicyChoice) -> Vec<String> {
     match (explicit, resolved) {
@@ -5387,6 +5408,10 @@ fn build_runtime_with_emitter(
             ),
         ));
     }
+    let subagent = std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some();
+    if let Err(error) = subagent_roots_canonical(subagent, &options.trusted_paths) {
+        return Err(fail(&emitter, ExitCode::Internal, "trusted_path", &error));
+    }
     let mut trusted_roots: Vec<std::path::PathBuf> = vec![task_state_root];
     trusted_roots.extend(options.trusted_paths.iter().map(std::path::PathBuf::from));
     use chela_tools::file_ops::ConfinementContext;
@@ -5849,22 +5874,20 @@ fn build_runtime_with_emitter(
                     PolicyChoice::Headless => Box::new(HeadlessPolicy),
                 }),
             );
-            let caps = subagent_capabilities(
+            let ceiling = subagent_ceiling(
                 &options,
+                &config,
                 &allowed,
                 policy_choice,
-                &confinement.trusted_paths,
-                config.sandbox_preset(),
+                &confinement,
                 &sandbox_gh,
                 &sandbox_tmux,
                 approval_tools,
             );
-            // The child program is the running binary, the ceiling's default approved one, so
-            // no `with_programs`.
-            let ceiling = chela_kernel::capability::Ceiling::new(
-                caps,
-                chela_tools::agent_defs::chela_tool_name,
-            );
+            // Probe once: a field that cannot be granted refuses every spawn, so say so now.
+            if let Err(v) = ceiling.admit(&chela_kernel::capability::Request::default()) {
+                eprintln!("[agents] WARNING: every agent spawn will be refused: {v} (fix the trusted paths, profile or sandbox and restart chela)");
+            }
             match std::env::current_exe() {
                 Ok(chela_bin) => executor.with_subagents(chela_tools::subagent::SubagentContext {
                     chela_bin,
@@ -22168,13 +22191,19 @@ mod t1202_tests {
 #[cfg(unix)]
 mod p3b1b_ceiling_tests {
     use super::*;
-    use chela_kernel::capability::{Capabilities, Ceiling, Request, SpawnRequest};
+    use chela_kernel::capability::{Ceiling, Request, SpawnRequest};
+    use chela_tools::file_ops::ConfinementContext;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
     use std::time::Duration;
 
-    fn interactive() -> CommonOptions {
-        match Cli::parse_with_arm(&["--interactive".into()], &mut None, |_, _| Ok(())) {
+    fn interactive(flags: &[&str]) -> CommonOptions {
+        let argv: Vec<String> = ["--interactive"]
+            .iter()
+            .chain(flags)
+            .map(|a| (*a).into())
+            .collect();
+        match Cli::parse_with_arm(&argv, &mut None, |_, _| Ok(())) {
             Ok(Cli::Interactive(o)) => o,
             other => panic!("interactive options: {other:?}"),
         }
@@ -22184,30 +22213,32 @@ mod p3b1b_ceiling_tests {
         tools.iter().map(|t| (*t).to_owned()).collect()
     }
 
-    /// `subagent_capabilities` with the policy auto-detected allow-all and no gh, tmux or
+    fn config() -> chela_kernel::ChelaConfig {
+        chela_kernel::ChelaConfig::defaults_in("/tmp/chela-config-test")
+    }
+
+    /// The real confinement over `typed` (the default root `ts` first), as startup builds it.
+    fn confinement(ts: &Path, typed: &[String]) -> ConfinementContext {
+        let roots = std::iter::once(ts.to_owned()).chain(typed.iter().map(PathBuf::from));
+        ConfinementContext::with_trusted(roots.collect()).unwrap()
+    }
+
+    /// `subagent_ceiling` with the policy auto-detected allow-all, no roots and no gh, tmux or
     /// approval set.
-    fn plain(
-        o: &CommonOptions,
-        tools: &BTreeSet<String>,
-        roots: &[PathBuf],
-        config: Option<SandboxPreset>,
-    ) -> Capabilities {
-        let (gh, tmux) = (SandboxGh::default(), SandboxTmux::default());
-        subagent_capabilities(
-            o,
+    fn plain(tools: &BTreeSet<String>) -> Ceiling {
+        let (gh, tmux, c) = (SandboxGh::default(), SandboxTmux::default(), config());
+        let roots = confinement(Path::new("/"), &[]);
+        let o = interactive(&[]);
+        subagent_ceiling(
+            &o,
+            &c,
             tools,
             PolicyChoice::AllowAll,
-            roots,
-            config,
+            &roots,
             &gh,
             &tmux,
             set(&[]),
         )
-    }
-
-    fn ceiling(caps: Capabilities, program: &Path) -> Ceiling {
-        let ceiling = Ceiling::new(caps, chela_tools::agent_defs::chela_tool_name);
-        ceiling.with_programs(&[program.into()]).unwrap()
     }
 
     /// A `/bin/sh` stand-in for chela that prints its argv, NUL-separated.
@@ -22220,10 +22251,9 @@ mod p3b1b_ceiling_tests {
     }
 
     /// The argv the inheriting grant (narrowed to `keep`) execs, through the guarded spawn.
-    fn rendered(caps: Capabilities, dump: &Path, keep: Option<&BTreeSet<String>>) -> Vec<String> {
-        let mut grant = ceiling(caps, dump)
-            .admit(&Request::default())
-            .expect("admit");
+    fn rendered(ceiling: Ceiling, dump: &Path, keep: Option<&BTreeSet<String>>) -> Vec<String> {
+        let ceiling = ceiling.with_programs(&[dump.into()]).unwrap();
+        let mut grant = ceiling.admit(&Request::default()).expect("admit");
         if let Some(keep) = keep {
             grant = grant.narrow_tools(keep);
         }
@@ -22305,7 +22335,7 @@ mod p3b1b_ceiling_tests {
         assert!((16..=24).contains(&rows.len()), "{}", rows.len());
         for row in rows {
             let (explicit, policy) = policies[row[0]];
-            let mut o = interactive();
+            let mut o = interactive(&[]);
             o.policy = explicit;
             o.profile = (row[1] == 1).then(|| "plan".to_owned());
             o.auth = (row[2] == 1).then_some(AuthChoice::Subscription);
@@ -22320,13 +22350,13 @@ mod p3b1b_ceiling_tests {
             o.approval_channel = row[7] == 1;
             o.approval_parent_tools = (row[7] == 2).then(|| set(&["bash"]));
             let approval = [set(&[]), set(&["bash", "write_file"])][row[8]].clone();
-            let roots = &dirs[..=row[3]];
-            let caps = subagent_capabilities(
+            let roots = confinement(&dirs[0], &o.trusted_paths);
+            let ceiling = subagent_ceiling(
                 &o,
+                &config(),
                 &allowed,
                 policy,
-                roots,
-                None,
+                &roots,
                 &gh[row[5]],
                 &tmux,
                 approval.clone(),
@@ -22346,51 +22376,108 @@ mod p3b1b_ceiling_tests {
                 legacy,
             ]
             .concat();
-            assert_eq!(rendered(caps, &dump, None), want, "row {row:?}");
+            assert_eq!(rendered(ceiling, &dump, None), want, "row {row:?}");
         }
         // An empty intersection still passes the flag, with an empty list.
-        let caps = plain(&interactive(), &allowed, &dirs[..1], None);
-        assert_eq!(rendered(caps, &dump, Some(&set(&[]))), ["--tools", ""]);
+        assert_eq!(
+            rendered(plain(&allowed), &dump, Some(&set(&[]))),
+            ["--tools", ""]
+        );
     }
 
-    /// The one intended difference from the legacy argv: a trusted path given via a symlink
-    /// or `..` reaches the child canonical (the confinement's form), not as typed.
+    /// The call site's inputs as startup builds them (parsed flags, a config file, the real
+    /// confinement over a symlinked and a `..` trusted path) land in the right fields: roots
+    /// canonical, not as typed (the one intended difference from the legacy argv), and R4: a
+    /// sandbox set only in config reaches the child, while the flag still wins.
     #[test]
-    fn trusted_path_renders_canonical_not_as_typed() {
+    fn subagent_ceiling_wires_the_parsed_options() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
-        let (real, link) = (base.join("real"), base.join("link"));
-        std::fs::create_dir_all(&real).unwrap();
-        std::fs::create_dir_all(base.join("ts")).unwrap();
+        let (real, link, ts) = (base.join("real"), base.join("link"), base.join("ts"));
+        [&real, &ts]
+            .iter()
+            .for_each(|d| std::fs::create_dir_all(d).unwrap());
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let mut o = interactive();
-        o.trusted_paths = vec![
+        let (link, dotted) = (
             link.display().to_string(),
             format!("{}/../real", real.display()),
+        );
+        let flags = [
+            "--trusted-path",
+            &link,
+            "--trusted-path",
+            &dotted,
+            "--policy",
+            "headless",
         ];
-        let typed = o.trusted_paths.iter().map(PathBuf::from);
-        let roots = std::iter::once(base.join("ts")).chain(typed).collect();
-        let confinement = chela_tools::file_ops::ConfinementContext::with_trusted(roots).unwrap();
-        let caps = plain(&o, &set(&[]), &confinement.trusted_paths, None);
+        let more = [
+            "--profile",
+            "plan",
+            "--auth",
+            "subscription",
+            "--approval-parent-tools",
+            "",
+        ];
+        let mut o = interactive(&[&flags[..], &more].concat());
+        let mut config = config();
+        let preset = serde_json::json!({"sandbox": {"preset": "read-only"}});
+        config
+            .apply_file(&preset, Path::new("config.json"))
+            .unwrap();
+        let gh = SandboxGh {
+            enabled: Some(false),
+            token_file: None,
+        };
+        let tmux = SandboxTmux {
+            socket: Some("/sock".into()),
+        };
+        let roots = confinement(&ts, &o.trusted_paths);
+        let (tools, approval) = (set(&["agent", "bash", "read_file"]), set(&["bash"]));
         let real = real.display().to_string();
-        let want = ["--trusted-path", &real, "--trusted-path", &real];
-        assert_eq!(rendered(caps, &dump_script(&base), None)[2..], want);
-    }
-
-    /// R4: a sandbox preset set only in config reaches the child; the flag still wins.
-    #[test]
-    fn config_only_sandbox_reaches_child() {
-        let mut o = interactive();
-        let flag_wins = (Some(SandboxPreset::WorkspaceWrite), "workspace-write");
-        for (flag, want) in [(None, "read-only"), flag_wins] {
+        let mut want = [
+            "--tools",
+            "bash,read_file",
+            "--trusted-path",
+            &real,
+            "--trusted-path",
+            &real,
+            "--sandbox",
+            "read-only",
+        ]
+        .map(String::from)
+        .to_vec();
+        want.extend(
+            [
+                "--no-gh",
+                "--allow-tmux",
+                "/sock",
+                "--policy",
+                "headless",
+                "--profile",
+                "plan",
+            ]
+            .map(String::from),
+        );
+        want.extend(
+            ["--auth", "subscription", "--approval-parent-tools", "bash"].map(String::from),
+        );
+        for (flag, preset) in [
+            (None, "read-only"),
+            (Some(SandboxPreset::WorkspaceWrite), "workspace-write"),
+        ] {
             o.sandbox_preset = flag;
-            let caps = plain(
+            want[7] = preset.to_owned();
+            let c = subagent_ceiling(
                 &o,
-                &set(&[]),
-                &["/ts".into()],
-                Some(SandboxPreset::ReadOnly),
+                &config,
+                &tools,
+                PolicyChoice::Headless,
+                &roots,
+                &gh,
+                &tmux,
+                approval.clone(),
             );
-            assert_eq!(caps.sandbox.as_deref(), Some(want));
+            assert_eq!(rendered(c, &dump_script(&base), None), want);
         }
     }
 
@@ -22404,10 +22491,38 @@ mod p3b1b_ceiling_tests {
             .collect();
         allowed.extend(proactive_tool_names(true));
         allowed.extend(["agent", "msg_send", "skill", "x_search"].map(String::from));
-        let caps = plain(&interactive(), &allowed, &["/ts".into()], None);
-        let ceiling = ceiling(caps, Path::new("/bin/true"));
+        let ceiling = plain(&allowed);
         allowed.retain(|t| t != "agent" && t != "msg_send");
         assert_eq!(ceiling.tools(), &allowed);
+    }
+
+    /// A1: a subagent's roots must be canonical (a root swapped after its parent's check is
+    /// refused); without the marker, typed roots are unchanged CLI behaviour.
+    #[test]
+    fn subagent_trusted_roots_must_be_canonical() {
+        let tail = |p: &str| p.rsplit('/').next().unwrap_or_default().to_owned();
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().canonicalize().unwrap();
+        let link = real.with_extension("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (real, link) = (real.display().to_string(), link.display().to_string());
+        assert_eq!(
+            subagent_roots_canonical(true, std::slice::from_ref(&real)),
+            Ok(())
+        );
+        for typed in [
+            link.clone(),
+            "rel".into(),
+            format!("{real}/../{}", tail(&real)),
+        ] {
+            let err = subagent_roots_canonical(true, &[real.clone(), typed.clone()]).unwrap_err();
+            assert!(
+                err.contains("not canonical") && err.contains(&typed),
+                "{err}"
+            );
+            assert_eq!(subagent_roots_canonical(false, &[typed]), Ok(()));
+        }
+        let _ = std::fs::remove_file(&link);
     }
 
     /// The lines of `src` outside `#[cfg(test)]` items, by rustfmt's layout (`cargo fmt

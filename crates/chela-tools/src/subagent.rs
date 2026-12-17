@@ -1540,8 +1540,11 @@ impl SubagentContext {
             return Err(ToolError::new(ProactiveBudget::limit_error(&reason)));
         }
         let def = self.definition(&input.subagent_type)?;
-        let grant = (self.ceiling.admit(&Request::default()))
-            .map_err(|v| ToolError::new(format!("subagent refused by capability ceiling: {v}")))?;
+        let grant = self.ceiling.admit(&Request::default()).map_err(|v| {
+            let error = format!("subagent refused by capability ceiling: {v} ({CEILING_REMEDY})");
+            self.background.log(format!("[agents] {error}"));
+            ToolError::new(error)
+        })?;
         let (tools, dropped) = allowed_for(&def, grant.tools());
         let launch = grant.narrow_tools(&tools).render();
         let model = resolve_model(
@@ -1563,16 +1566,15 @@ impl SubagentContext {
         let stderr_path = scratch.0.join("stderr.log");
         let full_text_path = scratch.0.join("full.txt");
 
-        // Only the operational flags and env: every capability comes from `launch` (render).
-        let mut req = SpawnRequest::new(&self.chela_bin);
+        let stderr = std::fs::File::create(&stderr_path)
+            .map_err(|e| ToolError::new(format!("cannot create stderr log: {e}")))?;
         let flags = [
             ("--prompt-file", prompt_file.into_os_string()),
             ("--result", result_path.clone().into_os_string()),
             ("--model", model.clone().into()),
             ("--system-prompt-file", system_file.into_os_string()),
         ];
-        req.args = flags.into_iter().flat_map(|(k, v)| [k.into(), v]).collect();
-        req.env = vec![
+        let env = vec![
             ("CHELA_EVENT_LOG".into(), "1".into()),
             (
                 "CHELA_SUBAGENT_FULL_TEXT".into(),
@@ -1582,18 +1584,7 @@ impl SubagentContext {
             ("CHELA_AGENT_ID".into(), child_agent_id.clone().into()),
             ("CHELA_SESSION_NAME".into(), child_agent_id.clone().into()),
         ];
-        let stderr = std::fs::File::create(&stderr_path)
-            .map_err(|e| ToolError::new(format!("cannot create stderr log: {e}")))?;
-        req.stdin = Some(Stdio::null());
-        req.stdout = Some(Stdio::null());
-        req.stderr = Some(stderr.into());
-        #[cfg(unix)]
-        {
-            req.process_group = Some(0);
-        }
-        // PR_SET_PDEATHSIG fires when the spawning thread exits: this one (the tool executor
-        // or the agent's own worker) waits for and reaps the child below, so it outlives it.
-        req.die_with_parent = true;
+        let req = child_request(&self.chela_bin, flags, env, stderr);
 
         if let Some((_, error)) = self.launch_refusal() {
             return Err(error);
@@ -2340,6 +2331,34 @@ thread_local! {
     static SUBAGENT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// What an admit refusal tells the model and the log to do about it.
+const CEILING_REMEDY: &str = "the parent's trusted roots, profile or sandbox are unusable or \
+     changed since chela started: restore them or restart chela";
+
+/// The live launch's request: only the operational flags and env (every capability comes from
+/// `render`), stdio null/null/`stderr`, its own process group (the group kill reaps the tree)
+/// and the kernel's die-with-parent. `PR_SET_PDEATHSIG` fires when the spawning thread exits:
+/// `run_parsed_if` spawns and reaps on one thread (the tool executor or the agent's worker).
+fn child_request(
+    bin: &Path,
+    flags: [(&str, std::ffi::OsString); 4],
+    env: Vec<(String, std::ffi::OsString)>,
+    stderr: std::fs::File,
+) -> SpawnRequest {
+    let mut req = SpawnRequest::new(bin);
+    req.args = flags.into_iter().flat_map(|(k, v)| [k.into(), v]).collect();
+    req.env = env;
+    req.stdin = Some(Stdio::null());
+    req.stdout = Some(Stdio::null());
+    req.stderr = Some(stderr.into());
+    #[cfg(unix)]
+    {
+        req.process_group = Some(0);
+    }
+    req.die_with_parent = true;
+    req
+}
+
 /// ETXTBSY: another thread's fork can briefly hold a just-written script open.
 fn spawn_with_retry(s: &mut Spawner, cancelled: impl Fn() -> bool) -> std::io::Result<Child> {
     let mut tries = 0;
@@ -2889,6 +2908,29 @@ mod tests {
         );
     }
 
+    /// I2-live: the child is its own process-group leader (the group kill reaps the tree)
+    /// and dies with its parent; both are set on the request the live path builds.
+    #[test]
+    fn live_request_dies_with_parent_in_its_own_group() {
+        let f = Fixture::new("req", "exit 0");
+        let stderr = std::fs::File::create(f.dir.join("stderr")).expect("stderr");
+        let flags = [
+            "--prompt-file",
+            "--result",
+            "--model",
+            "--system-prompt-file",
+        ];
+        let req = child_request(
+            Path::new("/c"),
+            flags.map(|k| (k, "v".into())),
+            vec![],
+            stderr,
+        );
+        assert!(req.die_with_parent);
+        assert_eq!(req.process_group, Some(0));
+        assert_eq!(req.args.len(), 8);
+    }
+
     #[test]
     fn admit_violation_surfaces_as_tool_error() {
         let f = Fixture::new("violation", &writes("x"));
@@ -2904,6 +2946,7 @@ mod tests {
             ),
             "{error}"
         );
+        assert!(error.contains("restart chela"), "a remedy: {error}");
         assert!(!f.dir.join("argv").exists(), "no child may start");
     }
 
