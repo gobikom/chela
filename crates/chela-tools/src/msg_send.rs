@@ -57,18 +57,61 @@ struct Input {
 }
 
 /// Where a child's mail goes and as whom; every field comes from the launch, none from the
-/// model.
+/// model. The fields are private (chela#129): built by [`MailboxSender::new`], read by the
+/// accessors.
 #[derive(Debug, Clone)]
 pub struct MailboxSender {
-    pub parent_session_id: String,
-    pub sender: String,
+    parent_session_id: String,
+    sender: String,
     /// The cwd string this process was started in: the parent's, as the parent passed it.
-    pub cwd: String,
-    pub parent_call_id: String,
-    pub db_path: PathBuf,
+    cwd: String,
+    parent_call_id: String,
+    db_path: PathBuf,
 }
 
 impl MailboxSender {
+    /// The route, from the launch's own values (never model input).
+    pub fn new(
+        parent_session_id: String,
+        sender: String,
+        cwd: String,
+        parent_call_id: String,
+        db_path: PathBuf,
+    ) -> Self {
+        Self {
+            parent_session_id,
+            sender,
+            cwd,
+            parent_call_id,
+            db_path,
+        }
+    }
+
+    /// The parent's final session id this child mails.
+    pub fn parent_session_id(&self) -> &str {
+        &self.parent_session_id
+    }
+
+    /// The sender label the parent sees.
+    pub fn sender(&self) -> &str {
+        &self.sender
+    }
+
+    /// The cwd string the child was started in.
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    /// The parent's call id the dedupe key is scoped by.
+    pub fn parent_call_id(&self) -> &str {
+        &self.parent_call_id
+    }
+
+    /// The session store the mail row is written to.
+    pub fn db_path(&self) -> &std::path::Path {
+        &self.db_path
+    }
+
     /// One `msg_send` call; `tool_use_id` is `None` on the agent-bridge path.
     pub fn send(&self, tool_use_id: Option<&str>, input: &str) -> Result<String, ToolError> {
         let input: Input = serde_json::from_str(input)
@@ -98,8 +141,9 @@ impl MailboxSender {
             body: input.body,
         };
         // `open_writer` would create a missing DB; a missing one is unreachable (B11). Any other
-        // stat failure is a store fault, not a missing parent.
-        match std::fs::symlink_metadata(&self.db_path) {
+        // stat failure is a store fault, not a missing parent. `metadata` follows a symlink:
+        // a linked sessions DB is the store, not a stranger (chela#129).
+        match std::fs::metadata(&self.db_path) {
             Ok(m) if m.is_file() => {}
             Ok(_) => return Err(self.unreachable("the session store is not a file")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -140,7 +184,7 @@ impl MailboxSender {
         ToolError::new(match (e.is_transient(), keyed) {
             (true, true) => TRANSIENT,
             (true, false) => TRANSIENT_NO_KEY,
-            (false, _) => UNREACHABLE,
+            (false, _) => permanent_fault_text(e),
         })
     }
 
@@ -152,6 +196,28 @@ impl MailboxSender {
             self.sender
         );
         writeln!(std::io::stderr(), "{line}").is_ok()
+    }
+}
+
+/// A permanent fault's model-facing text, per kind (chela#129) — never a path, a body or an
+/// OS string. Only a missing store reads as the parent being unreachable.
+fn permanent_fault_text(e: &MailError) -> &'static str {
+    use chela_context::store::StoreErrorKind as K;
+    let kind = match e {
+        MailError::Open { source, .. } | MailError::Store(source) => source.kind(),
+        _ => K::Store,
+    };
+    match kind {
+        K::MissingDb => UNREACHABLE,
+        K::Permission => "msg_send: the mailbox store refused access",
+        K::Corrupt => "msg_send: the mailbox store is damaged",
+        K::DiskFull => "msg_send: the mailbox store has no free space",
+        K::ReadonlyWal => "msg_send: the mailbox store is read-only",
+        K::CannotOpen => "msg_send: the mailbox store could not be opened",
+        K::Locked => "msg_send: the mailbox store is locked",
+        K::IoFailure | K::Io | K::Other(_) | K::Sql => "msg_send: the mailbox store failed",
+        K::Clock => "msg_send: the mailbox clock could not be read",
+        K::Store => "msg_send: the mailbox could not be written",
     }
 }
 
@@ -277,7 +343,7 @@ mod tests {
     }
 
     /// #122 R1/R2: a fault that may pass (clock, busy or locked DB, EMFILE) says to retry, with
-    /// the same key only when one was given; a lasting one reads as unreachable.
+    /// the same key only when one was given; a lasting one reads per kind (chela#129).
     #[test]
     fn transient_and_permanent_faults_read_differently() {
         let dir = tempfile::tempdir().unwrap();
@@ -289,7 +355,10 @@ mod tests {
             (MailError::Clock("x"), TRANSIENT),
             (MailError::Store(busy.into()), TRANSIENT),
             (MailError::Store(emfile.into()), TRANSIENT),
-            (MailError::Store(io.into()), UNREACHABLE),
+            (
+                MailError::Store(io.into()),
+                "msg_send: the mailbox store failed",
+            ),
         ] {
             assert_eq!(s.fault(&e, true).to_string(), want, "{e}");
         }
@@ -297,6 +366,53 @@ mod tests {
             s.fault(&MailError::Clock("x"), false).to_string(),
             TRANSIENT_NO_KEY
         );
+    }
+
+    /// chela#129: a permanent fault reads per kind, never all as "unreachable", and never
+    /// quotes a path or an OS string to the model.
+    #[test]
+    fn permanent_faults_read_per_kind_and_never_leak_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _p) = sender(dir.path(), "toolu_9");
+        let deny = MailError::Open {
+            path: "/very/secret/sessions.db".into(),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
+        };
+        let corrupt = MailError::Store(
+            rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(11), None).into(),
+        );
+        let missing = MailError::Store(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        let texts: Vec<String> = [&deny, &corrupt, &missing]
+            .iter()
+            .map(|e| s.fault(e, true).to_string())
+            .collect();
+        assert_eq!(texts[0], "msg_send: the mailbox store refused access");
+        assert_eq!(texts[1], "msg_send: the mailbox store is damaged");
+        assert_eq!(texts[2], UNREACHABLE);
+        assert_ne!(texts[0], texts[1]);
+        for t in &texts {
+            assert!(!t.contains("/very/secret"), "{t}");
+            assert!(!t.contains("No such file"), "{t}");
+        }
+    }
+
+    /// chela#129: a sessions DB that is a symlink is the store, not an unreachable parent.
+    #[cfg(unix)]
+    #[test]
+    fn db_symlink_is_not_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _p) = sender(dir.path(), "toolu_9");
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&s.db_path, &link).unwrap();
+        let via_link = MailboxSender {
+            db_path: link,
+            ..s.clone()
+        };
+        let out = via_link
+            .send(Some("toolu_s"), r#"{"body":"via link"}"#)
+            .unwrap();
+        assert!(out.starts_with("sent as mail"), "{out}");
+        assert_eq!(row(&via_link, id_of(&out)).body, "via link");
     }
 
     /// B11-B13: what the model sees for an unreachable parent, a bad body and a rate limit.

@@ -227,8 +227,8 @@ fn run_search(
     err: &mut dyn Write,
 ) -> ExitCode {
     let scope = if all_cwd { None } else { Some(cwd) };
-    let hits = match search(db, query, scope, raw, limit) {
-        Ok(hits) => hits,
+    let (hits, skipped) = match search(db, query, scope, raw, limit) {
+        Ok(outcome) => outcome,
         Err(SearchError::InvalidQuery(_)) => {
             // Review round 3 (B15): SQLite can quote a PIECE of the input, and a
             // piece does not match the redactor. Never echo the detail or any
@@ -240,12 +240,14 @@ fn run_search(
             );
             return ExitCode::TaskFailed;
         }
-        Err(SearchError::Cwd(e)) => {
-            let line = format!("chela sessions: cannot compare a session's directory: {e}");
-            scrubbed(redactor, err, &line);
-            return ExitCode::TaskFailed;
-        }
     };
+    if skipped > 0 {
+        // chela#129: one unreadable stored cwd skips that hit and is counted once here.
+        let line = format!(
+            "chela sessions: skipped {skipped} hit(s) whose stored directory could not be read"
+        );
+        scrubbed(redactor, err, &line);
+    }
     for hit in &hits {
         let id = redactor.one_line_safe(&hit.session_id);
         let turn = hit
@@ -305,6 +307,11 @@ fn run_show(
         }
         Err(SessionMessagesError::OtherCwd) => {
             let _ = writeln!(err, "session is not in this cwd (use --all-cwd)");
+            return ExitCode::TaskFailed;
+        }
+        Err(SessionMessagesError::Cwd(e)) => {
+            let line = format!("chela sessions: cannot compare a session's directory: {e}");
+            scrubbed(redactor, err, &line);
             return ExitCode::TaskFailed;
         }
         Err(SessionMessagesError::Store(_)) => {
@@ -1310,5 +1317,52 @@ mod tests {
         assert!(!bytes.contains(&0x07), "{blob:?}");
         assert!(!bytes.contains(&0x00), "{blob:?}");
         assert!(!blob.contains('\u{202e}'), "{blob:?}");
+    }
+
+    /// chela#129: one hit whose stored cwd cannot be read is skipped and the count is
+    /// reported once; the rest of the search returns. Mutation: abort on the unreadable
+    /// cwd -> the exit code is TaskFailed and this fails. `show` keeps the cwd cause.
+    #[cfg(unix)]
+    #[test]
+    fn t_search_skips_unreadable_cwd_and_reports_count_once() {
+        let seeded = seed("search-skip", &[("/cwd-a", &["alpha one"])]);
+        let looped = seeded.home.join("loop-a");
+        std::os::unix::fs::symlink(seeded.home.join("loop-b"), &looped).unwrap();
+        std::os::unix::fs::symlink(&looped, seeded.home.join("loop-b")).unwrap();
+        let mut bad =
+            SessionStore::open_or_create(&seeded.db, "m", &looped.to_string_lossy()).unwrap();
+        let bad_id = bad.session_id().to_string();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("alpha two"));
+        bad.save_turn(&session, 1, &Spend::default()).unwrap();
+        drop(bad);
+
+        let (cwd_a, id_a, ids_a) = &seeded.sessions[0];
+        let at = created_at(&seeded.db, id_a, ids_a[0]);
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["search", "alpha"], &empty_redactor());
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(
+            out,
+            format!(
+                "{}1 hits\n",
+                hit_line(id_a, ids_a[0], &at, None, "[alpha] one")
+            )
+        );
+        assert_eq!(
+            err,
+            "chela sessions: skipped 1 hit(s) whose stored directory could not be read\n"
+        );
+        let (code, _, err) = run_args(
+            &seeded.db,
+            cwd_a,
+            &["show", bad_id.as_str()],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert!(
+            err.starts_with("chela sessions: cannot compare a session's directory: "),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&seeded.home);
     }
 }

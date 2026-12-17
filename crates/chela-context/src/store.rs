@@ -1475,12 +1475,11 @@ pub struct SessionHit {
     pub snippet: String,
 }
 
-/// `MATCH` failed (the SQLite message, never the statement text), or a cwd was unreadable.
+/// `MATCH` failed (the SQLite message, never the statement text). A hit whose stored
+/// cwd cannot be read is skipped and counted, never an abort (chela#129).
 #[derive(Debug)]
 pub enum SearchError {
     InvalidQuery(String),
-    /// A hit's stored cwd could not be compared (#92 item 2): never read as another directory.
-    Cwd(std::io::Error),
 }
 
 /// One stored message, in transcript order.
@@ -1496,6 +1495,8 @@ pub struct SessionMessage {
 pub enum SessionMessagesError {
     NoSuchSession,
     OtherCwd,
+    /// The stored cwd could not be compared (chela#129): the cause is kept.
+    Cwd(std::io::Error),
     Store(StoreError),
 }
 
@@ -1503,16 +1504,17 @@ fn invalid_query(error: rusqlite::Error) -> SearchError {
     SearchError::InvalidQuery(error.to_string())
 }
 
-/// Ranked FTS5 hits. `cwd` `None` is every directory. `raw` skips [`fts_quote`].
-/// `snippet` is the row's full plain text; the CLI redacts it before windowing.
-/// Scope is the canonical directory, not only the raw `cwd` string.
+/// Ranked FTS5 hits and the number of hits skipped because their stored cwd could not be
+/// read. `cwd` `None` is every directory. `raw` skips [`fts_quote`]. `snippet` is the row's
+/// full plain text; the CLI redacts it before windowing. Scope is the canonical directory,
+/// not only the raw `cwd` string. One unreadable stored cwd never aborts the search (chela#129).
 pub fn search(
     db: &Connection,
     query: &str,
     cwd: Option<&str>,
     raw: bool,
     limit: u32,
-) -> std::result::Result<Vec<SessionHit>, SearchError> {
+) -> std::result::Result<(Vec<SessionHit>, usize), SearchError> {
     let match_expr = if raw {
         query.to_string()
     } else {
@@ -1541,18 +1543,25 @@ pub fn search(
         })
         .map_err(invalid_query)?;
     let mut hits = Vec::new();
+    let mut skipped = 0usize;
     for row in rows {
         let hit = row.map_err(invalid_query)?;
-        let same = cwd.map(|want| cwd_same(&hit.cwd, want).map_err(SearchError::Cwd));
-        if !same.transpose()?.unwrap_or(true) {
-            continue;
+        if let Some(want) = cwd {
+            match cwd_same(&hit.cwd, want) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            }
         }
         hits.push(hit);
         if hits.len() >= limit as usize {
             break;
         }
     }
-    Ok(hits)
+    Ok((hits, skipped))
 }
 
 /// Same directory: equal strings, or both canonicalize to one path (`/tmp` and
@@ -1598,7 +1607,7 @@ pub fn session_messages(
         return Err(SessionMessagesError::NoSuchSession);
     };
     if let Some(cwd) = cwd {
-        let same = cwd_same(&stored, cwd).map_err(|e| SessionMessagesError::Store(e.into()))?;
+        let same = cwd_same(&stored, cwd).map_err(SessionMessagesError::Cwd)?;
         if !same {
             return Err(SessionMessagesError::OtherCwd);
         }
@@ -4499,7 +4508,9 @@ mod tests {
         let before = dir_names(&dir);
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let db = super::open_read_only(&path).unwrap();
-        let hits = super::search(&db, "wal-marker-unique", Some("/cwd-wal"), false, 20).unwrap();
+        let (hits, skipped) =
+            super::search(&db, "wal-marker-unique", Some("/cwd-wal"), false, 20).unwrap();
+        assert_eq!(skipped, 0);
         assert!(
             hits.iter()
                 .any(|hit| hit.snippet.contains("wal-marker-unique")),
@@ -4548,7 +4559,7 @@ mod tests {
         assert!(!isolated.join("sessions.db-shm").exists());
         let before = dir_names(&isolated);
         let db = super::open_read_only(&copy).unwrap();
-        let hits = super::search(&db, "wal-no-shm-marker", None, false, 20).unwrap();
+        let (hits, _) = super::search(&db, "wal-no-shm-marker", None, false, 20).unwrap();
         assert!(
             hits.iter()
                 .any(|hit| hit.snippet.contains("wal-no-shm-marker")),
@@ -4877,5 +4888,91 @@ mod tests {
             .ledger_probe()
             .and_then(|p| read(p).map_err(StoreError::from));
         assert_eq!(got.map_err(|e| e.kind()), Err(StoreErrorKind::Corrupt));
+    }
+
+    /// chela#129: a hit whose stored cwd cannot be read is skipped and counted; the rest of
+    /// the search still returns. Mutation: abort on the unreadable cwd -> this test fails.
+    #[cfg(unix)]
+    #[test]
+    fn search_skips_unreadable_cwd_and_counts_it() {
+        let path = temp_db("search-skip-cwd");
+        let dir = path.parent().unwrap().to_path_buf();
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let looped = dir.join("loop-a");
+        std::os::unix::fs::symlink(dir.join("loop-b"), &looped).unwrap();
+        std::os::unix::fs::symlink(&looped, dir.join("loop-b")).unwrap();
+        let (real, looped) = (
+            real.to_string_lossy().into_owned(),
+            looped.to_string_lossy().into_owned(),
+        );
+        for (cwd, text) in [(&real, "alpha keep"), (&looped, "alpha skip")] {
+            let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+            let mut session = Session::new();
+            session.push(ConversationMessage::user_text(text));
+            store.save_turn(&session, 1, &Spend::default()).unwrap();
+        }
+        let db = super::open_read_only(&path).unwrap();
+        let (hits, skipped) = super::search(&db, "alpha", Some(&real), false, 20).unwrap();
+        assert_eq!((skipped, hits.len()), (1, 1), "{hits:?}");
+        assert!(hits[0].snippet.contains("alpha keep"), "{hits:?}");
+        let (all, none) = super::search(&db, "alpha", None, false, 20).unwrap();
+        assert_eq!((all.len(), none), (2, 0), "unscoped search skips nothing");
+    }
+
+    /// chela#129: `cwd_same` — equal, trailing slash and symlink alias are the same dir; a
+    /// missing path is not; a canonicalize failure other than NotFound keeps its cause.
+    #[cfg(unix)]
+    #[test]
+    fn cwd_same_compares_and_keeps_the_error() {
+        let dir = std::env::temp_dir().join(format!("chela-cwd-same-{}", make_token()));
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("alias")).unwrap();
+        let (r, l) = (
+            real.to_string_lossy().into_owned(),
+            dir.join("alias").to_string_lossy().into_owned(),
+        );
+        assert!(super::cwd_same(&r, &r).unwrap());
+        assert!(
+            super::cwd_same(&format!("{r}/"), &r).unwrap(),
+            "trailing slash"
+        );
+        assert!(super::cwd_same(&l, &r).unwrap(), "symlink alias");
+        assert!(!super::cwd_same("/nonexistent-chela-a", &r).unwrap());
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!super::cwd_same(&other.to_string_lossy(), &r).unwrap());
+        let a = dir.join("loop-a");
+        std::os::unix::fs::symlink(dir.join("loop-b"), &a).unwrap();
+        std::os::unix::fs::symlink(&a, dir.join("loop-b")).unwrap();
+        let err = super::cwd_same(&a.to_string_lossy(), &r).expect_err("a loop has no cwd");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#129: `session_messages` keeps the cwd comparison's cause (`Cwd`), not a
+    /// generic store error.
+    #[cfg(unix)]
+    #[test]
+    fn session_messages_keeps_cwd_error_cause() {
+        let path = temp_db("session-messages-cwd-cause");
+        let dir = path.parent().unwrap().to_path_buf();
+        let a = dir.join("loop-a");
+        std::os::unix::fs::symlink(dir.join("loop-b"), &a).unwrap();
+        std::os::unix::fs::symlink(&a, dir.join("loop-b")).unwrap();
+        let mut bad = SessionStore::open_or_create(&path, "m", &a.to_string_lossy()).unwrap();
+        let id = bad.session_id().to_string();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("hi"));
+        bad.save_turn(&session, 1, &Spend::default()).unwrap();
+        drop(bad);
+        let db = super::open_read_only(&path).unwrap();
+        let err = super::session_messages(&db, &id, Some("/cwd-elsewhere")).unwrap_err();
+        let SessionMessagesError::Cwd(io) = err else {
+            panic!("expected Cwd, got {err:?}");
+        };
+        assert_eq!(io.raw_os_error(), Some(libc::ELOOP), "{io}");
+        assert_eq!(super::session_messages(&db, &id, None).unwrap().len(), 1);
     }
 }
