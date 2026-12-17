@@ -2063,31 +2063,18 @@ impl ChelaToolExecutor {
             .and_then(Value::as_u64)
             .map(|v| v as u32);
 
-        let path = std::path::Path::new(file);
-        let canonical = path
-            .canonicalize()
-            .map_err(|e| format!("content_store: cannot resolve {file}: {e}"))?;
-        if let Some(ctx) = &self.confinement {
-            if !canonical.starts_with(&ctx.root)
-                && !ctx.trusted_paths.iter().any(|t| canonical.starts_with(t))
-            {
-                return Err(format!(
-                    "content_store: path {} is outside workspace and trusted roots",
-                    canonical.display()
-                ));
-            }
-        }
-
+        // chela#114 A1: one confined open (walk + handle check); every byte checked, stored
+        // and scanned comes from that handle, never from a second open of the path.
+        let ctx = confinement_or_workspace(self.confinement.as_ref())?;
+        let (bytes, checked) = file_ops::read_confined_bytes(file, &ctx)
+            .map_err(|e| format!("content_store: cannot read {file}: {e}"))?;
+        chela_policy::process_registry::seam("content-store-read");
         if let Some(ref redactor) = self.redactor {
-            if !redactor.is_empty() {
-                let content = std::fs::read_to_string(path)
-                    .map_err(|e| format!("content_store: cannot read {file}: {e}"))?;
-                if redactor.contains_secret(&content) {
-                    return Err(
-                        "content_store: content contains a configured secret value — write rejected"
-                            .to_string(),
-                    );
-                }
+            if !redactor.is_empty() && redactor.contains_secret(&String::from_utf8_lossy(&bytes)) {
+                return Err(
+                    "content_store: content contains a configured secret value — write rejected"
+                        .to_string(),
+                );
             }
         }
 
@@ -2098,7 +2085,7 @@ impl ChelaToolExecutor {
             ..Default::default()
         };
         let manifest = guard
-            .put_file(path, &opts)
+            .put(&bytes, &checked, &opts)
             .map_err(|e| format!("content_store: {e}"))?;
 
         let output = format!("{manifest}");
@@ -5669,6 +5656,10 @@ mod unfinished_warning_tests {
 /// Serialises tests that mutate process-wide environment variables — the `bash`
 /// hardening tests set credential vars to sentinels. Copied from claw-code
 /// `runtime/lib.rs`.
+/// The process-global seam hook is installed and cleared by several tests: one at a time.
+#[cfg(test)]
+pub(crate) static SEAM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -11123,6 +11114,77 @@ mod tests {
                 ),
                 "glob",
             );
+        }
+
+        /// chela#114 B3 (I2-roots): a root stored verbatim (`from_verified`, as a subagent
+        /// does) and replaced afterwards by a symlink to an outside dir is followed by the
+        /// per-access walk and refused by every file tool: read, write over a file, create,
+        /// edit, grep, glob. The outside dir is checked directly, not through the tools.
+        #[cfg(unix)]
+        #[test]
+        fn stored_root_replaced_by_symlink_refuses_read_write_create_grep() {
+            let fx = Fixture::new("swapped");
+            std::fs::write(fx.outside.join("note.txt"), "outside note\n").expect("seed");
+            let ctx = ConfinementContext::from_verified(vec![fx.root.clone()]).expect("ctx");
+            let store = chela_store::ContentStore::open(&scratch("swapped-db"));
+            let mut ex = ChelaToolExecutor::new()
+                .with_confinement(ctx)
+                .with_content_store(std::sync::Arc::new(std::sync::Mutex::new(store)));
+            run(&mut ex, "read_file", &json!({"path": fx.note()})).expect("before the swap");
+            std::fs::rename(&fx.root, fx.root.with_extension("moved")).expect("move");
+            std::os::unix::fs::symlink(&fx.outside, &fx.root).expect("swap");
+            let at = |name: &str| fx.root.join(name).to_string_lossy().into_owned();
+            let root = at("");
+            let mut edit = json!({"old_string": "outside", "new_string": "x"});
+            edit["path"] = json!(at("secret.txt"));
+            for (tool, input) in [
+                ("read_file", json!({"path": at("secret.txt")})),
+                (
+                    "write_file",
+                    json!({"path": at("note.txt"), "content": "x"}),
+                ),
+                ("write_file", json!({"path": at("new.txt"), "content": "x"})),
+                ("edit_file", edit),
+                ("grep_search", json!({"pattern": "needle", "path": root})),
+                ("glob_search", json!({"pattern": "*.txt", "path": root})),
+                ("content_store", json!({"file": at("secret.txt")})),
+            ] {
+                refused(run(&mut ex, tool, &input), tool);
+            }
+            let read = |name: &str| std::fs::read_to_string(fx.outside.join(name)).ok();
+            assert_eq!(read("note.txt").as_deref(), Some("outside note\n"));
+            assert_eq!(read("secret.txt").as_deref(), Some("outside needle\n"));
+            assert_eq!(read("new.txt"), None, "nothing created outside");
+            let _ = std::fs::remove_file(&fx.root);
+        }
+
+        /// chela#114 A1 (mutation: `content_store` reopens the path): the file is swapped for
+        /// a link to an outside secret right after the confined open; what is stored is the
+        /// checked file's content, read from that handle, never the secret.
+        #[cfg(unix)]
+        #[test]
+        fn content_store_stores_the_checked_handle_not_a_reopened_path() {
+            let fx = Fixture::new("cstore");
+            let store = chela_store::ContentStore::open(&scratch("cstore-db"));
+            let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+            let mut ex = fx.executor().with_content_store(store);
+            let (note, secret) = (fx.root.join("note.txt"), fx.outside.join("secret.txt"));
+            let me = std::thread::current().id();
+            let _seam = crate::SEAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            chela_policy::process_registry::set_seam_for_tests(Some(Box::new(move |point| {
+                if point == "content-store-read" && std::thread::current().id() == me {
+                    std::fs::remove_file(&note).expect("unlink");
+                    std::os::unix::fs::symlink(&secret, &note).expect("swap");
+                }
+            })));
+            let out = run(&mut ex, "content_store", &json!({"file": fx.note()}));
+            chela_policy::process_registry::set_seam_for_tests(None);
+            let out = out.expect("stored");
+            assert!(out.contains("trusted needle"), "{out}");
+            assert!(!out.contains("outside needle"), "{out}");
+            assert!(std::fs::symlink_metadata(fx.root.join("note.txt"))
+                .expect("swapped")
+                .is_symlink());
         }
 
         /// Review r1 (#934): a symlink inside the trusted root that points outside it, passed
