@@ -783,10 +783,21 @@ model request or the session, so a hook can compare it with its own task state. 
 text: treat it as untrusted and never echo it into a prompt. `in_flight` counts leased and running
 tasks. With no ledger tables or no tasks the digest is present and empty (`"queues": 0`). If the
 digest cannot be made the field is `{"error": "<kind>"}` with a fixed kind (`no_session_store`,
-`cwd_unresolved`, `invalid_cwd`, `missing_db`, `locked`, `inconsistent`, `unreadable_field`, `clock`, `sql`, `io`),
+`cwd_unresolved`, `invalid_cwd`, `missing_db`, `permission`, `locked`, `readonly_wal`, `corrupt`,
+`cannot_open`, `disk_full`, `io_failure`, `other`, `inconsistent`, `unreadable_field`, `clock`, `sql`, `io`,
+`store`, `ledger`),
 so an absent field means only that the mode is off. A failure never blocks compaction; it is
 reported as a `ledger_digest_shadow_failed` notice and once per session on stderr. A successful
 digest is reported as `ledger_digest_shadow` with its counts.
+
+The digest reads only the session's own canonical directory: a relative cwd or one that is not a
+directory is refused (`invalid_cwd`), and a non-UTF-8 directory is `cwd_unresolved`. Rows an earlier
+chela stored under another spelling of that directory are invisible to scoped reads; the digest then
+carries a line `hidden_legacy_rows: N [unknown=M] (see chela tasks list --all-cwd)` (`≥N` and
+`scan capped` when the ledger holds more than 256 other cwds, `scan_failed=<kind>` when the check
+failed), and each process prints one stderr notice. Queue names have `:`, `=` and their look-alikes
+replaced by `_` and end in `~`; a leased or running row with no expiry shows `leased_no_expiry=N`;
+`(caps clamped)` means a digest cap was above its ceiling.
 
 A blocked automatic compaction above 95% occupancy ends the turn rather than
 sending an oversized request. A blocked manual `/compact` prints only the

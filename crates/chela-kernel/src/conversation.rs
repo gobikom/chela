@@ -5366,15 +5366,18 @@ where
         let digest: Result<_, Failure> = match self.session_store.as_ref() {
             None => Err(("no_session_store", "no session store".to_string())),
             Some(store) => (|| {
-                let cwd = |e: std::io::Error| ("cwd_unresolved", format!("cwd unresolved: {e}"));
-                let dir = std::env::current_dir().map_err(cwd)?;
-                let dir = std::fs::canonicalize(&dir).map_err(cwd)?;
+                // `canonical_cwd` is UTF-8 or an error: a non-UTF-8 directory is never mapped
+                // onto another directory's rows (chela#127).
+                let dir = std::env::current_dir()
+                    .map_err(|e| ("cwd_unresolved", format!("cwd unresolved: {e}")))?;
+                let dir = chela_context::ledger::canonical_cwd(&dir)
+                    .map_err(|e| ("cwd_unresolved", format!("cwd unresolved: {e}")))?;
                 let probe = store
                     .ledger_probe()
-                    .map_err(|e| (e.kind(), e.to_string()))?;
+                    .map_err(|e| (e.kind().as_str(), e.to_string()))?;
                 probe
-                    .digest(&dir.to_string_lossy(), &SystemClock)
-                    .map_err(|e| (e.kind(), e.to_string()))
+                    .digest(&dir, &SystemClock)
+                    .map_err(|e| (e.kind().as_str(), e.to_string()))
             })(),
         };
         match digest {
@@ -5512,7 +5515,8 @@ where
         let transcript_path = transcript
             .as_ref()
             .map_or("", crate::compact_transcript::SnapshotGuard::path);
-        // chela#43 P6-b: computed once per attempt, shared by Pre and Post; a failure is `None`.
+        // chela#43 P6-b: computed once per attempt, shared by Pre and Post; `None` only when the
+        // mode is off, a failure is `Some(Failed { error })`.
         let ledger_digest = self.shadow_ledger_digest(trigger);
 
         // chela#844 W3-3: gate compaction on a PreCompact hook before touching
@@ -13825,13 +13829,51 @@ mod tests {
         #[test]
         fn unresolvable_cwd_is_reported_not_swallowed() {
             let mut f = fx(LedgerDigestMode::Shadow, true, true);
-            let keep = std::env::current_dir().unwrap();
+            // `fx` holds `test_env_lock` (`f._env`); the guard restores the cwd even if this panics.
+            let _cwd = crate::CwdGuard::new();
             let gone = tempfile::tempdir().unwrap();
             std::env::set_current_dir(gone.path()).unwrap();
             drop(gone);
             f.compact();
-            std::env::set_current_dir(keep).unwrap();
             assert_failed(&f, "cwd_unresolved");
+        }
+
+        /// chela#127: a non-UTF-8 directory is never read as its lossy spelling, which would be
+        /// another directory's rows (here `a\u{fffd}`, the lookalike that holds a blocked task).
+        #[cfg(unix)]
+        #[test]
+        fn non_utf8_cwd_is_cwd_unresolved_not_a_lossy_neighbour() {
+            use std::os::unix::ffi::OsStrExt;
+            let mut f = fx(LedgerDigestMode::Shadow, true, true);
+            let _cwd = crate::CwdGuard::new();
+            let lookalike = f.dir.path().join("a\u{fffd}");
+            let bad = f.dir.path().join(std::ffi::OsStr::from_bytes(b"a\xff"));
+            if std::fs::create_dir(&bad).is_err() {
+                return; // the file system refuses non-UTF-8 names
+            }
+            std::fs::create_dir(&lookalike).unwrap();
+            std::env::set_current_dir(&lookalike).unwrap();
+            seed_blocked(&f.dir, "the neighbour's task");
+            std::env::set_current_dir(&bad).unwrap();
+            f.compact();
+            assert_failed(&f, "cwd_unresolved");
+        }
+
+        /// The lock path end to end: a writer holding the write lock neither stalls the digest
+        /// (its own read-only connection, WAL) nor the compaction around it.
+        #[test]
+        fn held_write_lock_does_not_stall_digest_or_compaction() {
+            let mut f = fx(LedgerDigestMode::Shadow, true, true);
+            seed_blocked(&f.dir, "stuck");
+            let writer = rusqlite::Connection::open(db_path(&f.dir)).unwrap();
+            writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+            let t = std::time::Instant::now();
+            f.compact();
+            let text = field(&f)["text"].as_str().unwrap().to_owned();
+            assert!(text.contains("blocked #1: stuck"), "{text}");
+            assert_eq!(f.codes(), ["ledger_digest_shadow"]);
+            assert!(t.elapsed() < std::time::Duration::from_secs(20));
+            writer.execute_batch("ROLLBACK").unwrap();
         }
 
         #[test]

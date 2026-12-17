@@ -4156,10 +4156,12 @@ fn known_credential_paths() -> HashSet<std::path::PathBuf> {
 
 /// chela#43 P3-b1b (I2): the subagent ceiling over the parent's FINAL effective capabilities,
 /// the only source of a child's `--tools` and capability flags (`admit` → `render`). Roots are
-/// the confinement's canonical ones minus the default task-state root (first): the operator's
-/// own, canonical (the legacy argv passed them as typed). The sandbox is the effective one,
-/// flag over config (R4). `session` (the parent's final store) gives the child its mailbox, else
-/// a stale inherited id is removed (C28). The child program is the running binary (approved).
+/// the confinement's canonical ones: the default task-state root (first) as `task_state_root`
+/// (chela#114), the operator's own as `trusted_paths` (the legacy argv passed them as typed).
+/// The sandbox is the effective one, flag over config (R4). `session` (the parent's final store)
+/// gives the child its mailbox, else a stale inherited id is removed (C28). The child program
+/// is the running binary (approved). Err: the confinement is not the startup shape (default
+/// root first, then one per `--trusted-path`), so its roots cannot be split safely.
 #[allow(clippy::too_many_arguments)]
 fn subagent_ceiling(
     options: &CommonOptions,
@@ -4171,17 +4173,25 @@ fn subagent_ceiling(
     tmux: &SandboxTmux,
     approval_tools: BTreeSet<String>,
     session: Option<&SessionStore>,
-) -> chela_kernel::capability::Ceiling {
+) -> Result<chela_kernel::capability::Ceiling, String> {
     use chela_kernel::capability::PolicyLevel;
-    let roots = &confinement.trusted_paths;
-    debug_assert_eq!(roots.len(), 1 + options.trusted_paths.len());
+    let Some((task_state_root, roots)) = (confinement.trusted_paths.split_first())
+        .filter(|(_, rest)| rest.len() == options.trusted_paths.len())
+    else {
+        return Err(format!(
+            "confinement holds {} roots, expected the default root plus {} trusted paths",
+            confinement.trusted_paths.len(),
+            options.trusted_paths.len()
+        ));
+    };
     let caps = chela_kernel::capability::Capabilities {
         tools: allowed.clone(),
         policy: [PolicyLevel::AllowAll, PolicyLevel::Headless]
             [usize::from(policy == PolicyChoice::Headless)],
         policy_explicit: options.policy.is_some(),
         profile: options.profile.clone(),
-        trusted_paths: roots.iter().skip(1).cloned().collect(),
+        trusted_paths: roots.to_vec(),
+        task_state_root: Some(task_state_root.clone()),
         sandbox: (options.sandbox_preset.or(config.sandbox_preset()))
             .map(|s| s.as_str().to_owned()),
         gh_flags: gh.flags(),
@@ -4191,24 +4201,116 @@ fn subagent_ceiling(
         subscription_auth: options.auth == Some(AuthChoice::Subscription),
         session_id: session.map(|s| s.session_id().to_owned()),
     };
-    chela_kernel::capability::Ceiling::new(caps, chela_tools::agent_defs::chela_tool_name)
+    let ceiling =
+        chela_kernel::capability::Ceiling::new(caps, chela_tools::agent_defs::chela_tool_name);
+    for tool in ceiling.dropped_tools() {
+        eprintln!("[agents] WARNING: tool {tool:?} is not one CLI token: no subagent gets it");
+    }
+    Ok(ceiling)
 }
 
 /// chela#43 P3-b1b A1 (I2): a subagent (the kernel's render sets
 /// [`chela_kernel::capability::SUBAGENT_ENV`]) takes `--trusted-path` roots only in the canonical
 /// form its parent checked just before exec. One that resolves elsewhere now was swapped after
-/// that check: refused before any tool runs. A swap after this check is this process's own
-/// runtime, as for any process. Without the marker, typed (relative, symlinked) roots stay valid.
-/// (`Path` equality ignores `.` components and a trailing `/`, which cannot redirect a root.)
+/// that check: refused before any tool runs, with the resolve error's kind when it has one. An
+/// early clear message only: safety is [`subagent_confinement`] storing the strings verbatim.
+/// Without the marker, typed (relative, symlinked) roots stay valid. (`Path` equality ignores
+/// `.` components and a trailing `/`, which cannot redirect a root.)
 fn subagent_roots_canonical(subagent: bool, roots: &[String]) -> Result<(), String> {
-    match roots.iter().filter(|_| subagent).find(|r| {
-        std::fs::canonicalize(r).ok().as_deref() != Some(std::path::Path::new(r.as_str()))
-    }) {
-        Some(r) => Err(format!(
-            "subagent trusted path is not canonical (moved since the parent checked it): {r:?}"
-        )),
-        None => Ok(()),
+    for r in roots.iter().filter(|_| subagent) {
+        match std::fs::canonicalize(r) {
+            Ok(c) if c == std::path::Path::new(r.as_str()) => {}
+            Ok(_) => {
+                return Err(format!(
+                "subagent trusted path is not canonical (moved since the parent checked it): {r:?}"
+            ))
+            }
+            Err(e) => {
+                return Err(format!(
+                    "subagent trusted path is not canonical: {r:?} does not resolve ({}): {e}",
+                    e.kind()
+                ))
+            }
+        }
     }
+    Ok(())
+}
+
+/// The file-tool confinement over the default task-state root (first) and `trusted`. Without
+/// the marker (`rendered` is `None`): every root resolved once here, unchanged CLI behaviour.
+fn startup_confinement(
+    default_root: &std::path::Path,
+    trusted: &[String],
+    rendered: Option<(Option<std::ffi::OsString>, Option<std::ffi::OsString>)>,
+) -> Result<chela_tools::file_ops::ConfinementContext, String> {
+    match rendered {
+        Some((root, ids)) => subagent_confinement(default_root, trusted, root, ids),
+        None => {
+            let roots = std::iter::once(default_root.to_path_buf())
+                .chain(trusted.iter().map(std::path::PathBuf::from));
+            chela_tools::file_ops::ConfinementContext::with_trusted(roots.collect())
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// chela#114 P3-b1c (I2-roots): a subagent's roots are exactly the canonical strings its
+/// parent verified, stored verbatim (`from_verified`, never resolved again). In order, before
+/// any tool or model use: the rendered default root ([`TASK_STATE_ROOT_ENV`]) must be present
+/// and equal this process's own default resolved now (`computed`: HOME and CHELA_HOME are
+/// pinned to the parent's); each `--trusted-path` must still be canonical; the roots' `dev:ino`
+/// must equal the parent's ([`ROOT_IDS_ENV`]). Any miss refuses the start.
+///
+/// [`TASK_STATE_ROOT_ENV`]: chela_kernel::capability::TASK_STATE_ROOT_ENV
+/// [`ROOT_IDS_ENV`]: chela_kernel::capability::ROOT_IDS_ENV
+fn subagent_confinement(
+    computed: &std::path::Path,
+    trusted: &[String],
+    rendered: Option<std::ffi::OsString>,
+    rendered_ids: Option<std::ffi::OsString>,
+) -> Result<chela_tools::file_ops::ConfinementContext, String> {
+    use chela_kernel::capability::{root_id, ROOT_IDS_ENV, TASK_STATE_ROOT_ENV};
+    let rendered = std::path::PathBuf::from(rendered.ok_or_else(|| {
+        format!("subagent started without {TASK_STATE_ROOT_ENV}: launch it through the agent tool")
+    })?);
+    let own = std::fs::canonicalize(computed).map_err(|e| {
+        let kind = e.kind();
+        format!("subagent default trusted root {computed:?} does not resolve ({kind}): {e}")
+    })?;
+    if own != rendered {
+        let why = match std::fs::canonicalize(&rendered) {
+            Ok(c) if c == rendered => "HOME or CHELA_HOME differ from the parent's".to_owned(),
+            Ok(_) => "the root moved or became a symlink since the parent checked it".to_owned(),
+            Err(e) => format!("the parent's root does not resolve ({})", e.kind()),
+        };
+        return Err(format!(
+            "subagent default trusted root {computed:?} resolves to {own:?}, not the parent's \
+             {rendered:?}: {why}"
+        ));
+    }
+    subagent_roots_canonical(true, trusted)?;
+    let roots: Vec<std::path::PathBuf> = std::iter::once(rendered)
+        .chain(trusted.iter().map(std::path::PathBuf::from))
+        .collect();
+    let rendered_ids = rendered_ids.ok_or_else(|| {
+        format!("subagent started without {ROOT_IDS_ENV}: launch it through the agent tool")
+    })?;
+    let mut held = rendered_ids.to_str().unwrap_or_default().split(',');
+    for root in &roots {
+        let gone = |e: std::io::Error| format!("subagent trusted root {root:?}: {e}");
+        if held.next() != Some(root_id(root).map_err(gone)?.as_str()) {
+            return Err(format!(
+                "subagent trusted root {root:?} is not the object the parent checked \
+                 ({ROOT_IDS_ENV}): it was replaced since"
+            ));
+        }
+    }
+    if held.next().is_some() {
+        return Err(format!(
+            "{ROOT_IDS_ENV} names more roots than the subagent holds"
+        ));
+    }
+    chela_tools::file_ops::ConfinementContext::from_verified(roots).map_err(|e| e.to_string())
 }
 
 /// chela#750: a child gets the parent's resolved policy (an auto-detected allow-all passes none).
@@ -5432,7 +5534,19 @@ fn build_runtime_with_emitter(
         .hermetic
         .as_ref()
         .map_or(task_state_root, |scratch| scratch.join("task-state"));
-    if let Err(error) = std::fs::create_dir_all(&task_state_root) {
+    use chela_kernel::capability as cap;
+    let rendered = std::env::var_os(cap::SUBAGENT_ENV).map(|_| {
+        let var = std::env::var_os;
+        (var(cap::TASK_STATE_ROOT_ENV), var(cap::ROOT_IDS_ENV))
+    });
+    let subagent = rendered.is_some();
+    // chela#114 A1: a subagent creates nothing under an unverified root; its parent already
+    // created and checked this one, so a missing one is refused by the check below.
+    let created = match rendered {
+        None => std::fs::create_dir_all(&task_state_root),
+        Some(_) => Ok(()),
+    };
+    if let Err(error) = created {
         return Err(fail(
             &emitter,
             ExitCode::Internal,
@@ -5443,24 +5557,12 @@ fn build_runtime_with_emitter(
             ),
         ));
     }
-    let subagent = std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some();
-    if let Err(error) = subagent_roots_canonical(subagent, &options.trusted_paths) {
-        return Err(fail(&emitter, ExitCode::Internal, "trusted_path", &error));
-    }
-    let mut trusted_roots: Vec<std::path::PathBuf> = vec![task_state_root];
-    trusted_roots.extend(options.trusted_paths.iter().map(std::path::PathBuf::from));
-    use chela_tools::file_ops::ConfinementContext;
-    let confinement = match ConfinementContext::with_trusted(trusted_roots) {
+    let confinement = match startup_confinement(&task_state_root, &options.trusted_paths, rendered)
+    {
         Ok(ctx) => ctx,
-        Err(error) => {
-            return Err(fail(
-                &emitter,
-                ExitCode::Internal,
-                "trusted_path",
-                &error.to_string(),
-            ));
-        }
+        Err(error) => return Err(fail(&emitter, ExitCode::Internal, "trusted_path", &error)),
     };
+    use chela_tools::file_ops::ConfinementContext;
     let confinement = ConfinementContext {
         paid_budget_dir: config
             .paid_budget_host_home()
@@ -6333,35 +6435,43 @@ fn build_runtime_with_emitter(
                 approval_tools,
                 session_store.as_ref(),
             );
-            // Probe once: a field that cannot be granted refuses every spawn, so say so now.
-            if let Err(v) = ceiling.admit(&chela_kernel::capability::Request::default()) {
-                eprintln!("[agents] WARNING: every agent spawn will be refused: {v} (fix the trusted paths, profile or sandbox and restart chela)");
-            }
-            match std::env::current_exe() {
-                Ok(chela_bin) => executor.with_subagents(chela_tools::subagent::SubagentContext {
-                    chela_bin,
-                    parent_model: model_for_pricing.clone(),
-                    parent_agent_id: agent_id.clone(),
-                    ceiling,
-                    registry: agent_registry,
-                    stall: chela_tools::subagent::STALL,
-                    caller_timeout_floor: chela_tools::subagent::caller_timeout_floor(
-                        std::env::var_os("CHELA_AGENT_MIN_TIMEOUT_SECS").as_deref(),
-                    ),
-                    logs_dir: None,
-                    cancel: None,
-                    on_note: Some(subagent_event_sink(
-                        emitter.clone(),
-                        wake_hub.clone(),
-                        secret_redactor.clone(),
-                    )),
-                    attendance: unattended
-                        .as_ref()
-                        .map(proposals::Unattended::spawn_attendance),
-                    background: Arc::clone(background),
-                    budget: budget.clone(),
-                }),
-                Err(error) => {
+            // Probe once: a field that cannot be granted refuses every spawn, so the agent tool
+            // is not wired at all (its calls answer "not available") and the reason is printed.
+            let probed = ceiling.and_then(|c| {
+                let probe = c.admit(&chela_kernel::capability::Request::default());
+                probe.map(|_| c).map_err(|v| v.to_string())
+            });
+            match probed.map(|c| (c, std::env::current_exe())) {
+                Err(why) => {
+                    eprintln!("[agents] WARNING: agent tool unavailable, every spawn would be refused: {why} (fix the trusted paths, profile or sandbox and restart chela)");
+                    executor
+                }
+                Ok((ceiling, Ok(chela_bin))) => {
+                    executor.with_subagents(chela_tools::subagent::SubagentContext {
+                        chela_bin,
+                        parent_model: model_for_pricing.clone(),
+                        parent_agent_id: agent_id.clone(),
+                        ceiling,
+                        registry: agent_registry,
+                        stall: chela_tools::subagent::STALL,
+                        caller_timeout_floor: chela_tools::subagent::caller_timeout_floor(
+                            std::env::var_os("CHELA_AGENT_MIN_TIMEOUT_SECS").as_deref(),
+                        ),
+                        logs_dir: None,
+                        cancel: None,
+                        on_note: Some(subagent_event_sink(
+                            emitter.clone(),
+                            wake_hub.clone(),
+                            secret_redactor.clone(),
+                        )),
+                        attendance: unattended
+                            .as_ref()
+                            .map(proposals::Unattended::spawn_attendance),
+                        background: Arc::clone(background),
+                        budget: budget.clone(),
+                    })
+                }
+                Ok((_, Err(error))) => {
                     eprintln!("[agents] agent tool unavailable: cannot resolve own path: {error}");
                     executor
                 }
@@ -6384,14 +6494,11 @@ fn build_runtime_with_emitter(
     .with_compact_transcript_dir(config.home().join("compact-transcripts"))
     // chela#43 P6-b: shadow mode hands the ledger digest to compaction hooks; hermetic runs
     // read no ledger.
-    .with_ledger_digest(if hermetic {
-        if config.ledger_digest() != chela_kernel::config::LedgerDigestMode::Off {
-            eprintln!("[chela] note: hermetic mode forces ledger_digest off");
-        }
-        chela_kernel::config::LedgerDigestMode::Off
-    } else {
-        config.ledger_digest()
-    })
+    .with_ledger_digest(effective_ledger_digest(
+        config.ledger_digest(),
+        hermetic,
+        &mut std::io::stderr(),
+    ))
     .with_max_iterations(config.loop_config().max_iterations)
     .with_max_retries(config.loop_config().max_retries)
     .with_verify_config(config.verify_config().clone())
@@ -6932,6 +7039,24 @@ fn fallback_one_shot_emitter(format: OutputFormat) -> StreamEmitter {
     match format {
         OutputFormat::Text => StreamEmitter::log_only(None, &agent_id),
         OutputFormat::StreamJson => StreamEmitter::stdout(&agent_id),
+    }
+}
+
+/// chela#43 P6-b: the ledger digest mode a run uses. A hermetic run reads no ledger, so it
+/// forces `off` (saying so on `err` when the configuration asked for more).
+fn effective_ledger_digest(
+    configured: chela_kernel::config::LedgerDigestMode,
+    hermetic: bool,
+    err: &mut dyn std::io::Write,
+) -> chela_kernel::config::LedgerDigestMode {
+    use chela_kernel::config::LedgerDigestMode::Off;
+    if hermetic && configured != Off {
+        let _ = writeln!(err, "[chela] note: hermetic mode forces ledger_digest off");
+    }
+    if hermetic {
+        Off
+    } else {
+        configured
     }
 }
 
@@ -10998,6 +11123,25 @@ fn wake_gate(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn hermetic_forces_the_ledger_digest_off() {
+        use chela_kernel::config::LedgerDigestMode::{Off, On, Shadow};
+        for (mode, hermetic, want, says) in [
+            (Shadow, true, Off, true),
+            (On, true, Off, true),
+            (Off, true, Off, false),
+            (Shadow, false, Shadow, false),
+            (On, false, On, false),
+        ] {
+            let mut err = Vec::new();
+            assert_eq!(
+                crate::effective_ledger_digest(mode, hermetic, &mut err),
+                want
+            );
+            assert_eq!(!err.is_empty(), says, "{mode:?} {hermetic}");
+        }
+    }
+
+    #[test]
     fn paid_budget_startup_warning_requires_a_cap_and_exposure() {
         use std::path::PathBuf;
         let mut ctx = chela_tools::file_ops::ConfinementContext {
@@ -12391,6 +12535,7 @@ mod tests {
             policy_explicit: false,
             profile: None,
             trusted_paths: vec![],
+            task_state_root: None,
             sandbox: None,
             gh_flags: vec![],
             tmux_flags: vec![],
@@ -22318,6 +22463,7 @@ mod p3b1b_ceiling_tests {
             set(&[]),
             session,
         )
+        .unwrap()
     }
 
     /// A `/bin/sh` stand-in for chela that prints its argv, NUL-separated.
@@ -22440,7 +22586,8 @@ mod p3b1b_ceiling_tests {
                 &tmux,
                 approval.clone(),
                 None,
-            );
+            )
+            .unwrap();
             let legacy = agent_child_args(
                 &o.trusted_paths,
                 child_policy_args(explicit, policy),
@@ -22557,7 +22704,8 @@ mod p3b1b_ceiling_tests {
                 &tmux,
                 approval.clone(),
                 None,
-            );
+            )
+            .unwrap();
             assert_eq!(rendered(c, &dump_script(&base), None), want);
         }
     }
@@ -22676,9 +22824,135 @@ mod p3b1b_ceiling_tests {
                 err.contains("not canonical") && err.contains(&typed),
                 "{err}"
             );
+            // A root that does not resolve keeps its error kind (R2 low).
+            assert_eq!(typed == "rel", err.contains("entity not found"), "{err}");
             assert_eq!(subagent_roots_canonical(false, &[typed]), Ok(()));
         }
         let _ = std::fs::remove_file(&link);
+    }
+
+    /// `dev:ino` of each root, read here with `MetadataExt` (the oracle for `root_ids`).
+    fn ids(roots: &[&Path]) -> std::ffi::OsString {
+        use std::os::unix::fs::MetadataExt;
+        let id =
+            |p: &&Path| std::fs::symlink_metadata(p).map(|m| format!("{}:{}", m.dev(), m.ino()));
+        roots
+            .iter()
+            .map(id)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join(",")
+            .into()
+    }
+
+    /// A canonical base with real dirs `ts` (the default root) and `real` (a trusted root).
+    fn root_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (ts, real) = (base.join("ts"), base.join("real"));
+        [&ts, &real]
+            .iter()
+            .for_each(|d| std::fs::create_dir(d).unwrap());
+        (tmp, ts, real)
+    }
+
+    /// chela#114 B2 (I2-roots, mutation r1): the child's roots are the rendered strings, stored
+    /// byte for byte. Spelled with a trailing `/.`, each passes every check as the same root
+    /// (`Path` equality) while a second resolution would rewrite its bytes; and
+    /// `from_verified` keeps a symlink as given.
+    #[test]
+    fn child_stores_rendered_roots_verbatim() {
+        let (_tmp, ts, real) = root_dirs();
+        let spelled = |p: &Path| format!("{}/.", p.display());
+        let trusted = [spelled(&real)];
+        let got = subagent_confinement(
+            &ts,
+            &trusted,
+            Some(spelled(&ts).into()),
+            Some(ids(&[&ts, &real])),
+        )
+        .unwrap();
+        let stored: Vec<&std::ffi::OsStr> =
+            got.trusted_paths.iter().map(|p| p.as_os_str()).collect();
+        assert_eq!(
+            stored,
+            [spelled(&ts), spelled(&real)].map(std::ffi::OsString::from)
+        );
+        let link = real.with_file_name("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let got = ConfinementContext::from_verified(vec![link.clone()]).unwrap();
+        assert_eq!(got.trusted_paths, [link]);
+        assert!(ConfinementContext::from_verified(vec!["rel".into()]).is_err());
+    }
+
+    /// chela#114 B4 (mutation r2): the child refuses unless the rendered default root is present
+    /// and equals its own default resolved now, and says which way it differs.
+    #[test]
+    fn child_default_root_must_equal_the_rendered_one() {
+        let (_tmp, ts, real) = root_dirs();
+        let check = |computed: &Path, rendered: Option<&Path>| {
+            let rendered = rendered.map(|r| r.as_os_str().to_owned());
+            subagent_confinement(computed, &[], rendered, Some(ids(&[&ts]))).map(|_| ())
+        };
+        assert_eq!(check(&ts, Some(&ts)), Ok(()));
+        let absent = check(&ts, None).unwrap_err();
+        assert!(
+            absent.contains("CHELA_SUBAGENT_TASK_STATE_ROOT"),
+            "{absent}"
+        );
+        let home = check(&real, Some(&ts)).unwrap_err();
+        assert!(home.contains("HOME or CHELA_HOME differ"), "{home}");
+        // `ln -s / <default root>` after the parent rendered it.
+        std::fs::rename(&ts, ts.with_extension("moved")).unwrap();
+        std::os::unix::fs::symlink("/", &ts).unwrap();
+        let swapped = check(&ts, Some(&ts)).unwrap_err();
+        assert!(swapped.contains("moved or became a symlink"), "{swapped}");
+        let gone = check(&ts.with_extension("gone"), Some(&ts)).unwrap_err();
+        assert!(
+            gone.contains("does not resolve (entity not found)"),
+            "{gone}"
+        );
+    }
+
+    /// chela#114 B5 (mutation r4): a real directory renamed into a root's place keeps the root's
+    /// canonical string, so only the `dev:ino` the parent rendered catches it.
+    #[test]
+    fn root_inode_binding_mismatch_refused() {
+        // The task-state root (index 0) and a trusted root, each swapped in turn (A1).
+        for swap in 0..2 {
+            let (_tmp, ts, real) = root_dirs();
+            let trusted = [real.display().to_string()];
+            let check = |rendered_ids: Option<std::ffi::OsString>| {
+                let ts_os = Some(ts.clone().into());
+                subagent_confinement(&ts, &trusted, ts_os, rendered_ids).map(|_| ())
+            };
+            let held = ids(&[&ts, &real]);
+            assert_eq!(check(Some(held.clone())), Ok(()));
+            let target = [&ts, &real][swap];
+            std::fs::rename(target, target.with_extension("old")).unwrap();
+            std::fs::create_dir(target).unwrap();
+            let err = check(Some(held)).unwrap_err();
+            let named = format!("{target:?} is not the object the parent checked");
+            assert!(err.contains(&named), "{err}");
+            let err = check(None).unwrap_err();
+            assert!(err.contains("without CHELA_SUBAGENT_ROOT_IDS"), "{err}");
+        }
+    }
+
+    /// chela#114 B6: without the marker the roots are resolved once as before (symlinked and
+    /// `..` roots allowed, stored canonical); with it, nothing is accepted unrendered.
+    #[test]
+    fn cli_without_marker_unchanged() {
+        let (_tmp, ts, real) = root_dirs();
+        let link = real.with_file_name("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let typed = [
+            link.display().to_string(),
+            format!("{}/../real", ts.display()),
+        ];
+        let got = startup_confinement(&ts, &typed, None).unwrap();
+        assert_eq!(got.trusted_paths, [ts.clone(), real.clone(), real.clone()]);
+        assert!(startup_confinement(&ts, &typed, Some((None, None))).is_err());
     }
 
     /// The lines of `src` outside `#[cfg(test)]` items, by rustfmt's layout (`cargo fmt

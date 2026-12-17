@@ -1027,8 +1027,9 @@ fn workspace_root() -> io::Result<PathBuf> {
 pub struct ConfinementContext {
     /// Canonicalized workspace root (cwd at construction).
     pub root: PathBuf,
-    /// Canonicalized operator-sanctioned write roots outside the workspace.
-    /// Empty means workspace-only — byte-identical behaviour to pre-#301.
+    /// Canonical operator-sanctioned write roots outside the workspace, never resolved
+    /// again after construction. Empty means workspace-only — byte-identical behaviour to
+    /// pre-#301.
     pub trusted_paths: Vec<PathBuf>,
     pub paid_budget_dir: Option<PathBuf>,
 }
@@ -1068,6 +1069,27 @@ impl ConfinementContext {
         Ok(Self {
             root: workspace_root()?,
             trusted_paths: canonical_trusted,
+            paid_budget_dir: None,
+        })
+    }
+
+    /// chela#114 (I2-roots): workspace plus roots a parent already verified canonical, stored
+    /// verbatim with no second resolution, so a root swapped since that check is never
+    /// trusted under its new target. Safety rests on the per-access walk
+    /// ([`resolve_confined`]): a stored root that was later replaced by a symlink is followed
+    /// there and its target judged against the stored strings, so access is refused rather
+    /// than widened.
+    ///
+    /// # Errors
+    /// `InvalidInput` for a relative root; a workspace root that does not resolve.
+    pub fn from_verified(trusted_paths: Vec<PathBuf>) -> io::Result<Self> {
+        if let Some(rel) = trusted_paths.iter().find(|p| !p.is_absolute()) {
+            let msg = format!("verified trusted path {} is not absolute", rel.display());
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+        }
+        Ok(Self {
+            root: workspace_root()?,
+            trusted_paths,
             paid_budget_dir: None,
         })
     }
@@ -1374,6 +1396,18 @@ fn open_confined(path: &str, ctx: &ConfinementContext) -> io::Result<(File, Path
     Ok((file, checked))
 }
 
+/// chela#114 A1: the whole content of a confined file, read from the verified handle (never
+/// by path again), with the checked path.
+pub(crate) fn read_confined_bytes(
+    path: &str,
+    ctx: &ConfinementContext,
+) -> io::Result<(Vec<u8>, PathBuf)> {
+    let (mut file, checked) = open_confined(path, ctx)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok((bytes, checked))
+}
+
 const PAID_BUDGET_FILES: [&str; 5] = [
     "config.toml",
     "budget.db",
@@ -1630,6 +1664,19 @@ fn create_file_confined_with_ctx(
 /// chela#1046: the directories this call really made are recorded in the returned
 /// [`CreatedDirs`], which removes them again (deepest first, empty ones only) when it is
 /// dropped armed: a create that fails afterwards leaves nothing behind.
+/// `mkdirat(dir, name)`: a directory made inside an already-verified handle.
+#[cfg(unix)]
+fn mkdir_in(dir: &File, name: &std::ffi::OsStr) -> io::Result<()> {
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    let name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: a live directory fd and a NUL-terminated name.
+    match unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 fn create_dirs_confined(
     parent: &Path,
     given: &str,
@@ -1661,7 +1708,12 @@ fn create_dirs_confined(
         let name = component.clone();
         current.push(component);
         refuse_git_internals(&current)?;
-        match fs::create_dir(&current) {
+        // chela#114 A1: made in the verified parent's fd, never by path again.
+        #[cfg(unix)]
+        let made = mkdir_in(&parent_handle, &name);
+        #[cfg(not(unix))]
+        let made = fs::create_dir(&current);
+        match made {
             Ok(()) => {
                 #[cfg(unix)]
                 created.record(parent_handle, &name)?;
@@ -1771,10 +1823,10 @@ pub fn write_file(path: &str, content: &str) -> io::Result<WriteFileOutput> {
 ///
 /// Identical discipline to [`write_file`] — `create_file_confined`'s `openat`
 /// create, handle verification, update-vs-create reporting — with the root set
-/// widened to include `ctx.trusted_paths`. The trusted roots are canonicalized
-/// at construction (see [`ConfinementContext::with_trusted`]), so a symlink
-/// swapped into a configured trusted path AFTER construction still resolves to
-/// wherever it points and is re-checked by [`verify_handle_matches_path`] here.
+/// widened to include `ctx.trusted_paths`. The trusted roots are canonical
+/// strings fixed at construction and never resolved again, so a root replaced by
+/// a symlink AFTER construction is followed by [`resolve_confined`] and its
+/// target judged against those strings: refused unless it lands inside a root.
 ///
 /// # Errors
 /// `PermissionDenied` when the path is outside both the workspace and every
