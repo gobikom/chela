@@ -4295,7 +4295,22 @@ fn subagent_confinement(
     let rendered_ids = rendered_ids.ok_or_else(|| {
         format!("subagent started without {ROOT_IDS_ENV}: launch it through the agent tool")
     })?;
-    let mut held = rendered_ids.to_str().unwrap_or_default().split(',');
+    let rendered_ids = rendered_ids.to_str().ok_or_else(|| {
+        format!("{ROOT_IDS_ENV} is not valid UTF-8: cannot match it against the held roots")
+    })?;
+    // Count first: a short or long list is a missing/extra id, not "replaced since" (chela#132).
+    let count = if rendered_ids.is_empty() {
+        0
+    } else {
+        rendered_ids.split(',').count()
+    };
+    if count != roots.len() {
+        return Err(format!(
+            "{ROOT_IDS_ENV} names {count} root(s) but the subagent holds {}",
+            roots.len()
+        ));
+    }
+    let mut held = rendered_ids.split(',');
     for root in &roots {
         let gone = |e: std::io::Error| format!("subagent trusted root {root:?}: {e}");
         if held.next() != Some(root_id(root).map_err(gone)?.as_str()) {
@@ -4304,11 +4319,6 @@ fn subagent_confinement(
                  ({ROOT_IDS_ENV}): it was replaced since"
             ));
         }
-    }
-    if held.next().is_some() {
-        return Err(format!(
-            "{ROOT_IDS_ENV} names more roots than the subagent holds"
-        ));
     }
     chela_tools::file_ops::ConfinementContext::from_verified(roots).map_err(|e| e.to_string())
 }
@@ -5527,14 +5537,21 @@ fn build_runtime_with_emitter(
     // missing so the ping-reply path works on a fresh box; operator-supplied
     // roots must already exist — a typo'd path fails loudly at startup, not
     // silently at first write.
-    let task_state_root = chela_kernel::default_home()
-        .ok()
-        .and_then(|home| home.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::path::PathBuf::from("/"))
-        })
+    let home = chela_kernel::default_home().unwrap_or_else(|error| {
+        let fallback = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/"));
+        // chela#132: name the fallback rather than granting a silent $HOME or `/` root.
+        eprintln!(
+            "[trusted_path] WARNING: cannot resolve the chela home ({error}); \
+             using {fallback:?} as the parent of the default task-state root"
+        );
+        fallback
+    });
+    let task_state_root = home
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or(home)
         .join(".task-state");
     let task_state_root = options
         .hermetic
@@ -6449,7 +6466,13 @@ fn build_runtime_with_emitter(
             });
             match probed.map(|c| (c, std::env::current_exe())) {
                 Err(why) => {
-                    eprintln!("[agents] WARNING: agent tool unavailable, every spawn would be refused: {why} (fix the trusted paths, profile or sandbox and restart chela)");
+                    // chela#132: a shape error is an internal invariant, not a config hint.
+                    let hint = if why.starts_with("confinement holds ") {
+                        "(internal invariant: the ceiling was built from a mismatched root list)"
+                    } else {
+                        "(fix the trusted paths, profile or sandbox and restart chela)"
+                    };
+                    eprintln!("[agents] WARNING: agent tool unavailable, every spawn would be refused: {why} {hint}");
                     executor
                 }
                 Ok((ceiling, Ok(chela_bin))) => {
