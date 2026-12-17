@@ -21,3 +21,4 @@ tokio = { workspace = true }
 [dev-dependencies]
 regex = { workspace = true }
 tempfile = "3"
+rusqlite = { workspace = true }

@@ -727,9 +727,10 @@ advisory. No hook (tool or compaction) inherits provider API keys: the shared
 variable are removed, as for `bash` (unlike `bash`, `CHELA_*` variables are kept).
 
 `PreCompact` hooks use `matcher: "manual" | "auto"` instead of `tool`/`match`;
-omit `matcher` to run for both. The stdin JSON contains exactly
+omit `matcher` to run for both. The stdin JSON contains
 `hook_event_name: "PreCompact"`, `trigger`, `session_id` (empty without a
-store), `cwd`, `custom_instructions` (empty for auto) and `transcript_path`.
+store), `cwd`, `custom_instructions` (empty for auto) and `transcript_path`,
+plus `ledger_digest` when that mode is on (see below).
 `transcript_path` names a Claude-Code-shaped JSONL snapshot of the recent
 conversation (the last 64 user/assistant messages, text blocks only — tool
 calls and results are left out — at most 256 KiB), written mode 0600 under
@@ -763,6 +764,30 @@ each is clipped to 72 characters with a `…`, at most three are listed, and the
 rest are counted as `(+N more)`, so the 512-character cap never drops one
 silently.
 
+### `ledger_digest` (shadow mode)
+
+`"ledger_digest": "off" | "shadow" | "on"` in `config.json`, or `CHELA_LEDGER_DIGEST`
+(the env wins; an empty value in either place means unset). The default is `off`: the hook JSON is
+unchanged and the task ledger is never opened. `on` behaves as `shadow` for now. In `shadow` mode every
+compaction adds a `ledger_digest` field to the `PreCompact` and `PostCompact` stdin, built once per
+attempt from the task ledger of the session's canonical working directory; nothing is added to the
+model request or the session, so a hook can compare it with its own task state. Hermetic runs force
+`off` and say so on stderr.
+
+```json
+{"ledger_digest": {"text": "queue q: blocked=1\n  blocked #1: waiting for review\n",
+                   "queues": 1, "in_flight": 0, "expired_unreclaimed": 0, "truncated": false}}
+```
+
+`text` is bounded and stripped of control, bidi and zero-width characters, but it is worker-written
+text: treat it as untrusted and never echo it into a prompt. `in_flight` counts leased and running
+tasks. With no ledger tables or no tasks the digest is present and empty (`"queues": 0`). If the
+digest cannot be made the field is `{"error": "<kind>"}` with a fixed kind (`no_session_store`,
+`cwd_unresolved`, `missing_db`, `locked`, `inconsistent`, `unreadable_field`, `clock`, `sql`, `io`),
+so an absent field means only that the mode is off. A failure never blocks compaction; it is
+reported as a `ledger_digest_shadow_failed` notice and once per session on stderr. A successful
+digest is reported as `ledger_digest_shadow` with its counts.
+
 A blocked automatic compaction above 95% occupancy ends the turn rather than
 sending an oversized request. A blocked manual `/compact` prints only the
 hook's own block reason — on stderr, and in the text-mode pane as
@@ -787,8 +812,8 @@ fields as `PreCompact`, but not `fail_mode`: `PostCompact` is advisory on
 every trigger, never blocking, so a config with `fail_mode` set on a
 `PostCompact` entry is rejected at startup rather than silently ignored. Its
 stdin carries the same `hook_event_name: "PostCompact"`, `trigger`,
-`session_id`, `cwd`, `custom_instructions` and `transcript_path` fields as
-`PreCompact`, plus
+`session_id`, `cwd`, `custom_instructions`, `transcript_path` and (when on)
+`ledger_digest` fields as `PreCompact`, plus
 `tokens_before`, `tokens_after` and `outcome` (the compaction's own outcome
 label). It runs only when compaction actually freed room — not on `Declined`
 or `NothingToSummarise`.
