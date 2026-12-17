@@ -1651,7 +1651,7 @@ mod tests {
         fs::write(root.join("CLAUDE.md"), "Project rules").expect("write instructions");
 
         let _guard = env_lock();
-        let previous = std::env::current_dir().expect("cwd");
+        let _cwd = crate::CwdGuard::new();
         let original_home = std::env::var("HOME").ok();
         let original_claude_home = std::env::var("CLAUDE_CONFIG_HOME").ok();
         let orig_chela = suppress_chela_home();
@@ -1672,7 +1672,6 @@ mod tests {
 
 ",
         );
-        std::env::set_current_dir(previous).expect("restore cwd");
         if let Some(value) = original_home {
             std::env::set_var("HOME", value);
         } else {

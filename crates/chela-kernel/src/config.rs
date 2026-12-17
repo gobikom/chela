@@ -1879,6 +1879,19 @@ mod tests {
             config.apply_env().unwrap();
             assert_eq!(config.ledger_digest(), LedgerDigestMode::Shadow);
         });
+        for empty in ["", "  "] {
+            with_env(&[(LEDGER_DIGEST_ENV, Some(empty))], || {
+                let mut config = ChelaConfig::defaults_in(nowhere());
+                let file = json!({ "ledger_digest": "shadow" });
+                config.apply_file(&file, Path::new("config.json")).unwrap();
+                config.apply_env().unwrap();
+                assert_eq!(
+                    config.ledger_digest(),
+                    LedgerDigestMode::Shadow,
+                    "{empty:?}"
+                );
+            });
+        }
         with_env(&[(LEDGER_DIGEST_ENV, Some("maybe"))], || {
             let mut config = ChelaConfig::defaults_in(nowhere());
             assert!(config.apply_env().is_err());
