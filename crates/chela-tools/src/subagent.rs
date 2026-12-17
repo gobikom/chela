@@ -2908,6 +2908,52 @@ mod tests {
         );
     }
 
+    /// The live `agent` path, with a stale `CHELA_PARENT_SESSION_ID` inherited by this process
+    /// and the ceiling's session `session`: the child's argv and the id it saw (`unset`).
+    fn session_run(tag: &str, session: Option<&str>) -> (Vec<String>, String) {
+        const KEY: &str = "CHELA_PARENT_SESSION_ID";
+        let sid = "printf '%s' \"${CHELA_PARENT_SESSION_ID-unset}\" > \"$(dirname \"$0\")/sid\"";
+        let f = Fixture::new(tag, &format!("{sid}\n{}", writes("x")));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |c| c.session_id = session.map(str::to_owned));
+        let _lock = crate::test_env_lock();
+        let before = std::env::var_os(KEY);
+        std::env::set_var(KEY, "stale");
+        let ran = ctx.run_blocking("toolu_sid", CALL);
+        match before {
+            Some(v) => std::env::set_var(KEY, v),
+            None => std::env::remove_var(KEY),
+        }
+        ran.expect("ok");
+        let seen = std::fs::read_to_string(f.dir.join("sid")).expect("sid");
+        (f.argv0(), seen)
+    }
+
+    /// C26/C27 live: the mailbox (`msg_send` in `--tools`, the parent's session id) reaches
+    /// the child iff the parent has a session.
+    #[test]
+    fn msg_send_and_parent_session_env_iff_session() {
+        for (session, seen) in [(Some("S1"), "S1"), (None, "unset")] {
+            let (argv, got) = session_run("iff", session);
+            let tools = argv
+                .windows(2)
+                .find(|w| w[0] == "--tools")
+                .expect("--tools");
+            let mailbox = tools[1].split(',').any(|t| t == "msg_send");
+            assert_eq!(
+                (mailbox, got.as_str()),
+                (session.is_some(), seen),
+                "{argv:?}"
+            );
+        }
+    }
+
+    /// C28 live: with no parent session, an inherited stale id never reaches the child.
+    #[test]
+    fn stale_inherited_parent_session_removed() {
+        assert_eq!(session_run("stale", None).1, "unset");
+    }
+
     /// I2-live: the child is its own process-group leader (the group kill reaps the tree)
     /// and dies with its parent; both are set on the request the live path builds.
     #[test]
