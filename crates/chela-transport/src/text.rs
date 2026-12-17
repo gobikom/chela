@@ -3665,6 +3665,8 @@ fn compact_notice_line(code: &str, reason: Option<&str>) -> (&'static str, Strin
             with("⚠ /compact: no transcript for the hooks (transcript_path empty)"),
         ),
         "compact_noop" => ("2", with("/compact: nothing to compact yet")),
+        "ledger_digest_shadow" => ("2", with("/compact: ledger digest (shadow)")),
+        "ledger_digest_shadow_failed" => ("33", with("⚠ /compact: ledger digest (shadow) failed")),
         "compact_interrupted" => ("33", with("⚠ /compact: interrupted — history untouched")),
         other => ("33", with(&format!("⚠ /compact: {other}"))),
     }
@@ -4964,6 +4966,18 @@ second line",
                 Some("  "),
                 "31",
                 "✗ /compact blocked by PreCompact hook",
+            ),
+            (
+                "ledger_digest_shadow",
+                Some("queues=1"),
+                "2",
+                "/compact: ledger digest (shadow): queues=1",
+            ),
+            (
+                "ledger_digest_shadow_failed",
+                Some("no"),
+                "33",
+                "⚠ /compact: ledger digest (shadow) failed: no",
             ),
             ("brand_new", Some("x"), "33", "⚠ /compact: brand_new: x"),
         ];
