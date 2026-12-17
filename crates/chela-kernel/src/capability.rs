@@ -3,21 +3,25 @@
 //! **I2 — a child never holds a capability its parent lacks.** [`Ceiling::admit`] mints a
 //! [`Granted`] only if the request is `⊑` the parent's [`Capabilities`] (a field the order does
 //! not model fails closed with [`CeilingViolation::Unmodeled`]), and [`Granted::render`] turns it
-//! into a [`PreparedSpawn`]. [`PreparedSpawn::spawn_with`] is the only child spawn (P3-a1b, #48):
-//! it builds the `Command` itself from the rendered data and a plain-data [`SpawnRequest`] whose
-//! every flag and env key is on an allow-list; the caller never holds the `Command`. The live
-//! launcher still builds child argv itself until P3-b1 wires it.
+//! into a [`PreparedSpawn`]. [`PreparedSpawn::spawn_with`] is the guarded child spawn (P3-a1b,
+//! #48): it builds the `Command` itself from the rendered data and a plain-data [`SpawnRequest`]
+//! whose every flag and env key is on an allow-list; the caller never holds the `Command`. It is
+//! not yet the only spawn: the live `agent` launcher (chela-tools subagent.rs) still builds its
+//! own `Command` until P3-b1b wires it here.
 //!
 //! Trust boundary: the ceiling defends against adapter logic bugs and model- or ledger-supplied
 //! requests, not against hostile Rust code in this workspace (same as `TaskGuard` and policy).
 //! This slice has no budget: money is not an I2 capability here (P3-a2b adds the carve).
 //!
 //! Paths: `admit` compares a request with the roots the parent already holds and never resolves
-//! a parent root again; `spawn_with` re-resolves every granted root right before the spawn and
-//! refuses one that now resolves elsewhere.
+//! a parent root again to widen one; it records each granted root's canonical form, and
+//! `spawn_with` refuses a root that now resolves elsewhere. The child's cwd is pinned by an fd
+//! and re-verified in the child right before exec (see [`PreparedSpawn::spawn_with`]).
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+#[cfg(unix)]
+use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -46,26 +50,29 @@ const ALLOWED_CHILD_FLAGS: [&str; 4] = [
     "--system-prompt-file",
 ];
 
-/// The env keys a caller may set: the live launch's operational keys (subagent.rs `run_one`, and
-/// the macOS parent-death pid). A caller cannot set any other key, nor remove or clear any.
-const ALLOWED_CHILD_ENV: [&str; 6] = [
+/// The env keys a caller may set: the live launch's operational keys (subagent.rs `run_one`).
+/// A caller cannot set any other key, nor remove or clear any.
+const ALLOWED_CHILD_ENV: [&str; 5] = [
     "CHELA_EVENT_LOG",
     "CHELA_SUBAGENT_FULL_TEXT",
     "CHELA_PARENT_CALL_ID",
     "CHELA_AGENT_ID",
     "CHELA_SESSION_NAME",
-    "CHELA_SUBAGENT_PARENT_PID",
 ];
 
 /// Inherited env that grants a capability (a fetch carve-out, commands run on `done` or after an
 /// edit, the binary nested launches exec): removed from the child unless `render` sets it. With
 /// [`SCRUBBED_ENV`], [`PARENT_SESSION_ENV`] and every `CHELA_INNER_*` sandbox carrier.
-const DENIED_CHILD_ENV: [&str; 4] = [
+/// `PARENT_PID_ENV` is set only by the kernel, for [`SpawnRequest::die_with_parent`] on macOS.
+const DENIED_CHILD_ENV: [&str; 5] = [
     "CHELA_ALLOW_PRIVATE_FETCH",
     "CHELA_VERIFY_COMMANDS",
     "CHELA_TEST_AFTER_EDIT",
     "CHELA_BIN",
+    PARENT_PID_ENV,
 ];
+/// The pid a macOS child watches to die with its parent (chela-tools `watch_parent_from_env`).
+const PARENT_PID_ENV: &str = "CHELA_SUBAGENT_PARENT_PID";
 const DENIED_CHILD_ENV_PREFIX: &str = "CHELA_INNER_";
 
 /// Env set to the parent's own value (or removed when the parent has none). Each selects the
@@ -269,6 +276,7 @@ impl std::error::Error for CeilingViolation {}
 pub struct Ceiling {
     parent: Capabilities,
     normalize: fn(&str) -> String,
+    programs: Vec<PathBuf>,
 }
 
 impl Ceiling {
@@ -281,7 +289,40 @@ impl Ceiling {
             .map(|t| normalize(t))
             .filter(|t| tool_token_ok(t) && reserved_tool(t).is_none())
             .collect();
-        Self { parent, normalize }
+        // The running chela binary, canonical, is the approved child program by default.
+        let own = std::env::current_exe().and_then(std::fs::canonicalize);
+        Self {
+            parent,
+            normalize,
+            programs: own.into_iter().collect(),
+        }
+    }
+
+    /// The parent's normalised tool set (what an inheriting child gets).
+    #[must_use]
+    pub fn tools(&self) -> &BTreeSet<String> {
+        &self.parent.tools
+    }
+
+    /// The parent's approval tool set (rendered to an attended child).
+    #[must_use]
+    pub fn approval_tools(&self) -> &BTreeSet<String> {
+        &self.parent.approval_tools
+    }
+
+    /// Approve more absolute programs a child may run (e.g. a test's fake chela). Only the
+    /// parent's construction calls this; a grant cannot add one. A program need not exist: a
+    /// missing one is approved as written and its spawn fails with `SpawnError::Io`.
+    ///
+    /// # Errors
+    /// A relative program, `InvalidInput` (a relative path would resolve under the child's cwd).
+    pub fn with_programs(mut self, programs: &[PathBuf]) -> std::io::Result<Self> {
+        if let Some(rel) = programs.iter().find(|p| !p.is_absolute()) {
+            let msg = format!("child program must be absolute: {}", rel.display());
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg));
+        }
+        self.programs.extend(programs.iter().cloned());
+        Ok(self)
     }
 
     /// Mint a [`Granted`] iff `req ⊑ ceiling`; fail closed otherwise.
@@ -340,6 +381,9 @@ impl Ceiling {
             None => held.into_iter().map(str::to_owned).collect(),
             Some(list) => self.narrow_paths(list)?,
         };
+        // Recorded for the re-check before exec (None: unresolvable now, so it will refuse).
+        let canonical = |p: String| (std::fs::canonicalize(&p).ok(), p);
+        let trusted_paths = trusted_paths.into_iter().map(canonical).collect();
 
         for s in [&p.sandbox, &req.sandbox].into_iter().flatten() {
             s.parse::<crate::config::SandboxPreset>()
@@ -366,6 +410,7 @@ impl Ceiling {
             mailbox: (p.session_id.clone())
                 .filter(|s| !s.is_empty())
                 .map(|parent_session_id| ParentChannel { parent_session_id }),
+            programs: self.programs.clone(),
         })
     }
 
@@ -462,7 +507,8 @@ pub struct Granted {
     policy: PolicyLevel,
     policy_explicit: bool,
     profile: Option<String>,
-    trusted_paths: Vec<String>,
+    /// Each granted root as rendered, with its canonical form at admit.
+    trusted_paths: Vec<(Option<PathBuf>, String)>,
     sandbox: Option<String>,
     gh_flags: Vec<String>,
     tmux_flags: Vec<String>,
@@ -470,6 +516,7 @@ pub struct Granted {
     attended: bool,
     subscription_auth: bool,
     mailbox: Option<ParentChannel>,
+    programs: Vec<PathBuf>,
 }
 
 impl Granted {
@@ -504,7 +551,7 @@ impl Granted {
             "--tools".to_owned(),
             tools.into_iter().collect::<Vec<_>>().join(","),
         ];
-        for path in &self.trusted_paths {
+        for (_, path) in &self.trusted_paths {
             argv.extend(["--trusted-path".to_owned(), path.clone()]);
         }
         if let Some(preset) = &self.sandbox {
@@ -542,6 +589,7 @@ impl Granted {
             env_set,
             env_remove,
             roots: self.trusted_paths,
+            programs: self.programs,
         }
     }
 }
@@ -586,18 +634,33 @@ impl Granted {
 ///     let _ = p.spawn_with(SpawnRequest::new("chela"), |s| s.spawn().or_else(|_| s.spawn()));
 /// }
 /// ```
+/// The getters are crate-private (read-only under the `test-hooks` feature), so no caller can
+/// rebuild a `Command` from the rendered data outside `spawn_with`:
+/// ```compile_fail
+/// fn getters_not_public(p: &chela_kernel::capability::PreparedSpawn) { let _ = p.argv(); }
+/// ```
+/// A request has no hook that runs between fork and exec:
+/// ```compile_fail
+/// let mut r = chela_kernel::capability::SpawnRequest::new("/bin/chela");
+/// unsafe { r.pre_exec(|| Ok(())) };
+/// ```
 #[derive(Debug)]
 pub struct PreparedSpawn {
     argv: Vec<String>,
     env_set: Vec<(String, String)>,
     env_remove: Vec<String>,
-    roots: Vec<String>,
+    /// Each granted root's canonical form at admit, and the root as rendered.
+    roots: Vec<(Option<PathBuf>, String)>,
+    /// The approved child programs (see [`Ceiling::with_programs`]).
+    programs: Vec<PathBuf>,
 }
 
 /// What a caller adds to a launch: plain data, each flag and env key on an allow-list
-/// ([`PreparedSpawn::spawn_with`] refuses anything else). `args` are `flag value` pairs from
-/// the allowed flags; `env` sets allowed keys only (no removal or clear can be expressed);
-/// `cwd` must resolve inside a granted root or to the parent's own working directory.
+/// ([`PreparedSpawn::spawn_with`] refuses anything else). `program` must be an absolute,
+/// approved program; `args` are `flag value` pairs from the allowed flags; `env` sets allowed
+/// keys only (no removal or clear can be expressed); `cwd` must resolve inside a granted root
+/// or to the parent's own working directory; `die_with_parent` has the kernel stop the child
+/// when the parent dies (Linux `PR_SET_PDEATHSIG`, macOS the parent-pid env watch).
 pub struct SpawnRequest {
     pub program: PathBuf,
     pub args: Vec<OsString>,
@@ -608,12 +671,8 @@ pub struct SpawnRequest {
     pub stderr: Option<Stdio>,
     #[cfg(unix)]
     pub process_group: Option<i32>,
-    #[cfg(unix)]
-    pre_exec: Option<PreExec>,
+    pub die_with_parent: bool,
 }
-
-#[cfg(unix)]
-type PreExec = Box<dyn FnMut() -> std::io::Result<()> + Send + Sync>;
 
 impl SpawnRequest {
     #[must_use]
@@ -628,52 +687,52 @@ impl SpawnRequest {
             stderr: None,
             #[cfg(unix)]
             process_group: None,
-            #[cfg(unix)]
-            pre_exec: None,
+            die_with_parent: false,
         }
-    }
-
-    /// Run `f` in the child between fork and exec (the live launch's parent-death signal).
-    ///
-    /// # Safety
-    /// As `CommandExt::pre_exec`, and `f` must not change the working directory, the
-    /// environment or the program image: the I2 checks of `spawn_with` assume it does not.
-    #[cfg(unix)]
-    pub unsafe fn pre_exec(
-        &mut self,
-        f: impl FnMut() -> std::io::Result<()> + Send + Sync + 'static,
-    ) {
-        self.pre_exec = Some(Box::new(f));
     }
 }
 
-/// The only handle the spawn closure gets: it can start the built command (again, on a retry)
-/// but cannot read or change its argv, env or cwd.
+/// The only handle the spawn closure gets: it can start the built command (again, on a retry
+/// after an error) but cannot read or change its argv, env or cwd, and gets at most one child.
 pub struct Spawner {
     cmd: Command,
+    spawned: Option<u32>,
 }
 
 impl Spawner {
-    /// Start the child from the command `spawn_with` built.
+    /// Start the child from the command `spawn_with` built. Once a child has started, every
+    /// further call fails with `AlreadyExists`.
     ///
     /// # Errors
-    /// The OS spawn error, as `Command::spawn`.
+    /// The OS spawn error, as `Command::spawn`; `AlreadyExists` after a child has started.
     pub fn spawn(&mut self) -> std::io::Result<Child> {
-        self.cmd.spawn()
+        if self.spawned.is_some() {
+            let kind = std::io::ErrorKind::AlreadyExists;
+            return Err(std::io::Error::new(
+                kind,
+                "this launch already started its child",
+            ));
+        }
+        let child = self.cmd.spawn()?;
+        self.spawned = Some(child.id());
+        Ok(child)
     }
 }
 
 impl PreparedSpawn {
+    #[cfg(any(test, feature = "test-hooks"))]
     #[must_use]
     pub fn argv(&self) -> &[String] {
         &self.argv
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     #[must_use]
     pub fn env_set(&self) -> &[(String, String)] {
         &self.env_set
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     #[must_use]
     pub fn env_remove(&self) -> &[String] {
         &self.env_remove
@@ -681,11 +740,19 @@ impl PreparedSpawn {
 
     /// Build the child command from `req` and the rendered data, then call `spawn` once with a
     /// [`Spawner`] (it may retry inside, e.g. on ETXTBSY, or stop on cancel; its final result
-    /// is returned). Refused before `spawn` runs, so nothing starts: a granted root that no
-    /// longer resolves to itself, a caller arg that is not an allowed `flag value` pair or is
-    /// not UTF-8, a caller env key not on the allow-list, a `cwd` outside the granted roots and
-    /// the parent's own working directory. The inherited env loses every denied key (unless
-    /// rendered) and keeps the parent's value of every pinned one.
+    /// is returned). Refused before `spawn` runs, so nothing starts: a program that is relative
+    /// or not approved, a granted root that no longer resolves to its canonical form at admit,
+    /// a caller arg that is not an allowed `flag value` pair or is not UTF-8, a caller env key
+    /// not on the allow-list, a `cwd` outside the granted roots and the parent's own working
+    /// directory. The inherited env loses every denied key (unless rendered) and keeps the
+    /// parent's value of every pinned one. The returned child must be the one the `Spawner`
+    /// started.
+    ///
+    /// The cwd (unix) is opened as a directory fd at check time, and the child `fchdir`s to
+    /// that fd and re-reads its real path right before exec: a symlink swap after the check
+    /// cannot move the child, and a pinned directory no longer at the checked path makes the
+    /// spawn fail with `ESTALE`. Remaining window: a rename between that re-read and the
+    /// child's own canonicalisation of its cwd after exec.
     ///
     /// # Errors
     /// A [`SpawnError`] refusal, or `Io` with the closure's final error.
@@ -694,9 +761,10 @@ impl PreparedSpawn {
         req: SpawnRequest,
         mut spawn: impl FnMut(&mut Spawner) -> std::io::Result<Child>,
     ) -> Result<Child, SpawnError> {
-        for root in &self.roots {
-            let now = std::fs::canonicalize(root);
-            if now.as_deref().ok() != Some(Path::new(root)) {
+        self.check_program(&req.program)?;
+        for (canon, root) in &self.roots {
+            let now = std::fs::canonicalize(root).ok();
+            if now.is_none() || now != *canon {
                 return Err(SpawnError::RootMoved(root.clone()));
             }
         }
@@ -711,9 +779,6 @@ impl PreparedSpawn {
         let mut cmd = Command::new(&req.program);
         cmd.args(&req.args).args(&self.argv);
         cmd.envs(req.env);
-        if let Some(dir) = cwd {
-            cmd.current_dir(dir);
-        }
         let inherited = std::env::vars_os().map(|(k, _)| k);
         let carriers = inherited.filter(|k| {
             k.as_encoded_bytes()
@@ -744,17 +809,44 @@ impl PreparedSpawn {
             cmd.stderr(io);
         }
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            if let Some(group) = req.process_group {
-                cmd.process_group(group);
-            }
-            if let Some(hook) = req.pre_exec {
-                // SAFETY: the contract of `SpawnRequest::pre_exec`, which the caller upheld.
-                unsafe { cmd.pre_exec(hook) };
-            }
+        if let Some(group) = req.process_group {
+            std::os::unix::process::CommandExt::process_group(&mut cmd, group);
         }
-        spawn(&mut Spawner { cmd }).map_err(SpawnError::Io)
+        if req.die_with_parent {
+            die_with_parent(&mut cmd)?;
+        }
+        if let Some(dir) = cwd {
+            cmd.current_dir(&dir);
+            #[cfg(unix)]
+            pin_cwd(&mut cmd, &dir)?;
+        }
+        let mut spawner = Spawner { cmd, spawned: None };
+        let mut child = spawn(&mut spawner).map_err(SpawnError::Io)?;
+        if spawner.spawned != Some(child.id()) {
+            // Not ours: stop it rather than hand back a process the checks never saw.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SpawnError::ForeignChild);
+        }
+        Ok(child)
+    }
+
+    /// `program` must be absolute and an approved program, as written or canonically.
+    fn check_program(&self, program: &Path) -> Result<(), SpawnError> {
+        let refuse = |why| SpawnError::Program {
+            path: program.display().to_string(),
+            why,
+        };
+        if !program.is_absolute() {
+            return Err(refuse(ProgramWhy::Relative));
+        }
+        let canon = std::fs::canonicalize(program).ok();
+        let approved = |p: &PathBuf| p == program || canon.as_ref() == Some(p);
+        if self.programs.iter().any(approved) {
+            Ok(())
+        } else {
+            Err(refuse(ProgramWhy::NotApproved))
+        }
     }
 
     /// The canonical `cwd`, if it sits under a granted root (just re-checked) or is the parent's
@@ -767,13 +859,126 @@ impl PreparedSpawn {
         let canon =
             std::fs::canonicalize(cwd).map_err(|e| refuse(PathWhy::Unresolvable(e.kind())))?;
         let own = std::env::current_dir().and_then(std::fs::canonicalize);
-        let under_root = self.roots.iter().any(|r| canon.starts_with(r));
+        let under_root = self.roots.iter().any(|(_, r)| canon.starts_with(r));
         if under_root || own.is_ok_and(|own| own == canon) {
             Ok(canon)
         } else {
             Err(refuse(PathWhy::Outside))
         }
     }
+}
+
+/// Linux: `PR_SET_PDEATHSIG` SIGKILL in the child, fail closed: a failed `prctl` aborts the
+/// spawn, and a parent already gone ends the child before exec (chela-tools `die_with_parent`).
+#[cfg(target_os = "linux")]
+fn die_with_parent(cmd: &mut Command) -> Result<(), SpawnError> {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: getpid before the fork; prctl, getppid and _exit are async-signal-safe.
+    unsafe {
+        let parent = libc::getpid();
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+/// macOS has no `PR_SET_PDEATHSIG`: the child watches this pid itself (chela-tools
+/// `watch_parent_from_env`, chela#1008). Only the kernel sets the key.
+#[cfg(target_os = "macos")]
+fn die_with_parent(cmd: &mut Command) -> Result<(), SpawnError> {
+    cmd.env(PARENT_PID_ENV, std::process::id().to_string());
+    Ok(())
+}
+
+/// No parent-death mechanism here: refuse rather than start a child that could outlive us.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn die_with_parent(_cmd: &mut Command) -> Result<(), SpawnError> {
+    let kind = std::io::ErrorKind::Unsupported;
+    let msg = "no way to stop a child outliving its parent on this OS";
+    Err(SpawnError::Io(std::io::Error::new(kind, msg)))
+}
+
+/// Pin the child's cwd: open `dir` (canonical) as a directory fd now and check the fd's real
+/// path is `dir`; in the child, `fchdir` to it and re-read the real path of the cwd right
+/// before exec, failing with `ESTALE` unless it is still `dir`.
+#[cfg(unix)]
+fn pin_cwd(cmd: &mut Command, dir: &Path) -> Result<(), SpawnError> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+    let refuse = |why| SpawnError::Cwd {
+        path: dir.display().to_string(),
+        why,
+    };
+    let want = dir.as_os_str().as_bytes().to_vec();
+    let path = CString::new(want.clone()).map_err(|_| refuse(PathWhy::NotUtf8))?;
+    #[cfg(target_os = "linux")]
+    let mode = libc::O_PATH;
+    #[cfg(not(target_os = "linux"))]
+    let mode = libc::O_RDONLY;
+    let flags = mode | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: a NUL-terminated path; the fd is owned from here on.
+    let fd = unsafe { libc::open(path.as_ptr(), flags) };
+    if fd < 0 {
+        let kind = std::io::Error::last_os_error().kind();
+        return Err(refuse(PathWhy::Unresolvable(kind)));
+    }
+    // SAFETY: `fd` was just opened and nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut buf = vec![0_u8; 4096];
+    let link = CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+    if real_path(fd.as_raw_fd(), &link.unwrap(), &mut buf) != Some(&want[..]) {
+        return Err(refuse(PathWhy::Outside));
+    }
+    // SAFETY: fchdir, readlink/fcntl and a byte compare into buffers allocated before the
+    // fork; no allocation or lock in the child.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fchdir(fd.as_raw_fd()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            match real_path(fd.as_raw_fd(), c"/proc/self/cwd", &mut buf) {
+                Some(p) if p == &want[..] => Ok(()),
+                _ => Err(std::io::Error::from_raw_os_error(libc::ESTALE)),
+            }
+        });
+    }
+    Ok(())
+}
+
+/// The kernel's symlink-free path of directory `fd` into `buf` (Linux reads `link`, a
+/// `/proc` link to it); `None` if it cannot be read or does not fit. Async-signal-safe.
+#[cfg(target_os = "linux")]
+fn real_path<'b>(_fd: libc::c_int, link: &CStr, buf: &'b mut [u8]) -> Option<&'b [u8]> {
+    // SAFETY: `link` is NUL-terminated and `buf` is writable for its length.
+    let n = unsafe { libc::readlink(link.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    let n = usize::try_from(n).ok().filter(|&n| n < buf.len())?;
+    Some(&buf[..n])
+}
+
+#[cfg(target_os = "macos")]
+fn real_path<'b>(fd: libc::c_int, _link: &CStr, buf: &'b mut [u8]) -> Option<&'b [u8]> {
+    if buf.len() < libc::PATH_MAX as usize {
+        return None;
+    }
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes, NUL included, into `buf`.
+    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&b| b == 0)?;
+    Some(&buf[..n])
+}
+
+/// No way to read a directory fd's real path here: every cwd is refused (fail closed).
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn real_path<'b>(_fd: libc::c_int, _link: &CStr, _buf: &'b mut [u8]) -> Option<&'b [u8]> {
+    None
 }
 
 /// Caller args are `flag value` pairs: the flag on [`ALLOWED_CHILD_FLAGS`] (exact, no `=`
@@ -798,7 +1003,7 @@ fn check_args(args: &[OsString]) -> Result<(), SpawnError> {
 /// Why [`PreparedSpawn::spawn_with`] started no child.
 #[derive(Debug)]
 pub enum SpawnError {
-    /// A granted root no longer resolves to itself (moved, swapped for a symlink, or gone).
+    /// A granted root no longer resolves to its canonical form at admit (moved, swapped, gone).
     RootMoved(String),
     /// A caller arg that is not one of the allowed flags.
     UnlistedFlag(String),
@@ -810,8 +1015,30 @@ pub enum SpawnError {
     UnlistedEnv(String),
     /// The requested working directory is outside the granted roots and the parent's own.
     Cwd { path: String, why: PathWhy },
+    /// The program is not absolute, or is not an approved program.
+    Program { path: String, why: ProgramWhy },
+    /// The closure returned a child the `Spawner` did not start (it was killed).
+    ForeignChild,
     /// The spawn closure's final error; kind `Interrupted` is the closure's own cancel.
     Io(std::io::Error),
+}
+
+/// Why a child program was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramWhy {
+    /// Relative: it would resolve under the child's cwd or `PATH`.
+    Relative,
+    /// Not the running chela binary nor a program the parent approved.
+    NotApproved,
+}
+
+impl std::fmt::Display for ProgramWhy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Relative => "not an absolute path",
+            Self::NotApproved => "not an approved program",
+        })
+    }
 }
 
 impl std::fmt::Display for SpawnError {
@@ -827,6 +1054,8 @@ impl std::fmt::Display for SpawnError {
             Self::Cwd { path, why } => {
                 write!(f, "child working directory refused ({why}): {path:?}")
             }
+            Self::Program { path, why } => write!(f, "child program refused ({why}): {path:?}"),
+            Self::ForeignChild => f.write_str("the spawn closure returned a foreign child"),
             Self::Io(e) => write!(f, "spawn failed: {e}"),
         }
     }
@@ -1267,7 +1496,7 @@ mod tests {
                     let held = matches!(got, Err(CeilingViolation::HeldRoot { .. }));
                     assert!(held, "seed {seed}: {:?} {r:?} -> {got:?}", p.trusted_paths);
                 } else if let Ok(g) = got {
-                    for path in &g.trusted_paths {
+                    for (_, path) in &g.trusted_paths {
                         let ok = Path::new(path).is_absolute()
                             && p.trusted_paths
                                 .iter()
@@ -1517,20 +1746,45 @@ mod tests {
         CHELA_GROK_CLIENT_VERSION CHELA_INPUT_EVENTS CHELA_INTENT_NUDGE CHELA_ITER_TIMING \
         CHELA_LOG_PROMPTS CHELA_MAX_ITERATIONS CHELA_MAX_OUTPUT_TOKENS CHELA_MAX_VERIFY_ATTEMPTS \
         CHELA_MEMORY_LEARN CHELA_MEMORY_RECALL CHELA_MILESTONES CHELA_MODEL CHELA_MODEL_REGISTRY \
-        CHELA_NEWLINE_IN_MOUNTPOINT CHELA_PROMPT_DEBUG CHELA_RECALL_MAX_CHARS CHELA_RO_PREFIX \
-        CHELA_SCHEMA_PROJECT CHELA_TASK_TIMEOUT CHELA_TEST_CONTEXT_WINDOW CHELA_TOOL \
+        CHELA_PROMPT_DEBUG CHELA_RECALL_MAX_CHARS \
+        CHELA_SCHEMA_PROJECT CHELA_TASK_TIMEOUT CHELA_TOOL \
         CHELA_TUI_SARA_AM CHELA_VERBOSE CHELA_VERIFY_BEFORE_DONE CHELA_X_SEARCH_MODEL";
 
+    /// `CHELA_TEST_*` keys production code reads (test hooks, compiled in under a feature or
+    /// read as a test-only override): the child inherits the parent's value, as a test run
+    /// sets it for the whole process tree. `CHELA_TEST_AFTER_EDIT` is a capability, denied.
+    const TEST_HOOK_ENV: &str = "CHELA_TEST_CONTEXT_WINDOW CHELA_TEST_FORCE_EXHAUST \
+        CHELA_TEST_PANIC_TURN";
+
+    /// `vars()` scans by prefix: `CHELA_INNER_` carriers are removed from the child (denied);
+    /// `CHELA_` is the scrub of every chela key from tool subprocesses, not a child read.
+    const ENV_PREFIX_SCANS: [(&str, &str); 2] = [
+        ("CHELA_INNER_*", "sandbox carriers: removed from the child"),
+        ("CHELA_*", "scrubbed from tool subprocesses"),
+    ];
+
     fn launch(session: Option<&str>, roots: Vec<PathBuf>) -> PreparedSpawn {
+        launch_running(session, roots, &exe())
+    }
+
+    /// A launch whose parent approved `program` besides the running (test) binary.
+    fn launch_running(session: Option<&str>, roots: Vec<PathBuf>, program: &Path) -> PreparedSpawn {
         let mut p = parent();
         p.session_id = session.map(str::to_owned);
         p.gh_flags = strs(&["--allow-gh"]);
         p.trusted_paths = roots;
-        admit(p, &Request::default()).unwrap().render()
+        let ceiling = Ceiling::new(p, norm).with_programs(&[program.into()]);
+        let ceiling = ceiling.unwrap();
+        ceiling.admit(&Request::default()).unwrap().render()
+    }
+
+    /// The running test binary: approved by default, as the chela binary is in the parent.
+    fn exe() -> PathBuf {
+        std::env::current_exe().unwrap()
     }
 
     fn request(args: &[&str]) -> SpawnRequest {
-        let mut r = SpawnRequest::new("chela");
+        let mut r = SpawnRequest::new(exe());
         r.args = args.iter().map(OsString::from).collect();
         r
     }
@@ -1696,8 +1950,9 @@ mod tests {
     #[test]
     fn spawn_closure_error_propagates_no_charge_hook() {
         // C49 (spawn part): a program that does not exist returns the closure's error.
-        let r = SpawnRequest::new("/nonexistent/chela-p3a1b-c49");
-        let err = launch(None, vec![])
+        let missing = PathBuf::from("/nonexistent/chela-p3a1b-c49");
+        let r = SpawnRequest::new(&missing);
+        let err = launch_running(None, vec![], &missing)
             .spawn_with(r, Spawner::spawn)
             .unwrap_err();
         assert!(matches!(&err, SpawnError::Io(e) if e.kind() == std::io::ErrorKind::NotFound));
@@ -1747,7 +2002,8 @@ mod tests {
         let path = dir.path().join("ok.sh");
         let mut held = Some(script(&path, "exit 0"));
         let mut busy = 0;
-        let mut child = (launch(None, vec![]).spawn_with(SpawnRequest::new(&path), |s| {
+        let ok = || launch_running(None, vec![], &path);
+        let mut child = (ok().spawn_with(SpawnRequest::new(&path), |s| {
             live_retry(
                 s,
                 || false,
@@ -1763,9 +2019,8 @@ mod tests {
             busy >= 1,
             "the first spawn of a file open for writing is ETXTBSY"
         );
-        let err = (launch(None, vec![])
-            .spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || true, || {})))
-        .unwrap_err();
+        let err = (ok().spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || true, || {})))
+            .unwrap_err();
         let cancel = std::io::ErrorKind::Interrupted;
         assert!(
             matches!(&err, SpawnError::Io(e) if e.kind() == cancel),
@@ -1773,9 +2028,34 @@ mod tests {
         );
     }
 
-    /// The env a real child sees, with `vars` set in this (the parent) process meanwhile.
+    /// Sets env vars and puts each previous value back on drop, a panic included.
+    struct EnvGuard(Vec<(String, Option<OsString>)>);
+
+    impl EnvGuard {
+        fn set(vars: &[(&str, &str)]) -> Self {
+            let old = vars.iter().map(|(k, v)| {
+                let was = std::env::var_os(k);
+                std::env::set_var(k, v);
+                ((*k).to_owned(), was)
+            });
+            Self(old.collect())
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, was) in self.0.drain(..).rev() {
+                match was {
+                    Some(v) => std::env::set_var(&key, v),
+                    None => std::env::remove_var(&key),
+                }
+            }
+        }
+    }
+
+    /// The env a real child sees with `vars` set in this (the parent) process meanwhile, and
+    /// the parent's `HOME` read under the same lock.
     #[cfg(unix)]
-    /// The child's env, and the parent's `HOME` read under the same lock.
     fn child_env(vars: &[(&str, &str)]) -> (BTreeMap<String, String>, Option<String>) {
         let _lock = crate::test_env_lock();
         let parent_home = std::env::var("HOME").ok();
@@ -1783,14 +2063,10 @@ mod tests {
         let out = dir.path().join("env.txt");
         let path = dir.path().join("dump.sh");
         drop(script(&path, &format!("env > '{}'", out.display())));
-        for (k, v) in vars {
-            std::env::set_var(k, v);
-        }
-        let spawned = (launch(Some("Y"), vec![]))
+        let guard = EnvGuard::set(vars);
+        let spawned = (launch_running(Some("Y"), vec![], &path))
             .spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || false, || {}));
-        for (k, _) in vars {
-            std::env::remove_var(k);
-        }
+        drop(guard);
         assert!(spawned.expect("spawned").wait().unwrap().success());
         let text = std::fs::read_to_string(out).unwrap();
         let pairs = text.lines().filter_map(|l| l.split_once('='));
@@ -1805,7 +2081,7 @@ mod tests {
         let denied: Vec<&str> = "CHELA_TRUSTED_PATHS CHELA_POLICY_OVERRIDE \
             CHELA_SANDBOX_ALLOWED_MOUNTS CHELA_SANDBOX_FILESYSTEM_MODE CHELA_SANDBOX_INNER_NAMES \
             CHELA_ALLOW_PRIVATE_FETCH CHELA_VERIFY_COMMANDS CHELA_TEST_AFTER_EDIT CHELA_BIN \
-            CHELA_INNER_LD_PRELOAD"
+            CHELA_SUBAGENT_PARENT_PID CHELA_INNER_LD_PRELOAD"
             .split_whitespace()
             .collect();
         let kept = [
@@ -1862,6 +2138,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cwd_outside_roots_refused() {
+        let _lock = crate::test_env_lock();
         let (_tmp, root, outside) = base_dirs();
         std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
         let at = |c: &Path| refused(launch(None, vec![root.clone()]), with_cwd(c));
@@ -1921,23 +2198,421 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn root_given_via_symlink_admits_and_spawns() {
+        let (_tmp, root, _) = base_dirs();
+        let link = root.with_file_name("via-link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        for held in [link.clone(), root.join("sub/..")] {
+            reached(launch(None, vec![held.clone()]), request(&[]));
+        }
+        // Retargeted after admit: refused, as a swapped root is.
+        let held = launch(None, vec![link.clone()]);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(root.join("sub"), &link).unwrap();
+        let err = refused(held, request(&[]));
+        assert!(
+            matches!(&err, SpawnError::RootMoved(r) if Path::new(r) == link),
+            "{err}"
+        );
+    }
+
+    /// Run `body` (a shell script) as an approved program with `req` adjusted by `edit`;
+    /// `before` runs in the closure, between every check and the spawn.
+    #[cfg(unix)]
+    fn run_script(
+        body: &str,
+        edit: impl FnOnce(&mut SpawnRequest),
+        roots: Vec<PathBuf>,
+        mut before: impl FnMut(),
+    ) -> (tempfile::TempDir, Result<Child, SpawnError>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("run.sh");
+        drop(script(&path, body));
+        let mut req = SpawnRequest::new(&path);
+        edit(&mut req);
+        let got = launch_running(None, roots, &path).spawn_with(req, |s| {
+            before();
+            live_retry(s, || false, || {})
+        });
+        (dir, got)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cwd_swapped_between_check_and_exec_refused_or_pinned() {
+        let (_tmp, root, outside) = base_dirs();
+        let out = outside.join("pwd.txt");
+        let body = format!("pwd -P > '{}'", out.display());
+        let at_sub = |r: &mut SpawnRequest| r.cwd = Some(root.join("sub"));
+        let (_d, child) = run_script(&body, at_sub, vec![root.clone()], || {});
+        assert!(child.unwrap().wait().unwrap().success());
+        let pwd = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(Path::new(pwd.trim()), root.join("sub"));
+        std::fs::remove_file(&out).unwrap();
+        // Swapped for a symlink out of the root after the check: never followed.
+        let swap = || {
+            std::fs::rename(root.join("sub"), root.join("sub-old")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+        };
+        let (_d, got) = run_script(&body, at_sub, vec![root.clone()], swap);
+        let err = got.unwrap_err();
+        let stale = matches!(&err, SpawnError::Io(e) if e.raw_os_error() == Some(libc::ESTALE));
+        assert!(stale, "{err}");
+        assert!(!out.exists(), "the child ran");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn die_with_parent_applied() {
+        use std::os::unix::process::ExitStatusExt;
+        // PR_SET_PDEATHSIG fires when the forking thread ends: spawn from a short-lived one.
+        let start = |die: bool| {
+            let thread = std::thread::spawn(move || {
+                let edit = |r: &mut SpawnRequest| r.die_with_parent = die;
+                let (dir, child) = run_script("exec sleep 30", edit, vec![], || {});
+                (dir, child.unwrap())
+            });
+            thread.join().unwrap()
+        };
+        let (_d, mut child) = start(true);
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let (_d, mut child) = start(false);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "died without the guard"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn die_with_parent_applied() {
+        let mut r = request(&[]);
+        r.die_with_parent = true;
+        let mut got = None;
+        let _ = launch(None, vec![]).spawn_with(r, |s| {
+            got = Some(seen(&s.cmd).1);
+            Err(std::io::Error::other("captured"))
+        });
+        let pid = std::process::id().to_string();
+        assert_eq!(got.unwrap()[PARENT_PID_ENV], Some(pid));
+    }
+
+    #[test]
+    fn relative_program_refused() {
+        let _lock = crate::test_env_lock();
+        // Resolves from the process cwd to the approved binary, but is not absolute.
+        let depth = std::env::current_dir().unwrap().components().count() - 1;
+        let exe = exe();
+        let rel = Path::new(&"../".repeat(depth)).join(exe.strip_prefix("/").unwrap());
+        assert_eq!(rel.canonicalize().unwrap(), exe.canonicalize().unwrap());
+        for program in [rel, PathBuf::from("chela")] {
+            let shown = program.display().to_string();
+            let err = refused(launch(None, vec![]), SpawnRequest::new(program));
+            let want = SpawnError::Program {
+                path: shown,
+                why: ProgramWhy::Relative,
+            };
+            assert_eq!(err.to_string(), want.to_string());
+        }
+        let err = Ceiling::new(parent(), norm).with_programs(&["rel/chela".into()]);
+        assert_eq!(err.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_program_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tmp.path().join("other");
+        drop(script(&other, "exit 0"));
+        for program in [PathBuf::from("/bin/sh"), other.clone()] {
+            let err = refused(launch(None, vec![]), SpawnRequest::new(&program));
+            let not = matches!(
+                &err,
+                SpawnError::Program {
+                    why: ProgramWhy::NotApproved,
+                    ..
+                }
+            );
+            assert!(not, "{err}");
+        }
+        // Approved as written, or canonically (a symlink to the running binary).
+        let link = tmp.path().join("chela");
+        std::os::unix::fs::symlink(exe(), &link).unwrap();
+        reached(launch(None, vec![]), SpawnRequest::new(&link));
+        reached(
+            launch_running(None, vec![], &other),
+            SpawnRequest::new(&other),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_twice_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ok.sh");
+        drop(script(&path, "exit 0"));
+        let mut again = None;
+        let launched = launch_running(None, vec![], &path);
+        let mut child = (launched.spawn_with(SpawnRequest::new(&path), |s| {
+            let child = live_retry(s, || false, || {})?;
+            again = Some(s.spawn().map(|_| ()).unwrap_err().kind());
+            Ok(child)
+        }))
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(again, Some(std::io::ErrorKind::AlreadyExists));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_child_returned_refused() {
+        let mut own = None;
+        let err = (launch(None, vec![]).spawn_with(request(&[]), |_| {
+            let child = Command::new("/bin/sh").args(["-c", "sleep 30"]).spawn()?;
+            own = Some(child.id());
+            Ok(child)
+        }))
+        .unwrap_err();
+        assert!(matches!(err, SpawnError::ForeignChild), "{err}");
+        let pid = libc::pid_t::try_from(own.unwrap()).unwrap();
+        // Killed and reaped by spawn_with: the pid is gone.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_and_process_group_applied() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let (out, err) = (tmp.path().join("out"), tmp.path().join("err"));
+        let file = |p: &Path| Stdio::from(std::fs::File::create(p).unwrap());
+        for group in [Some(0), None] {
+            let edit = |r: &mut SpawnRequest| {
+                r.stdin = Some(Stdio::piped());
+                r.stdout = Some(file(&out));
+                r.stderr = Some(file(&err));
+                r.process_group = group;
+            };
+            let body = "read line; echo \"got $line\"; echo oops >&2";
+            let (_d, child) = run_script(body, edit, vec![], || {});
+            let mut child = child.unwrap();
+            let pid = libc::pid_t::try_from(child.id()).unwrap();
+            // SAFETY: plain queries of process groups.
+            let (pgid, ours) = unsafe { (libc::getpgid(pid), libc::getpgid(0)) };
+            assert_eq!(pgid == pid, group.is_some(), "{pgid} {pid} {ours}");
+            assert_eq!(pgid == ours, group.is_none());
+            child.stdin.take().unwrap().write_all(b"in\n").unwrap();
+            assert!(child.wait().unwrap().success());
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "got in\n");
+            assert_eq!(std::fs::read_to_string(&err).unwrap(), "oops\n");
+        }
+    }
+
     fn workspace_file(rel: &str) -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(rel);
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     }
 
-    /// The flags the child CLI parser matches: the arms of the `match arg` that ends in
-    /// "unrecognised argument" (crates/chela/src/main.rs).
+    /// A Rust token: code (an identifier or one punctuation byte) or a string literal's body.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Tok {
+        Code(String),
+        Str(String),
+    }
+
+    /// Lex `src` into [`Tok`]s: comments (nested block ones too), whitespace, numbers, char
+    /// literals and lifetimes dropped; normal, byte and raw strings kept with their escapes.
+    fn tokens(src: &str) -> Vec<Tok> {
+        let b = src.as_bytes();
+        let (mut i, mut out) = (0, Vec::new());
+        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        while i < b.len() {
+            let rest = &b[i..];
+            if rest.starts_with(b"//") {
+                i += rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len());
+            } else if rest.starts_with(b"/*") {
+                let mut depth = 0;
+                while i < b.len() {
+                    if b[i..].starts_with(b"/*") {
+                        (depth, i) = (depth + 1, i + 2);
+                    } else if b[i..].starts_with(b"*/") {
+                        (depth, i) = (depth - 1, i + 2);
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if rest[0] == b'"' {
+                let start = i + 1;
+                i = start;
+                while b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                out.push(Tok::Str(src[start..i].to_owned()));
+                i += 1;
+            } else if rest[0] == b'\'' {
+                let ch = src[i + 1..].chars().next().unwrap();
+                if ch == '\\' {
+                    i += 4 + rest[3..].iter().position(|&c| c == b'\'').unwrap();
+                } else if b.get(i + 1 + ch.len_utf8()) == Some(&b'\'') {
+                    i += 2 + ch.len_utf8();
+                } else {
+                    i += 1; // a lifetime; its name lexes as an identifier
+                }
+            } else if ident(rest[0]) {
+                let len = rest.iter().position(|&c| !ident(c)).unwrap_or(rest.len());
+                let word = &src[i..i + len];
+                i += len;
+                let hashes = b[i..].iter().take_while(|&&c| c == b'#').count();
+                if matches!(word, "r" | "br") && b.get(i + hashes) == Some(&b'"') {
+                    let close = format!("\"{}", "#".repeat(hashes));
+                    let start = i + hashes + 1;
+                    let end = start + src[start..].find(&close).unwrap();
+                    out.push(Tok::Str(src[start..end].to_owned()));
+                    i = end + close.len();
+                } else if !rest[0].is_ascii_digit() && !(word == "b" && b.get(i) == Some(&b'"')) {
+                    out.push(Tok::Code(word.to_owned()));
+                }
+            } else {
+                if rest[0].is_ascii_punctuation() {
+                    out.push(Tok::Code(char::from(rest[0]).to_string()));
+                }
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn code(toks: &[Tok], words: &[&str]) -> bool {
+        toks.len() >= words.len()
+            && (toks.iter().zip(words)).all(|(t, w)| matches!(t, Tok::Code(c) if c == w))
+    }
+
+    /// `toks` without every item under a `#[cfg(test)]` attribute, wherever it sits in the
+    /// file: the item ends at a `;` or at the `}` that closes its body.
+    fn non_test(toks: Vec<Tok>) -> Vec<Tok> {
+        const CFG_TEST: [&str; 7] = ["#", "[", "cfg", "(", "test", ")", "]"];
+        let (mut out, mut skip, mut depth) = (Vec::new(), false, 0_i32);
+        let mut i = 0;
+        while i < toks.len() {
+            if !skip && code(&toks[i..], &CFG_TEST) {
+                (skip, depth, i) = (true, 0, i + CFG_TEST.len());
+                continue;
+            }
+            let t = &toks[i];
+            i += 1;
+            if !skip {
+                out.push(t.clone());
+                continue;
+            }
+            let Tok::Code(c) = t else { continue };
+            match c.as_str() {
+                "{" | "(" | "[" => depth += 1,
+                "}" | ")" | "]" => {
+                    depth -= 1;
+                    skip = !(depth == 0 && c == "}");
+                }
+                ";" => skip = depth != 0,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The `CHELA_*` env reads in the non-test code of one source: every whole `"CHELA_…"`
+    /// literal (a direct `env::var`/`var_os` argument, a const it reads through, or a helper's
+    /// argument), and `PREFIX*` for a `"CHELA_…_"` prefix in a file that scans `vars()`.
+    fn env_reads_in(src: &str) -> BTreeSet<String> {
+        let toks = non_test(tokens(src));
+        let scans =
+            (toks.iter()).any(|t| matches!(t, Tok::Code(c) if c == "vars" || c == "vars_os"));
+        let key = regex::Regex::new(r"^CHELA_[A-Z0-9_]*$").unwrap();
+        let lits = toks.iter().filter_map(|t| match t {
+            Tok::Str(s) if key.is_match(s) => Some(s),
+            _ => None,
+        });
+        lits.filter_map(|s| match s.ends_with('_') {
+            true => scans.then(|| format!("{s}*")),
+            false => Some(s.clone()),
+        })
+        .collect()
+    }
+
+    /// The flags of the parser `match arg { … }` whose last arm reports "unrecognised
+    /// argument": each string pattern of an arm at the match's top level, read from tokens.
+    fn parser_flags(src: &str) -> BTreeSet<String> {
+        let toks = tokens(src);
+        let last = Tok::Str("unrecognised argument: {other}".into());
+        let end = toks
+            .iter()
+            .position(|t| *t == last)
+            .expect("the parser's last arm");
+        let start = (0..end)
+            .rev()
+            .find(|&i| code(&toks[i..], &["match", "arg", "{"]));
+        let arms = &toks[start.expect("the child parser") + 3..end];
+        let mut depth = 0;
+        let mut flags = BTreeSet::new();
+        for (i, t) in arms.iter().enumerate() {
+            match t {
+                Tok::Code(c) if matches!(c.as_str(), "{" | "(" | "[") => depth += 1,
+                Tok::Code(c) if matches!(c.as_str(), "}" | ")" | "]") => depth -= 1,
+                Tok::Str(s) if depth == 0 && s.starts_with('-') => {
+                    let next = &arms[i + 1..];
+                    if code(next, &["|"]) || code(next, &["=", ">"]) || code(next, &["if"]) {
+                        flags.insert(s.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        flags
+    }
+
     fn child_parser_flags() -> BTreeSet<String> {
-        let src = workspace_file("chela/src/main.rs");
-        let end = src.find("other => return Err(format!(\"unrecognised argument: {other}\"))");
-        let end = end.expect("the child parser's last arm");
-        let start = src[..end].rfind("match arg {").expect("the child parser");
-        let arms = src[start..end].lines().map(str::trim);
-        let arms = arms.filter(|l| l.starts_with("\"-") && l.contains("=> {"));
-        let pats = arms.flat_map(|l| l.split("=>").next().unwrap().split('|'));
-        pats.map(|p| p.trim().trim_matches('"').to_owned())
-            .collect()
+        parser_flags(&workspace_file("chela/src/main.rs"))
+    }
+
+    #[test]
+    fn flag_drift_reads_parser_table() {
+        let src = r#"fn parse() { match arg { "--x" => {} }
+            match arg {
+                // "--commented" => {}
+                "--a"
+                    | "--b" => { set("--not-a-flag", |v| v) }
+                "--c" if ok => { let s = "--d"; }
+                "-e" | "--e" => skip('"', '\'', b"\"x"),
+                other => return Err(format!("unrecognised argument: {other}")),
+            } }"#;
+        let want = ["--a", "--b", "--c", "-e", "--e"].map(String::from);
+        assert_eq!(parser_flags(src), BTreeSet::from(want));
+    }
+
+    #[test]
+    fn env_drift_scans_whole_file() {
+        let src = r##"
+            fn a() { let _ = std::env::var("CHELA_A"); /* "CHELA_COMMENT" */ }
+            #[cfg(test)]
+            mod tests { fn t() { std::env::var("CHELA_TEST_ONLY"); } }
+            #[cfg(test)]
+            const T: &str = "CHELA_TEST_CONST";
+            const B: &str = r#"CHELA_B"#; // "CHELA_COMMENT"
+            fn b<'a>(x: &'a str) -> char { let _ = std::env::var_os(B); 'x' }
+            fn c() { std::env::vars().filter(|(k, _)| k.starts_with("CHELA_INNER_")); }
+            #[cfg(test)]
+            mod more;
+            fn d() { flag("CHELA_D"); let _ = "says CHELA_E here"; }
+        "##;
+        let want = ["CHELA_A", "CHELA_B", "CHELA_INNER_*", "CHELA_D"].map(String::from);
+        assert_eq!(env_reads_in(src), BTreeSet::from(want));
+        assert!(env_reads_in("fn f() { g(\"CHELA_INNER_\") }").is_empty());
     }
 
     #[test]
@@ -1963,8 +2638,8 @@ mod tests {
         );
     }
 
-    /// Every whole `"CHELA_…"` string literal in the workspace's non-test sources (a file is
-    /// read up to its top-level `#[cfg(test)] mod`), capability.rs aside.
+    /// Every `CHELA_*` env read in the workspace's non-test sources ([`env_reads_in`] over
+    /// whole files), capability.rs aside.
     fn chela_env_reads() -> BTreeSet<String> {
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
@@ -1976,7 +2651,6 @@ mod tests {
                 }
             }
         }
-        let literal = regex::Regex::new(r#""(CHELA_[A-Z0-9_]+)""#).unwrap();
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut files = Vec::new();
         for krate in std::fs::read_dir(&crates).unwrap().map(Result::unwrap) {
@@ -1989,9 +2663,7 @@ mod tests {
             |p: &Path| p.ends_with("tests.rs") || p.ends_with("chela-kernel/src/capability.rs");
         let mut keys = BTreeSet::new();
         for file in files.iter().filter(|p| !skip(p)) {
-            let src = std::fs::read_to_string(file).unwrap();
-            let src = src.split("\n#[cfg(test)]\nmod ").next().unwrap();
-            keys.extend(literal.captures_iter(src).map(|c| c[1].to_owned()));
+            keys.extend(env_reads_in(&std::fs::read_to_string(file).unwrap()));
         }
         keys
     }
@@ -2008,14 +2680,19 @@ mod tests {
             .concat()
             .into_iter();
         let inherited = INHERITED_CHILD_ENV.split_whitespace();
-        let mut listed: BTreeSet<&str> = rendered.iter().copied().collect();
-        for key in read_lists.chain(pinned).chain(inherited) {
+        let hooks = TEST_HOOK_ENV.split_whitespace();
+        let prefixes = ENV_PREFIX_SCANS.iter().map(|(p, _)| *p);
+        let mut listed = BTreeSet::new();
+        let all = read_lists.chain(pinned).chain(inherited).chain(hooks);
+        for key in all.chain(prefixes).chain(rendered.iter().copied()) {
             assert!(listed.insert(key), "{key} is in two lists");
-            assert!(reads.contains(key), "{key} is not read any more");
         }
-        let carrier = |k: &&String| k.starts_with(DENIED_CHILD_ENV_PREFIX);
+        // A rendered key may be one only the child will read (the mailbox session).
+        let stale = |k: &&&str| !reads.contains(**k) && !rendered.contains(k);
+        let stale: Vec<&&str> = listed.iter().filter(stale).collect();
+        assert!(stale.is_empty(), "not read any more: {stale:?}");
         let unlisted: Vec<&String> = (reads.iter())
-            .filter(|k| !listed.contains(k.as_str()) && !carrier(k))
+            .filter(|k| !listed.contains(k.as_str()))
             .collect();
         assert!(
             unlisted.is_empty(),
