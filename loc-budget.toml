@@ -1952,7 +1952,8 @@ chela-tui = 4500
 # 20060 -> 20117 (chela#43 P2-c2a mail wake wiring (was 19762 -> 19819 before P2-c1 merged), loc_bump): exact +57, MailPoll (status, probe, trigger) polled by the chela-wake thread, the Mail announce arm and the spawn_wake_thread wiring in proactive.rs and main.rs. Measured 19762 at origin/main a22708c7, 19819 at this head via scripts/loc-gate.sh. No cap lowered.
 # 20117 -> 20120 (chela#43 P2-c2a fix round 1, Amendment A1, loc_bump): exact +3, the chela-wake loop under catch_unwind (log once, mail wake off, STOP enforcement goes on) and the probe Result handed to the trigger. Measured 20117 at the merge 39c24e6, 20120 at this head via scripts/loc-gate.sh. No cap lowered.
 # 20120 -> 20136 (chela#43 P3-b1b-1 fix round 1 A1, loc_bump): exact +16 net, subagent_ceiling (the call site's Capabilities from the parsed options, config and confinement), the startup admit probe, and subagent_roots_canonical (a subagent refuses a non-canonical trusted root); the legacy argv builders moved to cfg(test). Measured 20120 at origin/main 563e437d and 20136 at this head via scripts/loc-gate.sh. No cap lowered.
-chela = 20136
+# 20136 -> 20139 (chela#43 P3-b1b-2, loc_bump): exact +3, subagent_ceiling's final-session parameter, its call-site argument, and the comment on the with_subagents block moved after the last session-store re-open. Measured 20136 at 9b8c2b97 (#107 head) and 20139 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 20139
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2330,7 +2331,8 @@ chela = 20136
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 99161
+max = 99164
+# feat/1388-p3b1b2-ceiling-mailbox: total 99161 -> 99164, the chela raise above (+3). Measured 99161 at 9b8c2b97, 99164 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3b1b1-ceiling-argv incl. fix round 1: total 99128 -> 99161, the measured total at this head (chela-kernel +28, chela +16, chela-tools -11). Measured 99128 at origin/main 563e437d, 99161 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3b1a-spawn-hardening incl. fix round 1: total 98833 -> 99128, the chela-kernel raise above (+295). Measured 98833 at origin/main 1275dbcb, 99128 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3a1b-guarded-spawn merged with origin/main ebeb58ea, incl. fix round 1: total 98525 -> 98833, the chela-kernel raise above (+308). Measured 98525 at origin/main ebeb58ea, 98833 at this head via scripts/loc-gate.sh. No cap lowered.
