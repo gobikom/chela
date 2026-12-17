@@ -2616,10 +2616,11 @@ impl ToolExecutor for ChelaToolExecutor {
         // chela#517 A1: await_reply is never cacheable — it sleeps for up to
         // minutes and mutates (.consumed marker). Intercepted before the
         // cache like ping_reply/agent_send.
-        // chela#999 PR-1: wake_after mutates the hub; never cached.
+        // chela#43 P2-c2b: msg_send writes mail; never cached (bridge path, no call id).
         if tool_name == msg_send::MSG_SEND_TOOL {
             return self.send_mail(None, input);
         }
+        // chela#999 PR-1: wake_after mutates the hub; never cached.
         if tool_name == "wake_after" {
             let Some(hub) = &self.wake else {
                 return Err(ToolError::new(

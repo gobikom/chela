@@ -1389,10 +1389,12 @@ pub struct SessionHit {
     pub snippet: String,
 }
 
-/// `MATCH` failed. The string is the SQLite message, never the statement text.
+/// `MATCH` failed (the SQLite message, never the statement text), or a cwd was unreadable.
 #[derive(Debug)]
 pub enum SearchError {
     InvalidQuery(String),
+    /// A hit's stored cwd could not be compared (#92 item 2): never read as another directory.
+    Cwd(std::io::Error),
 }
 
 /// One stored message, in transcript order.
@@ -1455,7 +1457,8 @@ pub fn search(
     let mut hits = Vec::new();
     for row in rows {
         let hit = row.map_err(invalid_query)?;
-        if cwd.is_some_and(|want| !cwd_equivalent(&hit.cwd, want)) {
+        let same = cwd.map(|want| cwd_same(&hit.cwd, want).map_err(SearchError::Cwd));
+        if !same.transpose()?.unwrap_or(true) {
             continue;
         }
         hits.push(hit);
@@ -1467,13 +1470,9 @@ pub fn search(
 }
 
 /// Same directory: equal strings, or both canonicalize to one path (`/tmp` and
-/// `/private/tmp`, a trailing slash). A missing path does not match a different string.
-pub(crate) fn cwd_equivalent(stored: &str, want: &str) -> bool {
-    cwd_same(stored, want).unwrap_or(false)
-}
-
-/// [`cwd_equivalent`] that returns a canonicalize failure other than a missing path, so a
-/// caller can tell "another directory" from "could not tell" (#92 item 2).
+/// `/private/tmp`, a trailing slash). A missing path does not match a different string; any
+/// other canonicalize failure is returned, so "another directory" never hides "could not
+/// tell" (#92 item 2).
 pub(crate) fn cwd_same(stored: &str, want: &str) -> std::io::Result<bool> {
     if stored == want {
         return Ok(true);
@@ -1512,8 +1511,11 @@ pub fn session_messages(
     let Some(stored) = stored else {
         return Err(SessionMessagesError::NoSuchSession);
     };
-    if cwd.is_some_and(|cwd| !cwd_equivalent(&stored, cwd)) {
-        return Err(SessionMessagesError::OtherCwd);
+    if let Some(cwd) = cwd {
+        let same = cwd_same(&stored, cwd).map_err(|e| SessionMessagesError::Store(e.into()))?;
+        if !same {
+            return Err(SessionMessagesError::OtherCwd);
+        }
     }
     let mut stmt = db
         .prepare(

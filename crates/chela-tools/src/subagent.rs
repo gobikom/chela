@@ -1890,6 +1890,11 @@ impl SubagentContext {
             }
             return fail("error", format!("empty result: {tail}"));
         }
+        // #122 R1: the child's own diagnostics would die with the scratch dir on success.
+        for line in child_diagnostics(&stderr_path) {
+            self.background
+                .log(format!("[agents] child {}: {line}", def.name));
+        }
         finish("ok");
         let mut out = format!("[subagent {} · {model}", def.name);
         if let Some(log) = &child_log {
@@ -2382,6 +2387,24 @@ fn spawn_with_retry(s: &mut Spawner, cancelled: impl Fn() -> bool) -> std::io::R
             other => return other,
         }
     }
+}
+
+/// The child's own `[agents]` and `[mail]` lines from the first 1 MiB of its stderr log: the
+/// last `DIAG_LINES`, control characters removed and each cut to 300 characters. An unreadable
+/// log gives none (the failure paths name it through [`tail_of`]).
+fn child_diagnostics(path: &Path) -> Vec<String> {
+    const DIAG_LINES: usize = 5;
+    let mut text = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(1 << 20).read_to_end(&mut text));
+    if read.is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&text);
+    let mut lines: Vec<String> = (text.lines())
+        .filter(|l| l.starts_with("[agents]") || l.starts_with("[mail]"))
+        .map(|l| l.chars().filter(|c| !c.is_control()).take(300).collect())
+        .collect();
+    lines.split_off(lines.len().saturating_sub(DIAG_LINES))
 }
 
 /// The last `STDERR_TAIL` bytes of the child's stderr log. chela#912: an unreadable log is
@@ -2942,6 +2965,27 @@ mod tests {
                 "{argv:?}"
             );
         }
+    }
+
+    /// #122 R1: a child that succeeds still has its `[agents]`/`[mail]` stderr lines relayed by
+    /// the parent (bounded, control characters removed); other stderr stays in the log.
+    #[test]
+    fn successful_child_diagnostics_are_relayed() {
+        let say = "printf '[mail] lost r1x\\033\\n[agents] WARNING r1x\\nnoise r1x\\n' >&2";
+        let f = Fixture::new("relay", &format!("{say}\n{}", writes("x")));
+        f.ctx().run_blocking("toolu_relay", CALL).expect("ok");
+        let got: Vec<String> = test_logs()
+            .into_iter()
+            .filter(|l| l.contains("r1x"))
+            .collect();
+        let want = [
+            "[agents] child rev: [mail] lost r1x",
+            "[agents] child rev: [agents] WARNING r1x",
+        ];
+        assert_eq!(got, want);
+        let path = stderr_log("relay-cap", &"[mail] m\n".repeat(9));
+        assert_eq!(child_diagnostics(&path).len(), 5);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 
     /// C28 live: with no parent session, an inherited stale id never reaches the child.

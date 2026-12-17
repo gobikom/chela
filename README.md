@@ -704,7 +704,7 @@ read-only and see only mail sent from this directory or to one of its sessions u
 `--all-cwd`. Only `show` prints the (redacted) body; `list` marks `stranded` a pending row no
 active successor can pull. `cancel` follows the same visibility and stops future pulls only. Failures exit non-zero naming the step.
 
-A subagent whose parent has a session store gets a `msg_send` tool (`body`, optional `key`; no recipient): its mail goes only to that parent and arrives at the parent's next turn boundary as `[chela mail #<id> from <sender> nonce=<N>]` … `[/chela mail <N>]`, with forged headers in the body escaped.
+A subagent whose parent has a session store gets a `msg_send` tool (`body`, optional `key`; no recipient): its mail goes only to that parent and arrives at the parent's next turn boundary as `[chela mail #<id> from <sender> nonce=<N>]` … `[/chela mail <N>]`. The nonce is the boundary; header-like text and `<system-reminder>` tags in the body are escaped with `⟦`. Sends are rate limited (30 a minute per sender); a busy store says to retry with the same `key`. The child's `[agents]` and `[mail]` stderr lines are relayed by the parent.
 
 ภาษาไทย — `chela msg` ส่ง/ดู/ยกเลิกข้อความถึงเซสชัน `list`/`show` อ่านอย่างเดียวและเห็นเฉพาะข้อความของไดเรกทอรีนี้
 เว้นแต่ใส่ `--all-cwd` เนื้อหาแสดงเฉพาะใน `show` ผ่านตัวกรอง `cancel` ใช้กฎการมองเห็นเดียวกันและหยุดเฉพาะการดึงครั้งต่อไป

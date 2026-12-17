@@ -10,6 +10,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chela_context::ledger::SystemClock;
 use chela_context::mailbox::{self, MailError, MailStore, NewMail};
@@ -22,6 +23,7 @@ use crate::ToolSpec;
 pub const MSG_SEND_TOOL: &str = "msg_send";
 const KEY_MAX: usize = 64;
 const UNREACHABLE: &str = "msg_send: parent session not reachable";
+const TRANSIENT: &str = "msg_send: the mailbox is busy; retry later with the same key";
 
 /// The `msg_send` spec: a body and an optional idempotency key, never a recipient.
 #[must_use]
@@ -92,17 +94,58 @@ impl MailboxSender {
             dedupe_key: tag.map(|t| dedupe_key(&self.parent_call_id, &t)),
             body: input.body,
         };
-        // `open_writer` would create a missing DB; a missing one is simply unreachable (B11).
-        if !self.db_path.is_file() {
-            return Err(ToolError::new(UNREACHABLE));
+        // `open_writer` would create a missing DB; a missing one is unreachable (B11). Any other
+        // stat failure is a store fault, not a missing parent.
+        match std::fs::symlink_metadata(&self.db_path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Err(self.unreachable("the session store is not a file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(self.unreachable("the session store is missing"))
+            }
+            Err(e) => return Err(self.fault(&MailError::Store(e.into()))),
         }
         let sent = MailStore::open_writer(&self.db_path)
             .and_then(|mut db| mailbox::send(db.conn(), &SystemClock, &mail));
         match sent {
             Ok(s) if s.created => Ok(format!("sent as mail {}", s.id)),
             Ok(s) => Ok(format!("already sent as mail {}", s.id)),
-            Err(e) => Err(ToolError::new(model_error(&e))),
+            Err(MailError::UnknownRecipient) => Err(self.unreachable("no such session in its cwd")),
+            Err(e) => Err(match model_error(&e) {
+                Some(text) => ToolError::new(text),
+                None => self.fault(&e),
+            }),
         }
+    }
+
+    /// The parent is gone (permanent, B11): logged once per process, with the route's ids and
+    /// never the body; the model gets the generic text.
+    fn unreachable(&self, why: &str) -> ToolError {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            self.log(&format!("parent session not reachable: {why}"));
+        }
+        ToolError::new(UNREACHABLE)
+    }
+
+    /// A store fault: logged with the route's ids; the model gets a retry hint when it may pass
+    /// (busy, clock), else the generic text.
+    fn fault(&self, e: &MailError) -> ToolError {
+        self.log(&format!("msg_send failed: {e}"));
+        ToolError::new(if e.is_transient() {
+            TRANSIENT
+        } else {
+            UNREACHABLE
+        })
+    }
+
+    /// One `[mail]` line on stderr, which the parent relays (subagent.rs).
+    fn log(&self, what: &str) {
+        let (s, c) = (&self.parent_session_id, &self.parent_call_id);
+        let line = format!(
+            "[mail] {what} (parent session {s}, sender {}, call {c})",
+            self.sender
+        );
+        let _ = writeln!(std::io::stderr(), "{line}");
     }
 }
 
@@ -113,10 +156,10 @@ fn dedupe_key(parent_call_id: &str, tag: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// What the model sees (B11-B13). A store fault is logged here and reported to the model only
-/// as unreachable, so no path or SQL text reaches it; `MailError` never holds a body.
-fn model_error(e: &MailError) -> String {
-    match e {
+/// What the model sees for a rule it can act on (B12, B13); `None` is a store fault. No
+/// `MailError` holds a body.
+fn model_error(e: &MailError) -> Option<String> {
+    Some(match e {
         MailError::InvalidMessage(why) => format!("msg_send: invalid message: {why}"),
         MailError::RateLimited { retry_after_ms } => {
             format!("msg_send: rate limited, retry in {retry_after_ms} ms")
@@ -125,12 +168,8 @@ fn model_error(e: &MailError) -> String {
         MailError::DedupeConflict { .. } => {
             "msg_send: this key was already used with a different body".into()
         }
-        MailError::UnknownRecipient => UNREACHABLE.into(),
-        other => {
-            let _ = writeln!(std::io::stderr(), "[mail] msg_send failed: {other}");
-            UNREACHABLE.into()
-        }
-    }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -229,6 +268,23 @@ mod tests {
         let two = s.send(None, r#"{"body":"y"}"#).unwrap();
         assert!(one.starts_with("sent") && two.starts_with("sent") && one != two);
         assert_eq!(row(&s, id_of(&one)).dedupe_key, None);
+    }
+
+    /// #122 R1: a fault that may pass (clock, busy or locked DB) says to retry with the same key;
+    /// a lasting one reads as unreachable.
+    #[test]
+    fn transient_and_permanent_faults_read_differently() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _p) = sender(dir.path(), "toolu_9");
+        let busy = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(5), None);
+        let io = std::io::Error::other("disk");
+        for (e, want) in [
+            (MailError::Clock("x"), TRANSIENT),
+            (MailError::Store(busy.into()), TRANSIENT),
+            (MailError::Store(io.into()), UNREACHABLE),
+        ] {
+            assert_eq!(s.fault(&e).to_string(), want, "{e}");
+        }
     }
 
     /// B11-B13: what the model sees for an unreachable parent, a bad body and a rate limit.
