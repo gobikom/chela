@@ -1549,6 +1549,11 @@ impl SubagentContext {
             )));
         }
         let def = self.definition(&input.subagent_type)?;
+        // The gate charged the spawn budget before this point: a refusal keeps that charge.
+        let charged = match self.budget {
+            Some(_) => "; spawn budget charge applied, no subagent started",
+            None => "",
+        };
         let grant = self.ceiling.admit(&Request::default()).map_err(|v| {
             let error =
                 format!("subagent refused by capability ceiling: {v} ({CEILING_REMEDY}){charged}");
