@@ -22,3 +22,5 @@ tokio = { workspace = true }
 regex = { workspace = true }
 tempfile = "3"
 rusqlite = { workspace = true }
+# Kernel tests read `TaskGuard::balance()` (the carve accounting) under the test-hooks feature.
+chela-context = { workspace = true, features = ["test-hooks"] }

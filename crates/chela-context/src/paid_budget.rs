@@ -157,6 +157,17 @@ pub fn format_usd(micros: i128) -> String {
     format!("{sign}${}.{:06}", amount / 1_000_000, amount % 1_000_000)
 }
 
+/// The plain USD decimal for `micros`: no currency sign, no exponent, six fraction digits.
+/// It is the inverse of [`cap_micros`] for a child to read back: `cap_micros` of the parsed
+/// f64 is the same micro-USD for every amount whose decimal has at most 15 significant
+/// digits (the same f64 round-trip contract `cap_micros` states). Used for the rendered
+/// `CHELA_TASK_BUDGET_USD` of a child carve (chela#1388 P3-a2b).
+pub fn micros_to_usd(micros: i64) -> String {
+    let amount = micros.unsigned_abs();
+    let sign = if micros < 0 { "-" } else { "" };
+    format!("{sign}{}.{:06}", amount / 1_000_000, amount % 1_000_000)
+}
+
 /// Post-reservation metadata, returned only after the transaction commits.
 #[derive(Debug, Clone)]
 pub struct BudgetNotice {
@@ -227,7 +238,21 @@ type BudgetWarning = Box<dyn Fn(&'static str, &str) + Send + Sync>;
 struct Balance {
     spent: i64,
     carved: i64,
+    /// Positive carves not yet charged or refunded. Zero-value carves hold nothing and are not
+    /// counted. The reset veto reads this count together with `carved` (chela#47.4): a reset is
+    /// refused while any carve is live, or any carved micro remains.
+    live: usize,
     generation: u64,
+}
+
+/// A read-only view of the task balance, for tests under the `test-hooks` feature (chela#47.4).
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BalanceView {
+    pub spent: i64,
+    pub carved: i64,
+    pub live: usize,
+    pub generation: u64,
 }
 
 pub struct TaskGuard {
@@ -238,6 +263,38 @@ pub struct TaskGuard {
     // one atomic step. Narrowing the lock lets two threads pass the check (over-admission).
     balance: std::sync::Mutex<Balance>,
     warning: Option<BudgetWarning>,
+    /// Test seam (chela#139 fix round 1, A1): run by [`Self::remaining`] after it releases the
+    /// balance lock and before it returns, so a test can force a competing carve into the
+    /// window between a caller's `remaining()` read and its `carve()` call (B7).
+    #[cfg(any(test, feature = "test-hooks"))]
+    after_remaining: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// The cap and balance only: the ledger path and the warning closure stay out of `Debug`.
+impl std::fmt::Debug for TaskGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let balance = self
+            .balance
+            .try_lock()
+            .ok()
+            .map(|b| (b.spent, b.carved, b.live, b.generation));
+        f.debug_struct("TaskGuard")
+            .field("cap", &self.cap)
+            .field("balance", &balance)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl From<&Balance> for BalanceView {
+    fn from(b: &Balance) -> Self {
+        Self {
+            spent: b.spent,
+            carved: b.carved,
+            live: b.live,
+            generation: b.generation,
+        }
+    }
 }
 
 impl TaskGuard {
@@ -252,7 +309,18 @@ impl TaskGuard {
             cap,
             balance: std::sync::Mutex::new(Balance::default()),
             warning: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            after_remaining: None,
         }
+    }
+
+    /// chela#139 fix round 1 (A1): install the test seam that runs at the end of
+    /// [`Self::remaining`], after the balance lock is released.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn with_after_remaining_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.after_remaining = Some(Box::new(hook));
+        self
     }
     pub fn with_warning(
         mut self,
@@ -268,7 +336,7 @@ impl TaskGuard {
     /// new balance.
     pub fn reset(&self) -> Result<(), BudgetError> {
         let mut balance = self.balance.lock().unwrap();
-        if balance.carved > 0 {
+        if balance.live > 0 || balance.carved > 0 {
             return Err(BudgetError::ResetWhileOutstanding);
         }
         balance.spent = 0;
@@ -276,23 +344,60 @@ impl TaskGuard {
         Ok(())
     }
 
+    /// The remaining task allowance in micro-USD, or `None` when there is no task cap (the
+    /// child is uncapped, D-a). `Some(0)` once `spent + carved` reaches or exceeds the cap.
+    #[must_use]
+    pub fn remaining(&self) -> Option<i64> {
+        let cap = self.cap?;
+        let value = {
+            let balance = self.balance.lock().unwrap();
+            let used = balance
+                .spent
+                .checked_add(balance.carved)
+                .unwrap_or(i64::MAX);
+            cap.saturating_sub(used).max(0)
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(hook) = &self.after_remaining {
+            hook();
+        }
+        Some(value)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn balance(&self) -> BalanceView {
+        BalanceView::from(&*self.balance.lock().unwrap())
+    }
+
     /// Take part of the remaining task allowance for a child. `Some(m)` needs
     /// `spent + carved + m <= cap`; `None` takes the whole remainder (`TaskExhausted` at 0).
     /// With no task cap, `Some(m)` is recorded unchecked and `None` yields a zero carve.
+    ///
+    /// No sum here saturates (chela#47.4): a saturated `used + m` would compare equal to a cap
+    /// of `i64::MAX` and admit past the cap; overflow is `TaskExhausted` instead.
     pub fn carve(self: &std::sync::Arc<Self>, want: Option<i64>) -> Result<Carve, BudgetError> {
         let mut balance = self.balance.lock().unwrap();
-        let used = balance.spent.saturating_add(balance.carved);
+        let used = balance.spent.checked_add(balance.carved);
         let micros = match (self.cap, want) {
             (_, Some(m)) if m <= 0 => return Err(BudgetError::InvalidAmount),
-            (Some(cap), _) if used >= cap => return Err(BudgetError::TaskExhausted),
-            (Some(cap), Some(m)) if used.saturating_add(m) > cap => {
+            (Some(cap), _) if used.is_none_or(|u| u >= cap) => {
                 return Err(BudgetError::TaskExhausted)
             }
-            (Some(cap), None) => cap - used,
+            (Some(cap), Some(m)) if used.and_then(|u| u.checked_add(m)).is_none_or(|s| s > cap) => {
+                return Err(BudgetError::TaskExhausted)
+            }
+            (Some(cap), None) => cap - used.expect("used < cap checked above"),
             (None, None) => 0,
             (_, Some(m)) => m,
         };
-        balance.carved = balance.carved.saturating_add(micros);
+        balance.carved = balance
+            .carved
+            .checked_add(micros)
+            .ok_or(BudgetError::TaskExhausted)?;
+        if micros > 0 {
+            balance.live += 1;
+        }
         Ok(Carve {
             guard: self.clone(),
             micros,
@@ -303,6 +408,7 @@ impl TaskGuard {
 
 /// A child's share of the task balance. Exactly one of `charge` (spawned) or drop (refund).
 #[must_use]
+#[derive(Debug)]
 pub struct Carve {
     guard: std::sync::Arc<TaskGuard>,
     micros: i64,
@@ -317,6 +423,9 @@ impl Carve {
         let mut balance = self.guard.balance.lock().unwrap();
         balance.carved = (balance.carved - self.micros).max(0);
         balance.spent = balance.spent.saturating_add(self.micros);
+        if self.micros > 0 {
+            balance.live = balance.live.saturating_sub(1);
+        }
         self.done = true;
     }
 }
@@ -324,8 +433,18 @@ impl Carve {
 impl Drop for Carve {
     fn drop(&mut self) {
         if !self.done {
-            let mut balance = self.guard.balance.lock().unwrap();
+            // Recover the inner value if the lock was poisoned: a panic in a drop during an
+            // unwind (a panicking spawn closure in `spawn_with`) would abort the process
+            // (chela#139 fix round 1, A1).
+            let mut balance = self
+                .guard
+                .balance
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             balance.carved = (balance.carved - self.micros).max(0);
+            if self.micros > 0 {
+                balance.live = balance.live.saturating_sub(1);
+            }
         }
     }
 }
@@ -333,16 +452,23 @@ impl Drop for Carve {
 impl SendGuard for TaskGuard {
     fn reserve(&self, estimate: i64) -> Result<Reservation, BudgetError> {
         let mut balance = self.balance.lock().unwrap();
-        let used = balance.spent.saturating_add(balance.carved);
+        let used = balance.spent.checked_add(balance.carved);
+        let next_spent = balance.spent.checked_add(estimate);
         // Explicit `>= cap` first: once the allowance is gone even a zero estimate is refused.
-        if self
-            .cap
-            .is_some_and(|cap| used >= cap || used.saturating_add(estimate) > cap)
-        {
+        // No sum here saturates (chela#139 fix round 1, A1, the same family as #47.4): a
+        // saturated `used + estimate` would compare equal to a cap of `i64::MAX` and admit
+        // past the cap; overflow is `TaskExhausted` instead.
+        if self.cap.is_some_and(|cap| {
+            used.is_none_or(|u| u >= cap)
+                || used
+                    .and_then(|u| u.checked_add(estimate))
+                    .is_none_or(|s| s > cap)
+        }) {
             return Err(BudgetError::TaskExhausted);
         }
+        let next_spent = next_spent.ok_or(BudgetError::TaskExhausted)?;
         let mut hold = self.ledger.reserve(estimate)?;
-        balance.spent = balance.spent.saturating_add(estimate);
+        balance.spent = next_spent;
         hold.task_generation = Some(balance.generation);
         Ok(hold)
     }
@@ -363,10 +489,16 @@ impl SendGuard for TaskGuard {
         if generation != Some(balance.generation) {
             // The period ledger already recorded this settle above and stays truthful; a
             // reservation from before a reset never touches the new generation's balance.
+            let current_generation = balance.generation;
             drop(balance);
             self.warning(
                 "budget_stale_settle",
-                "settle of a pre-reset reservation ignored",
+                &format!(
+                    "settle of a pre-reset reservation: the period ledger recorded it, the task \
+                     balance is unchanged (estimate={estimate} actual={actual} \
+                     generation={generation:?} current_generation={current_generation} \
+                     changed={changed})"
+                ),
             );
             return Ok(changed);
         }
@@ -1751,5 +1883,199 @@ mod tests {
         child.charge();
         let b = guard.balance.lock().unwrap();
         assert_eq!((b.spent, b.carved), (4, 0));
+    }
+
+    /// chela#139 fix round 1 (A1, the same family as #47.4): `reserve` is checked too. With a
+    /// cap of `i64::MAX`, a saturating `used + estimate` reads `i64::MAX == cap` and admits
+    /// past the cap; overflow is `TaskExhausted` instead (capped and uncapped guards alike).
+    #[test]
+    fn reserve_checked_add_no_saturation_bypass() {
+        let db = Db::new();
+        let ledger = BudgetLedger::new(db.0.join("budget.db"), i64::MAX);
+        let capped = std::sync::Arc::new(TaskGuard::new(ledger, None, Some(i64::MAX)));
+        let held = capped.reserve(i64::MAX - 1).unwrap();
+        assert!(matches!(capped.reserve(2), Err(BudgetError::TaskExhausted)));
+        assert_eq!(capped.balance().spent, i64::MAX - 1);
+        let exact = capped.reserve(1).unwrap();
+        assert_eq!(capped.balance().spent, i64::MAX);
+        assert!(matches!(capped.reserve(0), Err(BudgetError::TaskExhausted)));
+        drop(exact);
+        drop(held);
+
+        let db = Db::new();
+        let ledger = BudgetLedger::new(db.0.join("budget.db"), i64::MAX);
+        let uncapped = std::sync::Arc::new(TaskGuard::new(ledger, None, None));
+        let held = uncapped.reserve(i64::MAX - 1).unwrap();
+        assert!(matches!(
+            uncapped.reserve(2),
+            Err(BudgetError::TaskExhausted)
+        ));
+        assert_eq!(uncapped.balance().spent, i64::MAX - 1);
+        drop(held);
+    }
+
+    /// chela#139 fix round 1 (A1): a poisoned balance lock must not panic in `Carve::drop`
+    /// (a panic there during an unwind would abort); the inner value is recovered.
+    #[test]
+    fn carve_drop_recovers_a_poisoned_lock() {
+        let db = Db::new();
+        let guard = guard10(&db);
+        let child = guard.carve(Some(4)).unwrap();
+        let poisoner = guard.clone();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = poisoner.balance.lock().unwrap();
+            panic!("poison the balance lock");
+        }));
+        assert!(panicked.is_err());
+        assert!(guard.balance.is_poisoned());
+        drop(child); // must not panic
+        let b = guard
+            .balance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!((b.carved, b.live), (0, 0));
+    }
+
+    /// The env decimal rendered for a child round-trips to the same micro-USD through the
+    /// child's own parser (`cap_micros` after a JSON number parse).
+    #[test]
+    fn micros_to_usd_round_trips_through_cap_micros() {
+        let cases = [
+            1_i64,
+            5,
+            500_000,
+            999_999,
+            1_000_000,
+            2_010_000,
+            25_000_000,
+            123_456_789,
+        ];
+        for micros in cases {
+            let text = micros_to_usd(micros);
+            let usd: f64 = text.parse().expect("decimal");
+            assert_eq!(cap_micros(usd).unwrap(), micros, "{text}");
+            assert!(!text.contains('$') && !text.contains('e'), "{text}");
+        }
+        assert_eq!(micros_to_usd(2_010_000), "2.010000");
+        assert_eq!(micros_to_usd(1), "0.000001");
+    }
+
+    #[test]
+    fn remaining_is_none_without_a_cap_and_reports_the_remainder() {
+        let db = Db::new();
+        let ledger = BudgetLedger::new(db.0.join("budget.db"), 1_000_000);
+        let uncapped = TaskGuard::new(ledger, None, None);
+        assert_eq!(uncapped.remaining(), None);
+
+        let guard = guard10(&db);
+        assert_eq!(guard.remaining(), Some(10));
+        let child = guard.carve(Some(4)).unwrap();
+        assert_eq!(guard.remaining(), Some(6));
+        let parent = guard.reserve(3).unwrap();
+        assert_eq!(guard.remaining(), Some(3));
+        child.charge();
+        assert_eq!(guard.remaining(), Some(3)); // charged: spend grew by 4, carve released
+        guard.settle(parent, Settlement::ActualMicros(8)).unwrap();
+        assert_eq!(guard.remaining(), Some(0)); // spent 7 - 3 + 8 = 12, past the 10 cap
+    }
+
+    /// chela#47.4: the admission sum is `checked_add`. With a cap of `i64::MAX`, a saturating
+    /// `used + m` reads `i64::MAX == cap` and admits past the cap; overflow is exhaustion.
+    #[test]
+    fn checked_add_no_saturation_bypass() {
+        let path = PathBuf::from("/nonexistent/paid-budget-test.db");
+        let ledger = BudgetLedger::new(path.clone(), 1_000_000);
+        let capped = std::sync::Arc::new(TaskGuard::new(ledger, None, Some(i64::MAX)));
+        let all_but_one = capped.carve(Some(i64::MAX - 1)).unwrap();
+        assert!(matches!(
+            capped.carve(Some(2)),
+            Err(BudgetError::TaskExhausted)
+        ));
+        assert_eq!(capped.balance().carved, i64::MAX - 1);
+        let exact = capped.carve(Some(1)).unwrap();
+        assert_eq!(capped.balance().carved, i64::MAX);
+        assert!(matches!(
+            capped.carve(Some(1)),
+            Err(BudgetError::TaskExhausted)
+        ));
+        drop(exact);
+        drop(all_but_one);
+        assert_eq!((capped.balance().carved, capped.balance().live), (0, 0));
+
+        // Without a cap a saturating `carved` would lose the hold: a later drop would take
+        // from an allowance it never added. Overflow is refused there too.
+        let ledger = BudgetLedger::new(path, 1_000_000);
+        let uncapped = std::sync::Arc::new(TaskGuard::new(ledger, None, None));
+        let held = uncapped.carve(Some(i64::MAX - 1)).unwrap();
+        assert!(matches!(
+            uncapped.carve(Some(2)),
+            Err(BudgetError::TaskExhausted)
+        ));
+        drop(held);
+        assert_eq!((uncapped.balance().carved, uncapped.balance().live), (0, 0));
+    }
+
+    /// chela#47.3: the warning names the estimate, actual, generations and whether the ledger
+    /// changed, and never calls the settle "ignored" (the period ledger records it truthfully).
+    #[test]
+    fn stale_settle_warning_names_amounts_generation_and_changed() {
+        let db = Db::new();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let ledger = BudgetLedger::new(db.0.join("budget.db"), 1_000_000);
+        let guard = TaskGuard::new(ledger, None, Some(10))
+            .with_warning(move |code, line| sink.lock().unwrap().push((code, line.to_owned())));
+        let guard = std::sync::Arc::new(guard);
+        let old = guard.reserve(8).unwrap();
+        let duplicate = Reservation {
+            notice: old.notice.clone(),
+            path: old.path.clone(),
+            ..old
+        };
+        guard.reset().unwrap();
+        let fresh = guard.reserve(3).unwrap();
+        assert!(guard.settle(old, Settlement::ActualMicros(6)).unwrap());
+        assert!(!guard
+            .settle(duplicate, Settlement::ActualMicros(6))
+            .unwrap());
+        guard.settle(fresh, Settlement::KnownUnbilled).unwrap();
+        let lines = seen.lock().unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for (code, line) in lines.iter() {
+            assert_eq!(*code, "budget_stale_settle");
+            for field in [
+                "estimate=8",
+                "actual=6",
+                "generation=Some(0)",
+                "current_generation=1",
+            ] {
+                assert!(line.contains(field), "{field} missing from {line:?}");
+            }
+            assert!(!line.contains("ignored"), "{line:?}");
+        }
+        assert!(lines[0].1.contains("changed=true"), "{:?}", lines[0].1);
+        assert!(lines[1].1.contains("changed=false"), "{:?}", lines[1].1);
+    }
+
+    #[test]
+    fn reset_veto_uses_the_live_carve_count() {
+        let db = Db::new();
+        let guard = guard10(&db);
+        let child = guard.carve(Some(4)).unwrap();
+        assert_eq!((guard.balance().carved, guard.balance().live), (4, 1));
+        assert!(matches!(
+            guard.reset(),
+            Err(BudgetError::ResetWhileOutstanding)
+        ));
+        drop(child);
+        assert_eq!((guard.balance().carved, guard.balance().live), (0, 0));
+        assert!(guard.reset().is_ok());
+        // A zero-value carve (no cap) is inert and never counts as live.
+        let ledger = BudgetLedger::new(db.0.join("budget.db"), 1_000_000);
+        let uncapped = std::sync::Arc::new(TaskGuard::new(ledger, None, None));
+        let zero = uncapped.carve(None).unwrap();
+        assert_eq!(uncapped.balance().live, 0);
+        assert!(uncapped.reset().is_ok());
+        drop(zero);
     }
 }
