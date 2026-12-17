@@ -1128,6 +1128,110 @@ fn escaped(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<Escape>())
 }
 
+/// chela#131: canonicalize `path` with a tail that may not exist yet (the deepest
+/// existing ancestor is canonicalized, the rest appended; a missing part cannot be a link).
+fn canonical_or_missing(path: &Path) -> io::Result<PathBuf> {
+    let mut tail = Vec::new();
+    let mut probe = path.to_path_buf();
+    loop {
+        match probe.canonicalize() {
+            Ok(mut resolved) => {
+                for part in tail.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = probe.file_name().map(std::ffi::OsStr::to_os_string) else {
+                    return Err(error);
+                };
+                tail.push(name);
+                if !probe.pop() {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// chela#131: a confinement context whose only root is `root` (a fixed dir outside the
+/// workspace: `await_reply`'s reply root); no trusted roots, no paid-budget dir.
+pub(crate) fn single_root_context(root: &Path) -> io::Result<ConfinementContext> {
+    Ok(ConfinementContext {
+        root: canonical_or_missing(root)?,
+        trusted_paths: Vec::new(),
+        paid_budget_dir: None,
+    })
+}
+
+/// chela#131: rewrite an [`Escape`] refusal to name the reply root; other errors pass.
+fn outside_single_root(given: &str, ctx: &ConfinementContext, error: io::Error) -> io::Error {
+    if escaped(&error) {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "path {given} is outside the allowed reply root {} — await_reply reads and \
+                 writes only inside the reply_dir agent_send returned",
+                ctx.root.display()
+            ),
+        )
+    } else {
+        error
+    }
+}
+
+/// chela#131: resolve `given` inside the single root with the file tools' [`resolve_confined`].
+pub(crate) fn resolve_in_single_root(given: &str, ctx: &ConfinementContext) -> io::Result<PathBuf> {
+    resolve_confined(Path::new(given), given, ctx, Tail::MustExist)
+        .map(|(resolved, _)| resolved)
+        .map_err(|error| outside_single_root(given, ctx, error))
+}
+
+/// chela#131: open `path` under the single root; `None` when missing or not a regular file.
+fn open_file_in_single_root(path: &str, ctx: &ConfinementContext) -> io::Result<Option<File>> {
+    let (file, _) = match open_confined(path, ctx) {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(outside_single_root(path, ctx, error)),
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Ok(None);
+    }
+    Ok(Some(file))
+}
+
+/// chela#131: is `path` a regular file under the single root? Open + check, no read.
+pub(crate) fn is_file_in_single_root(path: &str, ctx: &ConfinementContext) -> io::Result<bool> {
+    Ok(open_file_in_single_root(path, ctx)?.is_some())
+}
+
+/// chela#131: read a regular file under the single root through one verified handle.
+pub(crate) fn read_file_in_single_root(
+    path: &str,
+    ctx: &ConfinementContext,
+) -> io::Result<Option<String>> {
+    let Some(mut file) = open_file_in_single_root(path, ctx)? else {
+        return Ok(None);
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(Some(text))
+}
+
+/// chela#131: create-or-overwrite a file under a single root (write_file's `openat` path).
+pub(crate) fn write_in_single_root(
+    path: &str,
+    bytes: &[u8],
+    ctx: &ConfinementContext,
+) -> io::Result<()> {
+    let (mut file, _, _) = create_file_confined_with_ctx(path, ctx)
+        .map_err(|error| outside_single_root(path, ctx, error))?;
+    file.set_len(0)?;
+    file.seek(io::SeekFrom::Start(0))?;
+    file.write_all(bytes)
+}
+
 /// chela#992: resolve `target` (relative to the root) by hand, one component at a time,
 /// deciding confinement LEXICALLY before the filesystem is asked about a position.
 ///

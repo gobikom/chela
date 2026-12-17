@@ -813,7 +813,8 @@ chela-kernel = 15582
 # 20429 -> 20473 (chela#1438 chela#1440): exact +44, monitor note routing and the panic kill guard.
 # 20473 -> 20531 (chela#1444 round 1): exact +58, panic guard never acts on a reaped child.
 # 20636 -> 20821 (chela#43 P2-c2b v2, loc_bump): cap +185, measured +196 over 20625, msg_send.rs (the msg_send spec with no recipient field, MailboxSender with the parent-call-scoped dedupe key, model-facing texts split transient from permanent with a key-aware retry hint, the unreachable path logged until written) and the executor route (with_mailbox, send_mail behind the enabled gate, the execute_call and execute arms). Measured 20625 at origin/main 82936afc and 20821 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 20821
+# 20821 -> 20976 (chela#43 chela#131, loc_bump): exact +155, await_reply confined to the agent's own ping-reply root (file_ops single-root resolve/open/read/write helpers, agents::reply_scope, and the await_reply confinement). Measured 20821 at origin/main ca7fc1d5, 20976 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 20976
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2346,7 +2347,8 @@ chela = 20211
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 100232
+max = 100387
+# 100232 -> 100387 (chela#43 chela#131, loc_bump): exact +155, the chela-tools raise above. Measured 100232 at origin/main ca7fc1d5, 100387 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p2c2b-child-msg-send-v2 merged with origin/main 2143dad2 (after #126): total 99808 -> 100232, the P2-c2b raises (context +166, tools +196, chela +62). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p6b-digest-shadow-v2 merged with origin/main d021c0a4 (after #117): total 99431 -> 99727, the P6-b raises (+296: context, hooks, kernel, transport, chela). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p6a-ledger-digest rebuilt on origin/main de1b1f1f (after #107): total 99161 -> 99428, the chela-context raise above (+267). Measured via scripts/loc-gate.sh on this tree. No cap lowered.

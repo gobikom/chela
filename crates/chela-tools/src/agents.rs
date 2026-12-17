@@ -556,6 +556,16 @@ pub(crate) fn send_uuid() -> String {
     )
 }
 
+/// chela#131: the scope holding this agent's own ping-reply dirs —
+/// `<HOME>/.task-state/ping-reply/<agent id>`. `agent_send` creates its reply dirs here
+/// (`<scope>/<uuid>`) and `await_reply` reads and writes only inside it.
+pub(crate) fn reply_scope(home: &str) -> std::path::PathBuf {
+    let agent_id = std::env::var("CHELA_AGENT_ID").unwrap_or_else(|_| "chela".to_string());
+    std::path::PathBuf::from(home)
+        .join(".task-state/ping-reply")
+        .join(agent_id)
+}
+
 /// Parsed top-level fields of one agent YAML. See the module docs for the
 /// subset contract.
 #[derive(Debug, Clone)]

@@ -1237,23 +1237,21 @@ fn run_agent_send(
         );
     }
 
-    // S5: reply dir under the agent's own scope. HOME is required — guessing a
+    // S5: reply dir under the agent's own scope (chela#131: one definition of the scope,
+    // shared with `await_reply`'s confinement root). HOME is required — guessing a
     // fallback root for a reply path is worse than refusing the send.
     let reply_uuid = agents::send_uuid();
     let home =
         std::env::var("HOME").map_err(|_| "HOME not set — cannot create reply dir".to_string())?;
-    let reply_dir = format!("{home}/.task-state/ping-reply/{agent_id}/{reply_uuid}");
+    let reply_scope = agents::reply_scope(&home);
+    let reply_dir = reply_scope.join(&reply_uuid).to_string_lossy().into_owned();
     let reply_root = format!("{home}/.task-state");
     // chela#316 R2: best effort; a sweep failure never blocks the send.
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    make_reply_dir(
-        std::path::Path::new(&format!("{home}/.task-state/ping-reply/{agent_id}")),
-        std::path::Path::new(&reply_dir),
-        now_secs,
-    )
-    .map_err(|e| format!("create reply dir under {reply_root}: {e}"))?;
+    make_reply_dir(&reply_scope, std::path::Path::new(&reply_dir), now_secs)
+        .map_err(|e| format!("create reply dir under {reply_root}: {e}"))?;
 
     // S4: prefix set by the tool. The model cannot forge the sender identity
     // because it is not an input field.
