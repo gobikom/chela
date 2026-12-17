@@ -11,7 +11,10 @@
 //!
 //! Trust boundary: the ceiling defends against adapter logic bugs and model- or ledger-supplied
 //! requests, not against hostile Rust code in this workspace (same as `TaskGuard` and policy).
-//! This slice has no budget: money is not an I2 capability here (P3-a2b adds the carve).
+//! I2-budget (P3-a2b): with [`Ceiling::with_budget`], `admit` carves a share of the parent's
+//! remaining task allowance (D-a), `render` writes it render-owned as [`TASK_BUDGET_ENV`], and
+//! `spawn_with` charges the carve on the final `Ok` or refunds it on every error, drop or
+//! panic. Without a task cap nothing is carved and the child is uncapped.
 //!
 //! Paths: the parent holds its roots in the canonical form it resolved once at startup. `admit`
 //! grants that stored form and never a root's current target: a held root that no longer
@@ -37,6 +40,9 @@ use std::ffi::OsString;
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+
+use chela_context::paid_budget::{micros_to_usd, Carve, TaskGuard};
 
 /// The nested-spawn tool: never granted to a child.
 const AGENT_TOOL: &str = "agent";
@@ -53,6 +59,12 @@ pub const TASK_STATE_ROOT_ENV: &str = "CHELA_SUBAGENT_TASK_STATE_ROOT";
 /// Render-owned: [`root_ids`] of the granted roots (task-state root first), taken by
 /// `spawn_with` right after its re-check; a subagent refuses to start unless its own match.
 pub const ROOT_IDS_ENV: &str = "CHELA_SUBAGENT_ROOT_IDS";
+/// Render-owned: the child's own task budget cap in USD as a plain decimal (`micros_to_usd`),
+/// set from the admitted carve by `render`; removed when no carve was admitted (no ledger or
+/// no task cap). A caller never sets it.
+pub const TASK_BUDGET_ENV: &str = "CHELA_TASK_BUDGET_USD";
+/// Default share of the parent's remaining task allowance carved for a child (D-a).
+pub const DEFAULT_SUBAGENT_BUDGET_SHARE: f64 = 0.25;
 /// Env the rendered launch data lists for removal, since each can undo a narrowed grant (the
 /// sandbox ones steer mounts and filesystem mode). `spawn_with` applies it.
 const SCRUBBED_ENV: [&str; 5] = [
@@ -101,14 +113,13 @@ const DENIED_CHILD_ENV_PREFIX: &str = "CHELA_INNER_";
 /// Env set to the parent's own value (or removed when the parent has none). Each selects the
 /// config, trusted root and state the child loads, or is a restriction (confinement required,
 /// budget caps, no user instructions) that removing would widen; a caller never sets one.
-const PINNED_CHILD_ENV: [&str; 12] = [
+const PINNED_CHILD_ENV: [&str; 11] = [
     "HOME",
     "CHELA_HOME",
     "CHELA_STORE_DIR",
     "CHELA_REQUIRE_CONFINEMENT",
     "CHELA_NO_USER_INSTRUCTIONS",
     "CHELA_RUN_BUDGET",
-    "CHELA_TASK_BUDGET_USD",
     "CHELA_BUDGET_MAX_OUTPUT_TOKENS",
     "CHELA_PAID_BUDGET_MODE",
     "CHELA_PAID_BUDGET_PERIOD",
@@ -239,6 +250,8 @@ pub enum CeilingViolation {
         why: PathWhy,
     },
     Sandbox,
+    /// No task allowance remains to carve a child's share (I2-budget, D-a).
+    BudgetExhausted,
     /// A trusted root the parent holds cannot bound anything (chela#1414).
     HeldRoot {
         why: HeldRootWhy,
@@ -299,6 +312,7 @@ impl std::fmt::Display for CeilingViolation {
             Self::Profile => f.write_str("profile must equal the parent's"),
             Self::Path { path, why } => write!(f, "trusted path refused ({why}): {path:?}"),
             Self::Sandbox => f.write_str("sandbox must equal the parent's"),
+            Self::BudgetExhausted => f.write_str("task budget exhausted: no allowance for a child"),
             Self::HeldRoot { why } => write!(f, "a parent trusted root is unusable: {why:?}"),
             Self::RootUnresolved { path, kind } => {
                 write!(
@@ -329,6 +343,7 @@ pub struct Ceiling {
     programs: Vec<PathBuf>,
     exe: Result<PathBuf, std::io::ErrorKind>,
     dropped: Vec<String>,
+    budget: Option<(Arc<TaskGuard>, f64)>,
 }
 
 impl Ceiling {
@@ -354,6 +369,7 @@ impl Ceiling {
             programs: Vec::new(),
             exe: exe.map_err(|e| e.kind()),
             dropped,
+            budget: None,
         }
     }
 
@@ -392,6 +408,23 @@ impl Ceiling {
         let resolved = |p: &PathBuf| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
         self.programs.extend(programs.iter().map(resolved));
         Ok(self)
+    }
+
+    /// Carve each admitted child's task budget from `guard` (I2-budget, D-a). `share` is the
+    /// child's fraction of the parent's remaining task allowance, clamped into (0, 1]: a NaN
+    /// or non-positive share is [`DEFAULT_SUBAGENT_BUDGET_SHARE`], anything above one is one.
+    /// A ledger with no task cap leaves the child uncapped. Only the paid-API `TaskGuard` is
+    /// carved; `ProactiveBudget.max_usd` is a different budget (the session USD for proactive
+    /// mode) and is not folded in (D-c).
+    #[must_use]
+    pub fn with_budget(mut self, guard: Arc<TaskGuard>, share: f64) -> Self {
+        let share = if share.is_nan() || share <= 0.0 {
+            DEFAULT_SUBAGENT_BUDGET_SHARE
+        } else {
+            share.min(1.0)
+        };
+        self.budget = Some((guard, share));
+        self
     }
 
     /// Mint a [`Granted`] iff `req ⊑ ceiling`; fail closed otherwise.
@@ -471,6 +504,7 @@ impl Ceiling {
             _ => return Err(CeilingViolation::Sandbox),
         };
 
+        let carve = self.carve_budget()?;
         Ok(Granted {
             tools,
             policy,
@@ -489,7 +523,30 @@ impl Ceiling {
                 .map(|parent_session_id| ParentChannel { parent_session_id }),
             programs: self.programs.clone(),
             exe: self.exe.clone(),
+            carve,
         })
+    }
+
+    /// The child's default carve (D-a): `floor(remaining * share)`, at least 1 micro while
+    /// `remaining > 0`, and `BudgetExhausted` at 0. No ledger or no task cap: no carve, so the
+    /// child is uncapped. The guard's check under its lock admits the sum within the cap; a
+    /// concurrent take can only turn this into `BudgetExhausted`, never past the cap.
+    fn carve_budget(&self) -> Result<Option<Carve>, CeilingViolation> {
+        let Some((guard, share)) = &self.budget else {
+            return Ok(None);
+        };
+        let Some(remaining) = guard.remaining() else {
+            return Ok(None);
+        };
+        if remaining <= 0 {
+            return Err(CeilingViolation::BudgetExhausted);
+        }
+        let share_of = ((remaining as f64) * share).floor() as i64;
+        let amount = share_of.clamp(1, remaining);
+        guard
+            .carve(Some(amount))
+            .map(Some)
+            .map_err(|_| CeilingViolation::BudgetExhausted)
     }
 
     /// Every requested path, canonicalised, must sit under one of the parent's canonical roots
@@ -645,6 +702,9 @@ pub struct Granted {
     mailbox: Option<ParentChannel>,
     programs: Vec<PathBuf>,
     exe: Result<PathBuf, std::io::ErrorKind>,
+    /// The task allowance taken for this child (I2-budget, D-a); charged by `spawn_with` on
+    /// its final `Ok` and refunded by drop on every other exit.
+    carve: Option<Carve>,
 }
 
 impl Granted {
@@ -716,6 +776,12 @@ impl Granted {
             Some(root) => env_set.push((TASK_STATE_ROOT_ENV.to_owned(), root.clone())),
             None => env_remove.push(TASK_STATE_ROOT_ENV.to_owned()),
         }
+        match &self.carve {
+            Some(carve) => {
+                env_set.push((TASK_BUDGET_ENV.to_owned(), micros_to_usd(carve.micros())))
+            }
+            None => env_remove.push(TASK_BUDGET_ENV.to_owned()),
+        }
         env_set.push((SUBAGENT_ENV.to_owned(), "1".to_owned()));
         PreparedSpawn {
             argv,
@@ -726,6 +792,7 @@ impl Granted {
                 .collect(),
             programs: self.programs,
             exe: self.exe,
+            carve: self.carve,
         }
     }
 }
@@ -793,6 +860,9 @@ pub struct PreparedSpawn {
     /// The approved child programs (see [`Ceiling::with_programs`]) and the running binary.
     programs: Vec<PathBuf>,
     exe: Result<PathBuf, std::io::ErrorKind>,
+    /// The admitted task-budget carve (I2-budget): charged on the final `Ok` of
+    /// [`Self::spawn_with`], refunded by drop on any error, drop or panic before it.
+    carve: Option<Carve>,
 }
 
 /// What a caller adds to a launch: plain data, each flag and env key on an allow-list
@@ -997,6 +1067,9 @@ impl PreparedSpawn {
             return Err(SpawnError::ForeignChild(stopped.err()));
         }
         spawner.spawned = None; // handed back: the caller owns it now
+        if let Some(carve) = self.carve {
+            carve.charge();
+        }
         Ok(child)
     }
 
@@ -1751,8 +1824,12 @@ mod tests {
         let none = admit(parent(), &Request::default()).unwrap().render();
         assert!(!none.argv()[1].contains("msg_send"));
         let scrub: Vec<String> = SCRUBBED_ENV.iter().map(|k| (*k).to_owned()).collect();
-        // No task-state root held here: its render-owned key is removed too.
-        let scrub = [scrub, vec![TASK_STATE_ROOT_ENV.to_owned()]].concat();
+        // No task-state root held and no budget carve here: both render-owned keys removed.
+        let scrub = [
+            scrub,
+            vec![TASK_STATE_ROOT_ENV.to_owned(), TASK_BUDGET_ENV.to_owned()],
+        ]
+        .concat();
         let with_parent = [vec![PARENT_SESSION_ENV.to_owned()], scrub.clone()].concat();
         assert_eq!(none.env_remove(), with_parent);
         let marker = (SUBAGENT_ENV.to_owned(), "1".to_owned());
@@ -1929,7 +2006,10 @@ mod tests {
             "--output-format --input-format --include-partial-messages",
             "the parent's protocol",
         ),
-        ("--run-budget", "a budget (P3-a2b carves it)"),
+        (
+            "--run-budget",
+            "a budget (the task cap is render-owned, not a flag)",
+        ),
         ("--mcp --recall", "starts MCP or memory servers"),
         ("--session-dir", "moves the session store"),
         ("--detach", "outlives the parent"),
@@ -2102,6 +2182,7 @@ mod tests {
             "CHELA_INNER_LD_PRELOAD",
             "chela_event_log",
             "PATH",
+            TASK_BUDGET_ENV,
         ];
         for key in keys.into_iter().chain(odd) {
             let mut r = request(&[]);
@@ -2153,8 +2234,10 @@ mod tests {
             want_env.extend(PINNED_CHILD_ENV.map(|k| (k.to_owned(), parent(k))));
             want_env.extend(session.map(|s| (PARENT_SESSION_ENV.into(), Some(s.into()))));
             want_env.extend([(SUBAGENT_ENV.into(), Some("1".into()))]);
-            // No task-state root held: its key removed, and no roots to bind.
+            // No task-state root held: its key removed, and no roots to bind. No budget
+            // carve either: the render-owned budget key is removed.
             want_env.extend([(TASK_STATE_ROOT_ENV.into(), None)]);
+            want_env.extend([(TASK_BUDGET_ENV.into(), None)]);
             want_env.extend([(ROOT_IDS_ENV.into(), Some(String::new()))]);
             let mut r = request(&caller);
             r.env = vec![("CHELA_EVENT_LOG".into(), "1".into())];
@@ -2303,7 +2386,7 @@ mod tests {
         let denied: Vec<&str> = "CHELA_TRUSTED_PATHS CHELA_POLICY_OVERRIDE \
             CHELA_SANDBOX_ALLOWED_MOUNTS CHELA_SANDBOX_FILESYSTEM_MODE CHELA_SANDBOX_INNER_NAMES \
             CHELA_ALLOW_PRIVATE_FETCH CHELA_VERIFY_COMMANDS CHELA_TEST_AFTER_EDIT CHELA_BIN \
-            CHELA_SUBAGENT_PARENT_PID CHELA_INNER_LD_PRELOAD"
+            CHELA_SUBAGENT_PARENT_PID CHELA_INNER_LD_PRELOAD CHELA_TASK_BUDGET_USD"
             .split_whitespace()
             .collect();
         let kept = [
@@ -2970,6 +3053,7 @@ mod tests {
             SUBAGENT_ENV,
             TASK_STATE_ROOT_ENV,
             ROOT_IDS_ENV,
+            TASK_BUDGET_ENV,
         ];
         let rendered = [&SCRUBBED_ENV[..], &render_owned].concat();
         let pinned = PINNED_CHILD_ENV
@@ -3005,5 +3089,520 @@ mod tests {
         assert!(g().narrow_tools(&BTreeSet::new()).tools().is_empty());
         let r = g().narrow_tools(&keep).render();
         assert_eq!(r.argv()[..2], strs(&["--tools", "bash"]));
+    }
+
+    // ---- chela#1388 P3-a2b-1: the task-budget carve (I2-budget, D-a) ----
+
+    use chela_context::paid_budget::{micros_to_usd, BudgetLedger, TaskGuard};
+
+    fn budget_guard(cap: Option<i64>) -> std::sync::Arc<TaskGuard> {
+        let ledger = BudgetLedger::new(
+            PathBuf::from("/nonexistent/chela-kernel-budget.db"),
+            1_000_000,
+        );
+        std::sync::Arc::new(TaskGuard::new(ledger, None, cap))
+    }
+
+    fn budget_ceiling(guard: &std::sync::Arc<TaskGuard>, share: f64) -> Ceiling {
+        Ceiling::new(parent(), norm).with_budget(guard.clone(), share)
+    }
+
+    fn usd_of(p: &PreparedSpawn) -> Option<String> {
+        p.env_set()
+            .iter()
+            .find(|(k, _)| k == TASK_BUDGET_ENV)
+            .map(|(_, v)| v.clone())
+    }
+
+    #[cfg(unix)]
+    fn read_env(out: &Path) -> BTreeMap<String, String> {
+        std::fs::read_to_string(out)
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn default_carve_is_share_of_remaining() {
+        // (cap, share, expected carve): floor(remaining x share), at least 1 micro while
+        // remaining > 0, the share clamped to (0, 1] with 0.25 as the default.
+        let cases = [
+            (100_i64, 0.25_f64, 25_i64),
+            (103, 0.25, 25), // floor(25.75)
+            (2, 0.25, 1),    // floor(0.5) == 0, carve 1 micro (B3)
+            (1, 0.25, 1),
+            (100, 0.5, 50),
+            (100, 1.0, 100),
+            (100, 1.5, 100), // clamped to 1.0
+            (100, 0.0, 25),  // non-positive: default 0.25
+            (100, -1.0, 25),
+            (100, f64::NAN, 25),
+        ];
+        for (cap, share, want) in cases {
+            let guard = budget_guard(Some(cap));
+            let g = budget_ceiling(&guard, share)
+                .admit(&Request::default())
+                .unwrap();
+            let b = guard.balance();
+            assert_eq!(
+                (b.spent, b.carved, b.live),
+                (0, want, 1),
+                "cap={cap} share={share}"
+            );
+            let p = g.render();
+            assert_eq!(
+                usd_of(&p).as_deref(),
+                Some(micros_to_usd(want).as_str()),
+                "cap={cap} share={share}"
+            );
+            drop(p);
+            let b = guard.balance();
+            assert_eq!(
+                (b.spent, b.carved, b.live),
+                (0, 0, 0),
+                "refunded cap={cap} share={share}"
+            );
+        }
+        assert_eq!(DEFAULT_SUBAGENT_BUDGET_SHARE, 0.25);
+    }
+
+    #[test]
+    fn remaining_zero_refuses_budget_exhausted() {
+        // Cap 0: nothing remains.
+        let guard = budget_guard(Some(0));
+        let err = budget_ceiling(&guard, 0.25)
+            .admit(&Request::default())
+            .unwrap_err();
+        assert_eq!(err, CeilingViolation::BudgetExhausted);
+        assert!(!err.to_string().contains('\n'));
+        let b = guard.balance();
+        assert_eq!((b.spent, b.carved, b.live), (0, 0, 0));
+
+        // Spent + carved == cap: admit refuses, and nothing is held or spawned.
+        let guard = budget_guard(Some(10));
+        let all = guard.carve(Some(10)).unwrap();
+        let ceiling = budget_ceiling(&guard, 0.25);
+        assert_eq!(
+            ceiling.admit(&Request::default()).unwrap_err(),
+            CeilingViolation::BudgetExhausted
+        );
+        assert_eq!(guard.balance().carved, 10);
+        drop(all);
+        assert_eq!(guard.balance().carved, 0);
+    }
+
+    #[test]
+    fn carve_admitted_only_within_remaining() {
+        let guard = budget_guard(Some(10));
+        let ceiling = budget_ceiling(&guard, 0.5);
+        let mut held = Vec::new();
+        let mut total = 0;
+        // remaining 10 -> 5; 5 -> 2; 3 -> 1; 2 -> 1; 1 -> 1 (floor(0.5) == 0, at least 1).
+        for want in [5_i64, 2, 1, 1, 1] {
+            let p = ceiling.admit(&Request::default()).unwrap().render();
+            assert_eq!(usd_of(&p).as_deref(), Some(micros_to_usd(want).as_str()));
+            total += want;
+            held.push(p);
+        }
+        assert_eq!(total, 10);
+        let b = guard.balance();
+        assert_eq!((b.spent, b.carved, b.live), (0, 10, 5));
+        assert_eq!(
+            ceiling.admit(&Request::default()).unwrap_err(),
+            CeilingViolation::BudgetExhausted
+        );
+        drop(held);
+        let b = guard.balance();
+        assert_eq!((b.spent, b.carved, b.live), (0, 0, 0));
+    }
+
+    #[test]
+    fn narrow_tools_carries_the_carve() {
+        let guard = budget_guard(Some(10));
+        let g = budget_ceiling(&guard, 0.5)
+            .admit(&Request::default())
+            .unwrap();
+        let r = g.narrow_tools(&set(&["read_file"])).render();
+        assert_eq!(r.argv()[..2], strs(&["--tools", "read_file"]));
+        assert_eq!(usd_of(&r).as_deref(), Some("0.000005"));
+        assert_eq!(guard.balance().carved, 5);
+        drop(r);
+        assert_eq!(guard.balance().carved, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn carve_charged_on_ok_once() {
+        let guard = budget_guard(Some(10));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("ok.sh");
+        drop(script(&path, "exit 0"));
+        let ceiling = budget_ceiling(&guard, 0.5)
+            .with_programs(std::slice::from_ref(&path))
+            .unwrap();
+        let prepared = ceiling.admit(&Request::default()).unwrap().render();
+        assert_eq!(usd_of(&prepared).as_deref(), Some("0.000005"));
+        let b = guard.balance();
+        assert_eq!((b.spent, b.carved, b.live), (0, 5, 1));
+        let mut child = prepared
+            .spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || false, || {}))
+            .unwrap();
+        let b = guard.balance();
+        assert_eq!((b.spent, b.carved, b.live), (5, 0, 0));
+        assert!(child.wait().unwrap().success());
+        let b = guard.balance();
+        assert_eq!((b.spent, b.carved, b.live), (5, 0, 0));
+        assert_eq!(guard.remaining(), Some(5));
+        guard.reset().unwrap();
+    }
+
+    #[test]
+    fn rendered_usd_round_trips_to_micros() {
+        use chela_context::paid_budget::cap_micros;
+        for micros in [
+            1_i64,
+            999_999,
+            1_000_000,
+            2_010_000,
+            25_000_000,
+            123_456_789,
+        ] {
+            let guard = budget_guard(Some(micros));
+            let p = budget_ceiling(&guard, 1.0)
+                .admit(&Request::default())
+                .unwrap()
+                .render();
+            let text = usd_of(&p).unwrap();
+            assert_eq!(text, micros_to_usd(micros));
+            let usd: f64 = text.parse().unwrap();
+            assert_eq!(cap_micros(usd).unwrap(), micros, "{text}");
+            drop(p);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_budget_key_render_owned_not_caller_settable() {
+        let _lock = crate::test_env_lock();
+        let guard = budget_guard(Some(10));
+        // A caller cannot pass it as env.
+        let mut r = request(&[]);
+        r.env = vec![(TASK_BUDGET_ENV.to_owned(), "1000".into())];
+        let p = budget_ceiling(&guard, 0.5)
+            .admit(&Request::default())
+            .unwrap()
+            .render();
+        let err = p
+            .spawn_with(r, |_| Err(std::io::Error::other("spawned")))
+            .unwrap_err();
+        assert!(
+            matches!(&err, SpawnError::UnlistedEnv(k) if k == TASK_BUDGET_ENV),
+            "{err}"
+        );
+        assert_eq!(guard.balance().carved, 0);
+        // The parent's own value is overridden by the rendered carve, never inherited.
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("env.txt");
+        let path = dir.path().canonicalize().unwrap().join("dump.sh");
+        drop(script(&path, &format!("env > '{}'", out.display())));
+        let guard = budget_guard(Some(10));
+        let env_guard = EnvGuard::set(&[(TASK_BUDGET_ENV, "999")]);
+        let ceiling = budget_ceiling(&guard, 0.5)
+            .with_programs(std::slice::from_ref(&path))
+            .unwrap();
+        let prepared = ceiling.admit(&Request::default()).unwrap().render();
+        let spawned =
+            prepared.spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || false, || {}));
+        drop(env_guard);
+        assert!(spawned.unwrap().wait().unwrap().success());
+        let env = read_env(&out);
+        assert_eq!(
+            env.get(TASK_BUDGET_ENV).map(String::as_str),
+            Some("0.000005")
+        );
+        assert_eq!(guard.balance().spent, 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uncapped_parent_child_uncapped_key_removed() {
+        let _lock = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("env.txt");
+        let path = dir.path().canonicalize().unwrap().join("dump.sh");
+        drop(script(&path, &format!("env > '{}'", out.display())));
+        // B1: no ledger; B2: a ledger with no task cap. Both remove the key (never "0").
+        for guard in [None, Some(budget_guard(None))] {
+            let mut ceiling = Ceiling::new(parent(), norm);
+            if let Some(guard) = &guard {
+                ceiling = ceiling.with_budget(guard.clone(), 0.25);
+            }
+            let prepared = ceiling
+                .with_programs(std::slice::from_ref(&path))
+                .unwrap()
+                .admit(&Request::default())
+                .unwrap()
+                .render();
+            assert!(prepared.env_remove().contains(&TASK_BUDGET_ENV.to_owned()));
+            assert_eq!(usd_of(&prepared), None);
+            let _ = std::fs::remove_file(&out);
+            let env_guard = EnvGuard::set(&[(TASK_BUDGET_ENV, "999")]);
+            let spawned =
+                prepared.spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || false, || {}));
+            drop(env_guard);
+            assert!(spawned.unwrap().wait().unwrap().success());
+            let env = read_env(&out);
+            assert!(
+                !env.contains_key(TASK_BUDGET_ENV),
+                "guard={}",
+                guard.is_some()
+            );
+            if let Some(guard) = &guard {
+                let b = guard.balance();
+                assert_eq!((b.spent, b.carved, b.live), (0, 0, 0));
+                assert_eq!(guard.remaining(), None);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn carve_refunded_on_every_err_path() {
+        let _lock = crate::test_env_lock();
+        fn refunded(guard: &std::sync::Arc<TaskGuard>, name: &str, err: &SpawnError) {
+            let b = guard.balance();
+            assert_eq!((b.spent, b.carved, b.live), (0, 0, 0), "{name}: {err}");
+            assert!(guard.reset().is_ok(), "{name}: {err}");
+        }
+        fn prepared(
+            guard: &std::sync::Arc<TaskGuard>,
+            roots: Vec<PathBuf>,
+            program: &Path,
+        ) -> PreparedSpawn {
+            let mut p = parent();
+            p.trusted_paths = roots;
+            Ceiling::new(p, norm)
+                .with_budget(guard.clone(), 0.5)
+                .with_programs(&[program.into()])
+                .unwrap()
+                .admit(&Request::default())
+                .unwrap()
+                .render()
+        }
+        fn deny(_: &mut Spawner) -> std::io::Result<Child> {
+            panic!("the spawn closure ran")
+        }
+
+        // One row per early return of `spawn_with`. `die_with_parent` has no error arm on
+        // Linux or macOS (it is a no-op there); its only refusal is the unsupported-OS arm,
+        // which is added below on the builds where that arm exists.
+        type Case = (&'static str, Box<dyn Fn()>);
+        let mut cases: Vec<Case> = Vec::new();
+        cases.push((
+            "check_program",
+            Box::new(|| {
+                let guard = budget_guard(Some(10));
+                let p = prepared(&guard, vec![], &exe());
+                let err = p
+                    .spawn_with(SpawnRequest::new("/bin/sh"), deny)
+                    .unwrap_err();
+                assert!(matches!(err, SpawnError::Program { .. }), "{err}");
+                refunded(&guard, "check_program", &err);
+            }),
+        ));
+        cases.push((
+            "RootMoved",
+            Box::new(|| {
+                let guard = budget_guard(Some(10));
+                let (_tmp, root, outside) = base_dirs();
+                let p = prepared(&guard, vec![root.clone()], &exe());
+                let moved = root.with_file_name("moved");
+                std::fs::rename(&root, &moved).unwrap();
+                std::os::unix::fs::symlink(&outside, &root).unwrap();
+                let err = p.spawn_with(SpawnRequest::new(exe()), deny).unwrap_err();
+                assert!(matches!(err, SpawnError::RootMoved(_)), "{err}");
+                refunded(&guard, "RootMoved", &err);
+            }),
+        ));
+        cases.push((
+            "check_args",
+            Box::new(|| {
+                let guard = budget_guard(Some(10));
+                let p = prepared(&guard, vec![], &exe());
+                let err = p
+                    .spawn_with(request(&["--policy", "allow-all"]), deny)
+                    .unwrap_err();
+                assert!(matches!(err, SpawnError::UnlistedFlag(_)), "{err}");
+                refunded(&guard, "check_args", &err);
+            }),
+        ));
+        cases.push((
+            "UnlistedEnv",
+            Box::new(|| {
+                let guard = budget_guard(Some(10));
+                let p = prepared(&guard, vec![], &exe());
+                let mut r = request(&[]);
+                r.env = vec![("PATH".to_owned(), "/".into())];
+                let err = p.spawn_with(r, deny).unwrap_err();
+                assert!(matches!(err, SpawnError::UnlistedEnv(_)), "{err}");
+                refunded(&guard, "UnlistedEnv", &err);
+            }),
+        ));
+        cases.push((
+            "check_cwd",
+            Box::new(|| {
+                let guard = budget_guard(Some(10));
+                let (_tmp, root, outside) = base_dirs();
+                let p = prepared(&guard, vec![root.clone()], &exe());
+                let mut r = request(&[]);
+                r.cwd = Some(outside.clone());
+                let err = p.spawn_with(r, deny).unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        SpawnError::Cwd {
+                            why: PathWhy::Outside,
+                            ..
+                        }
+                    ),
+                    "{err}"
+                );
+                refunded(&guard, "check_cwd", &err);
+            }),
+        ));
+        cases.push((
+            "pin_cwd",
+            Box::new(|| {
+                let guard = budget_guard(Some(10));
+                let (_tmp, root, _outside) = base_dirs();
+                let file = root.join("not-a-dir");
+                std::fs::write(&file, b"x").unwrap();
+                let p = prepared(&guard, vec![root.clone()], &exe());
+                let mut r = request(&[]);
+                r.cwd = Some(file);
+                let err = p.spawn_with(r, deny).unwrap_err();
+                assert!(matches!(err, SpawnError::Cwd { .. }), "{err}");
+                refunded(&guard, "pin_cwd", &err);
+            }),
+        ));
+        cases.push((
+            "Io",
+            Box::new(|| {
+                let guard = budget_guard(Some(10));
+                let p = prepared(&guard, vec![], &exe());
+                let err = p
+                    .spawn_with(request(&[]), |_| Err(std::io::Error::other("no exec")))
+                    .unwrap_err();
+                assert!(matches!(err, SpawnError::Io(_)), "{err}");
+                refunded(&guard, "Io", &err);
+            }),
+        ));
+        cases.push((
+            "ForeignChild",
+            Box::new(|| {
+                let guard = budget_guard(Some(10));
+                let p = prepared(&guard, vec![], &exe());
+                let err = p
+                    .spawn_with(request(&[]), |_| {
+                        Command::new("/bin/sh").args(["-c", "sleep 30"]).spawn()
+                    })
+                    .unwrap_err();
+                assert!(matches!(err, SpawnError::ForeignChild(_)), "{err}");
+                refunded(&guard, "ForeignChild", &err);
+            }),
+        ));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        cases.push((
+            "die_with_parent",
+            Box::new(|| {
+                let guard = budget_guard(Some(10));
+                let p = prepared(&guard, vec![], &exe());
+                let mut r = request(&[]);
+                r.die_with_parent = true;
+                let err = p.spawn_with(r, deny).unwrap_err();
+                refunded(&guard, "die_with_parent", &err);
+            }),
+        ));
+        for (name, case) in cases {
+            eprintln!("refund case: {name}");
+            case();
+        }
+    }
+
+    #[test]
+    fn carve_refunded_on_panic_in_closure() {
+        let guard = budget_guard(Some(10));
+        let prepared = budget_ceiling(&guard, 0.5)
+            .admit(&Request::default())
+            .unwrap()
+            .render();
+        assert_eq!(guard.balance().carved, 5);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = prepared.spawn_with(request(&[]), |_| panic!("closure panicked"));
+        }));
+        assert!(result.is_err());
+        let b = guard.balance();
+        assert_eq!((b.spent, b.carved, b.live), (0, 0, 0));
+    }
+
+    #[test]
+    fn concurrent_carves_never_exceed_cap() {
+        let guard = budget_guard(Some(100));
+        let ceiling = budget_ceiling(&guard, 0.25);
+        let threads = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let joins: Vec<_> = (0..threads)
+            .map(|_| {
+                let ceiling = ceiling.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut held = Vec::new();
+                    for _ in 0..4 {
+                        match ceiling.admit(&Request::default()) {
+                            Ok(g) => held.push(g.render()),
+                            Err(CeilingViolation::BudgetExhausted) => {}
+                            Err(other) => panic!("{other}"),
+                        }
+                    }
+                    held
+                })
+            })
+            .collect();
+        let mut held = Vec::new();
+        for join in joins {
+            held.extend(join.join().unwrap());
+        }
+        // Audit every carve admitted so far, then drain to the last micro: the sum must end
+        // exactly at the cap and never pass it.
+        let audit = |held: &[PreparedSpawn]| -> i64 {
+            held.iter()
+                .map(|p| {
+                    let text = usd_of(p).expect("an admitted carve renders its usd");
+                    let micros =
+                        chela_context::paid_budget::cap_micros(text.parse().unwrap()).unwrap();
+                    assert!(micros >= 1, "{text}");
+                    micros
+                })
+                .sum()
+        };
+        let mut total = audit(&held);
+        assert!(total <= 100, "concurrent carves {total} exceed the cap");
+        loop {
+            match ceiling.admit(&Request::default()) {
+                Ok(g) => held.push(g.render()),
+                Err(CeilingViolation::BudgetExhausted) => break,
+                Err(other) => panic!("{other}"),
+            }
+        }
+        total = audit(&held);
+        assert_eq!(total, 100);
+        let b = guard.balance();
+        assert_eq!((b.spent, b.carved, b.live), (0, 100, held.len()));
+        drop(held);
+        let b = guard.balance();
+        assert_eq!((b.spent, b.carved, b.live), (0, 0, 0));
     }
 }

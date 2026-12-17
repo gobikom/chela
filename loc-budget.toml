@@ -422,7 +422,8 @@
 # 15563 -> 15582 (chela#43 P6-b fix round 1 for #119, loc_bump): exact +19, shadow_ledger_digest reports every failure as an error field (cwd, missing database, no store), writeln instead of eprintln, saturating sums, and the empty-value rule in config. Measured 15563 at 53b8c2eb, 15582 at this head via scripts/loc-gate.sh.
 # 15582 -> 15658 (chela#43 P3-b1c, Refs #114, loc_bump): exact +76, capability.rs I2-roots: Capabilities.task_state_root checked at admit and always granted, the render-owned TASK_STATE_ROOT_ENV and ROOT_IDS_ENV (root_ids dev:ino binding set by spawn_with after its root re-check), Ceiling::dropped_tools, SpawnError::RootMoved remedy text, and the threat-model module doc. Measured 15582 at origin/main 2143dad2, 15658 at this head via scripts/loc-gate.sh. No cap lowered.
 # 15658 -> 15676 (chela#43 P3-b1c fix round 1 A1, Refs #114, loc_bump): exact +18, SpawnError::RootUnresolved keeps the re-check's error kind and names the root, root_id per root, precise I2-roots module doc. Measured 15658 at be54f53a, 15676 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 15676
+# 15676 -> 15746 (chela#43 P3-a2b-1, Refs #47, loc_bump): exact +70, capability.rs I2-budget carve: Ceiling::with_budget and CeilingViolation::BudgetExhausted, admit carves the D-a share of the remaining task allowance (at least 1 micro, refused at 0), render-owned CHELA_TASK_BUDGET_USD (moved out of PINNED), PreparedSpawn carries the Carve and spawn_with charges it on the final Ok only (drop refunds every early exit), TaskGuard Debug. Measured 15676 at 44f28387, 15746 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 15746
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1149,7 +1150,8 @@ chela-providers = 12599
 # 10294 -> 10352 (chela#43 P6-b fix round 1 for #119, loc_bump): exact +58, the error kind tokens (LedgerError::kind, StoreError::kind), UnreadableField keeping its cause (text_col) and a read-only no-create ledger_probe. Measured 10294 at 53b8c2eb, 10352 at this head via scripts/loc-gate.sh.
 # 10352 -> 10434 (chela#112 v2, loc_bump): exact +82, typed CwdError, canonical_cwd at intake and readers.
 # 10434 -> 10600 (chela#43 P2-c2b v2 resynced onto main 2143dad2 after #126, loc_bump): +166, the D1 mail fence, skeleton matching, sender hardening and harness-marker neutralisation. Measured on the merged tree via scripts/loc-gate.sh.
-chela-context = 10600
+# 10600 -> 10688 (chela#43 P3-a2b-1, Refs #47, loc_bump): exact +88, paid_budget.rs: checked_add admission for carve (no saturation bypass, item 4), live-carve count for the reset veto, stale-settle warning with estimate, actual, generations and changed (item 3), micros_to_usd exact round-trip helper, TaskGuard::remaining and the test-hooks balance accessor. Measured 10600 at 44f28387, 10688 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-context = 10688
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2353,8 +2355,9 @@ chela = 20318
 # 95171 -> 95199 (B-FX fix round 1, loc_bump): exact +28, all chela. Measured 95171 at 227c25f, 95199 at head, via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
+# 100480 -> 100638 (chela#43 P3-a2b-1, Refs #47, loc_bump): exact +158, the chela-kernel (+70) and chela-context (+88) rows above; no other crate changed. Measured 100480 at 44f28387, 100638 at this head via scripts/loc-gate.sh. No cap lowered.
+max = 100638
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 100480
 # feat/1388-p3b1c-root-trust merged with origin/main ca7fc1d5 (after #128): total 100232 -> 100480, the P3-b1c rows above (+248) on top of the P2-c2b cap. Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p2c2b-child-msg-send-v2 merged with origin/main 2143dad2 (after #126): total 99808 -> 100232, the P2-c2b raises (context +166, tools +196, chela +62). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 100002 -> 100055 (chela#43 P3-b1c fix round 1 A1, Refs #114, loc_bump): exact +53, the chela-kernel (+18), chela-tools (+17) and chela (+18) rows above. Measured 100002 at be54f53a, 100055 at this head via scripts/loc-gate.sh. No cap lowered.
