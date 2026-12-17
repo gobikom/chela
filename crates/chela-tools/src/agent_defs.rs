@@ -365,7 +365,7 @@ fn parse_def(text: &str, path: &Path) -> Result<AgentDef, String> {
 }
 
 /// Claude Code's tool names, so a definition written for it keeps its meaning.
-fn chela_tool_name(name: &str) -> String {
+pub fn chela_tool_name(name: &str) -> String {
     match name {
         "Read" => "read_file",
         "Write" => "write_file",
