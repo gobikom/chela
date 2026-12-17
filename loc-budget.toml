@@ -2190,7 +2190,7 @@ chela = 20318
 # chela (+20) — measured 52069, within the unchanged total. No cap lowered.
 # chela#827 PR-C adds +119 across chela-kernel (+26), chela-tools (+26), chela-transport
 # (+59) and chela (+8) — measured 52837, within the unchanged total. No cap lowered.
-# [budgets]-only: this PR never touches loc-envelope.toml and never raises [total], so it
+# budgets-only: this PR never touches loc-envelope.toml and never raises total, so it
 # is a loc_bump decided by Merger, not an envelope_raise.
 # 55410 -> 55460 (SO#1603, chela#885 + review R1): chela-kernel and chela-tools raises above.
 # Measured 55460 at this head (merged with main 8044f99) via scripts/loc-gate.sh.
