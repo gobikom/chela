@@ -1103,6 +1103,32 @@ impl ConfinementContext {
     }
 }
 
+/// chela#131 A3: the ONE derivation of the default task-state root a session stores at
+/// startup (main.rs) — the chela home's parent (`CHELA_HOME`, else `$HOME/.chela`) plus
+/// `.task-state`, or `<scratch>/task-state` in hermetic mode. When the chela home does not
+/// resolve, the fallback parent (`$HOME`, else `/`) is used and the warning text comes back
+/// for the caller to print. Reply paths never call this: they take the stored root.
+pub fn default_task_state_root(hermetic: Option<&Path>) -> (PathBuf, Option<String>) {
+    let (home, warning) = match chela_kernel::default_home() {
+        Ok(home) => (home, None),
+        Err(error) => {
+            let fallback =
+                std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+            let warning = format!(
+                "[trusted_path] WARNING: cannot resolve the chela home ({error}); \
+                 using {fallback:?} as the parent of the default task-state root"
+            );
+            (fallback, Some(warning))
+        }
+    };
+    let root = home
+        .parent()
+        .map_or_else(|| home.clone(), Path::to_path_buf)
+        .join(".task-state");
+    let root = hermetic.map_or(root, |scratch| scratch.join("task-state"));
+    (root, warning)
+}
+
 /// Resolve `path` and refuse anything that escapes the workspace.
 ///
 /// Upstream only canonicalized, with no confinement, because Claude Code gates file
@@ -1169,10 +1195,7 @@ pub(crate) fn single_root_context(
     if !task_state_root.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "task-state root {} is not absolute",
-                task_state_root.display()
-            ),
+            "the stored task-state root is not absolute",
         ));
     }
     crate::agents::validate_agent_id(agent_id)
@@ -1276,62 +1299,174 @@ pub(crate) fn resolve_in_single_root(given: &str, ctx: &ConfinementContext) -> i
         .map_err(|error| outside_single_root(given, ctx, error))
 }
 
-/// chela#131 fix: open a regular file under the single root without ever blocking. The
-/// resolved path is `lstat`-ed to be a regular file, opened `O_NONBLOCK|O_NOFOLLOW`, then the
-/// open handle's `fstat` must also show a regular file (the TOCTOU backstop) and match the
-/// path. `Ok(None)` is "not there yet"; a non-regular file is an error naming it.
+/// chela#131 A3 (M1): split `path` into its resolved, existing parent dir inside the single
+/// root and its leaf name. Only the PARENT is resolved: the leaf is never followed, it is
+/// looked at through the parent's handle (`fstatat(AT_SYMLINK_NOFOLLOW)` / `openat
+/// O_NOFOLLOW`). Returns `(dir, leaf, leaf relative to the root)`.
+fn split_in_single_root(
+    path: &str,
+    ctx: &ConfinementContext,
+) -> io::Result<(PathBuf, OsString, String)> {
+    let spelled = Path::new(path);
+    let (Some(parent), Some(leaf)) = (spelled.parent(), spelled.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no file name", shown_path(ctx, spelled)),
+        ));
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        ctx.root.as_path()
+    } else {
+        parent
+    };
+    let dir = resolve_confined(parent, &parent.to_string_lossy(), ctx, Tail::MustExist)
+        .map(|(resolved, _)| resolved)
+        .map_err(|error| outside_single_root(path, ctx, error))?;
+    let relative = shown_path(ctx, &dir.join(leaf));
+    Ok((dir, leaf.to_os_string(), relative))
+}
+
+/// chela#131 A3: a leaf that is a symlink is refused, whatever it points at (inside the
+/// root, outside it, or nowhere); reply files are never followed.
+fn symlink_refused(relative: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{relative} is a symlink — refused: reply files are never followed"),
+    )
+}
+
+/// chela#131 A3: open the resolved parent dir `O_DIRECTORY|O_NONBLOCK|O_NOFOLLOW` (a FIFO or
+/// a symlink swapped in fails at once, never blocks) and check the handle is the confined dir.
+#[cfg(unix)]
+fn open_parent_dir(dir: &Path, relative: &str, ctx: &ConfinementContext) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|error| {
+            io::Error::new(error.kind(), format!("open the dir of {relative}: {error}"))
+        })?;
+    // The shared verifier's refusal names the absolute path; the reply tools show only the
+    // relative one (chela#131 A1).
+    verify_handle_matches_path(&parent, dir, ctx).map_err(|error| {
+        let kind = error.kind();
+        let why = if kind == io::ErrorKind::PermissionDenied {
+            "it is no longer the confined dir — refused".to_string()
+        } else {
+            error.to_string()
+        };
+        io::Error::new(kind, format!("open the dir of {relative}: {why}"))
+    })?;
+    Ok(parent)
+}
+
+#[cfg(unix)]
+fn leaf_cstring(leaf: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::ffi::CString::new(leaf.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename contains a NUL byte"))
+}
+
+/// chela#131 A3: `fstatat(parent, leaf, AT_SYMLINK_NOFOLLOW)`. `Ok(false)`: missing;
+/// `Ok(true)`: a regular file; a symlink or any other type is refused, naming it.
+#[cfg(unix)]
+fn leaf_is_regular(parent: &File, leaf: &std::ffi::CStr, relative: &str) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd as _;
+    // SAFETY: an all-zero `stat` is a valid value for fstatat to overwrite.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a live directory fd, a NUL-terminated name and a valid out-pointer.
+    let rc = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            leaf.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(io::Error::new(
+            error.kind(),
+            format!("stat {relative}: {error}"),
+        ));
+    }
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFREG => Ok(true),
+        libc::S_IFLNK => Err(symlink_refused(relative)),
+        _ => Err(not_regular(relative)),
+    }
+}
+
+/// chela#131 fix: open a regular file under the single root without ever blocking.
+/// A3 (M1): the parent dir is resolved and opened (`open_parent_dir`), the leaf is checked
+/// with `fstatat(AT_SYMLINK_NOFOLLOW)` and opened `openat(O_NONBLOCK|O_NOFOLLOW)` through
+/// that handle, and the open handle's `fstat` must show a regular file. `Ok(None)` is "not
+/// there yet"; a symlink or non-regular leaf is an error naming it.
 fn open_file_in_single_root(
     path: &str,
     ctx: &ConfinementContext,
 ) -> io::Result<Option<(File, String)>> {
-    let checked = match normalize_path(path, ctx) {
-        Ok(checked) => checked,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // A dangling symlink resolves to NotFound; name it instead of treating it as
-            // "not there yet" and polling to the timeout (chela#131 A2 review).
-            let spelled = if Path::new(path).is_absolute() {
-                PathBuf::from(path)
-            } else {
-                ctx.root.join(path)
-            };
-            if fs::symlink_metadata(&spelled).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "{} is a dangling symlink — refused",
-                        shown_path(ctx, &spelled)
-                    ),
-                ));
-            }
+    let (dir, leaf, relative) = match split_in_single_root(path, ctx) {
+        Ok(parts) => parts,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+        let parent = match open_parent_dir(&dir, &relative, ctx) {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let c_leaf = leaf_cstring(&leaf)?;
+        if !leaf_is_regular(&parent, &c_leaf, &relative)? {
             return Ok(None);
         }
-        Err(error) => return Err(outside_single_root(path, ctx, error)),
-    };
-    let relative = shown_path(ctx, &checked);
-    match fs::symlink_metadata(&checked) {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Err(not_regular(&relative)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(io::Error::new(
-                error.kind(),
-                format!("stat {relative}: {error}"),
-            ))
-        }
-    }
-    let file = open_nonblocking_nofollow(&checked)
-        .map_err(|error| io::Error::new(error.kind(), format!("open {relative}: {error}")))?;
-    // The shared verifier's refusal names the absolute path; the reply tools show only the
-    // relative one (chela#131 fix, Amendment A1).
-    verify_handle_matches_path(&file, &checked, ctx).map_err(|error| {
-        let kind = error.kind();
-        let why = if kind == io::ErrorKind::PermissionDenied {
-            "it is no longer the confined file — refused".to_string()
-        } else {
-            error.to_string()
+        // SAFETY: a live verified parent fd and a NUL-terminated name.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                c_leaf.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
         };
-        io::Error::new(kind, format!("open {relative}: {why}"))
-    })?;
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(libc::ENOENT) => Ok(None),
+                Some(libc::ELOOP) => Err(symlink_refused(&relative)),
+                _ => Err(io::Error::new(
+                    error.kind(),
+                    format!("open {relative}: {error}"),
+                )),
+            };
+        }
+        // SAFETY: fd is a fresh owned descriptor from a successful openat.
+        unsafe { File::from_raw_fd(fd) }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let target = dir.join(&leaf);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(meta) if meta.file_type().is_symlink() => return Err(symlink_refused(&relative)),
+            Ok(_) => return Err(not_regular(&relative)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("stat {relative}: {error}"),
+                ))
+            }
+        }
+        File::open(&target)
+            .map_err(|error| io::Error::new(error.kind(), format!("open {relative}: {error}")))?
+    };
     let meta = file
         .metadata()
         .map_err(|error| io::Error::new(error.kind(), format!("stat {relative}: {error}")))?;
@@ -1341,30 +1476,14 @@ fn open_file_in_single_root(
     Ok(Some((file, relative)))
 }
 
-/// chela#131 fix: open for reading with `O_NONBLOCK` (a FIFO can never block the open) and
-/// `O_NOFOLLOW` (a leaf swapped for a symlink after the resolve fails with ELOOP).
-#[cfg(unix)]
-fn open_nonblocking_nofollow(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_nonblocking_nofollow(path: &Path) -> io::Result<File> {
-    File::open(path)
-}
-
 /// chela#131 fix: is `path` a regular file under the single root? No read; `false` when
-/// missing, an error naming it when it exists and is not a regular file.
+/// missing, an error naming it when it exists and is a symlink or not a regular file.
 pub(crate) fn is_file_in_single_root(path: &str, ctx: &ConfinementContext) -> io::Result<bool> {
     Ok(open_file_in_single_root(path, ctx)?.is_some())
 }
 
 /// chela#131 fix: read a regular file under the single root through one verified handle.
-/// `None` when it is not there yet; a non-regular file is an error naming it.
+/// `None` when it is not there yet; a symlink or non-regular leaf is an error naming it.
 pub(crate) fn read_file_in_single_root(
     path: &str,
     ctx: &ConfinementContext,
@@ -1378,82 +1497,71 @@ pub(crate) fn read_file_in_single_root(
     Ok(Some(text))
 }
 
-/// chela#131 fix (Amendment A2): write a regular file under a single root with no
-/// truncate window. The bytes go to a fresh unique temp file beside the leaf (openat
-/// O_CREAT|O_EXCL|O_NOFOLLOW in the verified parent), then `renameat` puts it in place, so
-/// a failure never leaves a zero-byte or half-written file. A non-regular existing leaf
-/// (a FIFO, a directory, a symlink) is refused, naming it; an outside symlink is the
-/// usual escape refusal.
+/// chela#131 A3 (M4): one `[await_reply] warning` line, once per process, when a temp file
+/// could not be removed after a failed marker write (the error kind only, never a path).
+#[cfg(unix)]
+fn warn_temp_left(error: &io::Error) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[await_reply] warning: could not remove a temp marker file ({:?})",
+            error.kind()
+        );
+    }
+}
+
+/// chela#131 (A2, A3): write a regular file under a single root with no truncate window and
+/// without following the leaf. Only the PARENT is resolved; it is opened
+/// `O_DIRECTORY|O_NONBLOCK|O_NOFOLLOW` and verified, and the existing leaf is checked with
+/// `fstatat(AT_SYMLINK_NOFOLLOW)` through that handle: a symlink (wherever it points,
+/// inside the root included), a directory, a FIFO or any other non-regular leaf is refused,
+/// naming it, and never followed. The bytes go to a fresh unique temp file in the parent
+/// (`openat O_CREAT|O_EXCL|O_NOFOLLOW`), which is closed (a failed close is a failed write)
+/// and then `renameat` into place, so a failure never leaves a zero-byte or half-written
+/// file. A failed cleanup `unlinkat` is one warning per process. No fsync: the marker only
+/// makes re-calls idempotent, it is not durable state.
 pub(crate) fn write_in_single_root(
     path: &str,
     bytes: &[u8],
     ctx: &ConfinementContext,
 ) -> io::Result<()> {
-    let (existing, mut missing) = resolve_confined(Path::new(path), path, ctx, Tail::MayBeMissing)
-        .map_err(|error| outside_single_root(path, ctx, error))?;
-    if missing.len() > 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "{}: directory does not exist",
-                shown_path(ctx, Path::new(path))
-            ),
-        ));
-    }
-    let target = match missing.pop() {
-        Some(leaf) => existing.join(leaf),
-        None => existing,
-    };
-    let relative = shown_path(ctx, &target);
-    let (dir, leaf) = match (target.parent(), target.file_name()) {
-        (Some(dir), Some(leaf)) => (dir.to_path_buf(), leaf.to_os_string()),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path has no filename",
-            ))
+    let (dir, leaf, relative) = split_in_single_root(path, ctx).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "{}: directory does not exist",
+                    shown_path(ctx, Path::new(path))
+                ),
+            )
+        } else {
+            error
         }
-    };
-    match fs::symlink_metadata(&target) {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Err(not_regular(&relative)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(io::Error::new(
-                error.kind(),
-                format!("stat {relative}: {error}"),
-            ))
-        }
-    }
-    let parent = File::open(&dir)
-        .map_err(|error| io::Error::new(error.kind(), format!("write {relative}: {error}")))?;
-    verify_handle_matches_path(&parent, &dir, ctx)
-        .map_err(|error| io::Error::new(error.kind(), format!("write {relative}: {error}")))?;
+    })?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let mut temp = leaf.clone();
-    temp.push(format!(".tmp-{}-{nanos}", std::process::id()));
+    temp.push(format!(".tmp-{}-{nanos}-{seq}", std::process::id()));
 
     #[cfg(unix)]
     {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt as _;
-        use std::os::unix::io::{AsRawFd, FromRawFd};
+        use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
         let fail =
             |error: io::Error| io::Error::new(error.kind(), format!("write {relative}: {error}"));
-        let c_temp = CString::new(temp.as_bytes()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "filename contains a NUL byte")
-        })?;
-        let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "filename contains a NUL byte")
-        })?;
+        let parent = open_parent_dir(&dir, &relative, ctx)?;
+        let c_leaf = leaf_cstring(&leaf)?;
+        let c_temp = leaf_cstring(&temp)?;
+        leaf_is_regular(&parent, &c_leaf, &relative)?;
         // SAFETY: a live verified parent fd, a fresh unique name, O_CREAT|O_EXCL|O_NOFOLLOW.
         let fd = unsafe {
             libc::openat(
                 parent.as_raw_fd(),
                 c_temp.as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW,
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 0o600,
             )
         };
@@ -1462,9 +1570,15 @@ pub(crate) fn write_in_single_root(
         }
         // SAFETY: fd is a fresh owned descriptor from a successful openat.
         let mut file = unsafe { File::from_raw_fd(fd) };
-        let written = file.write_all(bytes).and_then(|()| file.flush());
-        drop(file);
-        let renamed = written.and_then(|()| {
+        let written = file.write_all(bytes);
+        let raw = file.into_raw_fd();
+        // SAFETY: `raw` is the descriptor just released from `file`; closed exactly once.
+        let closed = if unsafe { libc::close(raw) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        };
+        let renamed = written.and(closed).and_then(|()| {
             // SAFETY: both names are NUL-terminated and both are in the one verified parent fd.
             let rc = unsafe {
                 libc::renameat(
@@ -1482,12 +1596,27 @@ pub(crate) fn write_in_single_root(
         });
         if renamed.is_err() {
             // SAFETY: unlink the temp file we just made in the verified parent.
-            unsafe { libc::unlinkat(parent.as_raw_fd(), c_temp.as_ptr(), 0) };
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), c_temp.as_ptr(), 0) } != 0 {
+                warn_temp_left(&io::Error::last_os_error());
+            }
         }
         renamed.map_err(fail)
     }
     #[cfg(not(unix))]
     {
+        let target = dir.join(&leaf);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(meta) if meta.file_type().is_symlink() => return Err(symlink_refused(&relative)),
+            Ok(_) => return Err(not_regular(&relative)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("stat {relative}: {error}"),
+                ))
+            }
+        }
         let temp_path = dir.join(&temp);
         fs::write(&temp_path, bytes)
             .map_err(|error| io::Error::new(error.kind(), format!("write {relative}: {error}")))?;

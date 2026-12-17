@@ -423,7 +423,8 @@
 # 15582 -> 15588 (chela#43 P6-c0, loc_bump): exact +6 over 15582, shadow digest takes the canonical cwd.
 # 15588 -> 15682 (chela#43 P3-b1c incl. fix round 1, after #133, loc_bump): +94, capability.rs I2-roots.
 # 15682 -> 15685 (chela#132, loc_bump): +3, capability.rs module doc takes glob_search off the swap-safe list. Measured on the merged tree via scripts/loc-gate.sh.
-chela-kernel = 15685
+# 15685 -> 15719 (chela#43 chela#131 R1 fix, Amendment A3, loc_bump): exact +34, the delegation callback takes the stored task-state root as a parameter (no HOME, no tilde expansion, no-root note and refusal). Measured 15685 at origin/main dd7288c, 15719 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 15719
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -826,7 +827,8 @@ chela-kernel = 15685
 # 20903 -> 21058 (chela#43 chela#131, loc_bump): exact +155, await_reply confined to the agent's own ping-reply root (file_ops single-root resolve/open/read/write helpers, agents::reply_scope, and the await_reply confinement). Measured 20903 at origin/main dd7288c, 21058 at this head via scripts/loc-gate.sh. No cap lowered.
 # 21058 -> 21239 (chela#43 chela#131 fix round 1, Amendment A1, loc_bump): exact +181, the reply root from the stored task-state root (lstat no-follow checks, non-blocking non-regular refusal, relative error paths, marker-failure warning, agent id validation). Measured 21058 at origin/main dd7288c, 21239 at this head via scripts/loc-gate.sh. No cap lowered.
 # 21239 -> 21415 (chela#43 chela#131 fix round 2, Amendment A2, loc_bump): exact +176, one reply root for agent_send and await_reply (stored task-state root), atomic .consumed write via temp file and rename, typed outside-root error, dangling-symlink refusal, warning envelope. Measured 21239 at origin/main dd7288c, 21415 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 21415
+# 21415 -> 21799 (chela#43 chela#131 R1 fix, Amendment A3, loc_bump): exact +384, the reply scope held by a verified dir handle (ReplyScopeDir: openat O_NOFOLLOW, mkdirat, fd listing and unlinkat sweep), leaves read and written through the parent fd with fstatat no-follow, checked close and unlinkat, and the shared default_task_state_root derivation. Measured 21415 at the PR base head 592211c, 21799 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 21799
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1986,7 +1988,8 @@ chela-tui = 4500
 # 20211 -> 20224 (chela#43 P6-c0, loc_bump): exact +14 over the measured 20210, effective_ledger_digest.
 # 20224 -> 20332 (chela#43 P3-b1c incl. fix round 1, after #133, loc_bump): +108, main.rs startup_confinement and subagent_confinement.
 # 20332 -> 20355 (chela#132, loc_bump): +23, children's root_ids count and non-UTF-8 diagnosis, the default_home fallback warning, the ceiling shape-error probe hint. Measured on the merged tree via scripts/loc-gate.sh.
-chela = 20355
+# 20355 -> 20359 (chela#43 chela#131 R1 fix, Amendment A3, loc_bump): exact +4, the stored task-state root recorded once for the delegation callback. Measured 20355 at origin/main dd7288c, 20359 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 20359
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2364,7 +2367,8 @@ chela = 20355
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 101452
+max = 101874
+# 101452 -> 101874 (chela#43 chela#131 R1 fix, Amendment A3, loc_bump): exact +422, the kernel +34, tools +384 and chela +4 raises above. Measured 101452 at the PR base head 592211c, 101874 at this head via scripts/loc-gate.sh. No cap lowered.
 # 101276 -> 101452 (chela#43 chela#131 fix round 2, Amendment A2, loc_bump): exact +176, the chela-tools raise above. Measured 101276 at origin/main dd7288c, 101452 at this head via scripts/loc-gate.sh. No cap lowered.
 # 100940 -> 101276 (chela#43 chela#131 and fix round 1 Amendment A1, loc_bump): exact +336, the chela-tools raises above (+155 and +181). Measured 100940 at origin/main dd7288c, 101276 at this head via scripts/loc-gate.sh. No cap lowered.
 # fix/132-content-store-utf8 merged with the #135 head 749a1352: total 100878 -> 100940, the chela#132 rows (kernel +3, tools +36, chela +23). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.

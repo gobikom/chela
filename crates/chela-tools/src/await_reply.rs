@@ -29,12 +29,15 @@
 //! `agent_send` uses, `crate::agents::reply_scope`); it is never resolved again and HOME is
 //! never read. `ping-reply` and `<agent id>` must be real directories (a symlinked one is
 //! refused). A path outside the root (absolute, `..`, or a symlink that points outside it)
-//! is refused before any read or write — only such a link is refused; one that resolves
-//! inside the root follows the usual per-access rule. `reply.md` and `.consumed` are
-//! opened without blocking, and a non-regular file (a FIFO, a directory) is refused at
-//! once. A relative `reply_dir` (a bare uuid) resolves under the root. The `.consumed`
-//! marker is written to a fresh temp file beside it and renamed into place, so a failed
-//! write never leaves a truncated marker.
+//! is refused before any read or write; a directory link that resolves inside the root
+//! follows the usual per-access rule. `reply.md` and `.consumed` themselves are never
+//! followed (chela#131 A3): only their dir is resolved, opened `O_DIRECTORY|O_NONBLOCK|
+//! O_NOFOLLOW`, and the leaf is looked at through that handle, so a symlinked leaf (even
+//! one pointing inside the root) is refused, and a non-regular one (a FIFO, a directory)
+//! is refused at once without blocking. A relative `reply_dir` (a bare uuid) resolves
+//! under the root. The `.consumed` marker is written to a fresh temp file beside it and
+//! renamed into place, so a failed write never leaves a truncated marker; a `.consumed`
+//! that is not a regular file is refused with the recovery step (remove it).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -106,10 +109,17 @@ fn run_await_reply_in(
 
     // Already-consumed: return the same content immediately — the model
     // re-calling await_reply must not re-poll or error.
+    // chela#131 A3 (M3): a `.consumed` that is not a regular file (a symlink, a dir, a FIFO)
+    // stays a refusal — fail-closed — but says how to recover.
     let marker = dir_path.join(".consumed");
-    if crate::file_ops::is_file_in_single_root(&marker.to_string_lossy(), &ctx)
-        .map_err(|error| error.to_string())?
-    {
+    let consumed = crate::file_ops::is_file_in_single_root(&marker.to_string_lossy(), &ctx)
+        .map_err(|error| {
+            format!(
+                "{error} — remove `{}/.consumed` to receive the reply",
+                shown(&ctx, &dir_path)
+            )
+        })?;
+    if consumed {
         return match read_in_reply_dir(&dir_path, "reply.md", &ctx)? {
             Some(content) => render_envelope("consumed", &content, max_chars, None),
             None => Err(format!(
@@ -547,7 +557,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("reply.md")).unwrap();
         let err = run(&input(&dir, Some(0)), &ts).expect_err("symlinked reply.md");
-        assert!(err.contains("outside the allowed reply root"), "{err}");
+        // chela#131 A3: the leaf is never followed, so it is refused as a symlink.
+        assert!(err.contains("is a symlink — refused"), "{err}");
         assert!(err.contains("u1/reply.md"), "relative path: {err}");
         assert!(!dir.join(".consumed").exists());
         assert_eq!(fs::read_to_string(&outside).unwrap(), "SECRET");
@@ -722,8 +733,8 @@ mod tests {
         let _ = fs::remove_dir_all(&scratch);
     }
 
-    /// chela#131 A2: a dangling `reply.md` symlink is named as an error, not polled to the
-    /// timeout as "not yet".
+    /// chela#131 A2/A3: a dangling `reply.md` symlink is named as an error (a symlink leaf,
+    /// never followed), not polled to the timeout as "not yet".
     #[cfg(unix)]
     #[test]
     fn await_reply_dangling_reply_md_symlink_named() {
@@ -734,7 +745,7 @@ mod tests {
         // The target is inside the reply root (an outside target is the escape refusal).
         std::os::unix::fs::symlink(dir.join("missing-target"), dir.join("reply.md")).unwrap();
         let err = run(&input(&dir, Some(30)), &ts).expect_err("a dangling symlink");
-        assert!(err.contains("dangling symlink"), "{err}");
+        assert!(err.contains("is a symlink — refused"), "{err}");
         assert!(err.contains("u1/reply.md"), "{err}");
         assert!(!dir.join(".consumed").exists());
         let _ = fs::remove_dir_all(&scratch);
@@ -778,10 +789,7 @@ mod tests {
             std::os::unix::fs::symlink(&outside, &leaf).unwrap();
             let err = crate::file_ops::write_in_single_root(&leaf.to_string_lossy(), b"x", &ctx)
                 .expect_err("a symlinked .consumed must not be written through");
-            assert!(
-                err.to_string().contains("outside the allowed reply root"),
-                "{err}"
-            );
+            assert!(err.to_string().contains("is a symlink — refused"), "{err}");
             assert!(err.to_string().contains("m2/.consumed"), "{err}");
             assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
             // And the tool's own pre-check refuses the planted marker, naming it.
@@ -790,10 +798,110 @@ mod tests {
             fs::write(dir3.join("reply.md"), "BODY3").unwrap();
             std::os::unix::fs::symlink(&outside, dir3.join(".consumed")).unwrap();
             let err = run(&input(&dir3, Some(0)), &ts).expect_err("symlinked .consumed");
-            assert!(err.contains("outside the allowed reply root"), "{err}");
+            assert!(err.contains("is a symlink — refused"), "{err}");
             assert!(err.contains("m3/.consumed"), "{err}");
             assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
         }
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    fn mkfifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
+    }
+
+    /// Runs `f` on a thread and fails if it takes longer than 5 s (a blocked open).
+    fn fast<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("returned at once, never blocked")
+    }
+
+    /// chela#131 A3-B4 (M1): `.consumed` symlinked to a sibling `reply.md` INSIDE the root.
+    /// The pre-check refuses it with the recovery step, and the marker write itself (the
+    /// path a plant after the pre-check reaches) refuses it too; the sibling is unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn a3_b4_consumed_symlink_to_a_sibling_reply_is_refused() {
+        let scratch = scratch("a3b4");
+        let (ts, root) = task_state(&scratch);
+        let sibling = root.join("other");
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(sibling.join("reply.md"), "SIBLING").unwrap();
+        let dir = root.join("u1");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("reply.md"), "MINE").unwrap();
+        std::os::unix::fs::symlink(sibling.join("reply.md"), dir.join(".consumed")).unwrap();
+        let err = run(&input(&dir, Some(0)), &ts).expect_err("a symlinked .consumed");
+        assert!(err.contains("u1/.consumed is a symlink"), "{err}");
+        assert!(err.contains("remove `u1/.consumed`"), "{err}");
+        let ctx = crate::file_ops::single_root_context(&ts, AGENT).unwrap();
+        let write = write_consumed_marker(&dir, &ctx).expect_err("the write never follows it");
+        assert!(write.to_string().contains("is a symlink"), "{write}");
+        assert_eq!(
+            fs::read_to_string(sibling.join("reply.md")).unwrap(),
+            "SIBLING"
+        );
+        assert!(fs::symlink_metadata(dir.join(".consumed"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    /// chela#131 A3-B5 (M3): `.consumed` is a directory or a FIFO while `reply.md` is
+    /// present: a clear refusal with the recovery step, at once (no hang).
+    #[cfg(unix)]
+    #[test]
+    fn a3_b5_broken_consumed_with_a_reply_is_a_clear_refusal() {
+        let scratch = scratch("a3b5");
+        let (ts, root) = task_state(&scratch);
+        for (name, make) in [
+            (
+                "as-dir",
+                (|p: &Path| fs::create_dir(p).unwrap()) as fn(&Path),
+            ),
+            ("as-fifo", mkfifo as fn(&Path)),
+        ] {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("reply.md"), "BODY").unwrap();
+            make(&dir.join(".consumed"));
+            let (ts2, dir2) = (ts.clone(), dir.clone());
+            let err = fast(move || run(&input(&dir2, Some(30)), &ts2)).expect_err("refused");
+            assert!(err.contains("not a regular file"), "{name}: {err}");
+            assert!(err.contains(&format!("remove `{name}/.consumed`")), "{err}");
+            assert_eq!(fs::read_to_string(dir.join("reply.md")).unwrap(), "BODY");
+        }
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    /// chela#131 A3-B6: the reply dir swapped for a FIFO after the check — the read and
+    /// the marker write open the dir `O_DIRECTORY|O_NONBLOCK` and fail fast.
+    #[cfg(unix)]
+    #[test]
+    fn a3_b6_reply_dir_swapped_for_a_fifo_fails_fast() {
+        let scratch = scratch("a3b6");
+        let (ts, root) = task_state(&scratch);
+        let dir = root.join("u1");
+        mkfifo(&dir);
+        let (ts2, dir2) = (ts.clone(), dir.clone());
+        let read = fast(move || {
+            let ctx = crate::file_ops::single_root_context(&ts2, AGENT).unwrap();
+            read_in_reply_dir(&dir2, "reply.md", &ctx)
+        });
+        assert!(read.is_err(), "{read:?}");
+        let (ts3, dir3) = (ts.clone(), dir.clone());
+        let write = fast(move || {
+            let ctx = crate::file_ops::single_root_context(&ts3, AGENT).unwrap();
+            write_consumed_marker(&dir3, &ctx)
+        });
+        assert!(write.is_err(), "{write:?}");
         let _ = fs::remove_dir_all(&scratch);
     }
 }

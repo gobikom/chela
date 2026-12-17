@@ -5531,26 +5531,13 @@ fn build_runtime_with_emitter(
     // missing so the ping-reply path works on a fresh box; operator-supplied
     // roots must already exist — a typo'd path fails loudly at startup, not
     // silently at first write.
-    let home = chela_kernel::default_home().unwrap_or_else(|error| {
-        let fallback = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("/"));
+    // chela#131 A3: one derivation (`default_task_state_root`), shared with the tests.
+    let (task_state_root, warning) =
+        chela_tools::file_ops::default_task_state_root(options.hermetic.as_deref());
+    if let Some(warning) = warning {
         // chela#132: name the fallback rather than granting a silent $HOME or `/` root.
-        eprintln!(
-            "[trusted_path] WARNING: cannot resolve the chela home ({error}); \
-             using {fallback:?} as the parent of the default task-state root"
-        );
-        fallback
-    });
-    let task_state_root = home
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or(home)
-        .join(".task-state");
-    let task_state_root = options
-        .hermetic
-        .as_ref()
-        .map_or(task_state_root, |scratch| scratch.join("task-state"));
+        eprintln!("{warning}");
+    }
     use chela_kernel::capability as cap;
     let rendered = std::env::var_os(cap::SUBAGENT_ENV).map(|_| {
         let var = std::env::var_os;
@@ -5586,6 +5573,11 @@ fn build_runtime_with_emitter(
             .map(|home| home.join(".chela")),
         ..confinement
     };
+    // chela#131 A3 (C3): the delegation callback writes its reply file under this stored
+    // root, never under `$HOME`. Set once per process, here, from the confinement.
+    if let Some(root) = confinement.task_state_root() {
+        let _ = STORED_TASK_STATE_ROOT.set(root.to_path_buf());
+    }
     let hermetic = options.hermetic.is_some(); // chela#629: --self-test never looks above its scratch dir
     let scope = instruction_scope(hermetic, options.no_user_instructions);
     let (mut system_prompt, layers) = match chela_kernel::prompt::load_system_prompt_with_layers(
@@ -10200,6 +10192,18 @@ fn switch_model_with_guidance(
     }
 }
 
+/// chela#131 A3 (C3): the stored task-state root (`ConfinementContext::task_state_root`),
+/// recorded once at startup; the delegation callback's only reply root. Unset (a session
+/// built without confinement): the callback writes no reply file and logs why.
+static STORED_TASK_STATE_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The stored task-state root for the callback, if this process recorded one.
+fn stored_task_state_root() -> Option<&'static std::path::Path> {
+    STORED_TASK_STATE_ROOT
+        .get()
+        .map(std::path::PathBuf::as_path)
+}
+
 /// chela#347 (AC3): the delegation callback safety net, shared by BOTH CLI
 /// entry points. If a delegation was detected and the callback AC was never
 /// passed, the caller still learns the terminal state: the durable reply file
@@ -10230,7 +10234,8 @@ fn send_pending_delegation_callback(
         return;
     }
     let (outcome_word, detail) = delegation_callback_outcome(outcome, state.phase.as_str());
-    match chela_kernel::send_delegation_callback(delegation, outcome_word, &detail) {
+    let root = stored_task_state_root();
+    match chela_kernel::send_delegation_callback(delegation, root, outcome_word, &detail) {
         Ok(
             chela_kernel::CallbackWriteOutcome::Wrote
             | chela_kernel::CallbackWriteOutcome::TmuxOnly,
@@ -10266,7 +10271,8 @@ fn make_panic_delegation_callback(
     let caller = delegation.caller.clone();
     Some(Box::new(move || {
         let detail = "PANIC — turn panicked before completion";
-        match chela_kernel::send_delegation_callback(&delegation, "BLOCKED", detail) {
+        let root = stored_task_state_root();
+        match chela_kernel::send_delegation_callback(&delegation, root, "BLOCKED", detail) {
             Ok(_) => eprintln!("[chela] panic-path auto-callback sent to {caller} [BLOCKED]"),
             Err(e) => eprintln!("[chela] panic-path auto-callback failed: {e}"),
         }
@@ -20392,28 +20398,52 @@ truncated-stream gap"
     fn auto_callback_writes_file_end_to_end() {
         // The full AC3 data path: delegation info + unpassed callback AC →
         // send_delegation_callback writes the durable reply file.
-        // test_env_lock: this test swaps HOME; without the lock a sibling
-        // test's HOME mutation (EnvVarGuard in the policy-autodetect suite)
-        // can land between callback.rs's two HOME reads → "prefix not found"
-        // flakes under load (observed 1-in-60 on clean main, chela#346 R2).
+        // test_env_lock: this test swaps HOME and CHELA_HOME (env mutation).
         let _lock = test_env_lock();
         let _guard = HomeGuard;
         let home = tempfile_home();
-        let delegation = chela_context::DelegationInfo {
+        let delegation = |reply: &std::path::Path| chela_context::DelegationInfo {
             caller: "psak".to_string(),
             caller_tmux: None,
-            reply_path: Some("~/.task-state/ping-reply/psak/e2e".to_string()),
+            reply_path: Some(reply.display().to_string()),
             task_id: Some("tmux-347".to_string()),
             issue: None,
             repo: None,
             ping_form: false,
         };
-        chela_kernel::send_delegation_callback(&delegation, "DONE", "phase=done")
-            .expect("callback sends");
-        let written =
-            std::fs::read_to_string(home.join(".task-state/ping-reply/psak/e2e/reply.md"))
-                .expect("reply file");
+        // chela#131 A3-B1: CHELA_HOME apart from HOME. The stored root is the one startup
+        // derives (`default_task_state_root`), and the reply lands under it, never under
+        // `$HOME/.task-state`.
+        let chela_home = home.join("apart/x/.chela");
+        let _ch = EnvVarGuard::set("CHELA_HOME", &chela_home);
+        let (root, _) = chela_tools::file_ops::default_task_state_root(None);
+        assert_eq!(root, home.join("apart/x/.task-state"));
+        std::fs::create_dir_all(&root).expect("stored root");
+        let reply = root.join("ping-reply/psak/e2e");
+        chela_kernel::send_delegation_callback(
+            &delegation(&reply),
+            Some(&root),
+            "DONE",
+            "phase=done",
+        )
+        .expect("callback sends");
+        let written = std::fs::read_to_string(reply.join("reply.md")).expect("reply file");
         assert!(written.contains("[DELEGATE-DONE] task=tmux-347"));
+        assert!(
+            !home.join(".task-state").exists(),
+            "HOME/.task-state must not be used"
+        );
+        // A3-B3: a reply path under HOME/.task-state while the stored root is elsewhere.
+        let under_home = home.join(".task-state/ping-reply/psak/e2e");
+        let refused = chela_kernel::send_delegation_callback(
+            &delegation(&under_home),
+            Some(&root),
+            "DONE",
+            "x",
+        )
+        .expect_err("outside the stored root");
+        assert!(refused.contains("outside the task-state root"), "{refused}");
+        assert!(!home.join(".task-state").exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 

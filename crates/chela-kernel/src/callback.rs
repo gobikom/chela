@@ -10,46 +10,48 @@
 //! against a strict contract before any filesystem write (see
 //! [`validate_reply_path`]): the R3 review's traversal fixes plus the R4
 //! symlink-escape rejection.
+//!
+//! chela#131 A3 (reply-root-single-source): the root is the stored task-state root the
+//! binary records once at startup (`ConfinementContext::task_state_root`), passed in as a
+//! parameter — the same root `agent_send` builds reply dirs under and `await_reply` reads
+//! from. `$HOME` and `~` are never read for a reply path.
 
 use std::path::{Component, Path, PathBuf};
 
 use chela_context::DelegationInfo;
 
-/// Validate `reply_path` before any write. Contract (R3 + R4):
+/// Validate `reply_path` against the stored `task_state_root` before any write. Contract
+/// (R3 + R4, chela#131 A3):
 ///
-/// 1. Expand a leading `~` to `$HOME`.
-/// 2. Require an absolute path after expansion.
-/// 3. Reject any `Component::ParentDir` (`..`) — component-level, so
+/// 1. Require an absolute path. A `~` path is NOT expanded (senders send absolute
+///    paths; `~` would mean reading `$HOME`), so it is refused as not absolute.
+/// 2. Reject any `Component::ParentDir` (`..`) — component-level, so
 ///    mid-path tricks like `a/../b` fail even though the resolved path would
 ///    stay inside the root.
-/// 4. Reject every other non-Normal component except `RootDir` (no prefix,
+/// 3. Reject every other non-Normal component except `RootDir` (no prefix,
 ///    no cur-dir).
-/// 5. Require the path to sit under `$HOME/.task-state/`.
-/// 6. R4: walk each EXISTING component below `$HOME/.task-state/` and reject
-///    any that is a symlink — a symlink planted under `.task-state/` pointing
-///    outside the tree would otherwise be followed by `create_dir_all`/`write`
-///    and the "must be under .task-state" check above would be moot.
-///    Non-existing leaf dirs are allowed: `create_dir_all` makes them as
-///    normal directories.
+/// 4. Require the path to sit under the stored task-state root.
+/// 5. R4: walk each EXISTING component below the root and reject any that is a
+///    symlink — a symlink planted there pointing outside the tree would
+///    otherwise be followed by the directory creation and the write.
+///    Non-existing leaf dirs are allowed: [`write_reply_file`] makes them as
+///    normal directories, re-checking each component.
 ///
 /// Returns the validated absolute path on success.
-pub fn validate_reply_path(reply_path: &str) -> Result<PathBuf, String> {
-    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-    let task_state_root = Path::new(&home).join(".task-state");
+pub fn validate_reply_path(reply_path: &str, task_state_root: &Path) -> Result<PathBuf, String> {
+    let path = Path::new(reply_path);
 
-    // 1. Expand ~ prefix.
-    let expanded = match reply_path.strip_prefix("~/") {
-        Some(rest) => format!("{home}/{rest}"),
-        None => reply_path.to_string(),
-    };
-    let path = Path::new(&expanded);
-
-    // 2. Must be absolute after expansion.
+    // 1. Must be absolute; `~` is not expanded.
     if !path.is_absolute() {
-        return Err(format!("reply_path must be absolute: {reply_path}"));
+        let why = if reply_path.starts_with('~') {
+            " (a `~` path is not expanded; send the absolute reply path)"
+        } else {
+            ""
+        };
+        return Err(format!("reply_path must be absolute{why}: {reply_path}"));
     }
 
-    // 3 + 4. Allow RootDir + Normal only; reject ParentDir/CurDir/Prefix.
+    // 2 + 3. Allow RootDir + Normal only; reject ParentDir/CurDir/Prefix.
     for component in path.components() {
         match component {
             Component::RootDir | Component::Normal(_) => {}
@@ -65,32 +67,30 @@ pub fn validate_reply_path(reply_path: &str) -> Result<PathBuf, String> {
         }
     }
 
-    // 5. Must be under $HOME/.task-state/.
-    if !path.starts_with(&task_state_root) {
-        return Err(format!("reply_path outside ~/.task-state/: {reply_path}"));
-    }
+    // 4. Must be under the stored task-state root.
+    let Ok(relative) = path.strip_prefix(task_state_root) else {
+        return Err(format!(
+            "reply_path outside the task-state root: {reply_path}"
+        ));
+    };
 
-    // 6. R4: reject symlink components under .task-state/.
-    let relative = path
-        .strip_prefix(&task_state_root)
-        .map_err(|_| format!("path prefix strip failed: {reply_path}"))?;
-    let mut check_path = task_state_root.clone();
+    // 5. R4: reject symlink components under the root.
+    let mut check_path = task_state_root.to_path_buf();
     for component in relative.components() {
         if let Component::Normal(name) = component {
             check_path = check_path.join(name);
-            if check_path.exists() {
-                let meta = std::fs::symlink_metadata(&check_path)
-                    .map_err(|e| format!("stat {}: {e}", check_path.display()))?;
-                if meta.file_type().is_symlink() {
+            match std::fs::symlink_metadata(&check_path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
                     return Err(format!(
                         "reply_path contains symlink component: {}",
                         check_path.display()
                     ));
                 }
-            } else {
+                Ok(_) => {}
                 // Remaining components don't exist yet — created as normal
-                // directories by create_dir_all. Safe to stop here.
-                break;
+                // directories by write_reply_file. Safe to stop here.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(format!("stat {}: {e}", check_path.display())),
             }
         }
     }
@@ -116,14 +116,21 @@ pub enum CallbackWriteOutcome {
 ///
 /// `outcome` is `"DONE" | "BLOCKED" | "ESCALATE"`; `detail` is a short
 /// suffix (`"pr=<url> review=0-issues"` / `"phase=verifying"`).
+///
+/// chela#131 A3: `task_state_root` is the stored task-state root (the only reply root).
+/// `None` (a session without one): no reply file is written, a note is logged, and the
+/// tmux inject is still attempted — it is then the only channel, so its failure (or no
+/// tmux target) is an `Err`.
 pub fn send_delegation_callback(
     delegation: &DelegationInfo,
+    task_state_root: Option<&Path>,
     outcome: &str,
     detail: &str,
 ) -> Result<CallbackWriteOutcome, String> {
     send_delegation_callback_if(
         chela_policy::process_registry::process_tree_supervision_supported(),
         delegation,
+        task_state_root,
         outcome,
         detail,
     )
@@ -135,6 +142,7 @@ pub fn send_delegation_callback(
 fn send_delegation_callback_if(
     supported: bool,
     delegation: &DelegationInfo,
+    task_state_root: Option<&Path>,
     outcome: &str,
     detail: &str,
 ) -> Result<CallbackWriteOutcome, String> {
@@ -147,11 +155,28 @@ fn send_delegation_callback_if(
     }
 
     // 1. Durable reply file (PRIMARY — always written when a path exists).
-    let write_outcome = if let Some(reply_path) = &delegation.reply_path {
-        let safe_path = validate_reply_path(reply_path)?;
-        write_reply_file(&safe_path, &msg)?
-    } else {
-        CallbackWriteOutcome::TmuxOnly
+    let write_outcome = match (&delegation.reply_path, task_state_root) {
+        (Some(reply_path), Some(root)) => {
+            let safe_path = validate_reply_path(reply_path, root)?;
+            write_reply_file(&safe_path, root, &msg)?
+        }
+        (Some(_), None) => {
+            // chela#131 A3-B2: no stored root, so no reply root: write nothing, say why,
+            // and still try the inject below.
+            eprintln!(
+                "[chela] auto-callback: reply file not written — this session has no \
+                 verified task-state root"
+            );
+            if delegation.caller_tmux.is_none() {
+                return Err(
+                    "callback not delivered: no verified task-state root for the \
+                            reply file and no caller_tmux configured"
+                        .to_string(),
+                );
+            }
+            CallbackWriteOutcome::TmuxOnly
+        }
+        (None, _) => CallbackWriteOutcome::TmuxOnly,
     };
 
     // 2. tmux inject (SECONDARY — best-effort when a reply file was written,
@@ -182,11 +207,13 @@ fn send_delegation_callback_if(
 ///
 /// Defense in depth against planted directory entries (reviews R1 + R2):
 ///
-/// 1. Create the directory COMPONENT BY COMPONENT, checking each existing
+/// 1. Create the directory COMPONENT BY COMPONENT below the stored task-state
+///    root (chela#131 A3: a parameter, never `$HOME`), checking each existing
 ///    component with `symlink_metadata` BEFORE descending into it — a bulk
 ///    `create_dir_all` would follow a planted mid-path symlink and create
-///    real directories OUTSIDE `~/.task-state/` before the post-hoc walk
-///    noticed (R2 Medium: the side effect preceded the rejection).
+///    real directories OUTSIDE the root before the post-hoc walk
+///    noticed (R2 Medium: the side effect preceded the rejection). The root
+///    itself must already be a real directory (startup creates it).
 /// 2. The leaf `reply.md` is opened with `create_new` — the write NEVER
 ///    truncates an existing directory entry, so neither a planted symlink
 ///    nor a HARDLINK to a file outside the tree is followed/clobbered
@@ -198,16 +225,22 @@ fn send_delegation_callback_if(
 /// it already has write access to the reply DIRECTORY and could forge the
 /// reply file directly; the checks stop every plant-ahead vector, which is
 /// the threat the model-fed path actually poses.
-fn write_reply_file(validated_dir: &Path, msg: &str) -> Result<CallbackWriteOutcome, String> {
-    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-    let task_state_root = Path::new(&home).join(".task-state");
-    std::fs::create_dir_all(&task_state_root).map_err(|e| format!("create reply dir: {e}"))?;
+fn write_reply_file(
+    validated_dir: &Path,
+    task_state_root: &Path,
+    msg: &str,
+) -> Result<CallbackWriteOutcome, String> {
+    match std::fs::symlink_metadata(task_state_root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err("the task-state root is not a directory".to_string()),
+        Err(e) => return Err(format!("the task-state root is unusable: {e}")),
+    }
 
     // Component-by-component: check-then-descend, create-if-missing.
     let relative = validated_dir
-        .strip_prefix(&task_state_root)
+        .strip_prefix(task_state_root)
         .map_err(|e| format!("path prefix strip failed: {e}"))?;
-    let mut current = task_state_root;
+    let mut current = task_state_root.to_path_buf();
     for component in relative.components() {
         let Component::Normal(name) = component else {
             continue;
@@ -406,6 +439,14 @@ mod tests {
         fn path(&self) -> &std::path::Path {
             &self.0
         }
+
+        /// The stored task-state root for these tests: deliberately NOT `$HOME/.task-state`
+        /// (chela#131 A3), so a callback that read HOME would miss it.
+        fn root(&self) -> std::path::PathBuf {
+            let root = self.0.join("stored/.task-state");
+            std::fs::create_dir_all(&root).expect("create stored root");
+            root
+        }
     }
 
     impl Drop for TempHome {
@@ -430,84 +471,186 @@ mod tests {
         }
     }
 
+    /// `<root>/<rel>` as the absolute reply path string a sender sends.
+    fn under(root: &Path, rel: &str) -> String {
+        root.join(rel).display().to_string()
+    }
+
     #[test]
     fn send_callback_writes_reply_file() {
         let _env = crate::test_env_lock();
         let home = TempHome::new("write");
-        let deleg = delegation_with_reply("~/.task-state/ping-reply/psak/abc");
-        send_delegation_callback(&deleg, "DONE", "pr=https://example/pr/1 review=0-issues")
-            .expect("callback succeeds");
-        let written =
-            std::fs::read_to_string(home.path().join(".task-state/ping-reply/psak/abc/reply.md"))
-                .expect("reply file exists");
+        let root = home.root();
+        let deleg = delegation_with_reply(&under(&root, "ping-reply/psak/abc"));
+        send_delegation_callback(
+            &deleg,
+            Some(&root),
+            "DONE",
+            "pr=https://example/pr/1 review=0-issues",
+        )
+        .expect("callback succeeds");
+        let written = std::fs::read_to_string(root.join("ping-reply/psak/abc/reply.md"))
+            .expect("reply file exists");
         assert!(written.contains("[DELEGATE-DONE]"));
         assert!(written.contains("task=tmux-test"));
         assert!(written.contains("pr=https://example/pr/1"));
     }
 
+    /// chela#131 A3-B1: CHELA_HOME set apart from HOME. The reply is written under the
+    /// stored root the binary derived from CHELA_HOME (passed in), and `$HOME/.task-state`
+    /// is never created. Mutation: read HOME in validate/write again and this goes red.
+    #[test]
+    fn a3_b1_callback_writes_under_the_stored_root_not_home() {
+        let _env = crate::test_env_lock();
+        let home = TempHome::new("a3b1");
+        let chela_home = home.path().join("apart/x/.chela");
+        let saved = std::env::var_os("CHELA_HOME");
+        std::env::set_var("CHELA_HOME", &chela_home);
+        let root = home.path().join("apart/x/.task-state");
+        std::fs::create_dir_all(&root).expect("stored root");
+        let reply = under(&root, "ping-reply/psak/b1");
+        let sent = send_delegation_callback(
+            &delegation_with_reply(&reply),
+            Some(&root),
+            "DONE",
+            "phase=done",
+        );
+        match saved {
+            Some(value) => std::env::set_var("CHELA_HOME", value),
+            None => std::env::remove_var("CHELA_HOME"),
+        }
+        assert_eq!(sent, Ok(CallbackWriteOutcome::Wrote));
+        assert!(root.join("ping-reply/psak/b1/reply.md").is_file());
+        assert!(
+            !home.path().join(".task-state").exists(),
+            "$HOME/.task-state must not be used"
+        );
+    }
+
+    /// chela#131 A3-B2: no stored root -> no file written anywhere, a note logged, and the
+    /// inject still attempted (it is then the only channel). No tmux target -> an `Err`.
+    #[cfg(unix)]
+    #[test]
+    fn a3_b2_no_stored_root_writes_nothing_and_still_injects() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _env = crate::test_env_lock();
+        let home = TempHome::new("a3b2");
+        let script = home.path().join("fake-tmux");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncase \"$1\" in\n  load-buffer) cat >/dev/null ;;\nesac\nexit 0\n",
+        )
+        .expect("fake tmux");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let _fake = FakeTmux::new(&script);
+        let reply = under(&home.path().join(".task-state"), "ping-reply/psak/b2");
+        let mut deleg = delegation_with_reply(&reply);
+        deleg.caller_tmux = Some("chela-fake-pane".to_string());
+        let before = TMUX_SPAWNS.with(std::cell::Cell::get);
+        assert_eq!(
+            send_delegation_callback_if(true, &deleg, None, "DONE", "x"),
+            Ok(CallbackWriteOutcome::TmuxOnly)
+        );
+        assert!(
+            TMUX_SPAWNS.with(std::cell::Cell::get) > before,
+            "inject attempted"
+        );
+        assert!(!home.path().join(".task-state").exists(), "no file written");
+        deleg.caller_tmux = None;
+        let err = send_delegation_callback_if(true, &deleg, None, "DONE", "x")
+            .expect_err("no root and no tmux: not delivered");
+        assert!(err.contains("no verified task-state root"), "{err}");
+        assert!(!home.path().join(".task-state").exists());
+    }
+
+    /// chela#131 A3: `~` is not expanded (that would read `$HOME`); senders send absolute
+    /// paths, so a `~` path is refused as not absolute, naming why.
+    #[test]
+    fn tilde_reply_path_is_refused() {
+        let _env = crate::test_env_lock();
+        let home = TempHome::new("tilde");
+        let root = home.root();
+        let err = validate_reply_path("~/.task-state/ping-reply/psak/t", &root)
+            .expect_err("a ~ path is refused");
+        assert!(err.contains("must be absolute"), "{err}");
+        assert!(err.contains("not expanded"), "{err}");
+        let deleg = delegation_with_reply("~/.task-state/ping-reply/psak/t");
+        assert!(send_delegation_callback(&deleg, Some(&root), "DONE", "").is_err());
+        assert!(!home.path().join(".task-state").exists());
+    }
+
     #[test]
     fn send_callback_rejects_dotdot_traversal() {
         let _env = crate::test_env_lock();
-        let _home = TempHome::new("dotdot");
-        let err = validate_reply_path("~/.task-state/ping-reply/../.ssh/evil")
+        let home = TempHome::new("dotdot");
+        let root = home.root();
+        let err = validate_reply_path(&under(&root, "ping-reply/../../.ssh/evil"), &root)
             .expect_err("must reject ..");
         assert!(err.contains(".."), "error should name the reason: {err}");
         // And the callback refuses to write anything for such a path.
-        let deleg = delegation_with_reply("~/.task-state/x/../evil");
-        assert!(send_delegation_callback(&deleg, "DONE", "").is_err());
+        let deleg = delegation_with_reply(&under(&root, "x/../evil"));
+        assert!(send_delegation_callback(&deleg, Some(&root), "DONE", "").is_err());
     }
 
     #[test]
     fn send_callback_rejects_absolute_traversal() {
         let _env = crate::test_env_lock();
         let home = TempHome::new("abs");
-        let absolute = format!("{}/.task-state/../evil", home.path().display());
-        let err = validate_reply_path(&absolute).expect_err("must reject absolute ..");
+        let root = home.root();
+        let absolute = format!("{}/../evil", root.display());
+        let err = validate_reply_path(&absolute, &root).expect_err("must reject absolute ..");
         assert!(err.contains(".."), "error should name the reason: {err}");
     }
 
+    /// Outside the stored root is refused — including `$HOME/.task-state` when the stored
+    /// root is elsewhere (chela#131 A3-B3).
     #[test]
-    fn send_callback_rejects_outside_home() {
+    fn send_callback_rejects_outside_the_root() {
         let _env = crate::test_env_lock();
-        let _home = TempHome::new("outside");
-        // Absolute path that exists but is not under ~/.task-state/.
-        let err = validate_reply_path("/tmp/evil").expect_err("must reject outside paths");
+        let home = TempHome::new("outside");
+        let root = home.root();
+        // Absolute path that exists but is not under the root.
+        let err = validate_reply_path("/tmp/evil", &root).expect_err("must reject outside paths");
         assert!(err.contains("outside"), "error should say why: {err}");
         // Relative path rejected by the absolute requirement first.
-        let err2 = validate_reply_path("relative/path").expect_err("relative rejected");
+        let err2 = validate_reply_path("relative/path", &root).expect_err("relative rejected");
         assert!(err2.contains("absolute"));
+        // A3-B3: under HOME/.task-state while the stored root is elsewhere.
+        let home_reply = under(&home.path().join(".task-state"), "ping-reply/psak/h");
+        let err3 = validate_reply_path(&home_reply, &root).expect_err("HOME is not the root");
+        assert!(err3.contains("outside the task-state root"), "{err3}");
+        let deleg = delegation_with_reply(&home_reply);
+        assert!(send_delegation_callback(&deleg, Some(&root), "DONE", "").is_err());
+        assert!(!home.path().join(".task-state").exists());
     }
 
     #[test]
     fn send_callback_rejects_symlink_dir_escape() {
         let _env = crate::test_env_lock();
         let home = TempHome::new("symlink");
-        let ts = home.path().join(".task-state");
-        std::fs::create_dir_all(&ts).expect("create .task-state");
-        let outside = std::env::temp_dir().join("chela-callback-outside-target");
+        let ts = home.root();
+        let outside = home.path().join("outside-target");
         std::fs::create_dir_all(&outside).expect("create outside target");
         let evil = ts.join("evil");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, &evil).expect("plant symlink");
-        let via_symlink = format!("{}/.task-state/evil/reply.md", home.path().display());
+        let via_symlink = under(&ts, "evil/reply.md");
         let err =
-            validate_reply_path(&via_symlink).expect_err("symlink component must be rejected");
+            validate_reply_path(&via_symlink, &ts).expect_err("symlink component must be rejected");
         assert!(err.contains("symlink"), "error should name it: {err}");
-        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]
     fn send_callback_allows_new_normal_descendants() {
         let _env = crate::test_env_lock();
         let home = TempHome::new("newdirs");
-        // None of these exist yet — create_dir_all must be allowed to make them.
-        let deep = "~/.task-state/ping-reply/newcaller/deep/nested";
-        let validated = validate_reply_path(deep).expect("non-existing descendants are fine");
+        let root = home.root();
+        // None of these exist yet — the writer must be allowed to make them.
+        let deep = under(&root, "ping-reply/newcaller/deep/nested");
+        let validated =
+            validate_reply_path(&deep, &root).expect("non-existing descendants are fine");
         std::fs::create_dir_all(&validated).expect("create_dir_all works on validated path");
-        assert!(home
-            .path()
-            .join(".task-state/ping-reply/newcaller/deep/nested")
-            .is_dir());
+        assert!(root.join("ping-reply/newcaller/deep/nested").is_dir());
     }
 
     /// Review R1 (security High): a pre-existing reply.md SYMLINK inside a
@@ -518,15 +661,15 @@ mod tests {
     fn send_callback_rejects_symlink_reply_file() {
         let _env = crate::test_env_lock();
         let home = TempHome::new("leafsym");
-        let dir = home.path().join(".task-state/ping-reply/psak/leaf");
+        let root = home.root();
+        let dir = root.join("ping-reply/psak/leaf");
         std::fs::create_dir_all(&dir).expect("create reply dir");
-        let victim = std::env::temp_dir().join("chela-callback-leaf-victim.txt");
+        let victim = home.path().join("leaf-victim.txt");
         std::fs::write(&victim, "original").expect("create victim");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&victim, dir.join("reply.md")).expect("plant leaf symlink");
-        let reply = format!("{}/.task-state/ping-reply/psak/leaf", home.path().display());
-        let deleg = delegation_with_reply(&reply);
-        let err = send_delegation_callback(&deleg, "DONE", "")
+        let deleg = delegation_with_reply(&dir.display().to_string());
+        let err = send_delegation_callback(&deleg, Some(&root), "DONE", "")
             .expect_err("leaf symlink must be rejected");
         assert!(err.contains("symlink"), "error should name it: {err}");
         // The victim was NOT clobbered.
@@ -534,7 +677,6 @@ mod tests {
             std::fs::read_to_string(&victim).expect("victim readable"),
             "original"
         );
-        let _ = std::fs::remove_file(&victim);
     }
 
     /// Review R1 (TOCTOU): validation-time-missing, creation-time-symlinked
@@ -544,20 +686,19 @@ mod tests {
     fn send_callback_rewalk_catches_planted_component() {
         let _env = crate::test_env_lock();
         let home = TempHome::new("rewalk");
-        let ts = home.path().join(".task-state");
-        std::fs::create_dir_all(&ts).expect("create .task-state");
-        let outside = std::env::temp_dir().join("chela-callback-rewalk-outside");
+        let ts = home.root();
+        let outside = home.path().join("rewalk-outside");
         std::fs::create_dir_all(&outside).expect("create outside");
         // "planted" does not exist yet -> validate_reply_path stops early.
-        let reply = format!("{}/.task-state/planted/inner", home.path().display());
-        let _validated = validate_reply_path(&reply).expect("pre-plant validation passes");
+        let reply = under(&ts, "planted/inner");
+        let _validated = validate_reply_path(&reply, &ts).expect("pre-plant validation passes");
         // Now plant the symlink at the previously-missing component.
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, ts.join("planted")).expect("plant mid component");
         let deleg = delegation_with_reply(&reply);
-        let err = send_delegation_callback(&deleg, "DONE", "").expect_err("plant must be caught");
+        let err = send_delegation_callback(&deleg, Some(&ts), "DONE", "")
+            .expect_err("plant must be caught");
         assert!(err.contains("symlink"), "error should name it: {err}");
-        let _ = std::fs::remove_dir_all(&outside);
     }
 
     /// Review R2 (High): a HARDLINK at the leaf must be refused — the write
@@ -567,15 +708,15 @@ mod tests {
     fn send_callback_rejects_hardlink_reply_file() {
         let _env = crate::test_env_lock();
         let home = TempHome::new("hardlink");
-        let dir = home.path().join(".task-state/ping-reply/psak/hard");
+        let root = home.root();
+        let dir = root.join("ping-reply/psak/hard");
         std::fs::create_dir_all(&dir).expect("create reply dir");
-        let victim = std::env::temp_dir().join("chela-callback-hardlink-victim.txt");
+        let victim = home.path().join("hardlink-victim.txt");
         std::fs::write(&victim, "original").expect("create victim");
         #[cfg(unix)]
         std::fs::hard_link(&victim, dir.join("reply.md")).expect("plant hardlink");
-        let reply = format!("{}/.task-state/ping-reply/psak/hard", home.path().display());
-        let deleg = delegation_with_reply(&reply);
-        let err = send_delegation_callback(&deleg, "DONE", "")
+        let deleg = delegation_with_reply(&dir.display().to_string());
+        let err = send_delegation_callback(&deleg, Some(&root), "DONE", "")
             .expect_err("hardlink leaf must be rejected");
         assert!(err.contains("hard links"), "error should name it: {err}");
         // The victim was NOT clobbered.
@@ -583,7 +724,6 @@ mod tests {
             std::fs::read_to_string(&victim).expect("victim readable"),
             "original"
         );
-        let _ = std::fs::remove_file(&victim);
     }
 
     /// Review R2 (Medium): a mid-path symlink must cause rejection WITHOUT
@@ -592,23 +732,20 @@ mod tests {
     fn send_callback_planted_component_creates_nothing_outside() {
         let _env = crate::test_env_lock();
         let home = TempHome::new("noside");
-        let ts = home.path().join(".task-state");
-        std::fs::create_dir_all(&ts).expect("create .task-state");
-        let outside = std::env::temp_dir().join("chela-callback-noside-outside");
-        let _ = std::fs::remove_dir_all(&outside);
+        let ts = home.root();
+        let outside = home.path().join("noside-outside");
         std::fs::create_dir_all(&outside).expect("create outside root");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, ts.join("planted")).expect("plant mid symlink");
-        let reply = format!("{}/.task-state/planted/inner", home.path().display());
-        let deleg = delegation_with_reply(&reply);
-        let err = send_delegation_callback(&deleg, "DONE", "").expect_err("must be rejected");
+        let deleg = delegation_with_reply(&under(&ts, "planted/inner"));
+        let err =
+            send_delegation_callback(&deleg, Some(&ts), "DONE", "").expect_err("must be rejected");
         assert!(err.contains("symlink"), "error should name it: {err}");
         // The critical assertion: NOTHING was created through the symlink.
         assert!(
             !outside.join("inner").exists(),
             "no directory may be created outside the tree via a planted symlink"
         );
-        let _ = std::fs::remove_dir_all(&outside);
     }
 
     /// Review R2: a legitimate prior reply is REPLACED (the re-reply case)
@@ -617,26 +754,20 @@ mod tests {
     fn send_callback_preserves_first_reply() {
         let _env = crate::test_env_lock();
         let home = TempHome::new("rereply");
-        let reply = format!(
-            "{}/.task-state/ping-reply/psak/again",
-            home.path().display()
-        );
-        let deleg = delegation_with_reply(&reply);
-        let first = send_delegation_callback(&deleg, "BLOCKED", "phase=executing")
+        let root = home.root();
+        let deleg = delegation_with_reply(&under(&root, "ping-reply/psak/again"));
+        let first = send_delegation_callback(&deleg, Some(&root), "BLOCKED", "phase=executing")
             .expect("first callback ok");
         assert_eq!(first, CallbackWriteOutcome::Wrote);
-        let second =
-            send_delegation_callback(&deleg, "DONE", "pr=x review=0").expect("second callback ok");
+        let second = send_delegation_callback(&deleg, Some(&root), "DONE", "pr=x review=0")
+            .expect("second callback ok");
         assert_eq!(
             second,
             CallbackWriteOutcome::PreservedExisting,
             "second write must report preserved, not wrote"
         );
-        let written = std::fs::read_to_string(
-            home.path()
-                .join(".task-state/ping-reply/psak/again/reply.md"),
-        )
-        .expect("reply exists");
+        let written = std::fs::read_to_string(root.join("ping-reply/psak/again/reply.md"))
+            .expect("reply exists");
         assert!(
             written.contains("[DELEGATE-BLOCKED]"),
             "first-writer-wins: safety net must not overwrite model's reply: {written}"
@@ -647,14 +778,12 @@ mod tests {
     fn send_callback_file_only_when_no_tmux() {
         let _env = crate::test_env_lock();
         let home = TempHome::new("notmux");
+        let root = home.root();
         // caller_tmux: None → file written, no tmux attempt, no error.
-        let deleg = delegation_with_reply("~/.task-state/ping-reply/psak/x1");
-        send_delegation_callback(&deleg, "BLOCKED", "phase=executing")
+        let deleg = delegation_with_reply(&under(&root, "ping-reply/psak/x1"));
+        send_delegation_callback(&deleg, Some(&root), "BLOCKED", "phase=executing")
             .expect("no tmux target is not an error");
-        assert!(home
-            .path()
-            .join(".task-state/ping-reply/psak/x1/reply.md")
-            .is_file());
+        assert!(root.join("ping-reply/psak/x1/reply.md").is_file());
     }
 
     /// `TMUX_TMPDIR` -> a short private empty dir and `TMUX`/`TMUX_PANE` removed, so a real
@@ -703,7 +832,7 @@ mod tests {
         let before = TMUX_SPAWNS.with(std::cell::Cell::get);
         for supported in [true, false] {
             assert_eq!(
-                send_delegation_callback_if(supported, &deleg, "DONE", "x"),
+                send_delegation_callback_if(supported, &deleg, None, "DONE", "x"),
                 Err("callback not delivered: no reply_path or caller_tmux configured".to_string())
             );
         }
@@ -723,7 +852,7 @@ mod tests {
         deleg.caller_tmux = Some("chela-no-such-session".to_string());
         let before = TMUX_SPAWNS.with(std::cell::Cell::get);
         assert_eq!(
-            send_delegation_callback_if(false, &deleg, "DONE", "x"),
+            send_delegation_callback_if(false, &deleg, None, "DONE", "x"),
             Err(
                 "callback not delivered: no reply file configured and tmux inject refused: \
                  process-tree supervision is unsupported on this OS"
@@ -732,7 +861,7 @@ mod tests {
         );
         assert_eq!(TMUX_SPAWNS.with(std::cell::Cell::get), before);
         assert_eq!(
-            send_delegation_callback_if(true, &deleg, "DONE", "x"),
+            send_delegation_callback_if(true, &deleg, None, "DONE", "x"),
             Err(
                 "callback not delivered: no reply file configured and unknown session: \
                  chela-no-such-session"
@@ -741,10 +870,11 @@ mod tests {
         );
         assert!(TMUX_SPAWNS.with(std::cell::Cell::get) > before);
         // a reply file keeps the callback durable even when tmux is refused
-        let mut with_file = delegation_with_reply("~/.task-state/ping-reply/psak/u1");
+        let root = home.root();
+        let mut with_file = delegation_with_reply(&under(&root, "ping-reply/psak/u1"));
         with_file.caller_tmux = Some("chela-no-such-session".to_string());
         assert_eq!(
-            send_delegation_callback_if(false, &with_file, "DONE", "x"),
+            send_delegation_callback_if(false, &with_file, Some(&root), "DONE", "x"),
             Ok(CallbackWriteOutcome::Wrote)
         );
         drop(home);
@@ -776,7 +906,7 @@ mod tests {
         let mut deleg = delegation_with_reply("unused");
         deleg.reply_path = None;
         deleg.caller_tmux = Some("chela-cb-ok".to_string());
-        let sent = send_delegation_callback_if(true, &deleg, "DONE", "x");
+        let sent = send_delegation_callback_if(true, &deleg, None, "DONE", "x");
         let _ = tmux(&["kill-server"]);
         assert_eq!(sent, Ok(CallbackWriteOutcome::TmuxOnly));
         drop(home);
@@ -817,17 +947,18 @@ mod tests {
         deleg.reply_path = None;
         deleg.caller_tmux = Some("chela-fake-pane".to_string());
         assert_eq!(
-            send_delegation_callback_if(true, &deleg, "DONE", "x"),
+            send_delegation_callback_if(true, &deleg, None, "DONE", "x"),
             Err(
                 "callback not delivered: no reply file configured and tmux send-keys Enter failed"
                     .to_string()
             )
         );
         // a reply file keeps the callback durable: the failed Enter is only reported
-        let mut with_file = delegation_with_reply("~/.task-state/ping-reply/psak/e1");
+        let root = home.root();
+        let mut with_file = delegation_with_reply(&under(&root, "ping-reply/psak/e1"));
         with_file.caller_tmux = Some("chela-fake-pane".to_string());
         assert_eq!(
-            send_delegation_callback_if(true, &with_file, "DONE", "x"),
+            send_delegation_callback_if(true, &with_file, Some(&root), "DONE", "x"),
             Ok(CallbackWriteOutcome::Wrote)
         );
         drop(home);

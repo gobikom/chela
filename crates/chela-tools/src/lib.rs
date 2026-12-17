@@ -451,9 +451,10 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
         // half of the ping protocol: one call replaces the sleep+cat polling
         // loop the kernel observed burning ~15K tokens. chela#131: confined to
         // this agent's own reply root — an outside reply_dir is refused.
-        // `PermissionMode::ReadOnly` still holds: the only write is a fixed,
-        // idempotent `.consumed` marker inside that root, never a model-chosen
-        // path or content.
+        // `PermissionMode::ReadOnly` still holds: the only write is the
+        // `.consumed` marker — a fixed name with fixed content, idempotent —
+        // placed in the reply dir the model names, which must resolve inside
+        // that root (the dir is model-chosen; the name, content and root are not).
         ToolSpec {
             name: "await_reply".to_string(),
             description: "Wait for a reply to an agent_send delegation. Polls \\
@@ -1036,16 +1037,43 @@ fn pasted_not_submitted(why: &str) -> String {
     format!("pasted, Enter failed ({why}) — {UNSUBMITTED}")
 }
 
-/// chela#316: creates this send's reply dir under `scope` and sweeps the scope.
+/// chela#131 A2/A3: the stored task-state root `agent_send` builds its reply dir under —
+/// the one source `await_reply` confines to. No stored root: refused. The scope is checked
+/// by the same `single_root_context` `await_reply` uses (a symlinked `ping-reply` or
+/// `<agent id>` is refused). HOME is never read.
+fn send_reply_root<'a>(
+    task_state_root: Option<&'a std::path::Path>,
+    agent_id: &str,
+) -> Result<&'a std::path::Path, String> {
+    let Some(task_state_root) = task_state_root else {
+        return Err(
+            "agent_send is unavailable: this session has no verified task-state root".to_string(),
+        );
+    };
+    crate::file_ops::single_root_context(task_state_root, agent_id).map_err(|error| {
+        format!("cannot use the reply scope under the task-state root: {error}")
+    })?;
+    Ok(task_state_root)
+}
+
+/// chela#316 / chela#131 A3 (C4): creates this send's reply dir `<scope>/<uuid>` and sweeps
+/// the scope, both through the scope's verified dir handle (never by path after the
+/// check). Returns the handle (a failed delivery removes the empty dir through it) and the
+/// reply dir path the peer is told.
 fn make_reply_dir(
-    scope: &std::path::Path,
-    reply_dir: &std::path::Path,
+    task_state_root: &std::path::Path,
+    agent_id: &str,
+    uuid: &str,
     now_secs: u64,
-) -> std::io::Result<()> {
+) -> std::io::Result<(agents::ReplyScopeDir, std::path::PathBuf)> {
+    let scope = agents::ReplyScopeDir::open(task_state_root, agent_id)?;
     // Create first: the cap counts this send's dir too (the sweep spares dirs under 1 h).
-    std::fs::create_dir_all(reply_dir)?;
-    agents::sweep_reply_dirs(scope, now_secs);
-    Ok(())
+    scope.make_dir(uuid)?;
+    agents::sweep_reply_dirs(&scope, now_secs);
+    Ok((
+        scope,
+        agents::reply_scope(task_state_root, agent_id).join(uuid),
+    ))
 }
 
 /// One `send-keys -t <target> Enter`, its status as tmux reported it.
@@ -1171,17 +1199,10 @@ fn run_agent_send(
 
     let agent_id = agents::agent_id_from_env()?;
 
-    // chela#131 (Amendment A2, reply-root-single-source): the reply scope comes from the
-    // stored task-state root the executor's confinement holds — the same root await_reply
-    // confines to (single_root_context). HOME is never read for a reply path.
-    let Some(task_state_root) = task_state_root else {
-        return Err(
-            "agent_send is unavailable: this session has no verified task-state root".to_string(),
-        );
-    };
-    let reply_scope = crate::file_ops::single_root_context(task_state_root, &agent_id)
-        .map_err(|error| format!("cannot use the reply scope under the task-state root: {error}"))?
-        .root;
+    // chela#131 (A2/A3, reply-root-single-source): the reply scope comes from the stored
+    // task-state root the executor's confinement holds — the same root await_reply
+    // confines to. HOME is never read for a reply path.
+    let task_state_root = send_reply_root(task_state_root, &agent_id)?;
 
     // Refused before any tmux command is built: not a missing tmux, not an
     // unknown session.
@@ -1258,14 +1279,17 @@ fn run_agent_send(
     // S5: reply dir under the agent's own reply scope (chela#131 A2: `<stored task-state
     // root>/ping-reply/<agent id>/<uuid>`, the reply root await_reply confines to).
     let reply_uuid = agents::send_uuid();
-    let reply_dir = reply_scope.join(&reply_uuid).to_string_lossy().into_owned();
-    let reply_root = task_state_root.display().to_string();
     // chela#316 R2: best effort; a sweep failure never blocks the send.
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    make_reply_dir(&reply_scope, std::path::Path::new(&reply_dir), now_secs)
-        .map_err(|e| format!("create reply dir under {reply_root}: {e}"))?;
+    // The error names the dir relative to the task-state root, never the absolute root.
+    let (scope_dir, reply_dir) = make_reply_dir(task_state_root, &agent_id, &reply_uuid, now_secs)
+        .map_err(|e| {
+            let shown = format!("{}/{agent_id}/{reply_uuid}", agents::PING_REPLY_DIR);
+            format!("create reply dir {shown}: {e}")
+        })?;
+    let reply_dir = reply_dir.to_string_lossy().into_owned();
 
     // S4: prefix set by the tool. The model cannot forge the sender identity
     // because it is not an input field.
@@ -1279,7 +1303,7 @@ fn run_agent_send(
             // The reply dir exists only to receive a reply to THIS send; a
             // failed delivery has no reply coming, so the empty dir is pure
             // residue — remove it (review: reply dir leaks on failed sends).
-            let _ = std::fs::remove_dir(&reply_dir);
+            let _ = scope_dir.remove_empty_dir(&reply_uuid);
             return render(
                 &serde_json::json!({
                     "delivered": false,
@@ -9311,6 +9335,8 @@ mod tests {
             std::fs::create_dir_all(&scratch).expect("scratch HOME");
             let _home_guard = EnvRestoreGuard::new("HOME", scratch.clone());
             let ts = scratch.join(".task-state");
+            // A3: the stored root exists (startup creates it); agent_send makes only below it.
+            std::fs::create_dir_all(&ts).expect("stored root");
 
             let saved = std::env::var_os("CHELA_AGENT_ID");
             std::env::set_var("CHELA_AGENT_ID", "send-test-agent");
@@ -9663,6 +9689,8 @@ mod tests {
             std::fs::create_dir_all(&scratch).expect("scratch");
             let _home_guard = EnvRestoreGuard::new("HOME", scratch.clone());
             let ts = scratch.join(".task-state");
+            // A3: the stored root exists (startup creates it); agent_send makes only below it.
+            std::fs::create_dir_all(&ts).expect("stored root");
 
             let outcome = run_agent_send(
                 &json!({"target": name, "message": "hi codex"}),
@@ -10191,15 +10219,17 @@ mod tests {
         /// 256 eligible dirs plus the new one leave 256, the oldest gone, the new kept.
         #[test]
         fn reply_cap_holds_after_the_new_dir() {
-            let scope = temp_dir("reply-cap-new");
-            let _ = std::fs::remove_dir_all(&scope);
+            let root = temp_dir("reply-cap-new");
+            let _ = std::fs::remove_dir_all(&root);
+            let scope = root.join("ping-reply/capper");
             let now = 10_000_000;
             for i in 0..256 {
                 std::fs::create_dir_all(scope.join(format!("{}-ab-1", now - 7_200 + i)))
                     .expect("old dir");
             }
-            let new = scope.join(format!("{now}-cd-1"));
-            super::super::make_reply_dir(&scope, &new, now).expect("make");
+            let uuid = format!("{now}-cd-1");
+            let (_, new) = super::super::make_reply_dir(&root, "capper", &uuid, now).expect("make");
+            assert_eq!(new, scope.join(&uuid));
             let count = std::fs::read_dir(&scope).expect("scope").count();
             assert_eq!(count, 256);
             assert!(
@@ -10207,7 +10237,7 @@ mod tests {
                 "the oldest dir must be swept"
             );
             assert!(new.is_dir(), "the new dir must be kept");
-            let _ = std::fs::remove_dir_all(&scope);
+            let _ = std::fs::remove_dir_all(&root);
         }
 
         /// chela#1216 (tester round 1): with tmux absent from PATH, agent_send keeps
@@ -10235,18 +10265,83 @@ mod tests {
 
         // ---- chela#131 Amendment A2: one reply root for agent_send and await_reply ----
 
-        /// The stored task-state root main.rs derives for a non-hermetic session
-        /// (`default_home().parent()/.task-state`; `default_home` honours CHELA_HOME first).
+        /// The stored task-state root main.rs derives for a non-hermetic session — the same
+        /// helper main.rs calls (`default_task_state_root`, chela#131 A3).
         fn stored_root_from_env() -> PathBuf {
-            chela_kernel::default_home()
-                .ok()
-                .and_then(|home| home.parent().map(std::path::Path::to_path_buf))
-                .unwrap_or_else(|| {
-                    std::env::var_os("HOME")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("/"))
-                })
-                .join(".task-state")
+            super::super::file_ops::default_task_state_root(None).0
+        }
+
+        /// chela#131 A3-B7: the A2 single-root property at helper level, with no tmux. The
+        /// dir agent_send makes (`send_reply_root` + `make_reply_dir`, the code the tool
+        /// runs) is under `<stored>/ping-reply/<agent>`, and await_reply (production entry,
+        /// agent id from `CHELA_AGENT_ID`) accepts it and delivers what is written there.
+        fn helper_send_root_is_await_root(stored: &std::path::Path) {
+            let root = super::super::send_reply_root(Some(stored), "a2-sender").expect("root");
+            let uuid = super::super::agents::send_uuid();
+            let (_, dir) =
+                super::super::make_reply_dir(root, "a2-sender", &uuid, 0).expect("reply dir");
+            assert!(
+                dir.starts_with(stored.join("ping-reply/a2-sender")),
+                "{dir:?}"
+            );
+            std::fs::write(dir.join("reply.md"), "helper round trip").expect("reply.md");
+            let out = super::super::await_reply::run_await_reply(
+                &json!({"reply_dir": dir, "timeout_secs": 0}),
+                chela_context::NO_TRUNCATION,
+                Some(stored),
+            )
+            .expect("await_reply accepts the dir agent_send made");
+            assert!(out.text.contains("helper round trip"), "{}", out.text);
+            assert!(out.text.contains("\"delivered\""), "{}", out.text);
+        }
+
+        /// A3-B7 for A2-B1: CHELA_HOME apart from HOME, no tmux needed.
+        #[test]
+        fn a3_b7_chela_home_root_is_one_root_without_tmux() {
+            let _lock = super::super::test_env_lock();
+            let base = temp_dir("a3b7-b1");
+            let home = base.join("home");
+            let chela_home = base.join("x/y/.chela");
+            std::fs::create_dir_all(&home).expect("HOME");
+            let _home = super::super::TestEnvVar::set("HOME", &home);
+            let _ch = super::super::TestEnvVar::set("CHELA_HOME", &chela_home);
+            let _id = super::super::TestEnvVar::set("CHELA_AGENT_ID", "a2-sender");
+            let stored = stored_root_from_env();
+            assert_eq!(stored, base.join("x/y/.task-state"));
+            std::fs::create_dir_all(&stored).expect("stored root");
+            helper_send_root_is_await_root(&stored);
+            assert!(!home.join(".task-state").exists(), "HOME is not consulted");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// A3-B7 for A2-B2 and A2-B4: the hermetic root, with HOME relative and then unset.
+        #[test]
+        fn a3_b7_hermetic_root_and_bad_home_without_tmux() {
+            let _lock = super::super::test_env_lock();
+            let base = temp_dir("a3b7-b2");
+            let scratch = base.join("hermetic");
+            let (stored, _) = super::super::file_ops::default_task_state_root(Some(&scratch));
+            assert_eq!(stored, scratch.join("task-state"));
+            std::fs::create_dir_all(&stored).expect("stored root");
+            let _id = super::super::TestEnvVar::set("CHELA_AGENT_ID", "a2-sender");
+            let _home = super::super::TestEnvVar::set("HOME", "relative-home");
+            helper_send_root_is_await_root(&stored);
+            std::env::remove_var("HOME");
+            helper_send_root_is_await_root(&stored);
+            assert!(!std::path::Path::new("relative-home").exists());
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// A3: no stored root refuses at the helper, before anything is made.
+        #[test]
+        fn a3_send_reply_root_refuses_without_a_root() {
+            assert_eq!(
+                super::super::send_reply_root(None, "a2-sender"),
+                Err(
+                    "agent_send is unavailable: this session has no verified task-state root"
+                        .to_string()
+                )
+            );
         }
 
         /// A2 round trip: send through an executor whose confinement holds `stored_root`,
