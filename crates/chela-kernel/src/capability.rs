@@ -18,6 +18,18 @@
 //! canonicalises to itself has moved and is refused (`RootMoved`), and a requested path is
 //! matched against the stored forms. `spawn_with` re-checks each granted root the same way.
 //! The child's cwd is pinned by an fd and re-verified in the child right before exec.
+//!
+//! I2-roots (chela#114): the child's confinement roots are exactly these strings, its default
+//! task-state root included ([`TASK_STATE_ROOT_ENV`]): it stores them verbatim and never
+//! resolves a root a second time, and it refuses to start unless each still resolves to itself
+//! and has the `dev:ino` the parent saw ([`ROOT_IDS_ENV`]). After startup, a root replaced by a
+//! symlink refuses access, never widens it, in every file tool that opens through the
+//! per-access walk and handle check (chela-tools `resolve_confined` and
+//! `verify_handle_matches_path`: read, write, edit, grep, glob, `content_store`). A real
+//! directory renamed into a root's path after startup is used: access stays under the stored
+//! string, which is not an escape. Threat model: the file tools cannot swap a root; confined
+//! bash can rename what its workspace contains (in scope, covered as above), an outside
+//! same-uid process is outside the trust boundary. fd-anchored roots: chela#115.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -34,6 +46,13 @@ pub const PARENT_SESSION_ENV: &str = "CHELA_PARENT_SESSION_ID";
 /// Set to `1` on every rendered launch, last, so no caller sets or clears it: the child knows
 /// it is a subagent and takes its `--trusted-path` roots only in canonical form (chela main).
 pub const SUBAGENT_ENV: &str = "CHELA_SUBAGENT";
+/// Render-owned: the parent's canonical default task-state root, set by `render` (removed when
+/// the parent holds none). A subagent confines to this exact string and refuses to start unless
+/// its own default root resolves to it.
+pub const TASK_STATE_ROOT_ENV: &str = "CHELA_SUBAGENT_TASK_STATE_ROOT";
+/// Render-owned: [`root_ids`] of the granted roots (task-state root first), taken by
+/// `spawn_with` right after its re-check; a subagent refuses to start unless its own match.
+pub const ROOT_IDS_ENV: &str = "CHELA_SUBAGENT_ROOT_IDS";
 /// Env the rendered launch data lists for removal, since each can undo a narrowed grant (the
 /// sandbox ones steer mounts and filesystem mode). `spawn_with` applies it.
 const SCRUBBED_ENV: [&str; 5] = [
@@ -142,6 +161,10 @@ pub struct Capabilities {
     /// (`ConfinementContext`). `admit` grants this form and refuses a root that no longer
     /// canonicalises to itself (`RootMoved`); it never grants a root's current target.
     pub trusted_paths: Vec<PathBuf>,
+    /// The parent's default task-state root, canonical like `trusted_paths` and checked the
+    /// same way; always granted (a request cannot drop or narrow it) and rendered as
+    /// [`TASK_STATE_ROOT_ENV`].
+    pub task_state_root: Option<PathBuf>,
     pub sandbox: Option<String>,
     pub gh_flags: Vec<String>,
     pub tmux_flags: Vec<String>,
@@ -305,6 +328,7 @@ pub struct Ceiling {
     normalize: fn(&str) -> String,
     programs: Vec<PathBuf>,
     exe: Result<PathBuf, std::io::ErrorKind>,
+    dropped: Vec<String>,
 }
 
 impl Ceiling {
@@ -313,10 +337,14 @@ impl Ceiling {
     /// narrowing can carry it (chela#1414).
     #[must_use]
     pub fn new(mut parent: Capabilities, normalize: fn(&str) -> String) -> Self {
-        parent.tools = (parent.tools.iter())
-            .map(|t| normalize(t))
-            .filter(|t| tool_token_ok(t) && reserved_tool(t).is_none())
+        let (tools, dropped): (Vec<_>, Vec<_>) = (std::mem::take(&mut parent.tools))
+            .into_iter()
+            .map(|t| (normalize(&t), t))
+            .partition(|(n, _)| tool_token_ok(n));
+        parent.tools = (tools.into_iter().map(|(n, _)| n))
+            .filter(|t| reserved_tool(t).is_none())
             .collect();
+        let dropped = dropped.into_iter().map(|(_, t)| t).collect();
         // The running chela binary, canonical, is the approved child program by default; a
         // failure to resolve it is kept and reported by the spawn (`NoApprovedProgram`).
         let exe = std::env::current_exe().and_then(std::fs::canonicalize);
@@ -325,7 +353,15 @@ impl Ceiling {
             normalize,
             programs: Vec::new(),
             exe: exe.map_err(|e| e.kind()),
+            dropped,
         }
+    }
+
+    /// The parent tools [`Self::new`] dropped because they are not one CLI token (as given),
+    /// for the parent to warn about once; `agent` / `msg_send` are dropped by design, not here.
+    #[must_use]
+    pub fn dropped_tools(&self) -> &[String] {
+        &self.dropped
     }
 
     /// The parent's normalised tool set (what an inheriting child gets).
@@ -415,6 +451,9 @@ impl Ceiling {
             .into_iter()
             .map(stored_root)
             .collect::<Result<_, _>>()?;
+        let task_state_root = (p.task_state_root.as_deref())
+            .map(|r| held_root_ok(r).and_then(stored_root))
+            .transpose()?;
         // One canonical form from here on: rendered, re-checked before exec and matched by the
         // cwd check, so the child trusts exactly the path the parent checked.
         let trusted_paths = match &req.trusted_paths {
@@ -438,6 +477,7 @@ impl Ceiling {
             policy_explicit,
             profile,
             trusted_paths,
+            task_state_root,
             sandbox,
             gh_flags: p.gh_flags.clone(),
             tmux_flags: p.tmux_flags.clone(),
@@ -514,6 +554,34 @@ fn utf8(p: &Path, shown: &str) -> Result<String, CeilingViolation> {
         })
 }
 
+/// `dev:ino` of each root (a final symlink is not followed), comma-joined in order: the identity
+/// [`ROOT_IDS_ENV`] carries from the parent's last check to the child's startup check. Empty off
+/// Unix, which has no stable identity here (the canonical-string checks still apply).
+///
+/// # Errors
+/// A root that cannot be `lstat`-ed.
+pub fn root_ids<P: AsRef<Path>>(roots: &[P]) -> std::io::Result<String> {
+    let ids = roots.iter().map(|r| root_id(r.as_ref()));
+    Ok(ids.collect::<Result<Vec<_>, _>>()?.join(","))
+}
+
+/// One root's `dev:ino` for [`root_ids`] (empty off Unix).
+///
+/// # Errors
+/// The root cannot be `lstat`-ed.
+pub fn root_id(root: &Path) -> std::io::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(root).map(|m| format!("{}:{}", m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        Ok(String::new())
+    }
+}
+
 /// The channel a child uses to message its parent. Set by `admit` only from the parent's own
 /// session id; not requestable.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -566,6 +634,8 @@ pub struct Granted {
     profile: Option<String>,
     /// Canonical at admit: rendered, re-checked before exec and matched by the cwd check.
     trusted_paths: Vec<String>,
+    /// Canonical at admit, like `trusted_paths`; rendered as [`TASK_STATE_ROOT_ENV`].
+    task_state_root: Option<String>,
     sandbox: Option<String>,
     gh_flags: Vec<String>,
     tmux_flags: Vec<String>,
@@ -642,12 +712,18 @@ impl Granted {
             None => (vec![], vec![PARENT_SESSION_ENV.to_owned()]),
         };
         env_remove.extend(SCRUBBED_ENV.iter().map(|k| (*k).to_owned()));
+        match &self.task_state_root {
+            Some(root) => env_set.push((TASK_STATE_ROOT_ENV.to_owned(), root.clone())),
+            None => env_remove.push(TASK_STATE_ROOT_ENV.to_owned()),
+        }
         env_set.push((SUBAGENT_ENV.to_owned(), "1".to_owned()));
         PreparedSpawn {
             argv,
             env_set,
             env_remove,
-            roots: self.trusted_paths,
+            roots: (self.task_state_root.into_iter())
+                .chain(self.trusted_paths)
+                .collect(),
             programs: self.programs,
             exe: self.exe,
         }
@@ -712,7 +788,7 @@ pub struct PreparedSpawn {
     argv: Vec<String>,
     env_set: Vec<(String, String)>,
     env_remove: Vec<String>,
-    /// The granted roots, canonical at admit (as rendered).
+    /// The granted roots, canonical at admit (as rendered): the task-state root first.
     roots: Vec<String>,
     /// The approved child programs (see [`Ceiling::with_programs`]) and the running binary.
     programs: Vec<PathBuf>,
@@ -836,9 +912,10 @@ impl PreparedSpawn {
     /// directory fd at check time; the child `fchdir`s to it and re-reads its real path right
     /// before exec, failing with `ESTALE` unless it is still the checked path (Linux; a cwd is
     /// refused on other systems). A root swapped between this check and the child's startup
-    /// is refused by the child itself ([`SUBAGENT_ENV`]: its roots must still be canonical).
-    /// Remaining window: a rename or retarget of a component of a checked canonical path
-    /// (cwd, root or program) after the child's own check, i.e. in the child's own runtime.
+    /// is refused by the child itself ([`SUBAGENT_ENV`]: its roots must still be canonical and
+    /// have the [`ROOT_IDS_ENV`] identities taken here). The child stores the root strings and
+    /// never resolves them again, so a root replaced later refuses access, never widens it.
+    /// Remaining window: a cwd or program component renamed or retargeted after its check.
     ///
     /// # Errors
     /// A [`SpawnError`] refusal, or `Io` (see [`SpawnError::Io`]).
@@ -848,12 +925,18 @@ impl PreparedSpawn {
         mut spawn: impl FnMut(&mut Spawner) -> std::io::Result<Child>,
     ) -> Result<Child, SpawnError> {
         let program = self.check_program(&req.program)?;
+        let mut ids = Vec::with_capacity(self.roots.len());
         for root in &self.roots {
-            let now = std::fs::canonicalize(root);
-            if now.as_deref().ok() != Some(Path::new(root)) {
+            let gone = |e: std::io::Error| SpawnError::RootUnresolved {
+                path: root.clone(),
+                kind: e.kind(),
+            };
+            if std::fs::canonicalize(root).map_err(gone)? != Path::new(root) {
                 return Err(SpawnError::RootMoved(root.clone()));
             }
+            ids.push(root_id(Path::new(root)).map_err(gone)?);
         }
+        let ids = ids.join(",");
         check_args(&req.args)?;
         if let Some((key, _)) =
             (req.env.iter()).find(|(k, _)| !ALLOWED_CHILD_ENV.contains(&k.as_str()))
@@ -885,6 +968,7 @@ impl PreparedSpawn {
         for (key, value) in &self.env_set {
             cmd.env(key, value);
         }
+        cmd.env(ROOT_IDS_ENV, ids);
         if let Some(io) = req.stdin {
             cmd.stdin(io);
         }
@@ -1094,8 +1178,13 @@ fn check_args(args: &[OsString]) -> Result<(), SpawnError> {
 #[derive(Debug)]
 pub enum SpawnError {
     /// A granted root no longer canonicalises to the canonical form recorded at admit (it
-    /// or a component was moved, swapped for a symlink, or removed).
+    /// or a component was moved or swapped for a symlink).
     RootMoved(String),
+    /// A granted root that no longer resolves or cannot be `lstat`-ed (removed, EACCES, ...).
+    RootUnresolved {
+        path: String,
+        kind: std::io::ErrorKind,
+    },
     /// A caller arg that is not one of the allowed flags.
     UnlistedFlag(String),
     /// An allowed flag with no value, or a value starting with `-`.
@@ -1144,7 +1233,15 @@ impl std::fmt::Display for ProgramWhy {
 impl std::fmt::Display for SpawnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::RootMoved(r) => write!(f, "a granted root no longer resolves to itself: {r:?}"),
+            Self::RootMoved(r) => write!(
+                f,
+                "a granted root no longer resolves to itself: {r:?} (it moved or became a \
+                 symlink since chela started: restore it or restart chela)"
+            ),
+            Self::RootUnresolved { path, kind } => write!(
+                f,
+                "a granted root does not resolve ({kind}): {path:?} (restore it or restart chela)"
+            ),
             Self::UnlistedFlag(k) => write!(f, "child flag not allowed: {k:?}"),
             Self::FlagValue(k) => {
                 write!(f, "child flag needs one value not starting with '-': {k:?}")
@@ -1203,6 +1300,7 @@ mod tests {
             policy_explicit: true,
             profile: None,
             trusted_paths: vec![],
+            task_state_root: None,
             sandbox: None,
             gh_flags: vec![],
             tmux_flags: vec![],
@@ -1412,7 +1510,7 @@ mod tests {
 
     #[test]
     fn admit_c12_c13_c29_unmodelled_fields_fail_closed() {
-        for key in ["env", "attended", "mailbox", "channel"] {
+        for key in ["env", "attended", "mailbox", "channel", "task_state_root"] {
             let v = json!({ key: 1 });
             assert_eq!(
                 Request::from_json(&v).unwrap_err(),
@@ -1653,6 +1751,8 @@ mod tests {
         let none = admit(parent(), &Request::default()).unwrap().render();
         assert!(!none.argv()[1].contains("msg_send"));
         let scrub: Vec<String> = SCRUBBED_ENV.iter().map(|k| (*k).to_owned()).collect();
+        // No task-state root held here: its render-owned key is removed too.
+        let scrub = [scrub, vec![TASK_STATE_ROOT_ENV.to_owned()]].concat();
         let with_parent = [vec![PARENT_SESSION_ENV.to_owned()], scrub.clone()].concat();
         assert_eq!(none.env_remove(), with_parent);
         let marker = (SUBAGENT_ENV.to_owned(), "1".to_owned());
@@ -2053,6 +2153,9 @@ mod tests {
             want_env.extend(PINNED_CHILD_ENV.map(|k| (k.to_owned(), parent(k))));
             want_env.extend(session.map(|s| (PARENT_SESSION_ENV.into(), Some(s.into()))));
             want_env.extend([(SUBAGENT_ENV.into(), Some("1".into()))]);
+            // No task-state root held: its key removed, and no roots to bind.
+            want_env.extend([(TASK_STATE_ROOT_ENV.into(), None)]);
+            want_env.extend([(ROOT_IDS_ENV.into(), Some(String::new()))]);
             let mut r = request(&caller);
             r.env = vec![("CHELA_EVENT_LOG".into(), "1".into())];
             let mut got = None;
@@ -2228,7 +2331,9 @@ mod tests {
             Some("/parent/chela-home")
         );
         assert_eq!(env.get("HOME"), home.as_ref());
-        for key in ["HOME", "CHELA_HOME"] {
+        // chela#114 B7: the child derives its default root from these, and no caller sets
+        // them or the render-owned roots.
+        for key in ["HOME", "CHELA_HOME", TASK_STATE_ROOT_ENV, ROOT_IDS_ENV] {
             let mut r = request(&[]);
             r.env = vec![(key.to_owned(), "/other".into())];
             let err = refused(launch(None, vec![]), r);
@@ -2237,6 +2342,71 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    /// chela#114 B4: the held task-state root is checked like a trusted root, always granted,
+    /// rendered as its own env key (not a flag), re-checked at the spawn, and bound with every
+    /// root to the `dev:ino` this test reads itself.
+    #[cfg(unix)]
+    #[test]
+    fn default_task_state_root_is_rendered_and_matched() {
+        use std::os::unix::fs::MetadataExt;
+        let (_tmp, root, outside) = base_dirs();
+        let ts = root.with_file_name("ts");
+        std::fs::create_dir(&ts).unwrap();
+        let held = |ts: &Path| {
+            let mut p = parent();
+            (p.task_state_root, p.trusted_paths) = (Some(ts.to_owned()), vec![root.clone()]);
+            p
+        };
+        let narrow = req(json!({"trusted_paths": [root.join("sub")]}));
+        let g = admit(held(&ts), &narrow).unwrap().render();
+        let ts_str = ts.to_str().unwrap().to_owned();
+        assert!(g
+            .env_set()
+            .contains(&(TASK_STATE_ROOT_ENV.into(), ts_str.clone())));
+        assert!(!g.env_remove().contains(&TASK_STATE_ROOT_ENV.into()));
+        assert!(!g.argv().contains(&ts_str), "not a flag: {:?}", g.argv());
+        let id = |p: &Path| {
+            std::fs::symlink_metadata(p)
+                .map(|m| (m.dev(), m.ino()))
+                .unwrap()
+        };
+        let want = [id(&ts), id(&root.join("sub"))].map(|(d, i)| format!("{d}:{i}"));
+        let mut ids = None;
+        let _ = g.spawn_with(request(&[]), |s| {
+            let mut envs = s.cmd.get_envs();
+            let found = envs.find(|(k, _)| k.to_str() == Some(ROOT_IDS_ENV));
+            ids = found.and_then(|(_, v)| v).map(OsString::from);
+            Err(std::io::Error::other("captured"))
+        });
+        assert_eq!(ids, Some(OsString::from(want.join(","))));
+        // Moved before admit: refused; moved after admit: refused at the spawn.
+        let link = ts.with_file_name("ts-link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let moved = CeilingViolation::RootMoved {
+            path: link.display().to_string(),
+        };
+        assert_eq!(admit(held(&link), &narrow).unwrap_err(), moved);
+        let g = admit(held(&ts), &Request::default()).unwrap().render();
+        std::fs::rename(&ts, ts.with_file_name("ts-moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, &ts).unwrap();
+        let err = refused(g, request(&[]));
+        assert!(
+            matches!(&err, SpawnError::RootMoved(r) if *r == ts_str),
+            "{err}"
+        );
+        assert!(err.to_string().contains("restart chela"), "{err}");
+    }
+
+    /// chela#114 R2: a parent tool that is not one CLI token is reported, not silently lost.
+    #[test]
+    fn malformed_parent_tools_are_reported_once_dropped() {
+        let mut p = parent();
+        p.tools = set(&["bash", "a b", "x,y", "agent", "msg-send"]);
+        let c = Ceiling::new(p, norm);
+        assert_eq!(c.tools(), &set(&["bash"]));
+        assert_eq!(c.dropped_tools(), ["a b", "x,y"]);
     }
 
     fn base_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -2307,10 +2477,13 @@ mod tests {
         );
         let held = launch(None, vec![outside.clone()]);
         std::fs::remove_dir(&outside).unwrap();
-        assert!(matches!(
-            refused(held, request(&[])),
-            SpawnError::RootMoved(_)
-        ));
+        // chela#114 A1: a root that no longer resolves keeps its cause, not "moved".
+        let gone = refused(held, request(&[]));
+        assert!(
+            matches!(&gone, SpawnError::RootUnresolved { path, kind }
+                if Path::new(path) == outside && *kind == std::io::ErrorKind::NotFound),
+            "{gone}"
+        );
         reached(
             launch(None, vec![root.with_file_name("moved")]),
             request(&[]),
@@ -2792,7 +2965,13 @@ mod tests {
         assert!(reads.contains("CHELA_REQUIRE_CONFINEMENT"), "{reads:?}");
         // Classes: RenderOwned (may be read by the child only), Allowed + Removed, Pinned,
         // Inert, TestOnly, Prefix; each key in one class, every non-rendered one still found.
-        let rendered = [&SCRUBBED_ENV[..], &[PARENT_SESSION_ENV, SUBAGENT_ENV]].concat();
+        let render_owned = [
+            PARENT_SESSION_ENV,
+            SUBAGENT_ENV,
+            TASK_STATE_ROOT_ENV,
+            ROOT_IDS_ENV,
+        ];
+        let rendered = [&SCRUBBED_ENV[..], &render_owned].concat();
         let pinned = PINNED_CHILD_ENV
             .into_iter()
             .filter(|k| k.starts_with("CHELA_"));

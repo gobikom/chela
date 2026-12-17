@@ -54,6 +54,7 @@ fn ceiling(bin: PathBuf) -> Ceiling {
         policy_explicit: false,
         profile: None,
         trusted_paths: vec![],
+        task_state_root: None,
         sandbox: None,
         gh_flags: vec![],
         tmux_flags: vec![],
