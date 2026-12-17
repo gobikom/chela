@@ -556,6 +556,46 @@ pub(crate) fn send_uuid() -> String {
     )
 }
 
+/// chela#131 fix (Amendment A1): the reply scope name allowlist: `[A-Za-z0-9._-]{1,64}`,
+/// and never `.` or `..`. Anything else would widen or move the per-agent scope.
+pub(crate) fn validate_agent_id(id: &str) -> Result<(), String> {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    if !id.is_empty() && id.len() <= 64 && id != "." && id != ".." && id.bytes().all(allowed) {
+        return Ok(());
+    }
+    Err(format!(
+        "CHELA_AGENT_ID {id:?} is not a reply scope name (allowed: [A-Za-z0-9._-]{{1,64}}, not `.` or `..`)"
+    ))
+}
+
+/// chela#131 fix: the scope name from `CHELA_AGENT_ID`: absent is `chela` (the ping-reply
+/// default), non-UTF-8 is refused (never silently defaulted), and any invalid value is
+/// refused by [`validate_agent_id`].
+pub(crate) fn agent_id_from_env() -> Result<String, String> {
+    match std::env::var("CHELA_AGENT_ID") {
+        Ok(id) => {
+            validate_agent_id(&id)?;
+            Ok(id)
+        }
+        Err(std::env::VarError::NotPresent) => Ok("chela".to_string()),
+        Err(std::env::VarError::NotUnicode(_)) => Err(
+            "CHELA_AGENT_ID is not valid UTF-8 — refused: the reply scope cannot be named"
+                .to_string(),
+        ),
+    }
+}
+
+/// chela#131 (Amendment A2): the one definition of the reply scope path —
+/// `<stored task-state root>/ping-reply/<agent id>`. `agent_send` creates its reply dirs
+/// here (`<scope>/<uuid>`) and `await_reply` confines to the same scope; both take the
+/// task-state root from the executor's confinement (`task_state_root()`), never from HOME.
+pub(crate) const PING_REPLY_DIR: &str = "ping-reply";
+
+/// chela#131 (Amendment A2): the reply scope — `task_state_root/ping-reply/<agent id>`.
+pub(crate) fn reply_scope(task_state_root: &std::path::Path, agent_id: &str) -> std::path::PathBuf {
+    task_state_root.join(PING_REPLY_DIR).join(agent_id)
+}
+
 /// Parsed top-level fields of one agent YAML. See the module docs for the
 /// subset contract.
 #[derive(Debug, Clone)]
@@ -1275,10 +1315,13 @@ mod tests {
         }
         let _reset = Reset;
         FORCE_UNSUPPORTED.with(|f| f.set(true));
+        // chela#131 A2: a stored root (a path that need not exist) reaches the tmux gate.
+        let ts = std::env::temp_dir().join(format!("chela-a2-ts-{}", std::process::id()));
         let send = crate::run_agent_send(
             &serde_json::json!({"target": "peer", "message": "hi"}),
             4096,
             None,
+            Some(&ts),
         );
         assert!(
             send.is_err_and(|e| e == TMUX_REFUSED),

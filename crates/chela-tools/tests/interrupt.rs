@@ -35,6 +35,55 @@ fn session_token() -> (MutexGuard<'static, ()>, CancellationToken) {
     (guard, token)
 }
 
+/// Sets an environment variable for one test, restoring it on drop. Caller holds the lock.
+struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+
+impl EnvGuard {
+    fn set(key: &'static str, value: &std::ffi::OsStr) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self(key, previous)
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.1 {
+            Some(value) => std::env::set_var(self.0, value),
+            None => std::env::remove_var(self.0),
+        }
+    }
+}
+
+/// chela#131 fix (Amendment A1): scratch HOME, the scratch task-state root the executor's
+/// confinement holds, and the agent's reply dir `<task-state>/ping-reply/<agent>/<tag>`.
+/// HOME and CHELA_AGENT_ID are set and restored on drop.
+fn await_reply_env(tag: &str) -> (EnvGuard, EnvGuard, PathBuf, PathBuf) {
+    let home =
+        std::env::temp_dir().join(format!("chela-int-await-home-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let task_state = home.join(".task-state");
+    let dir = task_state.join("ping-reply/await-test-agent").join(tag);
+    std::fs::create_dir_all(&dir).expect("reply dir");
+    let task_state = task_state
+        .canonicalize()
+        .expect("canonical task-state root");
+    let home_guard = EnvGuard::set("HOME", home.as_os_str());
+    let agent_guard = EnvGuard::set("CHELA_AGENT_ID", std::ffi::OsStr::new("await-test-agent"));
+    (home_guard, agent_guard, task_state, dir)
+}
+
+/// chela#131 fix: an executor whose confinement holds the scratch task-state root first
+/// (the startup shape `ConfinementContext::task_state_root` reads).
+fn await_executor(allowed: BTreeSet<String>, task_state: &std::path::Path) -> ChelaToolExecutor {
+    let confinement =
+        chela_tools::file_ops::ConfinementContext::with_trusted(vec![task_state.to_path_buf()])
+            .expect("confinement over the scratch task-state root");
+    ChelaToolExecutor::new()
+        .with_allowed_tools(allowed)
+        .with_confinement(confinement)
+}
+
 /// `pgrep -fx`: the WHOLE command line must equal `pattern`, so the marker
 /// `sleep N` matches only that sleep — never the shell whose script merely
 /// contains the text (a match on the shell fired before `trap` was set).
@@ -968,9 +1017,7 @@ impl ApiClient for AwaitReplyScript {
 #[test]
 fn interrupt_makes_await_reply_return_interrupted_within_6s() {
     let (_lock, token) = session_token();
-    let dir = std::env::temp_dir().join(format!("chela-int-await-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("workspace");
+    let (_home, _agent, task_state, dir) = await_reply_env("cancel");
 
     let allowed: BTreeSet<String> = BTreeSet::from(["await_reply".to_string()]);
     let mut runtime = ConversationRuntime::new(
@@ -980,7 +1027,7 @@ fn interrupt_makes_await_reply_return_interrupted_within_6s() {
             timeout_secs: 300,
             calls: 0,
         },
-        ChelaToolExecutor::new().with_allowed_tools(allowed),
+        await_executor(allowed, &task_state),
         PermissionPolicy::allow_all(),
         vec!["interrupt test".to_string()],
     )
@@ -1056,9 +1103,7 @@ fn interrupt_makes_await_reply_return_interrupted_within_6s() {
 #[test]
 fn cancellation_wins_over_an_already_elapsed_timeout() {
     let (_lock, token) = session_token();
-    let dir = std::env::temp_dir().join(format!("chela-int-await-elapsed-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("workspace");
+    let (_home, _agent, task_state, dir) = await_reply_env("elapsed");
 
     let allowed: BTreeSet<String> = BTreeSet::from(["await_reply".to_string()]);
     let mut runtime = ConversationRuntime::new(
@@ -1068,7 +1113,7 @@ fn cancellation_wins_over_an_already_elapsed_timeout() {
             timeout_secs: 1,
             calls: 0,
         },
-        ChelaToolExecutor::new().with_allowed_tools(allowed),
+        await_executor(allowed, &task_state),
         PermissionPolicy::allow_all(),
         vec!["interrupt test".to_string()],
     )
@@ -1120,9 +1165,7 @@ fn cancellation_wins_over_an_already_elapsed_timeout() {
 #[test]
 fn reply_that_arrives_during_a_cancelled_sleep_is_reported_interrupted_not_delivered() {
     let (_lock, token) = session_token();
-    let dir = std::env::temp_dir().join(format!("chela-int-await-race-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("workspace");
+    let (_home, _agent, task_state, dir) = await_reply_env("race");
 
     let allowed: BTreeSet<String> = BTreeSet::from(["await_reply".to_string()]);
     let mut runtime = ConversationRuntime::new(
@@ -1132,7 +1175,7 @@ fn reply_that_arrives_during_a_cancelled_sleep_is_reported_interrupted_not_deliv
             timeout_secs: 300,
             calls: 0,
         },
-        ChelaToolExecutor::new().with_allowed_tools(allowed.clone()),
+        await_executor(allowed.clone(), &task_state),
         PermissionPolicy::allow_all(),
         vec!["interrupt test".to_string()],
     )
@@ -1188,7 +1231,7 @@ fn reply_that_arrives_during_a_cancelled_sleep_is_reported_interrupted_not_deliv
             timeout_secs: 300,
             calls: 0,
         },
-        ChelaToolExecutor::new().with_allowed_tools(allowed),
+        await_executor(allowed, &task_state),
         PermissionPolicy::allow_all(),
         vec!["ask again".to_string()],
     )
