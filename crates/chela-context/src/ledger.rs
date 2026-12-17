@@ -158,6 +158,7 @@ impl LedgerError {
         match self {
             Self::Store(e) => e.kind(),
             Self::Clock(_) => "clock",
+            Self::InvalidCwd => "invalid_cwd",
             Self::Inconsistent { .. } => "inconsistent",
             Self::UnreadableStatus { .. } | Self::UnreadableField { .. } => "unreadable_field",
             _ => "ledger",
@@ -4081,15 +4082,15 @@ mod tests {
         let clock = FakeClock::new(1_000);
         block_one(&mut db, &clock, &"r".repeat(300));
         let mut opts = DigestOpts::new(2_000);
-        let d = digest(&db, "/w", &opts).unwrap();
+        let d = digest(&db, &cwd_dir("w"), &opts).unwrap();
         let why = &only_queue(&d).blocked[0].1;
         assert!(why.ends_with('…') && why.chars().count() == 200, "{why}");
         assert!(d.truncated(), "a reason cut by the char cap is truncated");
         assert!(d.render().ends_with("(truncated)\n"));
         opts.max_reason_chars = 300;
-        assert!(!digest(&db, "/w", &opts).unwrap().truncated());
+        assert!(!digest(&db, &cwd_dir("w"), &opts).unwrap().truncated());
         opts.max_reason_chars = 299;
-        assert!(digest(&db, "/w", &opts).unwrap().truncated());
+        assert!(digest(&db, &cwd_dir("w"), &opts).unwrap().truncated());
     }
 
     #[test]
@@ -4111,7 +4112,7 @@ mod tests {
                 "UPDATE ledger_tasks SET {col}={set} WHERE id={id}"
             ))
             .unwrap();
-            let r = digest(&db, "/w", &DigestOpts::new(2_000));
+            let r = digest(&db, &cwd_dir("w"), &DigestOpts::new(2_000));
             assert!(
                 matches!(&r, Err(LedgerError::UnreadableField { task_id, field: f, cause: c })
                     if *task_id >= 1 && *f == field && *c == cause),
