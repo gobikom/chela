@@ -2073,6 +2073,7 @@ CREATE TABLE IF NOT EXISTS proposals (
     )?;
     // chela#1388 P1: task ledger. Tables and triggers install together, in one transaction.
     install_ledger(db, &LEDGER_TRIGGERS)?;
+    migrate_ledger_cwd(db)?;
     // chela#1388 P2: the mailbox, with its indexes and guard triggers, in one transaction.
     install_mailbox(db)?;
     // chela#412 Phase 2: continuation columns
@@ -2243,7 +2244,7 @@ BEGIN SELECT RAISE(ABORT, 'ledger: events are append-only (delete)'); END",
         "ledger_events_typed_no_transition",
         "CREATE TRIGGER ledger_events_typed_no_transition BEFORE INSERT ON ledger_events
 WHEN NEW.kind IS NOT NULL AND (NEW.idempotency_key IS NULL
-  OR NEW.kind NOT IN ('dispatch_started','gate_decision','budget_observation')
+  OR NEW.kind NOT IN ('dispatch_started','gate_decision','budget_observation','migrated_unresolved')
   OR NEW.from_status IS NOT NEW.to_status
   OR NEW.to_status IS NOT (SELECT status FROM ledger_tasks WHERE id = NEW.task_id))
 BEGIN SELECT RAISE(ABORT, 'ledger: typed events need a known kind and a key and record no status change'); END",
@@ -2289,6 +2290,90 @@ pub(crate) fn install_ledger(db: &Connection, triggers: &[(&str, &str)]) -> Resu
     for n in notes {
         let _ = writeln!(stderr(), "chela: {n}");
     }
+    Ok(())
+}
+
+/// Invariant I1-cwd-migration (chela#112): once per database (`PRAGMA user_version` 0 -> 1, set in
+/// the same `BEGIN IMMEDIATE` transaction as the rewrites), every `ledger_tasks.cwd` that resolves
+/// is rewritten to its canonical spelling by a plain `UPDATE`, so the append-only triggers stay
+/// installed and in force. A row that cannot be rewritten (its cwd does not resolve; it is terminal
+/// and so final; the canonical identity is already taken) keeps its cwd and gets one
+/// `migrated_unresolved` event (payload names the reason, never the path), so it is flagged,
+/// never deleted, and a canonical reader never matches it. Run twice, the second pass changes
+/// nothing.
+pub(crate) fn migrate_ledger_cwd(db: &Connection) -> Result<()> {
+    let err = |what: &str, e: rusqlite::Error| ledger_err(&format!("cwd migration {what}"), &e);
+    let version = |db: &Connection| db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+    if version(db).map_err(|e| err("version", e))? != 0 {
+        return Ok(());
+    }
+    db.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| err("begin", e))?;
+    let r = migrate_ledger_cwd_locked(db, &err);
+    if r.is_ok() {
+        return db.execute_batch("COMMIT").map_err(|e| err("commit", e));
+    }
+    if let Err(re) = db.execute_batch("ROLLBACK") {
+        if !db.is_autocommit() {
+            return Err(err("rollback", re));
+        }
+    }
+    r
+}
+
+fn migrate_ledger_cwd_locked(
+    db: &Connection,
+    err: &dyn Fn(&str, rusqlite::Error) -> StoreError,
+) -> Result<()> {
+    // Another opener may have finished while this one waited for the lock.
+    let v: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| err("version", e))?;
+    if v != 0 {
+        return Ok(());
+    }
+    let rows: Vec<(i64, String, String, i64)> = db
+        .prepare("SELECT id, cwd, status, attempt FROM ledger_tasks ORDER BY id")
+        .and_then(|mut q| {
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect()
+        })
+        .map_err(|e| err("read", e))?;
+    let now = LedgerClock::now_ms(&SystemClock).map_err(|e| StoreError::Clock(e.to_string()))?;
+    for (id, cwd, status, attempt) in rows {
+        let real = crate::ledger::canonical_cwd(std::path::Path::new(&cwd))
+            .ok()
+            .and_then(|p| p.into_os_string().into_string().ok());
+        if real.as_deref() == Some(cwd.as_str()) {
+            continue;
+        }
+        let terminal = matches!(status.as_str(), "done" | "failed" | "cancelled");
+        let why = match &real {
+            None => "unresolved",
+            Some(_) if terminal => "terminal",
+            Some(c) => match db
+                .execute("UPDATE ledger_tasks SET cwd=?2 WHERE id=?1", params![id, c])
+            {
+                Ok(_) => continue,
+                Err(e)
+                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) =>
+                {
+                    "conflict"
+                }
+                Err(e) => return Err(err("update", e)),
+            },
+        };
+        db.execute(
+            "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, at_ms, \
+             kind, idempotency_key, payload_json) SELECT ?1, ?2, ?2, ?3, 'cwd-migration', ?4, \
+             'migrated_unresolved', 'cwd-migration-1', ?5 WHERE NOT EXISTS (SELECT 1 FROM \
+             ledger_events WHERE task_id=?1 AND idempotency_key='cwd-migration-1')",
+            params![id, status, attempt, now, format!("{{\"why\":\"{why}\"}}")],
+        )
+        .map_err(|e| err("flag", e))?;
+    }
+    db.pragma_update(None, "user_version", 1)
+        .map_err(|e| err("mark", e))?;
     Ok(())
 }
 

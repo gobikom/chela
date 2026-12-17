@@ -429,11 +429,21 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    const A: &str = "/cwd-a";
     const SECRET: &str = "tasks-secret-value-p1b";
 
     /// `ids` = done, failed, leased, queued, other-cwd; `token` is the leased row's.
     struct Seeded(PathBuf, PathBuf, [i64; 5], String);
+
+    /// A real, canonical directory: the ledger resolves every cwd (chela#112).
+    fn cdir(name: &str) -> String {
+        let dir = std::env::temp_dir().join("chela-tasks-cwd").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::canonicalize(dir).unwrap().to_str().unwrap().to_string()
+    }
+
+    fn a() -> String {
+        cdir("cwd-a")
+    }
 
     fn temp_home(name: &str) -> PathBuf {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -464,7 +474,11 @@ mod tests {
     }
 
     fn take(l: &mut Ledger, owner: &str, start: bool) -> Lease {
-        let lease = l.lease_next(A, "q", owner, 600_000).unwrap().unwrap().lease;
+        let lease = l
+            .lease_next(&a(), "q", owner, 600_000)
+            .unwrap()
+            .unwrap()
+            .lease;
         if start {
             l.start(&lease).unwrap();
         }
@@ -478,11 +492,11 @@ mod tests {
         let mut conn = rusqlite::Connection::open(&db).unwrap();
         chela_context::store::ensure_schema(&conn).unwrap();
         let mut l = Ledger::new(&mut conn, &SystemClock);
-        let done = sub(&mut l, A, "key-done", r#"{"s":1}"#);
+        let done = sub(&mut l, &a(), "key-done", r#"{"s":1}"#);
         let lease = take(&mut l, "worker:a", true);
         let result_json = r#"{"ok":true}"#.to_string();
         l.complete(&lease, Outcome::Done { result_json }).unwrap();
-        let failed = sub(&mut l, A, "key-fail", r#"{"s":2}"#);
+        let failed = sub(&mut l, &a(), "key-fail", r#"{"s":2}"#);
         let (lease, reason) = (take(&mut l, "worker:a", true), format!("boom {SECRET}"));
         l.complete(
             &lease,
@@ -492,11 +506,11 @@ mod tests {
             },
         )
         .unwrap();
-        let leased = sub(&mut l, A, "key-lease", r#"{"s":3}"#);
+        let leased = sub(&mut l, &a(), "key-lease", r#"{"s":3}"#);
         let token = take(&mut l, "worker:b", false).token;
         let spec = format!(r#"{{"t":"{}","pw":"{SECRET}"}}"#, ghp());
-        let queued = sub(&mut l, A, "key-q", &spec);
-        let other = sub(&mut l, "/cwd-b", "key-other", "{}");
+        let queued = sub(&mut l, &a(), "key-q", &spec);
+        let other = sub(&mut l, &cdir("cwd-b"), "key-other", "{}");
         let payload = r#"{"p":"payload-marker"}"#;
         let kind = EventKind::GateDecision;
         l.append_event(leased, kind, payload, Some("d-1"), "idem-1", "orchestrator")
@@ -523,7 +537,7 @@ mod tests {
 
     /// stdout of a run that must exit clean in cwd `A`.
     fn ok(db: &Path, line: &str) -> String {
-        let (code, out, err) = run_args(db, A, line);
+        let (code, out, err) = run_args(db, &a(), line);
         assert_eq!(code, ExitCode::Clean, "{line}: {err}");
         out
     }
@@ -599,7 +613,7 @@ mod tests {
         let db = home.join("sessions.db");
         let want = format!("chela tasks: no session store at {}\n", db.display());
         let failed = (ExitCode::TaskFailed, String::new(), want);
-        assert_eq!(run_args(&db, A, "list"), failed);
+        assert_eq!(run_args(&db, &a(), "list"), failed);
         assert!(!db.exists());
         let _ = fs::remove_dir_all(&home);
     }
@@ -614,10 +628,13 @@ mod tests {
         let before = fs::read(&db).unwrap();
         let want = format!("chela tasks: no task ledger in {}\n", db.display());
         let (ok, failed) = (ExitCode::Clean, ExitCode::TaskFailed);
-        assert_eq!(run_args(&db, A, "list"), (ok, String::new(), want.clone()));
+        assert_eq!(
+            run_args(&db, &a(), "list"),
+            (ok, String::new(), want.clone())
+        );
         let empty = (ok, "[]\n".to_string(), want.clone());
-        assert_eq!(run_args(&db, A, "list --json"), empty);
-        assert_eq!(run_args(&db, A, "show 1"), (failed, String::new(), want));
+        assert_eq!(run_args(&db, &a(), "list --json"), empty);
+        assert_eq!(run_args(&db, &a(), "show 1"), (failed, String::new(), want));
         assert_eq!(
             (fs::read(&db).unwrap(), files_of(&home)),
             (before, vec![name])
@@ -647,7 +664,7 @@ mod tests {
             (v.as_array().unwrap().len(), &v[0]["id"]),
             (1, &json!(failed))
         );
-        assert_eq!(run_args(&s.1, "/cwd-c", "list").1, "0 tasks\n");
+        assert_eq!(run_args(&s.1, &cdir("cwd-c"), "list").1, "0 tasks\n");
         let _ = fs::remove_dir_all(&s.0);
     }
 
@@ -660,11 +677,17 @@ mod tests {
             out.starts_with(&first) && out.ends_with("2 tasks\n"),
             "{out}"
         );
-        assert!(out.lines().next().unwrap().ends_with("  /cwd-b"), "{out}");
+        assert!(
+            out.lines()
+                .next()
+                .unwrap()
+                .ends_with(&format!("  {}", cdir("cwd-b"))),
+            "{out}"
+        );
         let v = json_of(&s.1, "list --all-cwd --json");
         assert_eq!(
             (v.as_array().unwrap().len(), &v[0]["cwd"]),
-            (5, &json!("/cwd-b"))
+            (5, &json!(cdir("cwd-b")))
         );
         let _ = fs::remove_dir_all(&s.0);
     }
@@ -675,10 +698,13 @@ mod tests {
         let other = s.2[4];
         let msg = "chela tasks: no such task in this cwd (use --all-cwd)\n".to_string();
         let none = (ExitCode::TaskFailed, String::new(), msg);
-        assert_eq!(run_args(&s.1, A, &format!("show {other}")), none);
-        assert_eq!(run_args(&s.1, A, "show 999999"), none);
+        assert_eq!(run_args(&s.1, &a(), &format!("show {other}")), none);
+        assert_eq!(run_args(&s.1, &a(), "show 999999"), none);
         let out = ok(&s.1, &format!("show {other} --all-cwd"));
-        let head = format!("task {other}  queued  attempt 0/3\ncwd: /cwd-b\n");
+        let head = format!(
+            "task {other}  queued  attempt 0/3\ncwd: {}\n",
+            cdir("cwd-b")
+        );
         assert!(out.starts_with(&head), "{out}");
         let _ = fs::remove_dir_all(&s.0);
     }
@@ -723,7 +749,7 @@ mod tests {
             "list".into(),
             "list --json --all-cwd".into(),
         ] {
-            let (code, out, err) = run_args(&s.1, A, &line);
+            let (code, out, err) = run_args(&s.1, &a(), &line);
             assert_eq!(code, ExitCode::Clean, "{err}");
             assert!(!out.contains(&s.3) && !err.contains(&s.3), "{line}");
             assert!(!out.contains("payload-marker"), "{line}: {out}");
@@ -859,7 +885,7 @@ mod tests {
         );
         for line in ["list", "list --json", "show 1"] {
             assert_eq!(
-                run_args(&db, A, line),
+                run_args(&db, &a(), line),
                 (ExitCode::TaskFailed, String::new(), want.clone()),
                 "{line}"
             );
@@ -874,7 +900,7 @@ mod tests {
             "CREATE TABLE ledger_tasks (x); CREATE TABLE ledger_events (y)",
         );
         for line in ["list", "show 1"] {
-            let (code, out, err) = run_args(&db, A, line);
+            let (code, out, err) = run_args(&db, &a(), line);
             assert!(
                 code == ExitCode::TaskFailed && out.is_empty(),
                 "{line}: {err}"
@@ -901,7 +927,14 @@ mod tests {
         let s = seed("closed");
         let mut err = Vec::new();
         let r = SecretRedactor::new(&Default::default());
-        let code = run_with(&parse("list").unwrap(), &s.1, A, &r, &mut Closed, &mut err);
+        let code = run_with(
+            &parse("list").unwrap(),
+            &s.1,
+            &a(),
+            &r,
+            &mut Closed,
+            &mut err,
+        );
         let err = String::from_utf8(err).unwrap();
         assert_eq!(
             (code, err.as_str()),
@@ -923,7 +956,7 @@ mod tests {
         chela_context::store::ensure_schema(&conn).unwrap();
         let mut l = Ledger::new(&mut conn, &SystemClock);
         let task = |key: &str| NewTask {
-            cwd: "/v-cwd".into(),
+            cwd: cdir("v-cwd"),
             queue: "v-queue".into(),
             dedupe_key: Some(format!("v-key{key}")),
             batch_id: Some("v-batch".into()),
@@ -932,7 +965,7 @@ mod tests {
         };
         let failed = l.submit(&task("1"), "v-actor").unwrap().id;
         let lease = l
-            .lease_next("/v-cwd", "v-queue", "v-owner", 600_000)
+            .lease_next(&cdir("v-cwd"), "v-queue", "v-owner", 600_000)
             .unwrap()
             .unwrap()
             .lease;
@@ -946,7 +979,7 @@ mod tests {
         )
         .unwrap();
         let leased = l.submit(&task("2"), "v-actor").unwrap().id;
-        l.lease_next("/v-cwd", "v-queue", "v-owner", 600_000)
+        l.lease_next(&cdir("v-cwd"), "v-queue", "v-owner", 600_000)
             .unwrap()
             .unwrap();
         l.append_event(
@@ -978,7 +1011,7 @@ mod tests {
                 let o = parse(&format!("{cmd} --all-cwd{json}")).unwrap();
                 let mut out = Vec::new();
                 assert_eq!(
-                    run_with(&o, &db, A, &r, &mut out, &mut Vec::new()),
+                    run_with(&o, &db, &a(), &r, &mut out, &mut Vec::new()),
                     ExitCode::Clean
                 );
                 all[i].push_str(&String::from_utf8(out).unwrap());

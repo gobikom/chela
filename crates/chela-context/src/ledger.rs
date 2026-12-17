@@ -29,6 +29,13 @@
 //! **Scheduling namespace.** `(cwd, queue)` is the scheduling key, `cwd` being the submitter's
 //! canonical directory. Dedupe never spans it: the same queue name in two cwds is two queues.
 //!
+//! **Invariant I1-cwd (chela#112).** Intake stores `cwd` only as [`canonical_cwd`] resolves it
+//! (`fs::canonicalize`, UTF-8); a cwd that does not resolve is `InvalidCwd` and writes nothing.
+//! `lease_next`, `reclaim_expired` and `digest` resolve the cwd they are given the same way
+//! before matching, so an alias (`/a/../b`, a symlink) reads the rows of its real directory and
+//! a planted spelling matches nothing. Rows older than this rule are handled once, at schema
+//! open, by `store::migrate_ledger_cwd`.
+//!
 //! Intake duplicate rule: identity = `(cwd, queue, dedupe_key)`; match = byte-equal `spec_json`
 //! AND equal `batch_id` AND equal `max_attempts`. Existing identity + match → reuse
 //! (`created: false`, whatever the row's status); existing identity + no match →
@@ -45,6 +52,21 @@ use rusqlite::{params, Connection, OptionalExtension, ToSql};
 use crate::store::StoreError;
 
 const MAX_SPEC_BYTES: usize = 64 * 1024;
+
+/// The canonical (absolute, symlink-free) spelling of `cwd`, as the one string every ledger
+/// intake and scheduling read uses. A missing or non-UTF-8 path is `InvalidCwd`.
+pub fn canonical_cwd(cwd: &std::path::Path) -> Result<std::path::PathBuf, LedgerError> {
+    let real = std::fs::canonicalize(cwd).map_err(|_| LedgerError::InvalidCwd)?;
+    real.to_str().ok_or(LedgerError::InvalidCwd)?;
+    Ok(real)
+}
+
+fn canon_str(cwd: &str) -> Result<String, LedgerError> {
+    let real = canonical_cwd(std::path::Path::new(cwd))?;
+    real.into_os_string()
+        .into_string()
+        .map_err(|_| LedgerError::InvalidCwd)
+}
 
 #[derive(Debug)]
 pub enum LedgerError {
@@ -66,6 +88,9 @@ pub enum LedgerError {
         source: Box<LedgerError>,
     },
     InvalidSpec(String),
+    /// A cwd that does not exist, is not UTF-8, or cannot be canonicalized (chela#112). Names no
+    /// path: the submitter's string is data, not a message.
+    InvalidCwd,
     SpecTooLarge,
     InvalidTtl,
     Entropy(std::io::Error),
@@ -100,6 +125,7 @@ impl Display for LedgerError {
             ),
             Self::Batch { index, .. } => write!(f, "ledger: batch item {index} failed"),
             Self::InvalidSpec(why) => write!(f, "ledger: invalid task: {why}"),
+            Self::InvalidCwd => write!(f, "ledger: cwd does not exist or cannot be canonicalized"),
             Self::SpecTooLarge => write!(f, "ledger: spec_json exceeds {MAX_SPEC_BYTES} bytes"),
             Self::InvalidTtl => write!(f, "ledger: lease ttl must be positive and not overflow"),
             Self::Entropy(e) => write!(f, "ledger: no OS entropy for a lease token: {e}"),
@@ -447,7 +473,7 @@ impl<'a> Ledger<'a> {
         }
         let tx = crate::store::write_transaction(self.db)?;
         let now = self.clock.now_ms()?;
-        let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
+        let mut seen: HashSet<(String, String, String)> = HashSet::new();
         let mut out = Vec::with_capacity(ts.len());
         for (index, t) in ts.iter().enumerate() {
             let fail = |e: LedgerError| LedgerError::Batch {
@@ -455,8 +481,13 @@ impl<'a> Ledger<'a> {
                 source: Box::new(e),
             };
             validate(t).map_err(fail)?;
+            let canon = NewTask {
+                cwd: canon_str(&t.cwd).map_err(fail)?,
+                ..t.clone()
+            };
+            let t = &canon;
             if let Some(key) = t.dedupe_key.as_deref() {
-                if !seen.insert((t.cwd.as_str(), t.queue.as_str(), key)) {
+                if !seen.insert((t.cwd.clone(), t.queue.clone(), key.to_owned())) {
                     // The first occurrence was inserted or reused above, so the row exists.
                     let found = prior(&tx, t, key).and_then(|p| p.ok_or(LedgerError::NotFound));
                     let id = found.map_err(fail)?.0;
@@ -479,6 +510,7 @@ impl<'a> Ledger<'a> {
         ttl_ms: i64,
     ) -> Result<Option<Leased>, LedgerError> {
         need(owner, "owner")?;
+        let cwd = canon_str(cwd)?;
         let tx = crate::store::write_transaction(self.db)?;
         let now = self.clock.now_ms()?;
         let expires_ms = check_ttl(now, ttl_ms)?;
@@ -604,6 +636,7 @@ impl<'a> Ledger<'a> {
         actor: &str,
     ) -> Result<Reclaimed, LedgerError> {
         need(actor, "actor")?;
+        let cwd = canon_str(cwd)?;
         let tx = crate::store::write_transaction(self.db)?;
         let now = self.clock.now_ms()?;
         let due = {
@@ -1251,7 +1284,8 @@ fn count_col(r: &rusqlite::Row, idx: usize, task_id: i64) -> Result<u64, LedgerE
 /// empty digest; exactly one of the two is `Inconsistent`, as for `chela tasks`.
 ///
 /// **Invariant P6-digest (chela#43 P6-a).** `digest` reads only rows whose `cwd` equals the
-/// argument byte for byte, the way intake stored it (it does not canonicalize), in one deferred
+/// canonical spelling of the argument ([`canonical_cwd`], chela#112; a cwd that does not resolve
+/// is `InvalidCwd`), the way intake stored it, in one deferred
 /// (read) transaction: it takes no write lock and changes no row (in WAL mode it does not wait
 /// for a writer). Its output is bounded by [`DigestOpts`], and queue names and reasons are
 /// sanitized as `sanitize_cut` says; that is not a claim of prompt safety, the P6-c frame
@@ -1259,6 +1293,8 @@ fn count_col(r: &rusqlite::Row, idx: usize, task_id: i64) -> Result<u64, LedgerE
 /// queue a cap leaves out. A reason cut by the SQL prefix or at a NUL byte ends in `…` and
 /// sets `truncated`.
 pub fn digest(db: &Connection, cwd: &str, opts: &DigestOpts) -> Result<LedgerDigest, LedgerError> {
+    let cwd = canon_str(cwd)?;
+    let cwd = cwd.as_str();
     let tx = db.unchecked_transaction()?;
     let has = |name: &str| -> rusqlite::Result<bool> {
         let sql = "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name = ?1 COLLATE NOCASE";
@@ -1363,7 +1399,7 @@ pub fn digest(db: &Connection, cwd: &str, opts: &DigestOpts) -> Result<LedgerDig
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{ensure_schema, install_ledger, LEDGER_TRIGGERS};
+    use crate::store::{ensure_schema, install_ledger, migrate_ledger_cwd, LEDGER_TRIGGERS};
     use std::path::PathBuf;
 
     const UPD_MSG: &str = "ledger: terminal task is final (update)";
@@ -1869,9 +1905,17 @@ mod tests {
 
     // ---- P1-a1b: intake and reads ----
 
+    /// A real, canonical directory named `name` under the temp dir (chela#112: intake and every
+    /// scheduling read resolve the cwd, so a test cwd has to exist).
+    fn cwd_dir(name: &str) -> String {
+        let dir = std::env::temp_dir().join("chela-ledger-cwd").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        canonical_cwd(&dir).unwrap().to_str().unwrap().to_string()
+    }
+
     fn task(key: Option<&str>, spec: &str) -> NewTask {
         NewTask {
-            cwd: "/w".into(),
+            cwd: cwd_dir("w"),
             queue: "q".into(),
             dedupe_key: key.map(Into::into),
             batch_id: None,
@@ -2047,7 +2091,7 @@ mod tests {
         let mut db = open("in-cwds");
         let a = task(Some("k"), r#"{"a":1}"#);
         let b = NewTask {
-            cwd: "/other".into(),
+            cwd: cwd_dir("other"),
             spec_json: r#"{"b":1}"#.into(),
             ..a.clone()
         };
@@ -2055,7 +2099,7 @@ mod tests {
         let ib = submit(&mut db, &b).unwrap();
         assert!(ia.created && ib.created && ia.id != ib.id);
         let f = ListFilter {
-            cwd: Some("/w".into()),
+            cwd: Some(cwd_dir("w")),
             ..ListFilter::default()
         };
         let rows = list(&db, &f).unwrap();
@@ -2194,10 +2238,10 @@ mod tests {
         let ids: Vec<i64> = batch(
             &mut db,
             &[
-                mk("/a", "q1", Some("b1")),
-                mk("/a", "q2", None),
-                mk("/b", "q1", Some("b1")),
-                mk("/a", "q1", None),
+                mk(&cwd_dir("a"), "q1", Some("b1")),
+                mk(&cwd_dir("a"), "q2", None),
+                mk(&cwd_dir("b"), "q1", Some("b1")),
+                mk(&cwd_dir("a"), "q1", None),
             ],
         )
         .unwrap()
@@ -2211,7 +2255,7 @@ mod tests {
         assert_eq!(pick(d()), vec![ids[3], ids[2], ids[1], ids[0]]);
         assert_eq!(
             pick(ListFilter {
-                cwd: Some("/a".into()),
+                cwd: Some(cwd_dir("a")),
                 ..d()
             }),
             vec![ids[3], ids[1], ids[0]]
@@ -2238,7 +2282,7 @@ mod tests {
             vec![ids[2], ids[1], ids[0]]
         );
         let combined = ListFilter {
-            cwd: Some("/a".into()),
+            cwd: Some(cwd_dir("a")),
             queue: Some("q1".into()),
             status: Some(TaskStatus::Queued),
             ..d()
@@ -2247,7 +2291,7 @@ mod tests {
         // Filters apply before LIMIT: the one /b row is found even with limit 1.
         assert_eq!(
             pick(ListFilter {
-                cwd: Some("/b".into()),
+                cwd: Some(cwd_dir("b")),
                 limit: 1,
                 ..d()
             }),
@@ -2456,7 +2500,7 @@ mod tests {
 
     fn take(db: &mut Connection, clock: &FakeClock) -> Leased {
         lg(db, clock)
-            .lease_next("/w", "q", "w1", TTL)
+            .lease_next(&cwd_dir("w"), "q", "w1", TTL)
             .unwrap()
             .expect("a leasable task")
     }
@@ -2543,7 +2587,7 @@ mod tests {
             assert!(seen.insert(t));
         }
         assert!(lg(&mut db, &clock)
-            .lease_next("/w", "q", "w1", TTL)
+            .lease_next(&cwd_dir("w"), "q", "w1", TTL)
             .unwrap()
             .is_none());
     }
@@ -2580,23 +2624,32 @@ mod tests {
         let mut db = open("b29");
         let clock = FakeClock::new(1_000);
         let mut a = task(Some("k"), r#"{"n":1}"#);
-        a.cwd = "/a".into();
+        a.cwd = cwd_dir("a");
         let mut b = task(Some("k"), r#"{"n":2}"#);
-        b.cwd = "/b".into();
+        b.cwd = cwd_dir("b");
         let ia = submit(&mut db, &a).unwrap().id;
         let ib = submit(&mut db, &b).unwrap().id;
         let mut ledger = lg(&mut db, &clock);
-        let got = ledger.lease_next("/a", "q", "w", TTL).unwrap().unwrap();
+        let got = ledger
+            .lease_next(&cwd_dir("a"), "q", "w", TTL)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (got.lease.task_id, got.spec_json.as_str()),
             (ia, r#"{"n":1}"#)
         );
-        assert!(ledger.lease_next("/a", "q", "w", TTL).unwrap().is_none());
         assert!(ledger
-            .lease_next("/a", "other", "w", TTL)
+            .lease_next(&cwd_dir("a"), "q", "w", TTL)
             .unwrap()
             .is_none());
-        let got = ledger.lease_next("/b", "q", "w", TTL).unwrap().unwrap();
+        assert!(ledger
+            .lease_next(&cwd_dir("a"), "other", "w", TTL)
+            .unwrap()
+            .is_none());
+        let got = ledger
+            .lease_next(&cwd_dir("b"), "q", "w", TTL)
+            .unwrap()
+            .unwrap();
         assert_eq!(got.lease.task_id, ib);
     }
 
@@ -2605,13 +2658,13 @@ mod tests {
         let mut db = open("t5");
         let clock = FakeClock::new(1_000);
         assert!(lg(&mut db, &clock)
-            .lease_next("/w", "q", "w", TTL)
+            .lease_next(&cwd_dir("w"), "q", "w", TTL)
             .unwrap()
             .is_none());
         add(&mut db, "{}", 3);
         let before = counts(&db);
         is(
-            lg(&mut db, &clock).lease_next("/w", "q", "", TTL),
+            lg(&mut db, &clock).lease_next(&cwd_dir("w"), "q", "", TTL),
             "InvalidSpec",
         );
         assert_eq!(counts(&db), before);
@@ -2626,7 +2679,10 @@ mod tests {
         let mut ledger = lg(&mut db, &clock);
         is(ledger.unblock(id, ""), "InvalidSpec");
         is(ledger.cancel(id, "", "r"), "InvalidSpec");
-        is(ledger.reclaim_expired("/w", "q", ""), "InvalidSpec");
+        is(
+            ledger.reclaim_expired(&cwd_dir("w"), "q", ""),
+            "InvalidSpec",
+        );
         assert_eq!(row(&db, id).status, TaskStatus::Queued);
     }
 
@@ -2639,14 +2695,14 @@ mod tests {
         let before = (state(&db, 1), state(&db, 2));
         for ttl in [0, -1, i64::MIN] {
             is(
-                lg(&mut db, &clock).lease_next("/w", "q", "w", ttl),
+                lg(&mut db, &clock).lease_next(&cwd_dir("w"), "q", "w", ttl),
                 "InvalidTtl",
             );
             is(lg(&mut db, &clock).heartbeat(&l, ttl), "InvalidTtl");
         }
         clock.set(i64::MAX - 10);
         is(
-            lg(&mut db, &clock).lease_next("/w", "q", "w", 11),
+            lg(&mut db, &clock).lease_next(&cwd_dir("w"), "q", "w", 11),
             "InvalidTtl",
         );
         is(lg(&mut db, &clock).heartbeat(&l, 11), "InvalidTtl");
@@ -2713,7 +2769,7 @@ mod tests {
         let old = running(&mut db, &clock);
         clock.advance(TTL);
         let r = lg(&mut db, &clock)
-            .reclaim_expired("/w", "q", "sweep")
+            .reclaim_expired(&cwd_dir("w"), "q", "sweep")
             .unwrap();
         assert_eq!(r.requeued, [old.task_id]);
         let new = take(&mut db, &clock).lease;
@@ -2734,12 +2790,12 @@ mod tests {
         let l = take(&mut db, &clock).lease;
         clock.advance(TTL - 1);
         let r = lg(&mut db, &clock)
-            .reclaim_expired("/w", "q", "sweep")
+            .reclaim_expired(&cwd_dir("w"), "q", "sweep")
             .unwrap();
         assert_eq!(r, Reclaimed::default(), "a live lease is not reclaimed");
         clock.advance(1);
         let r = lg(&mut db, &clock)
-            .reclaim_expired("/w", "q", "sweep")
+            .reclaim_expired(&cwd_dir("w"), "q", "sweep")
             .unwrap();
         assert_eq!((r.requeued, r.failed), (vec![id], vec![]));
         let (row_, ev) = state(&db, id);
@@ -2762,7 +2818,7 @@ mod tests {
         let l = running(&mut db, &clock);
         clock.advance(5 * TTL);
         let r = lg(&mut db, &clock)
-            .reclaim_expired("/w", "q", "sweep")
+            .reclaim_expired(&cwd_dir("w"), "q", "sweep")
             .unwrap();
         assert_eq!(r.requeued, [l.task_id]);
         let ev = events(&db, l.task_id).unwrap();
@@ -2795,12 +2851,12 @@ mod tests {
         lg(&mut db, &clock).start(&l).unwrap();
         clock.advance(TTL);
         let r = lg(&mut db, &clock)
-            .reclaim_expired("/w", "q", "sweep")
+            .reclaim_expired(&cwd_dir("w"), "q", "sweep")
             .unwrap();
         assert_eq!((r.requeued, r.failed), (vec![], vec![id]));
         assert_exhausted(&db, id, TaskStatus::Running);
         let r = lg(&mut db, &clock)
-            .reclaim_expired("/w", "q", "sweep")
+            .reclaim_expired(&cwd_dir("w"), "q", "sweep")
             .unwrap();
         assert_eq!(r, Reclaimed::default());
     }
@@ -2813,7 +2869,7 @@ mod tests {
         take(&mut db, &clock);
         clock.advance(TTL);
         let r = lg(&mut db, &clock)
-            .reclaim_expired("/w", "q", "sweep")
+            .reclaim_expired(&cwd_dir("w"), "q", "sweep")
             .unwrap();
         assert_eq!(r.failed, [id]);
         assert_exhausted(&db, id, TaskStatus::Leased);
@@ -2827,23 +2883,23 @@ mod tests {
         other.queue = "q2".into();
         let o = submit(&mut db, &other).unwrap().id;
         let mut elsewhere = task(None, "{}");
-        elsewhere.cwd = "/x".into();
+        elsewhere.cwd = cwd_dir("x");
         let e = submit(&mut db, &elsewhere).unwrap().id;
         let mine = add(&mut db, "{}", 3);
         let got = take(&mut db, &clock).lease.task_id;
         assert_eq!(got, mine, "lease_next(/w, q) sees only its queue");
         lg(&mut db, &clock)
-            .lease_next("/w", "q2", "w", TTL)
+            .lease_next(&cwd_dir("w"), "q2", "w", TTL)
             .unwrap()
             .unwrap();
         lg(&mut db, &clock)
-            .lease_next("/x", "q", "w", TTL)
+            .lease_next(&cwd_dir("x"), "q", "w", TTL)
             .unwrap()
             .unwrap();
         clock.advance(TTL);
         let before = (state(&db, o), state(&db, e));
         let r = lg(&mut db, &clock)
-            .reclaim_expired("/w", "q", "sweep")
+            .reclaim_expired(&cwd_dir("w"), "q", "sweep")
             .unwrap();
         assert_eq!(r.requeued, [mine]);
         assert_eq!((state(&db, o), state(&db, e)), before);
@@ -2874,7 +2930,7 @@ mod tests {
         is(lg(&mut db, &clock).complete(&l, done()), "StaleLease");
         assert_eq!(state(&db, l.task_id), before);
         let r = lg(&mut db, &clock)
-            .reclaim_expired("/w", "q", "sweep")
+            .reclaim_expired(&cwd_dir("w"), "q", "sweep")
             .unwrap();
         assert_eq!(r.requeued, [l.task_id]);
     }
@@ -3013,7 +3069,7 @@ mod tests {
         );
         is(lg(&mut db, &clock).block(&l, "again"), "StaleLease");
         assert!(lg(&mut db, &clock)
-            .lease_next("/w", "q", "w", TTL)
+            .lease_next(&cwd_dir("w"), "q", "w", TTL)
             .unwrap()
             .is_none());
         lg(&mut db, &clock).unblock(l.task_id, "op").unwrap();
@@ -3166,11 +3222,13 @@ mod tests {
         is(lg(db, clock).cancel(id, "op", "x"), "AlreadyTerminal");
         clock.advance(10 * TTL);
         assert!(lg(db, clock)
-            .lease_next("/w", "q", "w", TTL)
+            .lease_next(&cwd_dir("w"), "q", "w", TTL)
             .unwrap()
             .is_none());
         assert_eq!(
-            lg(db, clock).reclaim_expired("/w", "q", "s").unwrap(),
+            lg(db, clock)
+                .reclaim_expired(&cwd_dir("w"), "q", "s")
+                .unwrap(),
             Reclaimed::default()
         );
         assert_eq!(state(db, id), before);
@@ -3588,7 +3646,7 @@ mod tests {
         let l = take(&mut db, &clock).lease;
         clock.advance(TTL);
         lg(&mut db, &clock)
-            .reclaim_expired("/w", "q", "sweep")
+            .reclaim_expired(&cwd_dir("w"), "q", "sweep")
             .unwrap();
         let l2 = take(&mut db, &clock).lease;
         assert_eq!((l.attempt, l2.attempt), (1, 2));
@@ -3647,7 +3705,7 @@ mod tests {
         other.queue = "q2".into();
         submit(&mut db, &other).unwrap();
         lg(&mut db, &clock)
-            .lease_next("/w", "q2", "w1", TTL)
+            .lease_next(&cwd_dir("w"), "q2", "w1", TTL)
             .unwrap()
             .unwrap();
         db.execute_batch("PRAGMA ignore_check_constraints=ON")
@@ -3656,14 +3714,14 @@ mod tests {
         db.execute(sql, [id]).unwrap();
         clock.advance(TTL);
         let before = all_events(&db);
-        let r = lg(&mut db, &clock).reclaim_expired("/w", "q", "sweep");
+        let r = lg(&mut db, &clock).reclaim_expired(&cwd_dir("w"), "q", "sweep");
         assert!(
             matches!(r, Err(LedgerError::Inconsistent { task_id, .. }) if task_id == id),
             "{r:?}"
         );
         assert_eq!(all_events(&db), before);
         let r = lg(&mut db, &clock)
-            .reclaim_expired("/w", "q2", "sweep")
+            .reclaim_expired(&cwd_dir("w"), "q2", "sweep")
             .unwrap();
         assert_eq!((r.requeued.len(), r.failed.len()), (1, 0));
     }
@@ -3682,7 +3740,7 @@ mod tests {
         .unwrap();
         let before = state(&db, l.task_id);
         is(
-            lg(&mut db, &clock).reclaim_expired("/w", "q", "sweep"),
+            lg(&mut db, &clock).reclaim_expired(&cwd_dir("w"), "q", "sweep"),
             "Inconsistent",
         );
         assert_eq!(state(&db, l.task_id), before);
@@ -3731,9 +3789,12 @@ mod tests {
     fn digest_empty_and_missing_tables() {
         let opts = DigestOpts::new(5_000);
         let bare = Connection::open_in_memory().unwrap();
-        assert_eq!(digest(&bare, "/w", &opts).unwrap(), LedgerDigest::default());
+        assert_eq!(
+            digest(&bare, &cwd_dir("w"), &opts).unwrap(),
+            LedgerDigest::default()
+        );
         let db = open("dg-empty");
-        let d = digest(&db, "/w", &opts).unwrap();
+        let d = digest(&db, &cwd_dir("w"), &opts).unwrap();
         assert_eq!(d, LedgerDigest::default());
         assert_eq!(d.render(), "ledger: no tasks\n");
     }
@@ -3750,7 +3811,7 @@ mod tests {
         };
         lg(&mut db, &clock).complete(&l.lease, done).unwrap();
         add(&mut db, "{}", 3);
-        let d = digest(&db, "/w", &DigestOpts::new(9_000_000)).unwrap();
+        let d = digest(&db, &cwd_dir("w"), &DigestOpts::new(9_000_000)).unwrap();
         let q = only_queue(&d);
         assert_eq!(q.counts[&TaskStatus::Done], 1);
         assert_eq!(q.counts[&TaskStatus::Queued], 1);
@@ -3769,17 +3830,17 @@ mod tests {
         let l = take(&mut db, &clock);
         let before = state(&db, l.lease.task_id);
         let events_before = all_events(&db);
-        let d = digest(&db, "/w", &DigestOpts::new(1_000 + TTL + 1)).unwrap();
+        let d = digest(&db, &cwd_dir("w"), &DigestOpts::new(1_000 + TTL + 1)).unwrap();
         let q = only_queue(&d);
         assert_eq!(q.expired_unreclaimed, 1);
         assert_eq!(q.earliest_lease_expiry_ms, Some(1_000 + TTL));
         assert_eq!(q.counts[&TaskStatus::Leased], 1);
         assert_eq!(state(&db, l.lease.task_id), before);
         assert_eq!(all_events(&db), events_before);
-        let live = digest(&db, "/w", &DigestOpts::new(1_000 + TTL - 1)).unwrap();
+        let live = digest(&db, &cwd_dir("w"), &DigestOpts::new(1_000 + TTL - 1)).unwrap();
         assert_eq!(only_queue(&live).expired_unreclaimed, 0);
         // The boundary matches reclaim_expired (`<= now`).
-        let edge = digest(&db, "/w", &DigestOpts::new(1_000 + TTL)).unwrap();
+        let edge = digest(&db, &cwd_dir("w"), &DigestOpts::new(1_000 + TTL)).unwrap();
         assert_eq!(only_queue(&edge).expired_unreclaimed, 1);
     }
 
@@ -3792,7 +3853,7 @@ mod tests {
             "A".repeat(10_000)
         );
         block_one(&mut db, &clock, &evil);
-        let d = digest(&db, "/w", &DigestOpts::new(2_000)).unwrap();
+        let d = digest(&db, &cwd_dir("w"), &DigestOpts::new(2_000)).unwrap();
         let why = &only_queue(&d).blocked[0].1;
         assert!(why.starts_with("x [31m y '''rust --- z"), "{why}");
         assert!(!why.chars().any(|c| c.is_control() || c == '`' || c == '~'));
@@ -3813,7 +3874,7 @@ mod tests {
         for i in 0..12 {
             block_one(&mut db, &clock, &format!("why {i}"));
         }
-        let d = digest(&db, "/w", &DigestOpts::new(2_000)).unwrap();
+        let d = digest(&db, &cwd_dir("w"), &DigestOpts::new(2_000)).unwrap();
         let q = only_queue(&d);
         assert_eq!(q.blocked.len(), 5);
         assert_eq!(q.counts[&TaskStatus::Blocked], 12);
@@ -3821,7 +3882,7 @@ mod tests {
         assert_eq!(q.blocked[0].1, "why 0");
         let mut wide = DigestOpts::new(2_000);
         wide.max_blocked_per_queue = 12;
-        let all = digest(&db, "/w", &wide).unwrap();
+        let all = digest(&db, &cwd_dir("w"), &wide).unwrap();
         assert!(!all.truncated && only_queue(&all).blocked.len() == 12);
     }
 
@@ -3835,12 +3896,12 @@ mod tests {
         }
         let mut opts = DigestOpts::new(2_000);
         opts.max_queues = 2;
-        let d = digest(&db, "/w", &opts).unwrap();
+        let d = digest(&db, &cwd_dir("w"), &opts).unwrap();
         let names: Vec<_> = d.queues.iter().map(|q| q.queue.as_str()).collect();
         assert_eq!((names, d.truncated), (vec!["a", "b"], true));
         assert!(d.render().ends_with("(truncated)\n"));
         opts.max_queues = 0;
-        let none = digest(&db, "/w", &opts).unwrap();
+        let none = digest(&db, &cwd_dir("w"), &opts).unwrap();
         assert!(none.queues.is_empty() && none.truncated);
         assert_eq!(none.render(), "(truncated)\n");
     }
@@ -3854,7 +3915,7 @@ mod tests {
             .unwrap();
         db.execute("UPDATE ledger_tasks SET status='leasing' WHERE id=?1", [id])
             .unwrap();
-        let r = digest(&db, "/w", &DigestOpts::new(2_000));
+        let r = digest(&db, &cwd_dir("w"), &DigestOpts::new(2_000));
         assert!(
             matches!(&r, Err(LedgerError::UnreadableStatus { task_id, status })
                 if *task_id == id && status == "leasing"),
@@ -3866,7 +3927,7 @@ mod tests {
         let sql = "UPDATE ledger_tasks SET status=?2 WHERE id=?1";
         let evil = format!("a`\n{}", "z".repeat(500));
         db.execute(sql, params![id, evil]).unwrap();
-        let shown = digest(&db, "/w", &DigestOpts::new(2_000))
+        let shown = digest(&db, &cwd_dir("w"), &DigestOpts::new(2_000))
             .unwrap_err()
             .to_string();
         assert!(
@@ -3892,13 +3953,13 @@ mod tests {
         .unwrap();
         let mut opts = DigestOpts::new(2_000);
         opts.max_queues = 2;
-        let r = digest(&db, "/w", &opts);
+        let r = digest(&db, &cwd_dir("w"), &opts);
         assert!(
             matches!(r, Err(LedgerError::UnreadableStatus { .. })),
             "{r:?}"
         );
         opts.max_queues = 0;
-        assert!(digest(&db, "/w", &opts).is_err());
+        assert!(digest(&db, &cwd_dir("w"), &opts).is_err());
     }
 
     #[test]
@@ -3906,7 +3967,7 @@ mod tests {
         for (drop, keep) in [("ledger_events", "tasks"), ("ledger_tasks", "events")] {
             let db = open(&format!("dg-half-{keep}"));
             db.execute_batch(&format!("DROP TABLE {drop}")).unwrap();
-            let r = digest(&db, "/w", &DigestOpts::new(2_000));
+            let r = digest(&db, &cwd_dir("w"), &DigestOpts::new(2_000));
             assert!(
                 matches!(r, Err(LedgerError::Inconsistent { .. })),
                 "only {keep}: {r:?}"
@@ -3921,17 +3982,17 @@ mod tests {
         let clock = FakeClock::new(1_000);
         block_one(&mut db, &clock, "mine");
         let mut other = task(None, "{}");
-        other.cwd = "/other".into();
+        other.cwd = cwd_dir("other");
         submit(&mut db, &other).unwrap();
         let l = lg(&mut db, &clock)
-            .lease_next("/other", "q", "w1", TTL)
+            .lease_next(&cwd_dir("other"), "q", "w1", TTL)
             .unwrap()
             .unwrap();
         lg(&mut db, &clock).block(&l.lease, "theirs").unwrap();
         let opts = DigestOpts::new(2_000);
-        let w = digest(&db, "/w", &opts).unwrap();
+        let w = digest(&db, &cwd_dir("w"), &opts).unwrap();
         assert_eq!(only_queue(&w).blocked, [(1, "mine".to_string())]);
-        let o = digest(&db, "/other", &opts).unwrap();
+        let o = digest(&db, &cwd_dir("other"), &opts).unwrap();
         assert_eq!(only_queue(&o).blocked, [(2, "theirs".to_string())]);
         assert_eq!(only_queue(&w).blocked(), only_queue(&w).blocked.as_slice());
     }
@@ -3944,7 +4005,7 @@ mod tests {
         block_one(&mut db, &clock, &format!("{}real", " ".repeat(900)));
         block_one(&mut db, &clock, "abc\u{0}def");
         block_one(&mut db, &clock, "plain");
-        let d = digest(&db, "/w", &DigestOpts::new(2_000)).unwrap();
+        let d = digest(&db, &cwd_dir("w"), &DigestOpts::new(2_000)).unwrap();
         let why: Vec<_> = only_queue(&d)
             .blocked
             .iter()
@@ -3954,7 +4015,7 @@ mod tests {
         assert!(d.truncated);
         let mut zero = DigestOpts::new(2_000);
         zero.max_reason_chars = 0;
-        let z = digest(&db, "/w", &zero).unwrap();
+        let z = digest(&db, &cwd_dir("w"), &zero).unwrap();
         assert!(only_queue(&z).blocked.iter().all(|b| b.1.is_empty()));
         assert_eq!(sanitize("anything", 0), "");
     }
@@ -3967,7 +4028,7 @@ mod tests {
             t.queue = q.into();
             submit(&mut db, &t).unwrap();
         }
-        let d = digest(&db, "/w", &DigestOpts::new(2_000)).unwrap();
+        let d = digest(&db, &cwd_dir("w"), &DigestOpts::new(2_000)).unwrap();
         let names: Vec<_> = d.queues().iter().map(QueueDigest::queue).collect();
         // Order is by raw name: "a\nb" < "a'b" < "a`b" < "ok".
         assert_eq!(names, ["a b~", "a'b", "a'b~", "ok"]);
@@ -3988,7 +4049,7 @@ mod tests {
             .busy_timeout(std::time::Duration::from_millis(50))
             .unwrap();
         let t = std::time::Instant::now();
-        let d = digest(&reader, "/w", &DigestOpts::new(2_000)).unwrap();
+        let d = digest(&reader, &cwd_dir("w"), &DigestOpts::new(2_000)).unwrap();
         assert_eq!(only_queue(&d).counts[&TaskStatus::Queued], 1);
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
         assert!(!writer.is_autocommit());
@@ -4001,16 +4062,19 @@ mod tests {
         let mut db = open("dg-cwd");
         add(&mut db, "{}", 3);
         let mut other = task(None, "{}");
-        other.cwd = "/other".into();
+        other.cwd = cwd_dir("other");
         submit(&mut db, &other).unwrap();
         submit(&mut db, &other).unwrap();
         let opts = DigestOpts::new(2_000);
-        let w = digest(&db, "/w", &opts).unwrap();
-        let o = digest(&db, "/other", &opts).unwrap();
+        let w = digest(&db, &cwd_dir("w"), &opts).unwrap();
+        let o = digest(&db, &cwd_dir("other"), &opts).unwrap();
         assert_eq!(only_queue(&w).counts[&TaskStatus::Queued], 1);
         // No dedupe key: the two submissions are two rows.
         assert_eq!(only_queue(&o).counts[&TaskStatus::Queued], 2);
-        assert!(digest(&db, "/nowhere", &opts).unwrap().queues.is_empty());
+        assert!(digest(&db, &cwd_dir("nowhere"), &opts)
+            .unwrap()
+            .queues
+            .is_empty());
     }
 
     #[test]
@@ -4021,8 +4085,8 @@ mod tests {
         add(&mut db, "{}", 3);
         let l = take(&mut db, &clock);
         let opts = DigestOpts::new(1_000 + TTL + 1);
-        let a = digest(&db, "/w", &opts).unwrap().render();
-        let b = digest(&db, "/w", &opts).unwrap().render();
+        let a = digest(&db, &cwd_dir("w"), &opts).unwrap().render();
+        let b = digest(&db, &cwd_dir("w"), &opts).unwrap().render();
         assert_eq!(a, b);
         let want = format!(
             "queue q: leased=1 blocked=1 expired_unreclaimed=1 earliest_lease_expiry_ms={}\n  \
@@ -4031,5 +4095,180 @@ mod tests {
         );
         assert_eq!(a, want);
         let _ = l;
+    }
+
+    // ---- chela#112: canonical cwd ----
+
+    fn at(cwd: &str) -> NewTask {
+        NewTask {
+            cwd: cwd.into(),
+            ..task(None, "{}")
+        }
+    }
+
+    fn cwd_of(db: &Connection, id: i64) -> String {
+        row(db, id).cwd
+    }
+
+    fn insert_raw(db: &Connection, cwd: &str, key: Option<&str>) -> i64 {
+        db.execute(
+            "INSERT INTO ledger_tasks (cwd, queue, dedupe_key, spec_json, status, attempt, \
+             created_ms, updated_ms) VALUES (?1, 'q', ?2, '{}', 'queued', 0, 1, 1)",
+            params![cwd, key],
+        )
+        .unwrap();
+        db.last_insert_rowid()
+    }
+
+    #[test]
+    fn intake_canonicalizes_relative_and_dotdot() {
+        let mut db = open("cwd-dotdot");
+        let base = cwd_dir("dd");
+        cwd_dir("dd/x");
+        let y = cwd_dir("dd/y");
+        let id = submit(&mut db, &at(&format!("{base}/x/../y"))).unwrap().id;
+        assert_eq!(cwd_of(&db, id), y);
+        let here = canonical_cwd(std::path::Path::new(".")).unwrap();
+        let rel = submit(&mut db, &at(".")).unwrap().id;
+        assert_eq!(cwd_of(&db, rel), here.to_str().unwrap());
+    }
+
+    #[test]
+    fn intake_canonicalizes_symlink_alias() {
+        let mut db = open("cwd-link");
+        let real = cwd_dir("lk/real");
+        let link = std::path::Path::new(&cwd_dir("lk")).join("alias");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let id = submit(&mut db, &at(link.to_str().unwrap())).unwrap().id;
+        assert_eq!(cwd_of(&db, id), real);
+    }
+
+    #[test]
+    fn intake_refuses_missing_cwd() {
+        let mut db = open("cwd-missing");
+        let gone = format!("{}/does-not-exist", cwd_dir("ms"));
+        assert!(matches!(
+            submit(&mut db, &at(&gone)),
+            Err(LedgerError::InvalidCwd)
+        ));
+        let r = batch(&mut db, &[task(None, "{}"), at(&gone)]);
+        assert!(matches!(r, Err(LedgerError::Batch { index: 1, .. })));
+        assert_eq!(counts(&db), (0, 0));
+    }
+
+    #[test]
+    fn readers_match_canonical_only() {
+        let mut db = open("cwd-readers");
+        let real = cwd_dir("rd");
+        cwd_dir("rd/x");
+        let alias = format!("{real}/x/..");
+        let clock = FakeClock::new(1_000);
+        submit(&mut db, &at(&real)).unwrap();
+        // A row planted under an alias spelling is never what a canonical reader matches.
+        insert_raw(&db, &alias, None);
+        let opts = DigestOpts::new(2_000);
+        for spelling in [&real, &alias] {
+            let d = digest(&db, spelling, &opts).unwrap();
+            assert_eq!(only_queue(&d).counts[&TaskStatus::Queued], 1, "{spelling}");
+        }
+        let got = lg(&mut db, &clock).lease_next(&alias, "q", "w", TTL);
+        assert_eq!(got.unwrap().unwrap().lease.task_id, 1);
+        assert!(lg(&mut db, &clock)
+            .lease_next(&real, "q", "w", TTL)
+            .unwrap()
+            .is_none());
+        assert!(lg(&mut db, &clock)
+            .reclaim_expired(&alias, "q", "s")
+            .is_ok());
+        let gone = format!("{real}/nope");
+        assert!(matches!(
+            digest(&db, &gone, &opts),
+            Err(LedgerError::InvalidCwd)
+        ));
+        let r = lg(&mut db, &clock).lease_next(&gone, "q", "w", TTL);
+        assert!(matches!(r, Err(LedgerError::InvalidCwd)));
+        let r = lg(&mut db, &clock).reclaim_expired(&gone, "q", "s");
+        assert!(matches!(r, Err(LedgerError::InvalidCwd)));
+    }
+
+    fn snapshot_all(db: &Connection) -> Vec<(i64, String, i64)> {
+        let mut q = db
+            .prepare(
+                "SELECT id, cwd, (SELECT COUNT(*) FROM ledger_events e WHERE e.task_id=t.id) \
+                      FROM ledger_tasks t ORDER BY id",
+            )
+            .unwrap();
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+        rows.unwrap().map(Result::unwrap).collect()
+    }
+
+    fn rerun_migration(db: &Connection) {
+        db.pragma_update(None, "user_version", 0).unwrap();
+        migrate_ledger_cwd(db).unwrap();
+    }
+
+    fn migrated_events(db: &Connection, id: i64) -> Vec<String> {
+        let mut q = db
+            .prepare("SELECT payload_json FROM ledger_events WHERE task_id=?1 AND kind='migrated_unresolved'")
+            .unwrap();
+        let rows = q.query_map([id], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn migration_canonicalizes_existing_rows_once() {
+        let db = open("cwd-mig");
+        let real = cwd_dir("mg");
+        cwd_dir("mg/x");
+        let alias = format!("{real}/x/..");
+        let a = insert_raw(&db, &alias, Some("k1"));
+        let canonical = insert_raw(&db, &real, None);
+        // Same identity as `taken` once canonical: the UPDATE meets UNIQUE, so it is flagged.
+        let taken = insert_raw(&db, &real, Some("k2"));
+        let clash = insert_raw(&db, &alias, Some("k2"));
+        // A terminal row is final: the trigger refuses its update, so it is flagged, not changed.
+        let done = insert_raw(&db, &alias, Some("k3"));
+        db.execute(
+            "UPDATE ledger_tasks SET status='done', terminal_ms=2 WHERE id=?1",
+            [done],
+        )
+        .unwrap();
+        rerun_migration(&db);
+        assert_eq!(cwd_of(&db, a), real);
+        assert_eq!(cwd_of(&db, canonical), real);
+        assert_eq!(cwd_of(&db, taken), real);
+        assert_eq!(cwd_of(&db, clash), alias);
+        assert_eq!(cwd_of(&db, done), alias);
+        assert!(migrated_events(&db, a).is_empty());
+        assert_eq!(migrated_events(&db, clash), [r#"{"why":"conflict"}"#]);
+        assert_eq!(migrated_events(&db, done), [r#"{"why":"terminal"}"#]);
+        // Idempotent, with or without the marker.
+        let once = snapshot_all(&db);
+        migrate_ledger_cwd(&db).unwrap();
+        assert_eq!(snapshot_all(&db), once);
+        rerun_migration(&db);
+        assert_eq!(snapshot_all(&db), once);
+        // The guard triggers were never dropped or loosened.
+        for (name, sql) in LEDGER_TRIGGERS {
+            assert_eq!(trigger_sql(&db, name), sql, "{name}");
+        }
+    }
+
+    #[test]
+    fn migration_marks_unresolvable_rows() {
+        let db = open("cwd-mig-gone");
+        let gone = format!("{}/vanished", cwd_dir("mu"));
+        let id = insert_raw(&db, &gone, Some("k"));
+        let ok = insert_raw(&db, &cwd_dir("mu"), None);
+        rerun_migration(&db);
+        assert_eq!(cwd_of(&db, id), gone, "kept, not deleted");
+        assert_eq!(migrated_events(&db, id), [r#"{"why":"unresolved"}"#]);
+        assert!(migrated_events(&db, ok).is_empty());
+        // Never shown to another cwd, and the digest of the real one does not count it.
+        let d = digest(&db, &cwd_dir("mu"), &DigestOpts::new(2_000)).unwrap();
+        assert_eq!(only_queue(&d).counts[&TaskStatus::Queued], 1);
+        rerun_migration(&db);
+        assert_eq!(migrated_events(&db, id).len(), 1);
     }
 }
