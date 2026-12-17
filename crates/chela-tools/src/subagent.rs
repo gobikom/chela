@@ -1528,23 +1528,27 @@ impl SubagentContext {
         approved: bool,
         spent: &mut Option<f64>,
     ) -> Result<String, ToolError> {
-        if !supported {
-            return Err(ToolError::new(
-                "subagents are refused on this OS: process-tree supervision is unsupported",
-            ));
-        }
-        if let Some((_, error)) = self.launch_refusal() {
-            return Err(error);
-        }
-        if let Some(reason) = self.budget.as_ref().and_then(|b| b.cost_closed()) {
-            return Err(ToolError::new(ProactiveBudget::limit_error(&reason)));
-        }
-        let def = self.definition(&input.subagent_type)?;
-        // The gate charged the spawn budget before this point: a refusal keeps that charge.
+        // The gate charged the spawn budget before this point: every refusal below, on
+        // whichever path, keeps that charge and says so (chela#132).
         let charged = match self.budget {
             Some(_) => "; spawn budget charge applied, no subagent started",
             None => "",
         };
+        if !supported {
+            return Err(ToolError::new(format!(
+                "subagents are refused on this OS: process-tree supervision is unsupported{charged}"
+            )));
+        }
+        if let Some((_, error)) = self.launch_refusal() {
+            return Err(ToolError::new(format!("{error}{charged}")));
+        }
+        if let Some(reason) = self.budget.as_ref().and_then(|b| b.cost_closed()) {
+            return Err(ToolError::new(format!(
+                "{}{charged}",
+                ProactiveBudget::limit_error(&reason)
+            )));
+        }
+        let def = self.definition(&input.subagent_type)?;
         let grant = self.ceiling.admit(&Request::default()).map_err(|v| {
             let error =
                 format!("subagent refused by capability ceiling: {v} ({CEILING_REMEDY}){charged}");
@@ -1593,7 +1597,7 @@ impl SubagentContext {
         let req = child_request(&self.chela_bin, flags, env, stderr);
 
         if let Some((_, error)) = self.launch_refusal() {
-            return Err(error);
+            return Err(ToolError::new(format!("{error}{charged}")));
         }
         self.note(SubagentNote::Start {
             call_id: call_id.to_string(),
@@ -1625,7 +1629,10 @@ impl SubagentContext {
         // stands; this is a run failure with exactly one End note.
         if chela_providers::process_group::shutting_down() {
             end("error", None, None);
-            return Err(self.shutdown_error());
+            return Err(ToolError::new(format!(
+                "{}{charged}",
+                self.shutdown_error()
+            )));
         }
         let cancelled = || {
             self.launch_refusal().is_some()
@@ -1653,10 +1660,10 @@ impl SubagentContext {
             // "spawn interrupted". Only those stops: a real spawn error keeps its cause.
             if e.kind() == std::io::ErrorKind::Interrupted {
                 if chela_providers::process_group::shutting_down() {
-                    return self.shutdown_error();
+                    return ToolError::new(format!("{}{charged}", self.shutdown_error()));
                 }
                 if let Some((_, error)) = self.launch_refusal() {
-                    return error;
+                    return ToolError::new(format!("{error}{charged}"));
                 }
             }
             failed(format!("cannot start {}: {e}", self.chela_bin.display()))
@@ -1675,7 +1682,10 @@ impl SubagentContext {
             panic_guard.mark_reaped();
             end("error", None, None);
             ToolError::new(with_note(
-                format!("cannot start {}: {refused}", self.chela_bin.display()),
+                format!(
+                    "cannot start {}: {refused}{charged}",
+                    self.chela_bin.display()
+                ),
                 note,
             ))
         })?;
@@ -2840,6 +2850,31 @@ mod tests {
             "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
              echo '{{\"status\":\"completed\",\"summary\":\"{summary}\",\"cost\":{{\"usd\":0.5}}}}' > \"$R\""
         )
+    }
+
+    /// chela#114 R1(d) / chela#132: a spawn refusal from `spawn_with` (a program the
+    /// ceiling never approved) is logged to `[agents]`, not only returned.
+    #[test]
+    fn spawn_refusal_is_logged_to_agents() {
+        let f = Fixture::new("refuse-log", "exit 0");
+        let mut ctx = f.ctx();
+        // Exists and is executable, but is not in the ceiling's approved programs.
+        let unapproved = f.dir.join("unapproved-chela");
+        std::fs::write(&unapproved, "#!/bin/sh\nexit 0\n").expect("script");
+        std::fs::set_permissions(&unapproved, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        ctx.chela_bin = unapproved.clone();
+        let error = ctx.run_blocking("c", CALL).expect_err("unapproved program");
+        assert!(error.to_string().contains("refused"), "{error}");
+        let line = format!("[agents] cannot start {}: refused:", unapproved.display());
+        assert!(
+            test_logs().iter().any(|l| l.contains(&line)),
+            "{:?}",
+            test_logs()
+                .iter()
+                .filter(|l| l.contains("cannot start"))
+                .collect::<Vec<_>>()
+        );
     }
 
     /// chela#1178 T4: with process-tree supervision unsupported, `run_parsed_if` refuses
