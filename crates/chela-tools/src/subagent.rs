@@ -3007,7 +3007,10 @@ mod tests {
         assert!(!error.contains("spawn budget"), "{error}");
         let budget = Arc::new(ProactiveBudget::new(crate::budget::Limits::default()));
         ctx.budget = Some(Arc::clone(&budget));
-        let error = ctx.run_blocking("c", CALL).expect_err("refused").to_string();
+        let error = ctx
+            .run_blocking("c", CALL)
+            .expect_err("refused")
+            .to_string();
         let charged = "spawn budget charge applied, no subagent started";
         assert!(error.contains(charged), "{error}");
         assert_eq!(budget.spent().spawns, 1, "{error}");
