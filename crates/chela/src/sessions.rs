@@ -240,6 +240,11 @@ fn run_search(
             );
             return ExitCode::TaskFailed;
         }
+        Err(SearchError::Cwd(e)) => {
+            let line = format!("chela sessions: cannot compare a session's directory: {e}");
+            scrubbed(redactor, err, &line);
+            return ExitCode::TaskFailed;
+        }
     };
     for hit in &hits {
         let id = redactor.one_line_safe(&hit.session_id);

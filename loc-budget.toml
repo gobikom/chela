@@ -812,7 +812,8 @@ chela-kernel = 15582
 # 20521 -> 20534 (chela#1433 review round 1, loc_bump): exact +13; fixed root refusal texts, root re-checks after the open and before return, walk seam, pin result.
 # 20429 -> 20473 (chela#1438 chela#1440): exact +44, monitor note routing and the panic kill guard.
 # 20473 -> 20531 (chela#1444 round 1): exact +58, panic guard never acts on a reaped child.
-chela-tools = 20636
+# 20636 -> 20821 (chela#43 P2-c2b v2, loc_bump): cap +185, measured +196 over 20625, msg_send.rs (the msg_send spec with no recipient field, MailboxSender with the parent-call-scoped dedupe key, model-facing texts split transient from permanent with a key-aware retry hint, the unreachable path logged until written) and the executor route (with_mailbox, send_mail behind the enabled gate, the execute_call and execute arms). Measured 20625 at origin/main 82936afc and 20821 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 20821
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1141,7 +1142,8 @@ chela-providers = 12599
 # 10159 -> 10244 (chela#43 P6-a fix round 1, loc_bump): exact +85, half-present ledger error, UnreadableStatus, private digest fields with getters, cut-reason and renamed-queue markers. Measured 10159 at b8caf876, 10244 at this head via scripts/loc-gate.sh.
 # 10244 -> 10294 (chela#43 P6-b, loc_bump): exact +50, SessionStore::ledger_probe and LedgerProbe::digest (read-only, 250 ms busy timeout) in store.rs; the #113 fixes in ledger.rs (a char-cap cut sets truncated, UnreadableField names the task and column of a poisoned row). Measured 10244 at origin/main e64d496b, 10294 at this head via scripts/loc-gate.sh.
 # 10294 -> 10352 (chela#43 P6-b fix round 1 for #119, loc_bump): exact +58, the error kind tokens (LedgerError::kind, StoreError::kind), UnreadableField keeping its cause (text_col) and a read-only no-create ledger_probe. Measured 10294 at 53b8c2eb, 10352 at this head via scripts/loc-gate.sh.
-chela-context = 10352
+# 10352 -> 10518 (chela#43 P2-c2b v2, Refs #97 item 2, #92 item 2 and #122, loc_bump): exact +166, the D1 mail fence (render_mail_block with the per-row nonce, end fence and a sender that cannot hold an opener, a closer or an equals sign; mail_nonce; fence_text with constant-size escaping; the matching skeleton, invisible set and forged words incl. the harness markers; forged_at), MAIL_FRAMING on every drained mail message, MailError::is_transient, send storing the recipient cwd string for an equivalent cwd, and cwd_same surfacing canonicalize errors (send, search via SearchError::Cwd, session_messages). Measured 10352 at origin/main 82936afc and 10518 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-context = 10518
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1964,7 +1966,8 @@ chela-tui = 4500
 # 20120 -> 20136 (chela#43 P3-b1b-1 fix round 1 A1, loc_bump): exact +16 net, subagent_ceiling (the call site's Capabilities from the parsed options, config and confinement), the startup admit probe, and subagent_roots_canonical (a subagent refuses a non-canonical trusted root); the legacy argv builders moved to cfg(test). Measured 20120 at origin/main 563e437d and 20136 at this head via scripts/loc-gate.sh. No cap lowered.
 # 20136 -> 20139 (chela#43 P3-b1b-2, loc_bump): exact +3, subagent_ceiling's final-session parameter, its call-site argument, and the comment on the with_subagents block moved after the last session-store re-open.
 # 20139 -> 20149 (chela#43 P6-b incl. fix round 1, resynced onto main d021c0a4 after #117): exact +10, main.rs hands config.ledger_digest() (off when hermetic) to the runtime (+7) and the hermetic-forces-off note (+3). Measured on the merged tree via scripts/loc-gate.sh.
-chela = 20149
+# 20149 -> 20211 (chela#43 P2-c2b v2, Refs #118 item 3, loc_bump): exact +62, child_mailbox and its registration, spec push and executor wiring, the parent startup warning msg_send_tier_warning (B14), the agents note when the parent has no session store, and the sessions search cwd error arm. Measured 20149 at origin/main 82936afc and 20211 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 20211
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2342,7 +2345,8 @@ chela = 20149
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 99727
+max = 100151
+# feat/1388-p2c2b-child-msg-send-v2: total 99727 -> 100151, the chela-context, chela-tools and chela raises above (measured +166, +196 and +62). Measured 99727 at origin/main 82936afc and 100151 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p6b-digest-shadow-v2 merged with origin/main d021c0a4 (after #117): total 99431 -> 99727, the P6-b raises (+296: context, hooks, kernel, transport, chela). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p6a-ledger-digest rebuilt on origin/main de1b1f1f (after #107): total 99161 -> 99428, the chela-context raise above (+267). Measured via scripts/loc-gate.sh on this tree. No cap lowered.
 # feat/1388-p3b1b1-ceiling-argv incl. fix round 1: total 99128 -> 99161, the measured total at this head (chela-kernel +28, chela +16, chela-tools -11). Measured 99128 at origin/main 563e437d, 99161 at this head via scripts/loc-gate.sh. No cap lowered.

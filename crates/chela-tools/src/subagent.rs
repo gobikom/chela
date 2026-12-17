@@ -2917,13 +2917,9 @@ mod tests {
         let mut ctx = f.ctx();
         ctx.ceiling = fixture_ceiling(&f.dir, |c| c.session_id = session.map(str::to_owned));
         let _lock = crate::test_env_lock();
-        let before = std::env::var_os(KEY);
-        std::env::set_var(KEY, "stale");
+        let stale = crate::TestEnvVar::set(KEY, "stale");
         let ran = ctx.run_blocking("toolu_sid", CALL);
-        match before {
-            Some(v) => std::env::set_var(KEY, v),
-            None => std::env::remove_var(KEY),
-        }
+        drop(stale);
         ran.expect("ok");
         let seen = std::fs::read_to_string(f.dir.join("sid")).expect("sid");
         (f.argv0(), seen)
