@@ -4218,12 +4218,33 @@ fn subagent_ceiling(
             }
             ceiling
         }
-        None => ceiling,
+        None => {
+            // chela#149 A2: without `paid_budget_usd_per_period` no task guard exists, so a
+            // configured `task_budget_usd` caps neither this session nor its subagents.
+            if config.paid_budget().task_cap_micros.is_some() {
+                eprintln!("[agents] WARNING: task_budget_usd is set but paid_budget_usd_per_period is not: no task budget is enforced, subagents are uncapped");
+            }
+            ceiling
+        }
     };
     for tool in ceiling.dropped_tools() {
         eprintln!("[agents] WARNING: tool {tool:?} is not one CLI token: no subagent gets it");
     }
     Ok(ceiling)
+}
+
+/// chela#43 P3-a2b-2 (I2-budget): the one wiring site of the paid-API task guard. The client
+/// gets it, and the returned `Arc` (the same allocation, `Arc::ptr_eq`) is the one the
+/// subagent ceiling carves from, so the parent's paid calls and every child's carve draw on
+/// one task balance. The parity test calls this function, not a copy of it.
+fn share_paid_budget(
+    client: chela_providers::fallback::FallbackApiClient,
+    guard: Option<Arc<chela_context::paid_budget::TaskGuard>>,
+) -> (
+    chela_providers::fallback::FallbackApiClient,
+    Option<Arc<chela_context::paid_budget::TaskGuard>>,
+) {
+    (client.with_paid_budget(guard.clone()), guard)
 }
 
 /// chela#43 P3-b1b A1 (I2): a subagent (the kernel's render sets
@@ -6339,11 +6360,7 @@ fn build_runtime_with_emitter(
                 }),
         )
     });
-    // chela#43 P3-a2b-2 (I2-budget): keep one Arc for the subagent ceiling before
-    // `with_paid_budget` consumes the Option: the parent's paid calls and a child's carve
-    // then draw on one task balance (Arc::ptr_eq, not a copy).
-    let subagent_budget = paid_budget.clone();
-    let api_client: Box<dyn chela_kernel::ApiClient> = Box::new(
+    let (api_client, subagent_budget) = share_paid_budget(
         chela_tools::fallback_client::wrap_with_fallback(
             api_client,
             &model_for_pricing,
@@ -6352,9 +6369,10 @@ fn build_runtime_with_emitter(
             &allowed,
             use_subscription_auth,
             &secret_redactor,
-        )
-        .with_paid_budget(paid_budget),
+        ),
+        paid_budget,
     );
+    let api_client: Box<dyn chela_kernel::ApiClient> = Box::new(api_client);
 
     let cwd_str = cwd.to_string_lossy();
     if lifetime.and_then(lifetime::Lifetime::checkpoint).is_some() {
@@ -6476,9 +6494,18 @@ fn build_runtime_with_emitter(
             );
             // Probe once: a field that cannot be granted refuses every spawn, so the agent tool
             // is not wired at all (its calls answer "not available") and the reason is printed.
+            // chela#149 A2: a task budget refusal is per spawn (a later task resets the cap), so
+            // it is reported with its own remedy and never disables the agent tool.
             let probed = ceiling.and_then(|c| {
-                let probe = c.admit(&chela_kernel::capability::Request::default());
-                probe.map(|_| c).map_err(|v| v.to_string())
+                use chela_kernel::capability::CeilingViolation as V;
+                match c.admit(&chela_kernel::capability::Request::default()) {
+                    Ok(_) => Ok(c),
+                    Err(v @ (V::BudgetExhausted | V::Budget(_))) => {
+                        eprintln!("[agents] note: {v} at startup (raise task_budget_usd or end the task); the agent tool stays available");
+                        Ok(c)
+                    }
+                    Err(v) => Err(v.to_string()),
+                }
             });
             match probed.map(|c| (c, std::env::current_exe())) {
                 Err(why) => {
@@ -22539,7 +22566,8 @@ mod p3b1b_ceiling_tests {
                 other => return other,
             }
         });
-        let out = child.expect("spawn").wait_with_output().unwrap().stdout;
+        let (child, _reserve) = child.expect("spawn").into_parts();
+        let out = child.wait_with_output().unwrap().stdout;
         let out = String::from_utf8(out).unwrap();
         out.split_terminator('\0').map(str::to_owned).collect()
     }
@@ -23111,10 +23139,11 @@ mod p3b1b_ceiling_tests {
         let ledger = BudgetLedger::new(tmp.path().join("budget.db"), 1_000_000);
         let paid_budget: Option<Arc<TaskGuard>> =
             Some(Arc::new(TaskGuard::new(ledger, None, Some(100))));
-        // main clones the Arc before `with_paid_budget` consumes the Option.
-        let subagent_budget = paid_budget.clone();
-        let client = FallbackApiClient::new("provider".into(), Box::new(NoApi), "m".into())
-            .with_paid_budget(paid_budget);
+        // The real wiring site: main calls this same function.
+        let (client, subagent_budget) = share_paid_budget(
+            FallbackApiClient::new("provider".into(), Box::new(NoApi), "m".into()),
+            paid_budget,
+        );
         let (gh, tmux, c) = (SandboxGh::default(), SandboxTmux::default(), config());
         let roots = confinement(Path::new("/"), &[]);
         let o = interactive(&[]);

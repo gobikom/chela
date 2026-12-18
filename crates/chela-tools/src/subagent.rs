@@ -1554,7 +1554,7 @@ impl SubagentContext {
         let grant = self.ceiling.admit(&Request::default()).map_err(|v| {
             // chela#43 P3-a2b-2 (I2-budget): an exhausted task cap names its own remedy.
             let remedy = match &v {
-                CeilingViolation::BudgetExhausted => BUDGET_REMEDY,
+                CeilingViolation::BudgetExhausted | CeilingViolation::Budget(_) => BUDGET_REMEDY,
                 _ => CEILING_REMEDY,
             };
             let error = format!("subagent refused by capability ceiling: {v} ({remedy}){charged}");
@@ -1660,6 +1660,8 @@ impl SubagentContext {
                         .is_some_and(|a| a.attendance.unattended()))
         };
         let spawned = launch.spawn_with(req, |s| spawn_with_retry(s, cancelled));
+        // chela#149 A2 (D1): `child` holds the charged carve until this frame returns, after
+        // the wait, so a task reset while it runs keeps the carve reserved.
         let mut child = spawned.map_err(|e| {
             end("error", None, None);
             let e = match e {

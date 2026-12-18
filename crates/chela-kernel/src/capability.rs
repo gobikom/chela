@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
-use chela_context::paid_budget::{micros_to_usd, Carve, TaskGuard};
+use chela_context::paid_budget::{micros_to_usd, Carve, ChildReserve, TaskGuard};
 
 /// The nested-spawn tool: never granted to a child.
 const AGENT_TOOL: &str = "agent";
@@ -72,16 +72,6 @@ pub const TASK_BUDGET_ENV: &str = "CHELA_TASK_BUDGET_USD";
 /// Default share of the parent's remaining task allowance carved for a child (D-a).
 pub const DEFAULT_SUBAGENT_BUDGET_SHARE: f64 = 0.25;
 
-/// Clamp a child's budget share into (0, 1] (D-a): NaN or non-positive is the default share,
-/// above one is one. One place so `Ceiling::with_budget` and the config parser agree.
-#[must_use]
-pub fn clamp_subagent_budget_share(share: f64) -> f64 {
-    if share.is_nan() || share <= 0.0 {
-        DEFAULT_SUBAGENT_BUDGET_SHARE
-    } else {
-        share.min(1.0)
-    }
-}
 /// Env the rendered launch data lists for removal, since each can undo a narrowed grant (the
 /// sandbox ones steer mounts and filesystem mode). `spawn_with` applies it.
 const SCRUBBED_ENV: [&str; 5] = [
@@ -470,7 +460,11 @@ impl Ceiling {
     /// (chela#139 fix round 1, A1).
     #[must_use]
     pub fn with_budget(mut self, guard: Arc<TaskGuard>, share: f64) -> (Self, BudgetShare) {
-        let effective = clamp_subagent_budget_share(share);
+        let effective = if share.is_nan() || share <= 0.0 {
+            DEFAULT_SUBAGENT_BUDGET_SHARE
+        } else {
+            share.min(1.0)
+        };
         self.budget = Some((guard, effective));
         let outcome = BudgetShare {
             requested: share,
@@ -960,6 +954,37 @@ pub struct PreparedSpawn {
     carve: Option<Carve>,
 }
 
+/// A child started by [`PreparedSpawn::spawn_with`], with the charged task-budget carve it
+/// holds while it runs (chela#149 A2, D1). Derefs to the [`Child`]. Keep it until the child is
+/// reaped: dropping it tells the task guard the child ended, so a task reset in between keeps
+/// the carve reserved instead of handing it to the next task (I2-budget).
+#[derive(Debug)]
+pub struct SpawnedChild {
+    child: Child,
+    reserve: Option<ChildReserve>,
+}
+
+impl SpawnedChild {
+    /// The child and its reserve, for a caller that tracks the child's end itself.
+    #[must_use]
+    pub fn into_parts(self) -> (Child, Option<ChildReserve>) {
+        (self.child, self.reserve)
+    }
+}
+
+impl std::ops::Deref for SpawnedChild {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for SpawnedChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
 /// What a caller adds to a launch: plain data, each flag and env key on an allow-list
 /// ([`PreparedSpawn::spawn_with`] refuses anything else). `program` must be an absolute,
 /// approved program; `args` are `flag value` pairs from the allowed flags; `env` sets allowed
@@ -1079,9 +1104,9 @@ impl PreparedSpawn {
     /// The inherited env loses every denied key (unless rendered) and keeps the parent's value
     /// of every pinned one. The returned child must be the one the `Spawner` started; one it
     /// started but that is not returned is killed and reaped. A task-budget carve admitted at
-    /// render is charged on the final `Ok`, after the child identity check; every error, drop
-    /// or panic before that point drops the `PreparedSpawn` and refunds it (chela#43 P3-a2b,
-    /// I2-budget).
+    /// render is charged on the final `Ok`, after the child identity check, and stays held by
+    /// the returned [`SpawnedChild`] until it drops; every error, drop or panic before that
+    /// point drops the `PreparedSpawn` and refunds it (chela#43 P3-a2b, I2-budget).
     ///
     /// One canonical form: roots are canonical from admit, the cwd is matched canonically and
     /// the program runs from the canonical path it was approved by. The cwd is opened as a
@@ -1099,7 +1124,7 @@ impl PreparedSpawn {
         self,
         req: SpawnRequest,
         mut spawn: impl FnMut(&mut Spawner) -> std::io::Result<Child>,
-    ) -> Result<Child, SpawnError> {
+    ) -> Result<SpawnedChild, SpawnError> {
         let program = self.check_program(&req.program)?;
         let mut ids = Vec::with_capacity(self.roots.len());
         for root in &self.roots {
@@ -1173,10 +1198,8 @@ impl PreparedSpawn {
             return Err(SpawnError::ForeignChild(stopped.err()));
         }
         spawner.spawned = None; // handed back: the caller owns it now
-        if let Some(carve) = self.carve {
-            carve.charge();
-        }
-        Ok(child)
+        let reserve = self.carve.map(Carve::charge);
+        Ok(SpawnedChild { child, reserve })
     }
 
     /// The canonical program to exec: absolute, and its canonical form (its text if it does not
@@ -2406,6 +2429,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn live_retry_loop_fits_spawner() {
+        let _lock = crate::test_env_lock(); // chela#145 item 4: spawns a child
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ok.sh");
         let mut held = Some(script(&path, "exit 0"));
@@ -2759,6 +2783,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn program_symlink_retarget_after_check_execs_checked_target() {
+        let _lock = crate::test_env_lock(); // chela#145 item 4: spawns a child
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
         let out = base.join("out");
@@ -2785,7 +2810,7 @@ mod tests {
         edit: impl FnOnce(&mut SpawnRequest),
         roots: Vec<PathBuf>,
         mut before: impl FnMut(),
-    ) -> (tempfile::TempDir, Result<Child, SpawnError>) {
+    ) -> (tempfile::TempDir, Result<SpawnedChild, SpawnError>) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("run.sh");
         drop(script(&path, body));
@@ -2801,6 +2826,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn cwd_swapped_between_check_and_exec_refused_or_pinned() {
+        let _lock = crate::test_env_lock(); // chela#145 item 4: spawns a child
         let (_tmp, root, outside) = base_dirs();
         let out = outside.join("pwd.txt");
         let body = format!("pwd -P > '{}'", out.display());
@@ -2847,6 +2873,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn die_with_parent_applied() {
+        let _lock = crate::test_env_lock(); // chela#145 item 4: spawns a child
         use std::os::unix::process::ExitStatusExt;
         // PR_SET_PDEATHSIG fires when the forking thread ends: spawn from a short-lived one.
         let start = |die: bool| {
@@ -2872,6 +2899,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn die_with_parent_applied() {
+        let _lock = crate::test_env_lock(); // chela#145 item 4: spawns a child
         let mut r = request(&[]);
         r.die_with_parent = true;
         let mut got = None;
@@ -2937,6 +2965,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn spawn_twice_errors() {
+        let _lock = crate::test_env_lock(); // chela#145 item 4: spawns a child
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("ok.sh");
         drop(script(&path, "exit 0"));
@@ -2955,6 +2984,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn foreign_child_returned_refused() {
+        let _lock = crate::test_env_lock(); // chela#145 item 4: spawns a child
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("sleep.sh");
         drop(script(&path, "exec sleep 30"));
@@ -3010,6 +3040,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stdio_and_process_group_applied() {
+        let _lock = crate::test_env_lock(); // chela#145 item 4: spawns a child
         use std::io::Write as _;
         let tmp = tempfile::tempdir().unwrap();
         let (out, err) = (tmp.path().join("out"), tmp.path().join("err"));
@@ -3345,6 +3376,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn carve_charged_on_ok_once() {
+        let _lock = crate::test_env_lock();
         let guard = budget_guard(Some(10));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("ok.sh");
@@ -3365,7 +3397,11 @@ mod tests {
         let b = guard.balance();
         assert_eq!((b.spent, b.carved, b.live), (5, 0, 0));
         assert_eq!(guard.remaining(), Some(5));
-        guard.reset().unwrap();
+        // chela#149 A2 (D1): until the SpawnedChild drops, a reset keeps its carve reserved.
+        assert_eq!(guard.reset().held_by_live_children, 5);
+        assert_eq!(guard.remaining(), Some(5));
+        drop(child);
+        assert_eq!(guard.remaining(), Some(10));
     }
 
     #[test]
@@ -3545,7 +3581,7 @@ mod tests {
         fn refunded(guard: &std::sync::Arc<TaskGuard>, name: &str, err: &SpawnError) {
             let b = guard.balance();
             assert_eq!((b.spent, b.carved, b.live), (0, 0, 0), "{name}: {err}");
-            assert!(guard.reset().is_ok(), "{name}: {err}");
+            assert_eq!(guard.reset().held_by_live_children, 0, "{name}: {err}");
         }
         fn prepared(
             guard: &std::sync::Arc<TaskGuard>,
@@ -3704,6 +3740,7 @@ mod tests {
 
     #[test]
     fn carve_refunded_on_panic_in_closure() {
+        let _lock = crate::test_env_lock(); // chela#145 item 4: spawns a child
         let guard = budget_guard(Some(10));
         let prepared = budget_ceiling(&guard, 0.5)
             .admit(&Request::default())

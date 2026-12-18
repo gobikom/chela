@@ -143,17 +143,19 @@ impl LiveSink for ObserverSink<'_> {
     }
 }
 
-/// What a task-end budget reset did (chela#47.1).
+/// What a task-end budget reset did (chela#47.1). The reset is always immediate (chela#149
+/// A2, D1); the outcome says whether live subagents still hold part of the cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[must_use = "a reset that kept a live reserve must be reported"]
 pub enum TaskBudgetReset {
     /// The client has no task budget guard.
     #[default]
     NoBudget,
-    /// The task balance was reset now.
+    /// The task balance was reset; no subagent holds any of it.
     Applied,
-    /// A carve is live: the reset is recorded as pending and applies when the last live carve
-    /// ends (charged or refunded); the observer is told so now.
-    Pending,
+    /// The task balance was reset, and subagents still starting or running keep their carves
+    /// reserved against the next task until each ends; the observer is told so now.
+    KeptLiveReserve,
 }
 
 pub trait ApiClient {
@@ -339,9 +341,9 @@ pub trait ApiClient {
     /// chela#1239: deadline for the next attempt's response headers. `None` clears it. Forward this.
     fn set_attempt_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
 
-    /// chela#47.1: reset the task balance at task end. A guard with a live child carve
-    /// records the reset as pending ([`TaskBudgetReset::Pending`]) and applies it when the
-    /// last live carve ends; the runtime tells the observer.
+    /// chela#47.1: reset the task balance at task end, now. Live child carves stay reserved
+    /// ([`TaskBudgetReset::KeptLiveReserve`]) until each child ends; the runtime tells the
+    /// observer.
     fn reset_task_budget(&mut self) -> TaskBudgetReset {
         TaskBudgetReset::NoBudget
     }
@@ -555,6 +557,10 @@ mod box_dyn_api_client_forwarding_tests {
             Some(TaskState::new("sentinel-goal"))
         }
 
+        fn reset_task_budget(&mut self) -> TaskBudgetReset {
+            TaskBudgetReset::KeptLiveReserve
+        }
+
         fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
             Err(RuntimeError::new("sentinel-reset-conversation"))
         }
@@ -721,6 +727,12 @@ mod box_dyn_api_client_forwarding_tests {
         );
 
         // Return-value methods: assert the sentinel value, not the trait default.
+        assert_eq!(
+            boxed.reset_task_budget(),
+            TaskBudgetReset::KeptLiveReserve,
+            "reset_task_budget must forward to the boxed client, not fall back to the \
+             ApiClient trait default of NoBudget (chela#149)"
+        );
         assert_eq!(
             boxed.take_task_state_update(),
             Some(TaskState::new("sentinel-goal")),
@@ -5176,13 +5188,13 @@ where
             delegation_info: self.delegation_info.take(),
         };
         self.completed_tasks.push(completed.clone());
-        // chela#47.1: a reset refused while a child carve is live is pending and applies when
-        // the last carve ends; the observer sees that at task end, not only later.
-        if self.api_client.reset_task_budget() == TaskBudgetReset::Pending {
+        // chela#47.1 (chela#149 A2): the reset is immediate; live subagents keep their carves
+        // reserved until each ends, and the observer sees that at task end.
+        if self.api_client.reset_task_budget() == TaskBudgetReset::KeptLiveReserve {
             self.observer.on_kernel_note(
-                "budget_reset_pending",
-                "task budget reset is pending: a child carve is still live; it will apply when \
-                 the last carve ends",
+                "budget_reset_kept_live_reserve",
+                "task budget reset: subagents still starting or running keep their carves \
+                 reserved until each ends",
             );
         }
 
@@ -16311,16 +16323,16 @@ for line in sys.stdin:
         );
     }
 
-    /// chela#47.1: a task-end budget reset deferred by a live carve tells the observer.
+    /// chela#47.1: a task-end budget reset that kept a live reserve tells the observer.
     #[test]
-    fn archive_completed_task_reports_a_pending_budget_reset_to_the_observer() {
-        struct PendingReset;
-        impl ApiClient for PendingReset {
+    fn archive_completed_task_reports_a_kept_live_reserve_to_the_observer() {
+        struct KeptReserve;
+        impl ApiClient for KeptReserve {
             fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
                 unreachable!("not streamed in this test")
             }
             fn reset_task_budget(&mut self) -> TaskBudgetReset {
-                TaskBudgetReset::Pending
+                TaskBudgetReset::KeptLiveReserve
             }
         }
         struct Notes(Rc<RefCell<Vec<(String, String)>>>);
@@ -16334,7 +16346,7 @@ for line in sys.stdin:
         let notes = Rc::new(RefCell::new(Vec::new()));
         let mut runtime = ConversationRuntime::new(
             Session::new(),
-            PendingReset,
+            KeptReserve,
             StaticToolExecutor::new(),
             PermissionPolicy::allow_all(),
             vec!["system".to_string()],
@@ -16343,8 +16355,8 @@ for line in sys.stdin:
         runtime.archive_completed_task(crate::TaskOutcome::Done);
         let seen = notes.borrow();
         assert_eq!(seen.len(), 1, "{seen:?}");
-        assert_eq!(seen[0].0, "budget_reset_pending");
-        assert!(seen[0].1.contains("carve"), "{seen:?}");
+        assert_eq!(seen[0].0, "budget_reset_kept_live_reserve");
+        assert!(seen[0].1.contains("reserved"), "{seen:?}");
     }
 
     // Warden I1 (review): archiving a task must reset step tracking — a
