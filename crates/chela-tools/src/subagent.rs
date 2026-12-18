@@ -4722,6 +4722,7 @@ mod tests {
             trusted_paths: Vec::new(),
             paid_budget_dir: None,
             mailbox_root: None,
+            mailbox_off: None,
         };
         let before = test_logs().len();
         let mut ex = crate::ChelaToolExecutor::new()
@@ -4753,6 +4754,7 @@ mod tests {
             trusted_paths: Vec::new(),
             paid_budget_dir: None,
             mailbox_root: None,
+            mailbox_off: None,
         };
         let path = path.to_str().unwrap();
         let error =

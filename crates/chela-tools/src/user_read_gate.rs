@@ -2059,6 +2059,7 @@ mod tests {
             trusted_paths: Vec::new(),
             paid_budget_dir: None,
             mailbox_root: None,
+            mailbox_off: None,
         };
         let write = |name: &str, body: &str| {
             crate::file_ops::write_file_with_ctx(&r.join(name).to_string_lossy(), body, &ctx)

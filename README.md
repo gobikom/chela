@@ -710,6 +710,32 @@ A subagent whose parent has a session store gets a `msg_send` tool (`body`, opti
 เว้นแต่ใส่ `--all-cwd` เนื้อหาแสดงเฉพาะใน `show` ผ่านตัวกรอง `cancel` ใช้กฎการมองเห็นเดียวกันและหยุดเฉพาะการดึงครั้งต่อไป
 ซับเอเจนต์ที่พาเรนต์มีที่เก็บเซสชันได้เครื่องมือ `msg_send` ส่งข้อความถึงพาเรนต์เท่านั้น และถึงพาเรนต์ที่ขอบเทิร์นถัดไปในบล็อกที่มีรั้ว nonce
 
+## Ping-reply mailbox
+
+`agent_send`, `await_reply`, `ping_reply` and the delegation callback's reply file share ONE
+mailbox root, fixed once at startup: `$HOME/.task-state/ping-reply` (the cross-tool `/ping`
+convention; replies live in `<root>/<caller>/<id>/reply.md`). `CHELA_HOME` is not used for
+it. With `--hermetic` the root is `<scratch>/task-state/ping-reply`. A subagent inherits its
+parent's root through the render-owned `CHELA_SUBAGENT_PING_REPLY_ROOT` env key; a parent
+whose mailbox is off, or whose root is gone, still spawns the child, with no mailbox.
+
+Reply paths must be absolute and inside the root; a `~` path is not expanded and is refused.
+If HOME is unset, relative, has a `..` or a symlinked component, or the root cannot be made,
+the mailbox is off: one startup warning names the cause, and every mailbox tool refuses
+naming it. A root deleted mid-session is not re-created: restart chela or recreate it.
+Reply files are written through a temp file and renamed into place, never partially. A reply
+file that is refused or fails is never silent: the inject to the sender ends with
+`reply-file: written`, `refused (<kind>)`, `failed (<kind>)` or `not written (<kind>)`.
+
+ภาษาไทย — `agent_send`, `await_reply`, `ping_reply` และไฟล์ตอบกลับของ delegation callback ใช้
+mailbox root เดียวกันที่กำหนดครั้งเดียวตอนเริ่ม คือ `$HOME/.task-state/ping-reply` (ไม่ใช้
+`CHELA_HOME`) โหมด `--hermetic` ใช้ `<scratch>/task-state/ping-reply` ซับเอเจนต์รับค่าจากพาเรนต์
+ผ่าน `CHELA_SUBAGENT_PING_REPLY_ROOT` ถ้าพาเรนต์ไม่มี mailbox ซับเอเจนต์ยังเริ่มได้แต่ไม่มี mailbox
+path ตอบกลับต้องเป็น absolute และอยู่ใน root (`~` ไม่ถูกขยายและถูกปฏิเสธ) ถ้า mailbox ปิด จะมีคำเตือน
+หนึ่งบรรทัดบอกสาเหตุ และทุกเครื่องมือปฏิเสธพร้อมสาเหตุ ถ้า root ถูกลบระหว่างเซสชันจะไม่สร้างใหม่เอง
+ไฟล์ตอบกลับเขียนแบบ temp แล้ว rename จึงไม่ค้างครึ่งไฟล์ และข้อความที่ inject ถึงผู้ส่งจะบอกเสมอว่าไฟล์
+ถูกเขียน ถูกปฏิเสธ หรือล้มเหลว
+
 ## License
 
 MIT OR Apache-2.0. Private during incubation (decision 2026-07-24).

@@ -532,9 +532,20 @@ impl Ceiling {
         let task_state_root = (p.task_state_root.as_deref())
             .map(|r| held_root_ok(r).and_then(stored_root))
             .transpose()?;
-        let ping_reply_root = (p.ping_reply_root.as_deref())
-            .map(|r| held_root_ok(r).and_then(stored_root))
-            .transpose()?;
+        // chela#131 A1 (M2): the mailbox is optional, so a held mailbox root that is gone or
+        // moved never blocks the spawn: the child gets no mailbox (the key is removed at
+        // render) and its mailbox tools refuse, naming that it is off in the parent.
+        let ping_reply_root = (p.ping_reply_root.as_deref()).and_then(|r| {
+            held_root_ok(r)
+                .and_then(stored_root)
+                .map_err(|why| {
+                    eprintln!(
+                        "[agents] WARNING: the ping-reply mailbox root is unusable ({why}); \
+                         the subagent gets no mailbox"
+                    );
+                })
+                .ok()
+        });
         // One canonical form from here on: rendered, re-checked before exec and matched by the
         // cwd check, so the child trusts exactly the path the parent checked.
         let trusted_paths = match &req.trusted_paths {
@@ -2544,7 +2555,8 @@ mod tests {
 
     /// chela#131 v3: the parent's ping-reply mailbox root is checked at admit like a held
     /// root, always granted, and rendered as its own env key (not a flag, not a trusted
-    /// root): the child's one mailbox root. A moved one is refused; none held removes the key.
+    /// root): the child's one mailbox root. None held removes the key. chela#131 A1-B4 (M2):
+    /// a moved or missing one never blocks the spawn — admitted, the key removed.
     #[cfg(unix)]
     #[test]
     fn ping_reply_root_is_rendered_for_the_child() {
@@ -2565,10 +2577,14 @@ mod tests {
         assert!(!g.argv().contains(&m), "not a flag: {:?}", g.argv());
         let link = mailbox.with_file_name("ping-reply-link");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
-        let moved = CeilingViolation::RootMoved {
-            path: link.display().to_string(),
-        };
-        assert_eq!(admit(held(&link), &Request::default()).unwrap_err(), moved);
+        let gone = mailbox.with_file_name("ping-reply-gone");
+        for unusable in [&link, &gone] {
+            let g = admit(held(unusable), &Request::default())
+                .expect("a mailbox root never blocks the spawn")
+                .render();
+            assert!(g.env_remove().contains(&PING_REPLY_ROOT_ENV.into()));
+            assert!(!g.env_set().iter().any(|(k, _)| k == PING_REPLY_ROOT_ENV));
+        }
         let none = admit(parent(), &Request::default()).unwrap().render();
         assert!(none.env_remove().contains(&PING_REPLY_ROOT_ENV.into()));
     }

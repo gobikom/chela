@@ -1040,6 +1040,10 @@ pub struct ConfinementContext {
     /// a subagent. A separate field from the task-state root: the mailbox is a host protocol
     /// and ignores `CHELA_HOME`. `None`: every mailbox consumer refuses.
     pub mailbox_root: Option<PathBuf>,
+    /// chela#131 A1 (M6): why `mailbox_root` is `None`, as startup recorded it (HOME unset or
+    /// relative, a symlinked HOME ancestor, no hermetic scratch, off in the parent, ...).
+    /// Every mailbox refusal names it; `None` here means no cause was recorded.
+    pub mailbox_off: Option<String>,
 }
 
 impl ConfinementContext {
@@ -1054,6 +1058,7 @@ impl ConfinementContext {
             trusted_paths: Vec::new(),
             paid_budget_dir: None,
             mailbox_root: None,
+            mailbox_off: None,
         })
     }
 
@@ -1080,6 +1085,7 @@ impl ConfinementContext {
             trusted_paths: canonical_trusted,
             paid_budget_dir: None,
             mailbox_root: None,
+            mailbox_off: None,
         })
     }
 
@@ -1102,6 +1108,7 @@ impl ConfinementContext {
             trusted_paths,
             paid_budget_dir: None,
             mailbox_root: None,
+            mailbox_off: None,
         })
     }
 
@@ -1117,7 +1124,24 @@ impl ConfinementContext {
     pub fn mailbox_root(&self) -> Option<&Path> {
         self.mailbox_root.as_deref()
     }
+
+    /// chela#131 A1 (M6): the stored mailbox root, or the cause this session has none.
+    ///
+    /// # Errors
+    /// The recorded cause (or [`MAILBOX_NOT_RECORDED`]) when there is no mailbox root.
+    pub fn mailbox(&self) -> Result<&Path, &str> {
+        self.mailbox_root
+            .as_deref()
+            .ok_or_else(|| self.mailbox_off.as_deref().unwrap_or(MAILBOX_NOT_RECORDED))
+    }
 }
+
+/// chela#131 A1 (M6): the cause named when a confinement carries neither a mailbox root nor
+/// a recorded reason (built without the startup derivation, e.g. workspace-only).
+pub const MAILBOX_NOT_RECORDED: &str = "no mailbox root was recorded for this confinement";
+
+/// chela#131 A1 (M6): the cause named when a session has no confinement at all.
+pub const NO_CONFINEMENT: &str = "this session has no file confinement";
 
 /// chela#131 v3: the ping-reply mailbox root under the cross-tool convention, built
 /// lexically (no filesystem access): `<home>/.task-state/ping-reply`, or, in hermetic mode,
@@ -1142,8 +1166,14 @@ pub fn mailbox_root_from(
     if !home.is_absolute() {
         return Err(format!("HOME is not absolute ({})", home.display()));
     }
-    // Lexical: `.` and trailing separators drop out, `..` stays (and fails the check in
-    // `establish_mailbox_root`).
+    // chela#131 A1: a `..` is refused here, lexically, before anything is created.
+    if home
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(format!("HOME has a `..` component ({})", home.display()));
+    }
+    // Lexical: `.` and trailing separators drop out.
     let home: PathBuf = home.components().collect();
     Ok(home.join(".task-state").join(crate::agents::PING_REPLY_DIR))
 }
@@ -1157,6 +1187,26 @@ pub fn mailbox_root_from(
 /// # Errors
 /// The creation error, or the mismatch, naming the root.
 pub fn establish_mailbox_root(lexical: &Path) -> Result<PathBuf, String> {
+    // chela#131 A1: the deepest existing ancestor must already be its own real path, so a
+    // symlinked HOME ancestor turns the mailbox off BEFORE anything is created through it.
+    let mut existing = lexical;
+    while fs::symlink_metadata(existing).is_err() {
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    match existing.canonicalize() {
+        Ok(real) if real == existing => {}
+        Ok(real) => {
+            return Err(format!(
+                "{} is not its own real path ({}): a symlinked component in HOME",
+                existing.display(),
+                real.display()
+            ))
+        }
+        Err(e) => return Err(format!("cannot resolve {}: {e}", existing.display())),
+    }
     fs::create_dir_all(lexical).map_err(|e| format!("cannot create {}: {e}", lexical.display()))?;
     let real = lexical
         .canonicalize()
@@ -1336,6 +1386,7 @@ fn reply_root_context(mailbox_root: &Path, root: &Path) -> io::Result<Confinemen
         trusted_paths: Vec::new(),
         paid_budget_dir: None,
         mailbox_root: Some(mailbox_root.to_path_buf()),
+        mailbox_off: None,
     })
 }
 
@@ -1989,6 +2040,7 @@ fn create_file_confined_with_ctx(
         trusted_paths: ctx.trusted_paths.clone(),
         paid_budget_dir: ctx.paid_budget_dir.clone(),
         mailbox_root: ctx.mailbox_root.clone(),
+        mailbox_off: ctx.mailbox_off.clone(),
     };
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)
@@ -3715,6 +3767,7 @@ mod tests {
             trusted_paths: trusted.iter().map(PathBuf::from).collect::<Vec<_>>(),
             paid_budget_dir: None,
             mailbox_root: None,
+            mailbox_off: None,
         }
     }
 

@@ -4243,38 +4243,45 @@ fn subagent_roots_canonical(subagent: bool, roots: &[String]) -> Result<(), Stri
 /// checked canonical at admit) and derives nothing; otherwise `<scratch>/task-state/
 /// ping-reply` when hermetic, else `<HOME>/.task-state/ping-reply` from the one read of HOME
 /// here (the cross-tool `/ping` convention; `CHELA_HOME` is not consulted), made and proved
-/// its own real path. Any failure turns the mailbox off (`None`) with one warning, and every
-/// mailbox consumer then refuses with one message; the session itself still starts.
+/// its own real path. Any failure turns the mailbox off: the `Err` is the cause, which the
+/// caller prints once as a warning and stores, so every mailbox consumer refuses naming it
+/// (chela#131 A1, M6); the session itself still starts.
 fn startup_mailbox_root(
     subagent: bool,
     hermetic: bool,
     task_state_root: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
+) -> Result<std::path::PathBuf, String> {
     use chela_kernel::capability::PING_REPLY_ROOT_ENV;
     use chela_tools::file_ops::{establish_mailbox_root, mailbox_root_from};
-    let root = if subagent {
+    if subagent {
         match std::env::var_os(PING_REPLY_ROOT_ENV).map(std::path::PathBuf::from) {
             Some(root) if root.is_absolute() => Ok(root),
             Some(_) => Err(format!("{PING_REPLY_ROOT_ENV} is not absolute")),
-            None => Err(format!("the parent rendered no {PING_REPLY_ROOT_ENV}")),
+            // chela#131 A1 (M2): the parent's mailbox was off, or its root was gone at spawn.
+            None => Err(
+                "off in the parent session (its mailbox was off, or its root was missing when \
+                 this subagent was spawned)"
+                    .to_string(),
+            ),
         }
     } else if hermetic {
         task_state_root
-            .ok_or_else(|| "no hermetic task-state root".to_string())
+            .ok_or_else(|| "no hermetic scratch task-state root".to_string())
             .and_then(|ts| mailbox_root_from(Some(ts), None))
             .and_then(|lexical| establish_mailbox_root(&lexical))
     } else {
         let home = std::env::var_os("HOME");
         mailbox_root_from(None, home.as_deref())
             .and_then(|lexical| establish_mailbox_root(&lexical))
-    };
-    root.map_err(|why| {
-        eprintln!(
-            "[mailbox] WARNING: the ping-reply mailbox is off ({why}); agent_send, await_reply, \
-             ping_reply and the delegation callback's reply file refuse"
-        );
-    })
-    .ok()
+    }
+}
+
+/// chela#131 A1 (M6): the one startup warning for a mailbox that is off, naming the cause.
+fn mailbox_off_warning(cause: &str) -> String {
+    format!(
+        "[mailbox] WARNING: the ping-reply mailbox is off ({cause}); agent_send, await_reply, \
+         ping_reply and the delegation callback's reply file refuse"
+    )
 }
 
 /// The file-tool confinement over the default task-state root (first) and `trusted`. Without
@@ -5610,22 +5617,31 @@ fn build_runtime_with_emitter(
     use chela_tools::file_ops::ConfinementContext;
     // chela#131 v3 (mailbox-root-single-source): the ping-reply mailbox root, fixed ONCE here
     // and stored beside the task-state root; every reply-path consumer takes it from there.
-    let mailbox_root = startup_mailbox_root(
+    let mailbox = startup_mailbox_root(
         subagent,
         options.hermetic.is_some(),
         confinement.task_state_root(),
     );
+    if let Err(cause) = &mailbox {
+        eprintln!("{}", mailbox_off_warning(cause));
+    }
     let confinement = ConfinementContext {
         paid_budget_dir: config
             .paid_budget_host_home()
             .map(|home| home.join(".chela")),
-        mailbox_root,
+        mailbox_root: mailbox.as_ref().ok().cloned(),
+        mailbox_off: mailbox.as_ref().err().cloned(),
         ..confinement
     };
     // chela#131 v3 (C3): the delegation callback writes its reply file under this stored
-    // mailbox root, the one the tools use. Set once per process, here, from the confinement.
-    if let Some(root) = confinement.mailbox_root() {
-        let _ = STORED_MAILBOX_ROOT.set(root.to_path_buf());
+    // mailbox root, the one the tools use (or names the same cause). Set once per process,
+    // here, from the confinement.
+    let stored = confinement
+        .mailbox()
+        .map(std::path::Path::to_path_buf)
+        .map_err(str::to_owned);
+    if STORED_MAILBOX_ROOT.set(stored).is_err() {
+        eprintln!("[mailbox] WARNING: the callback's mailbox root was already recorded; kept");
     }
     let hermetic = options.hermetic.is_some(); // chela#629: --self-test never looks above its scratch dir
     let scope = instruction_scope(hermetic, options.no_user_instructions);
@@ -10241,15 +10257,21 @@ fn switch_model_with_guidance(
     }
 }
 
-/// chela#131 v3 (C3): the stored ping-reply mailbox root (`ConfinementContext::mailbox_root`),
+/// chela#131 v3 (C3): the stored ping-reply mailbox root (`ConfinementContext::mailbox`),
 /// recorded once at startup; the delegation callback's only reply root, the same value the
-/// tools use. Unset (no mailbox root, or a session built without confinement): the callback
-/// writes no reply file and its inject says so (`FileSkipped`).
-static STORED_MAILBOX_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+/// tools use, or the same off cause (chela#131 A1, M6). Unset (a session built without
+/// confinement) or off: the callback writes no reply file and its inject says so
+/// (`FileSkipped`).
+static STORED_MAILBOX_ROOT: std::sync::OnceLock<Result<std::path::PathBuf, String>> =
+    std::sync::OnceLock::new();
 
-/// The stored mailbox root for the callback, if this process recorded one.
-fn stored_mailbox_root() -> Option<&'static std::path::Path> {
-    STORED_MAILBOX_ROOT.get().map(std::path::PathBuf::as_path)
+/// The stored mailbox root for the callback, or the cause there is none.
+fn stored_mailbox_root() -> Result<&'static std::path::Path, &'static str> {
+    match STORED_MAILBOX_ROOT.get() {
+        Some(Ok(root)) => Ok(root.as_path()),
+        Some(Err(cause)) => Err(cause.as_str()),
+        None => Err(chela_tools::file_ops::NO_CONFINEMENT),
+    }
 }
 
 /// chela#347 (AC3): the delegation callback safety net, shared by BOTH CLI
@@ -11241,6 +11263,7 @@ mod tests {
             trusted_paths: vec![],
             paid_budget_dir: Some(PathBuf::from("/home/operator/.chela")),
             mailbox_root: None,
+            mailbox_off: None,
         };
         assert!(super::paid_budget_warning(None, &ctx, false).is_none());
         assert!(super::paid_budget_warning(Some(50_000), &ctx, true).is_none());
@@ -20491,7 +20514,7 @@ truncated-stream gap"
         let reply = root.join("psak/e2e");
         let sent = chela_kernel::send_delegation_callback(
             &delegation(&reply),
-            Some(&root),
+            Ok(&root),
             "DONE",
             "phase=done",
         );
@@ -20506,7 +20529,7 @@ truncated-stream gap"
         let under_task_state = task_state.join("ping-reply/psak/e2e");
         let refused = chela_kernel::send_delegation_callback(
             &delegation(&under_task_state),
-            Some(&root),
+            Ok(&root),
             "DONE",
             "x",
         )
@@ -20530,7 +20553,7 @@ truncated-stream gap"
         let home = tempfile_home().canonicalize().expect("canonical");
         let scratch_ts = home.join("scratch/task-state");
         let hermetic = crate::startup_mailbox_root(false, true, Some(&scratch_ts));
-        assert_eq!(hermetic, Some(scratch_ts.join("ping-reply")));
+        assert_eq!(hermetic, Ok(scratch_ts.join("ping-reply")));
         assert!(scratch_ts.join("ping-reply").is_dir(), "made at startup");
         assert!(
             !home.join(".task-state").exists(),
@@ -20541,21 +20564,51 @@ truncated-stream gap"
             let _h = EnvVarGuard::set_str("HOME", "relative");
             assert_eq!(
                 crate::startup_mailbox_root(true, false, None),
-                Some(std::path::PathBuf::from("/parent/ping-reply"))
+                Ok(std::path::PathBuf::from("/parent/ping-reply"))
             );
         }
+        // chela#131 A1-B6: every off cause is named, in one warning.
+        let off = |subagent, hermetic| {
+            let cause = crate::startup_mailbox_root(subagent, hermetic, None)
+                .expect_err("the mailbox is off");
+            let warning = crate::mailbox_off_warning(&cause);
+            assert_eq!(warning.lines().count(), 1, "{warning}");
+            assert!(warning.contains(&cause), "{warning}");
+            cause
+        };
         {
             let _parent = EnvVarGuard::set_str(PING_REPLY_ROOT_ENV, "rel/ping-reply");
-            assert_eq!(crate::startup_mailbox_root(true, false, None), None);
+            assert!(off(true, false).contains("is not absolute"));
         }
         std::env::remove_var(PING_REPLY_ROOT_ENV);
-        assert_eq!(crate::startup_mailbox_root(true, false, None), None);
+        // A1-B4: off in the parent (the key removed at render) — the child names it.
+        assert!(off(true, false).contains("off in the parent session"));
+        assert!(off(false, true).contains("no hermetic scratch"));
         {
             let _h = EnvVarGuard::set_str("HOME", "relative-home");
-            assert_eq!(crate::startup_mailbox_root(false, false, None), None);
+            assert!(off(false, false).contains("HOME is not absolute"));
+        }
+        {
+            let dotdot = format!("{}/a/../b", home.display());
+            let _h = EnvVarGuard::set_str("HOME", &dotdot);
+            assert!(off(false, false).contains("`..` component"));
+            assert!(!home.join("a").exists(), "nothing created for a `..` HOME");
+        }
+        #[cfg(unix)]
+        {
+            let real = home.join("real-home");
+            std::fs::create_dir_all(&real).expect("real home");
+            let link = home.join("link-home");
+            std::os::unix::fs::symlink(&real, &link).expect("link home");
+            let _h = EnvVarGuard::set("HOME", &link);
+            assert!(off(false, false).contains("symlinked component in HOME"));
+            assert!(
+                !real.join(".task-state").exists(),
+                "nothing created through the symlinked HOME"
+            );
         }
         std::env::remove_var("HOME");
-        assert_eq!(crate::startup_mailbox_root(false, false, None), None);
+        assert!(off(false, false).contains("HOME is unset"));
         let _ = std::fs::remove_dir_all(&home);
     }
 

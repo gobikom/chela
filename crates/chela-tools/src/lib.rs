@@ -383,8 +383,12 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             name: "ping_reply".to_string(),
             description: "Reply to a ping from another agent. Writes reply.md under the \
                           reply path from the current ping and injects the reply into the \
-                          caller's tmux pane when one is live. Only callable while \
-                          answering a ping.".to_string(),
+                          caller's tmux pane when one is live; the inject says whether the \
+                          file was written. The reply path must be the absolute \
+                          $HOME/.task-state/ping-reply/<caller>/<id> dir the caller made, \
+                          inside this session's ping-reply mailbox; a ~ path is not \
+                          expanded and is refused. Only callable while answering a ping."
+                .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -955,6 +959,12 @@ struct PingReplyInput {
 /// (`write_in_single_root`: a symlinked or non-regular leaf is refused, the bytes go to a
 /// temp file renamed into place). No confinement or no mailbox root: refused, nothing
 /// written anywhere.
+///
+/// chela#131 A1 (`surfaced`): the inject to the pinger ALWAYS runs, written or not, and
+/// carries the write outcome (`reply-file: written`, `refused (<kind>)`, `failed (<kind>)`
+/// or `not written (<kind>)`). Only then is a write refusal returned as the tool's error,
+/// which also names how the inject went — the write outcome and the inject outcome are two
+/// facts, and neither hides the other.
 fn run_ping_reply(
     input_value: &Value,
     max_chars: usize,
@@ -968,33 +978,60 @@ fn run_ping_reply(
     let ping = ping_ctx.ok_or_else(|| {
         "no ping context — not replying to a ping this turn; ping_reply is only callable while answering one".to_string()
     })?;
-    let mailbox_root = confinement
-        .and_then(ConfinementContext::mailbox_root)
-        .ok_or_else(|| format!("ping_reply is unavailable: {NO_MAILBOX_ROOT}"))?;
     let agent_id = std::env::var("CHELA_AGENT_ID").unwrap_or_else(|_| "chela".to_string());
     let prefixed = format!(
         "[Reply from {agent_id} | re: {}] {}",
         ping.caller, input.message
     );
-    let reply_file = write_mailbox_reply(mailbox_root, &ping.reply_path, &prefixed)?;
+    let written = confinement
+        .map_or(Err(file_ops::NO_CONFINEMENT), ConfinementContext::mailbox)
+        .map_err(|cause| ReplyNotWritten {
+            word: "not written",
+            kind: "no-mailbox-root",
+            message: format!(
+                "ping_reply is unavailable: {}",
+                chela_kernel::no_mailbox_root(cause)
+            ),
+        })
+        .and_then(|root| write_mailbox_reply(root, &ping.reply_path, &prefixed));
+    let outcome = match &written {
+        Ok(_) => String::from("written"),
+        Err(not) => format!("{} ({})", not.word, not.kind),
+    };
 
-    // tmux inject is best-effort BY DESIGN: the file above is the durable
-    // reply, the paste is the fast path. Unknown session → skip with a
-    // reason; absent tmux → skip. Neither is an error for the model to retry.
+    // tmux inject is best-effort BY DESIGN beside a written file: the file is the durable
+    // reply, the paste is the fast path. Unknown session → skip with a reason; absent tmux →
+    // skip. Neither is an error for the model to retry.
     let mut tmux_result = String::from("skipped: no tmux target in ping prefix");
     if let Some(target) = ping.tmux_target.as_deref() {
-        // chela#1307: one line in the pane (the file above keeps the original text).
-        tmux_result = inject_into_tmux(target, &agents::one_line(&prefixed));
+        // chela#1307: one line in the pane (the file keeps the original text).
+        let text = format!("{prefixed} reply-file: {outcome}");
+        tmux_result = inject_into_tmux(target, &agents::one_line(&text));
     }
 
-    render(
-        &serde_json::json!({
-            "status": "replied",
-            "file": reply_file,
-            "tmux": tmux_result,
-        }),
-        max_chars,
-    )
+    match written {
+        Ok(reply_file) => render(
+            &serde_json::json!({
+                "status": "replied",
+                "file": reply_file,
+                "tmux": tmux_result,
+            }),
+            max_chars,
+        ),
+        Err(not) => Err(format!(
+            "{} — inject to the pinger (`reply-file: {outcome}`): {tmux_result}",
+            not.message
+        )),
+    }
+}
+
+/// chela#131 A1: a `ping_reply` file that was not written. `word` and `kind` are what the
+/// pinger's inject names (`reply-file: <word> (<kind>)`); `message` is the model's error.
+#[derive(Debug)]
+struct ReplyNotWritten {
+    word: &'static str,
+    kind: &'static str,
+    message: String,
 }
 
 /// chela#131 v3 (C5): write `<reply_path>/reply.md` inside the mailbox root only. Returns the
@@ -1003,28 +1040,58 @@ fn write_mailbox_reply(
     mailbox_root: &std::path::Path,
     reply_path: &str,
     text: &str,
-) -> Result<String, String> {
-    let refused = |why: &str| format!("write reply file: refused — {why}");
+) -> Result<String, ReplyNotWritten> {
+    let not = |word, kind, why: String| ReplyNotWritten {
+        word,
+        kind,
+        message: format!("write reply file: {word} — {why}"),
+    };
     if !std::path::Path::new(reply_path).is_absolute() {
         let tilde = if reply_path.starts_with('~') {
             " (a `~` path is not expanded)"
         } else {
             ""
         };
-        return Err(refused(&format!(
-            "the reply path must be absolute{tilde}: {reply_path}"
-        )));
+        return Err(not(
+            "refused",
+            "not-absolute",
+            format!("the reply path must be absolute{tilde}: {reply_path}"),
+        ));
     }
-    let ctx = crate::file_ops::mailbox_context(mailbox_root)
-        .map_err(|e| refused(&format!("the ping-reply mailbox is unusable: {e}")))?;
+    // chela#131 A1 (M7): a root deleted mid-session is named, never re-created.
+    if let Some(missing) = chela_kernel::mailbox_root_missing(mailbox_root) {
+        return Err(not("not written", "mailbox-missing", missing));
+    }
+    let ctx = crate::file_ops::mailbox_context(mailbox_root).map_err(|e| {
+        not(
+            "refused",
+            "mailbox-unusable",
+            format!("the ping-reply mailbox is unusable: {e}"),
+        )
+    })?;
     let file = format!("{}/reply.md", reply_path.trim_end_matches('/'));
     crate::file_ops::write_in_single_root(&file, text.as_bytes(), &ctx).map_err(|error| {
         if crate::file_ops::outside_reply_root(&error) {
-            refused(&format!(
-                "{reply_path} is outside the ping-reply mailbox root"
-            ))
-        } else {
-            format!("write reply file: {error}")
+            return not(
+                "refused",
+                "outside-mailbox",
+                format!("{reply_path} is outside the ping-reply mailbox root"),
+            );
+        }
+        match error.kind() {
+            // chela#131 A1 (M8): the pinger makes its reply dir; say so.
+            std::io::ErrorKind::NotFound => not(
+                "failed",
+                "no-reply-dir",
+                format!(
+                    "{error} — the pinger must create its reply dir before pinging (the /ping \
+                     skill runs `mkdir -p`); nothing was written"
+                ),
+            ),
+            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotADirectory => {
+                not("refused", "unsafe-path", error.to_string())
+            }
+            _ => not("failed", "io", error.to_string()),
         }
     })?;
     let shown = crate::file_ops::shown_path(&ctx, std::path::Path::new(&file));
@@ -1092,6 +1159,22 @@ fn send_reply_root<'a>(
 /// unset or relative at startup, or no confinement), shared by every mailbox consumer and
 /// the kernel's delegation callback.
 pub(crate) use chela_kernel::NO_MAILBOX_ROOT;
+
+/// chela#131 A1 (M6): the session's stored mailbox root for `tool`, or the one refusal text
+/// naming the cause startup recorded (or that there is no confinement).
+fn mailbox_for<'a>(
+    tool: &str,
+    confinement: Option<&'a ConfinementContext>,
+) -> Result<&'a std::path::Path, String> {
+    confinement
+        .map_or(Err(file_ops::NO_CONFINEMENT), ConfinementContext::mailbox)
+        .map_err(|cause| {
+            format!(
+                "{tool} is unavailable: {}",
+                chela_kernel::no_mailbox_root(cause)
+            )
+        })
+}
 
 /// chela#316 / chela#131 A3 (C4): creates this send's reply dir `<scope>/<uuid>` and sweeps
 /// the scope, both through the scope's verified dir handle (never by path after the
@@ -1320,6 +1403,10 @@ fn run_agent_send(
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    // chela#131 A1 (M7): a root deleted mid-session is named, never re-created.
+    if let Some(missing) = chela_kernel::mailbox_root_missing(mailbox_root) {
+        return Err(format!("agent_send is unavailable: {missing}"));
+    }
     // The error names the dir relative to the mailbox, never the absolute root.
     let (scope_dir, reply_dir) = make_reply_dir(mailbox_root, &agent_id, &reply_uuid, now_secs)
         .map_err(|e| {
@@ -2708,12 +2795,10 @@ impl ToolExecutor for ChelaToolExecutor {
                 .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
             let max_chars = self.budgets.for_tool(tool_name);
             // chela#131 v3: the reply root derives from the stored mailbox root the
-            // confinement holds, never from HOME.
-            let mailbox_root = self
-                .confinement
-                .as_ref()
-                .and_then(ConfinementContext::mailbox_root);
-            return await_reply::run_await_reply(&input_value, max_chars, mailbox_root)
+            // confinement holds, never from HOME. None: refused, naming the cause (A1, M6).
+            let mailbox_root =
+                mailbox_for("await_reply", self.confinement.as_ref()).map_err(ToolError::new)?;
+            return await_reply::run_await_reply(&input_value, max_chars, Some(mailbox_root))
                 .map(|rendered| rendered.text)
                 .map_err(ToolError::new);
         }
@@ -2725,17 +2810,16 @@ impl ToolExecutor for ChelaToolExecutor {
             let background = self.subagents.as_ref().map(|c| c.background.as_ref());
             let outcome = if tool_name == "agent_send" {
                 // chela#131 v3: the reply scope comes from the stored mailbox root, the
-                // same source await_reply uses — never from HOME.
-                let mailbox_root = self
-                    .confinement
-                    .as_ref()
-                    .and_then(ConfinementContext::mailbox_root);
-                run_agent_send(
-                    &input_value,
-                    max_chars,
-                    self.agents_dir.as_deref(),
-                    mailbox_root,
-                )
+                // same source await_reply uses — never from HOME. None: refused, naming the
+                // cause (A1, M6).
+                mailbox_for("agent_send", self.confinement.as_ref()).and_then(|mailbox_root| {
+                    run_agent_send(
+                        &input_value,
+                        max_chars,
+                        self.agents_dir.as_deref(),
+                        Some(mailbox_root),
+                    )
+                })
             } else if tool_name == "agent_status" {
                 run_agent_status(
                     &input_value,
@@ -10031,7 +10115,8 @@ mod tests {
             std::env::set_current_dir(previous).expect("restore cwd");
             let v = parsed(&outcome.expect("ping_reply runs").text);
             assert_eq!(v["tmux"], format!("injected into {name}"));
-            let want = "[Reply from flat-replier | re: psak] x /proactive resume";
+            let want =
+                "[Reply from flat-replier | re: psak] x /proactive resume reply-file: written";
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             let mut text = capture(&name);
             while !text.lines().any(|l| l.trim_end() == want)
@@ -10351,7 +10436,7 @@ mod tests {
                 ping_form: true,
             };
             let wrote =
-                chela_kernel::send_delegation_callback(&delegation, Some(mailbox), "DONE", "x")
+                chela_kernel::send_delegation_callback(&delegation, Ok(mailbox), "DONE", "x")
                     .expect("callback");
             assert_eq!(wrote, chela_kernel::CallbackWriteOutcome::Wrote);
             // C2: await_reply (production entry, id from CHELA_AGENT_ID) delivers it.
@@ -10481,7 +10566,14 @@ mod tests {
                     Some(&ping),
                 )
                 .expect_err("ping_reply refuses");
-                assert_eq!(reply_err, format!("ping_reply is unavailable: {one}"));
+                assert!(
+                    reply_err.starts_with(&format!("ping_reply is unavailable: {one} (")),
+                    "{reply_err}"
+                );
+                assert!(
+                    reply_err.contains("`reply-file: not written (no-mailbox-root)`"),
+                    "{reply_err}"
+                );
             }
             assert!(!base.join("reply.md").exists(), "nothing written");
             let _ = std::fs::remove_dir_all(&base);
@@ -10602,6 +10694,252 @@ mod tests {
             assert!(err.contains("ping_reply is unavailable"), "{err}");
             assert!(!workspace.join("r/reply.md").exists(), "no workspace write");
             let _ = std::fs::remove_dir_all(&workspace);
+        }
+
+        // ---- chela#131 Amendment A1: every mailbox write surfaces its outcome ----
+
+        /// A1: `ping_reply` against `ctx` for a ping whose reply dir is `reply_path`.
+        fn a1_reply(
+            ctx: Option<&super::super::ConfinementContext>,
+            reply_path: &str,
+            tmux_target: Option<&str>,
+        ) -> Result<chela_context::RenderedOutput, String> {
+            let ping = PingContext {
+                caller: "psak".into(),
+                tmux_target: tmux_target.map(str::to_owned),
+                reply_path: reply_path.to_owned(),
+            };
+            run_ping_reply(
+                &json!({"message": "a1 reply"}),
+                chela_context::NO_TRUNCATION,
+                ctx,
+                Some(&ping),
+            )
+        }
+
+        /// A1-B1 (C5, `surfaced`): a refused write still runs the inject to the pinger, which
+        /// names the refusal; only then is the tool error returned, naming both the refusal
+        /// and how the inject went. Mutation: restore the early `?` on the write (return
+        /// before the inject) and both halves go red.
+        #[test]
+        fn a1_b1_refused_ping_reply_write_is_surfaced_to_the_pinger() {
+            let _lock = super::super::test_env_lock();
+            let _id = super::super::TestEnvVar::set("CHELA_AGENT_ID", "a1-replier");
+            let base = real_base("a1b1");
+            let mailbox = base.join("ping-reply");
+            let outside = base.join("outside");
+            std::fs::create_dir_all(mailbox.join("psak")).expect("mailbox");
+            std::fs::create_dir_all(&outside).expect("outside");
+            let mut ctx = super::super::ConfinementContext::workspace_only().expect("ctx");
+            ctx.mailbox_root = Some(mailbox.clone());
+            let outside_path = outside.display().to_string();
+            // No tmux target: the inject outcome is still named in the error.
+            let err = a1_reply(Some(&ctx), &outside_path, None).expect_err("refused");
+            assert!(err.contains("outside the ping-reply mailbox root"), "{err}");
+            assert!(
+                err.contains(
+                    "inject to the pinger (`reply-file: refused (outside-mailbox)`): skipped: \
+                     no tmux target in ping prefix"
+                ),
+                "{err}"
+            );
+            assert!(!outside.join("reply.md").exists(), "nothing written");
+            // A live pinger pane receives the line naming the refusal.
+            if let Some(_tmux) = private_tmux("a1-b1 refused write inject") {
+                let name = unique_send_session();
+                assert!(create_send_session(&name), "session on the private server");
+                let err = a1_reply(Some(&ctx), &outside_path, Some(&name)).expect_err("refused");
+                assert!(err.contains(&format!("injected into {name}")), "{err}");
+                let want = "[Reply from a1-replier | re: psak] a1 reply reply-file: refused \
+                            (outside-mailbox)";
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                let mut text = capture(&name);
+                while !text.lines().any(|l| l.trim_end() == want)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    text = capture(&name);
+                }
+                assert!(text.lines().any(|l| l.trim_end() == want), "{text}");
+            }
+            // No mailbox root: the cause is named, and the inject says `not written`.
+            ctx.mailbox_root = None;
+            ctx.mailbox_off = Some("HOME is unset".into());
+            let err = a1_reply(Some(&ctx), &outside_path, None).expect_err("no root");
+            assert!(
+                err.starts_with(&format!(
+                    "ping_reply is unavailable: {} (HOME is unset)",
+                    super::super::NO_MAILBOX_ROOT
+                )),
+                "{err}"
+            );
+            assert!(
+                err.contains("(`reply-file: not written (no-mailbox-root)`)"),
+                "{err}"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// A1-B2 (C5): a write that FAILS (the reply dir is read-only) is surfaced the same
+        /// way (`failed (io)`), and no partial or temp `reply.md` is left behind.
+        #[cfg(unix)]
+        #[test]
+        fn a1_b2_failed_ping_reply_write_is_surfaced_and_leaves_nothing() {
+            use std::os::unix::fs::PermissionsExt as _;
+            // SAFETY: geteuid has no preconditions.
+            if unsafe { libc::geteuid() } == 0 {
+                eprintln!("SKIP: root ignores directory permissions — a1-b2");
+                return;
+            }
+            let _lock = super::super::test_env_lock();
+            let base = real_base("a1b2");
+            let mailbox = base.join("ping-reply");
+            let dir = mailbox.join("psak/ro");
+            std::fs::create_dir_all(&dir).expect("reply dir");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).expect("ro");
+            let mut ctx = super::super::ConfinementContext::workspace_only().expect("ctx");
+            ctx.mailbox_root = Some(mailbox.clone());
+            let err = a1_reply(Some(&ctx), &dir.display().to_string(), None).expect_err("ro");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("rw");
+            assert!(err.contains("(`reply-file: failed (io)`)"), "{err}");
+            assert!(
+                err.contains("PermissionDenied") || err.contains("denied"),
+                "{err}"
+            );
+            let left: Vec<_> = std::fs::read_dir(&dir).expect("dir").collect();
+            assert!(left.is_empty(), "no reply.md and no temp file: {left:?}");
+            // A missing reply dir says the pinger must make it (M8).
+            let gone = mailbox.join("psak/never-made").display().to_string();
+            let err = a1_reply(Some(&ctx), &gone, None).expect_err("no dir");
+            assert!(
+                err.contains("the pinger must create its reply dir"),
+                "{err}"
+            );
+            assert!(
+                err.contains("(`reply-file: failed (no-reply-dir)`)"),
+                "{err}"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// A1-B5 (M7): the mailbox root deleted mid-session. `agent_send`, `await_reply` and
+        /// `ping_reply` each answer at once with the one clear message (no wait), and nothing
+        /// is re-created.
+        #[test]
+        fn a1_b5_mailbox_root_deleted_mid_session_is_named_never_recreated() {
+            let _lock = super::super::test_env_lock();
+            let _id = super::super::TestEnvVar::set("CHELA_AGENT_ID", "a2-sender");
+            let base = real_base("a1b5");
+            let mailbox = base.join("home/.task-state/ping-reply");
+            std::fs::create_dir_all(&mailbox).expect("made at startup");
+            std::fs::remove_dir(&mailbox).expect("deleted mid-session");
+            let missing = "the ping-reply mailbox root is missing (…/.task-state/ping-reply); \
+                           restart chela or recreate it";
+            // agent_send reaches the reply-dir step only for a live target.
+            if let Some(_tmux) = private_tmux("a1-b5 agent_send with the root gone") {
+                let name = unique_send_session();
+                assert!(create_send_session(&name), "session on the private server");
+                let err = super::super::run_agent_send(
+                    &json!({"target": name, "message": "m"}),
+                    chela_context::NO_TRUNCATION,
+                    None,
+                    Some(&mailbox),
+                )
+                .expect_err("the root is gone");
+                assert_eq!(err, format!("agent_send is unavailable: {missing}"));
+            }
+            let started = std::time::Instant::now();
+            let err = super::super::await_reply::run_await_reply(
+                &json!({"reply_dir": "x", "timeout_secs": 30}),
+                chela_context::NO_TRUNCATION,
+                Some(&mailbox),
+            )
+            .expect_err("await refuses");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "no hang"
+            );
+            assert_eq!(err, format!("await_reply is unavailable: {missing}"));
+            let mut ctx = super::super::ConfinementContext::workspace_only().expect("ctx");
+            ctx.mailbox_root = Some(mailbox.clone());
+            let reply_dir = mailbox.join("psak/u1").display().to_string();
+            let err = a1_reply(Some(&ctx), &reply_dir, None).expect_err("ping_reply refuses");
+            assert!(err.contains(missing), "{err}");
+            assert!(
+                err.contains("(`reply-file: not written (mailbox-missing)`)"),
+                "{err}"
+            );
+            assert!(!mailbox.exists(), "the root is never re-created");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// A1-B6 (M6, tools half): with the mailbox off, `agent_send` and `await_reply` refuse
+        /// through the executor naming the cause startup recorded.
+        #[test]
+        fn a1_b6_mailbox_off_cause_is_named_by_every_consumer() {
+            let _lock = super::super::test_env_lock();
+            let mut ctx = super::super::ConfinementContext::workspace_only().expect("ctx");
+            ctx.mailbox_off = Some("a symlinked component in HOME".into());
+            for tool in ["agent_send", "await_reply"] {
+                let err = super::super::mailbox_for(tool, Some(&ctx)).expect_err("off");
+                assert_eq!(
+                    err,
+                    format!(
+                        "{tool} is unavailable: {} (a symlinked component in HOME)",
+                        super::super::NO_MAILBOX_ROOT
+                    )
+                );
+            }
+            let err = super::super::mailbox_for("agent_send", None).expect_err("no ctx");
+            assert!(
+                err.ends_with(&format!("({})", super::super::file_ops::NO_CONFINEMENT)),
+                "{err}"
+            );
+            ctx.mailbox_off = None;
+            let err = super::super::mailbox_for("await_reply", Some(&ctx)).expect_err("none");
+            assert!(
+                err.ends_with(&format!(
+                    "({})",
+                    super::super::file_ops::MAILBOX_NOT_RECORDED
+                )),
+                "{err}"
+            );
+        }
+
+        /// A1-B6 (tools half of the root derivation): `..`, normalisation, a symlinked HOME
+        /// ancestor and a root that cannot be created each turn the mailbox off with a cause
+        /// that names it, and nothing is created through the bad spelling.
+        #[cfg(unix)]
+        #[test]
+        fn a1_b6_mailbox_root_derivation_refusals_name_the_cause() {
+            use super::super::file_ops::{establish_mailbox_root, mailbox_root_from};
+            let os = |s: &str| std::ffi::OsString::from(s);
+            assert_eq!(
+                mailbox_root_from(None, Some(&os("/h/./x/"))),
+                Ok(PathBuf::from("/h/x/.task-state/ping-reply"))
+            );
+            assert!(mailbox_root_from(None, Some(&os("/h/a/../b")))
+                .is_err_and(|e| e.contains("`..` component")));
+            let base = real_base("a1b6");
+            let real = base.join("real");
+            std::fs::create_dir_all(&real).expect("real");
+            std::os::unix::fs::symlink(&real, base.join("link")).expect("link");
+            let via_link =
+                mailbox_root_from(None, Some(base.join("link").as_os_str())).expect("lexical");
+            let err = establish_mailbox_root(&via_link).expect_err("symlinked ancestor");
+            assert!(err.contains("symlinked component in HOME"), "{err}");
+            assert!(
+                !real.join(".task-state").exists(),
+                "nothing made through it"
+            );
+            std::fs::write(base.join("file-home"), "x").expect("a file as HOME");
+            let blocked =
+                mailbox_root_from(None, Some(base.join("file-home").as_os_str())).expect("lexical");
+            let err = establish_mailbox_root(&blocked).expect_err("cannot create");
+            assert!(err.starts_with("cannot create"), "{err}");
+            let ok = mailbox_root_from(None, Some(real.as_os_str())).expect("lexical");
+            assert_eq!(establish_mailbox_root(&ok), Ok(ok.clone()));
+            let _ = std::fs::remove_dir_all(&base);
         }
 
         /// v3 round trip over tmux (an extra to the helper-level tests above): send through

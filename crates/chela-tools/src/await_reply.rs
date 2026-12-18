@@ -104,6 +104,10 @@ fn run_await_reply_in(
         return Err("reply_dir must not be empty".to_string());
     }
     crate::agents::validate_agent_id(agent_id)?;
+    // chela#131 A1 (M7): a root deleted mid-session is named at once (no wait, nothing made).
+    if let Some(missing) = chela_kernel::mailbox_root_missing(mailbox_root) {
+        return Err(format!("await_reply is unavailable: {missing}"));
+    }
     let ctx =
         crate::file_ops::single_root_context(mailbox_root, agent_id).map_err(|e| e.to_string())?;
     let dir_path = confined_dir(dir, &ctx)?;
