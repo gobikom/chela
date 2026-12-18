@@ -1,0 +1,715 @@
+//! In-process [`Worker`] implementor (chela#43 P3-d2, orchestrator mode).
+//!
+//! One [`InProcessWorker`] runs one granted child per dispatch on a named std thread through
+//! [`SubagentContext::run_granted`] and maps its typed [`InprocOutcome`] to one
+//! [`Collected::Result`] whose `exit_reason` is a stable token (`^[a-z0-9_.:-]{1,64}$`) —
+//! child-controlled free text never reaches `exit_reason` and rides in `summary` instead.
+//! The worker forwards the [`Granted`] it is handed and never admits (one grant, one carve).
+//! [`Drop`] cancels every slot and joins every thread so no child outlives the worker.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use chela_context::worker_result::{CostSummary, WorkerResult, WORKER_RESULT_SCHEMA};
+use chela_context::WorkerStatus;
+use chela_kernel::capability::Granted;
+use chela_kernel::interrupt::CancellationToken;
+use chela_kernel::worker::{Collected, Job, Liveness, Worker, WorkerError};
+use serde::Deserialize;
+
+use crate::subagent::{AgentInput, InprocOutcome, SubagentContext};
+
+/// `spec_json` of one dispatch: `{"caps": {...}?, "agent": {...}}`.
+///
+/// `caps` is accepted and ignored by the worker: the supervisor already admitted it and the
+/// worker trusts only the [`Granted`] it is handed. `deny_unknown_fields` keeps a spec shape
+/// the ledger is not allowed to carry (for example a `kind` field) out of the worker.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerSpec {
+    /// Accepted and ignored: the supervisor admitted it and the worker trusts only the grant.
+    #[serde(default)]
+    #[allow(dead_code)]
+    caps: Option<serde_json::Value>,
+    agent: AgentInput,
+}
+
+/// One dispatched job's state: the job, its per-call cancel token, and the thread once run.
+struct Slot {
+    job: Job,
+    cancel: CancellationToken,
+    thread: Option<JoinHandle<InprocOutcome>>,
+    taken: bool,
+}
+
+/// A handle to one dispatched job: the worker's own opaque id for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InprocHandle(u64);
+
+/// Runs granted in-process children, one std thread per dispatch.
+pub struct InProcessWorker {
+    ctx: Arc<SubagentContext>,
+    next: u64,
+    slots: HashMap<u64, Slot>,
+}
+
+impl InProcessWorker {
+    #[must_use]
+    pub fn new(ctx: Arc<SubagentContext>) -> Self {
+        Self {
+            ctx,
+            next: 0,
+            slots: HashMap::new(),
+        }
+    }
+
+    /// Charge a cost nobody saw (a panic escaped the runner's own catch): the same
+    /// [`SubagentContext::run_granted`] `cost_lost` rule, through the public budget field.
+    fn cost_lost(&self) {
+        if let Some(budget) = &self.ctx.budget {
+            budget.add_cost_from(None, None, "a subagent panicked");
+        }
+    }
+}
+
+/// A result carrying no child process: `cost` unknown (`usd: None`) and `exit_code` -1.
+fn synthetic_result(job: &Job, status: WorkerStatus, reason: &str) -> WorkerResult {
+    WorkerResult {
+        schema: WORKER_RESULT_SCHEMA,
+        task_id: job.task_id.to_string(),
+        session_id: None,
+        status,
+        exit_reason: reason.to_owned(),
+        exit_code: -1,
+        summary: String::new(),
+        artifacts: Vec::new(),
+        decisions: Vec::new(),
+        pending: Vec::new(),
+        git: None,
+        chain_depth: 0,
+        context_pct_at_exit: 0,
+        cost: CostSummary {
+            usd: None,
+            ..CostSummary::ZERO
+        },
+        duration_secs: 0.0,
+        truncated: false,
+        persisted: false,
+    }
+}
+
+/// A stable token: non-empty, at most 64 bytes, all in `[a-z0-9_.:-]`.
+fn is_token(reason: &str) -> bool {
+    !reason.is_empty()
+        && reason.len() <= 64
+        && reason.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b':' | b'-')
+        })
+}
+
+/// The token for a child-controlled free-text reason: the stable class, never the text.
+fn token_for(reason: &str) -> &'static str {
+    let exited_code = reason
+        .strip_prefix("exited ")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if reason.starts_with("killed by signal ") {
+        "signal"
+    } else if exited_code {
+        "exit_code"
+    } else if reason.contains("result.json") {
+        "result_unreadable"
+    } else if reason.starts_with("waiting for the subagent failed") {
+        "wait_failed"
+    } else {
+        "child_error"
+    }
+}
+
+/// Normalize `exit_reason` to a stable token and move the replaced free text into `summary`
+/// (then cap the result; `capped()` is idempotent).
+fn normalize_result(mut result: WorkerResult) -> WorkerResult {
+    if !is_token(&result.exit_reason) {
+        let free = std::mem::take(&mut result.exit_reason);
+        result.exit_reason = token_for(&free).to_owned();
+        if result.summary.is_empty() {
+            result.summary = free;
+        } else {
+            result.summary.push(' ');
+            result.summary.push_str(&free);
+        }
+    }
+    result.capped()
+}
+
+impl Worker for InProcessWorker {
+    type Handle = InprocHandle;
+
+    fn kind(&self) -> &'static str {
+        "inproc"
+    }
+
+    fn dispatch(&mut self, job: &Job, grant: Granted) -> Result<InprocHandle, WorkerError> {
+        let WorkerSpec { caps: _, agent } = serde_json::from_str::<WorkerSpec>(&job.spec_json)
+            .map_err(|e| WorkerError::Spec(e.to_string()))?;
+        // A fresh per-call token: `run_granted` still honours the context's own session-wide
+        // token next to it (launch refusal and wait), so cancelling that stops this child too.
+        let cancel = CancellationToken::new();
+        let call_id = job.call_id();
+        let ctx = Arc::clone(&self.ctx);
+        let per_call = cancel.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("chela-worker-{}", job.task_id))
+            .spawn(move || ctx.run_granted(&call_id, agent, grant, per_call))
+            .map_err(|e| WorkerError::Spawn(e.to_string()))?;
+        let id = self.next;
+        self.next += 1;
+        self.slots.insert(
+            id,
+            Slot {
+                job: job.clone(),
+                cancel,
+                thread: Some(thread),
+                taken: false,
+            },
+        );
+        Ok(InprocHandle(id))
+    }
+
+    fn heartbeat(&mut self, h: &InprocHandle) -> Liveness {
+        match self.slots.get(&h.0) {
+            Some(slot)
+                if !slot.taken && !slot.thread.as_ref().is_some_and(JoinHandle::is_finished) =>
+            {
+                Liveness::Alive { progressed: true }
+            }
+            _ => Liveness::Exited,
+        }
+    }
+
+    fn cancel(&mut self, h: &InprocHandle) -> Result<(), WorkerError> {
+        if let Some(slot) = self.slots.get(&h.0) {
+            slot.cancel.cancel();
+        }
+        Ok(())
+    }
+
+    fn collect(&mut self, h: &InprocHandle) -> Collected {
+        let Some(slot) = self.slots.get_mut(&h.0) else {
+            return Collected::Lost {
+                reason: "unknown handle".to_owned(),
+            };
+        };
+        if slot.taken {
+            return Collected::AlreadyTaken;
+        }
+        if !slot.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+            return Collected::NotReady;
+        }
+        slot.taken = true;
+        let thread = slot.thread.take().expect("finished thread handle");
+        let job = slot.job.clone();
+        let result = match thread.join() {
+            Ok(InprocOutcome::Ran(result)) => result,
+            Ok(InprocOutcome::Proposed(id)) => synthetic_result(
+                &job,
+                WorkerStatus::Blocked,
+                &format!("awaiting_approval:{id}"),
+            ),
+            Ok(InprocOutcome::Refused(reason)) => {
+                synthetic_result(&job, WorkerStatus::Failed, &reason)
+            }
+            Err(_) => {
+                self.cost_lost();
+                synthetic_result(&job, WorkerStatus::Error, "panic")
+            }
+        };
+        Collected::Result(normalize_result(result))
+    }
+}
+
+impl Drop for InProcessWorker {
+    fn drop(&mut self) {
+        for slot in self.slots.values() {
+            slot.cancel.cancel();
+        }
+        for slot in self.slots.values_mut() {
+            if let Some(thread) = slot.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+#[allow(clippy::mixed_attributes_style)]
+#[cfg(test)]
+mod tests {
+    #![cfg(unix)]
+    use super::*;
+    use crate::budget::{Limits, ProactiveBudget};
+    use crate::subagent::tests::{
+        assert_reaped, fixture_ceiling, logging, proposal_probe, seam_panic_on_worker_thread,
+        wait_for_file, write_call, writes, Fixture, CALL,
+    };
+    use chela_context::ledger::{
+        canonical_cwd, get, Ledger, LedgerClock, LedgerError, NewTask, TaskStatus,
+    };
+    use chela_context::paid_budget::{micros_to_usd, BudgetLedger, TaskGuard};
+    use chela_context::store::ensure_schema;
+    use chela_kernel::capability::Request;
+    use chela_kernel::supervisor::{Supervisor, SupervisorConfig, TickOutcome};
+    use chela_kernel::worker::{CadenceClock, DispatchId};
+    use rusqlite::Connection;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::time::{Duration, Instant};
+
+    fn spec_for(call: &str) -> String {
+        format!(r#"{{"agent": {call}}}"#)
+    }
+
+    fn job_for(task_id: i64, spec: &str) -> Job {
+        Job {
+            task_id,
+            attempt: 1,
+            dispatch_id: DispatchId::mint(),
+            spec_json: spec.to_owned(),
+        }
+    }
+
+    fn start(ctx: Arc<SubagentContext>, job: &Job) -> (InProcessWorker, InprocHandle) {
+        let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+        let mut worker = InProcessWorker::new(ctx);
+        let handle = worker.dispatch(job, grant).expect("dispatch");
+        (worker, handle)
+    }
+
+    fn wait_result(worker: &mut InProcessWorker, handle: &InprocHandle) -> WorkerResult {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let _ = worker.heartbeat(handle);
+            match worker.collect(handle) {
+                Collected::Result(result) => return result,
+                Collected::NotReady => {}
+                other => panic!("unexpected collection: {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "worker did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// T1: a child that exits 0 -> `Completed`, full text in `artifacts`, summary capped at
+    /// 500 chars (the full text is longer than that).
+    #[test]
+    fn t1_exited_child_yields_completed_full_text_artifact_and_capped_summary() {
+        let f = Fixture::new(
+            "p3d2-t1",
+            &format!(
+                "{}\nFULL=$(head -c 700 /dev/zero | tr '\\0' f)\n\
+                 printf 'full-%s' \"$FULL\" > \"$CHELA_SUBAGENT_FULL_TEXT\"",
+                writes("summary")
+            ),
+        );
+        let full = format!("full-{}", "f".repeat(700));
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(1, &spec_for(CALL)));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Completed, "{r:?}");
+        assert_eq!(r.exit_reason, "done", "{r:?}");
+        assert_eq!(r.exit_code, 0, "{r:?}");
+        assert_eq!(
+            r.artifacts,
+            vec![full.clone()],
+            "full text rides in artifacts"
+        );
+        assert_eq!(r.summary.chars().count(), 500, "summary is capped: {r:?}");
+        assert_eq!(r.summary, full.chars().take(500).collect::<String>());
+        assert!(r.truncated, "{r:?}");
+        assert_eq!(r.cost.usd, Some(0.5), "the exited child's cost report");
+    }
+
+    /// T2: a running child is `Alive{progressed: true}` and `collect` is `NotReady`.
+    #[test]
+    fn t2_running_child_reports_alive_and_not_ready() {
+        let f = Fixture::new(
+            "p3d2-t2",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30",
+        );
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(2, &spec_for(CALL)));
+        assert_eq!(
+            worker.heartbeat(&handle),
+            Liveness::Alive { progressed: true }
+        );
+        assert_eq!(worker.collect(&handle), Collected::NotReady);
+        wait_for_file(&f.dir.join("pid"));
+        assert_eq!(worker.cancel(&handle), Ok(()));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Stopped, "{r:?}");
+        assert_reaped(&f);
+    }
+
+    /// T3: the one terminal result is taken once; a second `collect` is `AlreadyTaken`.
+    #[test]
+    fn t3_second_collect_is_already_taken() {
+        let f = Fixture::new("p3d2-t3", &writes("ok"));
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(3, &spec_for(CALL)));
+        let first = wait_result(&mut worker, &handle);
+        assert_eq!(first.status, WorkerStatus::Completed, "{first:?}");
+        assert_eq!(worker.collect(&handle), Collected::AlreadyTaken);
+    }
+
+    /// T4: cancelling mid-run stops the child with `Stopped "interrupted"` and unknown cost.
+    #[test]
+    fn t4_cancel_mid_run_is_stopped_interrupted_with_unknown_cost() {
+        let f = Fixture::new(
+            "p3d2-t4",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30",
+        );
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(4, &spec_for(CALL)));
+        wait_for_file(&f.dir.join("pid"));
+        assert_eq!(worker.cancel(&handle), Ok(()));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Stopped, "{r:?}");
+        assert_eq!(r.exit_reason, "interrupted", "{r:?}");
+        assert_eq!(r.cost.usd, None, "{r:?}");
+        assert_reaped(&f);
+    }
+
+    /// T5: a pre-launch cancel is `Refused("interrupted")` -> `Failed "interrupted"`, no child.
+    #[test]
+    fn t5_pre_launch_cancel_is_failed_interrupted() {
+        let f = Fixture::new("p3d2-t5", "exit 99");
+        let mut ctx = f.ctx();
+        let token = CancellationToken::new();
+        token.cancel();
+        ctx.cancel = Some(token);
+        let (mut worker, handle) = start(Arc::new(ctx), &job_for(5, &spec_for(CALL)));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Failed, "{r:?}");
+        assert_eq!(r.exit_reason, "interrupted", "{r:?}");
+        assert_eq!(r.cost.usd, None, "{r:?}");
+        assert!(!f.dir.join("argv").exists(), "no child spawned");
+    }
+
+    /// T6: a heartbeat-only child is killed at the context's stall limit -> `Error "timeout"`.
+    #[test]
+    fn t6_stalled_child_maps_to_timeout() {
+        let f = Fixture::new(
+            "p3d2-t6",
+            &logging(
+                "echo $$ > \"$(dirname \"$0\")/pid\"\n\
+                 while :; do echo '{\"type\":\"heartbeat\"}' >> \"$L\"; sleep 0.2; done",
+            ),
+        );
+        let mut ctx = f.ctx();
+        ctx.stall = Duration::from_secs(1);
+        let (mut worker, handle) = start(Arc::new(ctx), &job_for(6, &spec_for(CALL)));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Error, "{r:?}");
+        assert_eq!(r.exit_reason, "timeout", "{r:?}");
+        assert_eq!(r.exit_code, -1, "{r:?}");
+        assert_eq!(r.cost.usd, None, "{r:?}");
+        assert_reaped(&f);
+    }
+
+    /// T7: a caller cap (`timeout_secs`) reached -> `Error "timeout"`.
+    #[test]
+    fn t7_caller_cap_maps_to_timeout() {
+        let f = Fixture::new(
+            "p3d2-t7",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30",
+        );
+        let mut ctx = f.ctx();
+        ctx.caller_timeout_floor = Duration::from_secs(1);
+        let call = CALL.replace(
+            "\"prompt\":\"look\"",
+            "\"prompt\":\"look\",\"timeout_secs\":1",
+        );
+        let (mut worker, handle) = start(Arc::new(ctx), &job_for(7, &spec_for(&call)));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Error, "{r:?}");
+        assert_eq!(r.exit_reason, "timeout", "{r:?}");
+        assert_eq!(r.exit_code, -1, "{r:?}");
+        assert_eq!(r.cost.usd, None, "{r:?}");
+        assert_reaped(&f);
+    }
+
+    /// T8: a panic on the worker thread surfaces as `Error "panic"` with an unknown cost and
+    /// closes a capped budget as cost unknown.
+    #[test]
+    fn t8_worker_thread_panic_is_error_panic_and_closes_a_capped_budget() {
+        let f = Fixture::new(
+            "p3d2-t8",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30",
+        );
+        let _seam = crate::SEAM_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ctx = f.ctx();
+        let budget = Arc::new(ProactiveBudget::new(Limits {
+            max_usd: Some(1.0),
+            ..Limits::default()
+        }));
+        ctx.budget = Some(Arc::clone(&budget));
+        let _hook = seam_panic_on_worker_thread(
+            "subagent-spawned",
+            f.dir.join("pid"),
+            Some("chela-worker-8"),
+        );
+        let (mut worker, handle) = start(Arc::new(ctx), &job_for(8, &spec_for(CALL)));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Error, "{r:?}");
+        assert_eq!(r.exit_reason, "panic", "{r:?}");
+        assert_eq!(r.exit_code, -1, "{r:?}");
+        assert_eq!(r.cost.usd, None, "{r:?}");
+        assert_eq!(
+            budget.cost_closed().as_deref(),
+            Some("cost unknown (a subagent panicked) with a max_usd cap set")
+        );
+        assert_reaped(&f);
+    }
+
+    /// T9: a non-zero exit without a reason -> `"exit_code"`, the number stays in `exit_code`
+    /// and the replaced free text moves to `summary`.
+    #[test]
+    fn t9_nonzero_exit_maps_to_exit_code_token() {
+        let f = Fixture::new("p3d2-t9", &logging(": > \"$L\"\nexit 3"));
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(9, &spec_for(CALL)));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Error, "{r:?}");
+        assert_eq!(r.exit_reason, "exit_code", "{r:?}");
+        assert_eq!(r.exit_code, 3, "{r:?}");
+        assert!(r.summary.contains("exited 3"), "{r:?}");
+        assert_eq!(r.cost.usd, None, "{r:?}");
+    }
+
+    /// T10: a child killed by a signal -> `"signal"`, the free text moves to `summary`.
+    #[test]
+    fn t10_signal_death_maps_to_signal_token() {
+        let f = Fixture::new("p3d2-t10", &logging(": > \"$L\"\nkill -9 $$"));
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(10, &spec_for(CALL)));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Error, "{r:?}");
+        assert_eq!(r.exit_reason, "signal", "{r:?}");
+        assert_eq!(r.exit_code, -1, "{r:?}");
+        assert!(r.summary.contains("killed by signal"), "{r:?}");
+        assert_eq!(r.cost.usd, None, "{r:?}");
+    }
+
+    struct TestClock(AtomicI64);
+
+    impl TestClock {
+        fn new(ms: i64) -> Self {
+            Self(AtomicI64::new(ms))
+        }
+    }
+
+    impl LedgerClock for TestClock {
+        fn now_ms(&self) -> Result<i64, LedgerError> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    struct ZeroCadence;
+
+    impl CadenceClock for ZeroCadence {
+        fn now_ms(&self) -> u64 {
+            0
+        }
+    }
+
+    /// T11 (L14): an unattended write-capable child at the gate is `Proposed(7)` -> `Blocked
+    /// "awaiting_approval:7"`, and a real supervisor blocks the task (never `done`).
+    #[test]
+    fn t11_proposed_write_capable_child_blocks_the_supervisor_task() {
+        let f = Fixture::new("p3d2-t11", &writes("must not run"));
+        let mut ctx = Arc::new(f.ctx());
+        let probe = proposal_probe(&mut ctx, true);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).expect("work dir");
+        let cwd = canonical_cwd(&work)
+            .expect("canonical cwd")
+            .as_str()
+            .to_owned();
+        let mut db = Connection::open(tmp.path().join("ledger.db")).expect("open");
+        ensure_schema(&db).expect("schema");
+        let clock = TestClock::new(1_000_000);
+        let spec = format!(r#"{{"caps":{{}},"agent":{}}}"#, write_call(false));
+        let task_id = Ledger::new(&mut db, &clock)
+            .submit(
+                &NewTask {
+                    cwd: cwd.clone(),
+                    queue: "q".to_owned(),
+                    dedupe_key: None,
+                    batch_id: None,
+                    spec_json: spec,
+                    max_attempts: 3,
+                },
+                "submitter",
+            )
+            .expect("submit")
+            .id;
+        let cfg = SupervisorConfig {
+            cwd,
+            queue: "q".to_owned(),
+            owner: "sup-1".to_owned(),
+            lease_ttl_ms: 120_000,
+            heartbeat_every_ms: 30_000,
+        };
+        let worker = InProcessWorker::new(Arc::clone(&ctx));
+        let cadence = ZeroCadence;
+        let ledger = Ledger::new(&mut db, &clock);
+        let mut sup =
+            Supervisor::new(ledger, &ctx.ceiling, worker, cfg, &cadence).expect("supervisor");
+        let mut ticks = 0;
+        let outcome = loop {
+            ticks += 1;
+            let out = sup.tick().expect("tick");
+            match out {
+                TickOutcome::Dispatched(_) | TickOutcome::Waiting | TickOutcome::Renewed => {
+                    assert!(ticks < 400, "supervisor did not settle");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => break other,
+            }
+        };
+        drop(sup);
+        assert_eq!(outcome, TickOutcome::Blocked(task_id), "{outcome:?}");
+        let row = get(&db, task_id).expect("get").expect("row");
+        assert_eq!(row.status, TaskStatus::Blocked, "{row:?}");
+        assert_eq!(row.reason.as_deref(), Some("awaiting_approval:7"));
+        assert_eq!(probe.rows.lock().unwrap().len(), 1, "one proposal recorded");
+        assert!(!f.dir.join("argv").exists(), "no child spawned");
+    }
+
+    /// T12: a bad spec or an unknown top-level field is `WorkerError::Spec` and spawns
+    /// nothing; `caps` is accepted and ignored.
+    #[test]
+    fn t12_bad_spec_and_unknown_field_are_spec_errors() {
+        let f = Fixture::new("p3d2-t12", &writes("ok"));
+        let ctx = Arc::new(f.ctx());
+        let mut worker = InProcessWorker::new(Arc::clone(&ctx));
+        let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+        let err = worker
+            .dispatch(&job_for(12, "{not json"), grant)
+            .expect_err("bad json refused");
+        assert!(matches!(err, WorkerError::Spec(_)), "{err:?}");
+
+        let unknown = format!(r#"{{"caps":{{}},"agent":{CALL},"kind":"fork"}}"#);
+        let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+        let err = worker
+            .dispatch(&job_for(12, &unknown), grant)
+            .expect_err("unknown field refused");
+        assert!(
+            matches!(&err, WorkerError::Spec(msg) if msg.contains("kind")),
+            "{err:?}"
+        );
+        assert!(
+            !f.dir.join("argv").exists(),
+            "nothing spawned for a spec error"
+        );
+
+        let valid = format!(r#"{{"caps":{{"tools":["read_file"]}},"agent":{CALL}}}"#);
+        let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+        let handle = worker
+            .dispatch(&job_for(12, &valid), grant)
+            .expect("caps accepted and ignored");
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Completed, "{r:?}");
+    }
+
+    /// T13: dropping the worker cancels a running child, joins its thread and reaps it.
+    #[test]
+    fn t13_drop_cancels_and_joins_a_running_child() {
+        let f = Fixture::new(
+            "p3d2-t13",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30",
+        );
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(13, &spec_for(CALL)));
+        wait_for_file(&f.dir.join("pid"));
+        assert_eq!(
+            worker.heartbeat(&handle),
+            Liveness::Alive { progressed: true }
+        );
+        let started = Instant::now();
+        drop(worker);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "drop must not hang"
+        );
+        assert_reaped(&f);
+    }
+
+    /// T13 variant: cancelling the context's session-wide token also stops a worker child.
+    #[test]
+    fn t13b_session_wide_cancel_stops_the_worker_child() {
+        let f = Fixture::new(
+            "p3d2-t13b",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30",
+        );
+        let session = CancellationToken::new();
+        let mut ctx = f.ctx();
+        ctx.cancel = Some(session.clone());
+        let (mut worker, handle) = start(Arc::new(ctx), &job_for(131, &spec_for(CALL)));
+        wait_for_file(&f.dir.join("pid"));
+        session.cancel();
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Stopped, "{r:?}");
+        assert_eq!(r.exit_reason, "interrupted", "{r:?}");
+        assert_eq!(r.cost.usd, None, "{r:?}");
+        assert_reaped(&f);
+    }
+
+    /// T14: the child's env carries the render's task-budget carve (not the parent's pinned
+    /// value) and the four paid-budget policy keys.
+    #[test]
+    fn t14_worker_child_env_carries_carve_and_paid_budget_keys() {
+        let f = Fixture::new(
+            "p3d2-t14",
+            &format!("env > \"$(dirname \"$0\")/env\"\n{}", writes("ok")),
+        );
+        let _lock = crate::test_env_lock();
+        let _task = crate::TestEnvVar::set("CHELA_TASK_BUDGET_USD", "999");
+        let _mode = crate::TestEnvVar::set("CHELA_PAID_BUDGET_MODE", "warn");
+        let _period = crate::TestEnvVar::set("CHELA_PAID_BUDGET_PERIOD", "month");
+        let _usd = crate::TestEnvVar::set("CHELA_PAID_BUDGET_USD_PER_PERIOD", "10");
+        let _warn = crate::TestEnvVar::set("CHELA_PAID_BUDGET_WARN_PERCENT", "[60, 90]");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger = BudgetLedger::new(tmp.path().join("budget.db"), 1_000_000);
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(1_000)));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |_| {})
+            .with_budget(Arc::clone(&guard), 0.25)
+            .0;
+        let before = guard.remaining().expect("cap");
+        let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+        let carve = before - guard.remaining().expect("cap");
+        assert_eq!(carve, 250, "floor(1000 * 0.25)");
+        let mut worker = InProcessWorker::new(Arc::new(ctx));
+        let handle = worker
+            .dispatch(&job_for(14, &spec_for(CALL)), grant)
+            .expect("dispatch");
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Completed, "{r:?}");
+        assert_eq!(guard.remaining(), Some(before - carve), "one carve charged");
+        let dump = std::fs::read_to_string(f.dir.join("env")).expect("env dump");
+        let env: HashMap<&str, &str> = dump
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        let carve_text = micros_to_usd(carve);
+        assert_eq!(
+            env.get("CHELA_TASK_BUDGET_USD").copied(),
+            Some(carve_text.as_str()),
+            "the child sees the carve, not the pinned parent value"
+        );
+        for (key, want) in [
+            ("CHELA_PAID_BUDGET_MODE", "warn"),
+            ("CHELA_PAID_BUDGET_PERIOD", "month"),
+            ("CHELA_PAID_BUDGET_USD_PER_PERIOD", "10"),
+            ("CHELA_PAID_BUDGET_WARN_PERCENT", "[60, 90]"),
+        ] {
+            assert_eq!(env.get(key).copied(), Some(want), "{key}");
+        }
+    }
+}
