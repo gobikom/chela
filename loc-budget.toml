@@ -2386,7 +2386,7 @@ chela = 20544
 # 95171 -> 95199 (B-FX fix round 1, loc_bump): exact +28, all chela. Measured 95171 at 227c25f, 95199 at head, via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
-# chela#43 P6-d1 #pending resynced onto main d6fd50e6 after #173 merged with origin/main d6fd50e6: total 105464 to 105689, this PR adds 225 over its base 105360. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# chela#43 P6-d1 #176 resynced onto main d6fd50e6 after #173 merged with origin/main d6fd50e6: total 105464 to 105689, this PR adds 225 over its base 105360. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 max = 105689
 # feat/p6d1-ledger-watch-core (#43 P6-d d1): total 105360 -> 105585, this PR adds the chela-context row (+43), the chela-kernel row (+181) and the forced chela row (+1, announce arm for WakeSource::Ledger). Measured 105360 at origin/main 049049e and 105585 at this head via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P6-c #173 resynced onto main 049049e5 after #172 merged with origin/main 049049e5: total 105360 to 105464, this PR adds 104 over its base 104938. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
