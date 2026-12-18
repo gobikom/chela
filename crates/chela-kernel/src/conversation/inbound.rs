@@ -659,6 +659,29 @@ mod tests {
         h.delivered(m);
     }
 
+    /// chela#129: the injected mail message carries the framing line FIRST, before any block —
+    /// a reader meeting the message sees the boundary rule before the mail's first header.
+    #[test]
+    fn mail_framing_line_comes_first() {
+        let mut h = h();
+        let m = h.put("hello");
+        h.turn(vec![Step::Text]).unwrap();
+        let block = mailbox::render_mail_block(&h.row(m));
+        let msg =
+            h.rt.session
+                .messages
+                .iter()
+                .find(|x| x.mail_ids.contains(&m))
+                .expect("the injected mail message");
+        let text = msg.plain_text();
+        assert!(text.starts_with(mailbox::MAIL_FRAMING), "{text:?}");
+        assert!(
+            text.contains("[chela mail #") && text.contains(&block),
+            "{text:?}"
+        );
+        h.delivered(m);
+    }
+
     /// B9: a retried attempt injects the row again; the final session carries it once and
     /// it cost one attempt. Mutation (c) reds this.
     #[test]

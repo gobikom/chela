@@ -50,7 +50,8 @@ pub use session::{
 pub use store::{
     fts_quote, open_read_only, search, session_messages, ArchivedTaskRecord, ContinueContext,
     GoalRow, LedgerProbe, ReadOnlyDb, ResumedState, SearchError, SearchResult, Selected,
-    SessionHit, SessionMessage, SessionMessagesError, SessionStore, SessionSummary, StoreError,
+    SessionHit, SessionMessage, SessionMessagesError, SessionStore, SessionSummary, SkippedHits,
+    StoreError,
 };
 pub use tool_cache::{
     cache_policy_for, CachePolicy, CacheStats, ContentWitness, FileFingerprint, HitKind,
