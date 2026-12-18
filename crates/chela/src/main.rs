@@ -4173,6 +4173,9 @@ fn subagent_ceiling(
     tmux: &SandboxTmux,
     approval_tools: BTreeSet<String>,
     session: Option<&SessionStore>,
+    // chela#43 P3-a2b-2 (I2-budget): the paid-API task guard, the one the paid-budget client
+    // also holds (same Arc), so a child's carve and the parent's spend share one task cap.
+    budget: Option<&std::sync::Arc<chela_context::paid_budget::TaskGuard>>,
 ) -> Result<chela_kernel::capability::Ceiling, String> {
     use chela_kernel::capability::PolicyLevel;
     let Some((task_state_root, roots)) = (confinement.trusted_paths.split_first())
@@ -4203,10 +4206,45 @@ fn subagent_ceiling(
     };
     let ceiling =
         chela_kernel::capability::Ceiling::new(caps, chela_tools::agent_defs::chela_tool_name);
+    let ceiling = match budget {
+        Some(guard) => {
+            let (ceiling, share) =
+                ceiling.with_budget(guard.clone(), config.subagent_budget_share());
+            if share.adjusted {
+                eprintln!(
+                    "[agents] WARNING: subagent budget share {} adjusted to {} (allowed range (0, 1])",
+                    share.requested, share.effective
+                );
+            }
+            ceiling
+        }
+        None => {
+            // chela#149 A2: without `paid_budget_usd_per_period` no task guard exists, so a
+            // configured `task_budget_usd` caps neither this session nor its subagents.
+            if config.paid_budget().task_cap_micros.is_some() {
+                eprintln!("[agents] WARNING: task_budget_usd is set but paid_budget_usd_per_period is not: no task budget is enforced, subagents are uncapped");
+            }
+            ceiling
+        }
+    };
     for tool in ceiling.dropped_tools() {
         eprintln!("[agents] WARNING: tool {tool:?} is not one CLI token: no subagent gets it");
     }
     Ok(ceiling)
+}
+
+/// chela#43 P3-a2b-2 (I2-budget): the one wiring site of the paid-API task guard. The client
+/// gets it, and the returned `Arc` (the same allocation, `Arc::ptr_eq`) is the one the
+/// subagent ceiling carves from, so the parent's paid calls and every child's carve draw on
+/// one task balance. The parity test calls this function, not a copy of it.
+fn share_paid_budget(
+    client: chela_providers::fallback::FallbackApiClient,
+    guard: Option<Arc<chela_context::paid_budget::TaskGuard>>,
+) -> (
+    chela_providers::fallback::FallbackApiClient,
+    Option<Arc<chela_context::paid_budget::TaskGuard>>,
+) {
+    (client.with_paid_budget(guard.clone()), guard)
 }
 
 /// chela#43 P3-b1b A1 (I2): a subagent (the kernel's render sets
@@ -6328,7 +6366,7 @@ fn build_runtime_with_emitter(
                 }),
         )
     });
-    let api_client: Box<dyn chela_kernel::ApiClient> = Box::new(
+    let (api_client, subagent_budget) = share_paid_budget(
         chela_tools::fallback_client::wrap_with_fallback(
             api_client,
             &model_for_pricing,
@@ -6337,9 +6375,10 @@ fn build_runtime_with_emitter(
             &allowed,
             use_subscription_auth,
             &secret_redactor,
-        )
-        .with_paid_budget(paid_budget),
+        ),
+        paid_budget,
     );
+    let api_client: Box<dyn chela_kernel::ApiClient> = Box::new(api_client);
 
     let cwd_str = cwd.to_string_lossy();
     if lifetime.and_then(lifetime::Lifetime::checkpoint).is_some() {
@@ -6457,12 +6496,22 @@ fn build_runtime_with_emitter(
                 &sandbox_tmux,
                 approval_tools,
                 session_store.as_ref(),
+                subagent_budget.as_ref(),
             );
             // Probe once: a field that cannot be granted refuses every spawn, so the agent tool
             // is not wired at all (its calls answer "not available") and the reason is printed.
+            // chela#149 A2: a task budget refusal is per spawn (a later task resets the cap), so
+            // it is reported with its own remedy and never disables the agent tool.
             let probed = ceiling.and_then(|c| {
-                let probe = c.admit(&chela_kernel::capability::Request::default());
-                probe.map(|_| c).map_err(|v| v.to_string())
+                use chela_kernel::capability::CeilingViolation as V;
+                match c.admit(&chela_kernel::capability::Request::default()) {
+                    Ok(_) => Ok(c),
+                    Err(v @ (V::BudgetExhausted | V::Budget(_))) => {
+                        eprintln!("[agents] note: {v} at startup (raise task_budget_usd or end the task); the agent tool stays available");
+                        Ok(c)
+                    }
+                    Err(v) => Err(v.to_string()),
+                }
             });
             match probed.map(|c| (c, std::env::current_exe())) {
                 Err(why) => {
@@ -22491,6 +22540,7 @@ mod p3b1b_ceiling_tests {
             &tmux,
             set(&[]),
             session,
+            None,
         )
         .unwrap()
     }
@@ -22522,7 +22572,8 @@ mod p3b1b_ceiling_tests {
                 other => return other,
             }
         });
-        let out = child.expect("spawn").wait_with_output().unwrap().stdout;
+        let (child, _reserve) = child.expect("spawn").into_parts();
+        let out = child.wait_with_output().unwrap().stdout;
         let out = String::from_utf8(out).unwrap();
         out.split_terminator('\0').map(str::to_owned).collect()
     }
@@ -22614,6 +22665,7 @@ mod p3b1b_ceiling_tests {
                 &gh[row[5]],
                 &tmux,
                 approval.clone(),
+                None,
                 None,
             )
             .unwrap();
@@ -22732,6 +22784,7 @@ mod p3b1b_ceiling_tests {
                 &gh,
                 &tmux,
                 approval.clone(),
+                None,
                 None,
             )
             .unwrap();
@@ -23079,5 +23132,152 @@ mod p3b1b_ceiling_tests {
         );
         let src = "#[cfg(test)]\nfn t(\n    a: u8,\n) -> u8 {\n    Ceiling::new(x)\n}\nfn p() {}\n";
         assert_eq!(production_lines(src), ["fn p() {}"]);
+    }
+
+    /// chela#43 P3-a2b-2 (I2-budget): the subagent ceiling carves from the SAME guard Arc the
+    /// paid-budget client holds, so the parent's spend and each child's carve share one task
+    /// cap. Mutation (ceiling given a different or no guard) reds the ptr_eq.
+    #[test]
+    fn subagent_ceiling_shares_the_paid_budget_guard_arc() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        use chela_providers::fallback::FallbackApiClient;
+        struct NoApi;
+        impl ApiClient for NoApi {
+            fn stream(
+                &mut self,
+                _request: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
+                unreachable!("not streamed in this test")
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = BudgetLedger::new(tmp.path().join("budget.db"), 1_000_000);
+        let paid_budget: Option<Arc<TaskGuard>> =
+            Some(Arc::new(TaskGuard::new(ledger, None, Some(100))));
+        // The real wiring site: main calls this same function.
+        let (client, subagent_budget) = share_paid_budget(
+            FallbackApiClient::new("provider".into(), Box::new(NoApi), "m".into()),
+            paid_budget,
+        );
+        let (gh, tmux, c) = (SandboxGh::default(), SandboxTmux::default(), config());
+        let roots = confinement(Path::new("/"), &[]);
+        let o = interactive(&[]);
+        let ceiling = subagent_ceiling(
+            &o,
+            &c,
+            &set(&["bash"]),
+            PolicyChoice::AllowAll,
+            &roots,
+            &gh,
+            &tmux,
+            set(&[]),
+            None,
+            subagent_budget.as_ref(),
+        )
+        .unwrap();
+        let client_guard = client
+            .paid_budget_guard()
+            .expect("the client holds the guard");
+        let ceiling_guard = ceiling
+            .budget_guard()
+            .expect("the ceiling carved from a guard");
+        assert!(Arc::ptr_eq(client_guard, ceiling_guard));
+        assert!(Arc::ptr_eq(
+            ceiling_guard,
+            subagent_budget.as_ref().unwrap()
+        ));
+        // One balance: the child's carve comes out of the guard the parent's calls use.
+        let grant = ceiling.admit(&Request::default()).unwrap();
+        assert_eq!(client_guard.remaining(), Some(75));
+        drop(grant);
+        assert_eq!(client_guard.remaining(), Some(100));
+    }
+
+    /// chela#43 P3-a2b-2 (I2-budget) integration: a real ceiling over a ledger-backed task
+    /// guard spawns 2 children through the real subagent runner. The carves the children
+    /// actually read from their env stay within the cap, and the second child's carve is the
+    /// default share (0.25) of what the first child's charge left.
+    #[test]
+    fn two_children_with_a_ledger_stay_within_the_cap_and_share_what_remains() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        use chela_tools::agent_defs::AgentRegistry;
+        use chela_tools::subagent::{caller_timeout_floor, SubagentContext};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        for dir in ["proj/.claude/agents", "logs"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        std::fs::write(
+            base.join("proj/.claude/agents/rev.md"),
+            "---\nname: rev\ndescription: reviews\ntools: Read\nmodel: sonnet\n---\nYou review.",
+        )
+        .unwrap();
+        let carves = base.join("carves");
+        let bin = base.join("fake-chela");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"${{CHELA_TASK_BUDGET_USD-unset}}\" >> '{}'\n\
+                 while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
+                 echo '{{\"summary\":\"ok\"}}' > \"$R\"\n",
+                carves.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cap: i64 = 1_000_000;
+        let ledger = BudgetLedger::new(base.join("budget.db"), 1_000_000);
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(cap)));
+        let (gh, tmux, c) = (SandboxGh::default(), SandboxTmux::default(), config());
+        let roots = confinement(Path::new("/"), &[]);
+        let o = interactive(&[]);
+        let ceiling = subagent_ceiling(
+            &o,
+            &c,
+            &set(&["bash", "read_file"]),
+            PolicyChoice::AllowAll,
+            &roots,
+            &gh,
+            &tmux,
+            set(&[]),
+            None,
+            Some(&guard),
+        )
+        .unwrap()
+        .with_programs(std::slice::from_ref(&bin))
+        .unwrap();
+        let ctx = SubagentContext {
+            chela_bin: bin,
+            parent_model: "claude-sonnet-5".to_string(),
+            parent_agent_id: "parent".to_string(),
+            ceiling,
+            registry: AgentRegistry::discover(&base.join("proj"), None),
+            stall: Duration::from_secs(20),
+            caller_timeout_floor: caller_timeout_floor(None),
+            logs_dir: Some(base.join("logs")),
+            cancel: None,
+            on_note: None,
+            background: Arc::default(),
+            budget: None,
+            attendance: None,
+        };
+        let call = r#"{"subagent_type":"rev","description":"d","prompt":"look"}"#;
+        ctx.run_blocking("c1", call).expect("first child runs");
+        ctx.run_blocking("c2", call).expect("second child runs");
+        let seen: Vec<i64> = std::fs::read_to_string(&carves)
+            .unwrap()
+            .lines()
+            .map(|l| l.parse::<f64>().unwrap())
+            .map(|usd| chela_context::paid_budget::cap_micros(usd).unwrap())
+            .collect();
+        assert_eq!(seen.len(), 2, "two children read a carve");
+        let share = c.subagent_budget_share();
+        let first = (cap as f64 * share).floor() as i64;
+        let second = ((cap - first) as f64 * share).floor() as i64;
+        assert_eq!(seen, [first, second], "cap={cap} share={share}");
+        assert!(seen.iter().sum::<i64>() <= cap, "{seen:?} over {cap}");
+        // Both carves were charged to the one guard: what remains is cap minus both.
+        assert_eq!(guard.remaining(), Some(cap - first - second));
     }
 }
