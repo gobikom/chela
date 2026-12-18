@@ -20,6 +20,10 @@ import pytest
 yaml = pytest.importorskip("yaml")
 
 BENCH = Path(__file__).resolve().parent
+sys.path.insert(0, str(BENCH))
+
+from conftest import requires_private_corpus  # noqa: E402
+
 FIXTURES = BENCH / "fixtures"
 REFERENCE = BENCH / "result-samples" / "reference-fixes.jsonl"
 TASK_FILES = sorted(p for p in (BENCH / "tasks").glob("*/*.yaml"))
@@ -54,6 +58,7 @@ def diff_paths(diff):
     return [ln[len("+++ b/"):] for ln in diff.splitlines() if ln.startswith("+++ b/")]
 
 
+@requires_private_corpus
 def test_suite_has_nine_tasks_with_one_reference_fix_each():
     assert len(TASKS) == 9
     assert sorted(REFS) == IDS

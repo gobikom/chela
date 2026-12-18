@@ -7,8 +7,30 @@ local run is unaffected. A value that is not a non-negative integer is a usage e
 xfail outcomes are not skips here.
 """
 import os
+from pathlib import Path
 
 import pytest
+
+BENCH = Path(__file__).resolve().parent
+FIXTURES = BENCH / "fixtures"
+TASKS = BENCH / "tasks"
+PRIVATE_CORPUS_SKIP_REASON = (
+    "private bench corpus not in this checkout (bench/fixtures or bench/tasks absent)"
+)
+
+
+def private_corpus_present(fixtures=None, tasks=None):
+    """True only when both private-corpus directories exist (chela#164, D1)."""
+    fixtures = FIXTURES if fixtures is None else Path(fixtures)
+    tasks = TASKS if tasks is None else Path(tasks)
+    return fixtures.is_dir() and tasks.is_dir()
+
+
+# A test that reads bench/fixtures or bench/tasks is skipped when the private corpus is not in
+# this checkout (the public repo). Every other bench test runs in both checkouts.
+requires_private_corpus = pytest.mark.skipif(
+    not private_corpus_present(), reason=PRIVATE_CORPUS_SKIP_REASON
+)
 
 _SKIPPED = []
 
