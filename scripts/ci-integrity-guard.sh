@@ -59,6 +59,7 @@ GUARDED_FILES=(
   # CI-HOSTED: the runs-on Invariant check and the hosted provisioning (review M1).
   ci/test-runs-on-split.sh
   scripts/ci-provision.sh
+  ci/provision-toolchain.sh
   # B2-P0: the gate that keeps agent skill trees (.claude/, .codex/) out of the repo.
   ci/test-vendored-skills.sh
 )
