@@ -834,7 +834,8 @@ chela-kernel = 17458
 # 20903 -> 20923 (chela#43 P3-a2b-2 rebuilt on main d28f0f21 after #143, Refs #47, loc_bump): +20, subagent.rs maps a budget refusal to its own remedy and names the refunded carve on every failure after admit. Measured via scripts/loc-gate.sh. No cap lowered.
 # 20923 -> 20983 (chela#43 chela#129, resynced onto main e6fdcdc6 after #152, loc_bump): +60, the #129 rows (sessions search own cwd, SkippedHits, fence prefix counts, msg_send faults). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 20983 -> 22200 (chela#43 chela#131 mailbox root, resynced onto main 4200790c after #154, loc_bump): +1217, the #131 rows. Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 22200
+# 22200 -> 22579 (chela#43 P3-d1, loc_bump): exact +379, subagent.rs InprocOutcome, run_granted, the shared run body with the per-call cancel token (launch_refusal, spawn_with_retry closure, wait) and the P3-d1 tests. Measured 22200 at origin/main 20e7c084 and 22579 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 22579
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2381,8 +2382,9 @@ chela = 20543
 # 95171 -> 95199 (B-FX fix round 1, loc_bump): exact +28, all chela. Measured 95171 at 227c25f, 95199 at head, via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
+# feat/p3d1-run-granted (#43 P3-d1): total 104938 -> 105317, this PR adds the chela-tools row (+379). Measured 104938 at origin/main 20e7c084 and 105317 at this head via scripts/loc-gate.sh. No cap lowered.
+max = 105317
 # feat/p3c2-supervisor (#171) merged with origin/main 80d1ddb6: total 104326 to 104938 incl. R1 fix1, this PR adds 612 over main (the chela-kernel row). Measured 104326 at origin/main 80d1ddb6 and 104938 at this head via scripts/loc-gate.sh. No cap lowered.
-max = 104938
 # feat/p3c1-worker-trait-v2 (#168) merged with origin/main 4bb5601d: total 103912 to 104326, this PR adds 414 over its base 103499. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # fix/134-digest-render-allowlist-v2 merged with origin/main 0b80ffcf (after #161): total 103499 -> 103912, the #134 rows (context +360, kernel +21, hooks +32). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
