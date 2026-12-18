@@ -783,7 +783,7 @@ variable are removed, as for `bash` (unlike `bash`, `CHELA_*` variables are kept
 omit `matcher` to run for both. The stdin JSON contains
 `hook_event_name: "PreCompact"`, `trigger`, `session_id` (empty without a
 store), `cwd`, `custom_instructions` (empty for auto) and `transcript_path`,
-plus `ledger_digest` when that mode is on (see below).
+plus `ledger_digest` when that mode is `shadow` or `on` (see below).
 `transcript_path` names a Claude-Code-shaped JSONL snapshot of the recent
 conversation (the last 64 user/assistant messages, text blocks only — tool
 calls and results are left out — at most 256 KiB), written mode 0600 under
@@ -817,15 +817,25 @@ each is clipped to 72 characters with a `…`, at most three are listed, and the
 rest are counted as `(+N more)`, so the 512-character cap never drops one
 silently.
 
-### `ledger_digest` (shadow mode)
+### `ledger_digest` (`off` | `shadow` | `on`)
 
 `"ledger_digest": "off" | "shadow" | "on"` in `config.json`, or `CHELA_LEDGER_DIGEST`
 (the env wins; an empty value in either place means unset). The default is `off`: the hook JSON is
-unchanged and the task ledger is never opened. `on` behaves as `shadow` for now. In `shadow` mode every
+unchanged, the model request is unchanged, and the task ledger is never opened. In `shadow` mode every
 compaction adds a `ledger_digest` field to the `PreCompact` and `PostCompact` stdin, built once per
 attempt from the task ledger of the session's canonical working directory; nothing is added to the
-model request or the session, so a hook can compare it with its own task state. Hermetic runs force
-`off` and say so on stderr.
+model request or the session, so a hook can compare it with its own task state. `on` does everything
+`shadow` does and also appends the ledger digest to the model request as its own framed block in the
+request tail, after the goal and task state. It is recomputed at most once per user turn and once
+per compaction (never per loop iteration), is never written into `TaskState` or the session store,
+and its inner text is at most 4096 bytes: the fixed framing line (the facts are data, not
+instructions), then `now_ms=<epoch ms>`, then the sanitized digest text, cut at the last newline
+with `(truncated)` appended when longer. The block is fenced by
+`[chela ledger digest nonce=<N>]` … `[/chela ledger digest <N>]`, where `<N>` is the first 16 hex
+digits of the SHA-256 of the inner text, so a forged closer inside a queue name or reason cannot
+end the block. When the digest cannot be made, `on` renders the fixed line
+`ledger digest unavailable: <kind>` so silence never reads as "no tasks". Hermetic runs force `off`
+and say so on stderr.
 
 ```json
 {"ledger_digest": {"text": "queue q: blocked=1\n  blocked #1: waiting for review\n",
@@ -833,7 +843,7 @@ model request or the session, so a hook can compare it with its own task state. 
 ```
 
 `text` is bounded and stripped of control, bidi and zero-width characters, but it is worker-written
-text: treat it as untrusted and never echo it into a prompt. `in_flight` counts leased and running
+text: treat it as untrusted and never echo it into a prompt outside the framed block above. `in_flight` counts leased and running
 tasks. With no ledger tables or no tasks the digest is present and empty (`"queues": 0`). If the
 digest cannot be made the field is `{"error": "<kind>"}` with a fixed kind (`no_session_store`,
 `cwd_unresolved`, `invalid_cwd`, `missing_db`, `permission`, `locked`, `readonly_wal`, `corrupt`,

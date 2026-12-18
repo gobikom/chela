@@ -577,6 +577,10 @@ pub struct Reclaimed {
     pub failed: Vec<i64>,
 }
 
+/// The most queues one [`Ledger::reclaim_expired_cwd`] sweep selects; the rest wait for the
+/// next sweep (chela#43 P6-d).
+const MAX_SWEEP_QUEUES: usize = 64;
+
 /// The ledger's write handle: one `BEGIN IMMEDIATE` transaction per call, timestamps from
 /// `clock` sampled after the write lock is held.
 pub struct Ledger<'a> {
@@ -816,6 +820,40 @@ impl<'a> Ledger<'a> {
             ids.push(id);
         }
         tx.commit()?;
+        Ok(out)
+    }
+
+    /// Sweeps every queue of the canonical `cwd` whose lease expired as of the clock sampled
+    /// here, at most [`MAX_SWEEP_QUEUES`] queues (raw stored names, ordered by name) per
+    /// call, each through [`reclaim_expired`](Self::reclaim_expired) in its own transaction.
+    /// Stops at the first failing queue and returns its error; queues already committed stay
+    /// reclaimed (chela#43 P6-d).
+    pub fn reclaim_expired_cwd(
+        &mut self,
+        cwd: &str,
+        actor: &str,
+    ) -> Result<Vec<(String, Reclaimed)>, LedgerError> {
+        need(actor, "actor")?;
+        let cwd = canon_str(cwd)?;
+        let now = self.clock.now_ms()?;
+        let queues: Vec<String> = {
+            let mut stmt = self.db.prepare(
+                "SELECT DISTINCT queue FROM ledger_tasks WHERE cwd=?1 \
+                 AND lease_expires_ms IS NOT NULL AND lease_expires_ms <= ?2 \
+                 ORDER BY queue LIMIT ?3",
+            )?;
+            let mut rows = stmt.query(params![cwd.0, now, MAX_SWEEP_QUEUES as i64])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(text_col(r.get(0), 0, "queue")?);
+            }
+            out
+        };
+        let mut out = Vec::with_capacity(queues.len());
+        for queue in queues {
+            let reclaimed = self.reclaim_expired(cwd.as_str(), &queue, actor)?;
+            out.push((queue, reclaimed));
+        }
         Ok(out)
     }
 
@@ -3771,6 +3809,330 @@ mod tests {
         assert_eq!(r.requeued, [mine]);
         assert_eq!((state(&db, o), state(&db, e)), before);
         assert_eq!(row(&db, o).status, TaskStatus::Leased);
+    }
+
+    // ---- chela#43 P6-d d1: cwd-wide expired-lease sweep ----
+
+    /// T1: an expired lease with attempts left is requeued by the cwd sweep with exactly one
+    /// event; the boundary is the exact expiry (`<=`), so one tick before is not reclaimed.
+    #[test]
+    fn t1_reclaim_expired_cwd_requeues_with_attempts_left() {
+        let mut db = open("t1");
+        let clock = FakeClock::new(1_000);
+        let id = add(&mut db, "{}", 3);
+        let leased = take(&mut db, &clock).lease;
+        assert_eq!(leased.task_id, id);
+        clock.advance(TTL - 1);
+        let swept = lg(&mut db, &clock)
+            .reclaim_expired_cwd(&cwd_dir("w"), "watch:s1")
+            .unwrap();
+        assert!(swept.is_empty(), "not yet expired: {swept:?}");
+        clock.advance(1);
+        let before = events(&db, id).unwrap().len();
+        let swept = lg(&mut db, &clock)
+            .reclaim_expired_cwd(&cwd_dir("w"), "watch:s1")
+            .unwrap();
+        assert_eq!(swept.len(), 1);
+        assert_eq!(swept[0].0, "q");
+        assert_eq!(
+            swept[0].1,
+            Reclaimed {
+                requeued: vec![id],
+                failed: vec![]
+            }
+        );
+        let (row_, ev) = state(&db, id);
+        assert_eq!((row_.status, row_.attempt), (TaskStatus::Queued, 1));
+        assert_eq!((row_.lease_token, row_.lease_expires_ms), (None, None));
+        assert_eq!(ev.len(), before + 1, "exactly one status event");
+        let last = ev.last().unwrap();
+        assert_eq!(
+            (last.from_status, last.to_status, last.actor.as_str()),
+            (Some(TaskStatus::Leased), TaskStatus::Queued, "watch:s1")
+        );
+    }
+
+    /// T2: an expired lease at `max_attempts` is failed `lease_exhausted` by the cwd sweep.
+    #[test]
+    fn t2_reclaim_expired_cwd_fails_exhausted_lease() {
+        let mut db = open("t2");
+        let clock = FakeClock::new(1_000);
+        let id = add(&mut db, "{}", 1);
+        take(&mut db, &clock);
+        let before = events(&db, id).unwrap().len();
+        clock.advance(TTL);
+        let swept = lg(&mut db, &clock)
+            .reclaim_expired_cwd(&cwd_dir("w"), "watch:s1")
+            .unwrap();
+        assert_eq!(swept.len(), 1);
+        assert_eq!(swept[0].0, "q");
+        assert_eq!(
+            swept[0].1,
+            Reclaimed {
+                requeued: vec![],
+                failed: vec![id]
+            }
+        );
+        let (row_, ev) = state(&db, id);
+        assert_eq!(
+            (row_.status, row_.reason.as_deref()),
+            (TaskStatus::Failed, Some("lease_exhausted"))
+        );
+        assert_eq!((row_.lease_token, row_.lease_expires_ms), (None, None));
+        assert_eq!(ev.len(), before + 1, "exactly one status event");
+        let last = ev.last().unwrap();
+        assert_eq!(
+            (last.from_status, last.to_status),
+            (Some(TaskStatus::Leased), TaskStatus::Failed)
+        );
+        assert_eq!(last.detail.as_deref(), Some("lease_exhausted"));
+    }
+
+    /// T3: a live lease is not selected by the sweep and its row is untouched.
+    #[test]
+    fn t3_reclaim_expired_cwd_leaves_live_lease() {
+        let mut db = open("t3");
+        let clock = FakeClock::new(1_000);
+        let id = add(&mut db, "{}", 3);
+        let l = take(&mut db, &clock).lease;
+        clock.advance(TTL - 1);
+        let before = state(&db, id);
+        let swept = lg(&mut db, &clock)
+            .reclaim_expired_cwd(&cwd_dir("w"), "watch:s1")
+            .unwrap();
+        assert!(
+            swept.is_empty(),
+            "a live queue is not even selected: {swept:?}"
+        );
+        assert_eq!(state(&db, id), before);
+        assert_eq!(row(&db, id).status, TaskStatus::Leased);
+        assert_eq!(row(&db, id).lease_token.as_deref(), Some(l.token.as_str()));
+    }
+
+    /// T4: another canonical cwd's expired lease is untouched by the sweep, even in a queue
+    /// name this cwd does not have (the selection is bound to the canonical cwd).
+    #[test]
+    fn t4_reclaim_expired_cwd_leaves_other_cwd() {
+        let mut db = open("t4");
+        let clock = FakeClock::new(1_000);
+        let mut elsewhere = task(Some("other"), "{}");
+        elsewhere.cwd = cwd_dir("x");
+        elsewhere.queue = "otherq".into();
+        let other = submit(&mut db, &elsewhere).unwrap().id;
+        let l = lg(&mut db, &clock)
+            .lease_next(&cwd_dir("x"), "otherq", "w1", TTL)
+            .unwrap()
+            .unwrap();
+        assert_eq!(l.lease.task_id, other);
+        let mine = add(&mut db, "{}", 3);
+        assert_eq!(take(&mut db, &clock).lease.task_id, mine);
+        clock.advance(TTL);
+        let other_before = state(&db, other);
+        let swept = lg(&mut db, &clock)
+            .reclaim_expired_cwd(&cwd_dir("w"), "watch:s1")
+            .unwrap();
+        assert_eq!(swept.len(), 1, "only this cwd's queue: {swept:?}");
+        assert_eq!(swept[0].0, "q");
+        assert_eq!(
+            swept[0].1,
+            Reclaimed {
+                requeued: vec![mine],
+                failed: vec![]
+            }
+        );
+        assert_eq!(state(&db, other), other_before, "other cwd untouched");
+        assert_eq!(row(&db, other).status, TaskStatus::Leased);
+    }
+
+    /// T5: queues are selected and swept by their raw stored names, including names whose
+    /// rendered digest form is sanitized with `~`; every such queue is reclaimed.
+    #[test]
+    fn t5_reclaim_expired_cwd_uses_raw_queue_names() {
+        let mut db = open("t5");
+        let clock = FakeClock::new(1_000);
+        let cwd = cwd_dir("w");
+        let long = format!("{}:x", "L".repeat(80));
+        let names = [
+            "q",
+            "q:one",
+            "two words",
+            "q~tilde",
+            "queue/三",
+            long.as_str(),
+        ];
+        assert!(render_safe_name("q:one").contains('~'), "fixture sanitizes");
+        assert!(
+            render_safe_name("queue/三").contains('~'),
+            "fixture sanitizes"
+        );
+        let mut ids = HashMap::new();
+        for (i, name) in names.iter().enumerate() {
+            let mut t = task(Some(&format!("k{i}")), "{}");
+            t.queue = (*name).to_string();
+            let id = submit(&mut db, &t).unwrap().id;
+            let l = lg(&mut db, &clock)
+                .lease_next(&cwd, name, "w1", TTL)
+                .unwrap()
+                .unwrap();
+            assert_eq!(l.lease.task_id, id);
+            ids.insert(*name, id);
+        }
+        clock.advance(TTL);
+        let swept = lg(&mut db, &clock)
+            .reclaim_expired_cwd(&cwd, "watch:s1")
+            .unwrap();
+        assert_eq!(swept.len(), names.len());
+        let got: HashMap<String, Vec<i64>> =
+            swept.into_iter().map(|(q, r)| (q, r.requeued)).collect();
+        let want: HashMap<String, Vec<i64>> = ids
+            .iter()
+            .map(|(q, id)| ((*q).to_string(), vec![*id]))
+            .collect();
+        assert_eq!(got, want, "each raw queue name reclaimed its own row");
+        for (name, id) in ids {
+            let (row_, ev) = state(&db, id);
+            assert_eq!(row_.status, TaskStatus::Queued, "{name:?}");
+            let last = ev.last().unwrap();
+            assert_eq!(
+                (last.from_status, last.to_status),
+                (Some(TaskStatus::Leased), TaskStatus::Queued),
+                "{name:?}"
+            );
+        }
+    }
+
+    /// T6: a sweep takes at most 64 queues; the rest wait for the next sweep.
+    #[test]
+    fn t6_reclaim_expired_cwd_caps_at_64_queues() {
+        let mut db = open("t6");
+        let clock = FakeClock::new(1_000);
+        let cwd = cwd_dir("w");
+        let total = MAX_SWEEP_QUEUES + 2;
+        let mut ids = Vec::new();
+        for i in 0..total {
+            let queue = format!("q{i:03}");
+            let mut t = task(Some(&format!("k{i}")), "{}");
+            t.queue = queue.clone();
+            let id = submit(&mut db, &t).unwrap().id;
+            lg(&mut db, &clock)
+                .lease_next(&cwd, &queue, "w1", TTL)
+                .unwrap()
+                .unwrap();
+            ids.push((queue, id));
+        }
+        clock.advance(TTL);
+        let first = lg(&mut db, &clock)
+            .reclaim_expired_cwd(&cwd, "watch:s1")
+            .unwrap();
+        assert_eq!(first.len(), MAX_SWEEP_QUEUES, "cap 64 per sweep");
+        let moved: HashSet<i64> = first
+            .iter()
+            .flat_map(|(_, r)| r.requeued.iter().copied())
+            .collect();
+        assert_eq!(moved.len(), MAX_SWEEP_QUEUES);
+        let left: Vec<i64> = ids
+            .iter()
+            .filter(|(_, id)| !moved.contains(id))
+            .map(|(_, id)| *id)
+            .collect();
+        assert_eq!(left.len(), 2);
+        for id in left {
+            assert_eq!(row(&db, id).status, TaskStatus::Leased);
+        }
+        let second = lg(&mut db, &clock)
+            .reclaim_expired_cwd(&cwd, "watch:s1")
+            .unwrap();
+        assert_eq!(second.len(), 2, "the rest next sweep");
+        for (_, id) in &ids {
+            assert_eq!(row(&db, *id).status, TaskStatus::Queued);
+        }
+    }
+
+    /// T7: a cwd sweep and a Supervisor-style single-queue reclaim racing on two connections
+    /// never double-transition a row: each expired row is moved exactly once (50 rounds).
+    #[test]
+    fn t7_reclaim_expired_cwd_races_supervisor_reclaim_once() {
+        let cwd = cwd_dir("w");
+        for round in 0..50 {
+            let path = temp_db("t7-race");
+            let clock = Arc::new(FakeClock::new(1_000));
+            let mut setup = Connection::open(&path).unwrap();
+            ensure_schema(&setup).unwrap();
+            let mut ids = Vec::new();
+            for queue in ["q", "q2"] {
+                for n in 0..4 {
+                    let mut t = task(Some(&format!("{queue}-{round}-{n}")), "{}");
+                    t.queue = queue.into();
+                    let id = Ledger::new(&mut setup, clock.as_ref())
+                        .submit(&t, "test")
+                        .unwrap()
+                        .id;
+                    ids.push(id);
+                }
+            }
+            for queue in ["q", "q2"] {
+                for _ in 0..4 {
+                    let l = Ledger::new(&mut setup, clock.as_ref())
+                        .lease_next(&cwd, queue, "w1", TTL)
+                        .unwrap()
+                        .unwrap();
+                    Ledger::new(&mut setup, clock.as_ref())
+                        .start(&l.lease)
+                        .unwrap();
+                }
+            }
+            clock.advance(TTL);
+            let barrier = std::sync::Barrier::new(2);
+            let cwd_s = cwd.as_str();
+            let path_r = &path;
+            let clock_r = &clock;
+            let barrier_r = &barrier;
+            let (swept, supervised) = std::thread::scope(|scope| {
+                let sweep = scope.spawn(move || {
+                    let mut db = Connection::open(path_r).unwrap();
+                    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    barrier_r.wait();
+                    Ledger::new(&mut db, clock_r.as_ref())
+                        .reclaim_expired_cwd(cwd_s, "watch:s1")
+                        .unwrap()
+                });
+                let supervise = scope.spawn(move || {
+                    let mut db = Connection::open(path_r).unwrap();
+                    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    barrier_r.wait();
+                    Ledger::new(&mut db, clock_r.as_ref())
+                        .reclaim_expired(cwd_s, "q", "supervisor")
+                        .unwrap()
+                });
+                (sweep.join().unwrap(), supervise.join().unwrap())
+            });
+            assert!(supervised.failed.is_empty());
+            let mut moved = supervised.requeued;
+            for (_, r) in &swept {
+                assert!(r.failed.is_empty());
+                moved.extend(r.requeued.iter().copied());
+            }
+            moved.sort_unstable();
+            let mut want = ids.clone();
+            want.sort_unstable();
+            assert_eq!(moved, want, "round {round}: every row moved exactly once");
+            for &id in &ids {
+                let (row_, ev) = state(&setup, id);
+                assert_eq!((row_.status, row_.attempt), (TaskStatus::Queued, 1));
+                let reclaims = ev
+                    .iter()
+                    .filter(|e| {
+                        e.kind.is_none()
+                            && e.from_status == Some(TaskStatus::Running)
+                            && e.to_status == TaskStatus::Queued
+                    })
+                    .count();
+                assert_eq!(
+                    reclaims, 1,
+                    "round {round}: one reclaim event for task {id}"
+                );
+            }
+        }
     }
 
     #[test]

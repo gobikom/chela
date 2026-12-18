@@ -756,6 +756,14 @@ impl SessionStore {
         Ok(LedgerProbe { db })
     }
 
+    /// chela#43 P6-d: a second read-write connection for the ledger watch sweep (own handle,
+    /// as the heartbeat thread has), with a 5000 ms `busy_timeout` per statement.
+    pub fn ledger_writer(&self) -> Result<Connection> {
+        let db = Connection::open(&self.db_path)?;
+        db.pragma_update(None, "busy_timeout", 5000)?;
+        Ok(db)
+    }
+
     /// chela#999 PR-3: a second connection for the `--proactive` budget (own handle, as the
     /// heartbeat thread has), bound to this session id and owner token.
     pub fn proactive_ledger(&self) -> Result<ProactiveLedger> {
@@ -4504,6 +4512,28 @@ mod tests {
         let store = SessionStore::open_or_create(&path, "m", "/tmp/chela-proactive").unwrap();
         let ledger = store.proactive_ledger().unwrap();
         (path, store, ledger)
+    }
+
+    /// chela#43 P6-d: the ledger watch's own read-write connection has the 5000 ms busy
+    /// timeout and can write the ledger tables (unlike the read-only digest probe).
+    #[test]
+    fn ledger_writer_opens_read_write_with_busy_timeout() {
+        let path = temp_db("ledger-writer");
+        let store = SessionStore::open_or_create(&path, "m", "/tmp/chela-ledger-writer").unwrap();
+        let conn = store.ledger_writer().unwrap();
+        let timeout: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5000);
+        conn.execute("CREATE TABLE ledger_writer_probe (x INTEGER)", [])
+            .expect("the watch connection is read-write");
+        conn.execute("INSERT INTO ledger_writer_probe (x) VALUES (1)", [])
+            .unwrap();
+        let n: i64 = store
+            .db
+            .query_row("SELECT COUNT(*) FROM ledger_writer_probe", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "the write lands in the store's database");
     }
 
     /// T-MISSING (B9): a session that never had a budget loads `None`.
