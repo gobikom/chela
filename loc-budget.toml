@@ -433,7 +433,9 @@
 # 16846 -> 17458 (chela#43 P3-c2 incl. #171 R1: ownership re-check before the dispatch_started fact on a Starting retry, L24/L15/mapping tests; loc_bump): exact +612, crates/chela-kernel/src/supervisor.rs. Measured 16846 at origin/main 80d1ddb6 and 17458 at this head via scripts/loc-gate.sh. No cap lowered.
 # 17458 -> 17639 (chela#43 P6-d d1, loc_bump): exact +181, crates/chela-kernel/src/wake.rs subscriber fan-out (WakeSubscriber and Weak subscriber list, a bump on every accepted offer including coalesced and due-timer offers), WakeSource::Ledger tag and render line, pure LedgerTrigger with WATCH_MIN WATCH_MAX WATCH_BACKOFF. Measured 17458 at origin/main 049049e and 17639 at this head via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P6-c (feat/p6c-digest-prompt-block): kernel 17458 -> 17562 (+104), the framed ledger digest prompt block, cached probe and cap. Measured 17458 at origin/main 20e7c08 and 17562 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 17743
+# 17743 -> 17864 (chela#43 P6-d d2, loc_bump): exact +121, wake.rs WakeCloser and bounded subscriber wait, LedgerTrigger hub-activity floor, config.rs LedgerWatchMode and capability.rs env list. Measured 17743 at base 3184368 and 17864 at this head via scripts/loc-gate.sh. No cap lowered.
+# 17864 -> 17901 (#177 fix round 1, loc_bump): exact +37, wake.rs LedgerTrigger backoff_until and back_off (activity never shortens a backoff), WakeHub paused accessor and subscriber bumps on arm, disarm and pause. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 17901
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1178,7 +1180,9 @@ chela-providers = 12616
 # 11303 -> 11309 (chela#43 chela#131 mailbox root, resynced onto main 4200790c after #154, loc_bump): +6, the #131 rows. Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 11309 -> 11669 (chela#43 chela#134 P6-c blockers incl. R1 fixes, resynced onto main 0b80ffcf after #161, loc_bump): +360, the #134 rows. Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 11669 -> 11712 (chela#43 P6-d d1, loc_bump): exact +43, crates/chela-context/src/ledger.rs reclaim_expired_cwd (raw distinct queue select capped at 64, per-queue reclaim_expired, stop at the first error) and store.rs ledger_writer (read-write connection, 5000 ms busy_timeout). Measured 11669 at origin/main 049049e and 11712 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-context = 11712
+# 11712 -> 11739 (chela#43 P6-d d2, loc_bump): exact +27, ledger.rs CwdSweep continue-and-report sweep with partial results, failed count, first error and dropped empty entries. Measured 11712 at base 3184368 and 11739 at this head via scripts/loc-gate.sh. No cap lowered.
+# 11739 -> 11795 (#177 fix round 1, loc_bump): exact +56, ledger.rs reclaim_expired_cwd_until stop predicate and MIN(id) raw queue read (text_ref_col, one unreadable queue counted failed), store.rs ledger_writer 250 ms busy timeout. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-context = 11795
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2010,7 +2014,10 @@ chela-tui = 4500
 # 20403 -> 20456 (chela#43 chela#129, resynced onto main e6fdcdc6 after #152, loc_bump): +53, the #129 rows (sessions search own cwd, SkippedHits, fence prefix counts, msg_send faults). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 20456 -> 20543 (chela#43 chela#131 mailbox root, resynced onto main 4200790c after #154, loc_bump): +87, the #131 rows. Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 20543 -> 20544 (chela#43 P6-d d1, loc_bump): exact +1, crates/chela/src/proactive.rs announce arm for WakeSource::Ledger (exhaustive match forced by the new kernel variant; not a plan-listed file). Measured 20543 at origin/main 049049e and 20544 at this head via scripts/loc-gate.sh. No cap lowered.
-chela = 20544
+# 20544 -> 20719 (chela#43 P6-d d2, loc_bump): exact +175, proactive.rs LedgerWatch thread and spawn_ledger_watch, main.rs effective_ledger_watch, ledger_watch_active and proactive wiring. Measured 20544 at base 3184368 and 20719 at this head via scripts/loc-gate.sh. No cap lowered.
+# 20719 -> 20831 (#177 fix round 1, loc_bump): exact +112, proactive.rs watch gate through StopGate (STOP, disarmed or paused), stop-aware sweep with short-timeout window, one-shot sweep failure log and backoff, catch_unwind loop, poll and sweep counters, main.rs ledger_watch_active dropping the dead store check. Measured via scripts/loc-gate.sh. No cap lowered.
+# 20831 -> 20884 (#177 fix round 2, loc_bump): exact +53, proactive.rs watch panic backoff and wait, transient busy short retry, pending offer after a gate close, panic hook counter and seam, main.rs ledger_watch_active taking only the mode. Measured via scripts/loc-gate.sh. No cap lowered.
+chela = 20884
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2386,9 +2393,13 @@ chela = 20544
 # 95098 -> 95171 (B-FX #58/#60/#61, loc_bump): exact +73, chela +60, chela-policy +10 (2637 -> 2647, under its own cap), chela-transport +3. Measured 95098 at base 3cff35a, 95171 at head, via scripts/loc-gate.sh. No cap lowered.
 # 95171 -> 95199 (B-FX fix round 1, loc_bump): exact +28, all chela. Measured 95171 at 227c25f, 95199 at head, via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
+# chela#43 P6-d1 #176 resynced onto main d6fd50e6 after #173 merged with origin/main d6fd50e6: total 105464 to 105689, this PR adds 225 over its base 105360. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# 106012 -> 106217 (#177 fix round 1, loc_bump): exact +205, the chela-context (+56), chela-kernel (+37) and chela (+112) rows; prior d2 total 105689 -> 106012 (+323). Measured via scripts/loc-gate.sh. No cap lowered.
+# chela#43 P6-d2 #177 resynced onto main 5be45ae5 after #175 merged with origin/main 5be45ae5: total 105952 to 106480, this PR adds 528 over its base 105689. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 [total]
+# 106480 -> 106533 (#177 fix round 2, loc_bump): exact +53, the chela row (watch panic backoff and wait, transient busy short retry, pending offer after a gate close, single-arg ledger_watch_active). Measured via scripts/loc-gate.sh. No cap lowered.
+max = 106533
 # chela#43 P3-d2 #175 resynced onto main 31843681 after #173 and #176 merged with origin/main 31843681: total 105689 to 105952, this PR adds 263 over its base 105360. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 105952
 # feat/p3d2-inproc-worker (#175, #43 P3-d2): total 105360 -> 105623, this PR adds the chela-tools row (+263). Measured 105360 at origin/main 049049e5 and 105623 at this head via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P6-d1 #176 resynced onto main d6fd50e6 after #173 merged with origin/main d6fd50e6: total 105464 to 105689, this PR adds 225 over its base 105360. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/p6d1-ledger-watch-core (#43 P6-d d1): total 105360 -> 105585, this PR adds the chela-context row (+43), the chela-kernel row (+181) and the forced chela row (+1, announce arm for WakeSource::Ledger). Measured 105360 at origin/main 049049e and 105585 at this head via scripts/loc-gate.sh. No cap lowered.

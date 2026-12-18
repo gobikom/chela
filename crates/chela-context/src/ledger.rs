@@ -577,6 +577,20 @@ pub struct Reclaimed {
     pub failed: Vec<i64>,
 }
 
+/// What one [`Ledger::reclaim_expired_cwd`] sweep did (chela#43 P6-d d2 carry-in): the
+/// non-empty per-queue results that committed, how many selected queues failed, and the first
+/// such error. A failing queue never discards results committed before it and never stops the
+/// remaining queues (each queue has its own transaction).
+#[derive(Debug)]
+pub struct CwdSweep {
+    /// Queues with at least one row moved, in raw queue-name order; empty results are dropped.
+    pub queues: Vec<(String, Reclaimed)>,
+    /// How many selected queues failed.
+    pub failed_queues: usize,
+    /// The first per-queue error; the remaining queues still ran.
+    pub first_error: Option<LedgerError>,
+}
+
 /// The most queues one [`Ledger::reclaim_expired_cwd`] sweep selects; the rest wait for the
 /// next sweep (chela#43 P6-d).
 const MAX_SWEEP_QUEUES: usize = 64;
@@ -826,35 +840,81 @@ impl<'a> Ledger<'a> {
     /// Sweeps every queue of the canonical `cwd` whose lease expired as of the clock sampled
     /// here, at most [`MAX_SWEEP_QUEUES`] queues (raw stored names, ordered by name) per
     /// call, each through [`reclaim_expired`](Self::reclaim_expired) in its own transaction.
-    /// Stops at the first failing queue and returns its error; queues already committed stay
-    /// reclaimed (chela#43 P6-d).
-    pub fn reclaim_expired_cwd(
+    /// A failing queue never discards results already committed and never stops the remaining
+    /// queues: they all run and the outcome is a [`CwdSweep`] holding the non-empty committed
+    /// results, the failed-queue count and the first error (the error names a task id or cause,
+    /// never a raw queue name). Queues with an empty result are dropped from the outcome
+    /// (chela#43 P6-d; d2 carry-in).
+    pub fn reclaim_expired_cwd(&mut self, cwd: &str, actor: &str) -> Result<CwdSweep, LedgerError> {
+        self.reclaim_expired_cwd_until(cwd, actor, || false)
+    }
+
+    /// [`reclaim_expired_cwd`](Self::reclaim_expired_cwd), stopping before the next queue
+    /// once `should_stop` returns true (chela#43 P6-d fix round 1: a stop between queues and
+    /// a short busy timeout keep the watch's join bounded under write contention). Committed
+    /// queues stay committed; the remaining queues wait for the next sweep.
+    pub fn reclaim_expired_cwd_until(
         &mut self,
         cwd: &str,
         actor: &str,
-    ) -> Result<Vec<(String, Reclaimed)>, LedgerError> {
+        should_stop: impl Fn() -> bool,
+    ) -> Result<CwdSweep, LedgerError> {
         need(actor, "actor")?;
         let cwd = canon_str(cwd)?;
         let now = self.clock.now_ms()?;
+        let mut queues_out = Vec::new();
+        let mut failed_queues = 0usize;
+        let mut first_error: Option<LedgerError> = None;
+        if should_stop() {
+            return Ok(CwdSweep {
+                queues: queues_out,
+                failed_queues,
+                first_error,
+            });
+        }
+        // A queue name is read as raw bytes: one unreadable queue is counted as failed and
+        // never blocks the others, and MIN(id) names a real row in that error.
         let queues: Vec<String> = {
             let mut stmt = self.db.prepare(
-                "SELECT DISTINCT queue FROM ledger_tasks WHERE cwd=?1 \
+                "SELECT MIN(id), queue FROM ledger_tasks WHERE cwd=?1 \
                  AND lease_expires_ms IS NOT NULL AND lease_expires_ms <= ?2 \
-                 ORDER BY queue LIMIT ?3",
+                 GROUP BY queue ORDER BY queue LIMIT ?3",
             )?;
             let mut rows = stmt.query(params![cwd.0, now, MAX_SWEEP_QUEUES as i64])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
-                out.push(text_col(r.get(0), 0, "queue")?);
+                let id: i64 = r.get(0)?;
+                match text_ref_col(r.get_ref(1), id, "queue") {
+                    Ok(queue) => out.push(queue),
+                    Err(error) => {
+                        failed_queues += 1;
+                        first_error.get_or_insert(error);
+                    }
+                }
             }
             out
         };
-        let mut out = Vec::with_capacity(queues.len());
         for queue in queues {
-            let reclaimed = self.reclaim_expired(cwd.as_str(), &queue, actor)?;
-            out.push((queue, reclaimed));
+            if should_stop() {
+                break;
+            }
+            match self.reclaim_expired(cwd.as_str(), &queue, actor) {
+                Ok(reclaimed) => {
+                    if !reclaimed.requeued.is_empty() || !reclaimed.failed.is_empty() {
+                        queues_out.push((queue, reclaimed));
+                    }
+                }
+                Err(error) => {
+                    failed_queues += 1;
+                    first_error.get_or_insert(error);
+                }
+            }
         }
-        Ok(out)
+        Ok(CwdSweep {
+            queues: queues_out,
+            failed_queues,
+            first_error,
+        })
     }
 
     /// Appends a typed event (I1-events): `from_status = to_status =` the task's status and
@@ -1579,6 +1639,30 @@ fn text_col(
         Err(rusqlite::Error::Utf8Error(..) | rusqlite::Error::FromSqlConversionFailure(..)) => {
             "invalid UTF-8"
         }
+        Err(e) => return Err(e.into()),
+    };
+    Err(LedgerError::UnreadableField {
+        task_id,
+        field,
+        cause,
+    })
+}
+
+/// A text column read from its raw SQL value: a value that is not text or not UTF-8 is
+/// `UnreadableField` naming `task_id` (a real row), the column and the cause, never bytes.
+fn text_ref_col(
+    got: rusqlite::Result<rusqlite::types::ValueRef<'_>>,
+    task_id: i64,
+    field: &'static str,
+) -> Result<String, LedgerError> {
+    use rusqlite::types::ValueRef;
+    let cause = match got {
+        Ok(ValueRef::Text(bytes)) => match std::str::from_utf8(bytes) {
+            Ok(text) => return Ok(text.to_owned()),
+            Err(_) => "invalid UTF-8",
+        },
+        Ok(_) => "not text",
+        Err(rusqlite::Error::InvalidColumnType(..)) => "not text",
         Err(e) => return Err(e.into()),
     };
     Err(LedgerError::UnreadableField {
@@ -3826,16 +3910,23 @@ mod tests {
         let swept = lg(&mut db, &clock)
             .reclaim_expired_cwd(&cwd_dir("w"), "watch:s1")
             .unwrap();
-        assert!(swept.is_empty(), "not yet expired: {swept:?}");
+        assert!(
+            swept.queues.is_empty() && swept.failed_queues == 0 && swept.first_error.is_none(),
+            "not yet expired: {swept:?}"
+        );
         clock.advance(1);
         let before = events(&db, id).unwrap().len();
         let swept = lg(&mut db, &clock)
             .reclaim_expired_cwd(&cwd_dir("w"), "watch:s1")
             .unwrap();
-        assert_eq!(swept.len(), 1);
-        assert_eq!(swept[0].0, "q");
         assert_eq!(
-            swept[0].1,
+            (swept.failed_queues, swept.first_error.is_none()),
+            (0, true)
+        );
+        assert_eq!(swept.queues.len(), 1);
+        assert_eq!(swept.queues[0].0, "q");
+        assert_eq!(
+            swept.queues[0].1,
             Reclaimed {
                 requeued: vec![id],
                 failed: vec![]
@@ -3864,10 +3955,10 @@ mod tests {
         let swept = lg(&mut db, &clock)
             .reclaim_expired_cwd(&cwd_dir("w"), "watch:s1")
             .unwrap();
-        assert_eq!(swept.len(), 1);
-        assert_eq!(swept[0].0, "q");
+        assert_eq!(swept.queues.len(), 1);
+        assert_eq!(swept.queues[0].0, "q");
         assert_eq!(
-            swept[0].1,
+            swept.queues[0].1,
             Reclaimed {
                 requeued: vec![],
                 failed: vec![id]
@@ -3901,7 +3992,7 @@ mod tests {
             .reclaim_expired_cwd(&cwd_dir("w"), "watch:s1")
             .unwrap();
         assert!(
-            swept.is_empty(),
+            swept.queues.is_empty(),
             "a live queue is not even selected: {swept:?}"
         );
         assert_eq!(state(&db, id), before);
@@ -3931,10 +4022,10 @@ mod tests {
         let swept = lg(&mut db, &clock)
             .reclaim_expired_cwd(&cwd_dir("w"), "watch:s1")
             .unwrap();
-        assert_eq!(swept.len(), 1, "only this cwd's queue: {swept:?}");
-        assert_eq!(swept[0].0, "q");
+        assert_eq!(swept.queues.len(), 1, "only this cwd's queue: {swept:?}");
+        assert_eq!(swept.queues[0].0, "q");
         assert_eq!(
-            swept[0].1,
+            swept.queues[0].1,
             Reclaimed {
                 requeued: vec![mine],
                 failed: vec![]
@@ -3981,9 +4072,12 @@ mod tests {
         let swept = lg(&mut db, &clock)
             .reclaim_expired_cwd(&cwd, "watch:s1")
             .unwrap();
-        assert_eq!(swept.len(), names.len());
-        let got: HashMap<String, Vec<i64>> =
-            swept.into_iter().map(|(q, r)| (q, r.requeued)).collect();
+        assert_eq!(swept.queues.len(), names.len());
+        let got: HashMap<String, Vec<i64>> = swept
+            .queues
+            .into_iter()
+            .map(|(q, r)| (q, r.requeued))
+            .collect();
         let want: HashMap<String, Vec<i64>> = ids
             .iter()
             .map(|(q, id)| ((*q).to_string(), vec![*id]))
@@ -4024,8 +4118,9 @@ mod tests {
         let first = lg(&mut db, &clock)
             .reclaim_expired_cwd(&cwd, "watch:s1")
             .unwrap();
-        assert_eq!(first.len(), MAX_SWEEP_QUEUES, "cap 64 per sweep");
+        assert_eq!(first.queues.len(), MAX_SWEEP_QUEUES, "cap 64 per sweep");
         let moved: HashSet<i64> = first
+            .queues
             .iter()
             .flat_map(|(_, r)| r.requeued.iter().copied())
             .collect();
@@ -4042,7 +4137,7 @@ mod tests {
         let second = lg(&mut db, &clock)
             .reclaim_expired_cwd(&cwd, "watch:s1")
             .unwrap();
-        assert_eq!(second.len(), 2, "the rest next sweep");
+        assert_eq!(second.queues.len(), 2, "the rest next sweep");
         for (_, id) in &ids {
             assert_eq!(row(&db, *id).status, TaskStatus::Queued);
         }
@@ -4108,7 +4203,11 @@ mod tests {
             });
             assert!(supervised.failed.is_empty());
             let mut moved = supervised.requeued;
-            for (_, r) in &swept {
+            assert_eq!(
+                (swept.failed_queues, swept.first_error.is_none()),
+                (0, true)
+            );
+            for (_, r) in &swept.queues {
                 assert!(r.failed.is_empty());
                 moved.extend(r.requeued.iter().copied());
             }
@@ -4133,6 +4232,198 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// T8 (d2 carry-in): a non-canonical spelling of the cwd (a symlink alias) resolves to
+    /// the canonical cwd before the sweep, so rows stored under the canonical spelling are
+    /// reclaimed; the mutation `CanonCwd(cwd.to_string())` (no resolution) makes this red.
+    #[test]
+    fn t8_reclaim_expired_cwd_resolves_non_canonical_cwd() {
+        let mut db = open("t8");
+        let clock = FakeClock::new(1_000);
+        let id = add(&mut db, "{}", 3);
+        take(&mut db, &clock);
+        let canonical = std::path::PathBuf::from(cwd_dir("w"));
+        let link = std::env::temp_dir().join(format!(
+            "chela-ledger-alias-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::os::unix::fs::symlink(&canonical, &link).unwrap();
+        let alias = link.to_string_lossy().into_owned();
+        assert_ne!(alias, canonical.to_string_lossy().as_ref());
+        clock.advance(TTL);
+        let swept = lg(&mut db, &clock)
+            .reclaim_expired_cwd(&alias, "watch:s1")
+            .unwrap();
+        assert_eq!(
+            (swept.failed_queues, swept.first_error.is_none()),
+            (0, true)
+        );
+        assert_eq!(
+            swept.queues,
+            vec![(
+                "q".to_string(),
+                Reclaimed {
+                    requeued: vec![id],
+                    failed: vec![]
+                }
+            )],
+            "a non-canonical alias sweeps the canonical cwd's rows"
+        );
+        assert_eq!(row(&db, id).status, TaskStatus::Queued);
+        let relative = lg(&mut db, &clock).reclaim_expired_cwd("relative/dir", "watch:s1");
+        assert!(
+            matches!(
+                relative,
+                Err(LedgerError::InvalidCwd(CwdError::NotAbsolute))
+            ),
+            "a relative cwd is refused: {relative:?}"
+        );
+    }
+
+    /// T9 (d2 carry-in): a failing queue never discards results committed by earlier queues
+    /// and never stops the remaining queues; the sweep returns the non-empty committed
+    /// results, the failed count and the first error (never a raw queue name).
+    #[test]
+    fn t9_reclaim_expired_cwd_continues_after_failure_and_reports_first_error() {
+        let mut db = open("t9");
+        let clock = FakeClock::new(1_000);
+        let cwd = cwd_dir("w");
+        let mut ids = Vec::new();
+        for queue in ["qa", "qb", "qc", "qd"] {
+            let mut t = task(Some(queue), "{}");
+            t.queue = queue.into();
+            let id = submit(&mut db, &t).unwrap().id;
+            let l = lg(&mut db, &clock)
+                .lease_next(&cwd, queue, "w1", TTL)
+                .unwrap()
+                .unwrap();
+            assert_eq!(l.lease.task_id, id);
+            ids.push((queue, id));
+        }
+        // Corrupt two rows behind the API's back (a status this build cannot read), so the
+        // queues "qa" and "qc" fail inside `reclaim_expired`.
+        db.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        for (queue, id) in &ids {
+            if *queue == "qa" || *queue == "qc" {
+                db.execute("UPDATE ledger_tasks SET status='bogus' WHERE id=?1", [id])
+                    .unwrap();
+            }
+        }
+        clock.advance(TTL);
+        let swept = lg(&mut db, &clock)
+            .reclaim_expired_cwd(&cwd, "watch:s1")
+            .unwrap();
+        assert_eq!(swept.failed_queues, 2, "both bad queues ran and failed");
+        match &swept.first_error {
+            Some(LedgerError::Inconsistent { task_id, .. }) => {
+                assert_eq!(*task_id, ids[0].1, "the first error is queue qa's row");
+            }
+            other => panic!("expected the first queue's Inconsistent error: {other:?}"),
+        }
+        let got: HashMap<String, Vec<i64>> = swept
+            .queues
+            .into_iter()
+            .map(|(queue, r)| (queue, r.requeued))
+            .collect();
+        let want: HashMap<String, Vec<i64>> = [("qb", ids[1].1), ("qd", ids[3].1)]
+            .into_iter()
+            .map(|(q, id)| (q.to_string(), vec![id]))
+            .collect();
+        assert_eq!(
+            got, want,
+            "queues before and after the failing ones stay committed"
+        );
+        for (_, id) in [&ids[1], &ids[3]] {
+            assert_eq!(row(&db, *id).status, TaskStatus::Queued);
+        }
+        for (_, id) in [&ids[0], &ids[2]] {
+            let status: String = db
+                .query_row("SELECT status FROM ledger_tasks WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(status, "bogus", "the failed queue rolled back");
+        }
+    }
+
+    /// T10 (fix round 1, M2/L4): one queue whose stored name is not valid UTF-8 is skipped and
+    /// counted as failed (naming its real row id, never placeholder task 0), and the healthy
+    /// queues of the same cwd are still reclaimed; a stop predicate halts between queues.
+    #[test]
+    fn t10_reclaim_expired_cwd_skips_unreadable_queue_and_stops_between_queues() {
+        let mut db = open("t10");
+        let clock = FakeClock::new(1_000);
+        let cwd = cwd_dir("w");
+        let healthy = add(&mut db, "{}", 3);
+        assert_eq!(take(&mut db, &clock).lease.task_id, healthy);
+        let mut t = task(Some("bad"), "{}");
+        t.queue = "bad".into();
+        let bad = submit(&mut db, &t).unwrap().id;
+        lg(&mut db, &clock)
+            .lease_next(&cwd, "bad", "w1", TTL)
+            .unwrap()
+            .unwrap();
+        db.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        db.execute(
+            "UPDATE ledger_tasks SET queue=CAST(x'ff' AS TEXT) WHERE id=?1",
+            [bad],
+        )
+        .unwrap();
+        clock.advance(TTL);
+        let swept = lg(&mut db, &clock)
+            .reclaim_expired_cwd(&cwd, "watch:s1")
+            .unwrap();
+        assert_eq!(
+            swept.failed_queues, 1,
+            "the unreadable queue is counted failed"
+        );
+        match &swept.first_error {
+            Some(LedgerError::UnreadableField {
+                task_id,
+                field,
+                cause,
+            }) => {
+                assert_eq!(*task_id, bad, "names its real row, not placeholder 0");
+                assert_eq!((*field, *cause), ("queue", "invalid UTF-8"));
+            }
+            other => panic!("expected UnreadableField queue: {other:?}"),
+        }
+        assert_eq!(swept.queues.len(), 1, "the healthy queue still swept");
+        assert_eq!(swept.queues[0].0, "q");
+        assert_eq!(
+            swept.queues[0].1,
+            Reclaimed {
+                requeued: vec![healthy],
+                failed: vec![]
+            }
+        );
+        assert_eq!(row(&db, healthy).status, TaskStatus::Queued);
+        let bad_status: String = db
+            .query_row("SELECT status FROM ledger_tasks WHERE id=?1", [bad], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(bad_status, "leased", "unreadable queue untouched");
+        let shown = swept.first_error.unwrap().to_string();
+        assert!(
+            shown.contains(&format!("task {bad}")) && !shown.contains("task 0:"),
+            "{shown}"
+        );
+        // Stop between queues: a fresh expired lease stays untouched when the stop is set.
+        let stopped = lg(&mut db, &clock)
+            .reclaim_expired_cwd_until(&cwd, "watch:s1", || true)
+            .unwrap();
+        assert!(
+            stopped.queues.is_empty() && stopped.failed_queues == 0,
+            "a stopped sweep starts no queue: {stopped:?}"
+        );
     }
 
     #[test]

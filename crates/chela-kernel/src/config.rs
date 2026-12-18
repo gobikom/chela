@@ -35,6 +35,8 @@ const MEMORY_RECALL_ENV: &str = "CHELA_MEMORY_RECALL";
 const MEMORY_LEARN_ENV: &str = "CHELA_MEMORY_LEARN";
 const RECALL_MAX_CHARS_ENV: &str = "CHELA_RECALL_MAX_CHARS";
 const LEDGER_DIGEST_ENV: &str = "CHELA_LEDGER_DIGEST";
+/// chela#43 P6-d d2: `ledger_watch` (`off` by default).
+const LEDGER_WATCH_ENV: &str = "CHELA_LEDGER_WATCH";
 /// #592: per-iteration timing instrumentation. When "1", writes JSONL to
 /// `~/.chela/logs/iter-timing-<session>.jsonl`.
 pub const ITER_TIMING_ENV: &str = "CHELA_ITER_TIMING";
@@ -347,6 +349,7 @@ pub struct ChelaConfig {
     /// chela#288: memory recall/learn configuration.
     memory: MemoryConfig,
     ledger_digest: LedgerDigestMode,
+    ledger_watch: LedgerWatchMode,
     /// chela#43 P3-a2b-2 (D-a): the share of the parent's remaining task allowance carved
     /// for a child (`subagent_budget_share`, default 0.25; at most 1, and zero or below is a
     /// config error).
@@ -374,6 +377,28 @@ impl LedgerDigestMode {
             _ => Err(ConfigError::Field {
                 key,
                 message: "expected \"off\", \"shadow\" or \"on\"".to_string(),
+            }),
+        }
+    }
+}
+
+/// chela#43 P6-d d2: whether a `--proactive` session runs the ledger watch thread (expired
+/// lease sweeps on the wake hub). Off by default; hermetic runs force it off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LedgerWatchMode {
+    #[default]
+    Off,
+    On,
+}
+
+impl LedgerWatchMode {
+    fn parse(raw: &str, key: &'static str) -> Result<Self, ConfigError> {
+        match raw.trim() {
+            "off" => Ok(Self::Off),
+            "on" => Ok(Self::On),
+            _ => Err(ConfigError::Field {
+                key,
+                message: "expected \"off\" or \"on\"".to_string(),
             }),
         }
     }
@@ -642,6 +667,7 @@ impl ChelaConfig {
             default_tier: chela_policy::ToolTier::AutoAllow,
             memory: MemoryConfig::default(),
             ledger_digest: LedgerDigestMode::Off,
+            ledger_watch: LedgerWatchMode::Off,
             subagent_budget_share: crate::capability::DEFAULT_SUBAGENT_BUDGET_SHARE,
         }
     }
@@ -833,6 +859,16 @@ impl ChelaConfig {
             // As in the env, an empty value means unset.
             if !raw.trim().is_empty() {
                 self.ledger_digest = LedgerDigestMode::parse(raw, "ledger_digest")?;
+            }
+        }
+        if let Some(v) = object.get("ledger_watch") {
+            let raw = v.as_str().ok_or_else(|| ConfigError::Field {
+                key: "ledger_watch",
+                message: "expected a string".to_string(),
+            })?;
+            // As in the env, an empty value means unset.
+            if !raw.trim().is_empty() {
+                self.ledger_watch = LedgerWatchMode::parse(raw, "ledger_watch")?;
             }
         }
         if let Some(verify) = object.get("verify") {
@@ -1085,6 +1121,9 @@ impl ChelaConfig {
         if let Some(raw) = non_empty_env(LEDGER_DIGEST_ENV) {
             self.ledger_digest = LedgerDigestMode::parse(&raw, LEDGER_DIGEST_ENV)?;
         }
+        if let Some(raw) = non_empty_env(LEDGER_WATCH_ENV) {
+            self.ledger_watch = LedgerWatchMode::parse(&raw, LEDGER_WATCH_ENV)?;
+        }
         if let Some(raw) = non_empty_env(MEMORY_RECALL_ENV) {
             self.memory.recall_enabled = parse_bool_env(&raw, MEMORY_RECALL_ENV)?;
         }
@@ -1165,6 +1204,12 @@ impl ChelaConfig {
     #[must_use]
     pub fn ledger_digest(&self) -> LedgerDigestMode {
         self.ledger_digest
+    }
+
+    /// chela#43 P6-d d2: `ledger_watch` (`off` by default).
+    #[must_use]
+    pub fn ledger_watch(&self) -> LedgerWatchMode {
+        self.ledger_watch
     }
 
     #[must_use]
@@ -1834,6 +1879,7 @@ mod tests {
         RECALL_MAX_CHARS_ENV, TEST_AFTER_EDIT_ENV, VERIFY_BEFORE_DONE_ENV, VERIFY_COMMANDS_ENV,
     };
     use super::{LedgerDigestMode, LEDGER_DIGEST_ENV};
+    use super::{LedgerWatchMode, LEDGER_WATCH_ENV};
     use serde_json::json;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1930,6 +1976,63 @@ mod tests {
         });
     }
 
+    /// chela#43 P6-d d2: `ledger_watch` is off by default, follows the file, then the env, and
+    /// a bad value is loud. Mutation `default on` reds the first assertion.
+    #[test]
+    fn ledger_watch_defaults_off_and_follows_file_then_env() {
+        with_env(&[], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            assert_eq!(config.ledger_watch(), LedgerWatchMode::Off);
+            for (raw, want) in [("on", LedgerWatchMode::On), ("off", LedgerWatchMode::Off)] {
+                let file = json!({ "ledger_watch": raw });
+                config.apply_file(&file, Path::new("config.json")).unwrap();
+                assert_eq!(config.ledger_watch(), want);
+            }
+            for bad in [json!("On"), json!(true)] {
+                let file = json!({ "ledger_watch": bad });
+                let r = config.apply_file(&file, Path::new("config.json"));
+                assert!(r.is_err_and(|e| e.to_string().contains("ledger_watch")));
+            }
+            config
+                .apply_file(&json!({ "ledger_watch": " " }), Path::new("config.json"))
+                .unwrap();
+            assert_eq!(config.ledger_watch(), LedgerWatchMode::Off);
+            config
+                .apply_file(&json!({ "ledger_watch": "on" }), Path::new("config.json"))
+                .unwrap();
+            config
+                .apply_file(&json!({ "ledger_watch": "" }), Path::new("config.json"))
+                .unwrap();
+            assert_eq!(
+                config.ledger_watch(),
+                LedgerWatchMode::On,
+                "empty leaves the earlier value"
+            );
+        });
+        with_env(&[(LEDGER_WATCH_ENV, Some("on"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config
+                .apply_file(&json!({ "ledger_watch": "off" }), Path::new("config.json"))
+                .unwrap();
+            config.apply_env().unwrap();
+            assert_eq!(config.ledger_watch(), LedgerWatchMode::On);
+        });
+        for empty in ["", "  "] {
+            with_env(&[(LEDGER_WATCH_ENV, Some(empty))], || {
+                let mut config = ChelaConfig::defaults_in(nowhere());
+                config
+                    .apply_file(&json!({ "ledger_watch": "on" }), Path::new("config.json"))
+                    .unwrap();
+                config.apply_env().unwrap();
+                assert_eq!(config.ledger_watch(), LedgerWatchMode::On, "{empty:?}");
+            });
+        }
+        with_env(&[(LEDGER_WATCH_ENV, Some("maybe"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            assert!(config.apply_env().is_err());
+        });
+    }
+
     fn temp_home(label: &str) -> PathBuf {
         // pid + counter: the host-mode tests run in parallel and each spawns a child that asks for
         // the same label; the macOS clock ticks in microseconds, so nanos alone collided and one
@@ -1976,6 +2079,7 @@ mod tests {
             MEMORY_LEARN_ENV,
             RECALL_MAX_CHARS_ENV,
             LEDGER_DIGEST_ENV,
+            LEDGER_WATCH_ENV,
         ];
         let managed: Vec<_> = managed
             .into_iter()

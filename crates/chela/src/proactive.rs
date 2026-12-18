@@ -11,14 +11,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use chela_context::store::{GoalRow, MailProbe};
+use chela_context::ledger::{
+    canonical_cwd, Ledger, LedgerClock, LedgerError, LedgerErrorKind, SystemClock,
+};
+use chela_context::store::{GoalRow, MailProbe, StoreErrorKind};
 use chela_context::SessionStore;
 use chela_kernel::conversation::MailStatus;
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::wake::{
-    self, GoalState, MailTrigger, Stop, WakeEvent, WakeHub, WakeSource, MIN_WAKE_GAP,
+    self, GoalState, LedgerTrigger, MailTrigger, Stop, TriggerAction, WakeCloser, WakeEvent,
+    WakeHub, WakeSource, MIN_WAKE_GAP, WATCH_BACKOFF,
 };
 use chela_kernel::ConversationRuntime;
 use chela_tools::budget::{Kind, ProactiveBudget, UnsavedNote};
@@ -26,6 +31,10 @@ use chela_tools::subagent::Background;
 use chela_transport::Event;
 
 const POLL: Duration = Duration::from_millis(250);
+/// The short retry after the watch's writer met a transient lock (`BUSY`/`LOCKED`): a busy
+/// database is contention, not a fault, so it never takes the 300 s fault backoff
+/// (chela#43 P6-d fix round 2).
+const WATCH_BUSY_RETRY: Duration = Duration::from_secs(1);
 
 /// The session's proactive state, present only with `--proactive` and no
 /// STOP file at start.
@@ -460,7 +469,26 @@ impl Proactive {
     /// REPL may see the file between two polls); a latched hard STOP is `Hard` even after
     /// the file is gone or lowered, with no path (the REPL then says it is latched).
     pub(crate) fn stop_state(&self) -> (Stop, Option<PathBuf>, bool) {
-        let (stop, path, unreadable) = stop_state(&self.home, self.session.as_deref());
+        StopGate {
+            home: &self.home,
+            session: self.session.as_deref(),
+            halt: &self.halt,
+        }
+        .stop_state()
+    }
+}
+
+/// One session's STOP files and hard latch: every reader (the REPL and the ledger watch)
+/// reads the files and meets the latch through this one method.
+struct StopGate<'a> {
+    home: &'a Path,
+    session: Option<&'a str>,
+    halt: &'a HaltLatch,
+}
+
+impl StopGate<'_> {
+    fn stop_state(&self) -> (Stop, Option<PathBuf>, bool) {
+        let (stop, path, unreadable) = stop_state(self.home, self.session);
         if self.halt.observe(stop) && stop != Stop::Hard {
             return (Stop::Hard, None, unreadable);
         }
@@ -623,6 +651,270 @@ pub(crate) fn spawn_wake_thread(
         })
         .map(|_| ())
         .map_err(|error| format!("spawn wake thread: {error}"))
+}
+
+/// chela#43 P6-d d2: the `chela-ledger-watch` thread and its stop handle. It runs mid-turn (not
+/// inside `wake_tick`), sweeps expired leases of the session's canonical cwd across every queue
+/// on the trigger's schedule and on WakeHub activity, offers [`WakeSource::Ledger`] when a sweep
+/// moved rows, and stops and joins on drop (closing the subscriber wakes a blocked wait at once).
+pub(crate) struct LedgerWatch {
+    stop: Arc<AtomicBool>,
+    closer: WakeCloser,
+    handle: Option<JoinHandle<()>>,
+    #[allow(dead_code)]
+    hooks: Arc<WatchTestHooks>,
+}
+
+/// Watch counters so the tests wait on a poll, sweep or panic deterministically instead of
+/// sleeping (chela#43 P6-d fix rounds 1 and 2).
+#[allow(dead_code)]
+#[derive(Default)]
+pub(crate) struct WatchTestHooks {
+    polls: std::sync::atomic::AtomicUsize,
+    sweeps: std::sync::atomic::AtomicUsize,
+    panics: std::sync::atomic::AtomicUsize,
+    /// Test seam: when set, the probe closure panics (the panic-backoff test).
+    panic_probe: AtomicBool,
+}
+
+/// A transient lock on the watch's writer (`BUSY`/`LOCKED`): retried after
+/// [`WATCH_BUSY_RETRY`], never the 300 s fault backoff (chela#43 P6-d fix round 2).
+fn ledger_busy(error: &LedgerError) -> bool {
+    error.kind() == LedgerErrorKind::Store(StoreErrorKind::Locked)
+}
+
+/// The watch gate: a STOP file (or the latched hard STOP), a disarmed hub (`/proactive off`) or
+/// a paused hub closes it. While closed the thread neither probes, sweeps nor offers; it
+/// rechecks at the wake poll rate so it resumes when the gate opens (chela#43 P6-d fix).
+fn watch_gate_open(
+    hub: &WakeHub,
+    home: &Path,
+    session: Option<&str>,
+    halt: &HaltLatch,
+    now: Instant,
+) -> bool {
+    let gate = StopGate {
+        home,
+        session,
+        halt,
+    };
+    gate.stop_state().0 == Stop::None && hub.armed() && !hub.paused(now)
+}
+
+/// True when the thread must stop before the next queue: its stop flag is set or the gate
+/// closed (chela#43 P6-d fix round 1).
+fn watch_stopped(
+    stop: &AtomicBool,
+    hub: &WakeHub,
+    home: &Path,
+    session: Option<&str>,
+    halt: &HaltLatch,
+) -> bool {
+    stop.load(Ordering::SeqCst) || !watch_gate_open(hub, home, session, halt, Instant::now())
+}
+
+impl Drop for LedgerWatch {
+    /// Sets stop, wakes the subscriber's wait immediately, then joins; a panic payload is logged.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.closer.close();
+        if let Some(handle) = self.handle.take() {
+            if let Err(payload) = handle.join() {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic");
+                elog!("chela: [proactive] ledger watch thread panicked: {msg}");
+            }
+        }
+    }
+}
+
+/// chela#43 P6-d d2: spawn the `chela-ledger-watch` thread. It owns its read-write connection
+/// ([`SessionStore::ledger_writer`]) and read-only probe ([`SessionStore::ledger_probe`]), takes
+/// the canonical `cwd`, and writes with the actor `watch:<session id>`. A failing sweep logs its
+/// failed-queue count and first error once per failing transition (and the recovery after),
+/// never a raw queue name; a sweep that only fails backs off `WATCH_BACKOFF`. Only a sweep
+/// that moved at least one row offers [`WakeSource::Ledger`]. A STOP file or a disarmed or
+/// paused hub closes the gate (no probe, sweep or offer; a change made just before the close
+/// is offered once it re-opens). A panic is logged once per transition, backs the trigger off
+/// `WATCH_BACKOFF` and waits (never a hot loop). A transient lock (`BUSY`/`LOCKED`) retries
+/// after [`WATCH_BUSY_RETRY`], not the fault backoff. (chela#43 P6-d d1/d2 + fix rounds 1, 2.)
+pub(crate) fn spawn_ledger_watch(
+    store: &SessionStore,
+    proactive: &Proactive,
+    cwd: &Path,
+) -> Result<LedgerWatch, String> {
+    let canon = canonical_cwd(cwd).map_err(|error| format!("ledger watch cwd: {error}"))?;
+    let mut conn = store
+        .ledger_writer()
+        .map_err(|error| format!("ledger watch writer: {error}"))?;
+    let probe = store
+        .ledger_probe()
+        .map_err(|error| format!("ledger watch probe: {error}"))?;
+    let actor = format!("watch:{}", store.session_id());
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let mut subscriber = proactive.hub.subscribe();
+    let closer = subscriber.closer();
+    let thread_hub = Arc::clone(&proactive.hub);
+    let home = proactive.home.clone();
+    let session = proactive.session.clone();
+    let halt = Arc::clone(&proactive.halt);
+    let hooks = Arc::new(WatchTestHooks::default());
+    let thread_hooks = Arc::clone(&hooks);
+    let handle = std::thread::Builder::new()
+        .name("chela-ledger-watch".to_string())
+        .spawn(move || {
+            let clock = SystemClock;
+            let mut trigger = LedgerTrigger::default();
+            let mut activity = false;
+            let mut sweep_failing = false;
+            let mut panic_failing = false;
+            let mut pending_offer = false;
+            while !thread_stop.load(Ordering::SeqCst) {
+                // A1 shape: a panic is logged and the loop goes on.
+                let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let now = Instant::now();
+                    if !watch_gate_open(&thread_hub, &home, session.as_deref(), &halt, now) {
+                        trigger = LedgerTrigger::default();
+                        activity = false;
+                        let _ = subscriber.wait(POLL);
+                        return;
+                    }
+                    if std::mem::replace(&mut pending_offer, false) {
+                        thread_hub.offer(WakeSource::Ledger);
+                    }
+                    let action = match clock.now_ms() {
+                        Ok(now_ms) => trigger.poll_with_activity(now, now_ms, activity, || {
+                            if thread_hooks.panic_probe.load(Ordering::SeqCst) {
+                                panic!("injected probe panic");
+                            }
+                            probe.digest(&canon, &clock)
+                        }),
+                        Err(error) => trigger.poll_with_activity(now, 0, activity, || {
+                            Err::<chela_context::ledger::LedgerDigest, _>(error)
+                        }),
+                    };
+                    thread_hooks.polls.fetch_add(1, Ordering::SeqCst);
+                    activity = false;
+                    match action {
+                        TriggerAction::Wait(wait) => {
+                            activity = subscriber.wait(wait);
+                        }
+                        TriggerAction::Sweep => {
+                            if watch_stopped(
+                                &thread_stop,
+                                &thread_hub,
+                                &home,
+                                session.as_deref(),
+                                &halt,
+                            ) {
+                                return;
+                            }
+                            let outcome = Ledger::new(&mut conn, &clock)
+                                .reclaim_expired_cwd_until(canon.as_str(), &actor, || {
+                                    watch_stopped(
+                                        &thread_stop,
+                                        &thread_hub,
+                                        &home,
+                                        session.as_deref(),
+                                        &halt,
+                                    )
+                                });
+                            let stopped = watch_stopped(
+                                &thread_stop,
+                                &thread_hub,
+                                &home,
+                                session.as_deref(),
+                                &halt,
+                            );
+                            match outcome {
+                                Ok(sweep) => {
+                                    let moved: usize = sweep
+                                        .queues
+                                        .iter()
+                                        .map(|(_, r)| r.requeued.len() + r.failed.len())
+                                        .sum();
+                                    if stopped {
+                                        // Gate closed mid-sweep: remember the change so it
+                                        // is offered once the gate re-opens.
+                                        pending_offer |=
+                                            moved > 0 && !thread_stop.load(Ordering::SeqCst);
+                                    } else if moved == 0
+                                        && sweep.failed_queues > 0
+                                        && sweep.first_error.as_ref().is_some_and(ledger_busy)
+                                    {
+                                        // Transient lock: short retry, not the fault backoff.
+                                        trigger.back_off(Instant::now(), WATCH_BUSY_RETRY);
+                                    } else {
+                                        if sweep.failed_queues > 0 {
+                                            if !sweep_failing {
+                                                let first = sweep
+                                                    .first_error
+                                                    .as_ref()
+                                                    .map_or_else(|| "unknown".to_string(), ToString::to_string);
+                                                elog!(
+                                                    "chela: [proactive] ledger watch: {} queue(s) failed: {first}",
+                                                    sweep.failed_queues
+                                                );
+                                                sweep_failing = true;
+                                            }
+                                            if moved == 0 {
+                                                trigger.back_off(Instant::now(), WATCH_BACKOFF);
+                                            }
+                                        } else if std::mem::replace(&mut sweep_failing, false) {
+                                            elog!("chela: [proactive] ledger watch sweep recovered");
+                                        }
+                                        if moved > 0 {
+                                            thread_hub.offer(WakeSource::Ledger);
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    if !stopped {
+                                        if ledger_busy(&error) {
+                                            trigger.back_off(Instant::now(), WATCH_BUSY_RETRY);
+                                        } else {
+                                            if !sweep_failing {
+                                                elog!("chela: [proactive] ledger watch sweep failed: {error}");
+                                                sweep_failing = true;
+                                            }
+                                            trigger.back_off(Instant::now(), WATCH_BACKOFF);
+                                        }
+                                    }
+                                }
+                            }
+                            if stopped {
+                                return;
+                            }
+                            thread_hooks.sweeps.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }));
+                if tick.is_err() {
+                    activity = false;
+                    thread_hooks.panics.fetch_add(1, Ordering::SeqCst);
+                    if !std::mem::replace(&mut panic_failing, true) {
+                        elog!("chela: [proactive] ledger watch panicked; retrying after backoff");
+                    }
+                    // No hot loop: back the trigger off and wait (a dropped watch closes
+                    // the subscriber and wakes this at once, so join stays bounded).
+                    trigger.back_off(Instant::now(), WATCH_BACKOFF);
+                    let _ = subscriber.wait(WATCH_BACKOFF);
+                } else if std::mem::replace(&mut panic_failing, false) {
+                    elog!("chela: [proactive] ledger watch recovered after a panic");
+                }
+            }
+        })
+        .map_err(|error| format!("spawn ledger watch thread: {error}"))?;
+    Ok(LedgerWatch {
+        stop,
+        closer,
+        handle: Some(handle),
+        hooks,
+    })
 }
 
 /// chela#1048: the `chela-halt` thread of a session left unarmed by a STOP
@@ -1139,6 +1431,98 @@ mod tests {
     }
 
     const ACTIVE: Result<(), String> = Ok(());
+
+    /// chela#43 P6-d d2: a temp cwd + session store whose ledger has one leased task `id`
+    /// in queue "q" (lease expires at the system clock plus `ttl_ms`).
+    fn watch_store(ttl_ms: i64) -> (tempfile::TempDir, SessionStore, PathBuf, i64) {
+        let dir = tempfile::tempdir().expect("tmp");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        let cwd_s = chela_context::ledger::canonical_cwd(&cwd)
+            .unwrap()
+            .as_str()
+            .to_string();
+        let path = dir.path().join("sessions.db");
+        let store = SessionStore::open_or_create(&path, "m", &cwd_s).expect("store");
+        let mut conn = store.ledger_writer().unwrap();
+        let clock = SystemClock;
+        let t = chela_context::ledger::NewTask {
+            cwd: cwd_s.clone(),
+            queue: "q".to_string(),
+            dedupe_key: None,
+            batch_id: None,
+            spec_json: "{}".into(),
+            max_attempts: 3,
+        };
+        let id = Ledger::new(&mut conn, &clock)
+            .submit(&t, "test")
+            .unwrap()
+            .id;
+        Ledger::new(&mut conn, &clock)
+            .lease_next(&cwd_s, "q", "w1", ttl_ms)
+            .unwrap()
+            .unwrap();
+        (dir, store, cwd, id)
+    }
+
+    fn task_status(store: &SessionStore, id: i64) -> String {
+        let conn = store.ledger_writer().unwrap();
+        conn.query_row("SELECT status FROM ledger_tasks WHERE id=?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap()
+    }
+
+    /// A `Proactive` owned by a watch test: `home` (no STOP file unless the test writes one),
+    /// `session: None`, an unlatched halt and its own hub (the test keeps a clone).
+    fn watch_proactive(home: &Path, hub: Arc<WakeHub>) -> Proactive {
+        Proactive {
+            hub,
+            background: None,
+            home: home.to_path_buf(),
+            session: None,
+            nudged: Arc::new(AtomicBool::new(false)),
+            budget: None,
+            goal_held: Arc::new(AtomicBool::new(false)),
+            halt: Arc::new(HaltLatch::new(false)),
+            mail: None,
+        }
+    }
+
+    /// A new task in `queue`, leased for `ttl_ms` on the system clock.
+    fn ledger_add_lease(store: &SessionStore, cwd: &Path, queue: &str, ttl_ms: i64) -> i64 {
+        let cwd_s = chela_context::ledger::canonical_cwd(cwd)
+            .unwrap()
+            .as_str()
+            .to_string();
+        let mut conn = store.ledger_writer().unwrap();
+        let clock = SystemClock;
+        let t = chela_context::ledger::NewTask {
+            cwd: cwd_s.clone(),
+            queue: queue.to_string(),
+            dedupe_key: None,
+            batch_id: None,
+            spec_json: "{}".into(),
+            max_attempts: 3,
+        };
+        let id = Ledger::new(&mut conn, &clock)
+            .submit(&t, "test")
+            .unwrap()
+            .id;
+        Ledger::new(&mut conn, &clock)
+            .lease_next(&cwd_s, queue, "w1", ttl_ms)
+            .unwrap()
+            .unwrap();
+        id
+    }
+
+    fn wait_until(what: &str, limit: Duration, mut ok: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !ok() {
+            assert!(started.elapsed() < limit, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     fn idle_seen() -> StopSeen {
         StopSeen {
@@ -2936,5 +3320,398 @@ mod tests {
         // G11: the operator's next line reopens it
         assert!(!before_turn(&mut rt, false));
         assert_eq!(goal_gate(rt.session_store(), rt.goal_state(), true), ACTIVE);
+    }
+
+    // ---- chela#43 P6-d d2: the ledger watch thread ----
+
+    /// T14: dropping `LedgerWatch` stops and joins within a timeout (the subscriber closer
+    /// wakes a blocked wait at once), and no sweep runs after stop.
+    #[test]
+    fn t14_ledger_watch_drop_joins_within_timeout_and_stops_sweeping() {
+        let (dir, store, cwd, id) = watch_store(1);
+        std::thread::sleep(Duration::from_millis(10));
+        let cwd_s = chela_context::ledger::canonical_cwd(&cwd)
+            .unwrap()
+            .as_str()
+            .to_string();
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        hub.arm();
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+        // Wait for the first sweep; the thread's next check is then one WATCH_MIN away.
+        let mut swept = false;
+        for _ in 0..200 {
+            if task_status(&store, id) == "queued" {
+                swept = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(swept, "the first sweep ran");
+        let started = Instant::now();
+        drop(watch);
+        let joined = started.elapsed();
+        assert!(
+            joined < Duration::from_secs(1),
+            "Drop joins within a bounded wake, not the 5 s floor or 60 s / 300 s wait: {joined:?}"
+        );
+        // A lease that expires after stop is never swept: a still-running thread would
+        // sweep it after its 5 s floor.
+        let mut conn = store.ledger_writer().unwrap();
+        let clock = SystemClock;
+        let t = chela_context::ledger::NewTask {
+            cwd: cwd_s.clone(),
+            queue: "q2".to_string(),
+            dedupe_key: None,
+            batch_id: None,
+            spec_json: "{}".into(),
+            max_attempts: 3,
+        };
+        let id2 = Ledger::new(&mut conn, &clock)
+            .submit(&t, "test")
+            .unwrap()
+            .id;
+        Ledger::new(&mut conn, &clock)
+            .lease_next(&cwd_s, "q2", "w1", 1)
+            .unwrap()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(task_status(&store, id2), "leased");
+        std::thread::sleep(Duration::from_secs(6));
+        assert_eq!(task_status(&store, id2), "leased", "no sweep after stop");
+    }
+
+    /// T15: a sweep that moved rows offers `WakeSource::Ledger` once; a no-op sweep offers
+    /// nothing (mutation "offer always" reds the no-op half).
+    #[test]
+    fn t15_ledger_watch_offers_on_change_only() {
+        let (dir, store, cwd, id) = watch_store(1);
+        std::thread::sleep(Duration::from_millis(10));
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        hub.arm();
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+        let mut event = None;
+        for _ in 0..200 {
+            if let Some(e) = hub.take(Instant::now(), &Stop::None) {
+                event = Some(e);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let event = event.expect("a Ledger wake was offered");
+        assert_eq!(event.sources, [WakeSource::Ledger]);
+        assert_eq!(task_status(&store, id), "queued");
+        assert!(
+            hub.take(Instant::now() + Duration::from_secs(31), &Stop::None)
+                .is_none(),
+            "offered once"
+        );
+        drop(watch);
+
+        let dir = tempfile::tempdir().expect("tmp");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        let cwd_s = chela_context::ledger::canonical_cwd(&cwd)
+            .unwrap()
+            .as_str()
+            .to_string();
+        let path = dir.path().join("sessions.db");
+        let store = SessionStore::open_or_create(&path, "m", &cwd_s).expect("store");
+        {
+            let mut conn = store.ledger_writer().unwrap();
+            let clock = SystemClock;
+            for n in 0..17 {
+                let t = chela_context::ledger::NewTask {
+                    cwd: cwd_s.clone(),
+                    queue: format!("q{n:02}"),
+                    dedupe_key: None,
+                    batch_id: None,
+                    spec_json: "{}".into(),
+                    max_attempts: 3,
+                };
+                Ledger::new(&mut conn, &clock).submit(&t, "test").unwrap();
+            }
+        }
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        hub.arm();
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+        // 17 queues truncate the digest, so the trigger really sweeps; nothing is expired,
+        // so the sweep moves nothing and must not offer a wake. Wait on the sweep counter,
+        // not a sleep, so the "offer always" mutation cannot pass before the first sweep.
+        wait_until("the no-op sweep", Duration::from_secs(3), || {
+            watch.hooks.sweeps.load(Ordering::SeqCst) > 0
+        });
+        assert!(
+            hub.take(Instant::now(), &Stop::None).is_none(),
+            "a no-op sweep offers nothing"
+        );
+        drop(watch);
+    }
+
+    /// End-to-end (chela#43 P6-d d2): a proactive hub with the watch running reclaims an
+    /// expired lease in a temp store within 2 s and offers `WakeSource::Ledger`.
+    #[test]
+    fn e2e_proactive_ledger_watch_reclaims_expired_lease_within_2s_and_offers_ledger() {
+        let (dir, store, cwd, id) = watch_store(50);
+        std::thread::sleep(Duration::from_millis(80));
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        hub.arm();
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let started = Instant::now();
+        let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+        let mut event = None;
+        while started.elapsed() < Duration::from_secs(2) {
+            if task_status(&store, id) == "queued" {
+                if let Some(e) = hub.take(Instant::now(), &Stop::None) {
+                    event = Some(e);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reclaimed within 2 s: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(task_status(&store, id), "queued");
+        let event = event.expect("a Ledger wake was offered");
+        assert!(event.sources.contains(&WakeSource::Ledger), "{event:?}");
+        drop(watch);
+    }
+
+    /// T19 (fix round 1, M1): Drop joins within 1 s while another connection holds the write
+    /// lock and the sweep has several queues: the writer's busy timeout is short and the sweep
+    /// checks stop between queues (removing either reds this).
+    #[test]
+    fn t19_ledger_watch_drop_bounded_under_write_lock() {
+        let (dir, store, cwd, id) = watch_store(1);
+        let mut ids = vec![id];
+        for n in 0..7 {
+            ids.push(ledger_add_lease(&store, &cwd, &format!("q2-{n}"), 1));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        hub.arm();
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let locker = store.ledger_writer().unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+        // Let the thread probe (readers run in WAL) and enter the contended sweep.
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        drop(watch);
+        let joined = started.elapsed();
+        assert!(
+            joined < Duration::from_secs(1),
+            "Drop joins within 1 s under a held write lock: {joined:?}"
+        );
+        locker.execute_batch("ROLLBACK").unwrap();
+        for id in ids {
+            assert_eq!(
+                task_status(&store, id),
+                "leased",
+                "nothing committed under the lock"
+            );
+        }
+    }
+
+    /// T20 (fix round 1, M3): the watch writes nothing while a STOP file is active, the hub
+    /// is disarmed or it is paused, and resumes once the gate opens.
+    #[test]
+    fn t20_ledger_watch_gates_on_stop_off_and_pause_and_resumes() {
+        let (dir, store, cwd, id) = watch_store(1);
+        let home = dir.path();
+        let stop_dir = home.join("proactive");
+        std::fs::create_dir_all(&stop_dir).unwrap();
+        let stop_path = stop_dir.join("STOP");
+        std::fs::write(&stop_path, "soft").unwrap();
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        hub.arm();
+        let p = watch_proactive(home, Arc::clone(&hub));
+        let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(
+            task_status(&store, id),
+            "leased",
+            "no write while STOP is active"
+        );
+        assert!(
+            hub.take(Instant::now(), &Stop::None).is_none(),
+            "no wake under STOP"
+        );
+        std::fs::remove_file(&stop_path).unwrap();
+        wait_until("reclaim after STOP removed", Duration::from_secs(2), || {
+            task_status(&store, id) == "queued"
+        });
+        wait_until("wake after STOP removed", Duration::from_secs(2), || {
+            hub.take(Instant::now(), &Stop::None).is_some()
+        });
+
+        // `/proactive off` (disarmed hub): no writes, then resume after arm.
+        hub.disarm();
+        std::thread::sleep(Duration::from_millis(300));
+        let id2 = ledger_add_lease(&store, &cwd, "q2", 1);
+        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            task_status(&store, id2),
+            "leased",
+            "no write while disarmed"
+        );
+        hub.arm();
+        wait_until("reclaim after re-arm", Duration::from_secs(2), || {
+            task_status(&store, id2) == "queued"
+        });
+
+        // A paused hub: no writes until the pause expires, then resume.
+        hub.pause(Instant::now(), Duration::from_secs(1));
+        let id3 = ledger_add_lease(&store, &cwd, "q3", 1);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(task_status(&store, id3), "leased", "no write while paused");
+        wait_until("reclaim after pause", Duration::from_secs(3), || {
+            task_status(&store, id3) == "queued"
+        });
+        drop(watch);
+    }
+
+    /// T21 (fix round 1, M4): hub activity reaches the trigger from the watch thread: with an
+    /// empty ledger the first probe schedules a 60 s wait, and an offer after an expired lease
+    /// lands forces the re-check at the 5 s floor, so the row is reclaimed within WATCH_MIN+1 s.
+    /// Mutating `activity = subscriber.wait(wait)` to drop the result makes this red.
+    #[test]
+    fn t21_ledger_watch_hub_activity_reaches_the_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let cwd_s = chela_context::ledger::canonical_cwd(&cwd)
+            .unwrap()
+            .as_str()
+            .to_string();
+        let store =
+            SessionStore::open_or_create(&dir.path().join("sessions.db"), "m", &cwd_s).unwrap();
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        hub.arm();
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+        wait_until(
+            "the first empty-ledger probe",
+            Duration::from_secs(2),
+            || watch.hooks.polls.load(Ordering::SeqCst) > 0,
+        );
+        let id = ledger_add_lease(&store, &cwd, "q", 1);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(task_status(&store, id), "leased");
+        let started = Instant::now();
+        hub.offer(WakeSource::Mail);
+        let limit = chela_kernel::wake::WATCH_MIN + Duration::from_secs(3);
+        while task_status(&store, id) != "queued" {
+            assert!(
+                started.elapsed() < limit,
+                "hub activity reached the trigger: {:?}",
+                started.elapsed()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(watch);
+    }
+
+    /// T22 (fix rounds 1–2, M2): a sweep that produces only a non-busy failure backs off
+    /// WATCH_BACKOFF instead of retrying at the 5 s floor: a trigger refuses the update, the
+    /// sweep fails, the trigger is then dropped, and the row still stays leased past the floor
+    /// with only the one sweep recorded. Drop still joins at once.
+    #[test]
+    fn t22_ledger_watch_backs_off_after_a_failed_only_sweep() {
+        let (dir, store, cwd, id) = watch_store(1);
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let conn = store.ledger_writer().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER deny_sweep BEFORE UPDATE ON ledger_tasks \n                 BEGIN SELECT RAISE(ABORT,'denied'); END;",
+            )
+            .unwrap();
+        }
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        hub.arm();
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+        wait_until("the failed sweep", Duration::from_secs(2), || {
+            watch.hooks.sweeps.load(Ordering::SeqCst) > 0
+        });
+        {
+            let conn = store.ledger_writer().unwrap();
+            conn.execute_batch("DROP TRIGGER deny_sweep;").unwrap();
+        }
+        std::thread::sleep(Duration::from_secs(6));
+        assert_eq!(
+            task_status(&store, id),
+            "leased",
+            "a failed-only sweep backs off 300 s, not the 5 s floor"
+        );
+        assert_eq!(
+            watch.hooks.sweeps.load(Ordering::SeqCst),
+            1,
+            "only the one failed sweep ran in 6 s"
+        );
+        let started = Instant::now();
+        drop(watch);
+        assert!(started.elapsed() < Duration::from_secs(1), "join bounded");
+    }
+
+    /// T23 (fix round 2, L1): a transient SQLITE_BUSY on the writer is contention, not a
+    /// fault: the sweep retries after the short WATCH_BUSY_RETRY, so a row is reclaimed soon
+    /// after the lock clears instead of waiting the 300 s fault backoff.
+    #[test]
+    fn t23_ledger_watch_retries_a_busy_writer_shortly() {
+        let (dir, store, cwd, id) = watch_store(1);
+        std::thread::sleep(Duration::from_millis(10));
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        hub.arm();
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let locker = store.ledger_writer().unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+        wait_until("the busy sweep", Duration::from_secs(2), || {
+            watch.hooks.sweeps.load(Ordering::SeqCst) > 0
+        });
+        locker.execute_batch("ROLLBACK").unwrap();
+        wait_until(
+            "reclaim after the lock clears",
+            Duration::from_secs(3),
+            || task_status(&store, id) == "queued",
+        );
+        drop(watch);
+    }
+
+    /// T24 (fix round 2, M1): a probe panic does not spin the thread: the panic arm logs once,
+    /// backs the trigger off and waits, so over a 500 ms window at most a couple of panics run
+    /// (without the backoff the thread panics tens of thousands of times), and Drop still joins
+    /// at once.
+    #[test]
+    fn t24_ledger_watch_panic_backs_off_instead_of_spinning() {
+        let (dir, store, cwd, _id) = watch_store(1);
+        std::thread::sleep(Duration::from_millis(10));
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        // Gate closed first, so the probe panic is armed before the first probe runs.
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+        std::thread::sleep(Duration::from_millis(50));
+        watch.hooks.panic_probe.store(true, Ordering::SeqCst);
+        hub.arm();
+        wait_until("the injected panic", Duration::from_secs(2), || {
+            watch.hooks.panics.load(Ordering::SeqCst) > 0
+        });
+        let before = watch.hooks.panics.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(500));
+        let after = watch.hooks.panics.load(Ordering::SeqCst);
+        assert!(
+            after - before <= 2,
+            "a panic backs off instead of spinning: {before} -> {after} in 500 ms"
+        );
+        let started = Instant::now();
+        drop(watch);
+        assert!(started.elapsed() < Duration::from_secs(1), "join bounded");
     }
 }

@@ -757,10 +757,12 @@ impl SessionStore {
     }
 
     /// chela#43 P6-d: a second read-write connection for the ledger watch sweep (own handle,
-    /// as the heartbeat thread has), with a 5000 ms `busy_timeout` per statement.
+    /// as the heartbeat thread has), with a short 250 ms `busy_timeout` per statement so a
+    /// write-locked database cannot hold the sweep past the watch's stop check (the sweep
+    /// checks stop between queues and the join stays bounded).
     pub fn ledger_writer(&self) -> Result<Connection> {
         let db = Connection::open(&self.db_path)?;
-        db.pragma_update(None, "busy_timeout", 5000)?;
+        db.pragma_update(None, "busy_timeout", 250)?;
         Ok(db)
     }
 
@@ -4514,8 +4516,8 @@ mod tests {
         (path, store, ledger)
     }
 
-    /// chela#43 P6-d: the ledger watch's own read-write connection has the 5000 ms busy
-    /// timeout and can write the ledger tables (unlike the read-only digest probe).
+    /// chela#43 P6-d: the ledger watch's own read-write connection has the short 250 ms
+    /// busy timeout and can write the ledger tables (unlike the read-only digest probe).
     #[test]
     fn ledger_writer_opens_read_write_with_busy_timeout() {
         let path = temp_db("ledger-writer");
@@ -4524,7 +4526,7 @@ mod tests {
         let timeout: i64 = conn
             .pragma_query_value(None, "busy_timeout", |r| r.get(0))
             .unwrap();
-        assert_eq!(timeout, 5000);
+        assert_eq!(timeout, 250);
         conn.execute("CREATE TABLE ledger_writer_probe (x INTEGER)", [])
             .expect("the watch connection is read-write");
         conn.execute("INSERT INTO ledger_writer_probe (x) VALUES (1)", [])
