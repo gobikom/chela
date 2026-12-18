@@ -293,6 +293,11 @@ pub enum CeilingViolation {
     Unmodeled(String),
     /// A modelled field with a value of the wrong type, or a string that does not parse.
     Malformed(String),
+    /// The grant needs enforcement of `what` (`budget`, `tools`, `paths`, `network`) that
+    /// the worker cannot provide (chela#43 P4-a, X4: fail closed before spawn).
+    Unenforceable {
+        what: &'static str,
+    },
 }
 
 /// Why a held parent root was refused.
@@ -352,11 +357,64 @@ impl std::fmt::Display for CeilingViolation {
             }
             Self::Unmodeled(field) => write!(f, "field not modelled by the ceiling: {field:?}"),
             Self::Malformed(field) => write!(f, "field is malformed: {field:?}"),
+            Self::Unenforceable { what } => {
+                write!(
+                    f,
+                    "grant needs {what} enforcement the worker cannot provide"
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for CeilingViolation {}
+
+/// The capability dimensions a [`Worker`] can enforce on a [`Granted`] (chela#43 P4-a, X4).
+/// A transport that cannot enforce a dimension a grant needs must be refused before spawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Enforces {
+    pub budget: bool,
+    pub tools: bool,
+    pub paths: bool,
+    pub network: bool,
+}
+
+impl Enforces {
+    /// The worker enforces all four dimensions.
+    pub const ALL: Self = Self {
+        budget: true,
+        tools: true,
+        paths: true,
+        network: true,
+    };
+    /// The worker enforces no dimension: only an unrestricted grant may run.
+    pub const NONE: Self = Self {
+        budget: false,
+        tools: false,
+        paths: false,
+        network: false,
+    };
+}
+
+/// Refuse the first dimension `needs` requires and `has` lacks, in the fixed order
+/// `budget`, `tools`, `paths`, `network` (chela#43 P4-a, X4).
+///
+/// # Errors
+/// [`CeilingViolation::Unenforceable`] naming the first missing dimension.
+pub fn check_enforceable(needs: Enforces, has: Enforces) -> Result<(), CeilingViolation> {
+    let order = [
+        (needs.budget, has.budget, "budget"),
+        (needs.tools, has.tools, "tools"),
+        (needs.paths, has.paths, "paths"),
+        (needs.network, has.network, "network"),
+    ];
+    for (needed, available, what) in order {
+        if needed && !available {
+            return Err(CeilingViolation::Unenforceable { what });
+        }
+    }
+    Ok(())
+}
 
 /// The share a wired budget ceiling asked for and the share it stored (chela#139 fix round 1,
 /// A1). D-a clamps an invalid share (NaN, non-positive, above 1) into (0, 1]; `adjusted` tells
@@ -573,8 +631,10 @@ impl Ceiling {
         };
 
         let budget = self.carve_budget()?;
+        let tools_narrowed = tools != p.tools;
         Ok(Granted {
             tools,
+            tools_narrowed,
             policy,
             policy_explicit,
             profile,
@@ -783,6 +843,9 @@ enum GrantedBudget {
 #[derive(Debug)]
 pub struct Granted {
     tools: BTreeSet<String>,
+    /// The granted tools are narrower than the parent's full set (set at `admit` or by
+    /// [`Granted::narrow_tools`]); [`Granted::needs`] reads this for the `tools` flag.
+    tools_narrowed: bool,
     policy: PolicyLevel,
     policy_explicit: bool,
     profile: Option<String>,
@@ -823,8 +886,38 @@ impl Granted {
     /// the admitted task-budget outcome (a carve, or the key decision) moves with the grant.
     #[must_use]
     pub fn narrow_tools(mut self, keep: &BTreeSet<String>) -> Self {
+        let before = self.tools.len();
         self.tools.retain(|t| keep.contains(t));
+        if self.tools.len() != before {
+            self.tools_narrowed = true;
+        }
         self
+    }
+
+    /// The dimensions of this grant that need enforcement (chela#43 P4-a, X4). Mapping, one
+    /// existing `Granted` field per dimension:
+    ///
+    /// - `budget`: `self.budget` is `GrantedBudget::Carved` (a finite task-budget carve;
+    ///   `NotWired` and `Uncapped` are not finite).
+    /// - `tools`: `self.tools` was narrowed below the parent's full tool set (at `admit`, or
+    ///   by [`Self::narrow_tools`]).
+    /// - `paths`: a confinement root is held (`self.trusted_paths` is non-empty, or
+    ///   `self.task_state_root` / `self.ping_reply_root` is set).
+    /// - `network`: `self.sandbox` is a restricting preset (`read-only` or
+    ///   `workspace-write`; `danger-full-access` and `None` restrict nothing).
+    #[must_use]
+    pub fn needs(&self) -> Enforces {
+        Enforces {
+            budget: matches!(&self.budget, GrantedBudget::Carved(_)),
+            tools: self.tools_narrowed,
+            paths: !self.trusted_paths.is_empty()
+                || self.task_state_root.is_some()
+                || self.ping_reply_root.is_some(),
+            network: matches!(
+                self.sandbox.as_deref(),
+                Some("read-only" | "workspace-write")
+            ),
+        }
     }
 
     /// The only producer of [`PreparedSpawn`] data (`--tools`, capability tail, mailbox env,
@@ -3987,5 +4080,117 @@ mod tests {
         *competitor.lock().unwrap() = None;
         let b = guard.balance();
         assert_eq!((b.carved, b.live), (0, 0));
+    }
+
+    // ---- chela#43 P4-a: unenforceable grants are refused before spawn (X4) ----
+
+    /// T1: `Granted::needs` maps each capability dimension to exactly one flag; a grant
+    /// with no restriction maps to `Enforces::NONE`.
+    #[test]
+    fn t1_needs_maps_each_dimension() {
+        let plain = admit(parent(), &Request::default()).expect("default grant");
+        assert_eq!(plain.needs(), Enforces::NONE, "unrestricted grant");
+
+        // budget: only a finite (`Carved`) carve needs budget enforcement.
+        let guard = budget_guard(Some(100));
+        let ceiling = budget_ceiling(&guard, 0.5);
+        let budgeted = ceiling.admit(&Request::default()).expect("budget grant");
+        let needs = budgeted.needs();
+        assert!(needs.budget, "finite carve needs budget");
+        assert!(!needs.tools && !needs.paths && !needs.network, "{needs:?}");
+        drop(budgeted);
+        let uncapped = budget_guard(None);
+        let ceiling = budget_ceiling(&uncapped, 0.5);
+        assert_eq!(
+            ceiling.admit(&Request::default()).unwrap().needs(),
+            Enforces::NONE,
+            "an uncapped budget is not finite"
+        );
+
+        // tools: narrower than the parent's full set (at admit or via narrow_tools).
+        let narrowed = admit(parent(), &req(json!({"tools": ["bash"]}))).expect("narrowed");
+        let needs = narrowed.needs();
+        assert!(needs.tools, "request-narrowed tools");
+        assert!(!needs.budget && !needs.paths && !needs.network, "{needs:?}");
+        let via_narrow = admit(parent(), &Request::default())
+            .expect("default")
+            .narrow_tools(&set(&["bash"]));
+        assert!(via_narrow.needs().tools, "narrow_tools narrows tools");
+
+        // paths: any confinement root held.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().expect("canonical root");
+        let mut p = parent();
+        p.trusted_paths = vec![root.clone()];
+        let paths = admit(p, &Request::default()).expect("paths grant");
+        let needs = paths.needs();
+        assert!(needs.paths, "trusted_paths restricted");
+        assert!(!needs.budget && !needs.tools && !needs.network, "{needs:?}");
+        let mut p = parent();
+        p.task_state_root = Some(root);
+        assert!(admit(p, &Request::default()).unwrap().needs().paths);
+        let mut p = parent();
+        p.ping_reply_root = Some(tmp.path().canonicalize().unwrap());
+        assert!(admit(p, &Request::default()).unwrap().needs().paths);
+
+        // network: a restricting sandbox preset; danger-full-access restricts nothing.
+        let mut p = parent();
+        p.sandbox = Some("read-only".into());
+        let needs = admit(p, &Request::default()).unwrap().needs();
+        assert!(needs.network, "read-only sandbox");
+        assert!(!needs.budget && !needs.tools && !needs.paths, "{needs:?}");
+        let mut p = parent();
+        p.sandbox = Some("workspace-write".into());
+        assert!(admit(p, &Request::default()).unwrap().needs().network);
+        let mut p = parent();
+        p.sandbox = Some("danger-full-access".into());
+        assert_eq!(
+            admit(p, &Request::default()).unwrap().needs(),
+            Enforces::NONE
+        );
+    }
+
+    /// T2: `check_enforceable` reports the first missing dimension in the fixed order
+    /// budget, tools, paths, network; it is silent when nothing is missing.
+    #[test]
+    fn t2_check_enforceable_order() {
+        let none = Enforces::NONE;
+        assert_eq!(
+            check_enforceable(Enforces::ALL, none),
+            Err(CeilingViolation::Unenforceable { what: "budget" })
+        );
+        let has = Enforces {
+            budget: true,
+            ..none
+        };
+        assert_eq!(
+            check_enforceable(Enforces::ALL, has),
+            Err(CeilingViolation::Unenforceable { what: "tools" })
+        );
+        let has = Enforces {
+            budget: true,
+            tools: true,
+            ..none
+        };
+        assert_eq!(
+            check_enforceable(Enforces::ALL, has),
+            Err(CeilingViolation::Unenforceable { what: "paths" })
+        );
+        let has = Enforces {
+            budget: true,
+            tools: true,
+            paths: true,
+            ..none
+        };
+        assert_eq!(
+            check_enforceable(Enforces::ALL, has),
+            Err(CeilingViolation::Unenforceable { what: "network" })
+        );
+        assert_eq!(check_enforceable(Enforces::ALL, Enforces::ALL), Ok(()));
+        assert_eq!(check_enforceable(none, none), Ok(()));
+        assert_eq!(
+            CeilingViolation::Unenforceable { what: "paths" }.to_string(),
+            "grant needs paths enforcement the worker cannot provide"
+        );
     }
 }

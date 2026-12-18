@@ -33,7 +33,7 @@
 //! A [`Job`] carries no lease token ([`Lease`] stays in the supervisor). The supervisor
 //! completes/block/refuses from `leased` or `running` with the lease it was given.
 
-use crate::capability::{Ceiling, Granted, Request};
+use crate::capability::{check_enforceable, Ceiling, CeilingViolation, Granted, Request};
 use crate::worker::{
     CadenceClock, Collected, DispatchId, Job, Liveness, Worker, WorkerError, WorkerResult,
 };
@@ -366,6 +366,16 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             .ceiling
             .admit(&req)
             .map_err(|v| format!("capability_ceiling: {v}"))?;
+        // X4 (chela#43 P4-a): a dimension the grant needs and the worker cannot enforce is
+        // refused before `ledger.start`, `dispatch_started` and `worker.dispatch`. Dropping
+        // the freshly admitted `granted` refunds its task-budget carve (Carve's Drop).
+        if let Err(v) = check_enforceable(granted.needs(), self.worker.enforces()) {
+            let what = match v {
+                CeilingViolation::Unenforceable { what } => what,
+                other => return Err(format!("capability_ceiling: {other}")),
+            };
+            return Err(format!("unenforceable:{what}"));
+        }
         let active = self.active.as_mut().expect("active");
         if let Stage::Starting { grant, .. } = &mut active.stage {
             *grant = Some(Box::new(granted));
@@ -642,7 +652,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capability::{Capabilities, PolicyLevel};
+    use crate::capability::{Capabilities, Enforces, PolicyLevel};
     use crate::worker::{FakeCadence, FakeCall, FakeDispatch, FakeWorker};
     use chela_context::ledger::{
         self, canonical_cwd, LedgerClock, LedgerErrorKind, NewTask, TaskStatus,
@@ -654,6 +664,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
     use tempfile::TempDir;
 
     const HB: i64 = 30_000;
@@ -2698,5 +2709,234 @@ mod tests {
             }
             other => panic!("expected Failed with trimmed json, got {other:?}"),
         }
+    }
+
+    // ---- chela#43 P4-a: unenforceable grants refused before spawn (X4) ----
+
+    /// Run one task on a fresh ledger with `ceiling` and `worker` for one tick; returns the
+    /// outcome, the stored row's (status, reason), the dispatch count and the task's events.
+    fn run_one(
+        ceiling: &Ceiling,
+        worker: FakeWorker,
+        spec: &str,
+        tag: &str,
+    ) -> (
+        TickOutcome,
+        TaskStatus,
+        Option<String>,
+        usize,
+        Vec<ledger::EventRow>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, tag);
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", spec, 3);
+        let cadence = FakeCadence::new(0);
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let outcome = sup.tick().unwrap();
+        let db2 = open(&path);
+        let row = task_row(&db2, id);
+        let ev = ledger::events(&db2, id).unwrap();
+        (outcome, row.status, row.reason, dispatches(&sup.worker), ev)
+    }
+
+    /// T3 / b1: a finite budget and a worker that cannot enforce budget: refused before any
+    /// spawn (`unenforceable:budget`), and the worker never sees a dispatch.
+    #[test]
+    fn t3_finite_budget_weak_worker_refused_no_spawn() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = BudgetLedger::new(dir.path().join("budget.db"), 1_000_000);
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(100)));
+        let (ceiling, _) = ceiling().with_budget(Arc::clone(&guard), 0.5);
+        let (outcome, status, reason, dispatched, _ev) = run_one(
+            &ceiling,
+            FakeWorker::new("fake").with_enforces(Enforces::NONE),
+            "{}",
+            "t3",
+        );
+        assert!(matches!(outcome, TickOutcome::Refused(_)), "{outcome:?}");
+        assert_eq!(status, TaskStatus::Failed);
+        assert_eq!(reason.as_deref(), Some("unenforceable:budget"));
+        assert_eq!(dispatched, 0, "weak worker saw no dispatch");
+    }
+
+    /// T4 / b2: a narrowed tool set and a worker without tools enforcement: refused.
+    #[test]
+    fn t4_restricted_tools_refused() {
+        let (outcome, status, reason, dispatched, _ev) = run_one(
+            &ceiling(),
+            FakeWorker::new("fake").with_enforces(Enforces::NONE),
+            r#"{"caps":{"tools":["bash"]}}"#,
+            "t4",
+        );
+        assert!(matches!(outcome, TickOutcome::Refused(_)), "{outcome:?}");
+        assert_eq!(status, TaskStatus::Failed);
+        assert_eq!(reason.as_deref(), Some("unenforceable:tools"));
+        assert_eq!(dispatched, 0);
+    }
+
+    /// T5 / b3, b4: restricted paths and restricted network are each refused with their own
+    /// dimension name, and nothing is dispatched.
+    #[test]
+    fn t5_restricted_paths_and_network_refused() {
+        // b3: a held path root.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().expect("canonical root");
+        let mut c = caps();
+        c.trusted_paths = vec![root];
+        let paths_ceiling = Ceiling::new(c, |s| s.to_owned());
+        let (outcome, status, reason, dispatched, _ev) = run_one(
+            &paths_ceiling,
+            FakeWorker::new("fake").with_enforces(Enforces::NONE),
+            "{}",
+            "t5-paths",
+        );
+        assert!(matches!(outcome, TickOutcome::Refused(_)), "{outcome:?}");
+        assert_eq!(status, TaskStatus::Failed);
+        assert_eq!(reason.as_deref(), Some("unenforceable:paths"));
+        assert_eq!(dispatched, 0);
+
+        // b4: a restricting sandbox preset.
+        let mut c = caps();
+        c.sandbox = Some("read-only".into());
+        let net_ceiling = Ceiling::new(c, |s| s.to_owned());
+        let (outcome, status, reason, dispatched, _ev) = run_one(
+            &net_ceiling,
+            FakeWorker::new("fake").with_enforces(Enforces::NONE),
+            "{}",
+            "t5-net",
+        );
+        assert!(matches!(outcome, TickOutcome::Refused(_)), "{outcome:?}");
+        assert_eq!(status, TaskStatus::Failed);
+        assert_eq!(reason.as_deref(), Some("unenforceable:network"));
+        assert_eq!(dispatched, 0);
+    }
+
+    /// T6 / b5: an unrestricted grant needs nothing enforced, so an `Enforces::NONE` worker
+    /// runs it to completion.
+    #[test]
+    fn t6_unrestricted_grant_none_worker_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "t6");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake")
+            .with_enforces(Enforces::NONE)
+            .script(FakeDispatch::result(
+                &[],
+                result(WorkerStatus::Completed, "done", "ok"),
+            ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(dispatches(&sup.worker), 1);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+    }
+
+    /// T7 / b6: the default `FakeWorker` declares `Enforces::ALL` and a normal grant runs
+    /// exactly as on main.
+    #[test]
+    fn t7_all_worker_unchanged() {
+        let worker = FakeWorker::new("fake");
+        assert_eq!(worker.enforces(), Enforces::ALL);
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "t7");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker.script(FakeDispatch::result(
+                &[],
+                result(WorkerStatus::Completed, "done", "ok"),
+            )),
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+        let db2 = open(&path);
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(transitions(&ev), ["queued", "leased", "running", "done"]);
+        assert_eq!(dispatch_started(&ev).len(), 1);
+        assert_eq!(dispatches(&sup.worker), 1);
+    }
+
+    /// T8 / b7: a post-admit refusal refunds the budget carve exactly (the dropped grant's
+    /// `Carve` guard), and the allowance is fully usable again.
+    #[test]
+    fn t8_refusal_refunds_carve() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = BudgetLedger::new(dir.path().join("budget.db"), 1_000_000);
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(100)));
+        let (ceiling, _) = ceiling().with_budget(Arc::clone(&guard), 0.5);
+        assert_eq!(guard.remaining(), Some(100));
+        let (outcome, status, reason, dispatched, _ev) = run_one(
+            &ceiling,
+            FakeWorker::new("fake").with_enforces(Enforces::NONE),
+            "{}",
+            "t8",
+        );
+        assert!(matches!(outcome, TickOutcome::Refused(_)), "{outcome:?}");
+        assert_eq!(status, TaskStatus::Failed);
+        assert_eq!(reason.as_deref(), Some("unenforceable:budget"));
+        assert_eq!(dispatched, 0);
+        assert_eq!(guard.remaining(), Some(100), "the carve is refunded");
+        let b = guard.balance();
+        assert_eq!((b.carved, b.live), (0, 0), "no carve left held");
+        let next = ceiling
+            .admit(&Request::default())
+            .expect("allowance restored");
+        assert_eq!(
+            guard.remaining(),
+            Some(50),
+            "the next admit carves 50 again"
+        );
+        drop(next);
+        assert_eq!(guard.remaining(), Some(100));
+    }
+
+    /// T9 / b8: a refusal writes no `start` (no `running` transition) and no
+    /// `dispatch_started` ledger row: only `queued`, `leased`, `failed`.
+    #[test]
+    fn t9_refusal_writes_no_start_or_dispatch_started() {
+        let (outcome, status, _reason, dispatched, ev) = run_one(
+            &ceiling(),
+            FakeWorker::new("fake").with_enforces(Enforces::NONE),
+            r#"{"caps":{"tools":["bash"]}}"#,
+            "t9",
+        );
+        assert!(matches!(outcome, TickOutcome::Refused(_)), "{outcome:?}");
+        assert_eq!(status, TaskStatus::Failed);
+        assert_eq!(dispatched, 0);
+        assert_eq!(transitions(&ev), ["queued", "leased", "failed"]);
+        assert!(dispatch_started(&ev).is_empty(), "no dispatch_started row");
+        assert_eq!(terminal_events(&ev), 1);
     }
 }

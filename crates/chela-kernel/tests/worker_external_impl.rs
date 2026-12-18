@@ -6,7 +6,7 @@
 
 use chela_context::worker_result::{CostSummary, WORKER_RESULT_SCHEMA};
 use chela_context::{WorkerResult, WorkerStatus};
-use chela_kernel::capability::{Capabilities, Ceiling, Granted, PolicyLevel, Request};
+use chela_kernel::capability::{Capabilities, Ceiling, Enforces, Granted, PolicyLevel, Request};
 use chela_kernel::worker::{Collected, DispatchId, Job, Liveness, Worker, WorkerError};
 use std::collections::BTreeSet;
 
@@ -85,6 +85,10 @@ impl Worker for ExternalWorker {
 
     fn kind(&self) -> &'static str {
         "external-test"
+    }
+
+    fn enforces(&self) -> Enforces {
+        Enforces::ALL
     }
 
     fn dispatch(&mut self, job: &Job, grant: Granted) -> Result<ExtHandle, WorkerError> {

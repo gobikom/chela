@@ -12,7 +12,7 @@
 //! [`Worker::cancel`] returns `Result` so a failed stop signal is reported rather than
 //! swallowed. [`WorkerError`] reason text is for logs and carries no secrets.
 
-use crate::capability::Granted;
+use crate::capability::{Enforces, Granted};
 use std::time::Instant;
 
 pub use chela_context::WorkerResult;
@@ -140,6 +140,12 @@ pub trait Worker: Send {
     /// Short name of the transport or worker kind.
     fn kind(&self) -> &'static str;
 
+    /// The capability dimensions this worker can enforce on a dispatched [`Granted`]. A
+    /// grant needing a dimension this worker lacks is refused by the supervisor before
+    /// spawn (chela#43 P4-a, X4). Required, never defaulted: a new transport must decide
+    /// explicitly.
+    fn enforces(&self) -> Enforces;
+
     /// Start `job`, consuming `grant` so it cannot back a second dispatch.
     ///
     /// A dispatch consumes the [`Granted`] grant, so it cannot be used twice:
@@ -212,7 +218,7 @@ impl CadenceClock for InstantClock {
 #[cfg(any(test, feature = "test-hooks"))]
 mod fake {
     use super::{CadenceClock, Collected, Job, Liveness, Worker, WorkerError, WorkerResult};
-    use crate::capability::Granted;
+    use crate::capability::{Enforces, Granted};
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -295,6 +301,9 @@ mod fake {
     #[derive(Debug)]
     pub struct FakeWorker {
         kind: &'static str,
+        /// What this fake claims to enforce; default [`Enforces::ALL`] so tests that do not
+        /// model a weak worker behave as on main.
+        enforces: Enforces,
         scripts: VecDeque<FakeDispatch>,
         fail_dispatch: Option<WorkerError>,
         next_handle: u64,
@@ -307,12 +316,20 @@ mod fake {
         pub fn new(kind: &'static str) -> Self {
             Self {
                 kind,
+                enforces: Enforces::ALL,
                 scripts: VecDeque::new(),
                 fail_dispatch: None,
                 next_handle: 0,
                 states: BTreeMap::new(),
                 calls: Vec::new(),
             }
+        }
+
+        /// Make this fake model a worker with a weaker (or no) enforcement contract.
+        #[must_use]
+        pub fn with_enforces(mut self, enforces: Enforces) -> Self {
+            self.enforces = enforces;
+            self
         }
 
         /// Queue the script for the next dispatch.
@@ -353,6 +370,10 @@ mod fake {
 
         fn kind(&self) -> &'static str {
             self.kind
+        }
+
+        fn enforces(&self) -> Enforces {
+            self.enforces
         }
 
         fn dispatch(&mut self, job: &Job, grant: Granted) -> Result<FakeHandle, WorkerError> {
