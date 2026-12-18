@@ -875,6 +875,29 @@ non-UTF-8 path is memoized too; single-flight, failures included); the memo has 
 so a legacy row written by another process after the first scan of this process is not seen
 until restart. Each process prints one stderr notice.
 
+### `ledger_watch` (`off` | `on`)
+
+`"ledger_watch": "off" | "on"` in `config.json`, or `CHELA_LEDGER_WATCH` (the env wins; an
+empty value in either place means unset). The default is `off`: no watch thread is spawned and
+the session is unchanged. In a `--proactive` session that is armed (no STOP file at start),
+`on` starts a `chela-ledger-watch` thread that keeps the task ledger of the session's canonical
+working directory healthy without a model turn. The thread owns its own read-write connection
+and read-only probe, scans the ledger's read-only digest when its next check is due, and sweeps
+every queue of that cwd whose lease expired (`lease_expires_ms <= now`, raw stored queue names,
+at most 64 queues per sweep, re-checked at least 5 s apart and at most 60 s apart, or as soon as
+the earliest lease expiry). WakeHub activity (a mail, background or timer offer) also forces an
+early re-check, never sooner than the same 5 s floor; a probe error is logged once per failing
+transition and backs off 300 s. Each selected queue runs in its own `BEGIN IMMEDIATE`
+transaction through the existing `reclaim_expired`: an expired lease with attempts left returns
+to `queued`, one at `max_attempts` becomes `failed` with reason `lease_exhausted`, and a failing
+queue never discards results already committed or stops the other queues (the error is logged
+as a count and first error, never a raw queue name). The sweep writes with actor
+`watch:<session id>`. When a sweep moved at least one row, the thread offers the existing wake
+source `Ledger`, which coalesces like mail and is rendered as `ledger: expired leases were
+reclaimed`; the new wave still goes through the usual STOP, goal and arming gates. The thread
+is stopped and joined when the session ends (a subscriber closer wakes it immediately). Hermetic
+runs force `off` and say so on stderr. A non-`--proactive` session never starts the thread.
+
 A blocked automatic compaction above 95% occupancy ends the turn rather than
 sending an oversized request. A blocked manual `/compact` prints only the
 hook's own block reason — on stderr, and in the text-mode pane as

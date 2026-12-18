@@ -4936,6 +4936,8 @@ struct RuntimeBundle {
     budget: Option<Arc<chela_tools::budget::ProactiveBudget>>,
     /// chela#999 PR-5: `--unattended` — the idle clock and the proposal store.
     unattended: Option<proposals::Unattended>,
+    /// chela#43 P6-d d2: the effective ledger watch switch (off when hermetic).
+    ledger_watch: chela_kernel::config::LedgerWatchMode,
 }
 
 /// chela#999 PR-2: a `--proactive-max-*` count; `0` is valid and means none of that kind.
@@ -6646,6 +6648,10 @@ fn build_runtime_with_emitter(
     .with_agent_tool_offered(agent_tool_offered)
     .with_model_table(model_table.clone());
 
+    // chela#43 P6-d d2: the ledger watch switch this run may use (hermetic forces it off).
+    let ledger_watch_mode =
+        effective_ledger_watch(config.ledger_watch(), hermetic, &mut std::io::stderr());
+
     // chela#412 Phase 4: apply --recall override BEFORE memory connection.
     let effective_memory = if let Some(ref recall_name) = options.recall_server {
         let base = config.memory();
@@ -6835,6 +6841,7 @@ fn build_runtime_with_emitter(
         background,
         budget,
         unattended,
+        ledger_watch: ledger_watch_mode,
     })
 }
 
@@ -7195,6 +7202,34 @@ fn effective_ledger_digest(
     }
 }
 
+/// chela#43 P6-d d2: the ledger watch switch a run uses. A hermetic run reads no ledger, so it
+/// forces `off` (saying so on `err` when the configuration asked for more).
+fn effective_ledger_watch(
+    configured: chela_kernel::config::LedgerWatchMode,
+    hermetic: bool,
+    err: &mut dyn std::io::Write,
+) -> chela_kernel::config::LedgerWatchMode {
+    use chela_kernel::config::LedgerWatchMode::Off;
+    if hermetic && configured != Off {
+        let _ = writeln!(err, "[chela] note: hermetic mode forces ledger_watch off");
+    }
+    if hermetic {
+        Off
+    } else {
+        configured
+    }
+}
+
+/// chela#43 P6-d d2: the ledger watch thread exists only for an armed `--proactive` session
+/// with `ledger_watch = on` and a session store.
+fn ledger_watch_active(
+    mode: chela_kernel::config::LedgerWatchMode,
+    proactive: bool,
+    has_store: bool,
+) -> bool {
+    mode == chela_kernel::config::LedgerWatchMode::On && proactive && has_store
+}
+
 /// chela#1192 K6: `--self-test` (hermetic) wins over `--no-user-instructions`.
 fn instruction_scope(hermetic: bool, no_user: bool) -> chela_kernel::InstructionScope {
     use chela_kernel::InstructionScope;
@@ -7362,6 +7397,7 @@ fn run_one_shot_with_lifetime(
         background: _,
         budget: _,
         unattended: _,
+        ledger_watch: _,
     } = bundle;
     if let Some(life) = lifetime {
         if let Some(end) = life.checkpoint() {
@@ -8205,6 +8241,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         background,
         budget,
         unattended,
+        ledger_watch: ledger_watch_mode,
     } = bundle;
     // chela#832 (AC-B5): runs `kill_all()` on every exit from here on — EOF,
     // `/exit`, a stdin error, or an uncaught panic unwind.
@@ -8428,7 +8465,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         Some(proactive::Setup::Unarmed(u)) => (None, Some(u)),
         None => (None, None),
     };
-    match &proactive {
+    let _ledger_watch = match &proactive {
         Some(p) => {
             // chela#43 P2-c2a: the wake thread also offers mail (its own probe).
             if let Err(error) = proactive::spawn_wake_thread(
@@ -8439,6 +8476,32 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 proactive::MailPoll::of(&runtime),
             ) {
                 return fail_startup("wake_thread_spawn_failed", error);
+            }
+            // chela#43 P6-d d2: the ledger watch runs only in an armed --proactive session
+            // with the switch on (never hermetic) and a session store.
+            let store = runtime.session_store();
+            if ledger_watch_active(ledger_watch_mode, true, store.is_some()) {
+                match (store, cwd.as_deref()) {
+                    (Some(store), Some(dir)) => {
+                        match proactive::spawn_ledger_watch(store, &p.hub, dir) {
+                            Ok(guard) => Some(guard),
+                            Err(error) => {
+                                elog!("[proactive] ledger watch off: {error}");
+                                None
+                            }
+                        }
+                    }
+                    (None, _) => {
+                        elog!("[proactive] ledger watch off: no session store");
+                        None
+                    }
+                    (_, None) => {
+                        elog!("[proactive] ledger watch off: cwd unreadable");
+                        None
+                    }
+                }
+            } else {
+                None
             }
         }
         // Only the reader may hold a sender, so a closed channel still means EOF.
@@ -8453,8 +8516,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     return fail_startup("halt_thread_spawn_failed", error);
                 }
             }
+            None
         }
-    }
+    };
     let mut stop_reported = (chela_kernel::wake::Stop::None, false);
     let mut line = String::new();
     // chela#839 (B3): a pending steer runs ahead of queued plain lines.
@@ -11308,6 +11372,37 @@ mod tests {
             );
             assert_eq!(!err.is_empty(), says, "{mode:?} {hermetic}");
         }
+    }
+
+    #[test]
+    fn hermetic_forces_the_ledger_watch_off_and_only_an_armed_proactive_session_watches() {
+        use chela_kernel::config::LedgerWatchMode::{Off, On};
+        for (mode, hermetic, want, says) in [
+            (On, true, Off, true),
+            (Off, true, Off, false),
+            (On, false, On, false),
+            (Off, false, Off, false),
+        ] {
+            let mut err = Vec::new();
+            assert_eq!(
+                crate::effective_ledger_watch(mode, hermetic, &mut err),
+                want
+            );
+            assert_eq!(!err.is_empty(), says, "{mode:?} {hermetic}");
+        }
+        assert!(crate::ledger_watch_active(On, true, true));
+        assert!(
+            !crate::ledger_watch_active(Off, true, true),
+            "off: no thread"
+        );
+        assert!(
+            !crate::ledger_watch_active(On, false, true),
+            "non-proactive: no thread"
+        );
+        assert!(
+            !crate::ledger_watch_active(On, true, false),
+            "no store: no thread"
+        );
     }
 
     #[test]
