@@ -826,7 +826,8 @@ chela-kernel = 15927
 # refusal, mkdir_in doc placement and the post-mkdir canonicalize error context. Measured
 # 20867 at 44f28387, 20903 at this head via scripts/loc-gate.sh.
 # 20903 -> 20923 (chela#43 P3-a2b-2 rebuilt on main d28f0f21 after #143, Refs #47, loc_bump): +20, subagent.rs maps a budget refusal to its own remedy and names the refunded carve on every failure after admit. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 20923
+# 20923 -> 20983 (chela#43 chela#129, resynced onto main e6fdcdc6 after #152, loc_bump): +60, the #129 rows (sessions search own cwd, SkippedHits, fence prefix counts, msg_send faults). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 20983
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1162,7 +1163,8 @@ chela-providers = 12616
 # 10820 -> 10978 (chela#43 P6-c0 fix round 1, loc_bump): exact +158 over 10820, hidden-legacy scan and digest marker, retry notice, fold guard, kind mappers.
 # 10978 -> 11103 (chela#43 P3-a2b-1 incl. fix round 1, Refs #47, loc_bump): +125, paid_budget.rs carve admission with checked_add on reserve and carve, the live-carve count, the stale-settle warning detail, the exact USD round-trip and the poison-tolerant Carve drop. Measured via scripts/loc-gate.sh. No cap lowered.
 # 11103 -> 11162 (chela#43 P3-a2b-2 rebuilt on main d28f0f21 after #143, Refs #47, loc_bump): +59, paid_budget.rs immediate reset with live child reserves: ChildReserve, running and live_reserved, poison-tolerant balance lock (#149 R1 fix, Amendment A2 D1). Measured via scripts/loc-gate.sh. No cap lowered.
-chela-context = 11162
+# 11162 -> 11303 (chela#43 chela#129, resynced onto main e6fdcdc6 after #152, loc_bump): +141, the #129 rows (sessions search own cwd, SkippedHits, fence prefix counts, msg_send faults). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
+chela-context = 11303
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1990,7 +1992,8 @@ chela-tui = 4500
 # 20224 -> 20332 (chela#43 P3-b1c incl. fix round 1, after #133, loc_bump): +108, main.rs startup_confinement and subagent_confinement.
 # 20332 -> 20355 (chela#132, loc_bump): +23, children's root_ids count and non-UTF-8 diagnosis, the default_home fallback warning, the ceiling shape-error probe hint. Measured on the merged tree via scripts/loc-gate.sh.
 # 20355 -> 20403 (chela#43 P3-a2b-2 rebuilt on main d28f0f21 after #143, Refs #47, loc_bump): +48, main.rs share_paid_budget wiring site, subagent budget share, startup probe that keeps the agent tool on a budget refusal, uncapped-children warning. Measured via scripts/loc-gate.sh. No cap lowered.
-chela = 20403
+# 20403 -> 20456 (chela#43 chela#129, resynced onto main e6fdcdc6 after #152, loc_bump): +53, the #129 rows (sessions search own cwd, SkippedHits, fence prefix counts, msg_send faults). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
+chela = 20456
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2368,7 +2371,8 @@ chela = 20403
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 101451
+max = 101705
+# fix/129-c2b-followups-v3 merged with origin/main e6fdcdc6 (after #152): total 101451 -> 101705, the #129 rows (context +141, tools +60, chela +53). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3a2b2-budget-wiring-v2 on main d28f0f21: total 101212 -> 101451, the kernel (+95), tools (+20), providers (+17), context (+59) and chela (+48) raises above. Measured via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3a2b1-budget-carve-v3 on main dd7288c9 (after #140): total 100940 -> 101212, the chela-context (+125) and chela-kernel (+147) raises above. Measured via scripts/loc-gate.sh. No cap lowered.
 # fix/132-content-store-utf8 merged with the #135 head 749a1352: total 100878 -> 100940, the chela#132 rows (kernel +3, tools +36, chela +23). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.

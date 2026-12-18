@@ -4944,13 +4944,19 @@ fn child_mailbox(
 ) -> Option<chela_tools::msg_send::MailboxSender> {
     let granted = tools.is_some_and(|t| t.iter().any(|t| t == MSG_SEND_TOOL));
     let parent_session_id = parent_session.filter(|s| !s.is_empty() && subagent && granted)?;
-    Some(chela_tools::msg_send::MailboxSender {
+    Some(chela_tools::msg_send::MailboxSender::new(
         parent_session_id,
-        sender: sender.to_owned(),
-        cwd: cwd.to_owned(),
-        parent_call_id: parent_call?,
-        db_path: db_path.to_path_buf(),
-    })
+        sender.to_owned(),
+        cwd.to_owned(),
+        parent_call?,
+        db_path.to_path_buf(),
+    ))
+}
+
+/// chela#129 (B14): whether a `tool_tiers` key names no built-in tool. `msg_send` is a
+/// built-in tool registered only for a subagent child, so a parent naming it is not a typo.
+fn unknown_tier_tool(tool_name: &str, allowed: &BTreeSet<String>) -> bool {
+    !tool_name.starts_with("mcp__") && !allowed.contains(tool_name) && tool_name != MSG_SEND_TOOL
 }
 
 /// #122 R2 (B14): the parent's startup warning when it offers `agent` and the shared config
@@ -5761,7 +5767,7 @@ fn build_runtime_with_emitter(
     allowed.retain(|name| !hermetic || name == "bash"); // chela#625: --self-test offers the probe tool only
 
     for tool_name in config.tool_tiers().keys() {
-        if !tool_name.starts_with("mcp__") && !allowed.contains(tool_name) {
+        if unknown_tier_tool(tool_name, &allowed) {
             eprintln!(
                 "[policy] WARNING: tool_tiers lists `{tool_name}` but no built-in tool \
                  with that name exists — the tier will never match. Check for typos."
@@ -22814,6 +22820,19 @@ mod p3b1b_ceiling_tests {
         assert!(msg_send_tier_warning(false, Some(RequireApproval), AutoAllow).is_none());
     }
 
+    /// chela#129 (B14): a `tool_tiers` key naming `msg_send` is not a typo — the tool is
+    /// built-in (registered for a child), so a parent naming it must not print the warning.
+    #[test]
+    fn msg_send_tier_is_not_a_typo() {
+        let allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        assert!(!unknown_tier_tool("msg_send", &allowed));
+        assert!(!unknown_tier_tool("mcp__x__y", &allowed));
+        assert!(unknown_tier_tool("msg_sned", &allowed));
+    }
+
     /// I5-child-mail (B10): `msg_send` is registered only with the subagent marker, a
     /// non-empty parent session id, `msg_send` in `--tools` and the parent's call id; the route
     /// is the launch's, never the model's. Mutation f5 (no marker check) reds this.
@@ -22824,13 +22843,9 @@ mod p3b1b_ceiling_tests {
         let sid = || Some("S1".to_owned());
         let call = || Some("toolu_7".to_owned());
         let m = child_mailbox(true, Some(&tools), sid(), call(), at).expect("registered");
-        let got = (
-            m.parent_session_id.as_str(),
-            m.parent_call_id.as_str(),
-            m.sender.as_str(),
-        );
+        let got = (m.parent_session_id(), m.parent_call_id(), m.sender());
         assert_eq!(got, ("S1", "toolu_7", "parent-rev"));
-        assert_eq!((m.cwd.as_str(), m.db_path.as_path()), ("/w", at.0));
+        assert_eq!((m.cwd(), m.db_path()), ("/w", at.0));
         let refused = [
             child_mailbox(false, Some(&tools), sid(), call(), at),
             child_mailbox(true, Some(&tools[..1]), sid(), call(), at),

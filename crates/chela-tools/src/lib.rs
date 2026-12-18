@@ -13010,3 +13010,70 @@ mod w2a_replay_tests {
         assert_eq!(replay.cut, 0, "the cut message was retried");
     }
 }
+
+/// chela#129: the `send_mail` executor gate — `msg_send` needs the enabled set and a mailbox.
+#[cfg(test)]
+mod msg_send_gate_tests {
+    use super::*;
+    use chela_context::SessionStore;
+
+    fn executor(tool: &str, with_mailbox: bool) -> (ChelaToolExecutor, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "chela-mail-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("s.db");
+        let parent = SessionStore::open_or_create(&db, "m", "/w").unwrap();
+        let sender = msg_send::MailboxSender::new(
+            parent.session_id().to_string(),
+            "kid".into(),
+            "/w".into(),
+            "toolu_p".into(),
+            db,
+        );
+        let mut ex =
+            ChelaToolExecutor::new().with_allowed_tools(BTreeSet::from([tool.to_string()]));
+        if with_mailbox {
+            ex = ex.with_mailbox(Some(sender));
+        }
+        (ex, dir)
+    }
+
+    #[test]
+    fn send_mail_is_gated_by_the_enabled_tools() {
+        let (mut ex, dir) = executor("read_file", true);
+        let err = ex
+            .execute("msg_send", r#"{"body":"hi"}"#)
+            .expect_err("gated");
+        assert!(
+            err.to_string().contains("tool `msg_send` is not enabled"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut ex, dir) = executor("msg_send", true);
+        let out = ex
+            .execute("msg_send", r#"{"body":"hi"}"#)
+            .expect("allowed + mailbox");
+        assert!(out.contains("sent as mail"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_mail_without_a_mailbox_is_not_available() {
+        let (mut ex, dir) = executor("msg_send", false);
+        let err = ex
+            .execute("msg_send", r#"{"body":"hi"}"#)
+            .expect_err("no mailbox");
+        assert!(
+            err.to_string()
+                .contains("tool `msg_send` is not available in this session"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
