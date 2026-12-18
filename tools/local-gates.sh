@@ -42,8 +42,12 @@
 #
 # The runner's service environment is systemd's: identity, locale, PATH — no credentials.
 # Steps get the same: the PASSTHROUGH names below (identity, shell, terminal, temp and
-# runtime dirs, PATH, toolchain homes) and LC_*, plus `CI=true` as the runner sets it, plus
-# the workflow's `env:` layers (workflow, then job, then step). The first full run on goko
+# runtime dirs, PATH, toolchain homes, RUSTUP_TOOLCHAIN) and LC_*, plus `CI=true` as the
+# runner sets it, plus the workflow's `env:` layers (workflow, then job, then step).
+# When the caller has not set RUSTUP_TOOLCHAIN, this script exports it from
+# ci/rust-toolchain.version (same semver check as ci/provision-toolchain.sh) so local steps
+# use the pinned toolchain: the workflow's provision step is a no-op outside Actions
+# (chela#146 R1). A caller-set RUSTUP_TOOLCHAIN is kept. The first full run on goko
 # inherited an interactive shell's OPENAI_API_KEY, and ci/test-policy-headless-enforcement.sh
 # — which assumes no usable credential — failed locally while CI passes. A local red that CI
 # never shows misleads as much as a local green it never shows.
@@ -123,6 +127,19 @@ case "${BASH_SOURCE[0]}" in */*) here="${BASH_SOURCE[0]%/*}" ;; *) here=. ;; esa
 cd "$here/.." || { echo "LOCAL-GATES FAILED: cannot cd to the repo root"; exit 2; }
 REPO_ROOT=$(pwd -P)
 
+# chela#146 R1: pin the steps' toolchain locally. ci/provision-toolchain.sh is a no-op
+# outside Actions, so without this a local run uses the host's default toolchain. Builtins
+# only (I3): read the pin with $(<...), no command lookup.
+if [ -z "${RUSTUP_TOOLCHAIN:-}" ] && [ -f "$REPO_ROOT/ci/rust-toolchain.version" ]; then
+  pin=$(<"$REPO_ROOT/ci/rust-toolchain.version")
+  pin=${pin%$'\r'}
+  if ! [[ "$pin" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "LOCAL-GATES FAILED: ci/rust-toolchain.version does not pin an exact version (got '$pin')"
+    exit 2
+  fi
+  export RUSTUP_TOOLCHAIN="$pin"
+fi
+
 # I3: the interpreter is found, and starts, outside the repository. `python3 -` puts the
 # current directory first on the import path, and a branch that adds a yaml.py or tempfile.py
 # at the repo root would otherwise run at import — before any refusal, with the caller's whole
@@ -198,7 +215,7 @@ JOB_KEYS = {"name", "runs-on", "timeout-minutes", "steps", "env", "permissions"}
 RUN_STEP_KEYS = {"name", "id", "run", "env", "shell", "working-directory"}
 CHECKOUT = re.compile(r"^actions/checkout@")
 PASSTHROUGH = {"HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR", "PATH",
-               "XDG_RUNTIME_DIR", "CARGO_HOME", "RUSTUP_HOME"}
+               "XDG_RUNTIME_DIR", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"}
 
 # A workflow command the runner turns into an annotation on the run (`::notice::text`,
 # `::warning file=x::text`). A step that exits 0 but annotates is ADVISORY in the summary, with

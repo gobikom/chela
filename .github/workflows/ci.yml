@@ -126,13 +126,27 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # CI-HOSTED: on a GitHub-hosted VM, install what goko has by hand: the toolchain pinned by
-      # rust-toolchain.toml, tmux/bubblewrap/util-linux/lsof and the userns sysctls. On goko it
-      # only installs the pinned toolchain (idempotent; rustup's default unchanged); a no-op
-      # in local runs. The script
-      # decides from RUNNER_ENVIRONMENT, so this run: reads no runner variable.
+      # ci/rust-toolchain.version (provisioned by ci/provision-toolchain.sh, which exports
+      # RUSTUP_TOOLCHAIN for later steps), tmux/bubblewrap/util-linux/lsof and the userns
+      # sysctls. On goko it only installs the pinned toolchain and exports RUSTUP_TOOLCHAIN
+      # (idempotent; rustup's default unchanged); a no-op in local runs. The pin is a plain
+      # data file, not rust-toolchain.toml: chela-deploy rule I9 refuses that file (chela#146).
+      # The script decides from RUNNER_ENVIRONMENT, so this run: reads no runner variable.
       # Self-test: ci/test-ci-provision.sh.
       - name: provision runner
         run: bash scripts/ci-provision.sh
+      # chela#146 R1: assert the pin reached this later step (a lost GITHUB_ENV write would
+      # otherwise let the job build on the runner's default toolchain and still go green).
+      - name: toolchain
+        run: |
+          pin=$(tr -d '\r' < ci/rust-toolchain.version)
+          want="rustc $pin "
+          got=$(rustc --version)
+          case "$got" in
+            "$want"*) echo "toolchain: $got" ;;
+            *) echo "::error::rustc reports '$got', expected $pin"; exit 1 ;;
+          esac
+          cargo --version
       # chela#708: one target dir per gate run's owner — per runner here, the checkout's own
       # target/ under tools/local-gates.sh. A dir shared by goko-runner-chela,
       # goko-runner-chela-2 and local runs let one execute binaries another compiled, with

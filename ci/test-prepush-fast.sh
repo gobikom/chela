@@ -37,7 +37,14 @@ branch() {  # $1 = branch name, then "path" args to touch
   local b=$1 p
   shift
   g checkout -q main && g checkout -q -b "$b"
-  for p in "$@"; do mkdir -p "$WORK/r/$(dirname "$p")"; echo "$b" >> "$WORK/r/$p"; done
+  for p in "$@"; do
+    mkdir -p "$WORK/r/$(dirname "$p")"
+    # The toolchain pin must stay a valid semver: prepush-fast exports it when unset.
+    case "$p" in
+      ci/rust-toolchain.version) echo "1.98.1" >> "$WORK/r/$p" ;;
+      *) echo "$b" >> "$WORK/r/$p" ;;
+    esac
+  done
   g add -A && g commit -q -m "$b"
 }
 
@@ -66,6 +73,11 @@ for f in Cargo.toml rust-toolchain.toml clippy.toml rustfmt.toml; do
   branch "root-$f" "$f"
   run_case "(ii-d) $f" main 'cargo test --locked --workspace$' ' -p '
 done
+# (ii-g) the toolchain pin and its provisioner are build inputs outside crates/.
+branch pin ci/rust-toolchain.version
+run_case "(ii-g) ci/rust-toolchain.version" main 'cargo test --locked --workspace$' ' -p '
+branch prov ci/provision-toolchain.sh
+run_case "(ii-g) ci/provision-toolchain.sh" main 'cargo test --locked --workspace$' ' -p '
 # (ii-e) a deleted crate (no manifest left to name its package) -> the whole workspace.
 g checkout -q main && g checkout -q -b gone && g rm -r -q crates/b && g commit -q -m gone
 run_case "(ii-e) deleted crate" main 'cargo test --locked --workspace$' ' -p '

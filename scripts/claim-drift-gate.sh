@@ -78,8 +78,6 @@ SEARCH_PATHS=(
 #   target Cargo.lock
 #                 generated.
 #   LICENSE-*     upstream licence text.
-#   rust-toolchain.toml
-#                 the toolchain pin: a version and component names, no prose (CI-HOSTED).
 NOT_SCANNED=(
   .agents
   .claude
@@ -104,7 +102,6 @@ NOT_SCANNED=(
   LICENSE-APACHE
   LICENSE-MIT
   PATCHES.md
-  rust-toolchain.toml
 )
 
 # Files inside the scanned set that HOLD the phrases rather than ASSERT them:
