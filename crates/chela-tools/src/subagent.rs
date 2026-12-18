@@ -12,7 +12,7 @@
 //! an error. No default wall-clock cap: a child is killed only when its events log shows no
 //! progress for [`STALL`] (heartbeats do not count), or when the caller set `timeout_secs`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -35,7 +35,8 @@ use crate::agent_defs::{allowed_for, resolve_model, AgentDef, AgentRegistry};
 use crate::budget::{Kind, ProactiveBudget};
 use crate::spawn_gate::{decide, Chosen, Decision, Down, GateInput};
 use chela_context::worker_result::{
-    task_id_for, CostSummary, WorkerResult, WorkerStatus, WORKER_RESULT_SCHEMA,
+    task_id_for, truncate_at_char_boundary, CostSummary, WorkerResult, WorkerStatus, SUMMARY_MAX,
+    WORKER_RESULT_SCHEMA,
 };
 
 /// A child with no tool_call / tool_result / turn_end / message event for this long is killed.
@@ -875,12 +876,14 @@ fn ran_result(
     duration_secs: f64,
     truncated: bool,
 ) -> WorkerResult {
+    let (exit_reason, reason_cut) = truncate_at_char_boundary(&exit_reason, SUMMARY_MAX);
+    let truncated = truncated || reason_cut;
     let result = WorkerResult {
         schema: WORKER_RESULT_SCHEMA,
         task_id,
         session_id: None,
         status,
-        exit_reason,
+        exit_reason: exit_reason.to_owned(),
         exit_code,
         summary,
         artifacts: full.into_iter().collect(),
@@ -935,9 +938,14 @@ impl ChildCost {
     }
 }
 
-fn parse_input(input: &str) -> Result<AgentInput, ToolError> {
-    let parsed: AgentInput = serde_json::from_str(input)
-        .map_err(|e| ToolError::new(format!("invalid agent input: {e}")))?;
+/// The input checks shared by the agent-tool path ([`parse_input`]) and the ledger path
+/// ([`SubagentContext::run_granted`]): one validating rule set for untrusted `AgentInput`
+/// (chela#43 P3-d1 review M1).
+///
+/// # Errors
+/// `timeout_secs == Some(0)`, or `items` that is empty, over [`MAX_FANOUT`], or paired with
+/// `run_in_background: false`.
+pub(crate) fn validate_input(parsed: &AgentInput) -> Result<(), ToolError> {
     if parsed.timeout_secs == Some(0) {
         return Err(ToolError::new(
             "invalid agent input: timeout_secs must be at least 1",
@@ -955,6 +963,13 @@ fn parse_input(input: &str) -> Result<AgentInput, ToolError> {
             ));
         }
     }
+    Ok(())
+}
+
+fn parse_input(input: &str) -> Result<AgentInput, ToolError> {
+    let parsed: AgentInput = serde_json::from_str(input)
+        .map_err(|e| ToolError::new(format!("invalid agent input: {e}")))?;
+    validate_input(&parsed)?;
     Ok(parsed)
 }
 
@@ -1256,17 +1271,20 @@ impl SubagentContext {
     }
 
     fn gate(&self, id: &str, input: &AgentInput, approved: bool) -> Result<Option<i64>, ToolError> {
-        self.gate_with(id, input, approved, None)
+        self.gate_with(id, input, approved, None, None)
     }
 
     /// [`Self::gate`] with the per-call cancel token a ledger dispatch carries
-    /// (`run_granted`); the other paths pass `None`.
+    /// (`run_granted`), and the grant's tools for the `write_capable` test (`grant_tools`:
+    /// `None` uses the context ceiling's tools, `Some` the grant's — the tools the child
+    /// will actually get). The other paths pass `None` for both.
     fn gate_with(
         &self,
         id: &str,
         input: &AgentInput,
         approved: bool,
         per_call: Option<&CancellationToken>,
+        grant_tools: Option<&BTreeSet<String>>,
     ) -> Result<Option<i64>, ToolError> {
         let chosen = input.chosen();
         if let Some((reason, error)) = self.start_refusal(per_call) {
@@ -1274,6 +1292,7 @@ impl SubagentContext {
         }
         let def = self.definition(&input.subagent_type);
         let attendance = self.attendance.as_ref();
+        let parent_tools = grant_tools.unwrap_or_else(|| self.ceiling.tools());
         let mut decision = decide(&GateInput {
             halted: self.background.halted(),
             budget_refusal: self
@@ -1283,7 +1302,7 @@ impl SubagentContext {
             cap_room: true,
             unattended: !approved && attendance.is_some_and(|a| a.attendance.unattended()),
             write_capable: def.as_ref().is_ok_and(|d| {
-                !allowed_for(d, self.ceiling.tools())
+                !allowed_for(d, parent_tools)
                     .0
                     .is_disjoint(self.ceiling.approval_tools())
             }),
@@ -1903,13 +1922,29 @@ impl SubagentContext {
                 let note = kill_and_reap(&mut child);
                 panic_guard.mark_reaped();
                 end("error", None, None);
-                return RunOut::refused(with_note(
+                let message = with_note(
                     format!(
                         "cannot start {}: {refused}{charged}",
                         self.chela_bin.display()
                     ),
                     note,
-                ));
+                );
+                // The child was spawned before this refusal and then killed/reaped: it ran,
+                // so the typed outcome is `Ran(Stopped, "shutdown")`, not `Refused` (review L4).
+                return RunOut::ran(
+                    Err(ToolError::new(message)),
+                    ran_result(
+                        worker_task_id(&input.prompt),
+                        WorkerStatus::Stopped,
+                        "shutdown".to_owned(),
+                        -1,
+                        String::new(),
+                        None,
+                        child_cost_summary(None),
+                        started.elapsed().as_secs_f64(),
+                        false,
+                    ),
+                );
             }
         };
         // Where main has it (after the spawn, so a refused or failed spawn prints no floor
@@ -2308,12 +2343,21 @@ impl SubagentContext {
         let began = Instant::now();
         let task_id = worker_task_id(&input.prompt);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if input.run_in_background {
-                return InprocOutcome::Refused(
-                    "run_granted does not take run_in_background; use dispatch".to_string(),
-                );
+            let invalid = |error: ToolError| {
+                InprocOutcome::Refused(
+                    self.refuse(call_id, input.chosen(), "invalid_input", error)
+                        .to_string(),
+                )
+            };
+            if let Err(error) = validate_input(&input) {
+                return invalid(error);
             }
-            match self.gate_with(call_id, &input, false, Some(&cancel)) {
+            if input.run_in_background {
+                return invalid(ToolError::new(
+                    "run_granted does not take run_in_background; use dispatch",
+                ));
+            }
+            match self.gate_with(call_id, &input, false, Some(&cancel), Some(grant.tools())) {
                 Ok(Some(id)) => InprocOutcome::Proposed(id),
                 Ok(None) => {
                     let mut spent = None;
@@ -8179,8 +8223,8 @@ mod tests {
     #[test]
     fn run_granted_uses_the_grant_and_never_admits() {
         use chela_context::paid_budget::{BudgetLedger, TaskGuard};
-        let path = std::env::temp_dir().join(format!("chela-p3d1-i2-{}.db", std::process::id()));
-        let ledger = BudgetLedger::new(path, 1_000_000);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger = BudgetLedger::new(tmp.path().join("chela-p3d1-i2.db"), 1_000_000);
         let guard = Arc::new(TaskGuard::new(ledger, None, Some(100)));
         let f = Fixture::new("grant-i2", &writes("done"));
         let mut ctx = f.ctx();
@@ -8338,5 +8382,223 @@ mod tests {
             other => panic!("expected Ran(Stopped), got {other:?}"),
         }
         assert_reaped(&f);
+    }
+
+    fn capture_notes(ctx: &mut SubagentContext) -> Arc<Mutex<Vec<SubagentNote>>> {
+        let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        ctx.on_note = Some(Arc::new(move |note| {
+            sink.lock().expect("lock").push(note);
+            Ok(())
+        }));
+        seen
+    }
+
+    /// chela#43 P3-d1 review M1: `run_granted` applies the same input validation as
+    /// `parse_input` (`timeout_secs: 0`, `items` without background) and refuses through
+    /// the decision note, never spawning.
+    #[test]
+    fn run_granted_refuses_invalid_input_with_a_decision_note() {
+        for (tag, call, expect) in [
+            (
+                "timeout",
+                r#"{"subagent_type":"rev","description":"d","prompt":"look","timeout_secs":0}"#,
+                "invalid agent input: timeout_secs must be at least 1",
+            ),
+            (
+                "items",
+                r#"{"subagent_type":"rev","description":"d","prompt":"look","items":["x"]}"#,
+                "invalid agent input: items requires run_in_background: true",
+            ),
+        ] {
+            let f = Fixture::new(&format!("grant-invalid-{tag}"), &writes("done"));
+            let mut ctx = f.ctx();
+            let seen = capture_notes(&mut ctx);
+            let input: AgentInput = serde_json::from_str(call).expect("input");
+            let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+            let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
+            let out = ctx.run_granted("ledger-invalid", input, grant, CancellationToken::new());
+            assert_eq!(out, InprocOutcome::Refused(expect.to_string()));
+            assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
+            assert!(!f.dir.join("argv").exists(), "{tag}: no child spawned");
+            let seen = seen.lock().unwrap();
+            assert!(
+                matches!(
+                    seen.as_slice(),
+                    [SubagentNote::Decision {
+                        decision: Decision {
+                            downgraded_to: Down::Refused,
+                            reason: "invalid_input",
+                            ..
+                        },
+                        ..
+                    }]
+                ),
+                "{tag}: {seen:?}"
+            );
+        }
+    }
+
+    /// chela#43 P3-d1 review M2: the `run_in_background` refusal in `run_granted` goes
+    /// through `self.refuse` (a Decision note), not a bare `Refused`.
+    #[test]
+    fn run_granted_background_refusal_emits_a_decision_note() {
+        let f = Fixture::new("grant-bg-refusal", &writes("done"));
+        let mut ctx = f.ctx();
+        let seen = capture_notes(&mut ctx);
+        let input: AgentInput = serde_json::from_str(&call_for("bg", BG).2).expect("input");
+        let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+        let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
+        let out = ctx.run_granted("ledger-bg", input, grant, CancellationToken::new());
+        assert_eq!(
+            out,
+            InprocOutcome::Refused(
+                "run_granted does not take run_in_background; use dispatch".to_string()
+            )
+        );
+        assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
+        assert!(!f.dir.join("argv").exists(), "no child spawned");
+        let seen = seen.lock().unwrap();
+        assert!(
+            matches!(
+                seen.as_slice(),
+                [SubagentNote::Decision {
+                    decision: Decision {
+                        downgraded_to: Down::Refused,
+                        reason: "invalid_input",
+                        ..
+                    },
+                    ..
+                }]
+            ),
+            "{seen:?}"
+        );
+    }
+
+    /// chela#43 P3-d1 review M3: the gate's `write_capable` comes from the tools the child
+    /// will actually get (`allowed_for(def, grant.tools())`), not from the context ceiling:
+    /// a write-capable grant under a read-only context ceiling is still Proposed, and a
+    /// read-only grant under a write-capable ceiling runs.
+    #[test]
+    fn run_granted_gate_write_capable_uses_the_grant_not_the_ceiling() {
+        let f = Fixture::new("grant-m3", &writes("ran"));
+        let mut ctx = Arc::new(f.ctx());
+        let probe = proposal_probe(&mut ctx, true);
+        let input: AgentInput = serde_json::from_str(&write_call(false)).expect("input");
+        let grant = ctx
+            .ceiling
+            .admit(&Request::default())
+            .expect("write-capable grant");
+        let ctx_mut = Arc::get_mut(&mut ctx).unwrap();
+        // The context ceiling now exposes only a read tool, while the grant stays write-capable.
+        ctx_mut.ceiling = fixture_ceiling(&f.dir, |c| {
+            c.tools = ["read_file".to_string()].into();
+            c.approval_tools = ["bash".to_string()].into();
+        });
+        let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
+        let out = ctx.run_granted("ledger-m3", input, grant, CancellationToken::new());
+        assert_eq!(out, InprocOutcome::Proposed(7));
+        assert_eq!(probe.rows.lock().unwrap().len(), 1, "one proposal recorded");
+        assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
+        assert!(
+            !f.dir.join("argv").exists(),
+            "no child ran for a write-capable grant"
+        );
+
+        // Reverse: a read-only grant under a write-capable ceiling runs (not Proposed).
+        let f2 = Fixture::new("grant-m3-read", &writes("ran"));
+        let mut ctx2 = Arc::new(f2.ctx());
+        let probe2 = proposal_probe(&mut ctx2, true);
+        let input2: AgentInput = serde_json::from_str(&write_call(false)).expect("input");
+        let grant2 = ctx2
+            .ceiling
+            .admit(&Request {
+                tools: Some(vec!["read_file".to_string()]),
+                ..Request::default()
+            })
+            .expect("read-only grant");
+        let out2 = ctx2.run_granted("ledger-m3-read", input2, grant2, CancellationToken::new());
+        assert!(
+            matches!(out2, InprocOutcome::Ran(_)),
+            "a read-only grant is not write-capable: {out2:?}"
+        );
+        assert!(
+            probe2.rows.lock().unwrap().is_empty(),
+            "no proposal for a read-only grant"
+        );
+    }
+
+    /// chela#43 P3-d1 review L5: a child's `exit_reason` is capped (500 chars) and flagged
+    /// `truncated`, like the summary, so an oversized reason never bloats the WorkerResult.
+    #[test]
+    fn run_granted_caps_a_long_exit_reason() {
+        let f = Fixture::new(
+            "grant-exit-reason",
+            "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
+             LONG=$(printf '%0600d' 0 | tr '0' 'x')\n\
+             printf '{\"summary\":\"ok\",\"exit_reason\":\"%s\"}' \"$LONG\" > \"$R\"",
+        );
+        let ctx = f.ctx();
+        let input: AgentInput = serde_json::from_str(CALL).expect("input");
+        let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+        let out = ctx.run_granted("ledger-long-reason", input, grant, CancellationToken::new());
+        let result = match out {
+            InprocOutcome::Ran(result) => result,
+            other => panic!("expected Ran(Completed), got {other:?}"),
+        };
+        assert_eq!(result.status, WorkerStatus::Completed, "{result:?}");
+        assert_eq!(result.exit_reason.chars().count(), 500, "{result:?}");
+        assert!(result.truncated, "{result:?}");
+    }
+
+    /// chela#43 P3-d1 per-call cancel: only that child is stopped; a sibling child keeps
+    /// running and completes, and the process-wide session token is not cancelled.
+    #[test]
+    fn run_granted_per_call_cancel_leaves_a_sibling_and_the_session_token_alone() {
+        let cancelled_f = Fixture::new(
+            "grant-cancel-sibling",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30",
+        );
+        let sibling_f = Fixture::new(
+            "grant-cancel-other",
+            &format!("sleep 1\n{}", writes("sibling")),
+        );
+        let ctx_c = Arc::new(cancelled_f.ctx());
+        let ctx_s = Arc::new(sibling_f.ctx());
+        let input_c: AgentInput = serde_json::from_str(CALL).expect("input");
+        let input_s: AgentInput = serde_json::from_str(CALL).expect("input");
+        let grant_c = ctx_c.ceiling.admit(&Request::default()).expect("grant");
+        let grant_s = ctx_s.ceiling.admit(&Request::default()).expect("grant");
+        let cancel_c = CancellationToken::new();
+        let trigger = cancel_c.clone();
+        let pid_path = cancelled_f.dir.join("pid");
+        let sibling = std::thread::spawn(move || {
+            ctx_s.run_granted("ledger-sibling", input_s, grant_s, CancellationToken::new())
+        });
+        let waiter = std::thread::spawn(move || {
+            wait_for_file(&pid_path);
+            trigger.cancel();
+        });
+        let out_c = ctx_c.run_granted("ledger-cancelled", input_c, grant_c, cancel_c);
+        waiter.join().expect("cancel trigger thread");
+        let out_s = sibling.join().expect("sibling thread");
+        match out_c {
+            InprocOutcome::Ran(result) => {
+                assert_eq!(result.status, WorkerStatus::Stopped, "{result:?}");
+            }
+            other => panic!("expected Ran(Stopped), got {other:?}"),
+        }
+        match out_s {
+            InprocOutcome::Ran(result) => {
+                assert_eq!(result.status, WorkerStatus::Completed, "{result:?}");
+                assert_eq!(result.summary, "sibling", "{result:?}");
+            }
+            other => panic!("expected sibling Ran(Completed), got {other:?}"),
+        }
+        assert!(
+            chela_kernel::interrupt::session_token().is_none_or(|t| !t.is_cancelled()),
+            "the session token stays uncancelled"
+        );
+        assert_reaped(&cancelled_f);
     }
 }
