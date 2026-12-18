@@ -2397,7 +2397,6 @@ chela = 20831
 # chela#43 P6-d2 #177 resynced onto main 5be45ae5 after #175 merged with origin/main 5be45ae5: total 105952 to 106480, this PR adds 528 over its base 105689. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 max = 106480
 # 106012 -> 106217 (#177 fix round 1, loc_bump): exact +205, the chela-context (+56), chela-kernel (+37) and chela (+112) rows; prior d2 total 105689 -> 106012 (+323). Measured via scripts/loc-gate.sh. No cap lowered.
-[total]
 # chela#43 P3-d2 #175 resynced onto main 31843681 after #173 and #176 merged with origin/main 31843681: total 105689 to 105952, this PR adds 263 over its base 105360. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/p3d2-inproc-worker (#175, #43 P3-d2): total 105360 -> 105623, this PR adds the chela-tools row (+263). Measured 105360 at origin/main 049049e5 and 105623 at this head via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P6-d1 #176 resynced onto main d6fd50e6 after #173 merged with origin/main d6fd50e6: total 105464 to 105689, this PR adds 225 over its base 105360. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
