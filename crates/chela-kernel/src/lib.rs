@@ -30,6 +30,7 @@ pub mod skill_engine;
 pub mod skills;
 pub mod steering;
 pub mod wake;
+pub mod worker;
 
 pub use builtin_skills::{has_builtins, resolve_builtin, BUILTIN_NAMES};
 pub use callback::{send_delegation_callback, validate_reply_path, CallbackWriteOutcome};
@@ -61,6 +62,7 @@ pub use prompt::{
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
 pub use skills::{SkillDef, SkillRegistry};
+pub use worker::{CadenceClock, DispatchId, InstantClock, Job, Liveness, Worker, WorkerError};
 
 // Re-exported so `chela-tools` / `chela-providers` can depend on the kernel
 // alone for the shared context types.
