@@ -425,7 +425,8 @@
 # 15682 -> 15685 (chela#132, loc_bump): +3, capability.rs module doc takes glob_search off the swap-safe list. Measured on the merged tree via scripts/loc-gate.sh.
 # 15685 -> 15832 (chela#43 P3-a2b-1 incl. fix round 1, Refs #47, loc_bump): +147, capability.rs Ceiling::with_budget, the default-share carve at admit, carve charged on the final Ok of spawn_with and refunded on every early return or panic, pinned-unless-rendered task budget key. Measured on main dd7288c9 plus this change via scripts/loc-gate.sh. No cap lowered.
 # 15832 -> 15927 (chela#43 P3-a2b-2 rebuilt on main d28f0f21 after #143, Refs #47, loc_bump): +95, capability.rs budget_guard accessor, PreparedSpawn::carve_micros, SpawnedChild holding the charged carve while the child runs (#149 R1 fix, Amendment A2 D1), subagent budget share config, TaskBudgetReset. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 15927
+# 15927 -> 15948 (chela#43 chela#134 P6-c blockers incl. R1 fix, on main 4200790c, loc_bump): +21, conversation.rs routes digest text through the renderer. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 15948
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1164,7 +1165,8 @@ chela-providers = 12616
 # 10978 -> 11103 (chela#43 P3-a2b-1 incl. fix round 1, Refs #47, loc_bump): +125, paid_budget.rs carve admission with checked_add on reserve and carve, the live-carve count, the stale-settle warning detail, the exact USD round-trip and the poison-tolerant Carve drop. Measured via scripts/loc-gate.sh. No cap lowered.
 # 11103 -> 11162 (chela#43 P3-a2b-2 rebuilt on main d28f0f21 after #143, Refs #47, loc_bump): +59, paid_budget.rs immediate reset with live child reserves: ChildReserve, running and live_reserved, poison-tolerant balance lock (#149 R1 fix, Amendment A2 D1). Measured via scripts/loc-gate.sh. No cap lowered.
 # 11162 -> 11303 (chela#43 chela#129, resynced onto main e6fdcdc6 after #152, loc_bump): +141, the #129 rows (sessions search own cwd, SkippedHits, fence prefix counts, msg_send faults). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
-chela-context = 11303
+# 11303 -> 11648 (chela#43 chela#134 P6-c blockers incl. R1 fix, on main 4200790c, loc_bump): +345, ledger.rs fingerprinted allowlist render for every digest string, scoped unknown, legacy scan outside the statement with a single-flight memo, typed resolve errors, payload fields. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-context = 11648
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1204,7 +1206,8 @@ chela-context = 11303
 # 704 -> 706 (B49 chela#1288, loc_bump): exact +2, run_hook_command scrubs CREDENTIAL_ENV_KEYS and the ANTHROPIC_ family from every hook child through chela_policy child_env scrub_credentials_std, with its comment. Measured 704 at origin/main ead12880, 706 at this head via scripts/loc-gate.sh. No cap lowered.
 # 706 -> 727 (chela#43 P6-b, loc_bump): exact +21, the optional ledger_digest field of the compact hook payload (LedgerDigestPayload, compact_input). Measured 706 at origin/main e64d496b, 727 at this head via scripts/loc-gate.sh.
 # 727 -> 736 (chela#43 P6-b fix round 1 for #119, loc_bump): exact +9, LedgerDigestField, the digest or an error kind in the hook payload. Measured 727 at 53b8c2eb, 736 at this head via scripts/loc-gate.sh.
-chela-hooks = 736
+# 736 -> 768 (chela#43 chela#134 P6-c blockers incl. R1 fix, on main 4200790c, loc_bump): +32, lib.rs digest payload carries hidden_legacy, clamped and the cross-project facts. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-hooks = 768
 # chela#412 Phase 2: new crate for --continue + --supervise + compact-then-migrate.
 # 250 -> 380: actual 367 after implementation — migrate.rs (~120), continue_session.rs (~80),
 # supervise.rs (~50), lib.rs module defs. Larger than estimated 180 due to error types,
@@ -2371,7 +2374,8 @@ chela = 20456
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 101705
+max = 102103
+# fix/134-digest-render-allowlist-v2 on main 4200790c: total 101705 -> 102103, the chela-context (+345), chela-hooks (+32) and chela-kernel (+21) raises above. Measured via scripts/loc-gate.sh. No cap lowered.
 # fix/129-c2b-followups-v3 merged with origin/main e6fdcdc6 (after #152): total 101451 -> 101705, the #129 rows (context +141, tools +60, chela +53). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3a2b2-budget-wiring-v2 on main d28f0f21: total 101212 -> 101451, the kernel (+95), tools (+20), providers (+17), context (+59) and chela (+48) raises above. Measured via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3a2b1-budget-carve-v3 on main dd7288c9 (after #140): total 100940 -> 101212, the chela-context (+125) and chela-kernel (+147) raises above. Measured via scripts/loc-gate.sh. No cap lowered.

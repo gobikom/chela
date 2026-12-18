@@ -807,13 +807,25 @@ reported as a `ledger_digest_shadow_failed` notice and once per session on stder
 digest is reported as `ledger_digest_shadow` with its counts.
 
 The digest reads only the session's own canonical directory: a relative cwd or one that is not a
-directory is refused (`invalid_cwd`), and a non-UTF-8 directory is `cwd_unresolved`. Rows an earlier
-chela stored under another spelling of that directory are invisible to scoped reads; the digest then
-carries a line `hidden_legacy_rows: N [unknown=M] (see chela tasks list --all-cwd)` (`≥N` and
-`scan capped` when the ledger holds more than 256 other cwds, `scan_failed=<kind>` when the check
-failed), and each process prints one stderr notice. Queue names have `:`, `=` and their look-alikes
-replaced by `_` and end in `~`; a leased or running row with no expiry shows `leased_no_expiry=N`;
-`(caps clamped)` means a digest cap was above its ceiling.
+directory is refused (`invalid_cwd`), and a non-UTF-8 directory is `cwd_unresolved`. Every
+user-controlled string in the rendered text passes one fingerprinted allowlist renderer: a queue
+name keeps only `[A-Za-z0-9._-]` and a blocked reason only `[A-Za-z0-9 ._,:-]`; every other
+character becomes `~`, and an altered or cut string ends with `~` plus 8 hex characters of
+SHA-256 of the raw bytes (`a~b~3f2a9c1d`), so two different raw strings never render the same (a
+raw `~` counts as altered; a cut string keeps the fingerprint after the cap-sized prefix). A
+leased or running row with no expiry shows `leased_no_expiry=N`; `(caps clamped)` means a digest
+cap was above its ceiling.
+
+Rows an earlier chela stored under another spelling of this directory are invisible to scoped
+reads. The model-bound text then carries only `hidden_legacy_rows: [≥]N [unknown=M]
+[scan_failed=<kind>]` (`≥` only when the scan was capped and N or M is non-zero) — never
+`(scan capped)`, a cross-project count or `--all-cwd`. Those facts (`capped`, `cross_project`,
+`unresolvable_rows`, typed `unknown_causes`, `failed`) live in the structured `hidden_legacy`
+payload field and the stderr notice only; the payload also carries `clamped`. The legacy cwd scan
+reads its rows before touching the filesystem, never fails on a non-text cwd (counted as
+`unresolvable_rows`), and is memoized per process per database path (single-flight, failures
+included); the memo has no invalidation, so a legacy row written by another process after the
+first scan of this process is not seen until restart. Each process prints one stderr notice.
 
 A blocked automatic compaction above 95% occupancy ends the turn rather than
 sending an oversized request. A blocked manual `/compact` prints only the

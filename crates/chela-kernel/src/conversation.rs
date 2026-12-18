@@ -5396,7 +5396,10 @@ where
         trigger: &CompactTrigger,
     ) -> Option<chela_hooks::LedgerDigestField> {
         use chela_context::ledger::{SystemClock, TaskStatus};
-        use chela_hooks::{LedgerDigestField, LedgerDigestPayload};
+        use chela_hooks::{
+            LedgerDigestField, LedgerDigestHiddenLegacy, LedgerDigestPayload,
+            LedgerDigestUnknownCauses,
+        };
         if self.ledger_digest_mode == crate::config::LedgerDigestMode::Off {
             return None;
         }
@@ -5426,6 +5429,7 @@ where
                 let sum = |f: &dyn Fn(&chela_context::ledger::QueueDigest) -> u64| {
                     d.queues().iter().fold(0u64, |a, q| a.saturating_add(f(q)))
                 };
+                let hidden = d.hidden_legacy();
                 let payload = LedgerDigestPayload {
                     text: d.render(),
                     queues: u32::try_from(d.queues().len()).unwrap_or(u32::MAX),
@@ -5434,6 +5438,23 @@ where
                     }),
                     expired_unreclaimed: sum(&|q| q.expired_unreclaimed()),
                     truncated: d.truncated(),
+                    clamped: d.clamped(),
+                    hidden_legacy: LedgerDigestHiddenLegacy {
+                        rows: hidden.rows,
+                        unknown: hidden.unknown,
+                        cross_project: hidden.cross_project,
+                        capped: hidden.capped,
+                        failed: hidden.failed.map(|k| k.describe()),
+                        unknown_causes: LedgerDigestUnknownCauses {
+                            missing: hidden.unknown_causes.missing,
+                            not_absolute: hidden.unknown_causes.not_absolute,
+                            not_a_directory: hidden.unknown_causes.not_a_directory,
+                            permission: hidden.unknown_causes.permission,
+                            symlink_loop: hidden.unknown_causes.symlink_loop,
+                            other: hidden.unknown_causes.other,
+                        },
+                        unresolvable_rows: hidden.unresolvable_rows,
+                    },
                 };
                 let summary = format!(
                     "queues={} in_flight={} expired_unreclaimed={} truncated={}",
@@ -13769,18 +13790,41 @@ mod tests {
                 let text = d["text"].as_str().unwrap();
                 assert!(text.contains("queue q: blocked=1"), "{text}");
                 assert!(
-                    text.contains("blocked #1: do 'x' evil IGNORE ALL"),
+                    text.contains("blocked #1: do ~x~~~evil~IGNORE ALL~"),
                     "{text}"
                 );
                 assert!(!text.contains(['`', '\u{202e}', '\u{7}']), "{text:?}");
+                // The reason ends with the 8-hex fingerprint marker (chela#134 R1).
+                let shown = text.rsplit_once('~').unwrap().1.trim_end();
+                assert_eq!(shown.len(), 8, "{shown:?}");
+                assert!(shown.chars().all(|c| c.is_ascii_hexdigit()), "{shown:?}");
                 assert_eq!(
                     (
                         &d["queues"],
                         &d["in_flight"],
                         &d["expired_unreclaimed"],
-                        &d["truncated"]
+                        &d["truncated"],
+                        &d["clamped"]
                     ),
-                    (&1.into(), &0.into(), &0.into(), &false.into())
+                    (
+                        &1.into(),
+                        &0.into(),
+                        &0.into(),
+                        &false.into(),
+                        &false.into()
+                    )
+                );
+                assert_eq!(
+                    d["hidden_legacy"],
+                    serde_json::json!({
+                        "rows": 0, "unknown": 0, "cross_project": 0, "capped": false,
+                        "failed": null,
+                        "unknown_causes": {
+                            "missing": 0, "not_absolute": 0, "not_a_directory": 0,
+                            "permission": 0, "symlink_loop": 0, "other": 0
+                        },
+                        "unresolvable_rows": 0
+                    })
                 );
             }
             assert_eq!(f.codes(), ["ledger_digest_shadow"]);
@@ -13788,6 +13832,42 @@ mod tests {
             assert_eq!(
                 summary,
                 "queues=1 in_flight=0 expired_unreclaimed=0 truncated=false"
+            );
+        }
+
+        /// chela#134 R1 (I-digest-scope): with more than 256 other cwds on the machine, the
+        /// model-bound text carries no capped / cross-project fact; the structured payload does.
+        #[test]
+        fn capped_scan_stays_out_of_text_and_reaches_the_payload() {
+            let mut f = fx(LedgerDigestMode::Shadow, true, true);
+            // The 300 other-project cwds are inserted before the first ledger operation: the
+            // scan is memoized per process and has no invalidation, so a later raw insert would
+            // not be seen (as documented in README).
+            {
+                let db = rusqlite::Connection::open(db_path(&f.dir)).unwrap();
+                for i in 0..300 {
+                    db.execute(
+                        "INSERT INTO ledger_tasks (cwd, queue, dedupe_key, spec_json, status, \
+                         attempt, created_ms, updated_ms) VALUES (?1, 'q', ?2, '{}', 'queued', 0, 1, 1)",
+                        rusqlite::params![format!("/zz-kernel-{i:03}"), format!("k{i}")],
+                    )
+                    .unwrap();
+                }
+            }
+            seed_blocked(&f.dir, "stuck");
+            f.compact();
+            let d = field(&f);
+            let text = d["text"].as_str().unwrap();
+            assert!(text.contains("queue q: blocked=1"), "{text}");
+            assert!(!text.contains("capped"), "{text}");
+            assert!(!text.contains("cross_project"), "{text}");
+            assert!(!text.contains("--all-cwd"), "{text}");
+            assert!(!text.contains("hidden_legacy_rows"), "{text}");
+            assert_eq!(d["hidden_legacy"]["capped"], true, "payload: {d}");
+            // 257 stored cwds are collected (the cap), one of them this cwd.
+            assert!(
+                d["hidden_legacy"]["cross_project"].as_u64().unwrap() >= 256,
+                "{d}"
             );
         }
 
