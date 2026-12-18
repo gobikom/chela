@@ -39,8 +39,10 @@ architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
 - Toolchain pin: `ci/rust-toolchain.version` (a bare version line, installed and exported as
   `RUSTUP_TOOLCHAIN` by `ci/provision-toolchain.sh`). It is deliberately not
   `rust-toolchain.toml`: chela-deploy (containment rule I9) refuses any tree carrying a
-  `rust-toolchain*` file (chela#146). Locally: `rustup override set $(cat ci/rust-toolchain.version)`
-  or `cargo +1.98.1`.
+  `rust-toolchain*` file (chela#146). `tools/local-gates.sh`, `tools/prepush-fast.sh` and
+  `.githooks/pre-commit` export `RUSTUP_TOOLCHAIN` from the pin when it is unset; a plain
+  shell can run `export RUSTUP_TOOLCHAIN=$(cat ci/rust-toolchain.version)` or
+  `cargo +$(cat ci/rust-toolchain.version)`.
 
 ## Bench quickstart
 

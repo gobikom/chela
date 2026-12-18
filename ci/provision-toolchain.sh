@@ -9,8 +9,11 @@
 # later step of the job uses it without changing rustup's default (goko's default stays stable).
 #
 # Outside GitHub Actions (GITHUB_ACTIONS != true) it is a no-op, so tools/local-gates.sh runs
-# it without touching the developer's rustup. Locally, pin your shell with
-# `rustup override set $(cat ci/rust-toolchain.version)` or run `cargo +<version>`.
+# it without touching the developer's rustup. Local tooling pins the same version itself when
+# RUSTUP_TOOLCHAIN is unset: tools/local-gates.sh, tools/prepush-fast.sh and
+# .githooks/pre-commit all export it from ci/rust-toolchain.version (after the same semver
+# check). A plain shell can do the same with
+# `export RUSTUP_TOOLCHAIN=$(cat ci/rust-toolchain.version)` or `cargo +<version>`.
 #
 # Called by scripts/ci-provision.sh (ci.yml, every runner) and directly by tui-matrix.yml and
 # portability.yml (GitHub-hosted Linux/macOS/Windows). Self-test: ci/test-ci-provision.sh.
@@ -33,6 +36,12 @@ if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 
+# A bad GITHUB_ENV is refused before the install, not after a network round trip (chela#146 R1).
+if [ -z "${GITHUB_ENV:-}" ] || [ "${GITHUB_ENV//[[:cntrl:]]/}" != "$GITHUB_ENV" ]; then
+  printf '%s\n' "::error::GITHUB_ENV is unset or holds a control character; RUSTUP_TOOLCHAIN cannot reach later steps"
+  exit 1
+fi
+
 # `toolchain install` never touches rustup's default; on an installed toolchain it is a no-op.
 rustup toolchain install "$version" --profile minimal -c rustfmt -c clippy
 export RUSTUP_TOOLCHAIN="$version"
@@ -41,9 +50,5 @@ case "$rustc_version" in
   "rustc $version "*) echo "provision-toolchain: $rustc_version" ;;
   *) printf '%s\n' "::error::rustc reports '$rustc_version', expected $version"; exit 1 ;;
 esac
-if [ -z "${GITHUB_ENV:-}" ] || [ "${GITHUB_ENV//[[:cntrl:]]/}" != "$GITHUB_ENV" ]; then
-  printf '%s\n' "::error::GITHUB_ENV is unset or holds a control character; RUSTUP_TOOLCHAIN cannot reach later steps"
-  exit 1
-fi
 # Git Bash on Windows reports GITHUB_ENV as a D:\... path; forward slashes let bash append to it.
 printf 'RUSTUP_TOOLCHAIN=%s\n' "$version" >> "${GITHUB_ENV//\\//}"

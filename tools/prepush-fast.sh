@@ -16,10 +16,24 @@
 # Usage: tools/prepush-fast.sh [--dry-run] [--base <ref>]     (default base: origin/main)
 #   --dry-run  print the commands that would run, run nothing.
 #
+# The toolchain is pinned to ci/rust-toolchain.version: when RUSTUP_TOOLCHAIN is unset this
+# script exports it (same semver check as ci/provision-toolchain.sh), so fmt/clippy/test run
+# on the same compiler as CI instead of the host's default (chela#146 R1).
+#
 # Stops at the first failing step and exits with that step's status.
 # Bash 3.2 compatible (the dev Mac): no mapfile, no ${var,,}.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+if [ -z "${RUSTUP_TOOLCHAIN:-}" ] && [ -f ci/rust-toolchain.version ]; then
+  pin=$(cat ci/rust-toolchain.version)
+  pin=${pin%$'\r'}
+  if ! [[ "$pin" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "PREPUSH-FAST: ci/rust-toolchain.version does not pin an exact version (got '$pin')" >&2
+    exit 2
+  fi
+  export RUSTUP_TOOLCHAIN="$pin"
+fi
 
 DRY=0
 BASE=origin/main

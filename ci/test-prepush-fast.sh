@@ -37,7 +37,14 @@ branch() {  # $1 = branch name, then "path" args to touch
   local b=$1 p
   shift
   g checkout -q main && g checkout -q -b "$b"
-  for p in "$@"; do mkdir -p "$WORK/r/$(dirname "$p")"; echo "$b" >> "$WORK/r/$p"; done
+  for p in "$@"; do
+    mkdir -p "$WORK/r/$(dirname "$p")"
+    # The toolchain pin must stay a valid semver: prepush-fast exports it when unset.
+    case "$p" in
+      ci/rust-toolchain.version) echo "1.98.1" >> "$WORK/r/$p" ;;
+      *) echo "$b" >> "$WORK/r/$p" ;;
+    esac
+  done
   g add -A && g commit -q -m "$b"
 }
 

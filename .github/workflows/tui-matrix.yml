@@ -105,10 +105,19 @@ jobs:
       - name: provision toolchain
         shell: bash
         run: bash ci/provision-toolchain.sh
-      # Print the compiler the build uses so a red run names it.
+      # Assert the pin reached this later step (chela#146 R1) and name the compiler the build
+      # uses: a lost GITHUB_ENV write must fail the job rather than build on the host default.
       - name: toolchain
         shell: bash
-        run: rustc --version && cargo --version
+        run: |
+          pin=$(tr -d '\r' < ci/rust-toolchain.version)
+          want="rustc $pin "
+          got=$(rustc --version)
+          case "$got" in
+            "$want"*) echo "toolchain: $got" ;;
+            *) echo "::error::rustc reports '$got', expected $pin"; exit 1 ;;
+          esac
+          cargo --version
       - name: build chela-tui
         shell: bash
         run: cargo build -p chela-tui --locked
