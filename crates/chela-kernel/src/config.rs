@@ -353,8 +353,10 @@ pub struct ChelaConfig {
     subagent_budget_share: f64,
 }
 
-/// chela#43 P6-b: what compaction does with the task ledger's digest. `On` behaves as `Shadow`
-/// until P6-c adds the prompt block.
+/// chela#43 P6-b/P6-c: what the task ledger's digest does. `Off` reads nothing. `Shadow` adds
+/// the digest to the compaction hook payloads and notices only. `On` does everything `Shadow`
+/// does and also appends the framed, capped digest block to the model request tail (data, not
+/// instructions).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LedgerDigestMode {
     #[default]
