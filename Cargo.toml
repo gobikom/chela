@@ -17,6 +17,10 @@ libc = "0.2"
 # crate to the graph. It buys correct userinfo and IPv6-literal handling for the
 # ANTHROPIC_BASE_URL check (chela#31 item 4) that hand-rolled parsing gets wrong.
 url = "2"
+# chela#43 P3-c1: already in the tree via rand/ahash and the lockfile, so the direct edge adds
+# no crate to the graph. It mints DispatchId from the OS RNG with a fallible path (try_mint
+# fails closed; no hand-rolled randomness in chela-kernel).
+getrandom = "0.4"
 # chela#504: unicode-aware cell width for the markdown table renderer
 # (chela-transport). New zero-dep MIT/Apache-2.0 crate (not previously in tree).
 unicode-width = "0.2"
