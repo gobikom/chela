@@ -1159,8 +1159,8 @@ chela-providers = 12599
 # 10600 -> 10820 (chela#43 P6-c0, loc_bump): exact +220 over 10600, CanonCwd, typed error kinds, digest hardening.
 # 10820 -> 10978 (chela#43 P6-c0 fix round 1, loc_bump): exact +158 over 10820, hidden-legacy scan and digest marker, retry notice, fold guard, kind mappers.
 # 10978 -> 11103 (chela#43 P3-a2b-1 incl. fix round 1, Refs #47, loc_bump): +125, paid_budget.rs carve admission with checked_add on reserve and carve, the live-carve count, the stale-settle warning detail, the exact USD round-trip and the poison-tolerant Carve drop. Measured via scripts/loc-gate.sh. No cap lowered.
-# 11103 -> 11184 (chela#43 chela#129 incl. fix round A1, on main d28f0f21, loc_bump): +81, store.rs sessions search resolves the own cwd once, SkippedHits keeps the error kinds and the at-least count, mailbox fence fold. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-context = 11184
+# 11103 -> 11244 (chela#43 chela#129 incl. fix rounds A1 and A2, on main d28f0f21, loc_bump): +141, store.rs sessions search skips and counts unreadable stored cwds, SkippedHits keeps the error kinds and the at-least count, A2 adds the CanonicalCwd and OwnCwdError types resolved once at the CLI entry, SearchError Store and the one-row limit peek, mailbox fence fold. Measured via scripts/loc-gate.sh, A2 alone +60. No cap lowered.
+chela-context = 11244
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1987,8 +1987,8 @@ chela-tui = 4500
 # 20211 -> 20224 (chela#43 P6-c0, loc_bump): exact +14 over the measured 20210, effective_ledger_digest.
 # 20224 -> 20332 (chela#43 P3-b1c incl. fix round 1, after #133, loc_bump): +108, main.rs startup_confinement and subagent_confinement.
 # 20332 -> 20355 (chela#132, loc_bump): +23, children's root_ids count and non-UTF-8 diagnosis, the default_home fallback warning, the ceiling shape-error probe hint. Measured on the merged tree via scripts/loc-gate.sh.
-# 20355 -> 20399 (chela#43 chela#129 incl. fix round A1, on main d28f0f21, loc_bump): +44, main.rs B14 typo-warning exemption for msg_send and the MailboxSender constructor, sessions.rs search error and skipped-hit reporting. Measured via scripts/loc-gate.sh. No cap lowered.
-chela = 20399
+# 20355 -> 20408 (chela#43 chela#129 incl. fix rounds A1 and A2, on main d28f0f21, loc_bump): +53, main.rs B14 typo-warning exemption for msg_send and the MailboxSender constructor, sessions.rs skipped-hit reporting, A2 own cwd obtained once at the entry with a fatal typed error and the store error message. Measured via scripts/loc-gate.sh, A2 alone +9. No cap lowered.
+chela = 20408
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2366,8 +2366,8 @@ chela = 20399
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 101397
-# fix/129-c2b-followups-v2 on main d28f0f21: total 101212 -> 101397, the chela-context (+81), chela-tools (+60) and chela (+44) raises above. Measured via scripts/loc-gate.sh. No cap lowered.
+max = 101466
+# fix/129-c2b-followups-v2 on main d28f0f21: total 101212 -> 101466, the chela-context (+141), chela-tools (+60) and chela (+53) raises above, fix round A2 included. Measured via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3a2b1-budget-carve-v3 on main dd7288c9 (after #140): total 100940 -> 101212, the chela-context (+125) and chela-kernel (+147) raises above. Measured via scripts/loc-gate.sh. No cap lowered.
 # fix/132-content-store-utf8 merged with the #135 head 749a1352: total 100878 -> 100940, the chela#132 rows (kernel +3, tools +36, chela +23). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3b1c-root-trust-v2 merged with origin/main cbe81e17 (after #133): total 100630 -> 100878, the P3-b1c rows (+248). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
