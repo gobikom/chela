@@ -2383,7 +2383,7 @@ chela = 20543
 # 95171 -> 95199 (B-FX fix round 1, loc_bump): exact +28, all chela. Measured 95171 at 227c25f, 95199 at head, via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
-# chela#43 P6-c #pending resynced onto main 049049e5 after #172 merged with origin/main 049049e5: total 105360 to 105464, this PR adds 104 over its base 104938. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# chela#43 P6-c #173 resynced onto main 049049e5 after #172 merged with origin/main 049049e5: total 105360 to 105464, this PR adds 104 over its base 104938. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 max = 105464
 # chela#43 P6-c (feat/p6c-digest-prompt-block): total 104938 -> 105042 (+104, the chela-kernel row). Measured 104938 at origin/main 20e7c08 and 105042 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/p3d1-run-granted (#43 P3-d1): total 104938 -> 105360, this PR adds the chela-tools row (+422, including +43 in review round 1). Measured 104938 at origin/main 20e7c084 and 105360 at this head via scripts/loc-gate.sh. No cap lowered.
