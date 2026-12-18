@@ -885,13 +885,18 @@ working directory healthy without a model turn. The thread owns its own read-wri
 and read-only probe, scans the ledger's read-only digest when its next check is due, and sweeps
 every queue of that cwd whose lease expired (`lease_expires_ms <= now`, raw stored queue names,
 at most 64 queues per sweep, re-checked at least 5 s apart and at most 60 s apart, or as soon as
-the earliest lease expiry). WakeHub activity (a mail, background or timer offer) also forces an
-early re-check, never sooner than the same 5 s floor; a probe error is logged once per failing
-transition and backs off 300 s. Each selected queue runs in its own `BEGIN IMMEDIATE`
-transaction through the existing `reclaim_expired`: an expired lease with attempts left returns
-to `queued`, one at `max_attempts` becomes `failed` with reason `lease_exhausted`, and a failing
-queue never discards results already committed or stops the other queues (the error is logged
-as a count and first error, never a raw queue name). The sweep writes with actor
+the earliest lease expiry). WakeHub activity (a mail, background or timer offer, or an
+arm/disarm/pause gate change) also forces an early re-check, never sooner than the same 5 s
+floor or an active backoff; a probe error is logged once per failing transition and backs off
+300 s, and a sweep whose queues all fail logs its failed count once per failing transition and
+backs off 300 s too (a clean sweep logs the recovery). While a STOP file is active, or the hub
+is disarmed (`/proactive off`) or paused, the thread neither probes, sweeps nor offers a
+`Ledger` wake; it rechecks every 250 ms and resumes when the gate opens. Each selected queue
+runs in its own `BEGIN IMMEDIATE` transaction through the existing `reclaim_expired`: an
+expired lease with attempts left returns to `queued`, one at `max_attempts` becomes `failed`
+with reason `lease_exhausted`, and a failing queue never discards results already committed or
+stops the other queues (the error is logged as a count and first error, never a raw queue
+name; one unreadable queue row is skipped and counted as failed). The sweep writes with actor
 `watch:<session id>`. When a sweep moved at least one row, the thread offers the existing wake
 source `Ledger`, which coalesces like mail and is rendered as `ledger: expired leases were
 reclaimed`; the new wave still goes through the usual STOP, goal and arming gates. The thread

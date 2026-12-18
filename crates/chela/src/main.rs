@@ -7221,13 +7221,9 @@ fn effective_ledger_watch(
 }
 
 /// chela#43 P6-d d2: the ledger watch thread exists only for an armed `--proactive` session
-/// with `ledger_watch = on` and a session store.
-fn ledger_watch_active(
-    mode: chela_kernel::config::LedgerWatchMode,
-    proactive: bool,
-    has_store: bool,
-) -> bool {
-    mode == chela_kernel::config::LedgerWatchMode::On && proactive && has_store
+/// with `ledger_watch = on`; the caller's match decides the store/cwd absence.
+fn ledger_watch_active(mode: chela_kernel::config::LedgerWatchMode, proactive: bool) -> bool {
+    mode == chela_kernel::config::LedgerWatchMode::On && proactive
 }
 
 /// chela#1192 K6: `--self-test` (hermetic) wins over `--no-user-instructions`.
@@ -8480,10 +8476,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             // chela#43 P6-d d2: the ledger watch runs only in an armed --proactive session
             // with the switch on (never hermetic) and a session store.
             let store = runtime.session_store();
-            if ledger_watch_active(ledger_watch_mode, true, store.is_some()) {
+            if ledger_watch_active(ledger_watch_mode, true) {
                 match (store, cwd.as_deref()) {
                     (Some(store), Some(dir)) => {
-                        match proactive::spawn_ledger_watch(store, &p.hub, dir) {
+                        match proactive::spawn_ledger_watch(store, p, dir) {
                             Ok(guard) => Some(guard),
                             Err(error) => {
                                 elog!("[proactive] ledger watch off: {error}");
@@ -11390,18 +11386,11 @@ mod tests {
             );
             assert_eq!(!err.is_empty(), says, "{mode:?} {hermetic}");
         }
-        assert!(crate::ledger_watch_active(On, true, true));
+        assert!(crate::ledger_watch_active(On, true));
+        assert!(!crate::ledger_watch_active(Off, true), "off: no thread");
         assert!(
-            !crate::ledger_watch_active(Off, true, true),
-            "off: no thread"
-        );
-        assert!(
-            !crate::ledger_watch_active(On, false, true),
+            !crate::ledger_watch_active(On, false),
             "non-proactive: no thread"
-        );
-        assert!(
-            !crate::ledger_watch_active(On, true, false),
-            "no store: no thread"
         );
     }
 

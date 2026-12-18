@@ -249,8 +249,9 @@ impl WakeHub {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// chela#43 P6-d: a subscriber told about every accepted offer (a coalesced one too).
-    /// The hub keeps only a weak reference, so dropping the subscriber removes it.
+    /// chela#43 P6-d: a subscriber told about every accepted offer (a coalesced one too) and
+    /// about `arm`/`disarm`/`pause` gate changes. The hub keeps only a weak reference, so
+    /// dropping the subscriber removes it.
     #[must_use]
     pub fn subscribe(&self) -> WakeSubscriber {
         let state: Arc<SubState> = Arc::new((
@@ -266,24 +267,46 @@ impl WakeHub {
         WakeSubscriber { state, seen: 0 }
     }
 
+    /// Armed turns the hub on (subscribers see the gate change, never a wake).
     pub fn arm(&self) {
-        self.lock().armed = true;
+        let subs = {
+            let mut state = self.lock();
+            state.armed = true;
+            live_subscribers(&mut state)
+        };
+        bump_subscribers(subs);
     }
 
     /// `/proactive off`: no further wakes this session; pending ones go.
     pub fn disarm(&self) -> usize {
-        let mut state = self.lock();
-        state.armed = false;
-        clear_locked(&mut state)
+        let (n, subs) = {
+            let mut state = self.lock();
+            state.armed = false;
+            let n = clear_locked(&mut state);
+            (n, live_subscribers(&mut state))
+        };
+        bump_subscribers(subs);
+        n
     }
 
     pub fn pause(&self, now: Instant, dur: Duration) {
-        self.lock().paused_until = now.checked_add(dur);
+        let subs = {
+            let mut state = self.lock();
+            state.paused_until = now.checked_add(dur);
+            live_subscribers(&mut state)
+        };
+        bump_subscribers(subs);
     }
 
     #[must_use]
     pub fn armed(&self) -> bool {
         self.lock().armed
+    }
+
+    /// True while a `pause` set on this hub still holds at `now`.
+    #[must_use]
+    pub fn paused(&self, now: Instant) -> bool {
+        self.lock().paused_until.is_some_and(|until| now < until)
     }
 
     /// The `wake_after` tool. `Ok(pending timer count)`.
@@ -632,6 +655,9 @@ pub struct LedgerTrigger {
     next_check: Option<Instant>,
     /// Earliest instant the next probe may run after the last probe (the 5 s floor).
     floor: Option<Instant>,
+    /// Set by a failed probe or a sweep that produced only failures; hub activity never
+    /// shortens it (chela#43 P6-d fix round 1).
+    backoff_until: Option<Instant>,
     probe_failing: bool,
 }
 
@@ -647,10 +673,18 @@ impl LedgerTrigger {
         self.poll_with_activity(now, now_ms, false, probe)
     }
 
+    /// Back off the next check (the sweep-failure backoff; a successful probe clears it).
+    /// Hub activity never shortens a backoff.
+    pub fn back_off(&mut self, now: Instant, delay: Duration) {
+        let until = now + delay;
+        self.backoff_until = Some(until);
+        self.next_check = Some(until);
+    }
+
     /// [`poll`](Self::poll) with the hub-activity signal (chela#43 P6-d d2 carry-in): `true`
     /// forces an early re-check instead of waiting for the scheduled 60 s delay, never sooner
-    /// than [`WATCH_MIN`] after the previous probe (the floor); the probe still runs only when
-    /// the floor allows it.
+    /// than [`WATCH_MIN`] after the previous probe or than an active backoff (probe failure or
+    /// a sweep that produced only failures); the probe still runs only when allowed.
     pub fn poll_with_activity<E: std::fmt::Display>(
         &mut self,
         now: Instant,
@@ -659,11 +693,15 @@ impl LedgerTrigger {
         probe: impl FnOnce() -> Result<LedgerDigest, E>,
     ) -> TriggerAction {
         if hub_activity {
-            if let Some(floor) = self.floor {
-                if now < floor {
-                    // Pull the scheduled check up to the floor so the next poll probes there.
-                    self.next_check = Some(self.next_check.map_or(floor, |at| at.min(floor)));
-                    return TriggerAction::Wait(floor - now);
+            let earliest = match (self.floor, self.backoff_until) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(earliest) = earliest {
+                if now < earliest {
+                    // Pull the scheduled check up to the allowed instant, never before it.
+                    self.next_check = Some(self.next_check.map_or(earliest, |at| at.min(earliest)));
+                    return TriggerAction::Wait(earliest - now);
                 }
             }
         } else if let Some(at) = self.next_check {
@@ -680,13 +718,14 @@ impl LedgerTrigger {
                         "[chela] ledger watch probe failing: {error}"
                     );
                 }
-                self.next_check = Some(now + WATCH_BACKOFF);
+                self.back_off(now, WATCH_BACKOFF);
                 TriggerAction::Wait(WATCH_BACKOFF)
             }
             Ok(digest) => {
                 if std::mem::take(&mut self.probe_failing) {
                     let _ = writeln!(std::io::stderr(), "[chela] ledger watch probe recovered");
                 }
+                self.backoff_until = None;
                 let sweep = digest.truncated()
                     || digest.queues().iter().any(|q| q.expired_unreclaimed() > 0);
                 let wait = next_wait(&digest, now_ms);
@@ -1582,6 +1621,83 @@ mod tests {
             "1 s left is floored to 5 s"
         );
         assert_eq!(calls, 3, "activity forced the probe");
+    }
+
+    /// T19 (fix round 1, R1 finding 1 + L2 + M2): hub activity never shortens a probe-error
+    /// backoff at +1 s or +6 s, the probe runs again only once it expires, and a sweep's
+    /// `back_off` is respected the same way.
+    #[test]
+    fn t19_ledger_trigger_activity_never_overrides_a_backoff() {
+        use TriggerAction::Wait;
+        let t0 = Instant::now();
+        let empty = LedgerDb::new();
+        let mut trig = LedgerTrigger::default();
+        let mut calls = 0u32;
+        let a = trig.poll(t0, 1_000, || {
+            calls += 1;
+            Err::<LedgerDigest, _>("down")
+        });
+        assert_eq!(a, Wait(Duration::from_secs(300)));
+        assert_eq!(calls, 1);
+        let a = trig.poll_with_activity(t0 + Duration::from_secs(1), 1_000, true, || {
+            calls += 1;
+            Ok::<_, &str>(empty.digest(1_000, 16))
+        });
+        assert_eq!(
+            a,
+            Wait(Duration::from_secs(299)),
+            "activity at +1 s waits the backoff"
+        );
+        assert_eq!(calls, 1, "no probe inside the backoff");
+        let a = trig.poll_with_activity(t0 + Duration::from_secs(6), 1_000, true, || {
+            calls += 1;
+            Ok::<_, &str>(empty.digest(1_000, 16))
+        });
+        assert_eq!(
+            a,
+            Wait(Duration::from_secs(294)),
+            "activity at +6 s still waits"
+        );
+        assert_eq!(calls, 1);
+        let a = trig.poll_with_activity(t0 + Duration::from_secs(300), 1_000, true, || {
+            calls += 1;
+            Ok::<_, &str>(empty.digest(1_000, 16))
+        });
+        assert_eq!(
+            a,
+            Wait(Duration::from_secs(60)),
+            "the backoff expired and the probe ran"
+        );
+        assert_eq!(calls, 2);
+
+        let mut sweep_trig = LedgerTrigger::default();
+        let a = sweep_trig.poll(t0, 1_000, || {
+            calls += 1;
+            Ok::<_, &str>(empty.digest(1_000, 16))
+        });
+        assert_eq!(a, Wait(Duration::from_secs(60)));
+        sweep_trig.back_off(t0 + Duration::from_secs(1), WATCH_BACKOFF);
+        let before = calls;
+        let a = sweep_trig.poll_with_activity(t0 + Duration::from_secs(6), 6_000, true, || {
+            calls += 1;
+            Ok::<_, &str>(empty.digest(6_000, 16))
+        });
+        assert_eq!(
+            a,
+            Wait(Duration::from_secs(295)),
+            "activity cannot shorten the sweep backoff"
+        );
+        assert_eq!(calls, before, "no probe during the sweep backoff");
+        let a = sweep_trig.poll_with_activity(t0 + Duration::from_secs(301), 301_000, true, || {
+            calls += 1;
+            Ok::<_, &str>(empty.digest(301_000, 16))
+        });
+        assert_eq!(
+            a,
+            Wait(Duration::from_secs(60)),
+            "the sweep backoff expired"
+        );
+        assert_eq!(calls, before + 1);
     }
 
     /// T13: the trigger sweeps iff any queue has an unreclaimed expired lease or the digest
