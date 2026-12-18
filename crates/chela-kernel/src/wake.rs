@@ -8,8 +8,10 @@
 
 use std::collections::HashSet;
 use std::io::Write;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
+
+use chela_context::ledger::LedgerDigest;
 
 use crate::conversation::MailStatus;
 
@@ -33,6 +35,8 @@ pub enum WakeSource {
     BackgroundDone,
     /// chela#43 P2-c2a: eligible mail is waiting ([`MailTrigger`]).
     Mail,
+    /// chela#43 P6-d: the ledger watch sweep reclaimed expired leases ([`LedgerTrigger`]).
+    Ledger,
 }
 
 /// The coalesced wakes one turn consumes.
@@ -111,6 +115,54 @@ pub fn clean_why(why: &str) -> Option<String> {
     (!cut.is_empty()).then(|| cut.to_string())
 }
 
+/// chela#43 P6-d: one subscriber's accepted-offer count and the condition variable `wait`
+/// blocks on; the hub keeps only a `Weak`, so a dropped subscriber is not kept alive.
+type SubState = (Mutex<u64>, Condvar);
+
+/// chela#43 P6-d: a waitable subscription to [`WakeHub`] offers, for the ledger watch thread.
+/// It never sees or changes the hub's `pending`, `take`, `last_wake` or `dropped`.
+pub struct WakeSubscriber {
+    state: Arc<SubState>,
+    seen: u64,
+}
+
+impl WakeSubscriber {
+    /// True when at least one offer was accepted since the last call (or since `subscribe`),
+    /// else blocks up to `timeout` for one; false on timeout.
+    pub fn wait(&mut self, timeout: Duration) -> bool {
+        let (lock, signal) = &*self.state;
+        let mut count = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if *count != self.seen {
+            self.seen = *count;
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let (guard, waited) = signal
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            count = guard;
+            if *count != self.seen {
+                self.seen = *count;
+                return true;
+            }
+            if waited.timed_out() || Instant::now() >= deadline {
+                return false;
+            }
+        }
+    }
+}
+
+/// Tells every live subscriber of an accepted offer, once the hub's lock is released.
+fn bump_subscribers(subs: Vec<Arc<SubState>>) {
+    for sub in subs {
+        let mut count = sub.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *count += 1;
+        sub.1.notify_all();
+    }
+}
+
 #[derive(Default)]
 struct HubState {
     armed: bool,
@@ -119,6 +171,7 @@ struct HubState {
     pending: Vec<WakeSource>,
     dropped: usize,
     last_wake: Option<Instant>,
+    subscribers: Vec<Weak<SubState>>,
 }
 
 /// The shared wake hub (REPL, wake thread, `wake_after` tool).
@@ -139,6 +192,17 @@ impl WakeHub {
 
     fn lock(&self) -> MutexGuard<'_, HubState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// chela#43 P6-d: a subscriber told about every accepted offer (a coalesced one too).
+    /// The hub keeps only a weak reference, so dropping the subscriber removes it.
+    #[must_use]
+    pub fn subscribe(&self) -> WakeSubscriber {
+        let state: Arc<SubState> = Arc::new((Mutex::new(0), Condvar::new()));
+        let mut hub = self.lock();
+        hub.subscribers.retain(|sub| sub.strong_count() > 0);
+        hub.subscribers.push(Arc::downgrade(&state));
+        WakeSubscriber { state, seen: 0 }
     }
 
     pub fn arm(&self) {
@@ -180,16 +244,25 @@ impl WakeHub {
         Ok(state.timers.len())
     }
 
-    /// Add a wake reason. A second `BackgroundDone` or `Mail` is not added twice;
-    /// past `MAX_PENDING` the new source is dropped and counted.
+    /// Add a wake reason. A second `BackgroundDone`, `Mail` or `Ledger` is not added twice;
+    /// past `MAX_PENDING` the new source is dropped and counted. An accepted offer bumps each
+    /// live subscriber.
     pub fn offer(&self, source: WakeSource) {
-        offer_locked(&mut self.lock(), source);
+        let subs = {
+            let mut state = self.lock();
+            offer_locked(&mut state, source)
+        };
+        bump_subscribers(subs);
     }
 
     /// Due timers move to pending; true when a wake may be taken now.
     pub fn ready(&self, now: Instant) -> bool {
-        let mut state = self.lock();
-        ready_locked(&mut state, now, self.min_gap)
+        let (ready, subs) = {
+            let mut state = self.lock();
+            ready_locked(&mut state, now, self.min_gap)
+        };
+        bump_subscribers(subs);
+        ready
     }
 
     /// Consume the pending wake. A STOP file keeps everything (removing the
@@ -199,15 +272,24 @@ impl WakeHub {
         if *stop != Stop::None {
             return None;
         }
-        let mut state = self.lock();
-        if !ready_locked(&mut state, now, self.min_gap) {
-            return None;
-        }
-        state.last_wake = Some(now);
-        Some(WakeEvent {
-            sources: std::mem::take(&mut state.pending),
-            dropped: std::mem::take(&mut state.dropped),
-        })
+        let (event, subs) = {
+            let mut state = self.lock();
+            let (ready, subs) = ready_locked(&mut state, now, self.min_gap);
+            if !ready {
+                (None, subs)
+            } else {
+                state.last_wake = Some(now);
+                (
+                    Some(WakeEvent {
+                        sources: std::mem::take(&mut state.pending),
+                        dropped: std::mem::take(&mut state.dropped),
+                    }),
+                    subs,
+                )
+            }
+        };
+        bump_subscribers(subs);
+        event
     }
 
     /// Remove timers and pending sources (idle Ctrl-C). Returns how many.
@@ -241,31 +323,51 @@ impl WakeHub {
     }
 }
 
-fn offer_locked(state: &mut HubState, source: WakeSource) {
-    let once = matches!(source, WakeSource::BackgroundDone | WakeSource::Mail);
+/// Adds `source` when accepted (also a coalesced duplicate); returns the live subscribers to
+/// bump after the hub's lock is released.
+fn offer_locked(state: &mut HubState, source: WakeSource) -> Vec<Arc<SubState>> {
+    let once = matches!(
+        source,
+        WakeSource::BackgroundDone | WakeSource::Mail | WakeSource::Ledger
+    );
     if once && state.pending.contains(&source) {
-        return;
+        return live_subscribers(state);
     }
     if state.pending.len() >= MAX_PENDING {
         state.dropped += 1;
-        return;
+        return Vec::new();
     }
     state.pending.push(source);
+    live_subscribers(state)
 }
 
-fn ready_locked(state: &mut HubState, now: Instant, min_gap: Duration) -> bool {
+/// Drops dead subscriber entries and clones the live ones.
+fn live_subscribers(state: &mut HubState) -> Vec<Arc<SubState>> {
+    state.subscribers.retain(|sub| sub.strong_count() > 0);
+    state.subscribers.iter().filter_map(Weak::upgrade).collect()
+}
+
+fn ready_locked(
+    state: &mut HubState,
+    now: Instant,
+    min_gap: Duration,
+) -> (bool, Vec<Arc<SubState>>) {
     let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut state.timers)
         .into_iter()
         .partition(|(at, _)| *at <= now);
     state.timers = later;
+    let mut subs = Vec::new();
     for (_, label) in due {
-        offer_locked(state, WakeSource::Timer { label });
+        subs.extend(offer_locked(state, WakeSource::Timer { label }));
     }
     let paused = state.paused_until.is_some_and(|until| now < until);
     let gap_ok = state
         .last_wake
         .is_none_or(|at| now.saturating_duration_since(at) >= min_gap);
-    state.armed && !paused && !state.pending.is_empty() && gap_ok
+    (
+        state.armed && !paused && !state.pending.is_empty() && gap_ok,
+        subs,
+    )
 }
 
 fn clear_locked(state: &mut HubState) -> usize {
@@ -296,6 +398,7 @@ pub fn render(event: &WakeEvent) -> String {
             WakeSource::Timer { label } => format!("timer \"{label}\""),
             WakeSource::BackgroundDone => "background agent finished".to_string(),
             WakeSource::Mail => "mail pending".to_string(),
+            WakeSource::Ledger => "ledger: expired leases were reclaimed".to_string(),
         })
         .collect();
     let mut text = format!(
@@ -320,8 +423,8 @@ pub fn render_with(event: &WakeEvent, self_check: bool) -> String {
     }
 }
 
-/// The `wake_source` value on `TaskStart`: `timer`, `background_done`, `mail`, or those
-/// present joined with `+` in that order.
+/// The `wake_source` value on `TaskStart`: `timer`, `background_done`, `mail`, `ledger`, or
+/// those present joined with `+` in that order.
 #[must_use]
 pub fn source_tag(event: &WakeEvent) -> String {
     let has = |f: fn(&WakeSource) -> bool| event.sources.iter().any(f);
@@ -329,6 +432,7 @@ pub fn source_tag(event: &WakeEvent) -> String {
         (has(|s| matches!(s, WakeSource::Timer { .. })), "timer"),
         (has(|s| *s == WakeSource::BackgroundDone), "background_done"),
         (has(|s| *s == WakeSource::Mail), "mail"),
+        (has(|s| *s == WakeSource::Ledger), "ledger"),
     ];
     let on: Vec<&str> = tags.iter().filter(|t| t.0).map(|t| t.1).collect();
     if on.is_empty() {
@@ -437,6 +541,96 @@ impl MailTrigger {
     }
 }
 
+/// chela#43 P6-d: the ledger watch trigger's bounds: at most 60 s between checks, at least
+/// 5 s between checks (and so between sweeps).
+pub const WATCH_MIN: Duration = Duration::from_secs(5);
+pub const WATCH_MAX: Duration = Duration::from_secs(60);
+/// The wait after a failed digest probe.
+pub const WATCH_BACKOFF: Duration = Duration::from_secs(300);
+
+const WATCH_MIN_MS: i64 = 5_000;
+const WATCH_MAX_MS: i64 = 60_000;
+
+/// What one [`LedgerTrigger::poll`] decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerAction {
+    /// Reclaim expired leases now.
+    Sweep,
+    /// Check again after this long.
+    Wait(Duration),
+}
+
+/// chela#43 P6-d: the ledger watch's pure trigger (Decision 2). It touches no hub and does no
+/// IO itself: `poll` asks its probe for the read-only digest only when its next check is due,
+/// answers [`TriggerAction::Sweep`] when any queue has an unreclaimed expired lease or the
+/// digest is truncated, and otherwise waits until the earliest lease expiry of any queue,
+/// clamped to [`WATCH_MIN`]..=[`WATCH_MAX`]. A probe error is logged once per transition and
+/// backs off [`WATCH_BACKOFF`].
+#[derive(Debug, Default)]
+pub struct LedgerTrigger {
+    next_check: Option<Instant>,
+    probe_failing: bool,
+}
+
+impl LedgerTrigger {
+    /// One poll at `now` (`now_ms` is the same instant in the ledger clock's ms). `probe` is
+    /// called only when a check is due.
+    pub fn poll<E: std::fmt::Display>(
+        &mut self,
+        now: Instant,
+        now_ms: i64,
+        probe: impl FnOnce() -> Result<LedgerDigest, E>,
+    ) -> TriggerAction {
+        if let Some(at) = self.next_check {
+            if now < at {
+                return TriggerAction::Wait(at - now);
+            }
+        }
+        match probe() {
+            Err(error) => {
+                if !std::mem::replace(&mut self.probe_failing, true) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[chela] ledger watch probe failing: {error}"
+                    );
+                }
+                self.next_check = Some(now + WATCH_BACKOFF);
+                TriggerAction::Wait(WATCH_BACKOFF)
+            }
+            Ok(digest) => {
+                if std::mem::take(&mut self.probe_failing) {
+                    let _ = writeln!(std::io::stderr(), "[chela] ledger watch probe recovered");
+                }
+                let sweep = digest.truncated()
+                    || digest.queues().iter().any(|q| q.expired_unreclaimed() > 0);
+                let wait = next_wait(&digest, now_ms);
+                self.next_check = Some(now + wait);
+                if sweep {
+                    TriggerAction::Sweep
+                } else {
+                    TriggerAction::Wait(wait)
+                }
+            }
+        }
+    }
+}
+
+/// The delay until the earliest lease expiry of any queue, clamped to `WATCH_MIN`..=`WATCH_MAX`;
+/// `WATCH_MAX` when no queue has a lease expiry.
+fn next_wait(digest: &LedgerDigest, now_ms: i64) -> Duration {
+    let wait_ms = digest
+        .queues()
+        .iter()
+        .filter_map(|q| q.earliest_lease_expiry_ms())
+        .min()
+        .map_or(WATCH_MAX_MS, |expiry_ms| {
+            expiry_ms
+                .saturating_sub(now_ms)
+                .clamp(WATCH_MIN_MS, WATCH_MAX_MS)
+        });
+    Duration::from_millis(wait_ms.unsigned_abs())
+}
+
 /// `90`, `90s`, `5m`, `1h`; at most 24h.
 #[must_use]
 pub fn parse_dur(text: &str) -> Option<Duration> {
@@ -454,6 +648,7 @@ pub fn parse_dur(text: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chela_context::ledger::{self, DigestOpts, Ledger, LedgerClock, LedgerError, NewTask};
 
     /// chela#999 PR-4 (G9): only the three stored shapes parse; each round-trips.
     #[test]
@@ -881,6 +1076,360 @@ mod tests {
         assert_eq!(
             render(&event),
             "[chela wake] 2 event(s): mail pending; background agent finished"
+        );
+    }
+
+    // ---- chela#43 P6-d d1: subscriber fan-out, the Ledger source, the pure LedgerTrigger ----
+
+    /// T8: a subscriber's wait returns true after an accepted offer, including a coalesced
+    /// one, and false when nothing happened; it also wakes on a timer offer from `ready`.
+    #[test]
+    fn t8_subscriber_wakes_on_offer_and_coalesced_offer() {
+        let (hub, t0) = armed();
+        let mut sub = hub.subscribe();
+        assert!(!sub.wait(Duration::ZERO), "nothing offered yet");
+        hub.offer(WakeSource::Mail);
+        assert!(sub.wait(Duration::ZERO), "an offer wakes the subscriber");
+        assert!(!sub.wait(Duration::ZERO), "an activity is reported once");
+        hub.offer(WakeSource::Mail);
+        assert!(sub.wait(Duration::ZERO), "a coalesced offer still bumps");
+        assert_eq!(
+            hub.take(t0, &Stop::None).expect("pending").sources,
+            [WakeSource::Mail]
+        );
+
+        // A due timer offered by `ready` bumps as well (fresh hub, no gap stamped yet).
+        let (hub, t0) = armed();
+        let mut sub = hub.subscribe();
+        hub.set_timer(t0, 10, "due").expect("timer");
+        assert!(!hub.ready(t0), "not due yet");
+        assert!(!sub.wait(Duration::ZERO), "no activity while not due");
+        assert!(hub.ready(t0 + Duration::from_secs(10)), "timer due");
+        assert!(
+            sub.wait(Duration::ZERO),
+            "a due timer offered by ready bumps"
+        );
+
+        // A blocked wait is released by another thread's offer.
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        let mut sub = hub.subscribe();
+        let producer = Arc::clone(&hub);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            producer.offer(WakeSource::Mail);
+        });
+        assert!(sub.wait(Duration::from_secs(5)), "waits for the offer");
+        handle.join().unwrap();
+    }
+
+    /// T9: subscribers never affect `take`, `ready`, pending, dropped or the minimum gap.
+    #[test]
+    fn t9_subscribers_never_change_take_pending_or_gap() {
+        type Trace = (Vec<Option<WakeEvent>>, Vec<bool>, Vec<String>, Vec<bool>);
+        let run = |with_subs: usize| -> Trace {
+            let (hub, t0) = armed();
+            let mut subs: Vec<WakeSubscriber> = (0..with_subs).map(|_| hub.subscribe()).collect();
+            let mut events = Vec::new();
+            let mut readies = Vec::new();
+            let mut statuses = Vec::new();
+            let mut bumps = Vec::new();
+            hub.offer(WakeSource::BackgroundDone);
+            hub.offer(WakeSource::BackgroundDone);
+            hub.offer(WakeSource::Mail);
+            hub.set_timer(t0, 10, "a").unwrap();
+            hub.set_timer(t0, 20, "b").unwrap();
+            for secs in [0u64, 5, 10, 29, 30, 44, 45, 60] {
+                let at = t0 + Duration::from_secs(secs);
+                readies.push(hub.ready(at));
+                events.push(hub.take(at, &Stop::None));
+                statuses.push(hub.status(at));
+                if !subs.is_empty() {
+                    bumps.push(subs.iter_mut().any(|s| s.wait(Duration::ZERO)));
+                }
+            }
+            for i in 0..40 {
+                hub.offer(WakeSource::Timer {
+                    label: format!("t{i}"),
+                });
+                hub.offer(WakeSource::Mail);
+            }
+            statuses.push(hub.status(t0 + Duration::from_secs(61)));
+            (events, readies, statuses, bumps)
+        };
+        let (events_a, readies_a, statuses_a, bumps_a) = run(0);
+        let (events_b, readies_b, statuses_b, bumps_b) = run(8);
+        assert!(bumps_a.is_empty());
+        assert!(
+            bumps_b.iter().any(|b| *b),
+            "subscribers saw offers: {bumps_b:?}"
+        );
+        assert_eq!(events_b, events_a, "take is unchanged by subscribers");
+        assert_eq!(readies_b, readies_a, "ready is unchanged by subscribers");
+        assert_eq!(
+            statuses_b, statuses_a,
+            "pending/dropped/timers are unchanged"
+        );
+    }
+
+    /// T10: dropping a subscriber removes it from the hub and keeps no strong reference alive.
+    #[test]
+    fn t10_dropped_subscriber_is_pruned_and_not_kept_alive() {
+        let hub = WakeHub::new(MIN_WAKE_GAP);
+        let sub = hub.subscribe();
+        let weak = Arc::downgrade(&sub.state);
+        assert_eq!(hub.lock().subscribers.len(), 1);
+        drop(sub);
+        assert!(
+            weak.upgrade().is_none(),
+            "the hub keeps no strong reference"
+        );
+        let other = hub.subscribe();
+        assert_eq!(hub.lock().subscribers.len(), 1, "dead subscriber pruned");
+        drop(other);
+        hub.offer(WakeSource::Mail);
+        assert!(
+            hub.lock().subscribers.is_empty(),
+            "no dead entry survives an offer"
+        );
+    }
+
+    /// T11: `Ledger` coalesces like `Mail`, has its own render line and source tag.
+    #[test]
+    fn t11_ledger_source_coalesces_renders_and_tags() {
+        let (hub, t0) = armed();
+        hub.offer(WakeSource::Ledger);
+        hub.offer(WakeSource::Ledger);
+        hub.offer(WakeSource::Mail);
+        hub.offer(WakeSource::BackgroundDone);
+        let event = hub.take(t0, &Stop::None).expect("wake");
+        assert_eq!(
+            event.sources,
+            [
+                WakeSource::Ledger,
+                WakeSource::Mail,
+                WakeSource::BackgroundDone
+            ]
+        );
+        assert_eq!(source_tag(&event), "background_done+mail+ledger");
+        assert_eq!(
+            render(&event),
+            "[chela wake] 3 event(s): ledger: expired leases were reclaimed; mail pending; background agent finished"
+        );
+    }
+
+    struct FixedClock(i64);
+
+    impl LedgerClock for FixedClock {
+        fn now_ms(&self) -> Result<i64, LedgerError> {
+            Ok(self.0)
+        }
+    }
+
+    /// A temp ledger database for digest probes, canonical cwd is the temp dir itself.
+    struct LedgerDb {
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+        cwd: String,
+    }
+
+    impl LedgerDb {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = std::fs::canonicalize(dir.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let path = dir.path().join("sessions.db");
+            let db = rusqlite::Connection::open(&path).unwrap();
+            chela_context::store::ensure_schema(&db).unwrap();
+            Self {
+                _dir: dir,
+                path,
+                cwd,
+            }
+        }
+
+        fn conn(&self) -> rusqlite::Connection {
+            rusqlite::Connection::open(&self.path).unwrap()
+        }
+
+        /// One task in `queue`, leased at `at_ms` for `ttl_ms` (expires at at_ms + ttl_ms).
+        fn lease(&self, queue: &str, at_ms: i64, ttl_ms: i64) {
+            let mut db = self.conn();
+            let clock = FixedClock(at_ms);
+            let mut ledger = Ledger::new(&mut db, &clock);
+            let t = NewTask {
+                cwd: self.cwd.clone(),
+                queue: queue.to_string(),
+                dedupe_key: None,
+                batch_id: None,
+                spec_json: "{}".into(),
+                max_attempts: 3,
+            };
+            ledger.submit(&t, "test").unwrap();
+            ledger
+                .lease_next(&self.cwd, queue, "w", ttl_ms)
+                .unwrap()
+                .unwrap();
+        }
+
+        fn digest(&self, now_ms: i64, max_queues: usize) -> LedgerDigest {
+            let db = self.conn();
+            let canon = ledger::canonical_cwd(std::path::Path::new(&self.cwd)).unwrap();
+            let mut opts = DigestOpts::new(now_ms);
+            opts.max_queues = max_queues;
+            ledger::digest(&db, &canon, &opts).unwrap()
+        }
+    }
+
+    /// T12: the next check is min(earliest expiry, 60 s) with a 5 s floor; the probe is not
+    /// called before it is due; a probe error backs off 300 s and logs once per transition.
+    #[test]
+    fn t12_ledger_trigger_schedule_and_backoff() {
+        use TriggerAction::{Sweep, Wait};
+        let t0 = Instant::now();
+        let dir = LedgerDb::new();
+        dir.lease("q", 1_000, 20_000); // expires at 21_000 ms
+        let mut trig = LedgerTrigger::default();
+        let mut calls = 0u32;
+        let a = trig.poll(t0, 1_000, || {
+            calls += 1;
+            Ok::<_, String>(dir.digest(1_000, 16))
+        });
+        assert_eq!(a, Wait(Duration::from_secs(20)));
+        assert_eq!(calls, 1);
+        let a = trig.poll(t0 + Duration::from_secs(19), 20_000, || {
+            calls += 1;
+            Ok::<_, String>(dir.digest(20_000, 16))
+        });
+        assert_eq!(a, Wait(Duration::from_secs(1)), "not due: time remaining");
+        assert_eq!(calls, 1, "not due: not probed");
+        let a = trig.poll(t0 + Duration::from_secs(20), 21_000, || {
+            calls += 1;
+            Ok::<_, String>(dir.digest(21_000, 16))
+        });
+        assert_eq!(a, Sweep, "expired at the exact expiry");
+        assert_eq!(calls, 2);
+        let a = trig.poll(t0 + Duration::from_secs(21), 21_000, || {
+            calls += 1;
+            Ok::<_, String>(dir.digest(21_000, 16))
+        });
+        assert_eq!(
+            a,
+            Wait(Duration::from_secs(4)),
+            "at least 5 s between sweeps"
+        );
+
+        let soon = LedgerDb::new();
+        soon.lease("q", 1_000, 1_000); // expires at 2_000 ms, 1 s away
+        let mut soon_trig = LedgerTrigger::default();
+        assert_eq!(
+            soon_trig.poll(t0, 1_000, || Ok::<_, String>(soon.digest(1_000, 16))),
+            Wait(Duration::from_secs(5)),
+            "an expiry under 5 s away is floored to 5 s"
+        );
+        let far = LedgerDb::new();
+        far.lease("q", 1_000, 120_000); // expires at 121_000 ms
+        let mut far_trig = LedgerTrigger::default();
+        assert_eq!(
+            far_trig.poll(t0, 1_000, || Ok::<_, String>(far.digest(1_000, 16))),
+            Wait(Duration::from_secs(60)),
+            "a far expiry is capped at 60 s"
+        );
+        let empty = LedgerDb::new();
+        let mut empty_trig = LedgerTrigger::default();
+        assert_eq!(
+            empty_trig.poll(t0, 1_000, || Ok::<_, String>(empty.digest(1_000, 16))),
+            Wait(Duration::from_secs(60)),
+            "nothing to wait for is the 60 s cap"
+        );
+
+        struct Boom<'a>(&'a std::cell::Cell<u32>);
+        impl std::fmt::Display for Boom<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.set(self.0.get() + 1);
+                f.write_str("boom")
+            }
+        }
+        let logged = std::cell::Cell::new(0);
+        let mut err_trig = LedgerTrigger::default();
+        let mut err_calls = 0u32;
+        let a = err_trig.poll(t0, 1_000, || {
+            err_calls += 1;
+            Err::<LedgerDigest, _>(Boom(&logged))
+        });
+        assert_eq!(a, Wait(Duration::from_secs(300)));
+        assert_eq!((err_calls, logged.get()), (1, 1), "first failure logs once");
+        let a = err_trig.poll(t0 + Duration::from_secs(299), 1_000, || {
+            err_calls += 1;
+            Err::<LedgerDigest, _>(Boom(&logged))
+        });
+        assert_eq!(a, Wait(Duration::from_secs(1)));
+        assert_eq!(
+            (err_calls, logged.get()),
+            (1, 1),
+            "not due: no probe or log"
+        );
+        let a = err_trig.poll(t0 + Duration::from_secs(300), 1_000, || {
+            err_calls += 1;
+            Err::<LedgerDigest, _>(Boom(&logged))
+        });
+        assert_eq!(a, Wait(Duration::from_secs(300)));
+        assert_eq!(
+            (err_calls, logged.get()),
+            (2, 1),
+            "same failure: no second log"
+        );
+        let a = err_trig.poll(t0 + Duration::from_secs(600), 1_000, || {
+            err_calls += 1;
+            Ok::<_, Boom<'_>>(empty.digest(1_000, 16))
+        });
+        assert_eq!(a, Wait(Duration::from_secs(60)), "recovery resets the wait");
+        let a = err_trig.poll(t0 + Duration::from_secs(660), 1_000, || {
+            err_calls += 1;
+            Err::<LedgerDigest, _>(Boom(&logged))
+        });
+        assert_eq!(a, Wait(Duration::from_secs(300)));
+        assert_eq!(
+            (err_calls, logged.get()),
+            (4, 2),
+            "logs once per failing transition"
+        );
+    }
+
+    /// T13: the trigger sweeps iff any queue has an unreclaimed expired lease or the digest
+    /// is truncated; otherwise it only waits.
+    #[test]
+    fn t13_ledger_trigger_sweeps_on_expired_or_truncated() {
+        use TriggerAction::{Sweep, Wait};
+        let t0 = Instant::now();
+        let expired = LedgerDb::new();
+        expired.lease("q", 1_000, 1_000); // expires at 2_000 ms
+        let mut trig = LedgerTrigger::default();
+        assert_eq!(
+            trig.poll(t0, 2_000, || Ok::<_, String>(expired.digest(2_000, 16))),
+            Sweep,
+            "an unreclaimed expired lease sweeps"
+        );
+        let live = LedgerDb::new();
+        live.lease("q", 1_000, 1_000);
+        let mut later = LedgerTrigger::default();
+        assert_eq!(
+            later.poll(t0, 1_999, || Ok::<_, String>(live.digest(1_999, 16))),
+            Wait(Duration::from_secs(5)),
+            "not expired and not truncated: wait only"
+        );
+        let trunc = LedgerDb::new();
+        trunc.lease("a", 1_000, 60_000);
+        trunc.lease("b", 1_000, 60_000);
+        let digest = trunc.digest(1_000, 1);
+        assert!(digest.truncated(), "fixture is truncated");
+        assert!(digest.queues().iter().all(|q| q.expired_unreclaimed() == 0));
+        let mut t = LedgerTrigger::default();
+        assert_eq!(
+            t.poll(t0, 1_000, || Ok::<_, String>(digest)),
+            Sweep,
+            "truncation alone sweeps"
         );
     }
 }

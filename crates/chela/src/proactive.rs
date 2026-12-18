@@ -1029,6 +1029,7 @@ pub(crate) fn announce(event: &WakeEvent) -> String {
             WakeSource::Timer { label } => format!("timer: {label}"),
             WakeSource::BackgroundDone => "background agent finished".to_string(),
             WakeSource::Mail => "mail pending".to_string(),
+            WakeSource::Ledger => "ledger: expired leases were reclaimed".to_string(),
         })
         .collect();
     format!("[wake] {}", parts.join("; "))
