@@ -89,7 +89,7 @@ pub fn extract_prefix_field(body: &str, key: &str) -> Option<String> {
 /// IMPLEMENT TASK (delegated by psak)
 /// ...
 /// Caller tmux: cw-x
-/// Reply: ~/.task-state/ping-reply/psak/abc
+/// Reply: /home/u/.task-state/ping-reply/psak/abc
 /// Task ID: tmux-347
 /// Issue: gobikom/chela#347
 /// Project: /path/to/repo
@@ -98,8 +98,14 @@ pub fn extract_prefix_field(body: &str, key: &str) -> Option<String> {
 /// and the ping bracket form:
 ///
 /// ```text
-/// [Ping from psak | tmux:cw-x | reply:~/.task-state/...]
+/// [Ping from psak | tmux:cw-x | reply:/home/u/.task-state/ping-reply/psak/abc]
 /// ```
+///
+/// The reply path is kept as sent. chela#131 v3: the consumers (the delegation callback and
+/// `ping_reply`) accept only the ABSOLUTE `$HOME/.task-state/ping-reply/<caller>/<id>` form
+/// inside the session's ping-reply mailbox root; a `~/...` path is never expanded and is
+/// refused (the sender's inject names the refusal). The `~` fixtures below test the parser
+/// only.
 ///
 /// Returns `None` unless the input starts with a known prefix AND a caller
 /// name can be extracted — a prefix without a caller is not a delegation.

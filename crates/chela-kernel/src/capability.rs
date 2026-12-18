@@ -64,6 +64,10 @@ pub const TASK_STATE_ROOT_ENV: &str = "CHELA_SUBAGENT_TASK_STATE_ROOT";
 /// Render-owned: [`root_ids`] of the granted roots (task-state root first), taken by
 /// `spawn_with` right after its re-check; a subagent refuses to start unless its own match.
 pub const ROOT_IDS_ENV: &str = "CHELA_SUBAGENT_ROOT_IDS";
+/// Render-owned (chela#131 v3): the parent's ping-reply mailbox root, set by `render` (removed
+/// when the parent holds none). A subagent takes this exact string as its own mailbox root
+/// and never derives one from its HOME, so parent and child share one mailbox.
+pub const PING_REPLY_ROOT_ENV: &str = "CHELA_SUBAGENT_PING_REPLY_ROOT";
 /// Pinned unless rendered (chela#139 fix round 1, A1): with no budget ceiling wired, the key
 /// is pinned to the parent's value, as before the carve existed. With [`Ceiling::with_budget`]
 /// a carve is rendered as its plain decimal USD (`micros_to_usd`); a wired budget whose ledger
@@ -188,6 +192,9 @@ pub struct Capabilities {
     /// same way; always granted (a request cannot drop or narrow it) and rendered as
     /// [`TASK_STATE_ROOT_ENV`].
     pub task_state_root: Option<PathBuf>,
+    /// chela#131 v3: the parent's ping-reply mailbox root, canonical like `task_state_root`
+    /// and checked the same way at admit; always granted, rendered as [`PING_REPLY_ROOT_ENV`].
+    pub ping_reply_root: Option<PathBuf>,
     pub sandbox: Option<String>,
     pub gh_flags: Vec<String>,
     pub tmux_flags: Vec<String>,
@@ -525,6 +532,20 @@ impl Ceiling {
         let task_state_root = (p.task_state_root.as_deref())
             .map(|r| held_root_ok(r).and_then(stored_root))
             .transpose()?;
+        // chela#131 A1 (M2): the mailbox is optional, so a held mailbox root that is gone or
+        // moved never blocks the spawn: the child gets no mailbox (the key is removed at
+        // render) and its mailbox tools refuse, naming that it is off in the parent.
+        let ping_reply_root = (p.ping_reply_root.as_deref()).and_then(|r| {
+            held_root_ok(r)
+                .and_then(stored_root)
+                .map_err(|why| {
+                    eprintln!(
+                        "[agents] WARNING: the ping-reply mailbox root is unusable ({why}); \
+                         the subagent gets no mailbox"
+                    );
+                })
+                .ok()
+        });
         // One canonical form from here on: rendered, re-checked before exec and matched by the
         // cwd check, so the child trusts exactly the path the parent checked.
         let trusted_paths = match &req.trusted_paths {
@@ -550,6 +571,7 @@ impl Ceiling {
             profile,
             trusted_paths,
             task_state_root,
+            ping_reply_root,
             sandbox,
             gh_flags: p.gh_flags.clone(),
             tmux_flags: p.tmux_flags.clone(),
@@ -759,6 +781,8 @@ pub struct Granted {
     trusted_paths: Vec<String>,
     /// Canonical at admit, like `trusted_paths`; rendered as [`TASK_STATE_ROOT_ENV`].
     task_state_root: Option<String>,
+    /// Canonical at admit; rendered as [`PING_REPLY_ROOT_ENV`] (chela#131 v3).
+    ping_reply_root: Option<String>,
     sandbox: Option<String>,
     gh_flags: Vec<String>,
     tmux_flags: Vec<String>,
@@ -848,6 +872,10 @@ impl Granted {
         match &self.task_state_root {
             Some(root) => env_set.push((TASK_STATE_ROOT_ENV.to_owned(), root.clone())),
             None => env_remove.push(TASK_STATE_ROOT_ENV.to_owned()),
+        }
+        match self.ping_reply_root {
+            Some(root) => env_set.push((PING_REPLY_ROOT_ENV.to_owned(), root)),
+            None => env_remove.push(PING_REPLY_ROOT_ENV.to_owned()),
         }
         let carve = match self.budget {
             GrantedBudget::Carved(carve) => {
@@ -1457,6 +1485,7 @@ mod tests {
             profile: None,
             trusted_paths: vec![],
             task_state_root: None,
+            ping_reply_root: None,
             sandbox: None,
             gh_flags: vec![],
             tmux_flags: vec![],
@@ -1909,7 +1938,14 @@ mod tests {
         let scrub: Vec<String> = SCRUBBED_ENV.iter().map(|k| (*k).to_owned()).collect();
         // No task-state root held: its render-owned key is removed. No budget is wired, so
         // CHELA_TASK_BUDGET_USD is pinned unless rendered: neither set nor removed here.
-        let scrub = [scrub, vec![TASK_STATE_ROOT_ENV.to_owned()]].concat();
+        let scrub = [
+            scrub,
+            vec![
+                TASK_STATE_ROOT_ENV.to_owned(),
+                PING_REPLY_ROOT_ENV.to_owned(),
+            ],
+        ]
+        .concat();
         let with_parent = [vec![PARENT_SESSION_ENV.to_owned()], scrub.clone()].concat();
         assert_eq!(none.env_remove(), with_parent);
         let marker = (SUBAGENT_ENV.to_owned(), "1".to_owned());
@@ -2318,6 +2354,7 @@ mod tests {
             // wired: CHELA_TASK_BUDGET_USD is pinned to the parent's value (in
             // PINNED_CHILD_ENV, added above), not removed.
             want_env.extend([(TASK_STATE_ROOT_ENV.into(), None)]);
+            want_env.extend([(PING_REPLY_ROOT_ENV.into(), None)]);
             want_env.extend([(ROOT_IDS_ENV.into(), Some(String::new()))]);
             let mut r = request(&caller);
             r.env = vec![("CHELA_EVENT_LOG".into(), "1".into())];
@@ -2499,7 +2536,13 @@ mod tests {
         assert_eq!(env.get("HOME"), home.as_ref());
         // chela#114 B7: the child derives its default root from these, and no caller sets
         // them or the render-owned roots.
-        for key in ["HOME", "CHELA_HOME", TASK_STATE_ROOT_ENV, ROOT_IDS_ENV] {
+        for key in [
+            "HOME",
+            "CHELA_HOME",
+            TASK_STATE_ROOT_ENV,
+            ROOT_IDS_ENV,
+            PING_REPLY_ROOT_ENV,
+        ] {
             let mut r = request(&[]);
             r.env = vec![(key.to_owned(), "/other".into())];
             let err = refused(launch(None, vec![]), r);
@@ -2508,6 +2551,42 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    /// chela#131 v3: the parent's ping-reply mailbox root is checked at admit like a held
+    /// root, always granted, and rendered as its own env key (not a flag, not a trusted
+    /// root): the child's one mailbox root. None held removes the key. chela#131 A1-B4 (M2):
+    /// a moved or missing one never blocks the spawn — admitted, the key removed.
+    #[cfg(unix)]
+    #[test]
+    fn ping_reply_root_is_rendered_for_the_child() {
+        let (_tmp, root, outside) = base_dirs();
+        let mailbox = root.with_file_name("ping-reply");
+        std::fs::create_dir(&mailbox).unwrap();
+        let held = |m: &Path| {
+            let mut p = parent();
+            p.ping_reply_root = Some(m.to_owned());
+            p
+        };
+        let g = admit(held(&mailbox), &Request::default()).unwrap().render();
+        let m = mailbox.to_str().unwrap().to_owned();
+        assert!(g
+            .env_set()
+            .contains(&(PING_REPLY_ROOT_ENV.into(), m.clone())));
+        assert!(!g.env_remove().contains(&PING_REPLY_ROOT_ENV.into()));
+        assert!(!g.argv().contains(&m), "not a flag: {:?}", g.argv());
+        let link = mailbox.with_file_name("ping-reply-link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let gone = mailbox.with_file_name("ping-reply-gone");
+        for unusable in [&link, &gone] {
+            let g = admit(held(unusable), &Request::default())
+                .expect("a mailbox root never blocks the spawn")
+                .render();
+            assert!(g.env_remove().contains(&PING_REPLY_ROOT_ENV.into()));
+            assert!(!g.env_set().iter().any(|(k, _)| k == PING_REPLY_ROOT_ENV));
+        }
+        let none = admit(parent(), &Request::default()).unwrap().render();
+        assert!(none.env_remove().contains(&PING_REPLY_ROOT_ENV.into()));
     }
 
     /// chela#114 B4: the held task-state root is checked like a trusted root, always granted,
@@ -3139,6 +3218,7 @@ mod tests {
             SUBAGENT_ENV,
             TASK_STATE_ROOT_ENV,
             ROOT_IDS_ENV,
+            PING_REPLY_ROOT_ENV,
         ];
         let rendered = [&SCRUBBED_ENV[..], &render_owned].concat();
         let pinned = PINNED_CHILD_ENV

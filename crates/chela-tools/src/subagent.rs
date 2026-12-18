@@ -2738,6 +2738,7 @@ mod tests {
             profile: None,
             trusted_paths: vec![dir.join("proj").canonicalize().expect("root")],
             task_state_root: None,
+            ping_reply_root: None,
             sandbox: None,
             gh_flags: vec![],
             tmux_flags: vec![],
@@ -4720,6 +4721,8 @@ mod tests {
             root: f.dir.canonicalize().unwrap(),
             trusted_paths: Vec::new(),
             paid_budget_dir: None,
+            mailbox_root: None,
+            mailbox_off: None,
         };
         let before = test_logs().len();
         let mut ex = crate::ChelaToolExecutor::new()
@@ -4750,6 +4753,8 @@ mod tests {
             root: path.parent().unwrap().to_path_buf(),
             trusted_paths: Vec::new(),
             paid_budget_dir: None,
+            mailbox_root: None,
+            mailbox_off: None,
         };
         let path = path.to_str().unwrap();
         let error =
