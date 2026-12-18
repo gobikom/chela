@@ -66,6 +66,11 @@ for f in Cargo.toml rust-toolchain.toml clippy.toml rustfmt.toml; do
   branch "root-$f" "$f"
   run_case "(ii-d) $f" main 'cargo test --locked --workspace$' ' -p '
 done
+# (ii-g) the toolchain pin and its provisioner are build inputs outside crates/.
+branch pin ci/rust-toolchain.version
+run_case "(ii-g) ci/rust-toolchain.version" main 'cargo test --locked --workspace$' ' -p '
+branch prov ci/provision-toolchain.sh
+run_case "(ii-g) ci/provision-toolchain.sh" main 'cargo test --locked --workspace$' ' -p '
 # (ii-e) a deleted crate (no manifest left to name its package) -> the whole workspace.
 g checkout -q main && g checkout -q -b gone && g rm -r -q crates/b && g commit -q -m gone
 run_case "(ii-e) deleted crate" main 'cargo test --locked --workspace$' ' -p '

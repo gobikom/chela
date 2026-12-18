@@ -24,6 +24,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      # The toolchain pin is ci/rust-toolchain.version (not rust-toolchain.toml: chela-deploy
+      # rule I9 refuses that file, chela#146). Installs the pinned toolchain and exports
+      # RUSTUP_TOOLCHAIN for the build and test steps below.
+      - name: Provision toolchain
+        shell: bash
+        run: bash ci/provision-toolchain.sh
       - name: Show hosted toolchain
         shell: bash
         run: rustc --version && cargo --version

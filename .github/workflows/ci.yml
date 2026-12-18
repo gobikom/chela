@@ -126,10 +126,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # CI-HOSTED: on a GitHub-hosted VM, install what goko has by hand: the toolchain pinned by
-      # rust-toolchain.toml, tmux/bubblewrap/util-linux/lsof and the userns sysctls. On goko it
-      # only installs the pinned toolchain (idempotent; rustup's default unchanged); a no-op
-      # in local runs. The script
-      # decides from RUNNER_ENVIRONMENT, so this run: reads no runner variable.
+      # ci/rust-toolchain.version (provisioned by ci/provision-toolchain.sh, which exports
+      # RUSTUP_TOOLCHAIN for later steps), tmux/bubblewrap/util-linux/lsof and the userns
+      # sysctls. On goko it only installs the pinned toolchain and exports RUSTUP_TOOLCHAIN
+      # (idempotent; rustup's default unchanged); a no-op in local runs. The pin is a plain
+      # data file, not rust-toolchain.toml: chela-deploy rule I9 refuses that file (chela#146).
+      # The script decides from RUNNER_ENVIRONMENT, so this run: reads no runner variable.
       # Self-test: ci/test-ci-provision.sh.
       - name: provision runner
         run: bash scripts/ci-provision.sh

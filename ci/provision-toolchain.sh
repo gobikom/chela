@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Provision the Rust toolchain pinned by ci/rust-toolchain.version (chela#146).
+#
+# The pin is a plain data file, NOT rust-toolchain.toml: chela-deploy (ops, containment rule I9)
+# refuses any tree that carries rust-toolchain* or .cargo/config*, because a toolchain file can
+# select a toolchain whose unstable keys run tree-controlled code at build time. This script is
+# the only reader of the pin. It installs the pinned toolchain (minimal profile, rustfmt and
+# clippy), checks that rustc reports it, and exports RUSTUP_TOOLCHAIN to $GITHUB_ENV so every
+# later step of the job uses it without changing rustup's default (goko's default stays stable).
+#
+# Outside GitHub Actions (GITHUB_ACTIONS != true) it is a no-op, so tools/local-gates.sh runs
+# it without touching the developer's rustup. Locally, pin your shell with
+# `rustup override set $(cat ci/rust-toolchain.version)` or run `cargo +<version>`.
+#
+# Called by scripts/ci-provision.sh (ci.yml, every runner) and directly by tui-matrix.yml and
+# portability.yml (GitHub-hosted Linux/macOS/Windows). Self-test: ci/test-ci-provision.sh.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if [ "${GITHUB_ACTIONS:-}" != "true" ]; then
+  echo "provision-toolchain: not in GitHub Actions; nothing to provision"
+  exit 0
+fi
+
+if [ ! -f ci/rust-toolchain.version ]; then
+  printf '%s\n' "::error::ci/rust-toolchain.version is missing; cannot pin the Rust toolchain"
+  exit 1
+fi
+version=$(cat ci/rust-toolchain.version)
+version=${version%$'\r'}
+if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  printf '%s\n' "::error::ci/rust-toolchain.version does not pin an exact version (got '$version')"
+  exit 1
+fi
+
+# `toolchain install` never touches rustup's default; on an installed toolchain it is a no-op.
+rustup toolchain install "$version" --profile minimal -c rustfmt -c clippy
+export RUSTUP_TOOLCHAIN="$version"
+rustc_version=$(rustc --version)
+case "$rustc_version" in
+  "rustc $version "*) echo "provision-toolchain: $rustc_version" ;;
+  *) printf '%s\n' "::error::rustc reports '$rustc_version', expected $version"; exit 1 ;;
+esac
+if [ -z "${GITHUB_ENV:-}" ] || [ "${GITHUB_ENV//[[:cntrl:]]/}" != "$GITHUB_ENV" ]; then
+  printf '%s\n' "::error::GITHUB_ENV is unset or holds a control character; RUSTUP_TOOLCHAIN cannot reach later steps"
+  exit 1
+fi
+# Git Bash on Windows reports GITHUB_ENV as a D:\... path; forward slashes let bash append to it.
+printf 'RUSTUP_TOOLCHAIN=%s\n' "$version" >> "${GITHUB_ENV//\\//}"

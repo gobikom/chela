@@ -119,6 +119,10 @@ EXTERNAL_TOOLS="jq yq"
 #                                run outside a hosted runner is its no-op arm — no module, no
 #                                tool. (ci/test-runs-on-split.sh is NOT listed: it needs PyYAML
 #                                and hard-fails without it.)
+#   provision-toolchain.sh       bash + rustup: installs the toolchain pinned by
+#                                ci/rust-toolchain.version and exports RUSTUP_TOOLCHAIN; a
+#                                no-arg run outside GitHub Actions is its no-op arm — no
+#                                third-party module (chela#146).
 #   test-ci-provision.sh         its self-test: bash + coreutils (sed, grep) over stubs in
 #                                scratch dirs; no python, no network, no sudo.
 NO_DEPS_ALLOWLIST="
@@ -147,6 +151,7 @@ scripts/repro-busy-paste.sh
 ci/test-ci-selftest-scope.sh
 scripts/ci-provision.sh
 ci/test-ci-provision.sh
+ci/provision-toolchain.sh
 "
 # chela#876 PR-A: repro-busy-paste.sh is a repro TOOL, not a gate — it exits 0 by
 # design when any prerequisite (CHELA_REPRO=1 opt-in, tmux, a built CHELA_BIN) is

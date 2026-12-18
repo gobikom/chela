@@ -2,21 +2,26 @@
 # Self-test for scripts/ci-provision.sh (CI-HOSTED).
 #
 # Invariant: outside GitHub Actions the script changes nothing; on a self-hosted runner (goko)
-# it only installs the toolchain pinned by rust-toolchain.toml (fix round 2, review I3); every
-# other change is hosted-only; and it downloads nothing (bun went with the vendored gate-skill
-# tests, B2-P0). sudo, apt-get, rustup, curl, df, docker, ... are stubs that log every call.
+# it only installs the toolchain pinned by ci/rust-toolchain.version and exports
+# RUSTUP_TOOLCHAIN (fix round 2, review I3; chela#146); every other change is hosted-only; and
+# it downloads nothing (bun went with the vendored gate-skill tests, B2-P0). sudo, apt-get,
+# rustup, curl, df, docker, ... are stubs that log every call.
 #   P1, P3 no-op: no GITHUB_ACTIONS, and the hosted marker outside Actions, each exit 0 and
 #          invoke no tool.
+#   P1b    a direct local run of ci/provision-toolchain.sh is a no-op.
 #   P2     self-hosted runner: exactly the pinned toolchain install (`rustup toolchain install
 #          <pin> --profile minimal -c rustfmt -c clippy`, never `rustup default`) and the
-#          rustc version check; no sudo, apt, sysctl, curl, df, docker, nothing exported.
+#          rustc version check; no sudo, apt, sysctl, curl, df, docker; RUSTUP_TOOLCHAIN is
+#          exported through GITHUB_ENV so later steps use the pin (B2).
 #   P2b    self-hosted runner with --system (bench.yml on goko): no tool at all.
-#   P7     hosted end to end over stubs: the toolchain named by rust-toolchain.toml is
-#          installed, and nothing is downloaded, unpacked or installed — no curl, no wget,
-#          no unzip, no $HOME/.bun (B2-P0).
+#   P7     hosted end to end over stubs: the toolchain named by ci/rust-toolchain.version is
+#          installed and RUSTUP_TOOLCHAIN exported, and nothing is downloaded, unpacked or
+#          installed — no curl, no wget, no unzip, no $HOME/.bun (B2-P0).
 #   P8     hosted: a rustc that does not report the pinned version fails the job before
 #          anything is downloaded.
-#   P9     the pin itself: rust-toolchain.toml names an exact version.
+#   P9     the pin itself: ci/rust-toolchain.version names an exact version (B3: a malformed
+#          pin fails before installing; B4: no rust-toolchain* or .cargo/config* file is
+#          tracked, chela-deploy rule I9).
 #   P10    hosted --system (bench.yml): apt packages and sysctls only; no toolchain.
 #   P11    an unknown argument is a usage error (exit 2) that changes nothing.
 #   P12    hosted, full (fix round 1, the Bus-error link): `df -h /`, then the unused SDKs are
@@ -28,6 +33,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/ci-provision.sh"
+PIN_FILE="$PWD/ci/rust-toolchain.version"
+CHAN=$(cat "$PIN_FILE" 2>/dev/null || true)
+CHAN=${CHAN%$'\r'}
 SCRATCH=$(mktemp -d)
 trap 'rm -rf -- "${SCRATCH:?}"' EXIT
 FAILS=0
@@ -75,15 +83,20 @@ noop() { # noop <case> NAME=value...
   fi
 }
 noop P1-local
+CASES=$((CASES + 1))
+: > "$LOG"
+if OUT=$(env -i PATH="$STUBS:/usr/bin:/bin" HOME="$SCRATCH/home" bash "$PWD/ci/provision-toolchain.sh" 2>&1) \
+  && [ ! -s "$LOG" ] && [ "$OUT" = "provision-toolchain: not in GitHub Actions; nothing to provision" ]; then
+  pass "P1b-provision-toolchain-local: no-op, no tool invoked"
+else fail "P1b: local run touched a tool or printed '$OUT'"; fi
 ENVF2="$SCRATCH/github-env-p2"
 : > "$ENVF2"
 if run P2-self-hosted-toolchain-only 0 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted \
   RUNNER_NAME=goko-runner-chela GITHUB_ENV="$ENVF2"; then
-  CHAN=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
   if [ "$(cat "$LOG")" != "rustup toolchain install $CHAN --profile minimal -c rustfmt -c clippy
 rustc --version" ]; then fail "P2: calls were not exactly the toolchain install and check: $(cat "$LOG")"
-  elif [ -s "$ENVF2" ]; then fail "P2: GITHUB_ENV was written: $(cat "$ENVF2")"
-  else pass "P2-self-hosted-toolchain-only: pinned toolchain installed, nothing else"; fi
+  elif [ "$(cat "$ENVF2")" != "RUSTUP_TOOLCHAIN=$CHAN" ]; then fail "P2: GITHUB_ENV holds '$(cat "$ENVF2")', expected RUSTUP_TOOLCHAIN=$CHAN"
+  else pass "P2-self-hosted-toolchain-only: pinned toolchain installed, RUSTUP_TOOLCHAIN exported, nothing else"; fi
 fi
 if run P2b-self-hosted-system 0 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted -- --system; then
   if [ -s "$LOG" ]; then fail "P2b: a tool was invoked: $(cat "$LOG")"
@@ -92,7 +105,7 @@ fi
 noop P3-marker-outside-actions RUNNER_ENVIRONMENT=github-hosted
 
 # P7: hosted, full: the pinned toolchain, and no download of any kind (B2-P0 dropped bun).
-CHANNEL=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+CHANNEL=$CHAN
 ENVF7="$SCRATCH/github-env-p7"
 : > "$ENVF7"
 if run P7-hosted-no-download 0 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_ENV="$ENVF7"; then
@@ -101,7 +114,10 @@ if run P7-hosted-no-download 0 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hos
   elif grep -q '^curl \|^wget \|^unzip \|^install ' "$LOG"; then fail "P7: something was downloaded or installed: $(cat "$LOG")"
   elif [ -e "$SCRATCH/home/.bun" ]; then fail "P7: \$HOME/.bun was created"
   elif grep -qi 'bun' <<<"$OUT"; then fail "P7: output mentions bun: $OUT"
-  else pass "P7-hosted-no-download: toolchain $CHANNEL installed, nothing downloaded"; fi
+  elif [ "$(cat "$ENVF7")" != "RUSTUP_TOOLCHAIN=$CHANNEL
+CARGO_PROFILE_DEV_DEBUG=line-tables-only
+CARGO_PROFILE_TEST_DEBUG=line-tables-only" ]; then fail "P7: GITHUB_ENV holds '$(cat "$ENVF7")'"
+  else pass "P7-hosted-no-download: toolchain $CHANNEL installed, RUSTUP_TOOLCHAIN exported, nothing downloaded"; fi
 fi
 
 # P8: hosted, wrong rustc.
@@ -129,7 +145,8 @@ if run P12-hosted-disk-and-debuginfo 0 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=gi
   order=$( (grep -nE '^df -h /$|^sudo rm -rf |^docker image prune -af$' "$LOG" || true) | cut -d: -f2- | tr '\n' '|')
   if [ "$order" != "df -h /|sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL|docker image prune -af|df -h /|" ]; then
     fail "P12: cleanup calls or their order: '$order'"
-  elif [ "$(cat "$ENVF")" != "CARGO_PROFILE_DEV_DEBUG=line-tables-only
+  elif [ "$(cat "$ENVF")" != "RUSTUP_TOOLCHAIN=$CHANNEL
+CARGO_PROFILE_DEV_DEBUG=line-tables-only
 CARGO_PROFILE_TEST_DEBUG=line-tables-only" ]; then fail "P12: GITHUB_ENV holds '$(cat "$ENVF")'"
   else pass "P12-hosted-disk-and-debuginfo: df, SDKs removed, docker pruned, df; line-tables-only exported"; fi
 fi
@@ -145,11 +162,43 @@ if run P11-bad-arg 2 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted -- --b
   else pass "P11-bad-arg: usage error, nothing invoked"; fi
 fi
 
+# B3: a malformed pin fails loudly before anything is installed.
+B3TREE="$SCRATCH/b3"
+mkdir -p "$B3TREE/ci" "$B3TREE/scripts"
+cp scripts/ci-provision.sh "$B3TREE/scripts/"
+cp ci/provision-toolchain.sh "$B3TREE/ci/"
+printf '1.98\n' > "$B3TREE/ci/rust-toolchain.version"
+B3_ENV="$SCRATCH/github-env-b3"
+: > "$B3_ENV"
+CASES=$((CASES + 1))
+: > "$LOG"
+B3_EC=0
+B3_OUT=$(env -i PATH="$STUBS:/usr/bin:/bin" HOME="$SCRATCH/home" STUB_RUSTC="rustc 1.98.1 (stub)" \
+  GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted GITHUB_ENV="$B3_ENV" \
+  bash "$B3TREE/scripts/ci-provision.sh" 2>&1) || B3_EC=$?
+if [ "$B3_EC" -ne 1 ]; then fail "B3: exit $B3_EC, expected 1: $B3_OUT"
+elif grep -q '^rustup ' "$LOG"; then fail "B3: installed a toolchain from a malformed pin: $(cat "$LOG")"
+elif [ -s "$B3_ENV" ]; then fail "B3: exported RUSTUP_TOOLCHAIN from a malformed pin: $(cat "$B3_ENV")"
+elif grep -qF "::error::ci/rust-toolchain.version does not pin an exact version (got '1.98')" <<<"$B3_OUT"; then
+  pass "B3-malformed-pin: refused before installing"
+else fail "B3: wrong message: $B3_OUT"; fi
+
 # P9: the pin.
 CASES=$((CASES + 1))
-if [[ "$CHANNEL" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  pass "P9-pin: toolchain $CHANNEL is exact"
-else fail "P9-pin: rust-toolchain.toml channel '$CHANNEL' is not exact"; fi
+if [[ "$CHAN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  pass "P9-pin: toolchain $CHAN is exact"
+else fail "P9-pin: ci/rust-toolchain.version pin '$CHAN' is not exact"; fi
+
+# B4: the tree carries no rust-toolchain* or .cargo/config* file. chela-deploy (rule I9) refuses
+# any such file, and rust-toolchain.toml would silently override RUSTUP_TOOLCHAIN. Scans the
+# working tree (not the index) so a deletion is seen before it is committed.
+CASES=$((CASES + 1))
+forbidden=$(find . -path ./.git -prune -o -path ./target -prune -o \
+  \( -name 'rust-toolchain' -o -name 'rust-toolchain.toml' \
+     -o -path '*/.cargo/config' -o -path '*/.cargo/config.*' \) -print | sort || true)
+if [ -n "$forbidden" ]; then
+  fail "B4-no-toolchain-file: path(s) refused by chela-deploy I9: $forbidden"
+else pass "B4-no-toolchain-file: no rust-toolchain* or .cargo/config* file in the tree"; fi
 
 echo
 if [ "$FAILS" -ne 0 ]; then

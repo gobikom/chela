@@ -35,7 +35,8 @@ on:
       - 'crates/chela-transport/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - 'rust-toolchain*'
+      - 'ci/rust-toolchain.version'
+      - 'ci/provision-toolchain.sh'
       - '.github/workflows/tui-matrix.yml'
   push:
     branches: [main]
@@ -44,7 +45,8 @@ on:
       - 'crates/chela-transport/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - 'rust-toolchain*'
+      - 'ci/rust-toolchain.version'
+      - 'ci/provision-toolchain.sh'
       - '.github/workflows/tui-matrix.yml'
   schedule:
     # Weekly, Sunday 03:00 BKK (UTC+7) (was daily; Actions-cost batch, นุด 2026-11-25: macOS
@@ -96,8 +98,14 @@ jobs:
         with:
           # No later step needs git auth; keep the token out of .git/config while PR code builds.
           persist-credentials: false
-      # The hosted images ship rustup with a stable toolchain; print it so a red run names
-      # the compiler it used. No third-party setup action: nothing new to pin or trust.
+      # The pin lives in ci/rust-toolchain.version (not rust-toolchain.toml: chela-deploy rule I9
+      # refuses that file, chela#146). The hosted images ship rustup; the shared script installs
+      # the pinned toolchain, exports RUSTUP_TOOLCHAIN for the build and test steps, and checks
+      # rustc. No third-party setup action: nothing new to pin or trust.
+      - name: provision toolchain
+        shell: bash
+        run: bash ci/provision-toolchain.sh
+      # Print the compiler the build uses so a red run names it.
       - name: toolchain
         shell: bash
         run: rustc --version && cargo --version

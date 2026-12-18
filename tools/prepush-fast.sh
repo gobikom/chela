@@ -8,8 +8,9 @@
 #   4. cargo clippy --workspace --all-targets --locked -- -D warnings
 #   5. cargo test --locked -p <pkg> for each crates/<dir> the branch touches, renames
 #      included (--workspace when a build input outside crates/ changed — Cargo.toml,
-#      Cargo.lock, .cargo/, rust-toolchain*, clippy/rustfmt config, vendor/ — or the diff
-#      cannot be computed; skipped when nothing of the kind changed). Crates that depend
+#      Cargo.lock, .cargo/, rust-toolchain*, ci/rust-toolchain.version,
+#      ci/provision-toolchain.sh, clippy/rustfmt config, vendor/ — or the diff cannot be
+#      computed; skipped when nothing of the kind changed). Crates that depend
 #      on a touched crate are NOT tested; CI's full test run covers them.
 #
 # Usage: tools/prepush-fast.sh [--dry-run] [--base <ref>]     (default base: origin/main)
@@ -45,7 +46,7 @@ else
   while IFS= read -r -d '' path; do
     case "$path" in
       # Build inputs outside crates/: every crate may be affected.
-      Cargo.toml|Cargo.lock|.cargo/*|rust-toolchain*|clippy.toml|.clippy.toml|rustfmt.toml|.rustfmt.toml|vendor/*)
+      Cargo.toml|Cargo.lock|.cargo/*|rust-toolchain*|ci/rust-toolchain.version|ci/provision-toolchain.sh|clippy.toml|.clippy.toml|rustfmt.toml|.rustfmt.toml|vendor/*)
         TEST_SCOPE=workspace ;;
       crates/*/*)
         dir=${path#crates/}; dir=${dir%%/*}
