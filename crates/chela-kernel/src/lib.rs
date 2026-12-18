@@ -58,7 +58,9 @@ pub use conversation::{
     UserShellLedger, UserShellOutcome, UserShellRun, DONE_TOOL, READ_FILE_BLOCK_IDS,
     USER_SHELL_OUTPUT_MAX_BYTES, USER_SHELL_SHAREABLE,
 };
-pub use gate::{Composed, Gate, GateCtx, GateDecision, GatePoint, Verdict};
+pub use gate::{
+    Composed, Gate, GateCtx, GateDecision, GateError, GatePoint, Verdict, REASON_MAX_BYTES,
+};
 pub use permissions::{PermissionMode, PermissionOutcome, PermissionPolicy};
 pub use prompt::{
     load_system_prompt, model_guidance_sections, place_spawn_policy, prepend_bullets,

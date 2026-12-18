@@ -10,16 +10,21 @@
 //! forever is not defended here (P5-b may add a watchdog).
 //!
 //! **Fail-closed:** [`Composed::decide`] asks every gate (no short-circuit, so the
-//! audit trail can name them all), maps an `Err` to `Deny("gate_error:<id>")` and a
-//! panic to `Deny("gate_panic:<id>")`, and the most severe decision wins (ties go to
-//! the first gate in order). With no gates the default policy applies: `Irreversible`
-//! needs a human, `Dispatch`/`Accept` allow. With gates present an `Irreversible`
-//! `Allow` additionally needs an explicit `Allow` from a gate named in the allowlist
-//! passed to [`Composed::with_irreversible_approvers`].
+//! audit trail can name them all), calls [`Gate::id`] inside the same
+//! `catch_unwind` as [`Gate::decide`], maps an `Err` to `Deny("gate_error:<id>")`
+//! and a panic to `Deny("gate_panic:<id>")` (a panicking `id` uses the fallback id
+//! `gate#<index>` and still consults the remaining gates), and the most severe
+//! decision wins (ties go to the first gate in order). With no gates the default
+//! policy applies: `Irreversible` needs a human, `Dispatch`/`Accept` allow. With
+//! gates present an `Irreversible` `Allow` additionally needs an explicit `Allow`
+//! from a gate named in the allowlist passed to
+//! [`Composed::with_irreversible_approvers`].
 //!
-//! Reasons may later carry agent-influenced text, so every reason is sanitized to
-//! one printable line (control characters become spaces) and capped at
-//! [`REASON_MAX_BYTES`] bytes on a character boundary.
+//! Reasons may later carry agent-influenced text, so every reason — and every
+//! [`Verdict::by`] (gate id, approver id or `"default"`) — is sanitized to one
+//! printable line (control characters, bidi controls, line/paragraph separators
+//! and BOM become spaces) and capped at [`REASON_MAX_BYTES`] bytes on a character
+//! boundary. (The approver allowlist is matched against the raw gate id.)
 
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -135,48 +140,67 @@ impl Composed {
         if self.gates.is_empty() {
             return default_verdict(ctx.point);
         }
-        let mut outcomes: Vec<(&str, GateDecision)> = Vec::with_capacity(self.gates.len());
-        for gate in &self.gates {
-            let id = gate.id();
-            let decision = match catch_unwind(AssertUnwindSafe(|| gate.decide(ctx))) {
-                Ok(Ok(decision)) => sanitize_decision(decision),
-                Ok(Err(_)) => GateDecision::Deny(sanitize_reason(&format!("gate_error:{id}"))),
-                Err(_) => GateDecision::Deny(sanitize_reason(&format!("gate_panic:{id}"))),
+        let mut outcomes: Vec<(String, GateDecision)> = Vec::with_capacity(self.gates.len());
+        for (index, gate) in self.gates.iter().enumerate() {
+            let fallback = format!("gate#{index}");
+            // `id()` runs inside the same `catch_unwind` as `decide`; the id is kept
+            // when `decide` panics so the verdict still names the gate.
+            let mut id: Option<String> = None;
+            let decided = catch_unwind(AssertUnwindSafe(|| {
+                id = Some(gate.id().to_string());
+                gate.decide(ctx)
+            }));
+            let (id, decision) = match decided {
+                Ok(Ok(decision)) => (
+                    id.unwrap_or_else(|| fallback.clone()),
+                    sanitize_decision(decision),
+                ),
+                Ok(Err(_)) => {
+                    let id = id.unwrap_or_else(|| fallback.clone());
+                    let decision = GateDecision::Deny(sanitize_reason(&format!("gate_error:{id}")));
+                    (id, decision)
+                }
+                Err(_) => {
+                    let id = id.unwrap_or_else(|| fallback.clone());
+                    let decision = GateDecision::Deny(sanitize_reason(&format!("gate_panic:{id}")));
+                    (id, decision)
+                }
             };
             outcomes.push((id, decision));
         }
         // Most severe wins; ties go to the first gate in order.
-        let mut best: Option<(&str, &GateDecision)> = None;
-        for (id, decision) in &outcomes {
+        let mut best: Option<usize> = None;
+        for (index, (_, decision)) in outcomes.iter().enumerate() {
             let replace = match best {
-                Some((_, current)) => decision.severity() > current.severity(),
+                Some(current) => decision.severity() > outcomes[current].1.severity(),
                 None => true,
             };
             if replace {
-                best = Some((id, decision));
+                best = Some(index);
             }
         }
-        let Some((by, decision)) = best else {
+        let Some(best) = best else {
             return default_verdict(ctx.point);
         };
+        let (by, decision) = &outcomes[best];
         if ctx.point == GatePoint::Irreversible && decision.is_allow() {
             let approver = outcomes
                 .iter()
                 .find(|(id, outcome)| {
-                    outcome.is_allow() && self.irreversible_approvers.contains(*id)
+                    outcome.is_allow() && self.irreversible_approvers.contains(id)
                 })
-                .map(|(id, _)| *id);
+                .map(|(id, _)| id);
             return match approver {
                 Some(id) => Verdict {
                     decision: GateDecision::Allow,
-                    by: id.to_string(),
+                    by: sanitize_reason(id),
                 },
                 None => default_verdict(GatePoint::Irreversible),
             };
         }
         Verdict {
             decision: decision.clone(),
-            by: by.to_string(),
+            by: sanitize_reason(by),
         }
     }
 }
@@ -191,7 +215,7 @@ fn default_verdict(point: GatePoint) -> Verdict {
     };
     Verdict {
         decision,
-        by: "default".to_string(),
+        by: sanitize_reason("default"),
     }
 }
 
@@ -204,18 +228,38 @@ fn sanitize_decision(decision: GateDecision) -> GateDecision {
     }
 }
 
-/// One printable line of at most [`REASON_MAX_BYTES`] bytes: control characters
-/// become spaces, and the cap never splits a UTF-8 character.
+/// One printable line of at most [`REASON_MAX_BYTES`] bytes: control characters,
+/// bidi controls, line/paragraph separators and BOM become spaces, and the cap
+/// never splits a UTF-8 character.
 fn sanitize_reason(reason: &str) -> String {
     let mut out = String::new();
     for ch in reason.chars() {
-        let ch = if ch.is_control() { ' ' } else { ch };
+        let ch = if ch.is_control() || is_bidi_or_line_separator(ch) {
+            ' '
+        } else {
+            ch
+        };
         if out.len() + ch.len_utf8() > REASON_MAX_BYTES {
             break;
         }
         out.push(ch);
     }
     out
+}
+
+/// Whether `ch` is a bidirectional control, a line/paragraph separator or a BOM.
+fn is_bidi_or_line_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2028}'
+            | '\u{2029}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{061C}'
+            | '\u{FEFF}'
+    )
 }
 
 #[cfg(test)]
@@ -272,6 +316,22 @@ mod tests {
                 Answer::Error(message) => Err(GateError(message.to_string())),
                 Answer::Panic => panic!("stub gate panic"),
             }
+        }
+    }
+
+    /// A gate whose `id()` panics; `decide` counts a call and allows.
+    struct PanicIdGate {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Gate for PanicIdGate {
+        fn id(&self) -> &str {
+            panic!("stub id panic")
+        }
+
+        fn decide(&self, _ctx: &GateCtx<'_>) -> Result<GateDecision, GateError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(GateDecision::Allow)
         }
     }
 
@@ -521,6 +581,128 @@ mod tests {
         };
         assert_eq!(reason.len(), 200);
         assert_eq!(reason.chars().count(), 100);
+
+        // 3-byte and 4-byte characters straddling byte 200: a character that does
+        // not fit whole is dropped rather than split.
+        let composed = Composed::new(gates(vec![StubGate::new(
+            "utf8-3",
+            Answer::Deny(Box::leak(format!("{}€", "a".repeat(199)).into_boxed_str())),
+        )]));
+        let verdict = composed.decide(&ctx(GatePoint::Dispatch));
+        let GateDecision::Deny(reason) = verdict.decision else {
+            panic!("expected Deny");
+        };
+        assert_eq!(reason, "a".repeat(199));
+        assert_eq!(reason.len(), 199);
+
+        let composed = Composed::new(gates(vec![StubGate::new(
+            "utf8-3-fits",
+            Answer::Deny(Box::leak(format!("{}€", "a".repeat(197)).into_boxed_str())),
+        )]));
+        let verdict = composed.decide(&ctx(GatePoint::Dispatch));
+        let GateDecision::Deny(reason) = verdict.decision else {
+            panic!("expected Deny");
+        };
+        assert_eq!(reason.len(), 200);
+        assert!(reason.ends_with('€'));
+
+        let composed = Composed::new(gates(vec![StubGate::new(
+            "utf8-4",
+            Answer::Deny(Box::leak(format!("{}😀", "a".repeat(197)).into_boxed_str())),
+        )]));
+        let verdict = composed.decide(&ctx(GatePoint::Dispatch));
+        let GateDecision::Deny(reason) = verdict.decision else {
+            panic!("expected Deny");
+        };
+        assert_eq!(reason, "a".repeat(197));
+        assert_eq!(reason.len(), 197);
+    }
+
+    // T13
+    #[test]
+    fn t13_id_panic_is_deny_with_fallback_id_and_other_gates_consulted() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let composed = Composed::new(vec![
+            Box::new(PanicIdGate {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }) as Box<dyn Gate>,
+            Box::new(StubGate::counted(
+                "allow-after",
+                Answer::Allow,
+                Arc::clone(&calls),
+            )) as Box<dyn Gate>,
+        ]);
+        let verdict = composed.decide(&ctx(GatePoint::Dispatch));
+        assert_eq!(
+            verdict.decision,
+            GateDecision::Deny("gate_panic:gate#0".to_string())
+        );
+        assert_eq!(verdict.by, "gate#0");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The fallback id carries the gate's index.
+        let composed = Composed::new(vec![
+            Box::new(StubGate::new("allow-first", Answer::Allow)) as Box<dyn Gate>,
+            Box::new(PanicIdGate {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }) as Box<dyn Gate>,
+        ]);
+        let verdict = composed.decide(&ctx(GatePoint::Accept));
+        assert_eq!(
+            verdict.decision,
+            GateDecision::Deny("gate_panic:gate#1".to_string())
+        );
+        assert_eq!(verdict.by, "gate#1");
+    }
+
+    // T14
+    #[test]
+    fn t14_reason_replaces_bidi_line_separators_and_bom() {
+        let dirty = format!(
+            "a{}b{}c{}d{}e{}f{}g{}h{}i{}j{}k",
+            '\u{2028}',
+            '\u{2029}',
+            '\u{200E}',
+            '\u{200F}',
+            '\u{202A}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{061C}',
+            '\u{FEFF}',
+        );
+        let composed = Composed::new(gates(vec![StubGate::new(
+            "bidi",
+            Answer::Deny(Box::leak(dirty.into_boxed_str())),
+        )]));
+        let verdict = composed.decide(&ctx(GatePoint::Dispatch));
+        assert_eq!(
+            verdict.decision,
+            GateDecision::Deny("a b c d e f g h i j k".to_string())
+        );
+    }
+
+    // T15
+    #[test]
+    fn t15_verdict_by_is_sanitized_and_capped() {
+        let composed = Composed::new(gates(vec![StubGate::new("bad\nid", Answer::Deny("no"))]));
+        let verdict = composed.decide(&ctx(GatePoint::Dispatch));
+        assert_eq!(verdict.by, "bad id");
+
+        let composed = Composed::new(gates(vec![StubGate::new(
+            Box::leak("x".repeat(250).into_boxed_str()),
+            Answer::Deny("no"),
+        )]));
+        let verdict = composed.decide(&ctx(GatePoint::Dispatch));
+        assert_eq!(verdict.by.len(), 200);
+        assert!(verdict.by.chars().all(|c| c == 'x'));
+
+        // The approver id reported in `by` is sanitized too.
+        let composed = Composed::new(gates(vec![StubGate::new("approver\nid", Answer::Allow)]))
+            .with_irreversible_approvers(&["approver\nid"]);
+        let verdict = composed.decide(&ctx(GatePoint::Irreversible));
+        assert_eq!(verdict.decision, GateDecision::Allow);
+        assert_eq!(verdict.by, "approver id");
     }
 
     // T12
