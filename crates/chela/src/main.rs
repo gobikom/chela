@@ -4192,6 +4192,8 @@ fn subagent_ceiling(
         profile: options.profile.clone(),
         trusted_paths: roots.to_vec(),
         task_state_root: Some(task_state_root.clone()),
+        // chela#131 v3: the child inherits this exact mailbox root (render-owned env).
+        ping_reply_root: confinement.mailbox_root().map(std::path::Path::to_path_buf),
         sandbox: (options.sandbox_preset.or(config.sandbox_preset()))
             .map(|s| s.as_str().to_owned()),
         gh_flags: gh.flags(),
@@ -4234,6 +4236,45 @@ fn subagent_roots_canonical(subagent: bool, roots: &[String]) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+/// chela#131 v3: the ping-reply mailbox root, derived ONCE at startup. A subagent takes the
+/// exact string its parent rendered ([`chela_kernel::capability::PING_REPLY_ROOT_ENV`],
+/// checked canonical at admit) and derives nothing; otherwise `<scratch>/task-state/
+/// ping-reply` when hermetic, else `<HOME>/.task-state/ping-reply` from the one read of HOME
+/// here (the cross-tool `/ping` convention; `CHELA_HOME` is not consulted), made and proved
+/// its own real path. Any failure turns the mailbox off (`None`) with one warning, and every
+/// mailbox consumer then refuses with one message; the session itself still starts.
+fn startup_mailbox_root(
+    subagent: bool,
+    hermetic: bool,
+    task_state_root: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    use chela_kernel::capability::PING_REPLY_ROOT_ENV;
+    use chela_tools::file_ops::{establish_mailbox_root, mailbox_root_from};
+    let root = if subagent {
+        match std::env::var_os(PING_REPLY_ROOT_ENV).map(std::path::PathBuf::from) {
+            Some(root) if root.is_absolute() => Ok(root),
+            Some(_) => Err(format!("{PING_REPLY_ROOT_ENV} is not absolute")),
+            None => Err(format!("the parent rendered no {PING_REPLY_ROOT_ENV}")),
+        }
+    } else if hermetic {
+        task_state_root
+            .ok_or_else(|| "no hermetic task-state root".to_string())
+            .and_then(|ts| mailbox_root_from(Some(ts), None))
+            .and_then(|lexical| establish_mailbox_root(&lexical))
+    } else {
+        let home = std::env::var_os("HOME");
+        mailbox_root_from(None, home.as_deref())
+            .and_then(|lexical| establish_mailbox_root(&lexical))
+    };
+    root.map_err(|why| {
+        eprintln!(
+            "[mailbox] WARNING: the ping-reply mailbox is off ({why}); agent_send, await_reply, \
+             ping_reply and the delegation callback's reply file refuse"
+        );
+    })
+    .ok()
 }
 
 /// The file-tool confinement over the default task-state root (first) and `trusted`. Without
@@ -5531,26 +5572,13 @@ fn build_runtime_with_emitter(
     // missing so the ping-reply path works on a fresh box; operator-supplied
     // roots must already exist — a typo'd path fails loudly at startup, not
     // silently at first write.
-    let home = chela_kernel::default_home().unwrap_or_else(|error| {
-        let fallback = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("/"));
+    // chela#131 A3: one derivation (`default_task_state_root`), shared with the tests.
+    let (task_state_root, warning) =
+        chela_tools::file_ops::default_task_state_root(options.hermetic.as_deref());
+    if let Some(warning) = warning {
         // chela#132: name the fallback rather than granting a silent $HOME or `/` root.
-        eprintln!(
-            "[trusted_path] WARNING: cannot resolve the chela home ({error}); \
-             using {fallback:?} as the parent of the default task-state root"
-        );
-        fallback
-    });
-    let task_state_root = home
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or(home)
-        .join(".task-state");
-    let task_state_root = options
-        .hermetic
-        .as_ref()
-        .map_or(task_state_root, |scratch| scratch.join("task-state"));
+        eprintln!("{warning}");
+    }
     use chela_kernel::capability as cap;
     let rendered = std::env::var_os(cap::SUBAGENT_ENV).map(|_| {
         let var = std::env::var_os;
@@ -5580,12 +5608,25 @@ fn build_runtime_with_emitter(
         Err(error) => return Err(fail(&emitter, ExitCode::Internal, "trusted_path", &error)),
     };
     use chela_tools::file_ops::ConfinementContext;
+    // chela#131 v3 (mailbox-root-single-source): the ping-reply mailbox root, fixed ONCE here
+    // and stored beside the task-state root; every reply-path consumer takes it from there.
+    let mailbox_root = startup_mailbox_root(
+        subagent,
+        options.hermetic.is_some(),
+        confinement.task_state_root(),
+    );
     let confinement = ConfinementContext {
         paid_budget_dir: config
             .paid_budget_host_home()
             .map(|home| home.join(".chela")),
+        mailbox_root,
         ..confinement
     };
+    // chela#131 v3 (C3): the delegation callback writes its reply file under this stored
+    // mailbox root, the one the tools use. Set once per process, here, from the confinement.
+    if let Some(root) = confinement.mailbox_root() {
+        let _ = STORED_MAILBOX_ROOT.set(root.to_path_buf());
+    }
     let hermetic = options.hermetic.is_some(); // chela#629: --self-test never looks above its scratch dir
     let scope = instruction_scope(hermetic, options.no_user_instructions);
     let (mut system_prompt, layers) = match chela_kernel::prompt::load_system_prompt_with_layers(
@@ -10200,6 +10241,17 @@ fn switch_model_with_guidance(
     }
 }
 
+/// chela#131 v3 (C3): the stored ping-reply mailbox root (`ConfinementContext::mailbox_root`),
+/// recorded once at startup; the delegation callback's only reply root, the same value the
+/// tools use. Unset (no mailbox root, or a session built without confinement): the callback
+/// writes no reply file and its inject says so (`FileSkipped`).
+static STORED_MAILBOX_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The stored mailbox root for the callback, if this process recorded one.
+fn stored_mailbox_root() -> Option<&'static std::path::Path> {
+    STORED_MAILBOX_ROOT.get().map(std::path::PathBuf::as_path)
+}
+
 /// chela#347 (AC3): the delegation callback safety net, shared by BOTH CLI
 /// entry points. If a delegation was detected and the callback AC was never
 /// passed, the caller still learns the terminal state: the durable reply file
@@ -10230,7 +10282,8 @@ fn send_pending_delegation_callback(
         return;
     }
     let (outcome_word, detail) = delegation_callback_outcome(outcome, state.phase.as_str());
-    match chela_kernel::send_delegation_callback(delegation, outcome_word, &detail) {
+    let root = stored_mailbox_root();
+    match chela_kernel::send_delegation_callback(delegation, root, outcome_word, &detail) {
         Ok(
             chela_kernel::CallbackWriteOutcome::Wrote
             | chela_kernel::CallbackWriteOutcome::TmuxOnly,
@@ -10244,6 +10297,17 @@ fn send_pending_delegation_callback(
         Ok(chela_kernel::CallbackWriteOutcome::PreservedExisting) => {
             eprintln!(
                 "[chela] auto-callback skipped for {} — existing reply preserved (first-writer-wins)",
+                delegation.caller
+            );
+            runtime.mark_callback_ac_passed();
+        }
+        // chela#131 v3: never "sent" without a file. The sender's inject named the refusal,
+        // so the AC is passed (a re-send would repeat the same refusal), but the log says the
+        // reply file was NOT written.
+        Ok(chela_kernel::CallbackWriteOutcome::FileSkipped(reason)) => {
+            eprintln!(
+                "[chela] auto-callback: inject delivered to {} [{outcome_word}], reply file NOT \
+                 written: {reason}",
                 delegation.caller
             );
             runtime.mark_callback_ac_passed();
@@ -10266,7 +10330,12 @@ fn make_panic_delegation_callback(
     let caller = delegation.caller.clone();
     Some(Box::new(move || {
         let detail = "PANIC — turn panicked before completion";
-        match chela_kernel::send_delegation_callback(&delegation, "BLOCKED", detail) {
+        let root = stored_mailbox_root();
+        match chela_kernel::send_delegation_callback(&delegation, root, "BLOCKED", detail) {
+            Ok(chela_kernel::CallbackWriteOutcome::FileSkipped(reason)) => eprintln!(
+                "[chela] panic-path auto-callback: inject delivered to {caller} [BLOCKED], \
+                 reply file NOT written: {reason}"
+            ),
             Ok(_) => eprintln!("[chela] panic-path auto-callback sent to {caller} [BLOCKED]"),
             Err(e) => eprintln!("[chela] panic-path auto-callback failed: {e}"),
         }
@@ -11171,6 +11240,7 @@ mod tests {
             root: PathBuf::from("/workspace"),
             trusted_paths: vec![],
             paid_budget_dir: Some(PathBuf::from("/home/operator/.chela")),
+            mailbox_root: None,
         };
         assert!(super::paid_budget_warning(None, &ctx, false).is_none());
         assert!(super::paid_budget_warning(Some(50_000), &ctx, true).is_none());
@@ -12559,6 +12629,7 @@ mod tests {
             profile: None,
             trusted_paths: vec![],
             task_state_root: None,
+            ping_reply_root: None,
             sandbox: None,
             gh_flags: vec![],
             tmux_flags: vec![],
@@ -20392,28 +20463,99 @@ truncated-stream gap"
     fn auto_callback_writes_file_end_to_end() {
         // The full AC3 data path: delegation info + unpassed callback AC →
         // send_delegation_callback writes the durable reply file.
-        // test_env_lock: this test swaps HOME; without the lock a sibling
-        // test's HOME mutation (EnvVarGuard in the policy-autodetect suite)
-        // can land between callback.rs's two HOME reads → "prefix not found"
-        // flakes under load (observed 1-in-60 on clean main, chela#346 R2).
+        // test_env_lock: this test swaps HOME and CHELA_HOME (env mutation).
         let _lock = test_env_lock();
         let _guard = HomeGuard;
         let home = tempfile_home();
-        let delegation = chela_context::DelegationInfo {
+        let delegation = |reply: &std::path::Path| chela_context::DelegationInfo {
             caller: "psak".to_string(),
             caller_tmux: None,
-            reply_path: Some("~/.task-state/ping-reply/psak/e2e".to_string()),
+            reply_path: Some(reply.display().to_string()),
             task_id: Some("tmux-347".to_string()),
             issue: None,
             repo: None,
             ping_form: false,
         };
-        chela_kernel::send_delegation_callback(&delegation, "DONE", "phase=done")
-            .expect("callback sends");
-        let written =
-            std::fs::read_to_string(home.join(".task-state/ping-reply/psak/e2e/reply.md"))
-                .expect("reply file");
+        // chela#131 v3 B1: CHELA_HOME apart from HOME. The mailbox root is the one startup
+        // fixes (`startup_mailbox_root`): `<HOME>/.task-state/ping-reply`, never the
+        // CHELA_HOME-derived task-state root; the reply lands under it.
+        let home = home.canonicalize().expect("canonical HOME");
+        let _home = EnvVarGuard::set("HOME", &home);
+        let chela_home = home.join("apart/x/.chela");
+        let _ch = EnvVarGuard::set("CHELA_HOME", &chela_home);
+        let (task_state, _) = chela_tools::file_ops::default_task_state_root(None);
+        assert_eq!(task_state, home.join("apart/x/.task-state"));
+        let root =
+            crate::startup_mailbox_root(false, false, Some(&task_state)).expect("mailbox root");
+        assert_eq!(root, home.join(".task-state/ping-reply"));
+        let reply = root.join("psak/e2e");
+        let sent = chela_kernel::send_delegation_callback(
+            &delegation(&reply),
+            Some(&root),
+            "DONE",
+            "phase=done",
+        );
+        assert_eq!(sent, Ok(chela_kernel::CallbackWriteOutcome::Wrote));
+        let written = std::fs::read_to_string(reply.join("reply.md")).expect("reply file");
         assert!(written.contains("[DELEGATE-DONE] task=tmux-347"));
+        assert!(
+            !task_state.exists(),
+            "the CHELA_HOME-derived task-state root must not be used"
+        );
+        // A path under the CHELA_HOME-derived root is outside the mailbox: refused.
+        let under_task_state = task_state.join("ping-reply/psak/e2e");
+        let refused = chela_kernel::send_delegation_callback(
+            &delegation(&under_task_state),
+            Some(&root),
+            "DONE",
+            "x",
+        )
+        .expect_err("outside the mailbox root");
+        assert!(
+            refused.contains("outside the ping-reply mailbox root"),
+            "{refused}"
+        );
+        assert!(!task_state.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// chela#131 v3: the startup sources of the mailbox root — hermetic scratch, a subagent's
+    /// rendered value taken verbatim (HOME not read), and B3: HOME unset or relative turns the
+    /// mailbox off (`None`), a rendered value that is missing or relative too.
+    #[test]
+    fn startup_mailbox_root_sources() {
+        use chela_kernel::capability::PING_REPLY_ROOT_ENV;
+        let _lock = test_env_lock();
+        let _guard = HomeGuard;
+        let home = tempfile_home().canonicalize().expect("canonical");
+        let scratch_ts = home.join("scratch/task-state");
+        let hermetic = crate::startup_mailbox_root(false, true, Some(&scratch_ts));
+        assert_eq!(hermetic, Some(scratch_ts.join("ping-reply")));
+        assert!(scratch_ts.join("ping-reply").is_dir(), "made at startup");
+        assert!(
+            !home.join(".task-state").exists(),
+            "HOME not used when hermetic"
+        );
+        {
+            let _parent = EnvVarGuard::set_str(PING_REPLY_ROOT_ENV, "/parent/ping-reply");
+            let _h = EnvVarGuard::set_str("HOME", "relative");
+            assert_eq!(
+                crate::startup_mailbox_root(true, false, None),
+                Some(std::path::PathBuf::from("/parent/ping-reply"))
+            );
+        }
+        {
+            let _parent = EnvVarGuard::set_str(PING_REPLY_ROOT_ENV, "rel/ping-reply");
+            assert_eq!(crate::startup_mailbox_root(true, false, None), None);
+        }
+        std::env::remove_var(PING_REPLY_ROOT_ENV);
+        assert_eq!(crate::startup_mailbox_root(true, false, None), None);
+        {
+            let _h = EnvVarGuard::set_str("HOME", "relative-home");
+            assert_eq!(crate::startup_mailbox_root(false, false, None), None);
+        }
+        std::env::remove_var("HOME");
+        assert_eq!(crate::startup_mailbox_root(false, false, None), None);
         let _ = std::fs::remove_dir_all(&home);
     }
 

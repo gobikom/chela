@@ -424,7 +424,8 @@
 # 15588 -> 15682 (chela#43 P3-b1c incl. fix round 1, after #133, loc_bump): +94, capability.rs I2-roots.
 # 15682 -> 15685 (chela#132, loc_bump): +3, capability.rs module doc takes glob_search off the swap-safe list. Measured on the merged tree via scripts/loc-gate.sh.
 # 15685 -> 15832 (chela#43 P3-a2b-1 incl. fix round 1, Refs #47, loc_bump): +147, capability.rs Ceiling::with_budget, the default-share carve at admit, carve charged on the final Ok of spawn_with and refunded on every early return or panic, pinned-unless-rendered task budget key. Measured on main dd7288c9 plus this change via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 15832
+# 15832 -> 16100 (chela#131 v3, Refs #141 #147, loc_bump): +268, callback.rs on the one ping-reply mailbox root: the fd walk write (openat O_NOFOLLOW, mkdirat, O_EXCL leaf, checked close) with a non-unix path fallback, typed refusals surfaced in the inject and the FileSkipped outcome, NO_MAILBOX_ROOT; capability.rs renders the mailbox root to a subagent (PING_REPLY_ROOT_ENV). Measured via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 16100
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -824,7 +825,8 @@ chela-kernel = 15832
 # (non-UTF-8 refused under a redactor), the spawn-budget charge note on every post-gate
 # refusal, mkdir_in doc placement and the post-mkdir canonicalize error context. Measured
 # 20867 at 44f28387, 20903 at this head via scripts/loc-gate.sh.
-chela-tools = 20903
+# 20903 -> 21938 (chela#131 v3, replaces #141 and #147, Refs #43, loc_bump): +1035, the #147 fd machinery carried over (+896: single-root context, no-follow leaf read/write with the atomic .consumed marker, ReplyScopeDir create and sweep through a dir handle) plus v3 (+139): ConfinementContext::mailbox_root, mailbox_root_from and establish_mailbox_root, mailbox_context, and ping_reply writing only inside the mailbox. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 21938
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1985,7 +1987,8 @@ chela-tui = 4500
 # 20211 -> 20224 (chela#43 P6-c0, loc_bump): exact +14 over the measured 20210, effective_ledger_digest.
 # 20224 -> 20332 (chela#43 P3-b1c incl. fix round 1, after #133, loc_bump): +108, main.rs startup_confinement and subagent_confinement.
 # 20332 -> 20355 (chela#132, loc_bump): +23, children's root_ids count and non-UTF-8 diagnosis, the default_home fallback warning, the ceiling shape-error probe hint. Measured on the merged tree via scripts/loc-gate.sh.
-chela = 20355
+# 20355 -> 20421 (chela#131 v3, loc_bump): +66, main.rs startup_mailbox_root (one HOME read, hermetic scratch, subagent inherits the rendered value), STORED_MAILBOX_ROOT and the FileSkipped log lines. Measured via scripts/loc-gate.sh. No cap lowered.
+chela = 20421
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2363,7 +2366,8 @@ chela = 20355
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 101212
+max = 102581
+# fix/131-mailbox-root-v3 on main d28f0f21: total 101212 -> 102581, the chela-kernel (+268), chela-tools (+1035) and chela (+66) raises above. Measured via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3a2b1-budget-carve-v3 on main dd7288c9 (after #140): total 100940 -> 101212, the chela-context (+125) and chela-kernel (+147) raises above. Measured via scripts/loc-gate.sh. No cap lowered.
 # fix/132-content-store-utf8 merged with the #135 head 749a1352: total 100878 -> 100940, the chela#132 rows (kernel +3, tools +36, chela +23). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3b1c-root-trust-v2 merged with origin/main cbe81e17 (after #133): total 100630 -> 100878, the P3-b1c rows (+248). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.

@@ -1032,6 +1032,14 @@ pub struct ConfinementContext {
     /// pre-#301.
     pub trusted_paths: Vec<PathBuf>,
     pub paid_budget_dir: Option<PathBuf>,
+    /// chela#131 v3 (mailbox-root-single-source): the ping-reply mailbox root, the ONE value
+    /// every reply-path consumer uses (`agent_send`, `await_reply`, `ping_reply`, the
+    /// delegation callback). Fixed once at startup ([`mailbox_root_from`] +
+    /// [`establish_mailbox_root`]): `<HOME>/.task-state/ping-reply` (the cross-tool `/ping`
+    /// convention), `<scratch>/task-state/ping-reply` when hermetic, or the parent's value for
+    /// a subagent. A separate field from the task-state root: the mailbox is a host protocol
+    /// and ignores `CHELA_HOME`. `None`: every mailbox consumer refuses.
+    pub mailbox_root: Option<PathBuf>,
 }
 
 impl ConfinementContext {
@@ -1045,6 +1053,7 @@ impl ConfinementContext {
             root: workspace_root()?,
             trusted_paths: Vec::new(),
             paid_budget_dir: None,
+            mailbox_root: None,
         })
     }
 
@@ -1070,6 +1079,7 @@ impl ConfinementContext {
             root: workspace_root()?,
             trusted_paths: canonical_trusted,
             paid_budget_dir: None,
+            mailbox_root: None,
         })
     }
 
@@ -1091,8 +1101,104 @@ impl ConfinementContext {
             root: workspace_root()?,
             trusted_paths,
             paid_budget_dir: None,
+            mailbox_root: None,
         })
     }
+
+    /// chela#131 fix (Amendment A1): the stored canonical default task-state root — the
+    /// first trusted root of the startup shape (main.rs `startup_confinement` records the
+    /// default task-state root first, then the operator's `--trusted-path`s; a subagent's
+    /// `from_verified` roots start with the same). Stored once, never resolved again.
+    pub fn task_state_root(&self) -> Option<&Path> {
+        self.trusted_paths.first().map(PathBuf::as_path)
+    }
+
+    /// chela#131 v3: the stored ping-reply mailbox root (see the field). Never re-derived.
+    pub fn mailbox_root(&self) -> Option<&Path> {
+        self.mailbox_root.as_deref()
+    }
+}
+
+/// chela#131 v3: the ping-reply mailbox root under the cross-tool convention, built
+/// lexically (no filesystem access): `<home>/.task-state/ping-reply`, or, in hermetic mode,
+/// `<hermetic task-state root>/ping-reply` (`<scratch>/task-state/ping-reply`). `home` is
+/// the ONE read of `HOME`, done by the caller at startup. An unset, empty or relative
+/// `HOME` gives an error naming why; the mailbox then stays off (`None`).
+///
+/// # Errors
+/// The reason the mailbox root cannot be built.
+pub fn mailbox_root_from(
+    hermetic_task_state_root: Option<&Path>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    if let Some(task_state) = hermetic_task_state_root {
+        return Ok(task_state.join(crate::agents::PING_REPLY_DIR));
+    }
+    let home = match home {
+        None => return Err("HOME is unset".to_string()),
+        Some(home) if home.is_empty() => return Err("HOME is empty".to_string()),
+        Some(home) => Path::new(home),
+    };
+    if !home.is_absolute() {
+        return Err(format!("HOME is not absolute ({})", home.display()));
+    }
+    // Lexical: `.` and trailing separators drop out, `..` stays (and fails the check in
+    // `establish_mailbox_root`).
+    let home: PathBuf = home.components().collect();
+    Ok(home.join(".task-state").join(crate::agents::PING_REPLY_DIR))
+}
+
+/// chela#131 v3: make the mailbox root exist and prove its lexical form is its real one,
+/// once, at startup. The root is stored as spelled (senders such as the `/ping` skill
+/// send `$HOME/.task-state/ping-reply/...` as spelled) and never resolved again, so a
+/// spelling with a symlinked or `..` component is refused here rather than judged
+/// against a different string later.
+///
+/// # Errors
+/// The creation error, or the mismatch, naming the root.
+pub fn establish_mailbox_root(lexical: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(lexical).map_err(|e| format!("cannot create {}: {e}", lexical.display()))?;
+    let real = lexical
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve {}: {e}", lexical.display()))?;
+    if real != lexical {
+        return Err(format!(
+            "{} is not its own real path ({}): a symlinked or `..` component in HOME",
+            lexical.display(),
+            real.display()
+        ));
+    }
+    match fs::symlink_metadata(lexical) {
+        Ok(meta) if meta.is_dir() => Ok(real),
+        _ => Err(format!("{} is not a real directory", lexical.display())),
+    }
+}
+
+/// chela#131 A3: the ONE derivation of the default task-state root a session stores at
+/// startup (main.rs) — the chela home's parent (`CHELA_HOME`, else `$HOME/.chela`) plus
+/// `.task-state`, or `<scratch>/task-state` in hermetic mode. When the chela home does not
+/// resolve, the fallback parent (`$HOME`, else `/`) is used and the warning text comes back
+/// for the caller to print. Reply paths never call this: they take the stored mailbox root
+/// (chela#131 v3, [`ConfinementContext::mailbox_root`]).
+pub fn default_task_state_root(hermetic: Option<&Path>) -> (PathBuf, Option<String>) {
+    let (home, warning) = match chela_kernel::default_home() {
+        Ok(home) => (home, None),
+        Err(error) => {
+            let fallback =
+                std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+            let warning = format!(
+                "[trusted_path] WARNING: cannot resolve the chela home ({error}); \
+                 using {fallback:?} as the parent of the default task-state root"
+            );
+            (fallback, Some(warning))
+        }
+    };
+    let root = home
+        .parent()
+        .map_or_else(|| home.clone(), Path::to_path_buf)
+        .join(".task-state");
+    let root = hermetic.map_or(root, |scratch| scratch.join("task-state"));
+    (root, warning)
 }
 
 /// Resolve `path` and refuse anything that escapes the workspace.
@@ -1148,6 +1254,476 @@ impl std::error::Error for Escape {}
 /// marker. An in-root EACCES, raw or wrapped in a message, never does.
 fn escaped(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<Escape>())
+}
+
+/// chela#131 v3: a confinement context over ONE fixed reply root,
+/// `<mailbox_root>/<agent id>` (this agent's own scope). The root is built lexically from
+/// the stored mailbox root and is never resolved again; the mailbox root and `<agent id>`
+/// are checked with `lstat` to be real directories, so a symlinked one is refused.
+pub(crate) fn single_root_context(
+    mailbox_root: &Path,
+    agent_id: &str,
+) -> io::Result<ConfinementContext> {
+    crate::agents::validate_agent_id(agent_id)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    reply_root_context(
+        mailbox_root,
+        &crate::agents::reply_scope(mailbox_root, agent_id),
+    )
+}
+
+/// chela#131 v3 (C5): a confinement context over the WHOLE mailbox root — `ping_reply`
+/// writes into the caller's scope `<mailbox_root>/<caller>/<uuid>`, so its root is the
+/// mailbox itself, never the general trusted paths and never the workspace.
+pub(crate) fn mailbox_context(mailbox_root: &Path) -> io::Result<ConfinementContext> {
+    reply_root_context(mailbox_root, mailbox_root)
+}
+
+/// A single-root context at `root` (the mailbox root or a scope below it); every dir from
+/// the mailbox root down to `root` must be a real directory or missing, never a symlink.
+fn reply_root_context(mailbox_root: &Path, root: &Path) -> io::Result<ConfinementContext> {
+    if !mailbox_root.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the stored ping-reply mailbox root is not absolute",
+        ));
+    }
+    let mut dirs = vec![mailbox_root.to_path_buf()];
+    if let Ok(below) = root.strip_prefix(mailbox_root) {
+        let mut at = mailbox_root.to_path_buf();
+        for part in below.components() {
+            at.push(part);
+            dirs.push(at.clone());
+        }
+    }
+    for dir in &dirs {
+        let shown = match dir.strip_prefix(mailbox_root) {
+            Ok(rel) if !rel.as_os_str().is_empty() => {
+                Path::new(crate::agents::PING_REPLY_DIR).join(rel)
+            }
+            _ => PathBuf::from(crate::agents::PING_REPLY_DIR),
+        };
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} is a symlink — refused: the reply root is fixed in the ping-reply \
+                         mailbox",
+                        shown.display()
+                    ),
+                ))
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("{} is not a directory", shown.display()),
+                ))
+            }
+            // Missing: the access below answers "does not exist"; a missing part is no link.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", shown.display()),
+                ))
+            }
+        }
+    }
+    Ok(ConfinementContext {
+        root: root.to_path_buf(),
+        trusted_paths: Vec::new(),
+        paid_budget_dir: None,
+        mailbox_root: Some(mailbox_root.to_path_buf()),
+    })
+}
+
+/// chela#131 fix: a path as the model sees it — relative to the reply root when it is under
+/// it, else the spelling as given. Error strings never carry the absolute root.
+pub(crate) fn shown_path(ctx: &ConfinementContext, path: &Path) -> String {
+    match path.strip_prefix(&ctx.root) {
+        Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
+        Ok(rel) => rel.display().to_string(),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// The payload of [`outside_single_root`]: a marker type (like [`Escape`]), so a caller
+/// tells an outside-the-root refusal without matching the message text (chela#131 A2).
+#[derive(Debug)]
+struct OutsideReplyRoot(String);
+
+impl std::fmt::Display for OutsideReplyRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OutsideReplyRoot {}
+
+/// Whether `error` is an [`outside_single_root`] refusal.
+pub(crate) fn outside_reply_root(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<OutsideReplyRoot>())
+}
+
+/// chela#131 fix: rewrite an [`Escape`] refusal to the reply-root wording; other errors pass.
+fn outside_single_root(given: &str, ctx: &ConfinementContext, error: io::Error) -> io::Error {
+    if !escaped(&error) {
+        return error;
+    }
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        OutsideReplyRoot(format!(
+            "{} is outside the allowed reply root — await_reply reads and writes only inside \
+             the reply_dir agent_send returned",
+            shown_path(ctx, Path::new(given))
+        )),
+    )
+}
+
+/// chela#131 fix: a non-regular file at `relative` (FIFO, directory, ...): refused at once,
+/// never waited on.
+fn not_regular(relative: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{relative} is not a regular file — refused"),
+    )
+}
+
+/// chela#131 fix: resolve `given` inside the single root with [`resolve_confined`].
+pub(crate) fn resolve_in_single_root(given: &str, ctx: &ConfinementContext) -> io::Result<PathBuf> {
+    resolve_confined(Path::new(given), given, ctx, Tail::MustExist)
+        .map(|(resolved, _)| resolved)
+        .map_err(|error| outside_single_root(given, ctx, error))
+}
+
+/// chela#131 A3 (M1): split `path` into its resolved, existing parent dir inside the single
+/// root and its leaf name. Only the PARENT is resolved: the leaf is never followed, it is
+/// looked at through the parent's handle (`fstatat(AT_SYMLINK_NOFOLLOW)` / `openat
+/// O_NOFOLLOW`). Returns `(dir, leaf, leaf relative to the root)`.
+fn split_in_single_root(
+    path: &str,
+    ctx: &ConfinementContext,
+) -> io::Result<(PathBuf, OsString, String)> {
+    let spelled = Path::new(path);
+    let (Some(parent), Some(leaf)) = (spelled.parent(), spelled.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no file name", shown_path(ctx, spelled)),
+        ));
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        ctx.root.as_path()
+    } else {
+        parent
+    };
+    let dir = resolve_confined(parent, &parent.to_string_lossy(), ctx, Tail::MustExist)
+        .map(|(resolved, _)| resolved)
+        .map_err(|error| outside_single_root(path, ctx, error))?;
+    let relative = shown_path(ctx, &dir.join(leaf));
+    Ok((dir, leaf.to_os_string(), relative))
+}
+
+/// chela#131 A3: a leaf that is a symlink is refused, whatever it points at (inside the
+/// root, outside it, or nowhere); reply files are never followed.
+fn symlink_refused(relative: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{relative} is a symlink — refused: reply files are never followed"),
+    )
+}
+
+/// chela#131 A3: open the resolved parent dir `O_DIRECTORY|O_NONBLOCK|O_NOFOLLOW` (a FIFO or
+/// a symlink swapped in fails at once, never blocks) and check the handle is the confined dir.
+#[cfg(unix)]
+fn open_parent_dir(dir: &Path, relative: &str, ctx: &ConfinementContext) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|error| {
+            io::Error::new(error.kind(), format!("open the dir of {relative}: {error}"))
+        })?;
+    // The shared verifier's refusal names the absolute path; the reply tools show only the
+    // relative one (chela#131 A1).
+    verify_handle_matches_path(&parent, dir, ctx).map_err(|error| {
+        let kind = error.kind();
+        let why = if kind == io::ErrorKind::PermissionDenied {
+            "it is no longer the confined dir — refused".to_string()
+        } else {
+            error.to_string()
+        };
+        io::Error::new(kind, format!("open the dir of {relative}: {why}"))
+    })?;
+    Ok(parent)
+}
+
+#[cfg(unix)]
+fn leaf_cstring(leaf: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::ffi::CString::new(leaf.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filename contains a NUL byte"))
+}
+
+/// chela#131 A3: `fstatat(parent, leaf, AT_SYMLINK_NOFOLLOW)`. `Ok(false)`: missing;
+/// `Ok(true)`: a regular file; a symlink or any other type is refused, naming it.
+#[cfg(unix)]
+fn leaf_is_regular(parent: &File, leaf: &std::ffi::CStr, relative: &str) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd as _;
+    // SAFETY: an all-zero `stat` is a valid value for fstatat to overwrite.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a live directory fd, a NUL-terminated name and a valid out-pointer.
+    let rc = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            leaf.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(io::Error::new(
+            error.kind(),
+            format!("stat {relative}: {error}"),
+        ));
+    }
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFREG => Ok(true),
+        libc::S_IFLNK => Err(symlink_refused(relative)),
+        _ => Err(not_regular(relative)),
+    }
+}
+
+/// chela#131 fix: open a regular file under the single root without ever blocking.
+/// A3 (M1): the parent dir is resolved and opened (`open_parent_dir`), the leaf is checked
+/// with `fstatat(AT_SYMLINK_NOFOLLOW)` and opened `openat(O_NONBLOCK|O_NOFOLLOW)` through
+/// that handle, and the open handle's `fstat` must show a regular file. `Ok(None)` is "not
+/// there yet"; a symlink or non-regular leaf is an error naming it.
+fn open_file_in_single_root(
+    path: &str,
+    ctx: &ConfinementContext,
+) -> io::Result<Option<(File, String)>> {
+    let (dir, leaf, relative) = match split_in_single_root(path, ctx) {
+        Ok(parts) => parts,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+        let parent = match open_parent_dir(&dir, &relative, ctx) {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let c_leaf = leaf_cstring(&leaf)?;
+        if !leaf_is_regular(&parent, &c_leaf, &relative)? {
+            return Ok(None);
+        }
+        // SAFETY: a live verified parent fd and a NUL-terminated name.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                c_leaf.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(libc::ENOENT) => Ok(None),
+                Some(libc::ELOOP) => Err(symlink_refused(&relative)),
+                _ => Err(io::Error::new(
+                    error.kind(),
+                    format!("open {relative}: {error}"),
+                )),
+            };
+        }
+        // SAFETY: fd is a fresh owned descriptor from a successful openat.
+        unsafe { File::from_raw_fd(fd) }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let target = dir.join(&leaf);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(meta) if meta.file_type().is_symlink() => return Err(symlink_refused(&relative)),
+            Ok(_) => return Err(not_regular(&relative)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("stat {relative}: {error}"),
+                ))
+            }
+        }
+        File::open(&target)
+            .map_err(|error| io::Error::new(error.kind(), format!("open {relative}: {error}")))?
+    };
+    let meta = file
+        .metadata()
+        .map_err(|error| io::Error::new(error.kind(), format!("stat {relative}: {error}")))?;
+    if !meta.is_file() {
+        return Err(not_regular(&relative));
+    }
+    Ok(Some((file, relative)))
+}
+
+/// chela#131 fix: is `path` a regular file under the single root? No read; `false` when
+/// missing, an error naming it when it exists and is a symlink or not a regular file.
+pub(crate) fn is_file_in_single_root(path: &str, ctx: &ConfinementContext) -> io::Result<bool> {
+    Ok(open_file_in_single_root(path, ctx)?.is_some())
+}
+
+/// chela#131 fix: read a regular file under the single root through one verified handle.
+/// `None` when it is not there yet; a symlink or non-regular leaf is an error naming it.
+pub(crate) fn read_file_in_single_root(
+    path: &str,
+    ctx: &ConfinementContext,
+) -> io::Result<Option<String>> {
+    let Some((mut file, relative)) = open_file_in_single_root(path, ctx)? else {
+        return Ok(None);
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|error| io::Error::new(error.kind(), format!("read {relative}: {error}")))?;
+    Ok(Some(text))
+}
+
+/// chela#131 A3 (M4): one `[await_reply] warning` line, once per process, when a temp file
+/// could not be removed after a failed marker write (the error kind only, never a path).
+#[cfg(unix)]
+fn warn_temp_left(error: &io::Error) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[await_reply] warning: could not remove a temp marker file ({:?})",
+            error.kind()
+        );
+    }
+}
+
+/// chela#131 (A2, A3): write a regular file under a single root with no truncate window and
+/// without following the leaf. Only the PARENT is resolved; it is opened
+/// `O_DIRECTORY|O_NONBLOCK|O_NOFOLLOW` and verified, and the existing leaf is checked with
+/// `fstatat(AT_SYMLINK_NOFOLLOW)` through that handle: a symlink (wherever it points,
+/// inside the root included), a directory, a FIFO or any other non-regular leaf is refused,
+/// naming it, and never followed. The bytes go to a fresh unique temp file in the parent
+/// (`openat O_CREAT|O_EXCL|O_NOFOLLOW`), which is closed (a failed close is a failed write)
+/// and then `renameat` into place, so a failure never leaves a zero-byte or half-written
+/// file. A failed cleanup `unlinkat` is one warning per process. No fsync: the marker only
+/// makes re-calls idempotent, it is not durable state.
+pub(crate) fn write_in_single_root(
+    path: &str,
+    bytes: &[u8],
+    ctx: &ConfinementContext,
+) -> io::Result<()> {
+    let (dir, leaf, relative) = split_in_single_root(path, ctx).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "{}: directory does not exist",
+                    shown_path(ctx, Path::new(path))
+                ),
+            )
+        } else {
+            error
+        }
+    })?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut temp = leaf.clone();
+    temp.push(format!(".tmp-{}-{nanos}-{seq}", std::process::id()));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
+        let fail =
+            |error: io::Error| io::Error::new(error.kind(), format!("write {relative}: {error}"));
+        let parent = open_parent_dir(&dir, &relative, ctx)?;
+        let c_leaf = leaf_cstring(&leaf)?;
+        let c_temp = leaf_cstring(&temp)?;
+        leaf_is_regular(&parent, &c_leaf, &relative)?;
+        // SAFETY: a live verified parent fd, a fresh unique name, O_CREAT|O_EXCL|O_NOFOLLOW.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                c_temp.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(fail(io::Error::last_os_error()));
+        }
+        // SAFETY: fd is a fresh owned descriptor from a successful openat.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let written = file.write_all(bytes);
+        let raw = file.into_raw_fd();
+        // SAFETY: `raw` is the descriptor just released from `file`; closed exactly once.
+        let closed = if unsafe { libc::close(raw) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        };
+        let renamed = written.and(closed).and_then(|()| {
+            // SAFETY: both names are NUL-terminated and both are in the one verified parent fd.
+            let rc = unsafe {
+                libc::renameat(
+                    parent.as_raw_fd(),
+                    c_temp.as_ptr(),
+                    parent.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+        if renamed.is_err() {
+            // SAFETY: unlink the temp file we just made in the verified parent.
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), c_temp.as_ptr(), 0) } != 0 {
+                warn_temp_left(&io::Error::last_os_error());
+            }
+        }
+        renamed.map_err(fail)
+    }
+    #[cfg(not(unix))]
+    {
+        let target = dir.join(&leaf);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(meta) if meta.file_type().is_symlink() => return Err(symlink_refused(&relative)),
+            Ok(_) => return Err(not_regular(&relative)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("stat {relative}: {error}"),
+                ))
+            }
+        }
+        let temp_path = dir.join(&temp);
+        fs::write(&temp_path, bytes)
+            .map_err(|error| io::Error::new(error.kind(), format!("write {relative}: {error}")))?;
+        fs::rename(&temp_path, &target)
+            .map_err(|error| io::Error::new(error.kind(), format!("write {relative}: {error}")))
+    }
 }
 
 /// chela#992: resolve `target` (relative to the root) by hand, one component at a time,
@@ -1412,6 +1988,7 @@ fn create_file_confined_with_ctx(
         root: ctx.root.clone(),
         trusted_paths: ctx.trusted_paths.clone(),
         paid_budget_dir: ctx.paid_budget_dir.clone(),
+        mailbox_root: ctx.mailbox_root.clone(),
     };
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)
@@ -1504,6 +2081,7 @@ fn create_file_confined_with_ctx(
         root: ctx.root.clone(),
         trusted_paths: ctx.trusted_paths.clone(),
         paid_budget_dir: ctx.paid_budget_dir.clone(),
+        mailbox_root: ctx.mailbox_root.clone(),
     };
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)
@@ -3136,6 +3714,7 @@ mod tests {
             root: PathBuf::from(root),
             trusted_paths: trusted.iter().map(PathBuf::from).collect::<Vec<_>>(),
             paid_budget_dir: None,
+            mailbox_root: None,
         }
     }
 
