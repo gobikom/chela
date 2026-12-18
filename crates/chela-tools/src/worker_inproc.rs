@@ -3,7 +3,8 @@
 //! One [`InProcessWorker`] runs one granted child per dispatch on a named std thread through
 //! [`SubagentContext::run_granted`] and maps its typed [`InprocOutcome`] to one
 //! [`Collected::Result`] whose `exit_reason` is a stable token (`^[a-z0-9_.:-]{1,64}$`) —
-//! child-controlled free text never reaches `exit_reason` and rides in `summary` instead.
+//! non-token child-controlled free text never reaches `exit_reason` and rides in `summary`
+//! instead. A child can still supply a token-shaped reason verbatim (Decision 5).
 //! The worker forwards the [`Granted`] it is handed and never admits (one grant, one carve).
 //! [`Drop`] cancels every slot and joins every thread so no child outlives the worker.
 
@@ -74,7 +75,12 @@ impl InProcessWorker {
 }
 
 /// A result carrying no child process: `cost` unknown (`usd: None`) and `exit_code` -1.
-fn synthetic_result(job: &Job, status: WorkerStatus, reason: &str) -> WorkerResult {
+fn synthetic_result(
+    job: &Job,
+    status: WorkerStatus,
+    reason: &str,
+    summary: String,
+) -> WorkerResult {
     WorkerResult {
         schema: WORKER_RESULT_SCHEMA,
         task_id: job.task_id.to_string(),
@@ -82,7 +88,7 @@ fn synthetic_result(job: &Job, status: WorkerStatus, reason: &str) -> WorkerResu
         status,
         exit_reason: reason.to_owned(),
         exit_code: -1,
-        summary: String::new(),
+        summary,
         artifacts: Vec::new(),
         decisions: Vec::new(),
         pending: Vec::new(),
@@ -108,8 +114,34 @@ fn is_token(reason: &str) -> bool {
         })
 }
 
-/// The token for a child-controlled free-text reason: the stable class, never the text.
-fn token_for(reason: &str) -> &'static str {
+/// The stable token for a pre-launch refusal (`InprocOutcome::Refused`): no child ran, so
+/// the class is never `child_error`. The free text is kept in `summary`.
+fn refusal_token(reason: &str) -> &'static str {
+    if reason == "interrupted" {
+        "interrupted"
+    } else if reason.starts_with("invalid agent input:") {
+        "invalid_input"
+    } else if reason.contains("run_in_background") {
+        "background_refused"
+    } else {
+        "refused"
+    }
+}
+
+/// The token for a non-token child-controlled reason: the stable class, never the text.
+/// `exit_code` separates a signal death (`-1`) from a non-zero exit on the no-readable-reason
+/// path, where `run_granted` gives the same message for both.
+fn token_for(reason: &str, status: &WorkerStatus, exit_code: i32) -> &'static str {
+    if *status == WorkerStatus::Completed {
+        return "reason_invalid";
+    }
+    if reason.starts_with("no readable exit reason in result.json") {
+        return if exit_code == -1 {
+            "signal"
+        } else {
+            "exit_code"
+        };
+    }
     let exited_code = reason
         .strip_prefix("exited ")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
@@ -127,16 +159,18 @@ fn token_for(reason: &str) -> &'static str {
 }
 
 /// Normalize `exit_reason` to a stable token and move the replaced free text into `summary`
-/// (then cap the result; `capped()` is idempotent).
+/// (prepended so it survives the cap; then cap the result; `capped()` is idempotent).
 fn normalize_result(mut result: WorkerResult) -> WorkerResult {
     if !is_token(&result.exit_reason) {
         let free = std::mem::take(&mut result.exit_reason);
-        result.exit_reason = token_for(&free).to_owned();
+        result.exit_reason = token_for(&free, &result.status, result.exit_code).to_owned();
         if result.summary.is_empty() {
             result.summary = free;
         } else {
-            result.summary.push(' ');
-            result.summary.push_str(&free);
+            let mut summary = free;
+            summary.push(' ');
+            summary.push_str(&result.summary);
+            result.summary = summary;
         }
     }
     result.capped()
@@ -210,18 +244,24 @@ impl Worker for InProcessWorker {
         let thread = slot.thread.take().expect("finished thread handle");
         let job = slot.job.clone();
         let result = match thread.join() {
-            Ok(InprocOutcome::Ran(result)) => result,
+            Ok(InprocOutcome::Ran(mut result)) => {
+                // One identity for every outcome of this job: the ledger task id (synthetic
+                // results already use it), not the prompt/cwd hash the child's writer used.
+                result.task_id = job.task_id.to_string();
+                result
+            }
             Ok(InprocOutcome::Proposed(id)) => synthetic_result(
                 &job,
                 WorkerStatus::Blocked,
                 &format!("awaiting_approval:{id}"),
+                String::new(),
             ),
             Ok(InprocOutcome::Refused(reason)) => {
-                synthetic_result(&job, WorkerStatus::Failed, &reason)
+                synthetic_result(&job, WorkerStatus::Failed, refusal_token(&reason), reason)
             }
             Err(_) => {
                 self.cost_lost();
-                synthetic_result(&job, WorkerStatus::Error, "panic")
+                synthetic_result(&job, WorkerStatus::Error, "panic", String::new())
             }
         };
         Collected::Result(normalize_result(result))
@@ -314,6 +354,7 @@ mod tests {
         let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(1, &spec_for(CALL)));
         let r = wait_result(&mut worker, &handle);
         assert_eq!(r.status, WorkerStatus::Completed, "{r:?}");
+        assert_eq!(r.task_id, "1", "the ledger task id, not a prompt hash");
         assert_eq!(r.exit_reason, "done", "{r:?}");
         assert_eq!(r.exit_code, 0, "{r:?}");
         assert_eq!(
@@ -711,5 +752,202 @@ mod tests {
         ] {
             assert_eq!(env.get(key).copied(), Some(want), "{key}");
         }
+    }
+
+    /// I2: a spec with `run_in_background: true` is `Failed "background_refused"` (the stable
+    /// token), nothing is spawned, and the refusal text rides in `summary`.
+    #[test]
+    fn t15_background_spec_is_failed_background_refused() {
+        let f = Fixture::new("p3d2-bg", &writes("must not run"));
+        let call = CALL.replace(
+            "\"prompt\":\"look\"",
+            "\"prompt\":\"look\",\"run_in_background\":true",
+        );
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(15, &spec_for(&call)));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Failed, "{r:?}");
+        assert_eq!(r.task_id, "15", "the ledger task id");
+        assert_eq!(r.exit_reason, "background_refused", "{r:?}");
+        assert_eq!(r.cost.usd, None, "{r:?}");
+        assert!(r.summary.contains("run_in_background"), "{r:?}");
+        assert!(!f.dir.join("argv").exists(), "no child spawned");
+    }
+
+    /// M3: an invalid-input refusal is `Failed "invalid_input"` and a generic pre-launch
+    /// refusal is `Failed "refused"`; neither becomes `child_error`.
+    #[test]
+    fn t16_refusals_carry_their_class_token() {
+        let f = Fixture::new("p3d2-badinput", &writes("must not run"));
+        let call = CALL.replace(
+            "\"prompt\":\"look\"",
+            "\"prompt\":\"look\",\"timeout_secs\":0",
+        );
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(16, &spec_for(&call)));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Failed, "{r:?}");
+        assert_eq!(r.exit_reason, "invalid_input", "{r:?}");
+        assert!(r.summary.contains("invalid agent input:"), "{r:?}");
+        assert!(!f.dir.join("argv").exists(), "no child spawned");
+        assert_eq!(refusal_token("interrupted"), "interrupted");
+        assert_eq!(
+            refusal_token("budget refusal: paid budget exhausted"),
+            "refused"
+        );
+        assert_eq!(
+            refusal_token("invalid agent input: items must hold 1 to 8 entries"),
+            "invalid_input"
+        );
+        assert_eq!(
+            refusal_token("run_granted does not take run_in_background; use dispatch"),
+            "background_refused"
+        );
+    }
+
+    /// M1 + L2: the free text from a non-token reason is prepended to an almost-full summary
+    /// and the re-cap keeps the summary at 500 chars; a Completed child's non-token reason is
+    /// the neutral `reason_invalid`, not `child_error`.
+    #[test]
+    fn t17_free_text_prepended_to_full_summary_is_capped_and_completed_reason_is_invalid() {
+        let summary = "s".repeat(498);
+        let f = Fixture::new(
+            "p3d2-m1",
+            &format!(
+                "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
+                 echo '{{\"status\":\"completed\",\"summary\":\"{summary}\",\
+                 \"exit_reason\":\"All done!\",\"cost\":{{\"usd\":0.5}}}}' > \"$R\""
+            ),
+        );
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(17, &spec_for(CALL)));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Completed, "{r:?}");
+        assert_eq!(r.exit_reason, "reason_invalid", "{r:?}");
+        assert_eq!(r.summary.chars().count(), 500, "{r:?}");
+        assert!(r.summary.starts_with("All done! "), "{r:?}");
+
+        // A non-zero exit whose free text is pushed into an already-capped summary stays
+        // <= 500 chars (pins `capped()` in `normalize_result`).
+        let job = job_for(170, &spec_for(CALL));
+        let direct = synthetic_result(&job, WorkerStatus::Error, "exited 3", "z".repeat(498));
+        let normalized = normalize_result(direct);
+        assert_eq!(normalized.exit_reason, "exit_code");
+        assert_eq!(normalized.summary.chars().count(), 500, "{normalized:?}");
+        assert!(
+            normalized.summary.starts_with("exited 3 "),
+            "{normalized:?}"
+        );
+    }
+
+    /// M2: a panicking slot thread (the worker's own join-error arm, outside
+    /// `run_granted`'s catch) is `Error "panic"`, unknown cost, and closes a capped budget
+    /// as cost unknown.
+    #[test]
+    fn t18_worker_join_panic_arm_charges_cost_lost_and_reports_panic() {
+        let f = Fixture::new("p3d2-m2", &writes("unused"));
+        let mut ctx = f.ctx();
+        let budget = Arc::new(ProactiveBudget::new(Limits {
+            max_usd: Some(1.0),
+            ..Limits::default()
+        }));
+        ctx.budget = Some(Arc::clone(&budget));
+        let mut worker = InProcessWorker::new(Arc::new(ctx));
+        let job = job_for(18, &spec_for(CALL));
+        let thread = std::thread::spawn(|| -> InprocOutcome { panic!("worker slot panic") });
+        worker.slots.insert(
+            18,
+            Slot {
+                job,
+                cancel: CancellationToken::new(),
+                thread: Some(thread),
+                taken: false,
+            },
+        );
+        let r = wait_result(&mut worker, &InprocHandle(18));
+        assert_eq!(r.status, WorkerStatus::Error, "{r:?}");
+        assert_eq!(r.task_id, "18", "the ledger task id");
+        assert_eq!(r.exit_reason, "panic", "{r:?}");
+        assert_eq!(r.exit_code, -1, "{r:?}");
+        assert_eq!(r.cost.usd, None, "{r:?}");
+        assert_eq!(
+            budget.cost_closed().as_deref(),
+            Some("cost unknown (a subagent panicked) with a max_usd cap set")
+        );
+        assert!(!f.dir.join("argv").exists(), "no child spawned");
+    }
+
+    /// Review 2 M3: a Proposed synthetic result carries the same ledger task id as Ran.
+    #[test]
+    fn t20_proposed_result_carries_the_ledger_task_id() {
+        let f = Fixture::new("p3d2-proposed-id", &writes("must not run"));
+        let mut ctx = Arc::new(f.ctx());
+        let _probe = proposal_probe(&mut ctx, true);
+        let spec = format!(r#"{{"caps":{{}},"agent":{}}}"#, write_call(false));
+        let (mut worker, handle) = start(Arc::clone(&ctx), &job_for(20, &spec));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Blocked, "{r:?}");
+        assert_eq!(r.task_id, "20", "the ledger task id");
+        assert_eq!(r.exit_reason, "awaiting_approval:7", "{r:?}");
+        assert!(!f.dir.join("argv").exists(), "no child spawned");
+    }
+
+    /// Review 2 L1: a signal-killed child with no events log and no result reason still maps
+    /// to `"signal"` (not `"result_unreadable"` from the shared message); a non-zero exit on
+    /// the same path maps to `"exit_code"`.
+    #[test]
+    fn t21_signal_without_events_log_maps_to_signal() {
+        let f = Fixture::new("p3d2-signal-nolog", "kill -9 $$");
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(21, &spec_for(CALL)));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Error, "{r:?}");
+        assert_eq!(r.exit_reason, "signal", "{r:?}");
+        assert_eq!(r.exit_code, -1, "{r:?}");
+        assert!(
+            r.summary.contains("no readable exit reason in result.json"),
+            "{r:?}"
+        );
+        assert!(!r.cost.usd.is_some(), "{r:?}");
+        assert_eq!(
+            token_for(
+                "no readable exit reason in result.json and events log missing",
+                &WorkerStatus::Error,
+                3
+            ),
+            "exit_code"
+        );
+    }
+
+    /// L4: the 64-byte token boundary and the character classes of `is_token`.
+    #[test]
+    fn t19_token_boundary_and_classification() {
+        assert!(is_token(&"a".repeat(64)));
+        assert!(!is_token(&"a".repeat(65)));
+        assert!(is_token("abc_0.9:-"));
+        assert!(!is_token("Abc"));
+        assert!(!is_token("abc "));
+        assert!(!is_token(""));
+        assert_eq!(
+            token_for("All done!", &WorkerStatus::Completed, 0),
+            "reason_invalid"
+        );
+        assert_eq!(token_for("exited 3", &WorkerStatus::Error, 3), "exit_code");
+        assert_eq!(
+            token_for("killed by signal 9", &WorkerStatus::Error, -1),
+            "signal"
+        );
+        assert_eq!(
+            token_for("cannot read result.json at /x", &WorkerStatus::Error, 0),
+            "result_unreadable"
+        );
+        assert_eq!(
+            token_for(
+                "waiting for the subagent failed: oops",
+                &WorkerStatus::Error,
+                -1
+            ),
+            "wait_failed"
+        );
+        assert_eq!(
+            token_for("something else", &WorkerStatus::Error, -1),
+            "child_error"
+        );
     }
 }
