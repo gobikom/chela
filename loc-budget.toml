@@ -1166,7 +1166,8 @@ chela-providers = 12616
 # 11103 -> 11162 (chela#43 P3-a2b-2 rebuilt on main d28f0f21 after #143, Refs #47, loc_bump): +59, paid_budget.rs immediate reset with live child reserves: ChildReserve, running and live_reserved, poison-tolerant balance lock (#149 R1 fix, Amendment A2 D1). Measured via scripts/loc-gate.sh. No cap lowered.
 # 11162 -> 11303 (chela#43 chela#129, resynced onto main e6fdcdc6 after #152, loc_bump): +141, the #129 rows (sessions search own cwd, SkippedHits, fence prefix counts, msg_send faults). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 11303 -> 11648 (chela#43 chela#134 P6-c blockers incl. R1 fix, on main 4200790c, loc_bump): +345, ledger.rs fingerprinted allowlist render for every digest string, scoped unknown, legacy scan outside the statement with a single-flight memo, typed resolve errors, payload fields. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-context = 11648
+# 11648 -> 11663 (chela#134 R1 fix / PR #165, loc_bump): +15, ledger.rs marker without at-least or cap facts, blocked reason read in full for the fingerprint, memo key from raw sqlite filename bytes, new tests. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-context = 11663
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2374,7 +2375,8 @@ chela = 20456
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 102103
+max = 102118
+# chela#134 R1 fix / PR #165: total 102103 -> 102118 (+15, the chela-context raise above). Measured via scripts/loc-gate.sh. No cap lowered.
 # fix/134-digest-render-allowlist-v2 on main 4200790c: total 101705 -> 102103, the chela-context (+345), chela-hooks (+32) and chela-kernel (+21) raises above. Measured via scripts/loc-gate.sh. No cap lowered.
 # fix/129-c2b-followups-v3 merged with origin/main e6fdcdc6 (after #152): total 101451 -> 101705, the #129 rows (context +141, tools +60, chela +53). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p3a2b2-budget-wiring-v2 on main d28f0f21: total 101212 -> 101451, the kernel (+95), tools (+20), providers (+17), context (+59) and chela (+48) raises above. Measured via scripts/loc-gate.sh. No cap lowered.

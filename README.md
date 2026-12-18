@@ -817,15 +817,16 @@ leased or running row with no expiry shows `leased_no_expiry=N`; `(caps clamped)
 cap was above its ceiling.
 
 Rows an earlier chela stored under another spelling of this directory are invisible to scoped
-reads. The model-bound text then carries only `hidden_legacy_rows: [≥]N [unknown=M]
-[scan_failed=<kind>]` (`≥` only when the scan was capped and N or M is non-zero) — never
-`(scan capped)`, a cross-project count or `--all-cwd`. Those facts (`capped`, `cross_project`,
-`unresolvable_rows`, typed `unknown_causes`, `failed`) live in the structured `hidden_legacy`
+reads. The model-bound text then carries only `hidden_legacy_rows: N [unknown=M]
+[scan_failed=<kind>]` — never a `≥` lower-bound marker, `(scan capped)`, a cross-project count
+or `--all-cwd`. The cap fact and the lower-bound (at-least) signal, with `cross_project`,
+`unresolvable_rows`, typed `unknown_causes` and `failed`, live in the structured `hidden_legacy`
 payload field and the stderr notice only; the payload also carries `clamped`. The legacy cwd scan
 reads its rows before touching the filesystem, never fails on a non-text cwd (counted as
-`unresolvable_rows`), and is memoized per process per database path (single-flight, failures
-included); the memo has no invalidation, so a legacy row written by another process after the
-first scan of this process is not seen until restart. Each process prints one stderr notice.
+`unresolvable_rows`), and is memoized per process per database path read as raw bytes (so a
+non-UTF-8 path is memoized too; single-flight, failures included); the memo has no invalidation,
+so a legacy row written by another process after the first scan of this process is not seen
+until restart. Each process prints one stderr notice.
 
 A blocked automatic compaction above 95% occupancy ends the turn rather than
 sending an oversized request. A blocked manual `/compact` prints only the

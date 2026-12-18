@@ -1516,14 +1516,13 @@ fn render_safe_name(raw: &str) -> Cow<'_, str> {
 }
 
 /// A blocked reason rendered into prompt-bound digest text: `[A-Za-z0-9 ._,:-]`, every other
-/// character `~`, and an altered or cut reason ends with `~` + 8 hex of SHA-256 of the raw
-/// bytes. The prefix is at most `cap` chars; the marker follows. Returns `(text, truncated)`
-/// where `truncated` is true when the raw text was cut by the cap (the caller also passes `cut`
-/// for a SQL-prefix or NUL cut).
-fn render_safe_reason(raw: &str, cap: usize, cut: bool) -> (String, bool) {
-    let truncated = cut || raw.chars().count() > cap;
-    // A caller-dropped tail (SQL prefix, NUL byte) forces the fingerprint, so a cut string
-    // never renders as the unchanged shorter raw text (I-digest-render, chela#134 R1).
+/// character `~`, and an altered or cut reason ends with `~` + 8 hex of SHA-256 of the full
+/// stored bytes (`raw` is the whole stored text, never a SQL prefix, so two reasons that
+/// share a prefix or contain a NUL still get different fingerprints). The prefix is at most
+/// `cap` chars; the marker follows. Returns `(text, truncated)` where `truncated` is true when
+/// the raw text was cut by the cap.
+fn render_safe_reason(raw: &str, cap: usize) -> (String, bool) {
+    let truncated = raw.chars().count() > cap;
     let s = render_allowlisted(raw, cap, reason_char_allowed, truncated);
     (s.into_owned(), truncated)
 }
@@ -1670,31 +1669,29 @@ pub fn digest(
             }
         }
     }
-    // The SQL prefix is 4x the cap so whitespace collapsing rarely starves the text; one extra
-    // row (LIMIT +1) says whether the blocked list was cut.
-    let prefix = i64::try_from(opts.max_reason_chars.saturating_mul(4)).unwrap_or(i64::MAX);
+    // The whole stored `reason` is read (not a `substr`), so the fingerprint covers the full
+    // stored bytes: a reason with a NUL or a tail past the prefix still renders distinctly
+    // (chela#134 R1). One extra row (LIMIT +1) says whether the blocked list was cut; at most
+    // `max_blocked_per_queue + 1` rows are read per queue.
     let limit = i64::try_from(opts.max_blocked_per_queue.saturating_add(1)).unwrap_or(i64::MAX);
     let mut stmt = tx.prepare(
-        "SELECT id, COALESCE(substr(reason, 1, ?4), ''), COALESCE(length(CAST(reason AS BLOB)), 0), \
-         typeof(reason) FROM ledger_tasks WHERE cwd=?1 AND queue=?2 AND status='blocked' ORDER BY id LIMIT ?3",
+        "SELECT id, reason, typeof(reason) FROM ledger_tasks WHERE cwd=?1 AND queue=?2 AND status='blocked' ORDER BY id LIMIT ?3",
     )?;
     for (q, raw) in out.queues.iter_mut().zip(&raw_queues) {
-        let rows = stmt.query_map(params![cwd, raw, limit, prefix], |r| {
+        let rows = stmt.query_map(params![cwd, raw, limit], |r| {
             // The text is classified below, once the overflow row is known, so it can name the task.
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1),
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-            ))
+            let id: i64 = r.get(0)?;
+            let sql_type: String = r.get(2)?;
+            let why = r.get::<_, String>(1);
+            Ok((id, why, sql_type))
         })?;
         for row in rows {
-            let (id, why, full_bytes, sql_type) = row?;
+            let (id, why, sql_type) = row?;
             if q.blocked.len() >= opts.max_blocked_per_queue {
                 out.truncated = true;
                 break;
             }
-            // `substr` would read an INTEGER or REAL reason as its digits: it is not text.
+            // A reason holding an INTEGER or REAL is not text: name the task and the column.
             let why = if matches!(sql_type.as_str(), "integer" | "real") {
                 Err(rusqlite::Error::InvalidColumnType(
                     1,
@@ -1705,9 +1702,7 @@ pub fn digest(
                 why
             };
             let why = text_col(why, id, "reason")?;
-            // `substr` stops at a NUL and at the prefix: fewer bytes than the column holds.
-            let cut = i64::try_from(why.len()).map_or(true, |n| n < full_bytes);
-            let (shown, cut) = render_safe_reason(&why, opts.max_reason_chars, cut);
+            let (shown, cut) = render_safe_reason(&why, opts.max_reason_chars);
             out.truncated |= cut;
             q.blocked.push((id, shown));
         }
@@ -1778,20 +1773,14 @@ impl HiddenLegacy {
     }
 
     /// The fixed digest line that keeps hidden work from reading as none; `None` when clear.
-    /// Prompt-bound: no cross-project count, no `(scan capped)` and no `--all-cwd`
-    /// (I-digest-scope, chela#134 R1). `≥` appears only for a capped count of at least 1 —
-    /// never `≥0`: it says this cwd's visible count is a lower bound because this cwd's own
-    /// rows may sit in the cut part of the scan.
+    /// Prompt-bound: no cross-project count, no cap fact (`(scan capped)`, `≥`) and no
+    /// `--all-cwd` (I-digest-scope, chela#134 R1). Whether a count is a lower bound (a capped
+    /// scan) and whether the scan was capped are payload (`capped`) and stderr facts only.
     pub fn marker(&self) -> Option<String> {
         if self.is_clear() {
             return None;
         }
-        let at_least = if self.capped && (self.rows > 0 || self.unknown > 0) {
-            "≥"
-        } else {
-            ""
-        };
-        let mut out = format!("hidden_legacy_rows: {at_least}{}", self.rows);
+        let mut out = format!("hidden_legacy_rows: {}", self.rows);
         if self.unknown > 0 {
             out.push_str(&format!(" unknown={}", self.unknown));
         }
@@ -1815,7 +1804,8 @@ fn hidden_legacy_message(h: &HiddenLegacy) -> String {
         out.push_str(&format!(" cross_project_unknown={}", h.cross_project));
     }
     if h.capped {
-        out.push_str(" (scan capped)");
+        // The cap (and that its counts are lower bounds) is a stderr/payload fact only.
+        out.push_str(" (scan capped) (counts are lower bounds)");
     }
     if h.unresolvable_rows > 0 {
         out.push_str(&format!(" unresolvable_rows={}", h.unresolvable_rows));
@@ -1849,9 +1839,11 @@ struct LegacyScan {
     failed: Option<StoreErrorKind>,
 }
 
-/// The key is the database path as raw bytes (`OsString`), so a non-UTF-8 path is memoized
-/// the same as a UTF-8 one and never silently left out (chela#134 R1). `None` for an in-memory
-/// or temporary database (not shared between connections, so not memoized).
+/// The key is the database path as raw bytes (`OsString`), read from SQLite without a UTF-8
+/// conversion: `Connection::path()` returns `Option<&str>` (its `to_str()` fails on a
+/// non-UTF-8 path), which would make a non-UTF-8 path look like an in-memory database. Only
+/// an in-memory or temporary database (an empty filename) has no key and is not memoized;
+/// a non-UTF-8 path is memoized like any other (chela#134 R1).
 type MemoKey = std::ffi::OsString;
 
 type MemoMap = Mutex<HashMap<MemoKey, std::sync::Arc<OnceLock<Arc<LegacyScan>>>>>;
@@ -1865,9 +1857,32 @@ fn legacy_memo() -> &'static MemoMap {
 }
 
 fn legacy_memo_key(db: &Connection) -> Option<MemoKey> {
-    db.path()
-        .filter(|p| !p.is_empty())
-        .map(std::ffi::OsString::from)
+    // Read the filename as raw bytes: `Connection::path()` goes through `CStr::to_str()`,
+    // which loses a non-UTF-8 path (None), the same value as an in-memory database.
+    // SAFETY: `db.handle()` is the live sqlite3* owned by `db`; `sqlite3_db_filename` returns
+    // a pointer owned by SQLite (NULL or a NUL-terminated filename, valid while the connection
+    // is open) and the bytes are copied before the borrow ends.
+    let bytes: Vec<u8> = unsafe {
+        let ptr = rusqlite::ffi::sqlite3_db_filename(db.handle(), c"main".as_ptr());
+        if ptr.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(ptr).to_bytes().to_vec()
+    };
+    if bytes.is_empty() {
+        return None; // an in-memory or temporary database (not shared between connections)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(&bytes)
+            .ok()
+            .map(std::ffi::OsString::from)
+    }
 }
 
 /// The canonical spelling of a memo key, when the file exists; lets two connections that
@@ -4872,17 +4887,18 @@ mod tests {
             .iter()
             .map(|b| b.1.as_str())
             .collect();
-        // Cut/whitespace: 200 blanks + the fingerprint marker (not empty, not "…" alone).
-        // The SQL prefix is 4x the cap (800 chars), all blanks here: cut by the prefix, so the
-        // fingerprint is of the prefix text the renderer was given.
-        let prefix = " ".repeat(800);
+        // Cut/whitespace: 200 blanks + the fingerprint marker (not empty, not "…" alone);
+        // the fingerprint is over the FULL stored reason, not the visible prefix (chela#134 R1).
         assert_eq!(
             why[0],
-            format!("{}~{}", " ".repeat(200), digest_fingerprint(&prefix))
+            format!("{}~{}", " ".repeat(200), digest_fingerprint(&spacey))
         );
-        // A NUL cuts the SQL prefix: the visible text is "abc" but it was truncated, so the
-        // fingerprint marker is kept (a cut string never renders as the unchanged raw text).
-        assert_eq!(why[1], format!("abc~{}", digest_fingerprint("abc")));
+        // A NUL is not allowlisted: it becomes `~` and the fingerprint is over the full stored
+        // reason "abc\0def" (the whole text is read, never a SQL substr that stops at the NUL).
+        assert_eq!(
+            why[1],
+            format!("abc~def~{}", digest_fingerprint("abc\u{0}def"))
+        );
         // An all-allowlisted reason under the cap stays unchanged.
         assert_eq!(why[2], "plain");
         assert!(d.truncated);
@@ -5417,10 +5433,13 @@ mod tests {
         let h = scan_hidden_legacy(&db, &cw("capd"));
         assert_eq!((h.rows, h.capped), (1, true));
         let line = h.marker().unwrap();
-        assert!(line.starts_with("hidden_legacy_rows: \u{2265}1"), "{line}");
-        // The cap is a machine-wide fact: stderr only, never the prompt-bound marker.
+        // Neither a cap fact nor a lower-bound marker ("≥") is in the model-bound line
+        // (chela#134 R1: at-least and cap signal live in the payload and stderr only).
+        assert_eq!(line, "hidden_legacy_rows: 1");
+        assert!(!line.contains('\u{2265}'), "{line}");
         assert!(!line.contains("scan capped"), "{line}");
-        assert!(hidden_legacy_message(&h).contains("(scan capped)"));
+        assert!(h.capped);
+        assert!(hidden_legacy_message(&h).contains("(scan capped"));
     }
 
     #[test]
@@ -5588,7 +5607,8 @@ mod tests {
         cwd_dir("ge0/x");
         let h = scan_hidden_legacy(&db, &cw("ge0"));
         assert_eq!((h.rows, h.capped), (1, true));
-        assert!(h.marker().unwrap().contains("\u{2265}1"));
+        assert_eq!(h.marker().unwrap(), "hidden_legacy_rows: 1");
+        assert!(!h.marker().unwrap().contains('\u{2265}'));
         assert!(!h.marker().unwrap().contains("capped"));
     }
 
@@ -5754,7 +5774,7 @@ mod tests {
             "x]y[z=(1)<2>~3`4",
         ];
         for raw in bogus {
-            let (shown, _) = render_safe_reason(raw, 200, false);
+            let (shown, _) = render_safe_reason(raw, 200);
             let (body, fp) = shown.rsplit_once('~').expect(&shown);
             assert_eq!(fp.len(), 8, "{shown}");
             assert!(fp.chars().all(|c| c.is_ascii_hexdigit()), "{shown}");
@@ -5768,13 +5788,13 @@ mod tests {
         // An all-allowlisted reason is unchanged; an altered one carries the fingerprint; a cut
         // one keeps the fingerprint after the cap-sized prefix.
         assert_eq!(
-            render_safe_reason("needs gate, v1: ok_2", 200, false),
+            render_safe_reason("needs gate, v1: ok_2", 200),
             ("needs gate, v1: ok_2".into(), false)
         );
-        let (tilde, cut) = render_safe_reason("a~b", 200, false);
+        let (tilde, cut) = render_safe_reason("a~b", 200);
         assert!(tilde.starts_with("a~b~") && tilde.ends_with(&digest_fingerprint("a~b")) && !cut);
         let long = format!("{}=", "r".repeat(300));
-        let (shown, cut) = render_safe_reason(&long, 200, false);
+        let (shown, cut) = render_safe_reason(&long, 200);
         assert!(cut);
         assert_eq!(
             shown,
@@ -6092,6 +6112,130 @@ mod tests {
         assert!(is_lexical_alias(&format!("{real}/link/.."), &here));
         let sub = cw("lex/x");
         assert!(!is_lexical_alias(&format!("{real}/link/.."), &sub));
+    }
+
+    /// I-digest-scope (chela#165 R1): a capped scan with rows=0 and unknown=1 must not render
+    /// `≥0` or any cap fact into the model-bound text; the payload (`capped` = the at-least
+    /// signal) carries both facts and stderr says the scan was capped.
+    #[test]
+    fn hidden_legacy_capped_unknown_zero_rows_has_no_ge_and_no_cap_fact() {
+        let db = open("cwd-ge-unknown");
+        let real = cwd_dir("geunk");
+        for i in 0..300 {
+            insert_raw(&db, &format!("/zz-geunk-{i:03}"), None);
+        }
+        insert_raw(&db, &format!("{real}/gone/.."), Some("alias"));
+        let here = cw("geunk");
+        let h = scan_hidden_legacy(&db, &here);
+        assert_eq!((h.rows, h.unknown, h.capped), (0, 1, true), "{h:?}");
+        let line = h.marker().unwrap();
+        assert_eq!(line, "hidden_legacy_rows: 0 unknown=1");
+        assert!(!line.contains('\u{2265}'), "{line}");
+        assert!(!line.contains("capped"), "{line}");
+        let d = digest(&db, &here, &DigestOpts::new(2_000)).unwrap();
+        let text = d.render();
+        assert!(text.contains("hidden_legacy_rows: 0 unknown=1\n"), "{text}");
+        assert!(!text.contains('\u{2265}'), "{text}");
+        assert!(!text.contains("capped"), "{text}");
+        // The payload carries both facts: `capped` (the lower-bound signal) and the unknown count.
+        assert!(d.hidden_legacy().capped);
+        assert_eq!(d.hidden_legacy().unknown, 1);
+        assert!(hidden_legacy_message(&h).contains("(scan capped"));
+    }
+
+    /// I-digest-render (chela#165 R1): the reason fingerprint is over the full stored bytes, so
+    /// two reasons sharing a long prefix (past the old 4x-cap SQL window) and two reasons that
+    /// differ only after a NUL render distinctly.
+    #[test]
+    fn blocked_reason_fingerprints_cover_the_full_stored_text() {
+        let mut db = open("dg-fullfp");
+        let clock = FakeClock::new(1_000);
+        let prefix = "a".repeat(900); // past max_reason_chars * 4 (800)
+        let r1 = format!("{prefix}tail-one");
+        let r2 = format!("{prefix}tail-two");
+        let rn1 = "abc\u{0}def";
+        let rn2 = "abc\u{0}xyz";
+        for r in [&r1, &r2, rn1, rn2] {
+            block_one(&mut db, &clock, r);
+        }
+        let d = digest(&db, &cw("w"), &DigestOpts::new(2_000)).unwrap();
+        let shown: Vec<&str> = only_queue(&d)
+            .blocked
+            .iter()
+            .map(|b| b.1.as_str())
+            .collect();
+        assert_eq!(shown.len(), 4);
+        // The first two share the visible 200-char prefix; the fingerprint is of the full bytes.
+        assert_eq!(
+            shown[0],
+            format!("{}~{}", "a".repeat(200), digest_fingerprint(&r1))
+        );
+        assert_eq!(
+            shown[1],
+            format!("{}~{}", "a".repeat(200), digest_fingerprint(&r2))
+        );
+        assert_ne!(shown[0], shown[1]);
+        // NUL pair: the visible prefixes differ only after the NUL; both NULs become `~`.
+        assert_eq!(shown[2], format!("abc~def~{}", digest_fingerprint(rn1)));
+        assert_eq!(shown[3], format!("abc~xyz~{}", digest_fingerprint(rn2)));
+        assert_ne!(shown[2], shown[3]);
+        // The fingerprint is over the full bytes, not the visible 200-char prefix.
+        let visible = "a".repeat(200);
+        assert_ne!(
+            shown[0],
+            format!("{}~{}", visible, digest_fingerprint(&visible))
+        );
+    }
+
+    /// I-digest-bounded (chela#165 R1): a database opened at a non-UTF-8 path is memoized like
+    /// any other file path (`Connection::path()` returns Option<&str> and loses it, which made
+    /// every digest rescan). In-memory and non-UTF-8 must not collapse into one case.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_db_path_is_memoized() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!(
+            "chela-ledger-nonutf8-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(std::ffi::OsString::from_vec(b"sessions-\xff.db".to_vec()));
+        let db = Connection::open(&path).unwrap();
+        ensure_schema(&db).unwrap();
+        // An in-memory database has no memo key at all; the non-UTF-8 file path does.
+        let mem = Connection::open_in_memory().unwrap();
+        assert!(legacy_memo_key(&mem).is_none());
+        assert!(legacy_memo_key(&db).is_some());
+        let real = cwd_dir("nu8");
+        cwd_dir("nu8/x");
+        insert_raw(&db, &format!("{real}/x/.."), Some("a"));
+        insert_raw(&db, &format!("{real}/x/.."), Some("b"));
+        forget_legacy_scan(&db);
+        let cwd = cw("nu8");
+        LEGACY_FS.with(|c| c.set(0));
+        let first = digest(&db, &cwd, &DigestOpts::new(2_000)).unwrap();
+        assert_eq!(first.hidden_legacy().rows, 2);
+        assert_eq!(raw_scan_count(&db), 1, "the first digest scans once");
+        let fs_after_first = LEGACY_FS.with(std::cell::Cell::get);
+        assert!(fs_after_first > 0);
+        let second = digest(&db, &cwd, &DigestOpts::new(2_000)).unwrap();
+        assert_eq!(second, first);
+        assert_eq!(
+            raw_scan_count(&db),
+            1,
+            "a non-UTF-8 DB path must be memoized"
+        );
+        assert_eq!(
+            LEGACY_FS.with(std::cell::Cell::get),
+            fs_after_first,
+            "second digest: zero legacy fs calls"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
