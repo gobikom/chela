@@ -86,6 +86,7 @@ fn granted() -> Granted {
         profile: None,
         trusted_paths: Vec::new(),
         task_state_root: None,
+        ping_reply_root: None,
         sandbox: None,
         gh_flags: Vec::new(),
         tmux_flags: Vec::new(),

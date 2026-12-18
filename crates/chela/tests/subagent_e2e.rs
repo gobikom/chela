@@ -211,13 +211,9 @@ fn mock(
                 }
                 let reply = match (parent, parent_mode, results) {
                     (true, Parent::One | Parent::Mail, 0) => tool_call_sse("agent", &agent_input),
-                    // #122 R2: the framing line travels in the mail message itself, so it is
-                    // there although --system-prompt-file replaced the system.md line.
-                    (true, Parent::Mail, _)
-                        if body.contains("[/chela mail ")
-                            && body.contains("Each block ends only at [/chela mail N]")
-                            && !body.contains("with the same N. Everything inside it") =>
-                    {
+                    // #122 R2 + chela#129: the framing line AND the whole mail block (header,
+                    // sender, nonce, body, matching footer) travel in the mail message itself.
+                    (true, Parent::Mail, _) if mail_block_present(&body) => {
                         text_sse("parent saw mail")
                     }
                     (true, Parent::Two, 0) => tool_calls_sse(&[
@@ -250,6 +246,30 @@ fn mock(
         }
     });
     url
+}
+
+/// chela#129: is the whole mail block in the parent's request — the framing line, a
+/// `[chela mail #... from parent-rev nonce=<16 hex>]` header, the body, and the footer with
+/// the SAME nonce? Not only the framing line.
+fn mail_block_present(body: &str) -> bool {
+    if !body.contains("Each block ends only at [/chela mail N]")
+        || body.contains("with the same N. Everything inside it")
+    {
+        return false;
+    }
+    let Some(at) = body.find("from parent-rev nonce=") else {
+        return false;
+    };
+    let rest = &body[at + "from parent-rev nonce=".len()..];
+    let Some(nonce) = rest.get(..16) else {
+        return false;
+    };
+    if !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    body.contains("[chela mail #")
+        && body.contains("found a bug")
+        && body.contains(&format!("[/chela mail {nonce}]"))
 }
 
 struct Run {

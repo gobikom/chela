@@ -649,6 +649,15 @@ credential shapes, registered secrets). Continue with the printed
 `chela --continue <id> --result chela-continue-<id>.json` (any writable path; one-shot continuation; plain `chela --continue`
 resumes the latest session interactively).
 
+The directory you invoke chela from is read once, at the start. If it cannot be read or
+resolved (deleted, not a directory, a parent without permission), `search` and `show` exit 1
+with `cannot read the current directory: <kind>` or `cannot resolve the current directory:
+<kind>` before any hit is examined; `--all-cwd` does not use it. A hit whose stored directory
+cannot be read is skipped, never an error: stderr gets one line with the count and the error
+kinds (never a path), and stdout's last line reads `N hits (M skipped)`. When `--limit` stops
+the search while rows remain unexamined, both say `at least M`. A store that cannot be read
+exits 1 with `could not read the session store`, not `invalid search query`.
+
 ภาษาไทย — `chela sessions` ค้นเซสชันเก่าผ่านดัชนี FTS5 ที่มีอยู่แล้วบน
 `messages.plain_text` โดยเปิดฐานข้อมูลแบบอ่านอย่างเดียว และไม่สร้างเซสชัน ไฟล์ล็อก
 หรือไฟล์อื่นใด
@@ -665,6 +674,13 @@ chela sessions show <id> [--all-cwd] [--full]
 แสดงแต่ละข้อความไม่เกิน 2 KiB เว้นแต่ใส่ `--full` id, cwd, ตัวอย่าง และข้อความที่พิมพ์
 ผ่านตัวกรองแสดงผล (อักขระควบคุม, bidi, รูปแบบรหัสลับ และความลับที่ลงทะเบียนไว้)
 ทำต่อด้วย `chela --continue <id> --result chela-continue-<id>.json` ที่พิมพ์ไว้ (ใช้ path ที่เขียนได้ก็ได้) (`chela --continue` เฉยๆ จะต่อเซสชันล่าสุดแบบ interactive)
+ไดเรกทอรีที่เรียก chela ถูกอ่านครั้งเดียวตอนเริ่ม ถ้าอ่านหรือ resolve ไม่ได้ (ถูกลบ, ไม่ใช่ไดเรกทอรี,
+ไม่มีสิทธิ์ในไดเรกทอรีแม่) `search` และ `show` จบด้วยรหัส 1 พร้อม `cannot read the current directory: <kind>`
+หรือ `cannot resolve the current directory: <kind>` ก่อนตรวจผลใด ๆ (`--all-cwd` ไม่ใช้ค่านี้) ผลที่อ่าน
+ไดเรกทอรีที่บันทึกไว้ไม่ได้จะถูกข้ามและนับ: stderr หนึ่งบรรทัดบอกจำนวนและชนิดข้อผิดพลาด (ไม่พิมพ์ path)
+และบรรทัดสุดท้ายของ stdout เป็น `N hits (M skipped)` ถ้า `--limit` หยุดการค้นขณะยังมีแถวที่ไม่ได้ตรวจ
+จะบอก `at least M` ฐานข้อมูลที่อ่านไม่ได้จบด้วยรหัส 1 พร้อม `could not read the session store`
+ไม่ใช่ `invalid search query`
 
 ## Task ledger view
 
@@ -709,6 +725,36 @@ A subagent whose parent has a session store gets a `msg_send` tool (`body`, opti
 ภาษาไทย — `chela msg` ส่ง/ดู/ยกเลิกข้อความถึงเซสชัน `list`/`show` อ่านอย่างเดียวและเห็นเฉพาะข้อความของไดเรกทอรีนี้
 เว้นแต่ใส่ `--all-cwd` เนื้อหาแสดงเฉพาะใน `show` ผ่านตัวกรอง `cancel` ใช้กฎการมองเห็นเดียวกันและหยุดเฉพาะการดึงครั้งต่อไป
 ซับเอเจนต์ที่พาเรนต์มีที่เก็บเซสชันได้เครื่องมือ `msg_send` ส่งข้อความถึงพาเรนต์เท่านั้น และถึงพาเรนต์ที่ขอบเทิร์นถัดไปในบล็อกที่มีรั้ว nonce
+
+## Ping-reply mailbox
+
+`agent_send`, `await_reply`, `ping_reply` and the delegation callback's reply file share ONE
+mailbox root, fixed once at startup: `$HOME/.task-state/ping-reply` (the cross-tool `/ping`
+convention; replies live in `<root>/<caller>/<id>/reply.md`). `CHELA_HOME` is not used for
+it. With `--hermetic` the root is `<scratch>/task-state/ping-reply`. A subagent inherits its
+parent's root through the render-owned `CHELA_SUBAGENT_PING_REPLY_ROOT` env key; a parent
+whose mailbox is off, or whose root is gone, still spawns the child, with no mailbox.
+
+Reply paths must be absolute and inside the root; a `~` path is not expanded and is refused.
+If HOME is unset, relative, has a `..` or a symlinked component, or the root cannot be made,
+the mailbox is off: one startup warning names the cause, and every mailbox tool refuses
+naming it. A root deleted mid-session is not re-created: restart chela or recreate it.
+Reply files are written through a temp file and renamed into place, never partially. A reply
+file that is refused or fails is never silent: the inject to the sender ends with
+`reply-file: refused (<kind>)`, `failed (<kind>)` or `not written (<kind>)`. A written reply
+is injected unchanged (no suffix), so a chela sender's duplicate-reply check still matches it.
+`await_reply` treats a zero-length `reply.md` as not there yet; the delegation callback
+replaces a zero-length `reply.md` with its own reply.
+
+ภาษาไทย — `agent_send`, `await_reply`, `ping_reply` และไฟล์ตอบกลับของ delegation callback ใช้
+mailbox root เดียวกันที่กำหนดครั้งเดียวตอนเริ่ม คือ `$HOME/.task-state/ping-reply` (ไม่ใช้
+`CHELA_HOME`) โหมด `--hermetic` ใช้ `<scratch>/task-state/ping-reply` ซับเอเจนต์รับค่าจากพาเรนต์
+ผ่าน `CHELA_SUBAGENT_PING_REPLY_ROOT` ถ้าพาเรนต์ไม่มี mailbox ซับเอเจนต์ยังเริ่มได้แต่ไม่มี mailbox
+path ตอบกลับต้องเป็น absolute และอยู่ใน root (`~` ไม่ถูกขยายและถูกปฏิเสธ) ถ้า mailbox ปิด จะมีคำเตือน
+หนึ่งบรรทัดบอกสาเหตุ และทุกเครื่องมือปฏิเสธพร้อมสาเหตุ ถ้า root ถูกลบระหว่างเซสชันจะไม่สร้างใหม่เอง
+ไฟล์ตอบกลับเขียนแบบ temp แล้ว rename จึงไม่ค้างครึ่งไฟล์ ถ้าไฟล์ไม่ได้ถูกเขียน (ถูกปฏิเสธหรือล้มเหลว)
+ข้อความที่ inject ถึงผู้ส่งจะบอกเสมอ ส่วนคำตอบที่เขียนสำเร็จจะ inject แบบเดิมไม่มีส่วนต่อท้าย
+`await_reply` ถือว่า `reply.md` ขนาดศูนย์ยังไม่มา และ callback จะเขียนทับ `reply.md` ขนาดศูนย์ด้วยคำตอบของตัวเอง
 
 ## License
 

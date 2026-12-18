@@ -191,7 +191,11 @@ fn proactive_closed_stderr_publishes_write_failed_not_a_panic() {
 #[test]
 fn proactive_pending_callback_with_closed_stderr_publishes_process_end() {
     let root = tempfile::tempdir().unwrap();
-    let reply = root.path().join("home/.task-state");
+    // chela#131: the reply dir sits in the sandbox HOME's ping-reply mailbox (the callback
+    // creates the missing `<caller>/<uuid>` levels under the root chela made at startup).
+    let reply = root
+        .path()
+        .join("home/.task-state/ping-reply/psak/00000000-0000-4000-8000-000000001182");
     let prompt = format!(
         "[Ping from psak | tmux:chela-1182-no-such-session | reply:{}] check the build",
         reply.display()
