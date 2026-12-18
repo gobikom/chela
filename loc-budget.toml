@@ -837,7 +837,8 @@ chela-kernel = 17743
 # 20923 -> 20983 (chela#43 chela#129, resynced onto main e6fdcdc6 after #152, loc_bump): +60, the #129 rows (sessions search own cwd, SkippedHits, fence prefix counts, msg_send faults). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 20983 -> 22200 (chela#43 chela#131 mailbox root, resynced onto main 4200790c after #154, loc_bump): +1217, the #131 rows. Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 22200 -> 22622 (chela#43 P3-d1, loc_bump): exact +422, subagent.rs InprocOutcome, run_granted, the shared run body with the per-call cancel token (launch_refusal, spawn_with_retry closure, wait) and the P3-d1 tests; +43 in review round 1 (validate_input, gate grant tools, exit_reason cap, shutdown outcome). Measured 22200 at origin/main 20e7c084 and 22622 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 22622
+# 22622 -> 22885 (chela#43 P3-d2, Refs #43, loc_bump): exact +263, worker_inproc.rs (InProcessWorker, WorkerSpec parser, stable exit_reason token normalizer, Drop cancel/join, refusal class tokens, one ledger task_id and the review 1 and 2 tests). Measured 22622 at origin/main 049049e5 and 22885 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 22885
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2386,8 +2387,10 @@ chela = 20544
 # 95171 -> 95199 (B-FX fix round 1, loc_bump): exact +28, all chela. Measured 95171 at 227c25f, 95199 at head, via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
+# chela#43 P3-d2 #175 resynced onto main 31843681 after #173 and #176 merged with origin/main 31843681: total 105689 to 105952, this PR adds 263 over its base 105360. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 105952
+# feat/p3d2-inproc-worker (#175, #43 P3-d2): total 105360 -> 105623, this PR adds the chela-tools row (+263). Measured 105360 at origin/main 049049e5 and 105623 at this head via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P6-d1 #176 resynced onto main d6fd50e6 after #173 merged with origin/main d6fd50e6: total 105464 to 105689, this PR adds 225 over its base 105360. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 105689
 # feat/p6d1-ledger-watch-core (#43 P6-d d1): total 105360 -> 105585, this PR adds the chela-context row (+43), the chela-kernel row (+181) and the forced chela row (+1, announce arm for WakeSource::Ledger). Measured 105360 at origin/main 049049e and 105585 at this head via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P6-c #173 resynced onto main 049049e5 after #172 merged with origin/main 049049e5: total 105360 to 105464, this PR adds 104 over its base 104938. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P6-c (feat/p6c-digest-prompt-block): total 104938 -> 105042 (+104, the chela-kernel row). Measured 104938 at origin/main 20e7c08 and 105042 at this head via scripts/loc-gate.sh. No cap lowered.
