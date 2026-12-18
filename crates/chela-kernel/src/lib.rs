@@ -29,6 +29,7 @@ pub mod secrets;
 pub mod skill_engine;
 pub mod skills;
 pub mod steering;
+pub mod supervisor;
 pub mod wake;
 pub mod worker;
 
@@ -65,6 +66,7 @@ pub use prompt::{
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
 pub use skills::{SkillDef, SkillRegistry};
+pub use supervisor::{Supervisor, SupervisorConfig, SupervisorError, TickOutcome};
 pub use worker::{
     CadenceClock, Collected, DispatchId, InstantClock, Job, Liveness, Worker, WorkerError,
 };
