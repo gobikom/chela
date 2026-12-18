@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import requires_private_corpus
+
 yaml = pytest.importorskip("yaml")
 
 BENCH = Path(__file__).resolve().parent
@@ -25,7 +27,11 @@ REFERENCE = BENCH / "result-samples" / "reference-fixes.jsonl"
 TASK_FILES = sorted(p for p in (BENCH / "tasks").glob("*/*.yaml"))
 TASKS = {t["id"]: t for t in (yaml.safe_load(p.read_text()) for p in TASK_FILES)}
 REFS = {r["task_id"]: r for r in map(json.loads, REFERENCE.read_text().splitlines())}
-IDS = sorted(TASKS)
+# A non-empty id keeps pytest from reporting an "empty parameter set" skip (a different
+# reason, not exempt from the budget) when the corpus is absent; every test is skipped.
+IDS = sorted(TASKS) or ["<private-corpus-absent>"]
+
+pytestmark = requires_private_corpus
 
 
 def workdir(tmp_path, task, diff=None):

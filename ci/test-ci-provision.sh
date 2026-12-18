@@ -31,9 +31,19 @@
 #   P10 also checks that --system removes nothing and exports nothing.
 #   P14    every workflow job that runs cargo has a provision step (scripts/ci-provision.sh or
 #          ci/provision-toolchain.sh) before its first cargo step. Textual check over
-#          .github/workflows/*.yml (run: lines and multiline run: blocks); it is not a YAML
-#          parser and assumes two-space job keys and 6-space step lists, the shape this repo's
+#          .github/workflows/*.yml ($P14_WORKFLOWS overrides the glob for fixtures): run: keys
+#          and list-item `- run:` steps, the rest of a run: line and multi-line `|`/`>` blocks
+#          (indentation measured from the column of `run:`). It is not a YAML parser and
+#          assumes two-space job keys and steps indented under them, the shape this repo's
 #          workflows use.
+#   F3-F5  P14 fixtures in a temp dir selected via P14_WORKFLOWS: (F3) a list-item
+#          `- run: cargo build` before `- run: bash ci/provision-toolchain.sh` reports the
+#          job; (F4) provision first then `- run: cargo build` is ok; (F5) a list-item
+#          `- run: |` block with cargo before provision reports the job.
+#   F6     .githooks/pre-commit reads ci/rust-toolchain.version as one exact-version line
+#          (^[0-9]+\.[0-9]+\.[0-9]+$, trailing CR allowed): 1.98.1.4, 1.98.1., a second junk
+#          line and an empty file are refused before cargo; 1.98.1 and a CRLF pin are
+#          accepted and RUSTUP_TOOLCHAIN is exported to cargo.
 # The rustc stub reports the version from RUSTUP_TOOLCHAIN (unless STUB_RUSTC overrides it),
 # so deleting the export in ci/provision-toolchain.sh turns P2/P7/P12 red (chela#146 R1).
 # Pure bash + coreutils over scratch dirs; no network, no sudo, no cargo.
@@ -254,9 +264,13 @@ else
 fi
 
 # P14: every workflow job that runs cargo has a provision step before its first cargo step.
-# Textual over .github/workflows/*.yml (see the header for the documented limitation).
-CASES=$((CASES + 1))
-bad_jobs=$(awk '
+# Textual over the workflow glob ($P14_WORKFLOWS, default .github/workflows/*.yml; see the
+# header for the documented limitation). Both `run:` keys and list-item `- run:` steps are
+# read, and a multi-line block's indentation is measured from the column of its `run:`.
+p14_bad_jobs() { # [workflow glob]; default $P14_WORKFLOWS, then .github/workflows/*.yml
+  local glob=${1:-${P14_WORKFLOWS:-.github/workflows/*.yml}}
+  # shellcheck disable=SC2086 # the glob is split and expanded on purpose
+  awk '
   function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
   /^jobs:/ { injobs = 1; next }
   injobs && /^[^ \t]/ { injobs = 0 }
@@ -273,9 +287,10 @@ bad_jobs=$(awk '
       if (trim($0) == "" || indent > runindent) { isrun = 1; txt = $0 }
       else inrun = 0
     }
-    if (!isrun && $0 ~ /^[ \t]*run:/) {
-      rest = $0; sub(/^[ \t]*run:[ \t]*/, "", rest)
-      if (rest ~ /^[|>]/) { inrun = 1; runindent = indent; next }
+    if (!isrun && $0 ~ /^[ \t]*(-[ \t]+)?run:/) {
+      rest = $0; sub(/^[ \t]*(-[ \t]+)?run:[ \t]*/, "", rest)
+      prefix = $0; sub(/run:.*/, "", prefix); runcol = length(prefix)
+      if (rest ~ /^[|>]/) { inrun = 1; runindent = runcol; next }
       txt = rest
     }
     if (txt == "") next
@@ -283,10 +298,105 @@ bad_jobs=$(awk '
     if (!prov && txt ~ /(^|[^A-Za-z0-9_-])cargo([^A-Za-z0-9_-]|$)/) bad = 1
   }
   END { if (job != "" && bad) print FILENAME ":" job }
-' .github/workflows/*.yml)
+  ' $glob
+}
+CASES=$((CASES + 1))
+bad_jobs=$(p14_bad_jobs)
 if [ -n "$bad_jobs" ]; then
   fail "P14-workflow-provision: cargo step in a job with no provision step before it: $bad_jobs"
 else pass "P14-workflow-provision: every workflow job that runs cargo provisions the toolchain first"; fi
+
+# P14 fixtures (F3-F5): P14_WORKFLOWS points the same check at synthetic workflows.
+P14TREE="$SCRATCH/p14"
+for p14dir in f3 f4 f5; do mkdir -p "$P14TREE/$p14dir"; done
+cat > "$P14TREE/f3/workflow.yml" <<'YAML'
+name: p14-f3
+on: [push]
+jobs:
+  f3build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build
+      - run: bash ci/provision-toolchain.sh
+YAML
+cat > "$P14TREE/f4/workflow.yml" <<'YAML'
+name: p14-f4
+on: [push]
+jobs:
+  f4build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash ci/provision-toolchain.sh
+      - run: cargo build
+YAML
+cat > "$P14TREE/f5/workflow.yml" <<'YAML'
+name: p14-f5
+on: [push]
+jobs:
+  f5block:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cargo build
+          echo later
+      - run: bash ci/provision-toolchain.sh
+YAML
+CASES=$((CASES + 1))
+bad=$(P14_WORKFLOWS="$P14TREE/f3/*.yml" p14_bad_jobs)
+if grep -q 'f3build' <<<"$bad"; then
+  pass "P14-F3-list-run: list-item cargo step before provision reports the job"
+else fail "P14-F3: a list-item cargo step before provision was not reported: $bad"; fi
+CASES=$((CASES + 1))
+bad=$(P14_WORKFLOWS="$P14TREE/f4/*.yml" p14_bad_jobs)
+if [ -z "$bad" ]; then
+  pass "P14-F4-list-run-provisioned: provision first then list-item cargo is ok"
+else fail "P14-F4: a provisioned list-item cargo job was reported: $bad"; fi
+CASES=$((CASES + 1))
+bad=$(P14_WORKFLOWS="$P14TREE/f5/*.yml" p14_bad_jobs)
+if grep -q 'f5block' <<<"$bad"; then
+  pass "P14-F5-list-run-block: cargo inside a list-item run: | block before provision reports the job"
+else fail "P14-F5: a list-item run: | block with cargo before provision was not reported: $bad"; fi
+
+# F6: .githooks/pre-commit validates the pin as one full line matching
+# ^[0-9]+\.[0-9]+\.[0-9]+$ (a trailing CR from CRLF allowed) before exporting RUSTUP_TOOLCHAIN.
+PCTREE="$SCRATCH/precommit"
+PCSTUBS="$SCRATCH/precommit-stubs"
+PCLOG="$SCRATCH/precommit-calls"
+mkdir -p "$PCTREE/ci" "$PCTREE/.githooks" "$PCSTUBS"
+cp .githooks/pre-commit "$PCTREE/.githooks/pre-commit"
+printf '#!/bin/sh\necho "cargo $* RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-}" >> "%s"\n' "$PCLOG" > "$PCSTUBS/cargo"
+chmod +x "$PCSTUBS/cargo"
+pc_case() { # <label> <printf format for the pin bytes> <want exit> [expected RUSTUP_TOOLCHAIN]
+  local label=$1 fmt=$2 want=$3 tool=${4:-} got=0 out
+  CASES=$((CASES + 1))
+  : > "$PCLOG"
+  # shellcheck disable=SC2059 # the format is the case's literal pin bytes
+  printf "$fmt" > "$PCTREE/ci/rust-toolchain.version"
+  out=$(cd "$PCTREE" && env -i PATH="$PCSTUBS:/usr/bin:/bin" HOME="$SCRATCH/home" \
+    sh .githooks/pre-commit 2>&1) || got=$?
+  if [ "$got" -ne "$want" ]; then
+    fail "F6[$label]: exit $got, expected $want: $out"
+    return 1
+  fi
+  if [ "$want" -eq 0 ]; then
+    if [ "$(cat "$PCLOG")" != "cargo fmt --all --check RUSTUP_TOOLCHAIN=$tool" ]; then
+      fail "F6[$label]: cargo saw '$(cat "$PCLOG")', expected RUSTUP_TOOLCHAIN=$tool"
+    else pass "F6[$label]: pin accepted, RUSTUP_TOOLCHAIN=$tool exported to cargo"; fi
+  elif [ -s "$PCLOG" ]; then
+    fail "F6[$label]: cargo ran on a refused pin: $(cat "$PCLOG")"
+  elif ! grep -q 'does not pin an exact version' <<<"$out"; then
+    fail "F6[$label]: refused without the version message: $out"
+  else pass "F6[$label]: malformed pin refused before cargo"; fi
+}
+pc_case 'too-many-parts' '1.98.1.4\n' 1
+pc_case 'trailing-dot' '1.98.1.\n' 1
+pc_case 'two-lines' '1.98.1\njunk\n' 1
+pc_case 'empty' '' 1
+pc_case 'exact' '1.98.1\n' 0 '1.98.1'
+pc_case 'crlf' '1.98.1\r\n' 0 '1.98.1'
 
 echo
 if [ "$FAILS" -ne 0 ]; then
