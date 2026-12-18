@@ -17,10 +17,12 @@
 //! parameter — the same root `agent_send` builds reply dirs under, `await_reply` reads from
 //! and `ping_reply` writes into. `$HOME` and `~` are never read here. On unix the write walks
 //! from the root's directory handle one component at a time (`openat O_NOFOLLOW`, `mkdirat`)
-//! and creates `reply.md` through the final dir's handle (`O_CREAT|O_EXCL|O_NOFOLLOW`), so no
-//! path is re-resolved after the check. A refused or failed write is never silent: the tmux
-//! inject carries `reply-file: refused (<kind>)` and the outcome is
-//! [`CallbackWriteOutcome::FileSkipped`].
+//! and writes the reply to a temp file made through the final dir's handle
+//! (`O_CREAT|O_EXCL|O_NOFOLLOW`), published as `reply.md` by a no-replace rename through the
+//! same handle, so no path is re-resolved after the check. A refused or failed write is never
+//! silent: the tmux inject carries `reply-file: refused (<kind>)` (or `failed`/`not written`)
+//! and the outcome is [`CallbackWriteOutcome::FileSkipped`]; with no tmux target, or a failed
+//! inject, the callback returns an `Err` naming both.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -313,10 +315,14 @@ fn send_delegation_callback_if(
 /// 2. The leaf `reply.md` is looked at with `fstatat(AT_SYMLINK_NOFOLLOW)`; the bytes go to a
 ///    fresh temp file made with `openat(O_CREAT|O_EXCL|O_NOFOLLOW)` on the final dir's
 ///    handle, which is published as `reply.md` by a no-replace rename through the same handle
-///    (chela#131 A1, M4) — the write NEVER truncates or replaces an existing entry, so
-///    neither a planted symlink nor a HARDLINK to a file outside the tree is followed or
-///    clobbered (R1 Medium + R2 High), and a failed write or close leaves no partial
-///    `reply.md`. A valid existing reply is preserved (first writer wins).
+///    (chela#131 A1, M4) — the write never truncates an entry and never replaces a
+///    non-empty or non-regular one, so neither a planted symlink nor a HARDLINK to a file
+///    outside the tree is followed or clobbered (R1 Medium + R2 High), and a failed write or
+///    close leaves no partial `reply.md`. A valid existing reply is preserved (first writer
+///    wins). The one replace is chela#131 A2's: a regular, single-linked, zero-length
+///    `reply.md`, re-checked by dev:ino just before a `renameat` over it (best-effort: a
+///    writer that writes into that empty inode inside the re-check-to-rename window loses
+///    its bytes).
 #[cfg(unix)]
 fn write_reply_file(
     validated_dir: &Path,

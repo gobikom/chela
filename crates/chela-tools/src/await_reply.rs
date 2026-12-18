@@ -145,6 +145,9 @@ fn run_await_reply_in(
         let dir_now = confined_dir(dir, &ctx).map_err(|e| root_gone_or(mailbox_root, e))?;
         let reply = read_in_reply_dir(&dir_now, "reply.md", &ctx)
             .map_err(|e| root_gone_or(mailbox_root, e))?;
+        // chela#131 R1: this poll found a zero-length `reply.md`; a timeout below names it
+        // instead of "has not replied yet".
+        let empty_now = reply.as_deref() == Some("");
         // chela#131 A2: a zero-length `reply.md` is not a reply yet (a non-atomic writer has
         // made it and not written it): keep polling until the timeout.
         if let Some(content) = reply.filter(|content| !content.is_empty()) {
@@ -172,9 +175,14 @@ fn run_await_reply_in(
         // sleep ends. See
         // chela-tools/tests/interrupt.rs::cancellation_wins_over_an_already_elapsed_timeout.
         if std::time::Instant::now() >= deadline {
+            let state = if empty_now {
+                "reply.md exists but is empty (a writer may have failed); nothing was delivered"
+            } else {
+                "the target has not replied yet"
+            };
             return Err(format!(
-                "timed out after {}s waiting for {}/reply.md — the target has not \
-                 replied yet; call agent_send again or continue other work",
+                "timed out after {}s waiting for {}/reply.md — {state}; call agent_send \
+                 again or continue other work",
                 timeout.as_secs(),
                 shown(&ctx, &dir_path)
             ));
@@ -411,6 +419,12 @@ mod tests {
         let (ts, dir) = reply_in(&scratch, "u0", "");
         let err = run(&input(&dir, Some(0)), &ts).unwrap_err();
         assert!(err.contains("timed out"), "got: {err}");
+        // chela#131 R1: the timeout names the empty file, not "has not replied yet".
+        assert!(
+            err.contains("reply.md exists but is empty (a writer may have failed)"),
+            "got: {err}"
+        );
+        assert!(!err.contains("has not replied yet"), "got: {err}");
         assert!(!dir.join(".consumed").exists(), "nothing was consumed");
         fs::write(dir.join("reply.md"), "[Reply from psak | re: me] late").unwrap();
         let out = run(&input(&dir, Some(0)), &ts).unwrap();

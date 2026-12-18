@@ -384,7 +384,7 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             description: "Reply to a ping from another agent. Writes reply.md under the \
                           reply path from the current ping and injects the reply into the \
                           caller's tmux pane when one is live; if the file was not written \
-                          the inject says so. The reply path must be the absolute \
+                          the inject says so and the call returns an error. The reply path must be the absolute \
                           $HOME/.task-state/ping-reply/<caller>/<id> dir the caller made, \
                           inside this session's ping-reply mailbox; a ~ path is not \
                           expanded and is refused. Only callable while answering a ping."
@@ -960,13 +960,14 @@ struct PingReplyInput {
 /// temp file renamed into place). No confinement or no mailbox root: refused, nothing
 /// written anywhere.
 ///
-/// chela#131 A1 (`surfaced`): the inject to the pinger ALWAYS runs, written or not. A
-/// written reply is pasted byte-identical to the pre-#131 line (A2 inject-compat, so the
-/// chela#517 duplicate-reply check still matches it); a reply that was not written carries
-/// `reply-file: refused (<kind>)`, `failed (<kind>)` or `not written (<kind>)`. Only then
-/// is a write refusal returned as the tool's error,
-/// which also names how the inject went — the write outcome and the inject outcome are two
-/// facts, and neither hides the other.
+/// chela#131 A1 (`surfaced`): the inject to the pinger always runs when the ping prefix
+/// names a tmux target, written or not; with no target the tool's result (or error) says
+/// so. A written reply is pasted byte-identical to the pre-#131 line (A2 inject-compat, so
+/// the chela#517 duplicate-reply check still matches it); a reply that was not written
+/// carries `reply-file: refused (<kind>)`, `failed (<kind>)` or `not written (<kind>)`.
+/// Only then is a write refusal returned as the tool's error, which also names how the
+/// inject went and that no reply file was written — the write outcome and the inject
+/// outcome are two facts, and neither hides the other.
 fn run_ping_reply(
     input_value: &Value,
     max_chars: usize,
@@ -1021,10 +1022,22 @@ fn run_ping_reply(
             max_chars,
         ),
         Err(not) => Err(format!(
-            "{} — inject to the pinger (`reply-file: {outcome}`): {tmux_result}",
-            not.message
+            "{} — inject to the pinger (`reply-file: {outcome}`): {}",
+            not.message,
+            no_file_written(&tmux_result)
         )),
     }
+}
+
+/// chela#131 R1: the inject outcome inside a NOT-written reply's error. A failed inject's
+/// text ends in "— file reply only", which is false here (no file exists), so that tail is
+/// replaced: the model learns the pinger has neither the file nor (if the inject failed)
+/// the paste.
+fn no_file_written(tmux_result: &str) -> String {
+    let inject = tmux_result
+        .strip_suffix(" — file reply only")
+        .unwrap_or(tmux_result);
+    format!("{inject}; no reply file was written")
 }
 
 /// chela#131 A2 (inject-compat): the line pasted to the pinger. A written reply is pasted
@@ -10781,9 +10794,15 @@ mod tests {
             assert!(
                 err.contains(
                     "inject to the pinger (`reply-file: refused (outside-mailbox)`): skipped: \
-                     no tmux target in ping prefix"
+                     no tmux target in ping prefix; no reply file was written"
                 ),
                 "{err}"
+            );
+            // chela#131 R1: a failed inject's "file reply only" tail is false when nothing
+            // was written; the error says no file was written instead.
+            assert_eq!(
+                super::super::no_file_written("unknown session: x — file reply only"),
+                "unknown session: x; no reply file was written"
             );
             assert!(!outside.join("reply.md").exists(), "nothing written");
             // A live pinger pane receives the line naming the refusal.
