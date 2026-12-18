@@ -888,10 +888,15 @@ at most 64 queues per sweep, re-checked at least 5 s apart and at most 60 s apar
 the earliest lease expiry). WakeHub activity (a mail, background or timer offer, or an
 arm/disarm/pause gate change) also forces an early re-check, never sooner than the same 5 s
 floor or an active backoff; a probe error is logged once per failing transition and backs off
-300 s, and a sweep whose queues all fail logs its failed count once per failing transition and
-backs off 300 s too (a clean sweep logs the recovery). While a STOP file is active, or the hub
-is disarmed (`/proactive off`) or paused, the thread neither probes, sweeps nor offers a
-`Ledger` wake; it rechecks every 250 ms and resumes when the gate opens. Each selected queue
+300 s, and a sweep whose queues all fail with a non-lock error logs its failed count once per
+failing transition and backs off 300 s too (a clean sweep logs the recovery). A transient
+database lock (`SQLITE_BUSY`/`LOCKED`) on the writer is contention, not a fault: it is retried
+after a short 1 s delay instead of the 300 s backoff. A panic in the thread is logged once per
+failing transition and also backs off 300 s and waits (never a hot loop; the recovery is logged
+when a tick succeeds again). While a STOP file is active, or the hub is disarmed
+(`/proactive off`) or paused, the thread neither probes, sweeps nor offers a `Ledger` wake; it
+rechecks every 250 ms and resumes when the gate opens (a sweep that moved rows just before the
+gate closed still offers its `Ledger` wake once the gate re-opens). Each selected queue
 runs in its own `BEGIN IMMEDIATE` transaction through the existing `reclaim_expired`: an
 expired lease with attempts left returns to `queued`, one at `max_attempts` becomes `failed`
 with reason `lease_exhausted`, and a failing queue never discards results already committed or

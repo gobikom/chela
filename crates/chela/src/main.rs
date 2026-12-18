@@ -7220,10 +7220,10 @@ fn effective_ledger_watch(
     }
 }
 
-/// chela#43 P6-d d2: the ledger watch thread exists only for an armed `--proactive` session
-/// with `ledger_watch = on`; the caller's match decides the store/cwd absence.
-fn ledger_watch_active(mode: chela_kernel::config::LedgerWatchMode, proactive: bool) -> bool {
-    mode == chela_kernel::config::LedgerWatchMode::On && proactive
+/// chela#43 P6-d d2: the ledger watch thread exists only with `ledger_watch = on`; the
+/// caller's armed `--proactive` branch (and its store/cwd match) decides the rest.
+fn ledger_watch_active(mode: chela_kernel::config::LedgerWatchMode) -> bool {
+    mode == chela_kernel::config::LedgerWatchMode::On
 }
 
 /// chela#1192 K6: `--self-test` (hermetic) wins over `--no-user-instructions`.
@@ -8476,7 +8476,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             // chela#43 P6-d d2: the ledger watch runs only in an armed --proactive session
             // with the switch on (never hermetic) and a session store.
             let store = runtime.session_store();
-            if ledger_watch_active(ledger_watch_mode, true) {
+            if ledger_watch_active(ledger_watch_mode) {
                 match (store, cwd.as_deref()) {
                     (Some(store), Some(dir)) => {
                         match proactive::spawn_ledger_watch(store, p, dir) {
@@ -11386,12 +11386,8 @@ mod tests {
             );
             assert_eq!(!err.is_empty(), says, "{mode:?} {hermetic}");
         }
-        assert!(crate::ledger_watch_active(On, true));
-        assert!(!crate::ledger_watch_active(Off, true), "off: no thread");
-        assert!(
-            !crate::ledger_watch_active(On, false),
-            "non-proactive: no thread"
-        );
+        assert!(crate::ledger_watch_active(On));
+        assert!(!crate::ledger_watch_active(Off), "off: no thread");
     }
 
     #[test]

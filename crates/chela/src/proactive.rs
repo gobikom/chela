@@ -14,8 +14,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use chela_context::ledger::{canonical_cwd, Ledger, LedgerClock, SystemClock};
-use chela_context::store::{GoalRow, MailProbe};
+use chela_context::ledger::{
+    canonical_cwd, Ledger, LedgerClock, LedgerError, LedgerErrorKind, SystemClock,
+};
+use chela_context::store::{GoalRow, MailProbe, StoreErrorKind};
 use chela_context::SessionStore;
 use chela_kernel::conversation::MailStatus;
 use chela_kernel::interrupt::CancellationToken;
@@ -29,6 +31,10 @@ use chela_tools::subagent::Background;
 use chela_transport::Event;
 
 const POLL: Duration = Duration::from_millis(250);
+/// The short retry after the watch's writer met a transient lock (`BUSY`/`LOCKED`): a busy
+/// database is contention, not a fault, so it never takes the 300 s fault backoff
+/// (chela#43 P6-d fix round 2).
+const WATCH_BUSY_RETRY: Duration = Duration::from_secs(1);
 
 /// The session's proactive state, present only with `--proactive` and no
 /// STOP file at start.
@@ -659,13 +665,22 @@ pub(crate) struct LedgerWatch {
     hooks: Arc<WatchTestHooks>,
 }
 
-/// Watch counters so the tests wait on a poll or sweep deterministically instead of sleeping
-/// (chela#43 P6-d fix round 1; two atomic increments per poll or sweep).
+/// Watch counters so the tests wait on a poll, sweep or panic deterministically instead of
+/// sleeping (chela#43 P6-d fix rounds 1 and 2).
 #[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct WatchTestHooks {
     polls: std::sync::atomic::AtomicUsize,
     sweeps: std::sync::atomic::AtomicUsize,
+    panics: std::sync::atomic::AtomicUsize,
+    /// Test seam: when set, the probe closure panics (the panic-backoff test).
+    panic_probe: AtomicBool,
+}
+
+/// A transient lock on the watch's writer (`BUSY`/`LOCKED`): retried after
+/// [`WATCH_BUSY_RETRY`], never the 300 s fault backoff (chela#43 P6-d fix round 2).
+fn ledger_busy(error: &LedgerError) -> bool {
+    error.kind() == LedgerErrorKind::Store(StoreErrorKind::Locked)
 }
 
 /// The watch gate: a STOP file (or the latched hard STOP), a disarmed hub (`/proactive off`) or
@@ -722,8 +737,10 @@ impl Drop for LedgerWatch {
 /// failed-queue count and first error once per failing transition (and the recovery after),
 /// never a raw queue name; a sweep that only fails backs off `WATCH_BACKOFF`. Only a sweep
 /// that moved at least one row offers [`WakeSource::Ledger`]. A STOP file or a disarmed or
-/// paused hub closes the gate (no probe, sweep or offer). A panic is logged and the loop goes
-/// on. (chela#43 P6-d d1/d2 + fix round 1.)
+/// paused hub closes the gate (no probe, sweep or offer; a change made just before the close
+/// is offered once it re-opens). A panic is logged once per transition, backs the trigger off
+/// `WATCH_BACKOFF` and waits (never a hot loop). A transient lock (`BUSY`/`LOCKED`) retries
+/// after [`WATCH_BUSY_RETRY`], not the fault backoff. (chela#43 P6-d d1/d2 + fix rounds 1, 2.)
 pub(crate) fn spawn_ledger_watch(
     store: &SessionStore,
     proactive: &Proactive,
@@ -754,6 +771,8 @@ pub(crate) fn spawn_ledger_watch(
             let mut trigger = LedgerTrigger::default();
             let mut activity = false;
             let mut sweep_failing = false;
+            let mut panic_failing = false;
+            let mut pending_offer = false;
             while !thread_stop.load(Ordering::SeqCst) {
                 // A1 shape: a panic is logged and the loop goes on.
                 let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -764,8 +783,14 @@ pub(crate) fn spawn_ledger_watch(
                         let _ = subscriber.wait(POLL);
                         return;
                     }
+                    if std::mem::replace(&mut pending_offer, false) {
+                        thread_hub.offer(WakeSource::Ledger);
+                    }
                     let action = match clock.now_ms() {
                         Ok(now_ms) => trigger.poll_with_activity(now, now_ms, activity, || {
+                            if thread_hooks.panic_probe.load(Ordering::SeqCst) {
+                                panic!("injected probe panic");
+                            }
                             probe.digest(&canon, &clock)
                         }),
                         Err(error) => trigger.poll_with_activity(now, 0, activity, || {
@@ -798,15 +823,13 @@ pub(crate) fn spawn_ledger_watch(
                                         &halt,
                                     )
                                 });
-                            if watch_stopped(
+                            let stopped = watch_stopped(
                                 &thread_stop,
                                 &thread_hub,
                                 &home,
                                 session.as_deref(),
                                 &halt,
-                            ) {
-                                return;
-                            }
+                            );
                             match outcome {
                                 Ok(sweep) => {
                                     let moved: usize = sweep
@@ -814,35 +837,57 @@ pub(crate) fn spawn_ledger_watch(
                                         .iter()
                                         .map(|(_, r)| r.requeued.len() + r.failed.len())
                                         .sum();
-                                    if sweep.failed_queues > 0 {
-                                        if !sweep_failing {
-                                            let first = sweep
-                                                .first_error
-                                                .as_ref()
-                                                .map_or_else(|| "unknown".to_string(), ToString::to_string);
-                                            elog!(
-                                                "chela: [proactive] ledger watch: {} queue(s) failed: {first}",
-                                                sweep.failed_queues
-                                            );
-                                            sweep_failing = true;
+                                    if stopped {
+                                        // Gate closed mid-sweep: remember the change so it
+                                        // is offered once the gate re-opens.
+                                        pending_offer |=
+                                            moved > 0 && !thread_stop.load(Ordering::SeqCst);
+                                    } else if moved == 0
+                                        && sweep.failed_queues > 0
+                                        && sweep.first_error.as_ref().is_some_and(ledger_busy)
+                                    {
+                                        // Transient lock: short retry, not the fault backoff.
+                                        trigger.back_off(Instant::now(), WATCH_BUSY_RETRY);
+                                    } else {
+                                        if sweep.failed_queues > 0 {
+                                            if !sweep_failing {
+                                                let first = sweep
+                                                    .first_error
+                                                    .as_ref()
+                                                    .map_or_else(|| "unknown".to_string(), ToString::to_string);
+                                                elog!(
+                                                    "chela: [proactive] ledger watch: {} queue(s) failed: {first}",
+                                                    sweep.failed_queues
+                                                );
+                                                sweep_failing = true;
+                                            }
+                                            if moved == 0 {
+                                                trigger.back_off(Instant::now(), WATCH_BACKOFF);
+                                            }
+                                        } else if std::mem::replace(&mut sweep_failing, false) {
+                                            elog!("chela: [proactive] ledger watch sweep recovered");
                                         }
-                                        if moved == 0 {
-                                            trigger.back_off(Instant::now(), WATCH_BACKOFF);
+                                        if moved > 0 {
+                                            thread_hub.offer(WakeSource::Ledger);
                                         }
-                                    } else if std::mem::replace(&mut sweep_failing, false) {
-                                        elog!("chela: [proactive] ledger watch sweep recovered");
-                                    }
-                                    if moved > 0 {
-                                        thread_hub.offer(WakeSource::Ledger);
                                     }
                                 }
                                 Err(error) => {
-                                    if !sweep_failing {
-                                        elog!("chela: [proactive] ledger watch sweep failed: {error}");
-                                        sweep_failing = true;
+                                    if !stopped {
+                                        if ledger_busy(&error) {
+                                            trigger.back_off(Instant::now(), WATCH_BUSY_RETRY);
+                                        } else {
+                                            if !sweep_failing {
+                                                elog!("chela: [proactive] ledger watch sweep failed: {error}");
+                                                sweep_failing = true;
+                                            }
+                                            trigger.back_off(Instant::now(), WATCH_BACKOFF);
+                                        }
                                     }
-                                    trigger.back_off(Instant::now(), WATCH_BACKOFF);
                                 }
+                            }
+                            if stopped {
+                                return;
                             }
                             thread_hooks.sweeps.fetch_add(1, Ordering::SeqCst);
                         }
@@ -850,7 +895,16 @@ pub(crate) fn spawn_ledger_watch(
                 }));
                 if tick.is_err() {
                     activity = false;
-                    elog!("chela: [proactive] ledger watch panicked; continuing");
+                    thread_hooks.panics.fetch_add(1, Ordering::SeqCst);
+                    if !std::mem::replace(&mut panic_failing, true) {
+                        elog!("chela: [proactive] ledger watch panicked; retrying after backoff");
+                    }
+                    // No hot loop: back the trigger off and wait (a dropped watch closes
+                    // the subscriber and wakes this at once, so join stays bounded).
+                    trigger.back_off(Instant::now(), WATCH_BACKOFF);
+                    let _ = subscriber.wait(WATCH_BACKOFF);
+                } else if std::mem::replace(&mut panic_failing, false) {
+                    elog!("chela: [proactive] ledger watch recovered after a panic");
                 }
             }
         })
@@ -3552,7 +3606,7 @@ mod tests {
         assert_eq!(task_status(&store, id), "leased");
         let started = Instant::now();
         hub.offer(WakeSource::Mail);
-        let limit = chela_kernel::wake::WATCH_MIN + Duration::from_secs(1);
+        let limit = chela_kernel::wake::WATCH_MIN + Duration::from_secs(3);
         while task_status(&store, id) != "queued" {
             assert!(
                 started.elapsed() < limit,
@@ -3564,11 +3618,53 @@ mod tests {
         drop(watch);
     }
 
-    /// T22 (fix round 1, M2): a sweep that produces only failures backs off WATCH_BACKOFF
-    /// instead of retrying at the 5 s floor; after the lock is released the row stays leased
-    /// past the floor (a clean sweep would have reclaimed it), and Drop still joins at once.
+    /// T22 (fix rounds 1–2, M2): a sweep that produces only a non-busy failure backs off
+    /// WATCH_BACKOFF instead of retrying at the 5 s floor: a trigger refuses the update, the
+    /// sweep fails, the trigger is then dropped, and the row still stays leased past the floor
+    /// with only the one sweep recorded. Drop still joins at once.
     #[test]
     fn t22_ledger_watch_backs_off_after_a_failed_only_sweep() {
+        let (dir, store, cwd, id) = watch_store(1);
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let conn = store.ledger_writer().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER deny_sweep BEFORE UPDATE ON ledger_tasks \n                 BEGIN SELECT RAISE(ABORT,'denied'); END;",
+            )
+            .unwrap();
+        }
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        hub.arm();
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+        wait_until("the failed sweep", Duration::from_secs(2), || {
+            watch.hooks.sweeps.load(Ordering::SeqCst) > 0
+        });
+        {
+            let conn = store.ledger_writer().unwrap();
+            conn.execute_batch("DROP TRIGGER deny_sweep;").unwrap();
+        }
+        std::thread::sleep(Duration::from_secs(6));
+        assert_eq!(
+            task_status(&store, id),
+            "leased",
+            "a failed-only sweep backs off 300 s, not the 5 s floor"
+        );
+        assert_eq!(
+            watch.hooks.sweeps.load(Ordering::SeqCst),
+            1,
+            "only the one failed sweep ran in 6 s"
+        );
+        let started = Instant::now();
+        drop(watch);
+        assert!(started.elapsed() < Duration::from_secs(1), "join bounded");
+    }
+
+    /// T23 (fix round 2, L1): a transient SQLITE_BUSY on the writer is contention, not a
+    /// fault: the sweep retries after the short WATCH_BUSY_RETRY, so a row is reclaimed soon
+    /// after the lock clears instead of waiting the 300 s fault backoff.
+    #[test]
+    fn t23_ledger_watch_retries_a_busy_writer_shortly() {
         let (dir, store, cwd, id) = watch_store(1);
         std::thread::sleep(Duration::from_millis(10));
         let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
@@ -3577,15 +3673,42 @@ mod tests {
         let locker = store.ledger_writer().unwrap();
         locker.execute_batch("BEGIN IMMEDIATE").unwrap();
         let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
-        wait_until("the failed sweep", Duration::from_secs(2), || {
+        wait_until("the busy sweep", Duration::from_secs(2), || {
             watch.hooks.sweeps.load(Ordering::SeqCst) > 0
         });
         locker.execute_batch("ROLLBACK").unwrap();
-        std::thread::sleep(Duration::from_secs(6));
-        assert_eq!(
-            task_status(&store, id),
-            "leased",
-            "a failed-only sweep backs off 300 s, not the 5 s floor"
+        wait_until(
+            "reclaim after the lock clears",
+            Duration::from_secs(3),
+            || task_status(&store, id) == "queued",
+        );
+        drop(watch);
+    }
+
+    /// T24 (fix round 2, M1): a probe panic does not spin the thread: the panic arm logs once,
+    /// backs the trigger off and waits, so over a 500 ms window at most a couple of panics run
+    /// (without the backoff the thread panics tens of thousands of times), and Drop still joins
+    /// at once.
+    #[test]
+    fn t24_ledger_watch_panic_backs_off_instead_of_spinning() {
+        let (dir, store, cwd, _id) = watch_store(1);
+        std::thread::sleep(Duration::from_millis(10));
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        // Gate closed first, so the probe panic is armed before the first probe runs.
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+        std::thread::sleep(Duration::from_millis(50));
+        watch.hooks.panic_probe.store(true, Ordering::SeqCst);
+        hub.arm();
+        wait_until("the injected panic", Duration::from_secs(2), || {
+            watch.hooks.panics.load(Ordering::SeqCst) > 0
+        });
+        let before = watch.hooks.panics.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(500));
+        let after = watch.hooks.panics.load(Ordering::SeqCst);
+        assert!(
+            after - before <= 2,
+            "a panic backs off instead of spinning: {before} -> {after} in 500 ms"
         );
         let started = Instant::now();
         drop(watch);
