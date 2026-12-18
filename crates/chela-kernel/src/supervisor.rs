@@ -33,7 +33,7 @@
 //! A [`Job`] carries no lease token ([`Lease`] stays in the supervisor). The supervisor
 //! completes/block/refuses from `leased` or `running` with the lease it was given.
 
-use crate::capability::{check_enforceable, Ceiling, CeilingViolation, Granted, Request};
+use crate::capability::{check_enforceable, Ceiling, Granted, Request};
 use crate::worker::{
     CadenceClock, Collected, DispatchId, Job, Liveness, Worker, WorkerError, WorkerResult,
 };
@@ -369,11 +369,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         // X4 (chela#43 P4-a): a dimension the grant needs and the worker cannot enforce is
         // refused before `ledger.start`, `dispatch_started` and `worker.dispatch`. Dropping
         // the freshly admitted `granted` refunds its task-budget carve (Carve's Drop).
-        if let Err(v) = check_enforceable(granted.needs(), self.worker.enforces()) {
-            let what = match v {
-                CeilingViolation::Unenforceable { what } => what,
-                other => return Err(format!("capability_ceiling: {other}")),
-            };
+        if let Err(what) = check_enforceable(granted.needs(), self.worker.enforces()) {
             return Err(format!("unenforceable:{what}"));
         }
         let active = self.active.as_mut().expect("active");
@@ -729,6 +725,21 @@ mod tests {
 
     fn ceiling() -> Ceiling {
         Ceiling::new(caps(), |s| s.to_owned())
+    }
+
+    /// A ceiling whose budget is wired but `Uncapped` (no task cap): `needs().budget` is false,
+    /// so the fixed order reaches `tools`/`paths` in the refusal tests.
+    fn uncapped_guard() -> Arc<chela_context::paid_budget::TaskGuard> {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        let ledger = BudgetLedger::new(
+            PathBuf::from("/nonexistent/chela-kernel-budget.db"),
+            1_000_000,
+        );
+        Arc::new(TaskGuard::new(ledger, None, None))
+    }
+
+    fn uncapped_ceiling() -> Ceiling {
+        ceiling().with_budget(uncapped_guard(), 0.5).0
     }
 
     fn cfg_with(cwd: &str, queue: &str, owner: &str, ttl: i64, hb: i64) -> SupervisorConfig {
@@ -2774,7 +2785,7 @@ mod tests {
     #[test]
     fn t4_restricted_tools_refused() {
         let (outcome, status, reason, dispatched, _ev) = run_one(
-            &ceiling(),
+            &uncapped_ceiling(),
             FakeWorker::new("fake").with_enforces(Enforces::NONE),
             r#"{"caps":{"tools":["bash"]}}"#,
             "t4",
@@ -2785,8 +2796,9 @@ mod tests {
         assert_eq!(dispatched, 0);
     }
 
-    /// T5 / b3, b4: restricted paths and restricted network are each refused with their own
-    /// dimension name, and nothing is dispatched.
+    /// T5 / b3, b4: restricted paths and a restricting sandbox preset (filesystem isolation ->
+    /// `paths` under the GG round-2 mapping; `network` has no field) are each refused with
+    /// their own dimension name, and nothing is dispatched.
     #[test]
     fn t5_restricted_paths_and_network_refused() {
         // b3: a held path root.
@@ -2794,10 +2806,16 @@ mod tests {
         let root = tmp.path().canonicalize().expect("canonical root");
         let mut c = caps();
         c.trusted_paths = vec![root];
-        let paths_ceiling = Ceiling::new(c, |s| s.to_owned());
+        let paths_ceiling = Ceiling::new(c, |s| s.to_owned())
+            .with_budget(uncapped_guard(), 0.5)
+            .0;
         let (outcome, status, reason, dispatched, _ev) = run_one(
             &paths_ceiling,
-            FakeWorker::new("fake").with_enforces(Enforces::NONE),
+            FakeWorker::new("fake").with_enforces(Enforces {
+                budget: true,
+                tools: true,
+                ..Enforces::NONE
+            }),
             "{}",
             "t5-paths",
         );
@@ -2809,33 +2827,59 @@ mod tests {
         // b4: a restricting sandbox preset.
         let mut c = caps();
         c.sandbox = Some("read-only".into());
-        let net_ceiling = Ceiling::new(c, |s| s.to_owned());
+        let net_ceiling = Ceiling::new(c, |s| s.to_owned())
+            .with_budget(uncapped_guard(), 0.5)
+            .0;
         let (outcome, status, reason, dispatched, _ev) = run_one(
             &net_ceiling,
-            FakeWorker::new("fake").with_enforces(Enforces::NONE),
+            FakeWorker::new("fake").with_enforces(Enforces {
+                budget: true,
+                tools: true,
+                ..Enforces::NONE
+            }),
             "{}",
             "t5-net",
         );
         assert!(matches!(outcome, TickOutcome::Refused(_)), "{outcome:?}");
         assert_eq!(status, TaskStatus::Failed);
-        assert_eq!(reason.as_deref(), Some("unenforceable:network"));
+        assert_eq!(reason.as_deref(), Some("unenforceable:paths"));
         assert_eq!(dispatched, 0);
     }
 
-    /// T6 / b5: an unrestricted grant needs nothing enforced, so an `Enforces::NONE` worker
-    /// runs it to completion.
+    /// T6 / b5: a worker lacking only dimensions the grant does not need is allowed. Under the
+    /// GG round-2 mapping `tools` is absolute and `NotWired` budget fails closed, so the
+    /// minimal worker enforces `tools` and the ceiling's budget is wired but `Uncapped`.
     #[test]
     fn t6_unrestricted_grant_none_worker_allowed() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
         let dir = tempfile::tempdir().unwrap();
         let path = db_file(&dir, "t6");
         let mut db = open(&path);
         let clock = TestClock::new(1_000);
         let cwd = cwd_for(&dir);
         let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
-        let ceiling = ceiling();
+        let budget_db = BudgetLedger::new(dir.path().join("t6-budget.db"), 1_000_000);
+        let guard = Arc::new(TaskGuard::new(budget_db, None, None));
+        let (ceiling, _) = ceiling().with_budget(guard, 0.5);
+        let needed = ceiling
+            .admit(&Request::default())
+            .expect("plain grant")
+            .needs();
+        assert_eq!(
+            needed,
+            Enforces {
+                budget: false,
+                tools: true,
+                paths: false,
+                network: false
+            }
+        );
         let cadence = FakeCadence::new(0);
         let worker = FakeWorker::new("fake")
-            .with_enforces(Enforces::NONE)
+            .with_enforces(Enforces {
+                tools: true,
+                ..Enforces::NONE
+            })
             .script(FakeDispatch::result(
                 &[],
                 result(WorkerStatus::Completed, "done", "ok"),
@@ -2927,7 +2971,7 @@ mod tests {
     #[test]
     fn t9_refusal_writes_no_start_or_dispatch_started() {
         let (outcome, status, _reason, dispatched, ev) = run_one(
-            &ceiling(),
+            &uncapped_ceiling(),
             FakeWorker::new("fake").with_enforces(Enforces::NONE),
             r#"{"caps":{"tools":["bash"]}}"#,
             "t9",
@@ -2938,5 +2982,35 @@ mod tests {
         assert_eq!(transitions(&ev), ["queued", "leased", "failed"]);
         assert!(dispatch_started(&ev).is_empty(), "no dispatch_started row");
         assert_eq!(terminal_events(&ev), 1);
+    }
+
+    /// T10 (GG review round 2): an inherited bounded tool set and a Headless-policy grant
+    /// each map to `tools` absolutely; an `Enforces::NONE` worker is refused with
+    /// `unenforceable:tools` and 0 dispatches.
+    #[test]
+    fn t10_inherited_tools_and_headless_policy_refused() {
+        for (tag, spec) in [
+            ("t10-inherited", "{}"),
+            ("t10-headless", r#"{"caps":{"policy":"headless"}}"#),
+        ] {
+            let (outcome, status, reason, dispatched, _ev) = run_one(
+                &uncapped_ceiling(),
+                FakeWorker::new("fake")
+                    .with_enforces(Enforces::NONE)
+                    .script(FakeDispatch::result(
+                        &[],
+                        result(WorkerStatus::Completed, "done", "ok"),
+                    )),
+                spec,
+                tag,
+            );
+            assert!(
+                matches!(outcome, TickOutcome::Refused(_)),
+                "{tag}: {outcome:?}"
+            );
+            assert_eq!(status, TaskStatus::Failed, "{tag}");
+            assert_eq!(reason.as_deref(), Some("unenforceable:tools"), "{tag}");
+            assert_eq!(dispatched, 0, "{tag}: weak worker saw no dispatch");
+        }
     }
 }
