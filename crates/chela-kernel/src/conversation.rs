@@ -5396,7 +5396,10 @@ where
         trigger: &CompactTrigger,
     ) -> Option<chela_hooks::LedgerDigestField> {
         use chela_context::ledger::{SystemClock, TaskStatus};
-        use chela_hooks::{LedgerDigestField, LedgerDigestPayload};
+        use chela_hooks::{
+            LedgerDigestField, LedgerDigestHiddenLegacy, LedgerDigestPayload,
+            LedgerDigestUnknownCauses,
+        };
         if self.ledger_digest_mode == crate::config::LedgerDigestMode::Off {
             return None;
         }
@@ -5426,6 +5429,7 @@ where
                 let sum = |f: &dyn Fn(&chela_context::ledger::QueueDigest) -> u64| {
                     d.queues().iter().fold(0u64, |a, q| a.saturating_add(f(q)))
                 };
+                let hidden = d.hidden_legacy();
                 let payload = LedgerDigestPayload {
                     text: d.render(),
                     queues: u32::try_from(d.queues().len()).unwrap_or(u32::MAX),
@@ -5434,6 +5438,22 @@ where
                     }),
                     expired_unreclaimed: sum(&|q| q.expired_unreclaimed()),
                     truncated: d.truncated(),
+                    clamped: d.clamped(),
+                    hidden_legacy: LedgerDigestHiddenLegacy {
+                        rows: hidden.rows,
+                        unknown: hidden.unknown,
+                        cross_project: hidden.cross_project,
+                        capped: hidden.capped,
+                        failed: hidden.failed.map(|k| k.describe()),
+                        unknown_causes: LedgerDigestUnknownCauses {
+                            missing: hidden.unknown_causes.missing,
+                            not_absolute: hidden.unknown_causes.not_absolute,
+                            not_a_directory: hidden.unknown_causes.not_a_directory,
+                            permission: hidden.unknown_causes.permission,
+                            symlink_loop: hidden.unknown_causes.symlink_loop,
+                            other: hidden.unknown_causes.other,
+                        },
+                    },
                 };
                 let summary = format!(
                     "queues={} in_flight={} expired_unreclaimed={} truncated={}",
@@ -13778,9 +13798,27 @@ mod tests {
                         &d["queues"],
                         &d["in_flight"],
                         &d["expired_unreclaimed"],
-                        &d["truncated"]
+                        &d["truncated"],
+                        &d["clamped"]
                     ),
-                    (&1.into(), &0.into(), &0.into(), &false.into())
+                    (
+                        &1.into(),
+                        &0.into(),
+                        &0.into(),
+                        &false.into(),
+                        &false.into()
+                    )
+                );
+                assert_eq!(
+                    d["hidden_legacy"],
+                    serde_json::json!({
+                        "rows": 0, "unknown": 0, "cross_project": 0, "capped": false,
+                        "failed": null,
+                        "unknown_causes": {
+                            "missing": 0, "not_absolute": 0, "not_a_directory": 0,
+                            "permission": 0, "symlink_loop": 0, "other": 0
+                        }
+                    })
                 );
             }
             assert_eq!(f.codes(), ["ledger_digest_shadow"]);

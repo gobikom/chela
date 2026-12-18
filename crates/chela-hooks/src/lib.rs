@@ -64,6 +64,38 @@ pub struct LedgerDigestPayload {
     pub in_flight: u64,
     pub expired_unreclaimed: u64,
     pub truncated: bool,
+    /// A digest cap was above its ceiling and the ceiling was used.
+    pub clamped: bool,
+    /// What a scoped read cannot see (chela#127, chela#134). Structured only: the prompt-bound
+    /// `text` carries the scoped marker and never the cross-project counts.
+    pub hidden_legacy: LedgerDigestHiddenLegacy,
+}
+
+/// `hidden_legacy` in the structured digest payload (chela#134).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LedgerDigestHiddenLegacy {
+    /// Rows stored under another spelling that resolves to this cwd.
+    pub rows: u64,
+    /// Rows stored under an unresolved lexical alias of this cwd.
+    pub unknown: u64,
+    /// Unresolved rows under a spelling that is not an alias of this cwd (another project).
+    pub cross_project: u64,
+    pub capped: bool,
+    /// The scan failure cause, `other(<code>)` keeping the SQLite result code.
+    pub failed: Option<String>,
+    /// Typed resolve causes behind every unresolved row.
+    pub unknown_causes: LedgerDigestUnknownCauses,
+}
+
+/// [`LedgerDigestHiddenLegacy::unknown_causes`] (chela#134 Low: typed resolve errors).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LedgerDigestUnknownCauses {
+    pub missing: u64,
+    pub not_absolute: u64,
+    pub not_a_directory: u64,
+    pub permission: u64,
+    pub symlink_loop: u64,
+    pub other: u64,
 }
 
 /// The `ledger_digest` value: the digest, or `{"error": "<kind>"}` when it could not be made, so
@@ -1667,6 +1699,22 @@ mod tests {
             in_flight: 2,
             expired_unreclaimed: 3,
             truncated: true,
+            clamped: true,
+            hidden_legacy: LedgerDigestHiddenLegacy {
+                rows: 4,
+                unknown: 5,
+                cross_project: 6,
+                capped: false,
+                failed: Some("other(261)".into()),
+                unknown_causes: LedgerDigestUnknownCauses {
+                    missing: 1,
+                    not_absolute: 2,
+                    not_a_directory: 0,
+                    permission: 0,
+                    symlink_loop: 0,
+                    other: 3,
+                },
+            },
         });
         let p = CompactHookPayload {
             ledger_digest: Some(&digest),
@@ -1676,7 +1724,15 @@ mod tests {
         let _ = engine.run_post_compact(&p, 10, 4, "compacted");
         let want = serde_json::json!({
             "text": "queue q: queued=1\n", "queues": 1, "in_flight": 2,
-            "expired_unreclaimed": 3, "truncated": true
+            "expired_unreclaimed": 3, "truncated": true, "clamped": true,
+            "hidden_legacy": {
+                "rows": 4, "unknown": 5, "cross_project": 6, "capped": false,
+                "failed": "other(261)",
+                "unknown_causes": {
+                    "missing": 1, "not_absolute": 2, "not_a_directory": 0,
+                    "permission": 0, "symlink_loop": 0, "other": 3
+                }
+            }
         });
         for name in ["pre", "post"] {
             let mut v: serde_json::Value = serde_json::from_str(&captured(&dir, name)).unwrap();

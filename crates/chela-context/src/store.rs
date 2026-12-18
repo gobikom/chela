@@ -120,6 +120,17 @@ impl StoreErrorKind {
             Self::Store => "store",
         }
     }
+
+    /// The token for human-readable text, keeping the SQLite result code for `Other(code)`
+    /// (`other(261)`) instead of dropping it (chela#134 Low). `as_str` stays the closed fixed
+    /// token that the digest's `error` field carries.
+    #[must_use]
+    pub fn describe(self) -> String {
+        match self {
+            Self::Other(code) => format!("other({code})"),
+            other => other.as_str().to_owned(),
+        }
+    }
 }
 
 /// The kind of one rusqlite error: a closed match over the result codes it names, and
