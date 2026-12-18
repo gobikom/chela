@@ -2,6 +2,22 @@
 # chela#330: prevent commits with unformatted Rust code.
 # Install: git config core.hooksPath .githooks
 export PATH="$HOME/.cargo/bin:$PATH"
+# chela#146 R1: use the pinned toolchain when the caller has not set RUSTUP_TOOLCHAIN.
+if [ -z "${RUSTUP_TOOLCHAIN:-}" ] && [ -f ci/rust-toolchain.version ]; then
+    pin=$(sed -n '1{s/\r$//;p;}' ci/rust-toolchain.version)
+    case "$pin" in
+        *[!0-9.]*|"")
+            echo "pre-commit: ci/rust-toolchain.version does not pin an exact version (got '$pin')" >&2
+            exit 1 ;;
+    esac
+    case "$pin" in
+        [0-9]*.[0-9]*.[0-9]*) ;;
+        *)
+            echo "pre-commit: ci/rust-toolchain.version does not pin an exact version (got '$pin')" >&2
+            exit 1 ;;
+    esac
+    export RUSTUP_TOOLCHAIN="$pin"
+fi
 if command -v cargo >/dev/null 2>&1; then
     exec cargo fmt --all --check
 fi
