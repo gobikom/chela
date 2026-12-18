@@ -429,7 +429,9 @@
 # 16411 -> 16825 (chela#43 P3-c1, loc_bump): exact +414, new worker.rs (X3: DispatchId, Job, Liveness, Collected, Worker trait, WorkerError, CadenceClock, InstantClock, FakeWorker/FakeCadence under test-hooks; the fake module is counted as production). Measured 16411 at origin/main 0b80ffc and 16825 at this head via scripts/loc-gate.sh. No cap lowered.
 # 16411 -> 16432 (chela#43 chela#134 P6-c blockers incl. R1 fixes, resynced onto main 0b80ffcf after #161, loc_bump): +21, the #134 rows. Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 16432 -> 16846 (chela#43 P3-c1 #168 resynced onto main 4bb5601d after #165): the P3-c1 +414 above on top of the #134 +21. Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 16846
+# 16846 -> 17478 (chela#43 P3-c2, loc_bump): exact +632, new crates/chela-kernel/src/supervisor.rs (invariant L: SupervisorConfig, TickOutcome, SupervisorError, PendingWrite, Active keyed by dispatch id, the tick state machine). Measured 16846 at base c4afa0e and 17478 at this head via scripts/loc-gate.sh. No cap lowered.
+# 16846 -> 17458 (chela#43 P3-c2 incl. #171 R1: ownership re-check before the dispatch_started fact on a Starting retry, L24/L15/mapping tests; loc_bump): exact +612, crates/chela-kernel/src/supervisor.rs. Measured 16846 at origin/main 80d1ddb6 and 17458 at this head via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 17458
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -2379,8 +2381,9 @@ chela = 20543
 # 95171 -> 95199 (B-FX fix round 1, loc_bump): exact +28, all chela. Measured 95171 at 227c25f, 95199 at head, via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
+# feat/p3c2-supervisor (#171) merged with origin/main 80d1ddb6: total 104326 to 104938 incl. R1 fix1, this PR adds 612 over main (the chela-kernel row). Measured 104326 at origin/main 80d1ddb6 and 104938 at this head via scripts/loc-gate.sh. No cap lowered.
+max = 104938
 # feat/p3c1-worker-trait-v2 (#168) merged with origin/main 4bb5601d: total 103912 to 104326, this PR adds 414 over its base 103499. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 104326
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # fix/134-digest-render-allowlist-v2 merged with origin/main 0b80ffcf (after #161): total 103499 -> 103912, the #134 rows (context +360, kernel +21, hooks +32). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # fix/131-mailbox-root-v5 merged with origin/main 4200790c (after #154): total 101705 -> 103499, the #131 rows (kernel +484, tools +1217, context +6, chela +87). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.

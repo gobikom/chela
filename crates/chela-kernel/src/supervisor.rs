@@ -1,0 +1,2702 @@
+//! Supervisor: lease, admit, dispatch and heartbeat one worker at a time (chela#43 P3-c2,
+//! invariant L).
+//!
+//! One [`Supervisor`] owns a [`Ledger`] handle, borrows a [`Ceiling`] and a [`CadenceClock`],
+//! owns one [`Worker`], and tracks at most one active dispatch ([`Active`]) keyed by its
+//! [`DispatchId`]. [`Supervisor::tick`] advances the state machine by one step:
+//!
+//! 1. While nothing is active it sweeps expired leases of its own `(cwd, queue)`
+//!    (`reclaim_expired`, first tick and every idle tick; P6 owns timer-driven sweeps), then
+//!    leases the next task (`lease_next`), parses the spec, admits it through the ceiling,
+//!    moves the attempt `leased` -> `running`, writes the typed `dispatch_started` fact
+//!    (contract X2) and dispatches it to the worker. A refusal (bad spec, ceiling violation,
+//!    dispatch error) completes the task `failed` from the lease (`Refused`).
+//! 2. While a dispatch is active it probes the worker every tick. `Alive` renews the lease
+//!    (`ledger.heartbeat`) only when the cadence clock says a heartbeat is due. `Exited`
+//!    collects the worker's answer — once — and commits it: `complete` for a result,
+//!    `block` for a worker that exited with no result (`Collected::Lost`,
+//!    `Collected::AlreadyTaken`) or returned [`WorkerStatus::Blocked`].
+//! 3. A pending terminal write (`PendingWrite`) is retried as the same ledger call with the
+//!    same lease until it commits; `collect` is never called again for it.
+//!
+//! Invariant L:
+//! - L.1 `ledger.heartbeat` is called only after `worker.heartbeat` returned
+//!   [`Liveness::Alive`] in the same tick.
+//! - L.2 at most one committed terminal transition per lease and only with that lease's own
+//!   (token, attempt) — the ledger's compare-and-set decides.
+//! - L.3 `StaleLease` or `AlreadyTerminal` cancels the worker and discards its result; a
+//!   completion is never retried under another lease.
+//! - L.4 cancellation happens on the first ownership check that detects the loss. A
+//!   `SupervisorError::Ledger` other than an ownership loss keeps `Active` and is returned to
+//!   the caller every tick until the step succeeds.
+//!
+//! A [`Job`] carries no lease token ([`Lease`] stays in the supervisor). The supervisor
+//! completes/block/refuses from `leased` or `running` with the lease it was given.
+
+use crate::capability::{Ceiling, Granted, Request};
+use crate::worker::{
+    CadenceClock, Collected, DispatchId, Job, Liveness, Worker, WorkerError, WorkerResult,
+};
+use chela_context::ledger::{EventKind, Lease, Ledger, LedgerError, Outcome, TaskStatus};
+use chela_context::WorkerStatus;
+
+/// The ledger's `result_json` cap (256 KiB, `chela-context`'s `MAX_RESULT_BYTES`).
+const RESULT_JSON_MAX: usize = 256 * 1024;
+
+/// Supervisor configuration: the ledger `(cwd, queue, owner)` key, the lease TTL and the
+/// cadence at which a live worker's lease is renewed (all in milliseconds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisorConfig {
+    pub cwd: String,
+    pub queue: String,
+    pub owner: String,
+    pub lease_ttl_ms: i64,
+    pub heartbeat_every_ms: i64,
+}
+
+impl SupervisorConfig {
+    /// L12: `lease_ttl_ms` must be at least `3 × heartbeat_every_ms`, and every value
+    /// positive.
+    fn validate(&self) -> Result<(), SupervisorError> {
+        let bad = |why: &str| Err(SupervisorError::Config(why.to_owned()));
+        if self.cwd.is_empty() {
+            return bad("cwd must not be empty");
+        }
+        if self.queue.is_empty() {
+            return bad("queue must not be empty");
+        }
+        if self.owner.is_empty() {
+            return bad("owner must not be empty");
+        }
+        if self.heartbeat_every_ms <= 0 {
+            return bad("heartbeat_every_ms must be positive");
+        }
+        if self.lease_ttl_ms <= 0 {
+            return bad("lease_ttl_ms must be positive");
+        }
+        match self.heartbeat_every_ms.checked_mul(3) {
+            Some(min) if self.lease_ttl_ms >= min => Ok(()),
+            _ => bad("lease_ttl_ms must be at least 3 * heartbeat_every_ms"),
+        }
+    }
+}
+
+/// What one [`Supervisor::tick`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickOutcome {
+    /// Nothing was active and no task of `(cwd, queue)` was leasable.
+    Idle,
+    /// A worker was dispatched for this task id (it is now the active dispatch).
+    Dispatched(i64),
+    /// The lease was renewed: the worker was `Alive` and a ledger heartbeat was due.
+    Renewed,
+    /// The active dispatch's terminal completion was committed (`ledger.complete` succeeded,
+    /// whatever the outcome: `Done` or `Failed`).
+    Completed(i64),
+    /// The active dispatch was blocked (`ledger.block` succeeded with the worker's reason,
+    /// e.g. `awaiting_approval:<id>`).
+    Blocked(i64),
+    /// Ownership of the active dispatch was lost (the lease is another holder's or the task
+    /// is terminal) or the worker exited with no result and the task was blocked instead:
+    /// the result was discarded.
+    Lost(i64),
+    /// The leased task was refused before any worker ran (bad spec, ceiling violation, or a
+    /// dispatch error): its `failed` transition was committed and the attempt is not
+    /// refunded.
+    Refused(i64),
+    /// The active dispatch needed no ledger write this tick: the worker was alive and the
+    /// heartbeat cadence has not elapsed, or its answer was not ready yet (`NotReady`).
+    Waiting,
+}
+
+/// A supervisor failure.
+#[derive(Debug)]
+pub enum SupervisorError {
+    /// The configuration failed validation ([`SupervisorConfig`]).
+    Config(String),
+    /// A ledger call failed for a reason other than an ownership loss; the active dispatch
+    /// (if any) is kept and the next tick retries the same step.
+    Ledger(LedgerError),
+    /// Cancelling a worker after an ownership loss failed. The active dispatch was dropped
+    /// and its result discarded before this error is returned.
+    Worker(WorkerError),
+}
+
+impl std::fmt::Display for SupervisorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Config(why) => write!(f, "supervisor config: {why}"),
+            Self::Ledger(e) => write!(f, "supervisor ledger: {e}"),
+            Self::Worker(e) => write!(f, "supervisor worker: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SupervisorError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Config(_) => None,
+            Self::Ledger(e) => Some(e),
+            Self::Worker(e) => Some(e),
+        }
+    }
+}
+
+/// The one terminal ledger write an exited worker's answer maps to, kept on the active
+/// dispatch until it commits (rows L13', L21, L22). A retry repeats exactly this write; it
+/// never collects again.
+#[derive(Debug, Clone)]
+enum PendingWrite {
+    /// `Ledger::complete(lease, outcome)`; reports [`TickOutcome::Refused`] when `refused`
+    /// (the dispatch never ran: bad spec, ceiling violation, dispatch error).
+    Complete { outcome: Outcome, refused: bool },
+    /// `Ledger::block(lease, reason)`; reports [`TickOutcome::Lost`] when `lost` (the worker
+    /// exited with no result), else [`TickOutcome::Blocked`].
+    Block { reason: String, lost: bool },
+}
+
+/// The in-progress state of the active dispatch.
+#[derive(Debug)]
+enum Stage<H> {
+    /// Leased and admitted: `start`, the `dispatch_started` event and `worker.dispatch` are
+    /// still to happen. Every tick tries this step; a transient ledger error leaves the
+    /// stage in place, and the next tick re-confirms lease ownership through the
+    /// holder-checked `ledger.start` before retrying the same step (no lease is orphaned).
+    Starting {
+        /// The admitted grant, consumed by `worker.dispatch` (and dropped with it on a
+        /// refusal, returning the budget carve). Boxed to keep `Active` small.
+        grant: Option<Box<Granted>>,
+    },
+    /// The worker accepted the dispatch.
+    Running {
+        handle: H,
+        /// Cadence clock reading of the last dispatch or successful ledger renewal.
+        last_heartbeat_ms: u64,
+    },
+}
+
+/// The supervisor's active dispatch. Keyed by `job.dispatch_id` (never by
+/// `(task_id, attempt)`: a re-lease after an unblock reuses the attempt with a new dispatch
+/// id, row L23).
+#[derive(Debug)]
+struct Active<H> {
+    job: Job,
+    lease: Lease,
+    stage: Stage<H>,
+    pending: Option<PendingWrite>,
+}
+
+/// One supervisor: owns the ledger handle and the worker, borrows the ceiling and the
+/// cadence clock.
+pub struct Supervisor<'a, W: Worker> {
+    ledger: Ledger<'a>,
+    ceiling: &'a Ceiling,
+    worker: W,
+    cfg: SupervisorConfig,
+    cadence: &'a dyn CadenceClock,
+    active: Option<Active<W::Handle>>,
+}
+
+/// Whether a ledger error is an ownership loss (the lease is stale or the task is already
+/// terminal) rather than a transient failure to retry.
+fn ownership_loss(e: &LedgerError) -> bool {
+    matches!(e, LedgerError::StaleLease | LedgerError::AlreadyTerminal)
+}
+
+/// Whether `from` is the dispatch the active slot is keyed by. `Active` is keyed by
+/// `dispatch_id`: after a block and an unblock the same `(task_id, attempt)` is leased again
+/// under a new dispatch id, so an answer from any other dispatch — including an earlier
+/// dispatch of the same task and attempt — is not this dispatch.
+fn is_active_dispatch<H>(active: &Active<H>, from: &Job) -> bool {
+    active.job.task_id == from.task_id
+        && active.job.attempt == from.attempt
+        && active.job.dispatch_id == from.dispatch_id
+}
+
+/// A non-empty reason, or `fallback` when the worker gave none.
+fn non_empty(reason: &str, fallback: &str) -> String {
+    if reason.is_empty() {
+        fallback.to_owned()
+    } else {
+        reason.to_owned()
+    }
+}
+
+/// The ledger's `result_json` for a worker result: the serialized [`WorkerResult`] (its
+/// summary is already capped at 500 chars), or a trimmed copy without the unbounded
+/// `artifacts` when that would exceed the ledger's 256 KiB cap.
+fn result_json(result: &WorkerResult) -> String {
+    let full = serde_json::to_string(result).unwrap_or_else(|_| "null".to_owned());
+    if full.len() <= RESULT_JSON_MAX {
+        return full;
+    }
+    let mut trimmed = result.clone();
+    trimmed.artifacts.clear();
+    trimmed.truncated = true;
+    let trimmed = serde_json::to_string(&trimmed).unwrap_or_else(|_| "null".to_owned());
+    if trimmed.len() <= RESULT_JSON_MAX {
+        trimmed
+    } else {
+        "null".to_owned()
+    }
+}
+
+/// Map a worker result to its pending terminal write (parent plan R0 section 12):
+/// `Completed` -> `Done`; `Stopped`/`ContextExhausted`/`Migrated` -> `Failed` with that
+/// fixed reason; `Failed`/`Error` -> `Failed` with the exit reason (or the status token);
+/// `Blocked` -> `block` with its reason (`awaiting_approval:<id>`).
+fn pending_from_result(result: WorkerResult) -> PendingWrite {
+    let json = result_json(&result);
+    let failed = |reason: String| PendingWrite::Complete {
+        outcome: Outcome::Failed {
+            reason,
+            result_json: Some(json.clone()),
+        },
+        refused: false,
+    };
+    let exit_reason = |fallback: &str| non_empty(&result.exit_reason, fallback);
+    match result.status {
+        WorkerStatus::Completed => PendingWrite::Complete {
+            outcome: Outcome::Done { result_json: json },
+            refused: false,
+        },
+        WorkerStatus::Stopped => failed("stopped".to_owned()),
+        WorkerStatus::Failed => failed(exit_reason("failed")),
+        WorkerStatus::Error => failed(exit_reason("error")),
+        WorkerStatus::ContextExhausted => failed("context_exhausted".to_owned()),
+        WorkerStatus::Migrated => failed("migrated".to_owned()),
+        WorkerStatus::Blocked => PendingWrite::Block {
+            reason: exit_reason("awaiting_approval"),
+            lost: false,
+        },
+    }
+}
+
+impl<'a, W: Worker> Supervisor<'a, W> {
+    /// Build a supervisor over `ledger`, `ceiling`, `worker`, `cfg` and `cadence`.
+    ///
+    /// # Errors
+    /// [`SupervisorError::Config`] when `cfg` fails validation: `lease_ttl_ms` must be at
+    /// least `3 × heartbeat_every_ms` (L12), both positive, and cwd, queue and owner
+    /// non-empty.
+    pub fn new(
+        ledger: Ledger<'a>,
+        ceiling: &'a Ceiling,
+        worker: W,
+        cfg: SupervisorConfig,
+        cadence: &'a dyn CadenceClock,
+    ) -> Result<Self, SupervisorError> {
+        cfg.validate()?;
+        Ok(Self {
+            ledger,
+            ceiling,
+            worker,
+            cfg,
+            cadence,
+            active: None,
+        })
+    }
+
+    /// Advance the supervisor one step (see the module documentation for the order).
+    ///
+    /// # Errors
+    /// [`SupervisorError::Ledger`] for a ledger failure other than an ownership loss
+    /// (`Busy`, I/O, ...); the active dispatch is kept and the next tick retries the same
+    /// step. [`SupervisorError::Worker`] when cancelling a worker after an ownership loss
+    /// failed; the active dispatch was dropped and its result discarded.
+    pub fn tick(&mut self) -> Result<TickOutcome, SupervisorError> {
+        if self.active.is_none() {
+            // Sweep our own (cwd, queue) before leasing: the first tick and every idle tick.
+            self.ledger
+                .reclaim_expired(&self.cfg.cwd, &self.cfg.queue, &self.cfg.owner)
+                .map_err(SupervisorError::Ledger)?;
+            self.lease_and_dispatch()
+        } else {
+            self.step_active()
+        }
+    }
+
+    /// Sweep, lease, parse, admit, and hand over to [`Self::step_active`].
+    fn lease_and_dispatch(&mut self) -> Result<TickOutcome, SupervisorError> {
+        let Some(leased) = self
+            .ledger
+            .lease_next(
+                &self.cfg.cwd,
+                &self.cfg.queue,
+                &self.cfg.owner,
+                self.cfg.lease_ttl_ms,
+            )
+            .map_err(SupervisorError::Ledger)?
+        else {
+            return Ok(TickOutcome::Idle);
+        };
+        // One dispatch id per successful lease; the token stays in the lease, never in the
+        // job.
+        let job = Job {
+            task_id: leased.lease.task_id,
+            attempt: i64::from(leased.lease.attempt),
+            dispatch_id: DispatchId::mint(),
+            spec_json: leased.spec_json,
+        };
+        self.active = Some(Active {
+            job,
+            lease: leased.lease,
+            stage: Stage::Starting { grant: None },
+            pending: None,
+        });
+        let admitted = self.admit_active();
+        match admitted {
+            Ok(()) => self.step_active(),
+            Err(reason) => self.refuse_active(reason),
+        }
+    }
+
+    /// Parse the active job's spec and ask the ceiling. On success the grant is stored in
+    /// the starting stage; on refusal the `failed` reason is returned.
+    fn admit_active(&mut self) -> Result<(), String> {
+        let spec: serde_json::Value =
+            serde_json::from_str(&self.active.as_ref().expect("active").job.spec_json)
+                .map_err(|e| format!("bad_spec: {e}"))?;
+        if !spec.is_object() {
+            return Err("bad_spec: spec_json is not a JSON object".to_owned());
+        }
+        let caps = spec.get("caps").cloned().unwrap_or(serde_json::Value::Null);
+        let req = Request::from_json(&caps).map_err(|v| format!("capability_ceiling: {v}"))?;
+        let granted = self
+            .ceiling
+            .admit(&req)
+            .map_err(|v| format!("capability_ceiling: {v}"))?;
+        let active = self.active.as_mut().expect("active");
+        if let Stage::Starting { grant, .. } = &mut active.stage {
+            *grant = Some(Box::new(granted));
+        }
+        Ok(())
+    }
+
+    /// Record a refusal of the active job as a pending `failed` completion (no worker ran,
+    /// the attempt is not refunded) and commit it.
+    fn refuse_active(&mut self, reason: String) -> Result<TickOutcome, SupervisorError> {
+        let active = self.active.as_mut().expect("active");
+        active.pending = Some(PendingWrite::Complete {
+            outcome: Outcome::Failed {
+                reason,
+                result_json: None,
+            },
+            refused: true,
+        });
+        self.commit_pending()
+    }
+
+    /// Advance the active dispatch one step: commit a pending write, or continue from the
+    /// current stage.
+    fn step_active(&mut self) -> Result<TickOutcome, SupervisorError> {
+        let Some(active) = self.active.as_ref() else {
+            return Ok(TickOutcome::Idle);
+        };
+        if active.pending.is_some() {
+            return self.commit_pending();
+        }
+        if matches!(active.stage, Stage::Starting { .. }) {
+            return self.dispatch_active();
+        }
+        self.poll_running()
+    }
+
+    /// `start`, `dispatch_started` and `worker.dispatch` for the active lease, resuming at
+    /// the first step that has not committed yet.
+    fn dispatch_active(&mut self) -> Result<TickOutcome, SupervisorError> {
+        let lease = self.active.as_ref().expect("active").lease.clone();
+        let task_id = lease.task_id;
+        // Lease ownership check before the `dispatch_started` fact and the dispatch.
+        // `append_event` is not holder-guarded (it may append onto a row another owner
+        // holds, or a terminal one), so the holder-checked `start` runs on every attempt:
+        // `Ok` (the row was `leased`, ours) or `InvalidTransition { from: Running }` (a
+        // previous tick's `start` committed; `classify` reaches that variant only when
+        // token, attempt and expiry still match) means the lease is held; `StaleLease` /
+        // `AlreadyTerminal` means it was lost before this step, so the dispatch is dropped
+        // with no event and no worker call.
+        match self.ledger.start(&lease) {
+            Ok(())
+            | Err(LedgerError::InvalidTransition {
+                from: TaskStatus::Running,
+                ..
+            }) => {}
+            Err(e) if ownership_loss(&e) => return self.drop_undispatched(task_id),
+            Err(e) => return Err(SupervisorError::Ledger(e)),
+        }
+        let (dispatch_id, attempt) = {
+            let active = self.active.as_ref().expect("active");
+            (active.job.dispatch_id.clone(), active.job.attempt)
+        };
+        let payload = serde_json::json!({
+            "task_id": task_id,
+            "attempt": attempt,
+            "dispatch_id": dispatch_id.as_str(),
+        })
+        .to_string();
+        let key = format!("dispatch_started:{}", dispatch_id.as_str());
+        // Any failure (a transient store error, ...) is returned and retried on the next
+        // tick, after the ownership check above has run again.
+        self.ledger
+            .append_event(
+                task_id,
+                EventKind::DispatchStarted,
+                &payload,
+                Some(dispatch_id.as_str()),
+                &key,
+                &self.cfg.owner,
+            )
+            .map_err(SupervisorError::Ledger)?;
+        let (job, grant) = {
+            let active = self.active.as_mut().expect("active");
+            let Stage::Starting { grant, .. } = &mut active.stage else {
+                unreachable!("dispatch_active runs only in the starting stage");
+            };
+            let grant = grant.take().expect("admitted grant");
+            (active.job.clone(), *grant)
+        };
+        match self.worker.dispatch(&job, grant) {
+            Ok(handle) => {
+                let now = self.cadence.now_ms();
+                let active = self.active.as_mut().expect("active");
+                active.stage = Stage::Running {
+                    handle,
+                    last_heartbeat_ms: now,
+                };
+                Ok(TickOutcome::Dispatched(task_id))
+            }
+            Err(e) => self.refuse_active(format!("dispatch: {e}")),
+        }
+    }
+
+    /// Probe the running worker (`Alive`: renew the lease if the cadence says due;
+    /// `Exited`: collect once and commit the answer).
+    fn poll_running(&mut self) -> Result<TickOutcome, SupervisorError> {
+        let liveness = {
+            let active = self.active.as_ref().expect("active");
+            let Stage::Running { handle, .. } = &active.stage else {
+                unreachable!("poll_running runs only in the running stage");
+            };
+            self.worker.heartbeat(handle)
+        };
+        match liveness {
+            Liveness::Exited => self.collect_active(),
+            Liveness::Alive { .. } => {
+                let now = self.cadence.now_ms();
+                let last = match &self.active.as_ref().expect("active").stage {
+                    Stage::Running {
+                        last_heartbeat_ms, ..
+                    } => *last_heartbeat_ms,
+                    _ => unreachable!("poll_running runs only in the running stage"),
+                };
+                let every = self.cfg.heartbeat_every_ms.max(0) as u64;
+                if now.saturating_sub(last) < every {
+                    return Ok(TickOutcome::Waiting);
+                }
+                let lease = self.active.as_ref().expect("active").lease.clone();
+                match self.ledger.heartbeat(&lease, self.cfg.lease_ttl_ms) {
+                    Ok(_expires_ms) => {
+                        let active = self.active.as_mut().expect("active");
+                        if let Stage::Running {
+                            last_heartbeat_ms, ..
+                        } = &mut active.stage
+                        {
+                            *last_heartbeat_ms = now;
+                        }
+                        Ok(TickOutcome::Renewed)
+                    }
+                    Err(e) if ownership_loss(&e) => self.lose_active(),
+                    Err(e) => Err(SupervisorError::Ledger(e)),
+                }
+            }
+        }
+    }
+
+    /// The worker exited: collect its answer once and apply it to the active dispatch.
+    fn collect_active(&mut self) -> Result<TickOutcome, SupervisorError> {
+        let collected = {
+            let active = self.active.as_ref().expect("active");
+            let Stage::Running { handle, .. } = &active.stage else {
+                unreachable!("collect_active runs only in the running stage");
+            };
+            self.worker.collect(handle)
+        };
+        let Some(active) = self.active.as_ref() else {
+            return Ok(TickOutcome::Idle);
+        };
+        let from = active.job.clone();
+        match self.accept(&from, collected)? {
+            Some(outcome) => Ok(outcome),
+            None => Ok(TickOutcome::Waiting),
+        }
+    }
+
+    /// Apply one collected answer that was reported for the dispatch `from` names.
+    ///
+    /// Only the active dispatch's own answer is applied ([`is_active_dispatch`]): a result
+    /// from any other dispatch is dropped and logged, never written. A `NotReady` answer
+    /// writes nothing; `Result` is mapped by [`pending_from_result`]; `Lost` blocks the task
+    /// with the worker's reason; `AlreadyTaken` means the supervisor collected twice (a
+    /// supervisor bug under X3) and is treated as lost with reason `already taken`.
+    fn accept(
+        &mut self,
+        from: &Job,
+        collected: Collected,
+    ) -> Result<Option<TickOutcome>, SupervisorError> {
+        let Some(active) = self.active.as_ref() else {
+            eprintln!(
+                "[chela] supervisor: dropped a result from dispatch {}: no active dispatch",
+                from.dispatch_id
+            );
+            return Ok(None);
+        };
+        if !is_active_dispatch(active, from) {
+            eprintln!(
+                "[chela] supervisor: dropped a result from dispatch {}: active dispatch is {}",
+                from.dispatch_id, active.job.dispatch_id
+            );
+            return Ok(None);
+        }
+        let pending = match collected {
+            Collected::NotReady => return Ok(Some(TickOutcome::Waiting)),
+            Collected::Result(result) => pending_from_result(result),
+            Collected::Lost { reason } => PendingWrite::Block {
+                reason: non_empty(&reason, "no_result"),
+                lost: true,
+            },
+            Collected::AlreadyTaken => {
+                eprintln!(
+                    "[chela] supervisor: dispatch {} answered AlreadyTaken; treating it as lost",
+                    from.dispatch_id
+                );
+                PendingWrite::Block {
+                    reason: "already taken".to_owned(),
+                    lost: true,
+                }
+            }
+        };
+        let active = self.active.as_mut().expect("active");
+        active.pending = Some(pending);
+        self.commit_pending().map(Some)
+    }
+
+    /// Commit the active dispatch's pending terminal write with its own lease. A transient
+    /// ledger error keeps the pending write (and `Active`) and is returned; an ownership
+    /// loss discards the result, cancels the worker if one was dispatched, drops `Active`
+    /// and reports `Lost`.
+    fn commit_pending(&mut self) -> Result<TickOutcome, SupervisorError> {
+        let Some(pending) = self.active.as_mut().and_then(|a| a.pending.take()) else {
+            return Ok(TickOutcome::Waiting);
+        };
+        let lease = self.active.as_ref().expect("active").lease.clone();
+        let task_id = lease.task_id;
+        let written = match &pending {
+            PendingWrite::Complete { outcome, .. } => self.ledger.complete(&lease, outcome.clone()),
+            PendingWrite::Block { reason, .. } => self.ledger.block(&lease, reason),
+        };
+        match written {
+            Ok(()) => {
+                self.active = None;
+                Ok(match pending {
+                    PendingWrite::Complete { refused: true, .. } => TickOutcome::Refused(task_id),
+                    PendingWrite::Complete { refused: false, .. } => {
+                        TickOutcome::Completed(task_id)
+                    }
+                    PendingWrite::Block { lost: true, .. } => TickOutcome::Lost(task_id),
+                    PendingWrite::Block { lost: false, .. } => TickOutcome::Blocked(task_id),
+                })
+            }
+            Err(e) if ownership_loss(&e) => self.lose_active(),
+            Err(e) => {
+                let active = self.active.as_mut().expect("active");
+                active.pending = Some(pending);
+                Err(SupervisorError::Ledger(e))
+            }
+        }
+    }
+
+    /// The lease of the active dispatch is lost before any worker was dispatched: drop it
+    /// and report `Lost` (the grant is released with it).
+    fn drop_undispatched(&mut self, task_id: i64) -> Result<TickOutcome, SupervisorError> {
+        self.active = None;
+        Ok(TickOutcome::Lost(task_id))
+    }
+
+    /// Ownership loss (invariant L.3/L.4): drop the active dispatch, discarding any result,
+    /// and cancel its worker on this first check that detected the loss. A cancel failure
+    /// is returned after the dispatch was dropped.
+    fn lose_active(&mut self) -> Result<TickOutcome, SupervisorError> {
+        let Some(active) = self.active.take() else {
+            return Ok(TickOutcome::Waiting);
+        };
+        let task_id = active.lease.task_id;
+        if let Stage::Running { handle, .. } = active.stage {
+            if let Err(e) = self.worker.cancel(&handle) {
+                return Err(SupervisorError::Worker(e));
+            }
+        }
+        Ok(TickOutcome::Lost(task_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capability::{Capabilities, PolicyLevel};
+    use crate::worker::{FakeCadence, FakeCall, FakeDispatch, FakeWorker};
+    use chela_context::ledger::{
+        self, canonical_cwd, LedgerClock, LedgerErrorKind, NewTask, TaskStatus,
+    };
+    use chela_context::store::{ensure_schema, StoreErrorKind};
+    use chela_context::worker_result::{CostSummary, WORKER_RESULT_SCHEMA};
+    use chela_context::WorkerStatus;
+    use rusqlite::Connection;
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use tempfile::TempDir;
+
+    const HB: i64 = 30_000;
+    const TTL: i64 = 120_000;
+    const ALIVE: Liveness = Liveness::Alive { progressed: true };
+
+    /// The kernel's own ledger clock for these tests (the ledger's `FakeClock` is private).
+    struct TestClock(AtomicI64);
+
+    impl TestClock {
+        fn new(ms: i64) -> Self {
+            Self(AtomicI64::new(ms))
+        }
+        fn advance(&self, ms: i64) {
+            self.0.fetch_add(ms, Ordering::SeqCst);
+        }
+    }
+
+    impl LedgerClock for TestClock {
+        fn now_ms(&self) -> Result<i64, LedgerError> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    fn db_file(dir: &TempDir, name: &str) -> PathBuf {
+        dir.path().join(format!("{name}.db"))
+    }
+
+    fn open(path: &Path) -> Connection {
+        let db = Connection::open(path).expect("open db");
+        ensure_schema(&db).expect("schema");
+        db
+    }
+
+    fn cwd_for(dir: &TempDir) -> String {
+        let sub = dir.path().join("work");
+        std::fs::create_dir_all(&sub).expect("work dir");
+        canonical_cwd(&sub)
+            .expect("canonical cwd")
+            .as_str()
+            .to_owned()
+    }
+
+    fn caps() -> Capabilities {
+        Capabilities {
+            tools: BTreeSet::from(["bash".to_owned(), "read_file".to_owned()]),
+            policy: PolicyLevel::AllowAll,
+            policy_explicit: true,
+            profile: None,
+            trusted_paths: Vec::new(),
+            task_state_root: None,
+            ping_reply_root: None,
+            sandbox: None,
+            gh_flags: Vec::new(),
+            tmux_flags: Vec::new(),
+            approval_tools: BTreeSet::new(),
+            attended: false,
+            subscription_auth: false,
+            session_id: None,
+        }
+    }
+
+    fn ceiling() -> Ceiling {
+        Ceiling::new(caps(), |s| s.to_owned())
+    }
+
+    fn cfg_with(cwd: &str, queue: &str, owner: &str, ttl: i64, hb: i64) -> SupervisorConfig {
+        SupervisorConfig {
+            cwd: cwd.to_owned(),
+            queue: queue.to_owned(),
+            owner: owner.to_owned(),
+            lease_ttl_ms: ttl,
+            heartbeat_every_ms: hb,
+        }
+    }
+
+    fn cfg(cwd: &str, queue: &str) -> SupervisorConfig {
+        cfg_with(cwd, queue, "sup-1", TTL, HB)
+    }
+
+    fn submit(
+        db: &mut Connection,
+        clock: &TestClock,
+        cwd: &str,
+        queue: &str,
+        spec_json: &str,
+        max_attempts: u32,
+    ) -> i64 {
+        Ledger::new(db, clock)
+            .submit(
+                &NewTask {
+                    cwd: cwd.to_owned(),
+                    queue: queue.to_owned(),
+                    dedupe_key: None,
+                    batch_id: None,
+                    spec_json: spec_json.to_owned(),
+                    max_attempts,
+                },
+                "submitter",
+            )
+            .expect("submit")
+            .id
+    }
+
+    fn result(status: WorkerStatus, exit_reason: &str, summary: &str) -> WorkerResult {
+        WorkerResult {
+            schema: WORKER_RESULT_SCHEMA,
+            task_id: "task".into(),
+            session_id: None,
+            status,
+            exit_reason: exit_reason.into(),
+            exit_code: 0,
+            summary: summary.into(),
+            artifacts: Vec::new(),
+            decisions: Vec::new(),
+            pending: Vec::new(),
+            git: None,
+            chain_depth: 0,
+            context_pct_at_exit: 0,
+            cost: CostSummary::ZERO,
+            duration_secs: 0.0,
+            truncated: false,
+            persisted: false,
+        }
+    }
+
+    /// Insert a queued row whose `spec_json` is not valid JSON: `Ledger::submit` refuses
+    /// such a spec, so a tampered/legacy row is planted directly (the lease path reads the
+    /// stored spec, and the supervisor must refuse it as `bad_spec`).
+    fn submit_bad_spec(db: &mut Connection, clock: &TestClock, cwd: &str, spec_json: &str) -> i64 {
+        let now = clock.now_ms().unwrap();
+        db.execute(
+            "INSERT INTO ledger_tasks (cwd, queue, spec_json, status, attempt, max_attempts, \
+             created_ms, updated_ms) VALUES (?1, 'q', ?2, 'queued', 0, 3, ?3, ?3)",
+            rusqlite::params![cwd, spec_json, now],
+        )
+        .expect("plant bad spec row");
+        db.last_insert_rowid()
+    }
+
+    fn task_row(db: &Connection, id: i64) -> ledger::TaskRow {
+        ledger::get(db, id).expect("get").expect("row exists")
+    }
+
+    /// Transition events only (typed facts like `dispatch_started` are excluded).
+    fn transitions(events: &[ledger::EventRow]) -> Vec<&'static str> {
+        events
+            .iter()
+            .filter(|e| e.kind.is_none())
+            .map(|e| e.to_status.as_str())
+            .collect()
+    }
+
+    fn terminal_events(events: &[ledger::EventRow]) -> usize {
+        events
+            .iter()
+            .filter(|e| e.kind.is_none() && e.to_status.is_terminal())
+            .count()
+    }
+
+    fn dispatch_started(events: &[ledger::EventRow]) -> Vec<&ledger::EventRow> {
+        events
+            .iter()
+            .filter(|e| e.kind.as_deref() == Some("dispatch_started"))
+            .collect()
+    }
+
+    fn count_calls(worker: &FakeWorker, pick: impl Fn(&FakeCall) -> bool) -> usize {
+        worker.calls().iter().filter(|c| pick(c)).count()
+    }
+
+    fn collects(worker: &FakeWorker) -> usize {
+        count_calls(worker, |c| matches!(c, FakeCall::Collect { .. }))
+    }
+
+    fn dispatches(worker: &FakeWorker) -> usize {
+        count_calls(worker, |c| matches!(c, FakeCall::Dispatch { .. }))
+    }
+
+    fn cancels(worker: &FakeWorker) -> usize {
+        count_calls(worker, |c| matches!(c, FakeCall::Cancel { .. }))
+    }
+
+    fn heartbeats(worker: &FakeWorker) -> usize {
+        count_calls(worker, |c| matches!(c, FakeCall::Heartbeat { .. }))
+    }
+
+    /// The dispatch ids (in dispatch order) of the dispatches the worker saw for `task_id`,
+    /// read from the recorded `Job::call_id` (`ledger-<task_id>-<dispatch_id>`).
+    fn dispatch_ids(worker: &FakeWorker, task_id: i64) -> Vec<String> {
+        let prefix = format!("ledger-{task_id}-");
+        worker
+            .calls()
+            .iter()
+            .filter_map(|c| match c {
+                FakeCall::Dispatch { call_id } => call_id.strip_prefix(&prefix).map(str::to_owned),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn is_locked(e: &LedgerError) -> bool {
+        e.kind() == LedgerErrorKind::Store(StoreErrorKind::Locked)
+    }
+
+    fn total(db: &Connection, table: &str) -> i64 {
+        db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .expect("count")
+    }
+
+    /// Take the DB's write lock from a second connection, for one call of `f`.
+    fn holding_write_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+        let locker = Connection::open(path).expect("locker");
+        locker.execute_batch("BEGIN IMMEDIATE").expect("lock");
+        let out = f();
+        locker.execute_batch("ROLLBACK").expect("unlock");
+        out
+    }
+
+    // ---- L1 ----
+
+    #[test]
+    fn l1_empty_queue_is_idle_with_no_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l1");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            FakeWorker::new("fake"),
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+        let db2 = open(&path);
+        assert_eq!(
+            (total(&db2, "ledger_tasks"), total(&db2, "ledger_events")),
+            (0, 0)
+        );
+    }
+
+    // ---- L2 ----
+
+    #[test]
+    fn l2_happy_path_leases_runs_renews_twice_and_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l2");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", r#"{"prompt":"p"}"#, 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[ALIVE, ALIVE, ALIVE],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+
+        // Not due yet: the worker is probed (Alive) but the lease is not renewed.
+        let db2 = open(&path);
+        let before = task_row(&db2, id);
+        assert_eq!(before.status, TaskStatus::Running);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Waiting);
+        assert_eq!(task_row(&db2, id).lease_expires_ms, before.lease_expires_ms);
+
+        // Due: renewed twice while Alive.
+        for n in 1..=2 {
+            cadence.advance(HB as u64);
+            clock.advance(10);
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Renewed, "renewal {n}");
+            assert_eq!(
+                task_row(&db2, id).lease_expires_ms,
+                Some(clock.now_ms().unwrap() + TTL),
+                "renewal {n} extends to now + ttl"
+            );
+        }
+
+        // Script exhausted -> Exited -> collect once -> complete(Done) -> Completed.
+        cadence.advance(HB as u64);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+        let row = task_row(&db2, id);
+        assert_eq!(row.status, TaskStatus::Done);
+        let stored: WorkerResult =
+            serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
+        assert_eq!(stored.summary, "ok");
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(transitions(&ev), ["queued", "leased", "running", "done"]);
+        let started = dispatch_started(&ev);
+        assert_eq!(started.len(), 1);
+        assert_eq!(
+            (started[0].attempt, started[0].actor.as_str()),
+            (1, "sup-1")
+        );
+        let payload: String = db2
+            .query_row(
+                "SELECT payload_json FROM ledger_events WHERE kind='dispatch_started'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let p: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(p["task_id"], serde_json::json!(id));
+        assert_eq!(p["attempt"], serde_json::json!(1));
+        assert_eq!(
+            p["dispatch_id"].as_str(),
+            Some(started[0].dispatch_id.as_deref().unwrap())
+        );
+        // Probed every tick (Waiting once, two renewals, exit); collected once; dispatched once.
+        assert_eq!(heartbeats(&sup.worker), 4);
+        assert_eq!(collects(&sup.worker), 1);
+        assert_eq!(dispatches(&sup.worker), 1);
+        assert_eq!(cancels(&sup.worker), 0);
+    }
+
+    // ---- L3 ----
+
+    #[test]
+    fn l3_ceiling_violation_refused_without_dispatch_or_refund() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l3");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(
+            &mut db,
+            &clock,
+            &cwd,
+            "q",
+            r#"{"caps":{"tools":["write_file"]}}"#,
+            3,
+        );
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            FakeWorker::new("fake"),
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Refused(id));
+        let db2 = open(&path);
+        let row = task_row(&db2, id);
+        assert_eq!((row.status, row.attempt), (TaskStatus::Failed, 1));
+        let reason = row.reason.as_deref().unwrap_or("");
+        assert!(reason.starts_with("capability_ceiling: "), "{reason}");
+        assert!(reason.contains("write_file"), "{reason}");
+        assert_eq!(dispatches(&sup.worker), 0, "dispatch must never be called");
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(transitions(&ev), ["queued", "leased", "failed"]);
+        assert_eq!(terminal_events(&ev), 1);
+        assert!(dispatch_started(&ev).is_empty());
+        // Not retried: the next tick is idle and the attempt was not refunded.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+        let after = task_row(&db2, id);
+        assert_eq!((after.status, after.attempt), (TaskStatus::Failed, 1));
+    }
+
+    // ---- L4 (mutation e: renew when not due / heartbeat before checking Alive) ----
+
+    #[test]
+    fn l4_exited_due_tick_and_alive_not_due_never_renew_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l4");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[ALIVE],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let db2 = open(&path);
+
+        // Alive, not due: no ledger heartbeat, expiry unchanged.
+        let expiry = task_row(&db2, id).lease_expires_ms;
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Waiting);
+        assert_eq!(task_row(&db2, id).lease_expires_ms, expiry);
+
+        // Exited on a due tick: the completion path is taken and no ledger heartbeat is
+        // made first (with the write lock held a first heartbeat would fail Busy before
+        // collect). The result is collected once and the write is retried from pending.
+        cadence.advance(HB as u64);
+        clock.advance(10);
+        let err = holding_write_lock(&path, || sup.tick().unwrap_err());
+        assert!(
+            matches!(&err, SupervisorError::Ledger(e) if is_locked(e)),
+            "{err:?}"
+        );
+        assert_eq!(collects(&sup.worker), 1, "collect ran before the write");
+        assert_eq!(task_row(&db2, id).status, TaskStatus::Running);
+        // The retry completes with the collected result and does not collect again.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+        assert_eq!(collects(&sup.worker), 1, "the retry never re-collects");
+        assert_eq!(task_row(&db2, id).status, TaskStatus::Done);
+        assert_eq!(task_row(&db2, id).lease_expires_ms, None);
+    }
+
+    // ---- L5 (mutation f: skip cancel on StaleLease) ----
+
+    #[test]
+    fn l5_lost_lease_cancels_once_discards_result_and_reports_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l5");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[ALIVE, ALIVE],
+            result(WorkerStatus::Completed, "done", "late result"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let db2 = open(&path);
+
+        // The lease expires; another owner reclaims and re-leases (attempt 2).
+        clock.advance(TTL + 1);
+        let mut other = open(&path);
+        let re = Ledger::new(&mut other, &clock)
+            .reclaim_expired(&cwd, "q", "other")
+            .unwrap();
+        assert_eq!(re.requeued, [id]);
+        let other_lease = Ledger::new(&mut other, &clock)
+            .lease_next(&cwd, "q", "other", TTL)
+            .unwrap()
+            .expect("other leases")
+            .lease;
+        let events_before = ledger::events(&db2, id).unwrap().len();
+
+        // Our due tick: the worker is Alive, so we heartbeat -> StaleLease -> cancel once.
+        cadence.advance(HB as u64);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(id));
+        assert_eq!(cancels(&sup.worker), 1, "cancel called exactly once");
+        assert_eq!(
+            collects(&sup.worker),
+            0,
+            "the result is never collected/written"
+        );
+        assert!(sup.active.is_none());
+        let row = task_row(&db2, id);
+        assert_eq!(
+            (row.status, row.attempt, row.lease_owner.as_deref()),
+            (TaskStatus::Leased, 2, Some("other"))
+        );
+        assert_eq!(row.lease_token.as_deref(), Some(other_lease.token.as_str()));
+        assert_eq!(row.result_json, None);
+        assert_eq!(ledger::events(&db2, id).unwrap().len(), events_before);
+        // A later idle tick only sweeps its own queue's expired rows; the other lease is live.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+        assert_eq!(cancels(&sup.worker), 1);
+    }
+
+    #[test]
+    fn l5_cancel_failure_is_surfaced_and_active_is_dropped_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l5b");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(
+            FakeDispatch::result(&[ALIVE], result(WorkerStatus::Completed, "done", "never"))
+                .cancel_fails(),
+        );
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+
+        clock.advance(TTL + 1);
+        let mut other = open(&path);
+        let other_lease = {
+            let mut l = Ledger::new(&mut other, &clock);
+            let _ = l.reclaim_expired(&cwd, "q", "other").unwrap();
+            l.lease_next(&cwd, "q", "other", TTL)
+                .unwrap()
+                .unwrap()
+                .lease
+        };
+        cadence.advance(HB as u64);
+        let err = sup.tick().unwrap_err();
+        assert!(
+            matches!(&err, SupervisorError::Worker(WorkerError::Cancel(r)) if r.contains("fake cancel")),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .starts_with("supervisor worker: cancel failed: "),
+            "{err}"
+        );
+        assert!(
+            sup.active.is_none(),
+            "Active is dropped despite the cancel failure"
+        );
+        assert_eq!(cancels(&sup.worker), 1, "cancel was attempted exactly once");
+        assert_eq!(collects(&sup.worker), 0);
+        let db2 = open(&path);
+        let row = task_row(&db2, id);
+        assert_eq!(
+            (row.status, row.attempt, row.lease_owner.as_deref()),
+            (TaskStatus::Leased, 2, Some("other"))
+        );
+        assert_eq!(row.lease_token.as_deref(), Some(other_lease.token.as_str()));
+        assert_eq!(row.result_json, None);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+        assert_eq!(cancels(&sup.worker), 1, "no second cancel on later ticks");
+    }
+
+    // ---- L6 ----
+
+    #[test]
+    fn l6_exited_after_lease_lost_discards_result_and_leaves_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l6");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "ours, too late"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+
+        clock.advance(TTL + 1);
+        let mut other = open(&path);
+        {
+            let mut l = Ledger::new(&mut other, &clock);
+            assert_eq!(
+                l.reclaim_expired(&cwd, "q", "other").unwrap().requeued,
+                [id]
+            );
+            let ls = l.lease_next(&cwd, "q", "other", TTL).unwrap().unwrap();
+            l.start(&ls.lease).unwrap();
+        }
+        let before = task_row(&other, id);
+        let events_before = ledger::events(&other, id).unwrap();
+        let db2 = open(&path);
+
+        // Our worker exited; collect maps to complete(Done), the ledger answers StaleLease,
+        // the result is discarded and the other holder's row is untouched.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(id));
+        assert_eq!(collects(&sup.worker), 1);
+        assert_eq!(cancels(&sup.worker), 1, "cancel after the lost lease");
+        assert_eq!(task_row(&db2, id), before);
+        assert_eq!(before.status, TaskStatus::Running);
+        assert_eq!(
+            (before.attempt, before.lease_owner.as_deref()),
+            (2, Some("other"))
+        );
+        assert_eq!(before.result_json, None);
+        assert_eq!(ledger::events(&db2, id).unwrap(), events_before);
+        assert!(sup.active.is_none());
+    }
+
+    #[test]
+    fn l6_already_terminal_on_complete_discards_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l6b");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "ours, discarded"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+
+        // The operator cancels the running task before our exited worker's write.
+        let mut operator = open(&path);
+        Ledger::new(&mut operator, &clock)
+            .cancel(id, "operator", "operator cancelled")
+            .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(id));
+        assert_eq!(collects(&sup.worker), 1);
+        assert_eq!(cancels(&sup.worker), 1);
+        let db2 = open(&path);
+        let row = task_row(&db2, id);
+        assert_eq!(
+            (row.status, row.reason.as_deref()),
+            (TaskStatus::Cancelled, Some("operator cancelled"))
+        );
+        assert_eq!(row.result_json, None);
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(
+            transitions(&ev),
+            ["queued", "leased", "running", "cancelled"]
+        );
+        assert_eq!(terminal_events(&ev), 1);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle, "no redispatch");
+    }
+
+    // ---- L7 ----
+
+    #[test]
+    fn l7_dispatch_error_refuses_with_dispatch_reason_and_one_terminal_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l7");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker =
+            FakeWorker::new("fake").fail_dispatch(WorkerError::Spawn("exec failed".into()));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Refused(id));
+        let db2 = open(&path);
+        let row = task_row(&db2, id);
+        assert_eq!((row.status, row.attempt), (TaskStatus::Failed, 1));
+        let reason = row.reason.as_deref().unwrap_or("");
+        assert!(reason.starts_with("dispatch: "), "{reason}");
+        assert!(reason.contains("exec failed"), "{reason}");
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(transitions(&ev), ["queued", "leased", "running", "failed"]);
+        assert_eq!(terminal_events(&ev), 1);
+        assert_eq!(dispatch_started(&ev).len(), 1, "the dispatch was recorded");
+        assert_eq!(dispatches(&sup.worker), 1);
+        assert_eq!(collects(&sup.worker), 0);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+    }
+
+    // ---- L8 (A2: Collected::Lost blocks and reports Lost) ----
+
+    #[test]
+    fn l8_worker_lost_without_result_blocks_and_reports_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l8");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let t1 = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let t2 = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake")
+            .script(FakeDispatch::lost(&[], "worker crashed"))
+            .script(FakeDispatch::lost(&[], ""));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let db2 = open(&path);
+
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(t1));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(t1));
+        let row = task_row(&db2, t1);
+        assert_eq!(
+            (row.status, row.attempt, row.reason.as_deref()),
+            (TaskStatus::Blocked, 1, Some("worker crashed"))
+        );
+        let ev = ledger::events(&db2, t1).unwrap();
+        assert_eq!(transitions(&ev), ["queued", "leased", "running", "blocked"]);
+        assert_eq!(terminal_events(&ev), 0);
+        assert_eq!(collects(&sup.worker), 1);
+
+        // An empty reason falls back to `no_result`.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(t2));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(t2));
+        let row = task_row(&db2, t2);
+        assert_eq!(
+            (row.status, row.reason.as_deref()),
+            (TaskStatus::Blocked, Some("no_result"))
+        );
+        assert_eq!(collects(&sup.worker), 2);
+    }
+
+    // ---- L9 (mutation g: drop the reclaim at tick start) ----
+
+    #[test]
+    fn l9_first_tick_reclaims_own_stale_running_row_before_leasing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l9");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 2);
+        {
+            let mut dead = Ledger::new(&mut db, &clock);
+            let ls = dead
+                .lease_next(&cwd, "q", "dead-supervisor", TTL)
+                .unwrap()
+                .unwrap();
+            assert_eq!(ls.lease.task_id, id);
+            dead.start(&ls.lease).unwrap();
+        }
+        clock.advance(TTL + 1);
+
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "taken over"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let db2 = open(&path);
+        let row = task_row(&db2, id);
+        assert_eq!(
+            (row.status, row.attempt, row.lease_owner.as_deref()),
+            (TaskStatus::Running, 2, Some("sup-1"))
+        );
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(
+            transitions(&ev),
+            ["queued", "leased", "running", "queued", "leased", "running"]
+        );
+    }
+
+    #[test]
+    fn l9_stale_row_at_max_attempts_fails_lease_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l9b");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 1);
+        {
+            let mut dead = Ledger::new(&mut db, &clock);
+            let ls = dead
+                .lease_next(&cwd, "q", "dead-supervisor", TTL)
+                .unwrap()
+                .unwrap();
+            dead.start(&ls.lease).unwrap();
+        }
+        clock.advance(TTL + 1);
+
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            FakeWorker::new("fake"),
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+        let db2 = open(&path);
+        let row = task_row(&db2, id);
+        assert_eq!(
+            (row.status, row.attempt, row.reason.as_deref()),
+            (TaskStatus::Failed, 1, Some("lease_exhausted"))
+        );
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(transitions(&ev), ["queued", "leased", "running", "failed"]);
+    }
+
+    // ---- L10 ----
+
+    #[test]
+    fn l10_two_supervisors_on_one_db_complete_each_task_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = cwd_for(&dir);
+        let clock = TestClock::new(1_000);
+        let ceiling = ceiling();
+        for round in 0..100 {
+            let path = db_file(&dir, &format!("l10-{round}"));
+            let mut db_a = open(&path);
+            let mut db_b = open(&path);
+            let t1 = submit(&mut db_a, &clock, &cwd, "q", "{}", 3);
+            let t2 = submit(&mut db_a, &clock, &cwd, "q", "{}", 3);
+            let cadence = FakeCadence::new(0);
+            let wa = FakeWorker::new("a")
+                .script(FakeDispatch::result(
+                    &[],
+                    result(WorkerStatus::Completed, "done", "a one"),
+                ))
+                .script(FakeDispatch::result(
+                    &[],
+                    result(WorkerStatus::Completed, "done", "a two"),
+                ));
+            let wb = FakeWorker::new("b")
+                .script(FakeDispatch::result(
+                    &[],
+                    result(WorkerStatus::Completed, "done", "b one"),
+                ))
+                .script(FakeDispatch::result(
+                    &[],
+                    result(WorkerStatus::Completed, "done", "b two"),
+                ));
+            let mut sup_a = Supervisor::new(
+                Ledger::new(&mut db_a, &clock),
+                &ceiling,
+                wa,
+                cfg_with(&cwd, "q", "a", TTL, HB),
+                &cadence,
+            )
+            .unwrap();
+            let mut sup_b = Supervisor::new(
+                Ledger::new(&mut db_b, &clock),
+                &ceiling,
+                wb,
+                cfg_with(&cwd, "q", "b", TTL, HB),
+                &cadence,
+            )
+            .unwrap();
+            for _ in 0..8 {
+                sup_a.tick().expect("a tick");
+                sup_b.tick().expect("b tick");
+            }
+            let db2 = open(&path);
+            for id in [t1, t2] {
+                let row = task_row(&db2, id);
+                assert_eq!(row.status, TaskStatus::Done, "round {round} task {id}");
+                let ev = ledger::events(&db2, id).unwrap();
+                assert_eq!(
+                    terminal_events(&ev),
+                    1,
+                    "round {round} task {id}: one terminal transition: {ev:?}"
+                );
+                assert_eq!(
+                    transitions(&ev),
+                    ["queued", "leased", "running", "done"],
+                    "round {round} task {id}"
+                );
+                let done = ev.iter().find(|e| e.to_status == TaskStatus::Done).unwrap();
+                // The terminal write was made with the lease that held the row (attempt 1).
+                assert_eq!(done.attempt, 1, "round {round} task {id}");
+                assert_eq!(dispatch_started(&ev).len(), 1, "round {round} task {id}");
+                assert!(
+                    row.result_json
+                        .as_deref()
+                        .is_some_and(|j| j.contains("done")),
+                    "round {round} task {id}: {row:?}"
+                );
+            }
+            assert_eq!(dispatches(&sup_a.worker) + dispatches(&sup_b.worker), 2);
+            assert_eq!(collects(&sup_a.worker) + collects(&sup_b.worker), 2);
+            assert_eq!(cancels(&sup_a.worker) + cancels(&sup_b.worker), 0);
+        }
+    }
+
+    // ---- L11 ----
+
+    #[test]
+    fn l11_other_queue_in_same_db_is_never_reclaimed_or_leased() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l11");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let ours = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let other_run = submit(&mut db, &clock, &cwd, "other", "{}", 3);
+        let other_queued = submit(&mut db, &clock, &cwd, "other", "{}", 3);
+        {
+            let mut other_sup = Ledger::new(&mut db, &clock);
+            let ls = other_sup
+                .lease_next(&cwd, "other", "other-sup", TTL)
+                .unwrap()
+                .unwrap();
+            assert_eq!(ls.lease.task_id, other_run);
+            other_sup.start(&ls.lease).unwrap();
+        }
+        clock.advance(TTL + 1);
+
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "ours"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let db2 = open(&path);
+        let other_ev = ledger::events(&db2, other_run).unwrap();
+        let other_queued_ev = ledger::events(&db2, other_queued).unwrap();
+
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(ours));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(ours));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+
+        let run = task_row(&db2, other_run);
+        assert_eq!(
+            (run.status, run.attempt, run.lease_owner.as_deref()),
+            (TaskStatus::Running, 1, Some("other-sup"))
+        );
+        let queued = task_row(&db2, other_queued);
+        assert_eq!((queued.status, queued.attempt), (TaskStatus::Queued, 0));
+        assert_eq!(ledger::events(&db2, other_run).unwrap(), other_ev);
+        assert_eq!(ledger::events(&db2, other_queued).unwrap(), other_queued_ev);
+        assert_eq!(dispatches(&sup.worker), 1);
+    }
+
+    // ---- L12 ----
+
+    #[test]
+    fn l12_ttl_below_three_heartbeats_is_a_config_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l12");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        fn try_new(
+            db: &mut Connection,
+            clock: &TestClock,
+            ceiling: &Ceiling,
+            cadence: &FakeCadence,
+            cfg: SupervisorConfig,
+        ) -> Result<(), SupervisorError> {
+            Supervisor::new(
+                Ledger::new(db, clock),
+                ceiling,
+                FakeWorker::new("fake"),
+                cfg,
+                cadence,
+            )
+            .map(|_sup| ())
+        }
+        for (ttl, hb, ok) in [
+            (3 * HB - 1, HB, false),
+            (3 * HB, HB, true),
+            (TTL, HB, true),
+            (10, 0, false),
+            (0, 10, false),
+            (-5, HB, false),
+        ] {
+            let cfg = cfg_with(&cwd, "q", "sup-1", ttl, hb);
+            match try_new(&mut db, &clock, &ceiling, &cadence, cfg) {
+                Ok(()) => assert!(ok, "ttl={ttl} hb={hb} should have been refused"),
+                Err(SupervisorError::Config(msg)) => {
+                    assert!(!ok, "ttl={ttl} hb={hb} unexpectedly refused: {msg}");
+                    assert!(
+                        msg.contains("lease_ttl_ms") || msg.contains("heartbeat_every_ms"),
+                        "{msg}"
+                    );
+                }
+                Err(other) => panic!("ttl={ttl} hb={hb}: unexpected error {other:?}"),
+            }
+        }
+        // Empty cwd, queue or owner are config errors too, naming the field (Low 5).
+        for (cwd_s, queue_s, owner_s, field) in [
+            ("", "q", "sup-1", "cwd"),
+            (&cwd[..], "", "sup-1", "queue"),
+            (&cwd[..], "q", "", "owner"),
+        ] {
+            let cfg = cfg_with(cwd_s, queue_s, owner_s, TTL, HB);
+            match try_new(&mut db, &clock, &ceiling, &cadence, cfg) {
+                Err(SupervisorError::Config(msg)) => {
+                    assert!(msg.contains(field), "empty {field}: {msg}")
+                }
+                Ok(()) => panic!("empty {field} should have been refused"),
+                Err(other) => panic!("empty {field}: unexpected error {other:?}"),
+            }
+        }
+    }
+
+    // ---- L13' (mutation h': retry by re-collecting) ----
+
+    #[test]
+    fn l13_complete_busy_once_retries_with_the_same_result_and_one_collect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l13");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "kept result"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let db2 = open(&path);
+
+        let err = holding_write_lock(&path, || sup.tick().unwrap_err());
+        assert!(
+            matches!(&err, SupervisorError::Ledger(e) if is_locked(e)),
+            "{err:?}"
+        );
+        assert_eq!(
+            collects(&sup.worker),
+            1,
+            "collect runs before the first write"
+        );
+        assert!(sup.active.as_ref().unwrap().pending.is_some());
+        assert_eq!(task_row(&db2, id).status, TaskStatus::Running);
+
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+        assert_eq!(collects(&sup.worker), 1, "the retry never re-collects");
+        let row = task_row(&db2, id);
+        assert_eq!(row.status, TaskStatus::Done);
+        let stored: WorkerResult =
+            serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
+        assert_eq!(stored.summary, "kept result");
+        assert_eq!(
+            transitions(&ledger::events(&db2, id).unwrap()),
+            ["queued", "leased", "running", "done"]
+        );
+    }
+
+    // ---- L21 (mutation h': retry by re-collecting) ----
+
+    #[test]
+    fn l21_block_busy_once_retries_with_the_same_reason_and_one_collect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l21");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Blocked, "awaiting_approval:42", ""),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let db2 = open(&path);
+
+        let err = holding_write_lock(&path, || sup.tick().unwrap_err());
+        assert!(
+            matches!(&err, SupervisorError::Ledger(e) if is_locked(e)),
+            "{err:?}"
+        );
+        assert_eq!(collects(&sup.worker), 1);
+        assert_eq!(task_row(&db2, id).status, TaskStatus::Running);
+
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        assert_eq!(collects(&sup.worker), 1, "the retry never re-collects");
+        let row = task_row(&db2, id);
+        assert_eq!(
+            (row.status, row.attempt, row.reason.as_deref()),
+            (TaskStatus::Blocked, 1, Some("awaiting_approval:42"))
+        );
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(transitions(&ev), ["queued", "leased", "running", "blocked"]);
+        assert_eq!(terminal_events(&ev), 0, "no Failed(no_result)");
+        assert!(ev.iter().all(|e| e.detail.as_deref() != Some("no_result")));
+        let blocked = task_row(&db2, id).reason.clone().unwrap();
+        assert!(blocked.starts_with("awaiting_approval:"));
+    }
+
+    // ---- L22 ----
+
+    #[test]
+    fn l22_operator_cancel_before_retried_block_is_lost_without_redispatch_or_recollect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l22");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Blocked, "awaiting_approval:7", ""),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let db2 = open(&path);
+
+        let err = holding_write_lock(&path, || sup.tick().unwrap_err());
+        assert!(
+            matches!(&err, SupervisorError::Ledger(e) if is_locked(e)),
+            "{err:?}"
+        );
+        assert_eq!(collects(&sup.worker), 1);
+
+        // The operator cancels before the retried `block` lands.
+        let mut operator = open(&path);
+        Ledger::new(&mut operator, &clock)
+            .cancel(id, "operator", "operator stop")
+            .unwrap();
+
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(id));
+        let row = task_row(&db2, id);
+        assert_eq!(
+            (row.status, row.reason.as_deref()),
+            (TaskStatus::Cancelled, Some("operator stop"))
+        );
+        assert_eq!(collects(&sup.worker), 1, "no re-collect");
+        assert_eq!(dispatches(&sup.worker), 1, "no redispatch");
+        assert_eq!(cancels(&sup.worker), 1);
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(
+            transitions(&ev),
+            ["queued", "leased", "running", "cancelled"]
+        );
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+        assert_eq!(dispatches(&sup.worker), 1, "still no redispatch");
+    }
+
+    // ---- L23 (mutation l: key Active by (task_id, attempt)) ----
+
+    #[test]
+    fn l23_late_answer_from_an_earlier_dispatch_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l23");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        // max_attempts 1: the first lease is at attempt == max, so the block leaves the
+        // task blocked at max and unblock returns the attempt: the re-lease reuses (id, 1).
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 1);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let proposal = result(WorkerStatus::Blocked, "awaiting_approval:7", "");
+        let worker = FakeWorker::new("fake")
+            .script(FakeDispatch::result(&[], proposal.clone()))
+            .script(FakeDispatch::result(
+                &[],
+                result(WorkerStatus::Completed, "done", "dispatch two"),
+            ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let db2 = open(&path);
+
+        // Dispatch 1 proposes -> block at attempt == max.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let job1 = sup.active.as_ref().unwrap().job.clone();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        let row1 = task_row(&db2, id);
+        assert_eq!(
+            (row1.status, row1.attempt, row1.reason.as_deref()),
+            (TaskStatus::Blocked, 1, Some("awaiting_approval:7"))
+        );
+        let d1 = job1.dispatch_id.as_str().to_owned();
+        assert_eq!(
+            dispatch_ids(&sup.worker, id).as_slice(),
+            std::slice::from_ref(&d1)
+        );
+
+        // unblock (attempt back to 0, queued) -> re-lease: same attempt 1, new token and
+        // new dispatch id.
+        let mut operator = open(&path);
+        Ledger::new(&mut operator, &clock)
+            .unblock(id, "operator")
+            .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let ids = dispatch_ids(&sup.worker, id);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], d1);
+        let d2 = ids[1].clone();
+        assert_ne!(d1, d2, "each lease mints a new dispatch id");
+        let job2 = sup.active.as_ref().unwrap().job.clone();
+        assert_eq!((job2.task_id, job2.attempt), (id, 1));
+        assert_eq!(job2.dispatch_id.as_str(), d2);
+        let row2 = task_row(&db2, id);
+        assert_eq!((row2.status, row2.attempt), (TaskStatus::Running, 1));
+
+        // A late answer tagged with dispatch 1 arrives: same task, same attempt, other
+        // dispatch id. It must be dropped and logged, never written.
+        let accepted = sup.accept(&job1, Collected::Result(proposal)).unwrap();
+        assert_eq!(accepted, None, "a foreign dispatch's answer is dropped");
+        assert!(
+            sup.active.as_ref().unwrap().pending.is_none(),
+            "nothing is scheduled from the foreign dispatch"
+        );
+        assert_eq!(task_row(&db2, id).status, TaskStatus::Running);
+
+        // Dispatch 2 completes normally with its own result; one terminal event in total.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+        let row = task_row(&db2, id);
+        assert_eq!(row.status, TaskStatus::Done);
+        let stored: WorkerResult =
+            serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
+        assert_eq!(stored.summary, "dispatch two");
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(terminal_events(&ev), 1);
+        let started: Vec<String> = dispatch_started(&ev)
+            .into_iter()
+            .map(|e| e.dispatch_id.clone().unwrap())
+            .collect();
+        assert_eq!(started, [d1, d2]);
+        assert_eq!(collects(&sup.worker), 2, "collected once per dispatch");
+        assert_eq!(dispatches(&sup.worker), 2);
+    }
+
+    // ---- A2: AlreadyTaken, NotReady, accept with no active dispatch ----
+
+    #[test]
+    fn accept_already_taken_is_treated_as_lost_and_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "taken");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "never used"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let job = sup.active.as_ref().unwrap().job.clone();
+
+        // A second terminal answer for the active dispatch: treated as Lost with reason
+        // "already taken"; the task blocks and the worker is not collected again.
+        let out = sup.accept(&job, Collected::AlreadyTaken).unwrap();
+        assert_eq!(out, Some(TickOutcome::Lost(id)));
+        let db2 = open(&path);
+        let row = task_row(&db2, id);
+        assert_eq!(
+            (row.status, row.reason.as_deref()),
+            (TaskStatus::Blocked, Some("already taken"))
+        );
+        assert_eq!(collects(&sup.worker), 0);
+        // With no active dispatch any later answer is dropped.
+        assert_eq!(
+            sup.accept(
+                &job,
+                Collected::Result(result(WorkerStatus::Completed, "done", "late"))
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(collects(&sup.worker), 0);
+    }
+
+    #[test]
+    fn accept_not_ready_keeps_the_dispatch_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "notready");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let job = sup.active.as_ref().unwrap().job.clone();
+        let db2 = open(&path);
+        let ev_before = ledger::events(&db2, id).unwrap();
+
+        assert_eq!(
+            sup.accept(&job, Collected::NotReady).unwrap(),
+            Some(TickOutcome::Waiting)
+        );
+        assert!(sup.active.as_ref().unwrap().pending.is_none());
+        assert_eq!(task_row(&db2, id).status, TaskStatus::Running);
+        assert_eq!(ledger::events(&db2, id).unwrap(), ev_before);
+        // The dispatch is still alive and later completes normally.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+        assert_eq!(collects(&sup.worker), 1);
+    }
+
+    // ---- bad spec / unmodeled caps ----
+
+    #[test]
+    fn bad_spec_and_unmodeled_caps_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "spec");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let bad = submit_bad_spec(&mut db, &clock, &cwd, "not json");
+        let unmodeled = submit(
+            &mut db,
+            &clock,
+            &cwd,
+            "q",
+            r#"{"caps":{"env":{"A":"B"}}}"#,
+            3,
+        );
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            FakeWorker::new("fake"),
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let db2 = open(&path);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Refused(bad));
+        let row = task_row(&db2, bad);
+        assert_eq!(row.status, TaskStatus::Failed);
+        assert!(
+            row.reason
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("bad_spec: "),
+            "{row:?}"
+        );
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Refused(unmodeled));
+        let row = task_row(&db2, unmodeled);
+        assert_eq!(row.status, TaskStatus::Failed);
+        let reason = row.reason.as_deref().unwrap_or("");
+        assert!(reason.starts_with("capability_ceiling: "), "{reason}");
+        assert!(reason.contains("env"), "{reason}");
+        assert_eq!(dispatches(&sup.worker), 0);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+    }
+
+    // ---- Important 1: Starting retries re-check lease ownership ----
+
+    /// Make `Ledger::start` fail as a transient store error (SQLITE_ABORT on `leased ->
+    /// running`); removed again with [`drop_test_trigger`].
+    fn fail_start(db: &Connection) {
+        db.execute_batch(
+            "CREATE TRIGGER test_fail_start BEFORE UPDATE OF status ON ledger_tasks \
+             WHEN NEW.status = 'running' AND OLD.status = 'leased' \
+             BEGIN SELECT RAISE(ABORT, 'injected start failure'); END;",
+        )
+        .expect("install start trigger");
+    }
+
+    /// Make `Ledger::append_event` fail for a `dispatch_started` insert (transient store
+    /// error; the event is rolled back with its transaction).
+    fn fail_dispatch_started(db: &Connection) {
+        db.execute_batch(
+            "CREATE TRIGGER test_fail_dispatch_started BEFORE INSERT ON ledger_events \
+             WHEN NEW.kind = 'dispatch_started' \
+             BEGIN SELECT RAISE(ABORT, 'injected append_event failure'); END;",
+        )
+        .expect("install dispatch_started trigger");
+    }
+
+    fn drop_test_trigger(db: &Connection, name: &str) {
+        db.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}"))
+            .expect("drop trigger");
+    }
+
+    fn short_busy_timeout(db: &Connection) {
+        db.busy_timeout(std::time::Duration::from_millis(50))
+            .expect("busy timeout");
+    }
+
+    #[test]
+    fn starting_transient_start_error_keeps_active_and_retries_to_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "start-transient");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let db2 = open(&path);
+        fail_start(&db2);
+
+        // The first `start` fails transiently: Active is kept in the Starting stage.
+        let err = sup.tick().unwrap_err();
+        assert!(matches!(&err, SupervisorError::Ledger(_)), "{err:?}");
+        assert!(
+            format!("{err:?}").contains("injected start failure"),
+            "{err:?}"
+        );
+        assert!(
+            sup.active.is_some(),
+            "Active kept after a transient start error"
+        );
+        let row = task_row(&db2, id);
+        assert_eq!(
+            (row.status, row.attempt, row.lease_owner.as_deref()),
+            (TaskStatus::Leased, 1, Some("sup-1"))
+        );
+        assert!(row.lease_token.is_some());
+        assert_eq!(dispatches(&sup.worker), 0);
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(transitions(&ev), ["queued", "leased"]);
+        assert!(dispatch_started(&ev).is_empty());
+
+        // Still ours: the retry re-checks ownership (`Ok`), appends the fact and dispatches.
+        drop_test_trigger(&db2, "test_fail_start");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let row = task_row(&db2, id);
+        assert_eq!(
+            (row.status, row.attempt, row.lease_owner.as_deref()),
+            (TaskStatus::Running, 1, Some("sup-1"))
+        );
+        assert_eq!(dispatches(&sup.worker), 1);
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(transitions(&ev), ["queued", "leased", "running"]);
+        assert_eq!(dispatch_started(&ev).len(), 1);
+        // The dispatched worker exits and completes normally.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+        assert_eq!(task_row(&db2, id).status, TaskStatus::Done);
+        assert_eq!(collects(&sup.worker), 1);
+    }
+
+    #[test]
+    fn starting_retry_after_transient_start_error_drops_when_lease_was_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "start-lost");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "never"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let db2 = open(&path);
+        fail_start(&db2);
+        let err = sup.tick().unwrap_err();
+        assert!(matches!(&err, SupervisorError::Ledger(_)), "{err:?}");
+        assert!(sup.active.is_some());
+        drop_test_trigger(&db2, "test_fail_start");
+
+        // Lease expires and another owner reclaims, re-leases (attempt 2) and starts it.
+        clock.advance(TTL + 1);
+        let mut other = open(&path);
+        let other_token = {
+            let mut l = Ledger::new(&mut other, &clock);
+            assert_eq!(
+                l.reclaim_expired(&cwd, "q", "other").unwrap().requeued,
+                [id]
+            );
+            let ls = l.lease_next(&cwd, "q", "other", TTL).unwrap().unwrap();
+            l.start(&ls.lease).unwrap();
+            ls.lease.token
+        };
+        let before = task_row(&other, id);
+        assert_eq!(
+            (before.status, before.attempt, before.lease_owner.as_deref()),
+            (TaskStatus::Running, 2, Some("other"))
+        );
+        let events_before = ledger::events(&db2, id).unwrap();
+
+        // The retry re-calls the holder-checked `start` -> StaleLease -> dropped, no
+        // dispatch_started fact and no worker dispatch.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(id));
+        assert_eq!(dispatches(&sup.worker), 0);
+        assert_eq!(collects(&sup.worker), 0);
+        assert_eq!(cancels(&sup.worker), 0, "no worker was ever dispatched");
+        assert!(sup.active.is_none());
+        assert_eq!(task_row(&db2, id), before);
+        assert_eq!(
+            task_row(&db2, id).lease_token.as_deref(),
+            Some(other_token.as_str())
+        );
+        assert_eq!(ledger::events(&db2, id).unwrap(), events_before);
+        assert!(dispatch_started(&ledger::events(&db2, id).unwrap()).is_empty());
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+    }
+
+    #[test]
+    fn starting_transient_append_event_error_keeps_active_and_retries_to_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "append-transient");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let db2 = open(&path);
+        fail_dispatch_started(&db2);
+
+        // `start` committed; `append_event` failed transiently: Active is kept.
+        let err = sup.tick().unwrap_err();
+        assert!(matches!(&err, SupervisorError::Ledger(_)), "{err:?}");
+        assert!(
+            format!("{err:?}").contains("injected append_event failure"),
+            "{err:?}"
+        );
+        assert!(
+            sup.active.is_some(),
+            "Active kept after a transient append_event error"
+        );
+        let row = task_row(&db2, id);
+        assert_eq!(
+            (row.status, row.attempt, row.lease_owner.as_deref()),
+            (TaskStatus::Running, 1, Some("sup-1"))
+        );
+        assert_eq!(dispatches(&sup.worker), 0);
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(transitions(&ev), ["queued", "leased", "running"]);
+        assert!(dispatch_started(&ev).is_empty());
+
+        // Still ours: re-calling `start` answers InvalidTransition { from: Running } (held),
+        // so the fact is appended once and the worker is dispatched.
+        drop_test_trigger(&db2, "test_fail_dispatch_started");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let row = task_row(&db2, id);
+        assert_eq!(
+            (row.status, row.attempt, row.lease_owner.as_deref()),
+            (TaskStatus::Running, 1, Some("sup-1"))
+        );
+        assert_eq!(dispatches(&sup.worker), 1);
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(transitions(&ev), ["queued", "leased", "running"]);
+        assert_eq!(dispatch_started(&ev).len(), 1);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+        assert_eq!(collects(&sup.worker), 1);
+    }
+
+    #[test]
+    fn starting_retry_lost_between_start_and_dispatch_drops_without_dispatch_or_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "start-dispatch-lost");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "late, never dispatched"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let db2 = open(&path);
+        fail_dispatch_started(&db2);
+
+        // Tick 1: start committed (row running, attempt 1); append_event failed.
+        let err = sup.tick().unwrap_err();
+        assert!(matches!(&err, SupervisorError::Ledger(_)), "{err:?}");
+        let row = task_row(&db2, id);
+        assert_eq!(
+            (row.status, row.attempt, row.lease_owner.as_deref()),
+            (TaskStatus::Running, 1, Some("sup-1"))
+        );
+        assert!(sup.active.is_some());
+
+        // Lease lost between start and dispatch: another owner reclaims, re-leases at
+        // attempt 2 and starts it (trigger dropped so an unguarded append would succeed).
+        drop_test_trigger(&db2, "test_fail_dispatch_started");
+        clock.advance(TTL + 1);
+        let mut other = open(&path);
+        let other_token = {
+            let mut l = Ledger::new(&mut other, &clock);
+            assert_eq!(
+                l.reclaim_expired(&cwd, "q", "other").unwrap().requeued,
+                [id]
+            );
+            let ls = l.lease_next(&cwd, "q", "other", TTL).unwrap().unwrap();
+            assert_eq!(ls.lease.attempt, 2);
+            l.start(&ls.lease).unwrap();
+            ls.lease.token
+        };
+        let before = task_row(&other, id);
+        assert_eq!(
+            (before.status, before.attempt, before.lease_owner.as_deref()),
+            (TaskStatus::Running, 2, Some("other"))
+        );
+        let events_before = ledger::events(&db2, id).unwrap();
+
+        // The retry re-checks ownership before `append_event` / dispatch: StaleLease ->
+        // dropped. No dispatch_started fact on the other owner's row, no worker dispatch.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(id));
+        assert_eq!(
+            dispatches(&sup.worker),
+            0,
+            "no worker dispatched on the lost lease"
+        );
+        assert_eq!(collects(&sup.worker), 0);
+        assert_eq!(cancels(&sup.worker), 0);
+        assert!(sup.active.is_none());
+        let after = task_row(&db2, id);
+        assert_eq!(after, before);
+        assert_eq!(after.lease_token.as_deref(), Some(other_token.as_str()));
+        let events_after = ledger::events(&db2, id).unwrap();
+        assert_eq!(events_after, events_before, "no event appended by our tick");
+        assert!(dispatch_started(&events_after).is_empty());
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+        assert_eq!(dispatches(&sup.worker), 0);
+    }
+
+    // ---- L24 (Medium 2): Busy heartbeats keep Active; first non-Busy check after loss ----
+
+    #[test]
+    fn l24_busy_heartbeats_keep_active_then_stale_lease_cancels_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l24");
+        let mut db = open(&path);
+        short_busy_timeout(&db);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[ALIVE, ALIVE, ALIVE, ALIVE, ALIVE],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let db2 = open(&path);
+        cadence.advance(HB as u64); // a ledger heartbeat is due on every tick below
+
+        // Three consecutive Busy heartbeats: each tick returns Err(Ledger(Locked)) and
+        // keeps Active (no cancel, no collect, no drop, the lease is not renewed).
+        for n in 1..=3 {
+            let err = holding_write_lock(&path, || sup.tick().unwrap_err());
+            assert!(
+                matches!(&err, SupervisorError::Ledger(e) if is_locked(e)),
+                "busy heartbeat {n}: {err:?}"
+            );
+            assert!(sup.active.is_some(), "Active kept on busy heartbeat {n}");
+            assert_eq!(heartbeats(&sup.worker), n, "probed on tick {n}");
+            assert_eq!(cancels(&sup.worker), 0, "no cancel on busy tick {n}");
+            assert_eq!(collects(&sup.worker), 0);
+            let row = task_row(&db2, id);
+            assert_eq!(
+                (row.status, row.attempt, row.lease_owner.as_deref()),
+                (TaskStatus::Running, 1, Some("sup-1"))
+            );
+            assert!(
+                row.lease_expires_ms.is_some(),
+                "lease not dropped on busy tick {n}"
+            );
+        }
+
+        // The clock passes expiry and another owner reclaims, re-leases and starts it.
+        clock.advance(TTL + 1);
+        let mut other = open(&path);
+        let other_token = {
+            let mut l = Ledger::new(&mut other, &clock);
+            assert_eq!(
+                l.reclaim_expired(&cwd, "q", "other").unwrap().requeued,
+                [id]
+            );
+            let ls = l.lease_next(&cwd, "q", "other", TTL).unwrap().unwrap();
+            assert_eq!(ls.lease.attempt, 2);
+            l.start(&ls.lease).unwrap();
+            ls.lease.token
+        };
+        let before = task_row(&other, id);
+        assert_eq!(
+            (before.status, before.attempt, before.lease_owner.as_deref()),
+            (TaskStatus::Running, 2, Some("other"))
+        );
+        let events_before = ledger::events(&db2, id).unwrap();
+
+        // The first non-Busy result is StaleLease -> cancel once, Lost, no collect.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(id));
+        assert_eq!(
+            cancels(&sup.worker),
+            1,
+            "cancel exactly once on the lost lease"
+        );
+        assert_eq!(collects(&sup.worker), 0);
+        assert_eq!(dispatches(&sup.worker), 1);
+        assert!(sup.active.is_none());
+        let after = task_row(&db2, id);
+        assert_eq!(after, before);
+        assert_eq!(after.lease_token.as_deref(), Some(other_token.as_str()));
+        assert_eq!(ledger::events(&db2, id).unwrap(), events_before);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+        assert_eq!(cancels(&sup.worker), 1, "no second cancel on a later tick");
+    }
+
+    // ---- L15 (Low 4): operator cancel while running -> next heartbeat AlreadyTerminal ----
+
+    #[test]
+    fn l15_heartbeat_already_terminal_after_operator_cancel_cancels_once_and_reports_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "l15");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[ALIVE, ALIVE],
+            result(WorkerStatus::Completed, "done", "never"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let db2 = open(&path);
+
+        // The operator cancels the running task.
+        let mut operator = open(&path);
+        Ledger::new(&mut operator, &clock)
+            .cancel(id, "operator", "operator stop")
+            .unwrap();
+        let before = task_row(&db2, id);
+        assert_eq!(
+            (before.status, before.reason.as_deref()),
+            (TaskStatus::Cancelled, Some("operator stop"))
+        );
+        let events_before = ledger::events(&db2, id).unwrap();
+
+        // A due heartbeat on an Alive worker is the first ownership check: AlreadyTerminal
+        // -> cancel once -> Lost; no collect, row and events unchanged.
+        cadence.advance(HB as u64);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(id));
+        assert_eq!(heartbeats(&sup.worker), 1);
+        assert_eq!(cancels(&sup.worker), 1);
+        assert_eq!(collects(&sup.worker), 0);
+        assert_eq!(dispatches(&sup.worker), 1);
+        assert!(sup.active.is_none());
+        let after = task_row(&db2, id);
+        assert_eq!(after, before);
+        assert_eq!(after.result_json, None);
+        assert_eq!(after.lease_owner, None);
+        assert_eq!(ledger::events(&db2, id).unwrap(), events_before);
+        assert_eq!(terminal_events(&events_before), 1);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+        assert_eq!(cancels(&sup.worker), 1);
+    }
+
+    // ---- Low 3: the R0 section 12 mapping table and the >256 KiB result_json trim ----
+
+    fn expect_failed(pending: PendingWrite, want_reason: &str, summary: &str) {
+        match pending {
+            PendingWrite::Complete {
+                outcome:
+                    Outcome::Failed {
+                        reason,
+                        result_json,
+                    },
+                refused: false,
+            } => {
+                assert_eq!(reason, want_reason);
+                let json = result_json.expect("Failed carries result_json");
+                let parsed: WorkerResult =
+                    serde_json::from_str(&json).expect("result_json is a WorkerResult");
+                assert_eq!(parsed.summary, summary);
+            }
+            other => panic!("expected Failed({want_reason:?}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pending_from_result_maps_every_worker_status_per_r0_section_12() {
+        // Completed -> Done, carrying the serialized WorkerResult.
+        let pending = pending_from_result(result(WorkerStatus::Completed, "done", "s-completed"));
+        match pending {
+            PendingWrite::Complete {
+                outcome: Outcome::Done { result_json },
+                refused: false,
+            } => {
+                let parsed: WorkerResult =
+                    serde_json::from_str(&result_json).expect("result_json is a WorkerResult");
+                assert_eq!(parsed.status, WorkerStatus::Completed);
+                assert_eq!(parsed.summary, "s-completed");
+                assert_eq!(parsed.exit_reason, "done");
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+        // Stopped -> Failed("stopped") (fixed token, ignores exit_reason).
+        expect_failed(
+            pending_from_result(result(WorkerStatus::Stopped, "whatever", "s-stopped")),
+            "stopped",
+            "s-stopped",
+        );
+        // Failed -> Failed(exit_reason), falling back to "failed".
+        expect_failed(
+            pending_from_result(result(WorkerStatus::Failed, "boom", "s-failed")),
+            "boom",
+            "s-failed",
+        );
+        expect_failed(
+            pending_from_result(result(WorkerStatus::Failed, "", "s-failed-empty")),
+            "failed",
+            "s-failed-empty",
+        );
+        // Error -> Failed(exit_reason), falling back to "error".
+        expect_failed(
+            pending_from_result(result(WorkerStatus::Error, "kaput", "s-error")),
+            "kaput",
+            "s-error",
+        );
+        expect_failed(
+            pending_from_result(result(WorkerStatus::Error, "", "s-error-empty")),
+            "error",
+            "s-error-empty",
+        );
+        // ContextExhausted / Migrated -> Failed with the fixed token.
+        expect_failed(
+            pending_from_result(result(WorkerStatus::ContextExhausted, "x", "s-ctx")),
+            "context_exhausted",
+            "s-ctx",
+        );
+        expect_failed(
+            pending_from_result(result(WorkerStatus::Migrated, "x", "s-mig")),
+            "migrated",
+            "s-mig",
+        );
+        // Blocked -> Block(exit_reason), falling back to "awaiting_approval".
+        match pending_from_result(result(WorkerStatus::Blocked, "awaiting_approval:9", "s")) {
+            PendingWrite::Block {
+                reason,
+                lost: false,
+            } => {
+                assert_eq!(reason, "awaiting_approval:9")
+            }
+            other => panic!("expected Block(awaiting_approval:9), got {other:?}"),
+        }
+        match pending_from_result(result(WorkerStatus::Blocked, "", "s")) {
+            PendingWrite::Block {
+                reason,
+                lost: false,
+            } => assert_eq!(reason, "awaiting_approval"),
+            other => panic!("expected Block(awaiting_approval), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pending_from_result_trims_artifacts_over_256_kib_or_nulls_the_json() {
+        // Over the ledger's 256 KiB result cap only through `artifacts`: they are cleared
+        // and `truncated` set, so the stored JSON fits and stays a valid WorkerResult.
+        let mut r = result(WorkerStatus::Completed, "done", "big");
+        r.artifacts = vec!["x".repeat(200 * 1024), "y".repeat(200 * 1024)];
+        assert!(serde_json::to_string(&r).unwrap().len() > RESULT_JSON_MAX);
+        let pending = pending_from_result(r);
+        match pending {
+            PendingWrite::Complete {
+                outcome: Outcome::Done { result_json },
+                refused: false,
+            } => {
+                assert!(
+                    result_json.len() <= RESULT_JSON_MAX,
+                    "{}",
+                    result_json.len()
+                );
+                let parsed: WorkerResult =
+                    serde_json::from_str(&result_json).expect("trimmed result_json parses");
+                assert!(parsed.truncated);
+                assert!(parsed.artifacts.is_empty());
+                assert_eq!(parsed.summary, "big");
+            }
+            other => panic!("expected Done with trimmed json, got {other:?}"),
+        }
+        // Still over the cap after clearing artifacts (a huge `decisions` entry): falls
+        // back to the JSON null literal, which the ledger accepts.
+        let mut huge = result(WorkerStatus::Completed, "done", "huge");
+        huge.decisions = vec!["y".repeat(300 * 1024)];
+        let pending = pending_from_result(huge);
+        match pending {
+            PendingWrite::Complete {
+                outcome: Outcome::Done { result_json },
+                refused: false,
+            } => {
+                assert_eq!(result_json, "null");
+                let parsed: serde_json::Value = serde_json::from_str(&result_json).unwrap();
+                assert!(parsed.is_null());
+            }
+            other => panic!("expected Done with null json, got {other:?}"),
+        }
+        // A Failed outcome over the cap is trimmed the same way (result_json stays present).
+        let mut failed = result(WorkerStatus::Failed, "boom", "big-failed");
+        failed.artifacts = vec!["z".repeat(300 * 1024)];
+        match pending_from_result(failed) {
+            PendingWrite::Complete {
+                outcome:
+                    Outcome::Failed {
+                        reason,
+                        result_json,
+                    },
+                refused: false,
+            } => {
+                assert_eq!(reason, "boom");
+                let json = result_json.expect("Failed keeps a trimmed result_json");
+                assert!(json.len() <= RESULT_JSON_MAX, "{}", json.len());
+                let parsed: WorkerResult = serde_json::from_str(&json).unwrap();
+                assert!(parsed.truncated && parsed.artifacts.is_empty());
+            }
+            other => panic!("expected Failed with trimmed json, got {other:?}"),
+        }
+    }
+}
