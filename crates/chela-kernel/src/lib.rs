@@ -32,7 +32,10 @@ pub mod steering;
 pub mod wake;
 
 pub use builtin_skills::{has_builtins, resolve_builtin, BUILTIN_NAMES};
-pub use callback::{send_delegation_callback, validate_reply_path, CallbackWriteOutcome};
+pub use callback::{
+    mailbox_root_missing, no_mailbox_root, send_delegation_callback, validate_reply_path,
+    CallbackWriteOutcome, NO_MAILBOX_ROOT,
+};
 pub use compact::{
     compact_session, estimate_session_tokens, is_context_exhausted, CompactionConfig,
     CompactionResult,

@@ -9,6 +9,9 @@
 //!
 //! Every fixture lives under a fresh `std::env::temp_dir()` root; the tmux target named in
 //! the delegation prefix does not exist, so `ping_reply` falls back to the reply file only.
+//! chela#131: reply dirs sit in the sandbox HOME's ping-reply mailbox
+//! (`$HOME/.task-state/ping-reply/<caller>/<uuid>`, the cross-tool convention); chela
+//! refuses a reply path outside it.
 //! chela#1025: "does not exist" is made true by a test-owned tmux socket dir — the child
 //! never asks the ambient or the default server, which could hold a session of that name.
 #![cfg(unix)]
@@ -70,14 +73,30 @@ impl Sandbox {
     fn new(tag: &str) -> Self {
         let root = std::env::temp_dir().join(format!("chela-624-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for sub in ["home", "chela-home", "tmp", "cwd/reply"] {
+        for sub in ["home", "chela-home", "tmp", "cwd"] {
             std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
         }
-        Self(root, common::OwnedTmux::new())
+        let sandbox = Self(root, common::OwnedTmux::new());
+        std::fs::create_dir_all(sandbox.reply_dir()).expect("create reply dir");
+        sandbox
     }
 
+    /// chela#131: `caller`'s reply dir inside the sandbox HOME's ping-reply mailbox.
+    fn mailbox_dir(&self, caller: &str, uuid: &str) -> PathBuf {
+        self.0
+            .join("home/.task-state/ping-reply")
+            .join(caller)
+            .join(uuid)
+    }
+
+    /// The delegating caller's (`psak`) reply dir.
     fn reply_dir(&self) -> PathBuf {
-        self.0.join("cwd/reply")
+        self.mailbox_dir("psak", "00000000-0000-4000-8000-000000000624")
+    }
+
+    /// The other caller's (`vera`) reply dir.
+    fn vera_dir(&self) -> PathBuf {
+        self.mailbox_dir("vera", "00000000-0000-4000-8000-000000000625")
     }
 
     fn run(&self, base_url: &str, stdin: &str) -> Output {
@@ -281,18 +300,18 @@ fn unanswered_delegation_stays_open() {
 #[test]
 fn reply_to_another_caller_does_not_close_the_delegation() {
     let sandbox = Sandbox::new("other");
-    std::fs::create_dir_all(sandbox.0.join("cwd/vera")).expect("vera reply dir");
+    std::fs::create_dir_all(sandbox.vera_dir()).expect("vera reply dir");
     let (url, _bodies) = mock_provider(Mode::OtherCaller);
     let vera = format!(
         "[Ping from vera | tmux:chela-624-no-such-session | reply:{}] status?\n",
-        sandbox.0.join("cwd/vera").display()
+        sandbox.vera_dir().display()
     );
     let stdin = format!("{}{vera}", delegation_prompt(&sandbox));
     let out = sandbox.run(&url, &stdin);
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     let evs = events(&out);
     assert!(
-        sandbox.0.join("cwd/vera/reply.md").is_file(),
+        sandbox.vera_dir().join("reply.md").is_file(),
         "the reply to vera must land; stderr:\n{err}"
     );
     assert_eq!(
