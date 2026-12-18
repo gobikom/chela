@@ -8,8 +8,8 @@ use std::path::Path;
 
 use chela_context::redactor::SecretRedactor;
 use chela_context::{
-    open_read_only, search, session_messages, ReadOnlyDb, SearchError, SessionMessagesError,
-    SessionStore,
+    open_read_only, search, session_messages, CanonicalCwd, OwnCwdError, ReadOnlyDb, SearchError,
+    SessionMessagesError, SessionStore,
 };
 use chela_transport::ExitCode;
 
@@ -127,19 +127,16 @@ fn parse_show(args: &[String]) -> Result<SessionsOptions, String> {
 
 /// Operator entry. Loads registered secrets when that is a read, else pattern-only.
 pub fn run(options: SessionsOptions) -> ExitCode {
+    run_io(&options, &mut std::io::stdout(), &mut std::io::stderr())
+}
+
+/// [`run`] with its writers. The ONE place the user's own cwd is obtained (Invariant
+/// I-search-own-cwd, chela#129 A2): a typed result, never an empty string.
+fn run_io(options: &SessionsOptions, out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
     let path = SessionStore::default_path();
-    let cwd = std::env::current_dir()
-        .map(|dir| dir.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let redactor = load_session_redactor(&mut std::io::stderr());
-    run_with(
-        &options,
-        &path,
-        &cwd,
-        &redactor,
-        &mut std::io::stdout(),
-        &mut std::io::stderr(),
-    )
+    let own = CanonicalCwd::current();
+    let redactor = load_session_redactor(err);
+    run_resolved(options, &path, own, &redactor, out, err)
 }
 
 /// Registered secrets when that load is a read. On failure, one fixed warning
@@ -167,28 +164,46 @@ fn secrets_or_pattern(
     }
 }
 
-pub fn run_with(
+/// A scoped command needs the own cwd: any failure to obtain it is fatal before the store is
+/// opened or any hit examined, naming the current directory and the kind (never a path).
+/// `--all-cwd` does not use it, so it does not fail on it.
+fn run_resolved(
     options: &SessionsOptions,
     db_path: &Path,
-    cwd: &str,
+    own: Result<CanonicalCwd, OwnCwdError>,
     redactor: &SecretRedactor,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
+    let all_cwd = match &options.command {
+        Command::Search { all_cwd, .. } | Command::Show { all_cwd, .. } => *all_cwd,
+    };
+    let scope = match own {
+        _ if all_cwd => None,
+        Ok(own) => Some(own),
+        Err(error) => {
+            let verb = match error {
+                OwnCwdError::Read(_) => "read",
+                OwnCwdError::Resolve(_) => "resolve",
+            };
+            let line = format!(
+                "chela sessions: cannot {verb} the current directory: {:?}",
+                error.kind()
+            );
+            scrubbed(redactor, err, &line);
+            return ExitCode::TaskFailed;
+        }
+    };
     let db = match open_store(db_path, redactor, err) {
         Ok(db) => db,
         Err(code) => return code,
     };
+    let scope = scope.as_ref();
     match &options.command {
         Command::Search {
-            query,
-            all_cwd,
-            raw,
-            limit,
-        } => run_search(&db, query, cwd, *all_cwd, *raw, *limit, redactor, out, err),
-        Command::Show { id, all_cwd, full } => {
-            run_show(&db, id, cwd, *all_cwd, *full, redactor, out, err)
-        }
+            query, raw, limit, ..
+        } => run_search(&db, query, scope, *raw, *limit, redactor, out, err),
+        Command::Show { id, full, .. } => run_show(&db, id, scope, *full, redactor, out, err),
     }
 }
 
@@ -218,17 +233,16 @@ fn open_store(
 fn run_search(
     db: &rusqlite::Connection,
     query: &str,
-    cwd: &str,
-    all_cwd: bool,
+    scope: Option<&CanonicalCwd>,
     raw: bool,
     limit: u32,
     redactor: &SecretRedactor,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
-    let scope = if all_cwd { None } else { Some(cwd) };
-    let hits = match search(db, query, scope, raw, limit) {
-        Ok(hits) => hits,
+    let all_cwd = scope.is_none();
+    let (hits, skipped) = match search(db, query, scope, raw, limit) {
+        Ok(outcome) => outcome,
         Err(SearchError::InvalidQuery(_)) => {
             // Review round 3 (B15): SQLite can quote a PIECE of the input, and a
             // piece does not match the redactor. Never echo the detail or any
@@ -240,12 +254,34 @@ fn run_search(
             );
             return ExitCode::TaskFailed;
         }
-        Err(SearchError::Cwd(e)) => {
-            let line = format!("chela sessions: cannot compare a session's directory: {e}");
-            scrubbed(redactor, err, &line);
+        Err(SearchError::Store(_)) => {
+            // chela#129 A2-B5: a damaged or unreadable store is not a user typo.
+            let _ = writeln!(err, "chela sessions: could not read the session store");
             return ExitCode::TaskFailed;
         }
     };
+    // A2-B4: a lower bound only when rows were left unexamined past the result limit.
+    let at_least = if skipped.limit_reached() {
+        "at least "
+    } else {
+        ""
+    };
+    if skipped.count() > 0 {
+        // chela#129: an unreadable stored cwd skips that hit and is counted once here, with
+        // the distinct causes (never a path). #144 items 2 and 3.
+        let kinds: Vec<String> = skipped
+            .distinct_kinds()
+            .into_iter()
+            .map(|kind| format!("{kind:?}"))
+            .collect();
+        let line = format!(
+            "chela sessions: skipped {at_least}{} hit(s) whose stored directory could not be \
+             read ({})",
+            skipped.count(),
+            kinds.join(", ")
+        );
+        scrubbed(redactor, err, &line);
+    }
     for hit in &hits {
         let id = redactor.one_line_safe(&hit.session_id);
         let turn = hit
@@ -274,7 +310,13 @@ fn run_search(
             return ExitCode::Internal;
         }
     }
-    if writeln!(out, "{} hits", hits.len()).is_err() {
+    // A1 / #144 item 3: the skipped count is on stdout too, next to the hit count.
+    let skipped_note = if skipped.count() > 0 {
+        format!(" ({at_least}{} skipped)", skipped.count())
+    } else {
+        String::new()
+    };
+    if writeln!(out, "{} hits{skipped_note}", hits.len()).is_err() {
         return ExitCode::Internal;
     }
     ExitCode::Clean
@@ -289,14 +331,12 @@ pub(crate) fn resume_hint(id: &str) -> String {
 fn run_show(
     db: &rusqlite::Connection,
     id: &str,
-    cwd: &str,
-    all_cwd: bool,
+    scope: Option<&CanonicalCwd>,
     full: bool,
     redactor: &SecretRedactor,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
-    let scope = if all_cwd { None } else { Some(cwd) };
     let messages = match session_messages(db, id, scope) {
         Ok(messages) => messages,
         Err(SessionMessagesError::NoSuchSession) => {
@@ -305,6 +345,15 @@ fn run_show(
         }
         Err(SessionMessagesError::OtherCwd) => {
             let _ = writeln!(err, "session is not in this cwd (use --all-cwd)");
+            return ExitCode::TaskFailed;
+        }
+        Err(SessionMessagesError::Cwd(e)) => {
+            // Only the session's STORED cwd reaches here (the own cwd is resolved at entry).
+            let line = format!(
+                "chela sessions: cannot read the session's stored directory: {:?}",
+                e.kind()
+            );
+            scrubbed(redactor, err, &line);
             return ExitCode::TaskFailed;
         }
         Err(SessionMessagesError::Store(_)) => {
@@ -475,7 +524,8 @@ mod tests {
         let db = home.join("sessions.db");
         let mut out = Vec::new();
         for (cwd, texts) in sessions {
-            let mut store = SessionStore::open_or_create(&db, "m", cwd).unwrap();
+            let cwd = real_cwd(&home, cwd);
+            let mut store = SessionStore::open_or_create(&db, "m", &cwd).unwrap();
             let id = store.session_id().to_string();
             let mut session = Session::new();
             let mut ids = Vec::new();
@@ -484,7 +534,7 @@ mod tests {
             }
             store.save_turn(&session, 1, &Spend::default()).unwrap();
             drop(store);
-            out.push(((*cwd).to_string(), id, ids));
+            out.push((cwd, id, ids));
         }
         Seeded {
             home,
@@ -503,6 +553,20 @@ mod tests {
         .unwrap()
     }
 
+    /// A placeholder cwd `/cwd-x` becomes the real directory `<home>/cwd-x` (created,
+    /// canonical): the own cwd must resolve (chela#129 A2). Any other path is kept as is.
+    fn real_cwd(home: &Path, cwd: &str) -> String {
+        let Some(name) = cwd.strip_prefix("/cwd-") else {
+            return cwd.to_string();
+        };
+        let dir = home.join(format!("cwd-{name}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::canonicalize(&dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
     fn empty_redactor() -> SecretRedactor {
         SecretRedactor::new(&HashMap::new())
     }
@@ -517,7 +581,8 @@ mod tests {
         let options = SessionsOptions::parse(&owned).unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run_with(&options, db, cwd, redactor, &mut out, &mut err);
+        let own = CanonicalCwd::resolve(Path::new(&real_cwd(db.parent().unwrap(), cwd)));
+        let code = run_resolved(&options, db, own, redactor, &mut out, &mut err);
         (
             code,
             String::from_utf8(out).unwrap(),
@@ -1013,7 +1078,7 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
         fs::create_dir_all(&home).unwrap();
         let db = home.join("sessions.db");
-        let cwd = "/cwd-wal";
+        let cwd = &real_cwd(&home, "/cwd-wal");
         let mut store = SessionStore::open_or_create(&db, "m", cwd).unwrap();
         let mut session = Session::new();
         session.push(ConversationMessage::user_text("wal-marker-unique"));
@@ -1310,5 +1375,447 @@ mod tests {
         assert!(!bytes.contains(&0x07), "{blob:?}");
         assert!(!bytes.contains(&0x00), "{blob:?}");
         assert!(!blob.contains('\u{202e}'), "{blob:?}");
+    }
+
+    /// chela#129: one hit whose stored cwd cannot be read is skipped and the count is
+    /// reported once; the rest of the search returns. Mutation: abort on the unreadable
+    /// cwd -> the exit code is TaskFailed and this fails. `show` keeps the cwd cause.
+    #[cfg(unix)]
+    #[test]
+    fn t_search_skips_unreadable_cwd_and_reports_count_once() {
+        let seeded = seed("search-skip", &[("/cwd-a", &["alpha one"])]);
+        let looped = seeded.home.join("loop-a");
+        std::os::unix::fs::symlink(seeded.home.join("loop-b"), &looped).unwrap();
+        std::os::unix::fs::symlink(&looped, seeded.home.join("loop-b")).unwrap();
+        let mut bad =
+            SessionStore::open_or_create(&seeded.db, "m", &looped.to_string_lossy()).unwrap();
+        let bad_id = bad.session_id().to_string();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("alpha two"));
+        bad.save_turn(&session, 1, &Spend::default()).unwrap();
+        drop(bad);
+
+        let (cwd_a, id_a, ids_a) = &seeded.sessions[0];
+        let at = created_at(&seeded.db, id_a, ids_a[0]);
+        let kind = std::fs::canonicalize(&looped).unwrap_err().kind();
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["search", "alpha"], &empty_redactor());
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(
+            out,
+            format!(
+                "{}1 hits (1 skipped)\n",
+                hit_line(id_a, ids_a[0], &at, None, "[alpha] one")
+            )
+        );
+        assert_eq!(
+            err,
+            format!(
+                "chela sessions: skipped 1 hit(s) whose stored directory could not be read ({kind:?})\n"
+            )
+        );
+        let (code, _, err) = run_args(
+            &seeded.db,
+            cwd_a,
+            &["show", bad_id.as_str()],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert_eq!(
+            err,
+            format!("chela sessions: cannot read the session's stored directory: {kind:?}\n")
+        );
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// True when mode 000 still blocks directory traversal (false for root).
+    #[cfg(unix)]
+    fn chmod_blocks() -> bool {
+        unsafe { libc::geteuid() != 0 }
+    }
+
+    /// A looped directory under `home` (canonicalize fails with the filesystem-loop kind).
+    #[cfg(unix)]
+    fn looped_under(home: &Path, stem: &str) -> (std::path::PathBuf, std::io::ErrorKind) {
+        let a = home.join(format!("{stem}-a"));
+        std::os::unix::fs::symlink(home.join(format!("{stem}-b")), &a).unwrap();
+        std::os::unix::fs::symlink(&a, home.join(format!("{stem}-b"))).unwrap();
+        let kind = std::fs::canonicalize(&a).unwrap_err().kind();
+        (a, kind)
+    }
+
+    /// chela#129 A1-B1: the user's own cwd unreadable (chmod 000 parent): the search fails
+    /// with "current directory" and the cause, nonzero exit, no "skipped" line, no hits.
+    #[cfg(unix)]
+    #[test]
+    fn a1_b1_own_cwd_unreadable_fails_with_the_cause() {
+        use std::os::unix::fs::PermissionsExt;
+        if !chmod_blocks() {
+            eprintln!("skipping a1_b1_own_cwd_unreadable_fails_with_the_cause: running as root ignores mode 000");
+            return;
+        }
+        let seeded = seed("a1-b1", &[("/cwd-a", &["alpha one"])]);
+        let locked = seeded.home.join("locked");
+        let own = locked.join("own");
+        fs::create_dir_all(&own).unwrap();
+        let own_s = own.to_string_lossy().into_owned();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let (code, out, err) =
+            run_args(&seeded.db, &own_s, &["search", "alpha"], &empty_redactor());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(code, ExitCode::TaskFailed, "{err}");
+        assert_eq!(
+            err,
+            "chela sessions: cannot resolve the current directory: PermissionDenied\n"
+        );
+        assert!(
+            !err.contains("skipped"),
+            "no skip line for the own cwd: {err}"
+        );
+        assert!(
+            !err.contains(&own_s),
+            "the cause is a kind, not a path: {err}"
+        );
+        assert_eq!(out, "");
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#129 A1-B2: one stored cwd unreadable (chmod 000 parent): that hit is skipped,
+    /// the count is 1 with its kind, the other hit is returned, exit 0.
+    #[cfg(unix)]
+    #[test]
+    fn a1_b2_one_unreadable_stored_cwd_is_skipped_with_its_kind() {
+        use std::os::unix::fs::PermissionsExt;
+        if !chmod_blocks() {
+            eprintln!("skipping a1_b2_one_unreadable_stored_cwd_is_skipped_with_its_kind: running as root ignores mode 000");
+            return;
+        }
+        let seeded = seed("a1-b2", &[("/cwd-a", &["alpha one"])]);
+        let locked = seeded.home.join("locked");
+        let denied = locked.join("denied");
+        fs::create_dir_all(&denied).unwrap();
+        let mut bad =
+            SessionStore::open_or_create(&seeded.db, "m", &denied.to_string_lossy()).unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("alpha two"));
+        bad.save_turn(&session, 1, &Spend::default()).unwrap();
+        drop(bad);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let (cwd_a, id_a, ids_a) = &seeded.sessions[0];
+        let at = created_at(&seeded.db, id_a, ids_a[0]);
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["search", "alpha"], &empty_redactor());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(
+            out,
+            format!(
+                "{}1 hits (1 skipped)\n",
+                hit_line(id_a, ids_a[0], &at, None, "[alpha] one")
+            )
+        );
+        assert_eq!(
+            err,
+            "chela sessions: skipped 1 hit(s) whose stored directory could not be read (PermissionDenied)\n"
+        );
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#129 A1-B3: two unreadable stored cwds are reported once, with count 2 and both
+    /// distinct kinds (real chmod + a filesystem loop), never a path.
+    #[cfg(unix)]
+    #[test]
+    fn a1_b3_two_bad_hits_reported_once_with_both_kinds() {
+        use std::os::unix::fs::PermissionsExt;
+        if !chmod_blocks() {
+            eprintln!("skipping a1_b3_two_bad_hits_reported_once_with_both_kinds: running as root ignores mode 000");
+            return;
+        }
+        let seeded = seed("a1-b3", &[("/cwd-a", &["alpha one"])]);
+        let (looped, loop_kind) = looped_under(&seeded.home, "loop");
+        let locked = seeded.home.join("locked");
+        let denied = locked.join("denied");
+        fs::create_dir_all(&denied).unwrap();
+        for (cwd, text) in [
+            (looped.to_string_lossy().into_owned(), "alpha two"),
+            (denied.to_string_lossy().into_owned(), "alpha three"),
+        ] {
+            let mut bad = SessionStore::open_or_create(&seeded.db, "m", &cwd).unwrap();
+            let mut session = Session::new();
+            session.push(ConversationMessage::user_text(text));
+            bad.save_turn(&session, 1, &Spend::default()).unwrap();
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let (cwd_a, id_a, ids_a) = &seeded.sessions[0];
+        let at = created_at(&seeded.db, id_a, ids_a[0]);
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["search", "alpha"], &empty_redactor());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(
+            out,
+            format!(
+                "{}1 hits (2 skipped)\n",
+                hit_line(id_a, ids_a[0], &at, None, "[alpha] one")
+            )
+        );
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 1, "reported once: {err}");
+        assert!(
+            lines[0].starts_with(
+                "chela sessions: skipped 2 hit(s) whose stored directory could not be read ("
+            ),
+            "{err}"
+        );
+        assert!(lines[0].contains(&format!("{loop_kind:?}")), "{err}");
+        assert!(lines[0].contains("PermissionDenied"), "{err}");
+        assert!(lines[0].ends_with(')'), "{err}");
+        assert!(
+            !lines[0].contains(&seeded.home.to_string_lossy().to_string()),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#129 A1-B4 / A2-B4: the result limit is reached with a skip already counted and a
+    /// further row left unexamined: the skip count is a lower bound ("at least" on stderr and
+    /// stdout). Without that further row the count is exact (`a2_b4_*`).
+    #[cfg(unix)]
+    #[test]
+    fn a1_b4_limit_reached_reports_at_least_the_skipped_count() {
+        use std::os::unix::fs::PermissionsExt;
+        if !chmod_blocks() {
+            eprintln!("skipping a1_b4_limit_reached_reports_at_least_the_skipped_count: running as root ignores mode 000");
+            return;
+        }
+        let seeded = seed("a1-b4", &[("/cwd-a", &["alpha keep"])]);
+        let locked = seeded.home.join("locked");
+        let denied = locked.join("denied");
+        fs::create_dir_all(&denied).unwrap();
+        // The bad hit ranks first (the term appears more often), then the good hit fills
+        // the one allowed slot: the loop stops at the limit with one skip counted.
+        let mut bad =
+            SessionStore::open_or_create(&seeded.db, "m", &denied.to_string_lossy()).unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("alpha alpha alpha"));
+        bad.save_turn(&session, 1, &Spend::default()).unwrap();
+        drop(bad);
+        // A further row (ranked last) that the limited search never examines.
+        let other = SessionStore::open_or_create(&seeded.db, "m", "/elsewhere");
+        let mut other = other.unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text(
+            "alpha and a long tail of other words",
+        ));
+        other.save_turn(&session, 1, &Spend::default()).unwrap();
+        drop(other);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let (cwd_a, id_a, ids_a) = &seeded.sessions[0];
+        let at = created_at(&seeded.db, id_a, ids_a[0]);
+        let (code, out, err) = run_args(
+            &seeded.db,
+            cwd_a,
+            &["search", "--limit", "1", "alpha"],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(
+            out,
+            format!(
+                "{}1 hits (at least 1 skipped)\n",
+                hit_line(id_a, ids_a[0], &at, None, "[alpha] keep")
+            )
+        );
+        assert_eq!(
+            err,
+            "chela sessions: skipped at least 1 hit(s) whose stored directory could not be read (PermissionDenied)\n"
+        );
+        // Without the limit the same run is exact: "skipped 1", "(1 skipped)".
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["search", "alpha"], &empty_redactor());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert!(out.ends_with("1 hits (1 skipped)\n"), "{out}");
+        assert!(
+            err.starts_with("chela sessions: skipped 1 hit(s) "),
+            "not 'at least' when the loop did not stop at the limit: {err}"
+        );
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// Child half of `a2_b1_deleted_own_cwd_fails_search_and_show`: it runs in a process whose
+    /// cwd was deleted, calls the real entry ([`run_io`]) and writes what it got to a file.
+    #[test]
+    #[ignore = "child process of a2_b1_deleted_own_cwd_fails_search_and_show"]
+    fn a2_b1_child() {
+        let Some(report) = std::env::var_os("CHELA_A2_B1_REPORT") else {
+            return;
+        };
+        let args = std::env::var("CHELA_A2_B1_ARGS").unwrap();
+        let args: Vec<String> = args.split('\u{1f}').map(String::from).collect();
+        let options = SessionsOptions::parse(&args).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_io(&options, &mut out, &mut err);
+        let (out, err) = (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        );
+        fs::write(report, format!("{code:?}\n{out}\u{1f}{err}")).unwrap();
+    }
+
+    /// chela#129 A2-B1: `getcwd` fails (the process cwd was deleted): search and show both
+    /// fail nonzero with "cannot read the current directory" and the kind, before any hit.
+    /// Mutation: `current_dir().unwrap_or_default()` in `run_io` -> "cannot resolve" (red).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a2_b1_deleted_own_cwd_fails_search_and_show() {
+        let seeded = seed("a2-b1", &[("/cwd-a", &["alpha one"])]);
+        let (_, id_a, _) = &seeded.sessions[0];
+        let report = seeded.home.join("report");
+        for args in [vec!["search", "alpha"], vec!["show", id_a.as_str()]] {
+            let gone = seeded.home.join("gone");
+            fs::create_dir(&gone).unwrap();
+            let child = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"cd "$1" && rmdir "$1" && shift && exec "$@""#, "sh"])
+                .arg(&gone)
+                .arg(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "sessions::tests::a2_b1_child"])
+                .env("CHELA_HOME", &seeded.home)
+                .env("XDG_CONFIG_HOME", &seeded.home)
+                .env("CHELA_A2_B1_REPORT", &report)
+                .env("CHELA_A2_B1_ARGS", args.join("\u{1f}"))
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{args:?}: {child:?}");
+            assert!(!gone.exists(), "the child's cwd was deleted");
+            assert_eq!(
+                fs::read_to_string(&report).unwrap(),
+                "TaskFailed\n\u{1f}chela sessions: cannot read the current directory: NotFound\n",
+                "{args:?}"
+            );
+            fs::remove_file(&report).unwrap();
+        }
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#129 A2-B2: the own cwd under a chmod-000 parent fails search and show even when
+    /// no hit would match; `--all-cwd` does not use the own cwd and still works.
+    #[cfg(unix)]
+    #[test]
+    fn a2_b2_locked_own_cwd_fails_even_with_zero_hits() {
+        use std::os::unix::fs::PermissionsExt;
+        if !chmod_blocks() {
+            eprintln!("skipping a2_b2_locked_own_cwd_fails_even_with_zero_hits: running as root ignores mode 000");
+            return;
+        }
+        let seeded = seed("a2-b2", &[("/cwd-a", &["alpha one"])]);
+        let (_, id_a, _) = &seeded.sessions[0];
+        let locked = seeded.home.join("locked");
+        let own = locked.join("own");
+        fs::create_dir_all(&own).unwrap();
+        let own_s = own.to_string_lossy().into_owned();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let r = empty_redactor();
+        let runs = [
+            run_args(&seeded.db, &own_s, &["search", "nomatchanywhere"], &r),
+            run_args(&seeded.db, &own_s, &["show", id_a.as_str()], &r),
+        ];
+        let all = run_args(&seeded.db, &own_s, &["search", "alpha", "--all-cwd"], &r);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        for (code, out, err) in runs {
+            assert_eq!(code, ExitCode::TaskFailed, "{err}");
+            assert_eq!(out, "");
+            assert_eq!(
+                err,
+                "chela sessions: cannot resolve the current directory: PermissionDenied\n"
+            );
+        }
+        assert_eq!(all.0, ExitCode::Clean, "{}", all.2);
+        assert!(all.1.ends_with("1 hits\n"), "{}", all.1);
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#129 A2-B3: `show` (and search) with an own cwd that does not exist or is not a
+    /// directory blames the current directory, never "a session's directory", and prints the
+    /// kind, never a path.
+    #[test]
+    fn a2_b3_show_blames_the_current_directory_without_a_path() {
+        let seeded = seed("a2-b3", &[("/cwd-a", &["alpha one"])]);
+        let (_, id_a, _) = &seeded.sessions[0];
+        let file = seeded.home.join("file");
+        fs::write(&file, "x").unwrap();
+        let home = seeded.home.to_string_lossy().into_owned();
+        for (own, kind) in [
+            (seeded.home.join("missing"), "NotFound"),
+            (file, "NotADirectory"),
+        ] {
+            let own = own.to_string_lossy().into_owned();
+            for args in [["show", id_a.as_str()], ["search", "alpha"]] {
+                let (code, out, err) = run_args(&seeded.db, &own, &args, &empty_redactor());
+                assert_eq!(code, ExitCode::TaskFailed, "{args:?}: {err}");
+                assert_eq!(out, "");
+                assert_eq!(
+                    err,
+                    format!("chela sessions: cannot resolve the current directory: {kind}\n")
+                );
+                assert!(!err.contains(&home), "{err}");
+            }
+        }
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#129 A2-B4: the limit is reached with no row left: the skip count is exact, never
+    /// "at least" (one further row is fetched to tell).
+    #[cfg(unix)]
+    #[test]
+    fn a2_b4_limit_with_no_row_left_is_exact() {
+        let seeded = seed("a2-b4", &[("/cwd-a", &["alpha keep"])]);
+        let (looped, kind) = looped_under(&seeded.home, "loop");
+        let mut bad =
+            SessionStore::open_or_create(&seeded.db, "m", &looped.to_string_lossy()).unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("alpha alpha alpha"));
+        bad.save_turn(&session, 1, &Spend::default()).unwrap();
+        drop(bad);
+        let (cwd_a, id_a, ids_a) = &seeded.sessions[0];
+        let at = created_at(&seeded.db, id_a, ids_a[0]);
+        let args = ["search", "--limit", "1", "alpha"];
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &args, &empty_redactor());
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(
+            out,
+            format!(
+                "{}1 hits (1 skipped)\n",
+                hit_line(id_a, ids_a[0], &at, None, "[alpha] keep")
+            )
+        );
+        assert_eq!(
+            err,
+            format!(
+                "chela sessions: skipped 1 hit(s) whose stored directory could not be read ({kind:?})\n"
+            )
+        );
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#129 A2-B5: a store error during the search (a row of the wrong type) is printed
+    /// as a store error, never as "invalid search query"; a real `--raw` syntax error still is.
+    #[test]
+    fn a2_b5_a_store_error_is_not_a_query_syntax_error() {
+        let seeded = seed("a2-b5", &[("/cwd-a", &["alpha one"])]);
+        let (cwd_a, _, _) = &seeded.sessions[0];
+        let conn = rusqlite::Connection::open(&seeded.db).unwrap();
+        conn.execute("UPDATE messages SET turn_number = 'not-a-number'", [])
+            .unwrap();
+        drop(conn);
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["search", "alpha"], &empty_redactor());
+        assert_eq!(code, ExitCode::TaskFailed, "{err}");
+        assert_eq!(out, "");
+        assert_eq!(err, "chela sessions: could not read the session store\n");
+        let (code, _, err) = run_args(
+            &seeded.db,
+            cwd_a,
+            &["search", "--raw", "alpha AND"],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert!(err.contains("invalid search query"), "{err}");
+        let _ = fs::remove_dir_all(&seeded.home);
     }
 }
