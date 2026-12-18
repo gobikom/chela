@@ -3173,7 +3173,7 @@ fn fallback_warning(read_error: Option<&std::io::Error>, stderr_path: &Path) -> 
 
 #[allow(clippy::mixed_attributes_style)]
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![cfg(unix)]
     use super::*;
     use crate::agent_defs::chela_tool_name;
@@ -3185,7 +3185,7 @@ mod tests {
     /// The ceiling of a fixture runner in `dir`: `read_file`, `bash` and `agent`, the canonical
     /// `proj` as its one trusted root, no policy flag (an auto-detected allow-all), the fake
     /// chela approved. `edit` adjusts the capabilities first.
-    fn fixture_ceiling(dir: &Path, edit: impl FnOnce(&mut Capabilities)) -> Ceiling {
+    pub(crate) fn fixture_ceiling(dir: &Path, edit: impl FnOnce(&mut Capabilities)) -> Ceiling {
         let mut caps = Capabilities {
             tools: ["read_file", "bash", "agent"].map(String::from).into(),
             policy: PolicyLevel::AllowAll,
@@ -3231,12 +3231,12 @@ mod tests {
         }
     }
 
-    struct Fixture {
-        dir: PathBuf,
+    pub(crate) struct Fixture {
+        pub(crate) dir: PathBuf,
     }
 
     impl Fixture {
-        fn new(tag: &str, script: &str) -> Self {
+        pub(crate) fn new(tag: &str, script: &str) -> Self {
             let dir =
                 std::env::temp_dir().join(format!("chela-750-sub-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -3259,7 +3259,7 @@ mod tests {
             Self { dir }
         }
 
-        fn ctx(&self) -> SubagentContext {
+        pub(crate) fn ctx(&self) -> SubagentContext {
             SubagentContext {
                 chela_bin: self.dir.join("fake-chela"),
                 parent_model: "claude-sonnet-5".to_string(),
@@ -3299,9 +3299,9 @@ mod tests {
         }
     }
 
-    const CALL: &str = r#"{"subagent_type":"rev","description":"d","prompt":"look"}"#;
+    pub(crate) const CALL: &str = r#"{"subagent_type":"rev","description":"d","prompt":"look"}"#;
     /// Writes `{"summary":"<text>"}` to the `--result` path the runner passed.
-    fn writes(summary: &str) -> String {
+    pub(crate) fn writes(summary: &str) -> String {
         format!(
             "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
              echo '{{\"status\":\"completed\",\"summary\":\"{summary}\",\"cost\":{{\"usd\":0.5}}}}' > \"$R\""
@@ -4737,7 +4737,7 @@ mod tests {
     /// `CHELA_AGENT_ID` / `CHELA_SESSION_NAME` the runner passes (both the child id), so the
     /// `find_child_log` id binding sees the production name. `$$` is the pid the runner
     /// sees, because the script is not exec'd.
-    fn logging(body: &str) -> String {
+    pub(crate) fn logging(body: &str) -> String {
         format!(
             "mkdir -p \"{d}/logs\"; L=\"{d}/logs/events-$CHELA_AGENT_ID-$CHELA_SESSION_NAME-0-$$.jsonl\"\n{body}",
             d = "$(dirname \"$0\")"
@@ -4750,7 +4750,7 @@ mod tests {
     }
 
     /// Test (d): the child's pid was written by the script; it must be reaped, never orphaned.
-    fn assert_reaped(f: &Fixture) {
+    pub(crate) fn assert_reaped(f: &Fixture) {
         let pid = std::fs::read_to_string(f.dir.join("pid")).expect("pid file");
         assert!(!alive(&pid), "orphan child {pid} survived");
     }
@@ -5370,7 +5370,7 @@ mod tests {
         }
     }
 
-    fn wait_for_file(path: &std::path::Path) {
+    pub(crate) fn wait_for_file(path: &std::path::Path) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !path.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -5396,8 +5396,35 @@ mod tests {
         }
     }
 
-    /// Runs one dispatch with a panic injected at `seam_point` (this test's thread only,
-    /// after `ready` exists); returns the dispatch result.
+    /// Installs the seam-panic hook for one test (the caller holds [`crate::SEAM_LOCK`]):
+    /// panics at `seam_point` on the test thread or on the named `chela-worker-*` thread,
+    /// after `ready` exists. Cleared on drop.
+    pub(crate) struct SeamPanicHook;
+    impl Drop for SeamPanicHook {
+        fn drop(&mut self) {
+            chela_policy::process_registry::set_seam_for_tests(None);
+        }
+    }
+    pub(crate) fn seam_panic_on_worker_thread(
+        seam_point: &'static str,
+        ready: PathBuf,
+        worker_name: Option<&'static str>,
+    ) -> SeamPanicHook {
+        let test_thread = std::thread::current().id();
+        chela_policy::process_registry::set_seam_for_tests(Some(Box::new(move |point| {
+            let worker_thread = worker_name
+                .is_some_and(|name| std::thread::current().name().is_some_and(|n| n == name));
+            if point == seam_point && (std::thread::current().id() == test_thread || worker_thread)
+            {
+                wait_for_file(&ready);
+                panic!("fixture panic at {seam_point}");
+            }
+        })));
+        SeamPanicHook
+    }
+
+    /// Runs one dispatch with a panic injected at `seam_point` (this test's thread or a
+    /// `chela-worker-*` thread, after `ready` exists); returns the dispatch result.
     fn dispatch_with_seam_panic(
         f: &Fixture,
         seam_point: &'static str,
@@ -5408,18 +5435,10 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let ctx = Arc::new(f.ctx());
-        let test_thread = std::thread::current().id();
-        let ready = f.dir.join(ready);
-        chela_policy::process_registry::set_seam_for_tests(Some(Box::new(move |point| {
-            if point == seam_point && std::thread::current().id() == test_thread {
-                wait_for_file(&ready);
-                panic!("fixture panic at {seam_point}");
-            }
-        })));
+        let _hook = seam_panic_on_worker_thread(seam_point, f.dir.join(ready), None);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ctx.dispatch("w3d-seam-panic", CALL)
         }));
-        chela_policy::process_registry::set_seam_for_tests(None);
         outcome.expect("foreground dispatch catches the panic")
     }
 
@@ -6343,9 +6362,9 @@ mod tests {
         ));
     }
 
-    struct ProposalProbe {
+    pub(crate) struct ProposalProbe {
         idle: AtomicBool,
-        rows: Mutex<Vec<String>>,
+        pub(crate) rows: Mutex<Vec<String>>,
     }
 
     impl chela_policy::Attendance for ProposalProbe {
@@ -6362,7 +6381,7 @@ mod tests {
         }
     }
 
-    fn proposal_probe(ctx: &mut Arc<SubagentContext>, idle: bool) -> Arc<ProposalProbe> {
+    pub(crate) fn proposal_probe(ctx: &mut Arc<SubagentContext>, idle: bool) -> Arc<ProposalProbe> {
         let probe = Arc::new(ProposalProbe {
             idle: AtomicBool::new(idle),
             rows: Mutex::default(),
@@ -6379,7 +6398,7 @@ mod tests {
         probe
     }
 
-    fn write_call(bg: bool) -> String {
+    pub(crate) fn write_call(bg: bool) -> String {
         call_for("write", if bg { BG } else { "" })
             .2
             .replace("\"rev\"", "\"fork\"")

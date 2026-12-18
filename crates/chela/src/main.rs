@@ -11412,6 +11412,32 @@ mod tests {
         assert!(super::paid_budget_warning(Some(50_000), &ctx, true).is_some());
     }
 
+    /// chela#43 P3-d2 (T14b): the env a worker child is rendered (`CHELA_TASK_BUDGET_USD` = the
+    /// carve, the four `CHELA_PAID_BUDGET_*` policy keys) re-parses through the real startup
+    /// config into a paid-budget ledger and the same task cap.
+    #[test]
+    fn t14b_worker_budget_env_builds_a_paid_budget_ledger_and_task_cap() {
+        use chela_context::paid_budget::{micros_to_usd, BudgetMode};
+        let _lock = test_env_lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chela_home = tmp.path().join(".chela");
+        let _home = EnvVarGuard::set("HOME", tmp.path());
+        let _chela_home = EnvVarGuard::set("CHELA_HOME", &chela_home);
+        let carve_micros = 250_i64;
+        let carve = micros_to_usd(carve_micros);
+        let _task = EnvVarGuard::set_str("CHELA_TASK_BUDGET_USD", &carve);
+        let _mode = EnvVarGuard::set_str("CHELA_PAID_BUDGET_MODE", "warn");
+        let _period = EnvVarGuard::set_str("CHELA_PAID_BUDGET_PERIOD", "month");
+        let _usd = EnvVarGuard::set_str("CHELA_PAID_BUDGET_USD_PER_PERIOD", "10");
+        let _warn = EnvVarGuard::set_str("CHELA_PAID_BUDGET_WARN_PERCENT", "[60, 90]");
+        let config = chela_kernel::ChelaConfig::load().expect("config load");
+        assert!(config.paid_budget_ledger().expect("ledger").is_some());
+        assert_eq!(config.paid_budget().task_cap_micros, Some(carve_micros));
+        assert_eq!(config.paid_budget().period_cap_micros, Some(10_000_000));
+        assert_eq!(config.paid_budget().warn_percent, [60, 90]);
+        assert_eq!(config.paid_budget().mode, BudgetMode::Warn);
+    }
+
     /// chela#1433 r1 I4: the session root is pinned immediately after `--cwd` is applied
     /// (so the pin is that directory, before config or MCP startup run), with no `--cwd`
     /// it is pinned as launched, and a failed `--cwd` pins nothing. Mutant: pin in the
