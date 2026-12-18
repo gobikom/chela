@@ -2380,9 +2380,9 @@ chela = 20543
 # 95171 -> 95199 (B-FX fix round 1, loc_bump): exact +28, all chela. Measured 95171 at 227c25f, 95199 at head, via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
-# feat/p3c1-worker-trait-v2 (#168) merged with origin/main 4bb5601d: total 103912 to 104326, this PR adds 414 over its base 103499. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# feat/p3c2-supervisor (#171) merged with origin/main 80d1ddb6: total 104326 to 104958, this PR adds 632 over main (the chela-kernel row). Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 max = 104958
-# feat/p3c2-supervisor on base c4afa0e: total 104326 -> 104958, the chela-kernel +632 line above. Measured 104326 at c4afa0e and 104958 at this head via scripts/loc-gate.sh. No cap lowered.
+# feat/p3c1-worker-trait-v2 (#168) merged with origin/main 4bb5601d: total 103912 to 104326, this PR adds 414 over its base 103499. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # fix/w3b-scrub-followups resync onto main 5ba6064e merged with origin/main 5ba6064e: total 94721 to 95098, this PR adds 377 over its base 94552. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # fix/134-digest-render-allowlist-v2 merged with origin/main 0b80ffcf (after #161): total 103499 -> 103912, the #134 rows (context +360, kernel +21, hooks +32). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # fix/131-mailbox-root-v5 merged with origin/main 4200790c (after #154): total 101705 -> 103499, the #131 rows (kernel +484, tools +1217, context +6, chela +87). Measured on the merged tree via scripts/loc-gate.sh. No cap lowered.
