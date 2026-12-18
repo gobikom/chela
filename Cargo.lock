@@ -247,6 +247,7 @@ dependencies = [
  "chela-hooks",
  "chela-policy",
  "chela-rpc",
+ "getrandom 0.4.3",
  "libc",
  "regex",
  "rusqlite",
