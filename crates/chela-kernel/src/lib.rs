@@ -21,6 +21,7 @@ pub mod compact;
 pub mod compact_transcript;
 pub mod config;
 pub mod conversation;
+pub mod gate;
 pub mod interrupt;
 pub mod permissions;
 pub mod plan;
@@ -56,6 +57,9 @@ pub use conversation::{
     ToolExecutor, TurnEnd, TurnObserver, TurnSummary, UserFileRead, UserReadRefusal,
     UserShellLedger, UserShellOutcome, UserShellRun, DONE_TOOL, READ_FILE_BLOCK_IDS,
     USER_SHELL_OUTPUT_MAX_BYTES, USER_SHELL_SHAREABLE,
+};
+pub use gate::{
+    Composed, Gate, GateCtx, GateDecision, GateError, GatePoint, Verdict, REASON_MAX_BYTES,
 };
 pub use permissions::{PermissionMode, PermissionOutcome, PermissionPolicy};
 pub use prompt::{
