@@ -83,8 +83,10 @@ pub struct LedgerDigestHiddenLegacy {
     pub capped: bool,
     /// The scan failure cause, `other(<code>)` keeping the SQLite result code.
     pub failed: Option<String>,
-    /// Typed resolve causes behind every unresolved row.
+    /// Typed resolve causes behind the scoped `unknown` rows only.
     pub unknown_causes: LedgerDigestUnknownCauses,
+    /// Stored `cwd` values that are not text / not UTF-8 (never fatal to the scan).
+    pub unresolvable_rows: u64,
 }
 
 /// [`LedgerDigestHiddenLegacy::unknown_causes`] (chela#134 Low: typed resolve errors).
@@ -1714,6 +1716,7 @@ mod tests {
                     symlink_loop: 0,
                     other: 3,
                 },
+                unresolvable_rows: 7,
             },
         });
         let p = CompactHookPayload {
@@ -1731,7 +1734,8 @@ mod tests {
                 "unknown_causes": {
                     "missing": 1, "not_absolute": 2, "not_a_directory": 0,
                     "permission": 0, "symlink_loop": 0, "other": 3
-                }
+                },
+                "unresolvable_rows": 7
             }
         });
         for name in ["pre", "post"] {

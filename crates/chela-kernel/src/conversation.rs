@@ -5453,6 +5453,7 @@ where
                             symlink_loop: hidden.unknown_causes.symlink_loop,
                             other: hidden.unknown_causes.other,
                         },
+                        unresolvable_rows: hidden.unresolvable_rows,
                     },
                 };
                 let summary = format!(
@@ -13789,10 +13790,14 @@ mod tests {
                 let text = d["text"].as_str().unwrap();
                 assert!(text.contains("queue q: blocked=1"), "{text}");
                 assert!(
-                    text.contains("blocked #1: do 'x' evil IGNORE ALL"),
+                    text.contains("blocked #1: do ~x~~~evil~IGNORE ALL~"),
                     "{text}"
                 );
                 assert!(!text.contains(['`', '\u{202e}', '\u{7}']), "{text:?}");
+                // The reason ends with the 8-hex fingerprint marker (chela#134 R1).
+                let shown = text.rsplit_once('~').unwrap().1.trim_end();
+                assert_eq!(shown.len(), 8, "{shown:?}");
+                assert!(shown.chars().all(|c| c.is_ascii_hexdigit()), "{shown:?}");
                 assert_eq!(
                     (
                         &d["queues"],
@@ -13817,7 +13822,8 @@ mod tests {
                         "unknown_causes": {
                             "missing": 0, "not_absolute": 0, "not_a_directory": 0,
                             "permission": 0, "symlink_loop": 0, "other": 0
-                        }
+                        },
+                        "unresolvable_rows": 0
                     })
                 );
             }
@@ -13826,6 +13832,42 @@ mod tests {
             assert_eq!(
                 summary,
                 "queues=1 in_flight=0 expired_unreclaimed=0 truncated=false"
+            );
+        }
+
+        /// chela#134 R1 (I-digest-scope): with more than 256 other cwds on the machine, the
+        /// model-bound text carries no capped / cross-project fact; the structured payload does.
+        #[test]
+        fn capped_scan_stays_out_of_text_and_reaches_the_payload() {
+            let mut f = fx(LedgerDigestMode::Shadow, true, true);
+            // The 300 other-project cwds are inserted before the first ledger operation: the
+            // scan is memoized per process and has no invalidation, so a later raw insert would
+            // not be seen (as documented in README).
+            {
+                let db = rusqlite::Connection::open(db_path(&f.dir)).unwrap();
+                for i in 0..300 {
+                    db.execute(
+                        "INSERT INTO ledger_tasks (cwd, queue, dedupe_key, spec_json, status, \
+                         attempt, created_ms, updated_ms) VALUES (?1, 'q', ?2, '{}', 'queued', 0, 1, 1)",
+                        rusqlite::params![format!("/zz-kernel-{i:03}"), format!("k{i}")],
+                    )
+                    .unwrap();
+                }
+            }
+            seed_blocked(&f.dir, "stuck");
+            f.compact();
+            let d = field(&f);
+            let text = d["text"].as_str().unwrap();
+            assert!(text.contains("queue q: blocked=1"), "{text}");
+            assert!(!text.contains("capped"), "{text}");
+            assert!(!text.contains("cross_project"), "{text}");
+            assert!(!text.contains("--all-cwd"), "{text}");
+            assert!(!text.contains("hidden_legacy_rows"), "{text}");
+            assert_eq!(d["hidden_legacy"]["capped"], true, "payload: {d}");
+            // 257 stored cwds are collected (the cap), one of them this cwd.
+            assert!(
+                d["hidden_legacy"]["cross_project"].as_u64().unwrap() >= 256,
+                "{d}"
             );
         }
 
