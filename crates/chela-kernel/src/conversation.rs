@@ -143,6 +143,21 @@ impl LiveSink for ObserverSink<'_> {
     }
 }
 
+/// What a task-end budget reset did (chela#47.1). The reset is always immediate (chela#149
+/// A2, D1); the outcome says whether live subagents still hold part of the cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[must_use = "a reset that kept a live reserve must be reported"]
+pub enum TaskBudgetReset {
+    /// The client has no task budget guard.
+    #[default]
+    NoBudget,
+    /// The task balance was reset; no subagent holds any of it.
+    Applied,
+    /// The task balance was reset, and subagents still starting or running keep their carves
+    /// reserved against the next task until each ends; the observer is told so now.
+    KeptLiveReserve,
+}
+
 pub trait ApiClient {
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError>;
 
@@ -326,7 +341,12 @@ pub trait ApiClient {
     /// chela#1239: deadline for the next attempt's response headers. `None` clears it. Forward this.
     fn set_attempt_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
 
-    fn reset_task_budget(&mut self) {}
+    /// chela#47.1: reset the task balance at task end, now. Live child carves stay reserved
+    /// ([`TaskBudgetReset::KeptLiveReserve`]) until each child ends; the runtime tells the
+    /// observer.
+    fn reset_task_budget(&mut self) -> TaskBudgetReset {
+        TaskBudgetReset::NoBudget
+    }
 
     /// Optional per-wire-send budget guard. Transport wrappers forward it only
     /// to the active client and clear it when the attempt ends.
@@ -450,8 +470,8 @@ impl ApiClient for Box<dyn ApiClient> {
         (**self).take_failed_calls()
     }
 
-    fn reset_task_budget(&mut self) {
-        (**self).reset_task_budget();
+    fn reset_task_budget(&mut self) -> TaskBudgetReset {
+        (**self).reset_task_budget()
     }
 
     fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
@@ -535,6 +555,10 @@ mod box_dyn_api_client_forwarding_tests {
 
         fn take_task_state_update(&mut self) -> Option<TaskState> {
             Some(TaskState::new("sentinel-goal"))
+        }
+
+        fn reset_task_budget(&mut self) -> TaskBudgetReset {
+            TaskBudgetReset::KeptLiveReserve
         }
 
         fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
@@ -703,6 +727,12 @@ mod box_dyn_api_client_forwarding_tests {
         );
 
         // Return-value methods: assert the sentinel value, not the trait default.
+        assert_eq!(
+            boxed.reset_task_budget(),
+            TaskBudgetReset::KeptLiveReserve,
+            "reset_task_budget must forward to the boxed client, not fall back to the \
+             ApiClient trait default of NoBudget (chela#149)"
+        );
         assert_eq!(
             boxed.take_task_state_update(),
             Some(TaskState::new("sentinel-goal")),
@@ -5158,7 +5188,15 @@ where
             delegation_info: self.delegation_info.take(),
         };
         self.completed_tasks.push(completed.clone());
-        self.api_client.reset_task_budget();
+        // chela#47.1 (chela#149 A2): the reset is immediate; live subagents keep their carves
+        // reserved until each ends, and the observer sees that at task end.
+        if self.api_client.reset_task_budget() == TaskBudgetReset::KeptLiveReserve {
+            self.observer.on_kernel_note(
+                "budget_reset_kept_live_reserve",
+                "task budget reset: subagents still starting or running keep their carves \
+                 reserved until each ends",
+            );
+        }
 
         // chela#554 review I1: the archived task's step tracking must not
         // survive into the NEXT task — a delegation-born or restored task
@@ -8377,8 +8415,9 @@ mod tests {
     use super::{
         apply_task_tool_call, done_reported_success, phase_recall_query, reported_success_field,
         ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, PreCompactOutcome,
-        RuntimeError, SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome, ToolError,
-        ToolExecutor, TurnEnd, TurnObserver, TurnSummary, DONE_TOOL, INTERRUPT_NOT_STARTED,
+        RuntimeError, SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome,
+        TaskBudgetReset, ToolError, ToolExecutor, TurnEnd, TurnObserver, TurnSummary, DONE_TOOL,
+        INTERRUPT_NOT_STARTED,
     };
     use crate::compact::{CompactTrigger, CompactionConfig, CompactionOutcome};
     use crate::permissions::PermissionPolicy;
@@ -16282,6 +16321,42 @@ for line in sys.stdin:
             Some(AcStatus::Pending),
             "fresh task: no stale inference"
         );
+    }
+
+    /// chela#47.1: a task-end budget reset that kept a live reserve tells the observer.
+    #[test]
+    fn archive_completed_task_reports_a_kept_live_reserve_to_the_observer() {
+        struct KeptReserve;
+        impl ApiClient for KeptReserve {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                unreachable!("not streamed in this test")
+            }
+            fn reset_task_budget(&mut self) -> TaskBudgetReset {
+                TaskBudgetReset::KeptLiveReserve
+            }
+        }
+        struct Notes(Rc<RefCell<Vec<(String, String)>>>);
+        impl TurnObserver for Notes {
+            fn on_kernel_note(&mut self, code: &str, message: &str) {
+                self.0
+                    .borrow_mut()
+                    .push((code.to_string(), message.to_string()));
+            }
+        }
+        let notes = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            KeptReserve,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_observer(Box::new(Notes(notes.clone())));
+        runtime.archive_completed_task(crate::TaskOutcome::Done);
+        let seen = notes.borrow();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].0, "budget_reset_kept_live_reserve");
+        assert!(seen[0].1.contains("reserved"), "{seen:?}");
     }
 
     // Warden I1 (review): archiving a task must reset step tracking — a
