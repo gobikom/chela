@@ -347,6 +347,9 @@ pub struct ChelaConfig {
     /// chela#288: memory recall/learn configuration.
     memory: MemoryConfig,
     ledger_digest: LedgerDigestMode,
+    /// chela#43 P3-a2b-2 (D-a): the share of the parent's remaining task allowance carved
+    /// for a child (`subagent_budget_share`, default 0.25, clamped into (0, 1]).
+    subagent_budget_share: f64,
 }
 
 /// chela#43 P6-b: what compaction does with the task ledger's digest. `On` behaves as `Shadow`
@@ -636,6 +639,7 @@ impl ChelaConfig {
             default_tier: chela_policy::ToolTier::AutoAllow,
             memory: MemoryConfig::default(),
             ledger_digest: LedgerDigestMode::Off,
+            subagent_budget_share: crate::capability::DEFAULT_SUBAGENT_BUDGET_SHARE,
         }
     }
 
@@ -835,6 +839,22 @@ impl ChelaConfig {
             if let Some(value) = object.get(key) {
                 self.paid_budget.apply(index, key, value)?;
             }
+        }
+        if let Some(share) = object.get("subagent_budget_share") {
+            let raw = share
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| ConfigError::Field {
+                    key: "subagent_budget_share",
+                    message: "expected a number in (0, 1]".to_string(),
+                })?;
+            let share = crate::capability::clamp_subagent_budget_share(raw);
+            if share != raw {
+                eprintln!(
+                    "[chela] WARNING: subagent_budget_share {raw} clamped to {share} (allowed range (0, 1])"
+                );
+            }
+            self.subagent_budget_share = share;
         }
         if let Some(budget) = object.get("budget_max_output_tokens") {
             let raw = json_u64(budget, "budget_max_output_tokens")?;
@@ -1164,6 +1184,13 @@ impl ChelaConfig {
 
     pub fn paid_budget(&self) -> &PaidBudgetConfig {
         &self.paid_budget
+    }
+
+    /// chela#43 P3-a2b-2 (D-a): the share of the parent's remaining task allowance a child is
+    /// carved, clamped into (0, 1]; defaults to 0.25.
+    #[must_use]
+    pub fn subagent_budget_share(&self) -> f64 {
+        self.subagent_budget_share
     }
 
     pub fn paid_budget_host_home(&self) -> Option<&Path> {
@@ -3119,6 +3146,32 @@ mod tests {
         assert!(!home.join(".chela/budget.db").exists());
         config.paid_budget.period_cap_micros = Some(1);
         assert!(config.paid_budget_ledger().is_err());
+    }
+
+    /// chela#43 P3-a2b-2 (D-a): `subagent_budget_share` defaults to 0.25, takes a JSON number,
+    /// clamps into (0, 1] and refuses a non-number.
+    #[test]
+    fn subagent_budget_share_defaults_parses_and_clamps() {
+        let path = Path::new("config.json");
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        assert_eq!(config.subagent_budget_share(), 0.25);
+        for (given, want) in [
+            (0.5, 0.5),
+            (1.0, 1.0),
+            (1.5, 1.0),
+            (0.0, 0.25),
+            (-2.0, 0.25),
+        ] {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config
+                .apply_file(&json!({"subagent_budget_share": given}), path)
+                .unwrap();
+            assert_eq!(config.subagent_budget_share(), want, "{given}");
+        }
+        let err = config
+            .apply_file(&json!({"subagent_budget_share": "half"}), path)
+            .unwrap_err();
+        assert!(err.to_string().contains("subagent_budget_share"), "{err}");
     }
 
     #[test]
