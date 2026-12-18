@@ -20,7 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use chela_kernel::capability::{Ceiling, Request, SpawnError, SpawnRequest, Spawner};
+use chela_kernel::capability::{
+    Ceiling, CeilingViolation, Request, SpawnError, SpawnRequest, Spawner,
+};
 use chela_kernel::interrupt::CancellationToken;
 #[cfg(unix)]
 use chela_kernel::interrupt::TERM_GRACE;
@@ -1550,20 +1552,33 @@ impl SubagentContext {
         }
         let def = self.definition(&input.subagent_type)?;
         let grant = self.ceiling.admit(&Request::default()).map_err(|v| {
-            let error =
-                format!("subagent refused by capability ceiling: {v} ({CEILING_REMEDY}){charged}");
+            // chela#43 P3-a2b-2 (I2-budget): an exhausted task cap names its own remedy.
+            let remedy = match &v {
+                CeilingViolation::BudgetExhausted | CeilingViolation::Budget(_) => BUDGET_REMEDY,
+                _ => CEILING_REMEDY,
+            };
+            let error = format!("subagent refused by capability ceiling: {v} ({remedy}){charged}");
             self.background.log(format!("[agents] {error}"));
             ToolError::new(error)
         })?;
         let (tools, dropped) = allowed_for(&def, grant.tools());
         let launch = grant.narrow_tools(&tools).render();
+        // chela#43 P3-a2b-2 (I2-budget): the carve admitted at render is refunded when this
+        // launch drops without a successful spawn; the errors below say so (B5).
+        let refunded = match launch.carve_micros() {
+            Some(micros) => format!(
+                "; task budget carve {} refunded",
+                chela_context::paid_budget::micros_to_usd(micros)
+            ),
+            None => String::new(),
+        };
         let model = resolve_model(
             input.model.as_deref(),
             def.model.as_deref(),
             &self.parent_model,
         );
         let child_agent_id = safe_id(&format!("{}-{}", self.parent_agent_id, def.name));
-        let failed = |what: String| ToolError::new(format!("{what}{charged}"));
+        let failed = |what: String| ToolError::new(format!("{what}{charged}{refunded}"));
         let scratch = Scratch::new().map_err(|e| failed(format!("scratch dir: {e}")))?;
         let write = |name: &str, text: &str| -> Result<PathBuf, ToolError> {
             let path = scratch.0.join(name);
@@ -1597,7 +1612,7 @@ impl SubagentContext {
         let req = child_request(&self.chela_bin, flags, env, stderr);
 
         if let Some((_, error)) = self.launch_refusal() {
-            return Err(ToolError::new(format!("{error}{charged}")));
+            return Err(ToolError::new(format!("{error}{charged}{refunded}")));
         }
         self.note(SubagentNote::Start {
             call_id: call_id.to_string(),
@@ -1630,7 +1645,7 @@ impl SubagentContext {
         if chela_providers::process_group::shutting_down() {
             end("error", None, None);
             return Err(ToolError::new(format!(
-                "{}{charged}",
+                "{}{charged}{refunded}",
                 self.shutdown_error()
             )));
         }
@@ -1645,6 +1660,8 @@ impl SubagentContext {
                         .is_some_and(|a| a.attendance.unattended()))
         };
         let spawned = launch.spawn_with(req, |s| spawn_with_retry(s, cancelled));
+        // chela#149 A2 (D1): `child` holds the charged carve until this frame returns, after
+        // the wait, so a task reset while it runs keeps the carve reserved.
         let mut child = spawned.map_err(|e| {
             end("error", None, None);
             let e = match e {
@@ -1660,10 +1677,10 @@ impl SubagentContext {
             // "spawn interrupted". Only those stops: a real spawn error keeps its cause.
             if e.kind() == std::io::ErrorKind::Interrupted {
                 if chela_providers::process_group::shutting_down() {
-                    return ToolError::new(format!("{}{charged}", self.shutdown_error()));
+                    return ToolError::new(format!("{}{charged}{refunded}", self.shutdown_error()));
                 }
                 if let Some((_, error)) = self.launch_refusal() {
-                    return ToolError::new(format!("{error}{charged}"));
+                    return ToolError::new(format!("{error}{charged}{refunded}"));
                 }
             }
             failed(format!("cannot start {}: {e}", self.chela_bin.display()))
@@ -2352,6 +2369,10 @@ thread_local! {
 /// What an admit refusal tells the model and the log to do about it.
 const CEILING_REMEDY: &str = "the parent's trusted roots, profile or sandbox are unusable or \
      changed since chela started: restore them or restart chela";
+
+/// chela#43 P3-a2b-2 (I2-budget): the remedy when the task cap has no allowance left for a
+/// child. Ending the task resets the cap; raising `task_budget_usd` needs a restart.
+const BUDGET_REMEDY: &str = "raise task_budget_usd or end the task";
 
 /// The live launch's request: only the operational flags and env (every capability comes from
 /// `render`), stdio null/null/`stderr`, its own process group (the group kill reaps the tree)
@@ -3045,6 +3066,85 @@ mod tests {
         let charged = "spawn budget charge applied, no subagent started";
         assert!(error.contains(charged), "{error}");
         assert_eq!(budget.spent().spawns, 1, "{error}");
+    }
+
+    /// chela#43 P3-a2b-2 (I2-budget): an exhausted task cap refuses the spawn with its own
+    /// remedy, the ceiling message, and the proactive charge note (B4 + B10).
+    #[test]
+    fn budget_exhausted_refusal_names_the_task_budget_and_the_spawn_charge() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        let f = Fixture::new("budget-exhausted", &writes("unused"));
+        let ledger = BudgetLedger::new(
+            std::env::temp_dir().join(format!("chela-a2b-sub-{}.db", std::process::id())),
+            1_000_000,
+        );
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(0)));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |_| {})
+            .with_budget(guard.clone(), 0.25)
+            .0;
+        let error = ctx
+            .run_blocking("c", CALL)
+            .expect_err("no allowance left")
+            .to_string();
+        assert!(error.contains("task budget exhausted"), "{error}");
+        assert!(
+            error.contains("raise task_budget_usd or end the task"),
+            "{error}"
+        );
+        assert!(!error.contains("restart chela"), "{error}");
+        assert!(!f.dir.join("argv").exists(), "no child may start");
+        assert!(!error.contains("spawn budget"), "{error}");
+        // B10: the proactive spawn charge happened first; the note says it stays.
+        let budget = Arc::new(ProactiveBudget::new(crate::budget::Limits::default()));
+        ctx.budget = Some(Arc::clone(&budget));
+        let error = ctx
+            .run_blocking("c", CALL)
+            .expect_err("no allowance left")
+            .to_string();
+        assert!(
+            error.contains("spawn budget charge applied, no subagent started"),
+            "{error}"
+        );
+        assert_eq!(budget.spent().spawns, 1, "{error}");
+    }
+
+    /// chela#43 P3-a2b-2 (I2-budget, B5): a failed start refunds the carve and says so; a
+    /// successful start charges it and leaves the guard's remaining allowance reduced.
+    #[test]
+    fn failed_spawn_refunds_and_names_the_refunded_carve() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        let path = std::env::temp_dir().join(format!("chela-a2b-refund-{}.db", std::process::id()));
+        let ledger = BudgetLedger::new(path, 1_000_000);
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(100)));
+        let f = Fixture::new("budget-refund", &writes("fine"));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |_| {})
+            .with_budget(guard.clone(), 0.5)
+            .0;
+        // `fake-chela` is the only approved program; this one is not approved: the spawn fails
+        // before the child starts, so the carve the admit took is refunded.
+        ctx.chela_bin = f.dir.join("not-the-fake-chela");
+        let error = ctx
+            .run_blocking("c", CALL)
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains("refunded"), "{error}");
+        assert!(
+            error.contains("task budget carve 0.000050 refunded"),
+            "{error}"
+        );
+        assert_eq!(guard.remaining(), Some(100), "the carve is refunded");
+        // The success path charges the same carve: remaining drops by it.
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |_| {})
+            .with_budget(guard.clone(), 0.5)
+            .0;
+        ctx.run_blocking("c", CALL).expect("child runs");
+        assert_eq!(guard.remaining(), Some(50), "the carve was charged");
+        ctx.ceiling
+            .admit(&Request::default())
+            .expect("second admit fits");
     }
 
     #[test]
