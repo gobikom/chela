@@ -725,7 +725,10 @@ the mailbox is off: one startup warning names the cause, and every mailbox tool 
 naming it. A root deleted mid-session is not re-created: restart chela or recreate it.
 Reply files are written through a temp file and renamed into place, never partially. A reply
 file that is refused or fails is never silent: the inject to the sender ends with
-`reply-file: written`, `refused (<kind>)`, `failed (<kind>)` or `not written (<kind>)`.
+`reply-file: refused (<kind>)`, `failed (<kind>)` or `not written (<kind>)`. A written reply
+is injected unchanged (no suffix), so a chela sender's duplicate-reply check still matches it.
+`await_reply` treats a zero-length `reply.md` as not there yet; the delegation callback
+replaces a zero-length `reply.md` with its own reply.
 
 ภาษาไทย — `agent_send`, `await_reply`, `ping_reply` และไฟล์ตอบกลับของ delegation callback ใช้
 mailbox root เดียวกันที่กำหนดครั้งเดียวตอนเริ่ม คือ `$HOME/.task-state/ping-reply` (ไม่ใช้
@@ -733,8 +736,9 @@ mailbox root เดียวกันที่กำหนดครั้งเ�
 ผ่าน `CHELA_SUBAGENT_PING_REPLY_ROOT` ถ้าพาเรนต์ไม่มี mailbox ซับเอเจนต์ยังเริ่มได้แต่ไม่มี mailbox
 path ตอบกลับต้องเป็น absolute และอยู่ใน root (`~` ไม่ถูกขยายและถูกปฏิเสธ) ถ้า mailbox ปิด จะมีคำเตือน
 หนึ่งบรรทัดบอกสาเหตุ และทุกเครื่องมือปฏิเสธพร้อมสาเหตุ ถ้า root ถูกลบระหว่างเซสชันจะไม่สร้างใหม่เอง
-ไฟล์ตอบกลับเขียนแบบ temp แล้ว rename จึงไม่ค้างครึ่งไฟล์ และข้อความที่ inject ถึงผู้ส่งจะบอกเสมอว่าไฟล์
-ถูกเขียน ถูกปฏิเสธ หรือล้มเหลว
+ไฟล์ตอบกลับเขียนแบบ temp แล้ว rename จึงไม่ค้างครึ่งไฟล์ ถ้าไฟล์ไม่ได้ถูกเขียน (ถูกปฏิเสธหรือล้มเหลว)
+ข้อความที่ inject ถึงผู้ส่งจะบอกเสมอ ส่วนคำตอบที่เขียนสำเร็จจะ inject แบบเดิมไม่มีส่วนต่อท้าย
+`await_reply` ถือว่า `reply.md` ขนาดศูนย์ยังไม่มา และ callback จะเขียนทับ `reply.md` ขนาดศูนย์ด้วยคำตอบของตัวเอง
 
 ## License
 

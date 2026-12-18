@@ -198,7 +198,8 @@ pub enum CallbackWriteOutcome {
 /// written — the path is refused, the write fails, the root is gone or there is no root —
 /// the inject still runs and carries `reply-file: refused (<kind>)` (or `failed`/`not
 /// written`), and the result is [`CallbackWriteOutcome::FileSkipped`]. A written file is
-/// named too (`reply-file: written`, chela#131 A1 `surfaced`). With no tmux target, or a
+/// injected byte-identical to its text, with no suffix (chela#131 A2 inject-compat: the
+/// sender's chela#517 duplicate-reply check must match it). With no tmux target, or a
 /// failed inject, a skipped file is an `Err` naming both: never silence.
 ///
 /// # Errors
@@ -247,11 +248,11 @@ fn send_delegation_callback_if(
         (None, _) => Ok(CallbackWriteOutcome::TmuxOnly),
     };
     // chela#131 v3: a refusal is surfaced to the sender — the inject names it.
+    // chela#131 A2 (inject-compat): a written reply is injected byte-identical to the
+    // pre-#131 line (`msg`, the file's own text), so a chela sender's duplicate-reply check
+    // (chela#517 A3, which hashes the `await_reply` body) matches the paste; only a file
+    // that was NOT written adds a `reply-file:` suffix.
     let (write_outcome, inject_text) = match written {
-        Ok(CallbackWriteOutcome::Wrote) => {
-            let text = format!("{msg} reply-file: written");
-            (CallbackWriteOutcome::Wrote, text)
-        }
         Ok(done) => (done, msg),
         Err(refused) => {
             let word = match refused.kind {
@@ -435,10 +436,18 @@ fn write_reply_file(
     // generic boilerplate. A planted symlink/hardlink still fails.
     // Review R6 finding: plain-form delegations can't use ping_reply (no
     // PingContext), so the model's only path is write_file → reply.md.
+    //
+    // chela#131 A2: a ZERO-LENGTH regular `reply.md` (one link) is not a reply — a non-atomic
+    // writer (`>` in a shell, a plain `write_file`) made it and wrote nothing, or has not yet.
+    // It is treated as absent: the reply goes to the temp file as usual and is renamed OVER
+    // the empty file, but only if that same file (dev:ino) is still regular, single-linked
+    // and empty right before the rename; otherwise the existing file is kept.
     let leaf = c"reply.md";
     let shown_leaf = shown.join("reply.md");
+    let mut empty_leaf = None;
     match stat_at(&dir, leaf) {
         Ok(None) => {}
+        Ok(Some(st)) if is_empty_single_file(&st) => empty_leaf = Some((st.st_dev, st.st_ino)),
         Ok(Some(st)) => {
             return Err(match st.st_mode & libc::S_IFMT {
                 libc::S_IFLNK => refusal(
@@ -509,7 +518,20 @@ fn write_reply_file(
         .map_err(|e| io_failure("write reply file", &e))
         .and_then(|()| closed.map_err(|e| io_failure("close reply file", &e)))
         .and_then(|()| {
-            publish_no_replace(&dir, &temp, leaf).map_err(|e| io_failure("publish reply file", &e))
+            let published = match empty_leaf {
+                None => publish_no_replace(&dir, &temp, leaf),
+                Some(was) => match stat_at(&dir, leaf) {
+                    // Gone since the check: publish as for a missing leaf.
+                    Ok(None) => publish_no_replace(&dir, &temp, leaf),
+                    Ok(Some(st)) if is_empty_single_file(&st) && (st.st_dev, st.st_ino) == was => {
+                        replace_at(&dir, &temp, leaf)
+                    }
+                    // Written to, or replaced, since the check: first writer wins.
+                    Ok(Some(_)) => Ok(Published::Exists),
+                    Err(error) => Err(error),
+                },
+            };
+            published.map_err(|e| io_failure("publish reply file", &e))
         });
     if !matches!(published, Ok(Published::Renamed)) {
         // SAFETY: unlink the temp file this call made in the verified dir.
@@ -536,6 +558,37 @@ fn write_reply_bytes(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<
         return Err(std::io::Error::other("injected mid-write failure"));
     }
     std::io::Write::write_all(file, bytes)
+}
+
+/// chela#131 A2: a regular file with one link and no bytes — an empty `reply.md` the callback
+/// may replace (a hard-linked one stays a refusal).
+#[cfg(unix)]
+fn is_empty_single_file(st: &libc::stat) -> bool {
+    st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_nlink == 1 && st.st_size == 0
+}
+
+/// chela#131 A2: rename `temp` over `leaf` in the one verified dir (the empty-`reply.md` case).
+#[cfg(unix)]
+fn replace_at(
+    dir: &std::os::fd::OwnedFd,
+    temp: &std::ffi::CStr,
+    leaf: &std::ffi::CStr,
+) -> std::io::Result<Published> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: both names are NUL-terminated and both are in the one verified dir fd.
+    let rc = unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            temp.as_ptr(),
+            dir.as_raw_fd(),
+            leaf.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Ok(Published::Renamed)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// How [`publish_no_replace`] put the temp file in place.
@@ -645,10 +698,13 @@ fn write_reply_file(
         }
     }
     let reply_file = current.join("reply.md");
+    let mut empty_leaf = false;
     match std::fs::symlink_metadata(&reply_file) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(refusal("symlink", "reply file is a symlink"))
         }
+        // chela#131 A2: an empty reply.md is not a reply; it is replaced below.
+        Ok(meta) if meta.is_file() && meta.len() == 0 => empty_leaf = true,
         Ok(meta) if meta.is_file() => return Ok(CallbackWriteOutcome::PreservedExisting),
         Ok(_) => {
             return Err(refusal(
@@ -668,8 +724,15 @@ fn write_reply_file(
         .open(&temp)
         .and_then(|mut file| std::io::Write::write_all(&mut file, msg.as_bytes()))
         .map_err(|e| io_failure("write reply file", &e));
+    let still_empty =
+        || std::fs::symlink_metadata(&reply_file).is_ok_and(|m| m.is_file() && m.len() == 0);
     let published = written.and_then(|()| match std::fs::hard_link(&temp, &reply_file) {
         Ok(()) => Ok(CallbackWriteOutcome::Wrote),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && empty_leaf && still_empty() => {
+            std::fs::rename(&temp, &reply_file)
+                .map(|()| CallbackWriteOutcome::Wrote)
+                .map_err(|e| io_failure("publish reply file", &e))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             Ok(CallbackWriteOutcome::PreservedExisting)
         }
@@ -987,7 +1050,7 @@ mod tests {
 
     /// chela#131 A1-B3 (C3, M4): a write that fails half way leaves NO `reply.md` (and no
     /// temp file) — the bytes went to a temp file that is never published — and the
-    /// sender's inject names the failure. A written reply is named in the inject too.
+    /// sender's inject names the failure. A written reply is injected unchanged (A2).
     #[cfg(unix)]
     #[test]
     fn a1_b3_failed_mid_write_leaves_no_partial_reply_and_is_surfaced() {
@@ -1022,7 +1085,8 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(&capture).expect("inject ran"),
-            "[DELEGATE-DONE] task=tmux-test x reply-file: written"
+            "[DELEGATE-DONE] task=tmux-test x",
+            "a written reply is injected byte-identical to the file (A2 inject-compat)"
         );
         let names: Vec<_> = std::fs::read_dir(&dir)
             .expect("dir")
@@ -1033,6 +1097,132 @@ mod tests {
             vec![std::ffi::OsString::from("reply.md")],
             "no temp left"
         );
+    }
+
+    /// chela#131 A2 (inject-compat, the #150 R2 Important): a reply the callback WROTE is
+    /// pasted into a chela sender's pane, after that sender's `await_reply` already returned
+    /// the same file body. The sender's chela#517 A3 duplicate-reply check must skip the
+    /// paste: the reply is processed exactly once. Mutation: put ` reply-file: written` back
+    /// on a written inject and the paste is processed a second time (this goes red).
+    #[cfg(unix)]
+    #[test]
+    fn a2_written_callback_reply_is_processed_once_by_a_chela_sender() {
+        use crate::conversation::{
+            ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError,
+            StaticToolExecutor, StreamOutcome, TurnEnd,
+        };
+        let _env = crate::test_env_lock();
+        let home = TempHome::new("a2dedup");
+        let capture = home.path().join("injected.txt");
+        let _fake = FakeTmux::new(&recording_tmux(&home, &capture));
+        let root = home.root();
+        let dir = root.join("psak/a2");
+        let mut deleg = delegation_with_reply(&dir.display().to_string());
+        deleg.caller_tmux = Some("chela-fake-pane".to_string());
+        let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "DONE", "pr=9");
+        assert_eq!(sent, Ok(CallbackWriteOutcome::Wrote));
+        let file = std::fs::read_to_string(dir.join("reply.md")).expect("reply.md");
+        let pasted = std::fs::read_to_string(&capture).expect("inject ran");
+
+        // The sender: one turn whose model calls `await_reply`, which returns the file body
+        // in the tool's JSON envelope (as chela-tools renders it), then answers.
+        struct AwaitThenText(usize);
+        impl ApiClient for AwaitThenText {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.0 += 1;
+                let event = if self.0 == 1 {
+                    AssistantEvent::ToolUse {
+                        id: "w1".to_string(),
+                        name: "await_reply".to_string(),
+                        input: r#"{"reply_dir":"a2"}"#.to_string(),
+                    }
+                } else {
+                    AssistantEvent::TextDelta("got it".to_string())
+                };
+                Ok(StreamOutcome {
+                    events: vec![event, AssistantEvent::MessageStop],
+                    provider_finished: true,
+                })
+            }
+        }
+        let envelope = serde_json::json!({"status": "delivered", "content": file}).to_string();
+        let executor =
+            StaticToolExecutor::new().register("await_reply", move |_| Ok(envelope.clone()));
+        let mut sender = ConversationRuntime::new(
+            chela_context::Session::new(),
+            AwaitThenText(0),
+            executor,
+            crate::PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        let waited = sender.run_turn("wait for the reply").expect("await turn");
+        assert_ne!(waited.ended, TurnEnd::DuplicateSkipped);
+        let replay = sender.run_turn(&pasted).expect("a skip is Ok");
+        assert_eq!(
+            replay.ended,
+            TurnEnd::DuplicateSkipped,
+            "the pasted reply `{pasted}` must be skipped as the reply already read"
+        );
+    }
+
+    /// chela#131 A2: a ZERO-LENGTH `reply.md` is not a reply. The callback replaces it with
+    /// its own (Wrote, the inject is the bare line); a non-empty one is still kept (first
+    /// writer wins, no inject); a hard-linked empty one is still refused.
+    #[cfg(unix)]
+    #[test]
+    fn a2_zero_length_reply_md_is_replaced_by_the_callback() {
+        let _env = crate::test_env_lock();
+        let home = TempHome::new("a2empty");
+        let capture = home.path().join("injected.txt");
+        let _fake = FakeTmux::new(&recording_tmux(&home, &capture));
+        let root = home.root();
+        let dir = root.join("psak/empty");
+        std::fs::create_dir_all(&dir).expect("reply dir");
+        std::fs::write(dir.join("reply.md"), "").expect("empty reply.md");
+        let mut deleg = delegation_with_reply(&dir.display().to_string());
+        deleg.caller_tmux = Some("chela-fake-pane".to_string());
+        let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "DONE", "x");
+        assert_eq!(sent, Ok(CallbackWriteOutcome::Wrote));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("reply.md")).expect("reply"),
+            "[DELEGATE-DONE] task=tmux-test x"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&capture).expect("inject ran"),
+            "[DELEGATE-DONE] task=tmux-test x"
+        );
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("reply.md")],
+            "no temp left"
+        );
+        // Now non-empty: kept, and no inject (chela#352 F3).
+        std::fs::remove_file(&capture).expect("reset capture");
+        let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "BLOCKED", "y");
+        assert_eq!(sent, Ok(CallbackWriteOutcome::PreservedExisting));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("reply.md")).expect("reply"),
+            "[DELEGATE-DONE] task=tmux-test x"
+        );
+        assert!(!capture.exists(), "no inject for a preserved reply");
+        // A hard-linked empty reply.md stays a refusal (never replaced, never written through).
+        let linked = root.join("psak/linked");
+        std::fs::create_dir_all(&linked).expect("reply dir");
+        let outside = home.path().join("outside-empty");
+        std::fs::write(&outside, "").expect("outside file");
+        std::fs::hard_link(&outside, linked.join("reply.md")).expect("hard link");
+        let mut deleg = delegation_with_reply(&linked.display().to_string());
+        deleg.caller_tmux = Some("chela-fake-pane".to_string());
+        let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "DONE", "x");
+        let Ok(CallbackWriteOutcome::FileSkipped(reason)) = sent else {
+            panic!("expected FileSkipped, got {sent:?}");
+        };
+        assert!(reason.starts_with("refused (hardlink)"), "{reason}");
+        assert_eq!(std::fs::read_to_string(&outside).expect("outside"), "");
     }
 
     /// chela#131 A1-B5 (C3, M7): the mailbox root deleted mid-session — the callback writes

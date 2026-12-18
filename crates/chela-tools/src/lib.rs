@@ -383,8 +383,8 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             name: "ping_reply".to_string(),
             description: "Reply to a ping from another agent. Writes reply.md under the \
                           reply path from the current ping and injects the reply into the \
-                          caller's tmux pane when one is live; the inject says whether the \
-                          file was written. The reply path must be the absolute \
+                          caller's tmux pane when one is live; if the file was not written \
+                          the inject says so. The reply path must be the absolute \
                           $HOME/.task-state/ping-reply/<caller>/<id> dir the caller made, \
                           inside this session's ping-reply mailbox; a ~ path is not \
                           expanded and is refused. Only callable while answering a ping."
@@ -960,9 +960,11 @@ struct PingReplyInput {
 /// temp file renamed into place). No confinement or no mailbox root: refused, nothing
 /// written anywhere.
 ///
-/// chela#131 A1 (`surfaced`): the inject to the pinger ALWAYS runs, written or not, and
-/// carries the write outcome (`reply-file: written`, `refused (<kind>)`, `failed (<kind>)`
-/// or `not written (<kind>)`). Only then is a write refusal returned as the tool's error,
+/// chela#131 A1 (`surfaced`): the inject to the pinger ALWAYS runs, written or not. A
+/// written reply is pasted byte-identical to the pre-#131 line (A2 inject-compat, so the
+/// chela#517 duplicate-reply check still matches it); a reply that was not written carries
+/// `reply-file: refused (<kind>)`, `failed (<kind>)` or `not written (<kind>)`. Only then
+/// is a write refusal returned as the tool's error,
 /// which also names how the inject went — the write outcome and the inject outcome are two
 /// facts, and neither hides the other.
 fn run_ping_reply(
@@ -1005,8 +1007,8 @@ fn run_ping_reply(
     let mut tmux_result = String::from("skipped: no tmux target in ping prefix");
     if let Some(target) = ping.tmux_target.as_deref() {
         // chela#1307: one line in the pane (the file keeps the original text).
-        let text = format!("{prefixed} reply-file: {outcome}");
-        tmux_result = inject_into_tmux(target, &agents::one_line(&text));
+        tmux_result =
+            inject_into_tmux(target, &agents::one_line(&inject_line(&prefixed, &written)));
     }
 
     match written {
@@ -1022,6 +1024,17 @@ fn run_ping_reply(
             "{} — inject to the pinger (`reply-file: {outcome}`): {tmux_result}",
             not.message
         )),
+    }
+}
+
+/// chela#131 A2 (inject-compat): the line pasted to the pinger. A written reply is pasted
+/// exactly as before #131 (`prefixed`, no suffix), so the pinger's own duplicate-reply check
+/// (chela#517 A3, which hashes the `await_reply` body) still matches the paste. Only a reply
+/// that was NOT written carries ` reply-file: <word> (<kind>)` (A1 `surfaced`).
+fn inject_line(prefixed: &str, written: &Result<String, ReplyNotWritten>) -> String {
+    match written {
+        Ok(_) => prefixed.to_string(),
+        Err(not) => format!("{prefixed} reply-file: {} ({})", not.word, not.kind),
     }
 }
 
@@ -10074,6 +10087,27 @@ mod tests {
             );
         }
 
+        /// chela#131 A2 (inject-compat, C5): the pasted line for a WRITTEN reply is the
+        /// pre-#131 line exactly (`prefixed`, no suffix); only a reply that was not written
+        /// carries `reply-file: <word> (<kind>)`. No tmux needed. Mutation: append the suffix
+        /// on success and this goes red.
+        #[test]
+        fn a2_written_ping_reply_inject_is_byte_identical() {
+            let prefixed = "[Reply from a2 | re: psak] PR created: #42";
+            let written: Result<String, crate::ReplyNotWritten> =
+                Ok("ping-reply/psak/u/reply.md".into());
+            assert_eq!(crate::inject_line(prefixed, &written), prefixed);
+            let refused: Result<String, crate::ReplyNotWritten> = Err(crate::ReplyNotWritten {
+                word: "refused",
+                kind: "outside-mailbox",
+                message: String::new(),
+            });
+            assert_eq!(
+                crate::inject_line(prefixed, &refused),
+                "[Reply from a2 | re: psak] PR created: #42 reply-file: refused (outside-mailbox)"
+            );
+        }
+
         /// chela#1307 B for `ping_reply`: the pane gets one line; the file keeps the text.
         #[test]
         fn ping_reply_injects_one_line() {
@@ -10115,8 +10149,16 @@ mod tests {
             std::env::set_current_dir(previous).expect("restore cwd");
             let v = parsed(&outcome.expect("ping_reply runs").text);
             assert_eq!(v["tmux"], format!("injected into {name}"));
-            let want =
-                "[Reply from flat-replier | re: psak] x /proactive resume reply-file: written";
+            // chela#131 A2 (inject-compat): a written reply is pasted byte-identical to the
+            // pre-#131 line, `one_line` of the file text, with no `reply-file:` suffix — the
+            // pinger's chela#517 duplicate-reply check hashes the file body and must match
+            // the paste. Mutation: put the suffix back on success and this goes red.
+            let file_text = std::fs::read_to_string(trusted.join("reply.md")).expect("reply.md");
+            let want = crate::agents::one_line(&file_text);
+            assert_eq!(
+                want,
+                "[Reply from flat-replier | re: psak] x /proactive resume"
+            );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             let mut text = capture(&name);
             while !text.lines().any(|l| l.trim_end() == want)

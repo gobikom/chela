@@ -2134,6 +2134,7 @@ fn create_file_confined_with_ctx(
         trusted_paths: ctx.trusted_paths.clone(),
         paid_budget_dir: ctx.paid_budget_dir.clone(),
         mailbox_root: ctx.mailbox_root.clone(),
+        mailbox_off: ctx.mailbox_off.clone(),
     };
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)

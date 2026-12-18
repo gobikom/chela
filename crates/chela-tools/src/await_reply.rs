@@ -140,8 +140,14 @@ fn run_await_reply_in(
     loop {
         // chela#131: re-resolve the model-supplied dir on every poll, so a reply
         // directory swapped to a symlink out of the root is refused on this access.
-        let dir_now = confined_dir(dir, &ctx)?;
-        if let Some(content) = read_in_reply_dir(&dir_now, "reply.md", &ctx)? {
+        // chela#131 A2: a failure here while the mailbox root itself has gone (deleted
+        // mid-wait) names the root, not the reply dir.
+        let dir_now = confined_dir(dir, &ctx).map_err(|e| root_gone_or(mailbox_root, e))?;
+        let reply = read_in_reply_dir(&dir_now, "reply.md", &ctx)
+            .map_err(|e| root_gone_or(mailbox_root, e))?;
+        // chela#131 A2: a zero-length `reply.md` is not a reply yet (a non-atomic writer has
+        // made it and not written it): keep polling until the timeout.
+        if let Some(content) = reply.filter(|content| !content.is_empty()) {
             // Marker AFTER the read. A failed marker write never discards the reply: the
             // reply is returned with a warning naming the error kind (no path), and one
             // `[await_reply] warning` line is logged (chela#131 A1/A2).
@@ -187,6 +193,15 @@ fn run_await_reply_in(
                 None,
             );
         }
+    }
+}
+
+/// chela#131 A2: an error met while polling — replaced by the M7 "mailbox root is missing"
+/// message when the root itself is gone, so the model is pointed at the real cause.
+fn root_gone_or(mailbox_root: &Path, error: String) -> String {
+    match chela_kernel::mailbox_root_missing(mailbox_root) {
+        Some(missing) => format!("await_reply is unavailable: {missing}"),
+        None => error,
     }
 }
 
@@ -383,6 +398,54 @@ mod tests {
         assert!(err.contains("idle/reply.md"), "relative path: {err}");
         // Must NOT have waited the full 5s poll interval past the deadline.
         assert!(start.elapsed().as_secs() < 10);
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    /// chela#131 A2: a zero-length `reply.md` (a non-atomic writer has made it, not written
+    /// it) is not a reply: the wait goes on to the timeout and no `.consumed` is written;
+    /// once the bytes land, the next poll delivers them. Mutation: drop the length check and
+    /// the first call returns `delivered` with empty content.
+    #[test]
+    fn a2_zero_length_reply_md_is_not_ready() {
+        let scratch = scratch("zero-length");
+        let (ts, dir) = reply_in(&scratch, "u0", "");
+        let err = run(&input(&dir, Some(0)), &ts).unwrap_err();
+        assert!(err.contains("timed out"), "got: {err}");
+        assert!(!dir.join(".consumed").exists(), "nothing was consumed");
+        fs::write(dir.join("reply.md"), "[Reply from psak | re: me] late").unwrap();
+        let out = run(&input(&dir, Some(0)), &ts).unwrap();
+        assert!(out.text.contains("\"delivered\""), "{}", out.text);
+        assert!(out.text.contains("late"), "{}", out.text);
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    /// chela#131 A2: the mailbox root deleted WHILE `await_reply` waits is named (the M7
+    /// "mailbox root is missing" text), not reported as a missing reply dir, and nothing is
+    /// re-created.
+    #[test]
+    fn a2_mailbox_root_deleted_mid_wait_names_the_root() {
+        let scratch = scratch("root-gone-mid-wait");
+        let (ts, root) = task_state(&scratch);
+        let dir = root.join("waiting");
+        fs::create_dir_all(&dir).unwrap();
+        let mailbox = mb(&ts);
+        let deleter = {
+            let mailbox = mailbox.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                fs::remove_dir_all(&mailbox).unwrap();
+            })
+        };
+        let start = std::time::Instant::now();
+        let err = run(&input(&dir, Some(30)), &ts).unwrap_err();
+        deleter.join().unwrap();
+        assert!(
+            err.contains("the ping-reply mailbox root is missing"),
+            "names the root: {err}"
+        );
+        assert!(!err.contains("reply dir"), "not the reply dir: {err}");
+        assert!(start.elapsed().as_secs() < 15, "no wait to the timeout");
+        assert!(!mailbox.exists(), "never re-created");
         let _ = fs::remove_dir_all(&scratch);
     }
 
