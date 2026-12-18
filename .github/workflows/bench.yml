@@ -104,8 +104,13 @@ jobs:
       # BENCH_MAX_SKIPS=0 (bench/conftest.py): ANY skipped test fails the session, so a runner that loses
       # bubblewrap, /proc, PyYAML under -I or non-root permissions cannot go green by skipping. -rs prints
       # every skip with its reason into the log.
+      # BENCH_ALLOW_PRIVATE_CORPUS_SKIP: set only in the public repo (gobikom/chela). bench/fixtures and
+      # bench/tasks are private and absent here, so conftest exempts a skip from the budget only when its
+      # reason is exactly PRIVATE_CORPUS_SKIP_REASON and the corpus is really absent. In the private repo
+      # the flag is empty, so any skip still fails under budget 0.
       - name: bench tests
         env:
           BENCH_REQUIRE_BWRAP: "1"
           BENCH_MAX_SKIPS: "0"
+          BENCH_ALLOW_PRIVATE_CORPUS_SKIP: ${{ github.repository == 'gobikom/chela' && '1' || '' }}
         run: python3 -m pytest bench -q -rs -p no:cacheprovider --durations=25

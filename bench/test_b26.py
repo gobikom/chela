@@ -13,6 +13,7 @@ sys.path.insert(0, str(BENCH))
 import report  # noqa: E402
 import run  # noqa: E402
 import scope_exempt  # noqa: E402
+from conftest import requires_private_corpus  # noqa: E402
 from test_run import (CHELA_END, _fake_homes, _scope_run, _stub_run_one, ctx, rec,  # noqa: E402,F401
                       sandbox_on, write_task)
 
@@ -183,6 +184,7 @@ def test_new_keys_are_info_classified():
 
 # --- #1100 AST verifiers wired into run.py -------------------------------------------------------
 
+@requires_private_corpus
 def test_no_task_is_graded_by_an_ast_checker():
     """The s3, b4 and f1 AST checkers were retired with their tasks (README, "Retired tasks")."""
     import yaml

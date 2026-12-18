@@ -12,6 +12,7 @@ import pytest
 BENCH = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH))
 
+from conftest import requires_private_corpus  # noqa: E402
 from verify_ast import parse  # noqa: E402
 from verify_ast.model import Evidence, Forbidden, Reason, Shape, Verdict, decide  # noqa: E402
 
@@ -181,6 +182,7 @@ def test_parse_walk_is_recursion_free_on_deep_nesting():
 FIXTURES = BENCH / "fixtures"
 
 
+@requires_private_corpus
 @pytest.mark.parametrize("pattern", ["b5/**/use-privacy-settings.ts"])
 def test_parse_real_ts_fixtures_have_no_error(pattern):
     files = sorted(FIXTURES.glob(pattern))
@@ -189,6 +191,7 @@ def test_parse_real_ts_fixtures_have_no_error(pattern):
         assert not parse.parse_ts(f.read_bytes()).has_error, f
 
 
+@requires_private_corpus
 def test_parse_real_smoke_action_run_blocks_have_no_error():
     import yaml
     doc = yaml.safe_load((FIXTURES / "b6/.github/actions/smoke-test-web/action.yml").read_text())
