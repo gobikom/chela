@@ -99,6 +99,8 @@ impl CwdGuard {
 #[cfg(test)]
 impl Drop for CwdGuard {
     fn drop(&mut self) {
-        std::env::set_current_dir(&self.0).expect("restore the test cwd");
+        // A drop must not panic (chela#134 Low): if the directory is gone or the restore fails,
+        // leaving the cwd as it is is better than aborting the test mid-unwind.
+        let _ = std::env::set_current_dir(&self.0);
     }
 }
