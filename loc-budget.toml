@@ -2383,7 +2383,7 @@ chela = 20543
 # 95171 -> 95199 (B-FX fix round 1, loc_bump): exact +28, all chela. Measured 95171 at 227c25f, 95199 at head, via scripts/loc-gate.sh. No cap lowered.
 # feat/1388-p1a2-ledger-lease: total 95359 -> 95753, the chela-context raise above (+394). Measured 95359 at origin/main d273e8ee, 95753 at this head via scripts/loc-gate.sh. No cap lowered.
 [total]
-# feat/p3d2-inproc-worker (#43 P3-d2): total 105360 -> 105588, this PR adds the chela-tools row (+228). Measured 105360 at origin/main 049049e5 and 105588 at this head via scripts/loc-gate.sh. No cap lowered.
+# feat/p3d2-inproc-worker (#175, #43 P3-d2): total 105360 -> 105588, this PR adds the chela-tools row (+228). Measured 105360 at origin/main 049049e5 and 105588 at this head via scripts/loc-gate.sh. No cap lowered.
 max = 105588
 # feat/p3d1-run-granted (#43 P3-d1): total 104938 -> 105360, this PR adds the chela-tools row (+422, including +43 in review round 1). Measured 104938 at origin/main 20e7c084 and 105360 at this head via scripts/loc-gate.sh. No cap lowered.
 # feat/p3c2-supervisor (#171) merged with origin/main 80d1ddb6: total 104326 to 104938 incl. R1 fix1, this PR adds 612 over main (the chela-kernel row). Measured 104326 at origin/main 80d1ddb6 and 104938 at this head via scripts/loc-gate.sh. No cap lowered.
