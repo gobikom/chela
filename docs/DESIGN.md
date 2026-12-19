@@ -1101,3 +1101,40 @@ index. It does not call `open_or_create`, `resume_latest` or `init_db`.
 **Accepted SQLite behaviour (review S1):** when a live writer is present, SQLite may rewrite
 the `-shm` content during an in-place read; that is expected SQLite behaviour, not a store
 write by `chela sessions`.
+
+## Orchestrator mode and legacy couplings (I4)
+
+The guarded epic files contain no task-state, soul-orchestra, or ping-reply logic
+of their own. The `i4_no_legacy_coupling` test checks literal strings, including
+comments, in the ledger, mail, supervisor, worker, gate, execution-kind, and
+CLI files it lists and their submodule directories. Files under `tests/` are excluded.
+
+Runtime isolation is not complete ([gobikom/chela#219](https://github.com/gobikom/chela/issues/219)).
+For both worker kinds, `chela supervisor run` calls `resolve_startup_confinement`
+in `main.rs`, which creates `$HOME/.task-state` and `$HOME/.task-state/ping-reply`
+under the default operator setup. In-process workers inherit `task_state_root`
+and `ping_reply_root` from `subagent_ceiling`. The exec-claude child's foreign
+ceiling holds neither root, and the launch removes both grant variables without
+isolating the child's `HOME`. `chela tasks` touches neither root.
+
+No compatibility adapter ships. The existing integrations are:
+
+- `chela-tools/src/lib.rs`: exposes the reply and task-state tools and wires their dispatch.
+- `chela-kernel/src/callback.rs`: validates and delivers delegation replies through the mailbox.
+- `chela/src/main.rs`: sets up session roots, wires reply delivery, and names the soul-orchestra model registry in `--help`.
+- `chela-tools/src/file_ops.rs`: establishes and stores separate task-state and reply mailbox roots.
+- `chela-tools/src/await_reply.rs`: waits for replies in the caller's mailbox scope.
+- `chela-kernel/src/conversation.rs`: handles task-state tool calls and delegation context.
+- `chela-kernel/src/capability.rs`: renders the existing task-state and mailbox grant roots.
+- `chela-context/src/delegation.rs`: parses delegation messages and their reply paths.
+- `chela-tools/src/agents.rs`: opens and manages scoped reply mailbox directories.
+- `chela-transport/src/text.rs`: renders task-state tool activity without collapsing it into other tool runs.
+
+Other inventory hits are outside the guarded modules too:
+
+- `chela-providers/src/model_registry.rs`: looks for `soul-orchestra/models.lastgood.yaml` as the default model registry.
+- `chela-providers/src/provider.rs`: notes soul-orchestra compatibility in provider detection.
+- `chela-context/src/render.rs`: describes rendering task-state tool acknowledgements.
+- `chela-orchestrate/src/continue_session.rs`: describes passing a task-state digest in handoff context.
+- `chela-policy/src/lib.rs`: refers to task-state tools in a policy prompt.
+- `chela-context/src/session.rs`: has a task-state test fixture only.
