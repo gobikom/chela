@@ -108,6 +108,28 @@ pub enum Collected {
     AlreadyTaken,
 }
 
+/// What [`Worker::nudge`] did (P6-e).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NudgeOutcome {
+    /// The nudge was delivered to the running worker.
+    Delivered,
+    /// The worker cannot accept nudges (the default).
+    Unsupported,
+    /// The nudge could not be delivered; `reason` is worker-supplied and is never
+    /// persisted to the ledger (only the closed `failed` outcome token is recorded).
+    Failed(String),
+}
+
+/// Context for one [`Worker::nudge`] call: the task, its dispatch, the one-based nudge
+/// number `n` and how long the worker has been stalled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NudgeCtx {
+    pub task_id: i64,
+    pub dispatch_id: DispatchId,
+    pub n: u32,
+    pub stalled_ms: u64,
+}
+
 /// A dispatch, cancel, or lost-worker failure; the reason text is for logs and carries no
 /// secrets.
 #[non_exhaustive]
@@ -181,6 +203,13 @@ pub trait Worker: Send {
     /// Take the handle's one terminal answer; [`Collected::NotReady`] before exit,
     /// [`Collected::AlreadyTaken`] after the terminal answer was taken once.
     fn collect(&mut self, h: &Self::Handle) -> Collected;
+
+    /// Ask a running worker to make progress (P6-e). Non-blocking and best effort; the
+    /// default reports [`NudgeOutcome::Unsupported`] so existing implementors keep
+    /// compiling.
+    fn nudge(&mut self, _h: &Self::Handle, _ctx: &NudgeCtx) -> NudgeOutcome {
+        NudgeOutcome::Unsupported
+    }
 }
 
 /// The monotonic clock seam for cadence timers.
@@ -217,7 +246,10 @@ impl CadenceClock for InstantClock {
 
 #[cfg(any(test, feature = "test-hooks"))]
 mod fake {
-    use super::{CadenceClock, Collected, Job, Liveness, Worker, WorkerError, WorkerResult};
+    use super::{
+        CadenceClock, Collected, DispatchId, Job, Liveness, NudgeCtx, NudgeOutcome, Worker,
+        WorkerError, WorkerResult,
+    };
     use crate::capability::{Enforces, Granted};
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -268,10 +300,25 @@ mod fake {
     /// A recorded call on [`FakeWorker`], in order.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum FakeCall {
-        Dispatch { call_id: String },
-        Heartbeat { handle: u64 },
-        Cancel { handle: u64 },
-        Collect { handle: u64 },
+        Dispatch {
+            call_id: String,
+        },
+        Heartbeat {
+            handle: u64,
+        },
+        Cancel {
+            handle: u64,
+        },
+        Collect {
+            handle: u64,
+        },
+        Nudge {
+            handle: u64,
+            task_id: i64,
+            dispatch_id: DispatchId,
+            n: u32,
+            stalled_ms: u64,
+        },
     }
 
     /// The fake's handle: the dispatch ordinal.
@@ -306,6 +353,7 @@ mod fake {
         enforces: Enforces,
         scripts: VecDeque<FakeDispatch>,
         fail_dispatch: Option<WorkerError>,
+        nudge_outcome: NudgeOutcome,
         next_handle: u64,
         states: BTreeMap<u64, FakeState>,
         calls: Vec<FakeCall>,
@@ -319,6 +367,7 @@ mod fake {
                 enforces: Enforces::ALL,
                 scripts: VecDeque::new(),
                 fail_dispatch: None,
+                nudge_outcome: NudgeOutcome::Unsupported,
                 next_handle: 0,
                 states: BTreeMap::new(),
                 calls: Vec::new(),
@@ -343,6 +392,13 @@ mod fake {
         #[must_use]
         pub fn fail_dispatch(mut self, err: WorkerError) -> Self {
             self.fail_dispatch = Some(err);
+            self
+        }
+
+        /// Script the result every `nudge` call returns (default [`NudgeOutcome::Unsupported`]).
+        #[must_use]
+        pub fn with_nudge_outcome(mut self, outcome: NudgeOutcome) -> Self {
+            self.nudge_outcome = outcome;
             self
         }
 
@@ -449,6 +505,18 @@ mod fake {
                     reason: reason.clone(),
                 },
             }
+        }
+
+        fn nudge(&mut self, h: &FakeHandle, ctx: &NudgeCtx) -> NudgeOutcome {
+            assert!(self.states.contains_key(&h.0), "FakeWorker: unknown handle");
+            self.calls.push(FakeCall::Nudge {
+                handle: h.0,
+                task_id: ctx.task_id,
+                dispatch_id: ctx.dispatch_id.clone(),
+                n: ctx.n,
+                stalled_ms: ctx.stalled_ms,
+            });
+            self.nudge_outcome.clone()
         }
     }
 

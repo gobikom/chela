@@ -2557,7 +2557,7 @@ BEGIN SELECT RAISE(ABORT, 'ledger: events are append-only (delete)'); END",
         "ledger_events_typed_no_transition",
         "CREATE TRIGGER ledger_events_typed_no_transition BEFORE INSERT ON ledger_events
 WHEN NEW.kind IS NOT NULL AND (NEW.idempotency_key IS NULL
-  OR NEW.kind NOT IN ('dispatch_started','gate_decision','budget_observation')
+  OR NEW.kind NOT IN ('dispatch_started','gate_decision','budget_observation','nudge')
   OR NEW.from_status IS NOT NEW.to_status
   OR NEW.to_status IS NOT (SELECT status FROM ledger_tasks WHERE id = NEW.task_id))
 BEGIN SELECT RAISE(ABORT, 'ledger: typed events need a known kind and a key and record no status change'); END",
