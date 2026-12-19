@@ -1049,25 +1049,29 @@ impl ProgressLines {
         file: &std::fs::File,
         line: impl FnMut(&[u8]),
     ) -> std::io::Result<()> {
-        self.scan(file, false, line)
+        self.scan(file, None, line)
     }
 
     fn scan(
         &mut self,
         mut file: &std::fs::File,
-        drain: bool,
+        end: Option<u64>,
         mut line: impl FnMut(&[u8]),
     ) -> std::io::Result<()> {
-        const CHUNK: usize = 256 * 1024;
+        const CHUNK: u64 = 256 * 1024;
         use std::io::{Seek, SeekFrom};
         file.seek(SeekFrom::Start(self.offset))?;
         let mut fresh = Vec::new();
         loop {
+            let limit = end.map_or(CHUNK, |end| end.saturating_sub(self.offset).min(CHUNK));
+            if limit == 0 {
+                return Ok(());
+            }
             fresh.clear();
-            file.take(CHUNK as u64).read_to_end(&mut fresh)?;
+            file.take(limit).read_to_end(&mut fresh)?;
             self.offset += fresh.len() as u64;
             self.frame(&fresh, &mut line);
-            if !drain || fresh.len() < CHUNK {
+            if end.is_none() || (fresh.len() as u64) < limit {
                 return Ok(());
             }
         }
@@ -1150,12 +1154,19 @@ impl Progress {
             options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
         }
         let file = options.open(self.path.as_ref()?).ok()?;
-        if !file.metadata().ok()?.is_file() {
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() {
             return None;
+        }
+        // A surviving writer must not extend the post-exit scan.
+        let end = drain.then_some(metadata.len());
+        #[cfg(test)]
+        if drain {
+            chela_policy::process_registry::seam("subagent-progress-after-snapshot");
         }
         let mut progressed = false;
         self.lines
-            .scan(&file, drain, |line| {
+            .scan(&file, end, |line| {
                 let Ok(ev) = serde_json::from_slice::<Ev>(line) else {
                     return;
                 };
@@ -2505,7 +2516,7 @@ impl SubagentContext {
                     // chela#1444 I2: reaped — from here the pid is not ours to signal.
                     guard.mark_reaped();
                     chela_policy::process_registry::seam("subagent-reaped");
-                    // Drain calls logged since the last poll before publishing the finish summary.
+                    // Drain the snapshot of calls logged since the last poll before publishing the finish summary.
                     if let Some((tools, last)) = progress.finish(&logs, pid) {
                         if let Some(counter) = progress_counter {
                             counter.fetch_add(1, Ordering::Relaxed);
@@ -4874,7 +4885,7 @@ pub(crate) mod tests {
         let f = Fixture::new(
             "progress",
             &logging(&format!(
-                "echo $$ > \"$(dirname \"$0\")/pid\"\ni=0; while [ $i -lt 12 ]; do echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"tool_call\"}}' >> \"$L\"; echo '{{\"type\":\"heartbeat\"}}' >> \"$L\"; sleep 0.25; i=$((i+1)); done\n{}",
+                "echo $$ > \"$(dirname \"$0\")/pid\"\ni=0; while [ $i -lt 12 ]; do echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"tool_call\"}}' >> \"$L\"; echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"heartbeat\"}}' >> \"$L\"; sleep 0.25; i=$((i+1)); done\n{}",
                 writes("done")
             )),
         );
@@ -4892,7 +4903,7 @@ pub(crate) mod tests {
         // (b) + (d)
         let f = Fixture::new(
             "stall",
-            &logging("echo $$ > \"$(dirname \"$0\")/pid\"\nwhile :; do echo '{\"type\":\"heartbeat\"}' >> \"$L\"; sleep 0.2; done"),
+            &logging(&format!("echo $$ > \"$(dirname \"$0\")/pid\"\ni=0; while [ \"$i\" -lt 15 ]; do printf '{{\"agent\":\"%s\",\"type\":\"heartbeat\"}}\\n' \"$CHELA_AGENT_ID\" >> \"$L\"; sleep 0.2; i=$((i+1)); done\n{}", writes("done"))),
         );
         let mut ctx = f.ctx();
         ctx.stall = Duration::from_secs(1);
@@ -7902,6 +7913,49 @@ pub(crate) mod tests {
             Some((count + 2, Some("last".to_owned())))
         );
         assert_eq!(progress.finish(&scratch.0, 77), None);
+    }
+
+    #[test]
+    fn f212_final_progress_ignores_appends_after_snapshot() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let scan = std::thread::spawn(move || {
+            let scratch = Scratch::new().unwrap();
+            let log = scratch.0.join("events-a-a-stamp-77.jsonl");
+            let before = "{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"before\"}\n";
+            let after = b"{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"after\"}\n";
+            let count = 256 * 1024 / before.len() + 2;
+            std::fs::write(&log, before.repeat(count)).unwrap();
+            let _lock = crate::SEAM_LOCK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let thread = std::thread::current().id();
+            chela_policy::process_registry::set_seam_for_tests(Some(Box::new(move |point| {
+                if point == "subagent-progress-after-snapshot"
+                    && std::thread::current().id() == thread
+                {
+                    use std::io::Write;
+                    // A single fixed-size append; no writer survives the hook.
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&log)
+                        .unwrap()
+                        .write_all(after)
+                        .unwrap();
+                }
+            })));
+            let hook = SeamPanicHook;
+            let mut progress = Progress::new("a", SystemTime::now());
+            let final_count = progress.finish(&scratch.0, 77);
+            drop(hook);
+            let next_count = progress.advance(&scratch.0, 77);
+            send.send((count, final_count, next_count)).unwrap();
+        });
+        let (count, final_count, next_count) = receive
+            .recv_timeout(Duration::from_secs(10))
+            .expect("final scan did not complete within the deadline");
+        scan.join().unwrap();
+        assert_eq!(final_count, Some((count, Some("before".to_owned()))));
+        assert_eq!(next_count, Some((count + 1, Some("after".to_owned()))));
     }
 
     #[test]
