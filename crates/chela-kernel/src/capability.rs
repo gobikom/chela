@@ -1058,7 +1058,24 @@ pub struct Granted {
     budget: GrantedBudget,
 }
 
+/// A read-only snapshot of the budget reserved for this dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarveView {
+    pub micros: i64,
+    pub generation: u64,
+}
+
 impl Granted {
+    #[must_use]
+    pub fn carve_view(&self) -> Option<CarveView> {
+        match &self.budget {
+            GrantedBudget::Carved(carve) => Some(CarveView {
+                micros: carve.micros(),
+                generation: carve.generation(),
+            }),
+            GrantedBudget::Uncapped | GrantedBudget::NotWired => None,
+        }
+    }
     #[must_use]
     pub fn tools(&self) -> &BTreeSet<String> {
         &self.tools
@@ -3892,6 +3909,38 @@ mod tests {
             );
         }
         assert_eq!(DEFAULT_SUBAGENT_BUDGET_SHARE, 0.25);
+    }
+
+    #[test]
+    fn p4e_t9_carve_view_only_for_carved_grants() {
+        let guard = budget_guard(Some(100));
+        guard.reset();
+        let request = Request::default();
+        let expected = CarveView {
+            micros: 50,
+            generation: guard.balance().generation,
+        };
+        assert_eq!(
+            budget_ceiling(&guard, 0.5)
+                .admit(&request)
+                .unwrap()
+                .carve_view(),
+            Some(expected)
+        );
+        assert_eq!(
+            budget_ceiling(&budget_guard(None), 0.5)
+                .admit(&request)
+                .unwrap()
+                .carve_view(),
+            None
+        );
+        assert_eq!(
+            Ceiling::new(parent(), |s| s.to_owned())
+                .admit(&request)
+                .unwrap()
+                .carve_view(),
+            None
+        );
     }
 
     #[test]

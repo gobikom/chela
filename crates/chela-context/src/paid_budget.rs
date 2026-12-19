@@ -162,6 +162,12 @@ pub fn micros_to_usd(micros: i64) -> String {
     format!("{sign}{}.{:06}", amount / 1_000_000, amount % 1_000_000)
 }
 
+/// Convert a reported observation, not an amount used for budget enforcement.
+/// Round half up for nonnegative USD and saturate at the integer limits.
+pub fn reported_actual_micros(usd: f64) -> i64 {
+    (usd.max(0.0) * 1_000_000.0).round() as i64
+}
+
 /// Post-reservation metadata, returned only after the transaction commits.
 #[derive(Debug, Clone)]
 pub struct BudgetNotice {
@@ -454,6 +460,11 @@ impl Carve {
     pub fn micros(&self) -> i64 {
         self.micros
     }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// The child started: the carve can no longer be refunded. Charged to the task it was
     /// admitted in (`spent`, when that task is still the current one), and held until the
     /// returned [`ChildReserve`] drops, so a reset while the child runs keeps it reserved.
@@ -1937,6 +1948,18 @@ mod tests {
         assert_eq!(guard.balance.lock().unwrap().spent, 6);
         guard.reset();
         assert_eq!(guard.carve(None).unwrap().micros(), 10);
+    }
+
+    #[test]
+    fn p4e_t9_carve_generation_stays_at_admission() {
+        let db = Db::new();
+        let guard = guard10(&db);
+        guard.reset();
+        let generation = guard.balance().generation;
+        let carve = guard.carve(Some(10)).unwrap();
+        guard.reset();
+        assert_ne!(generation, guard.balance().generation);
+        assert_eq!(carve.generation(), generation);
     }
 
     #[test]
