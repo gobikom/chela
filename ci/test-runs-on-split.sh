@@ -28,9 +28,9 @@
 #       fromJSON/contains, and whose JSON-list literals are all hosted labels.
 # A job-level `uses:` (reusable workflow) fails: its runner is not visible here.
 # On top: the gate jobs keep their ids (= check names), events and guards (G1-G5), the hosted
-# pull_request-only cargo cache step keeps its `if:` and its SHA pin (G7), and bench.yml's
-# events are pinned (G6), as G2 pins ci.yml's.
-# Mutations M1-M22 below prove each rule rejects what it should.
+# pull_request-only cargo cache step keeps its `if:`, its SHA pin, its target shape and
+# `cache-bin: "false"` (G7), and bench.yml's events are pinned (G6), as G2 pins ci.yml's.
+# Mutations M1-M24 below prove each rule rejects what it should.
 # Plain `python3` (not -I), as in ci/test-guard-workflow.sh; missing PyYAML fails closed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -194,7 +194,9 @@ def check(docs):
             found.append(f"G5 {path} job {jid}: push/workflow_dispatch runner is {m.group(2)}, not {GOKO}")
     # G7: the hosted pull_request-only cargo cache step: present once, SHA-pinned, after the
     # ensure-target-dir step and before the first cargo command, gated on pull_request so it can
-    # never run on the self-hosted goko runner (push/workflow_dispatch), caching CARGO_TARGET_DIR.
+    # never run on the self-hosted goko runner (push/workflow_dispatch), caching CARGO_TARGET_DIR
+    # via cache-directories (an absolute workspaces target is nested by path.join in v2.9.3) and
+    # leaving cache-bin off.
     check_job = jobs.get("check")
     check_steps = check_job.get("steps") if isinstance(check_job, dict) else None
     if not isinstance(check_steps, list):
@@ -221,6 +223,14 @@ def check(docs):
             found.append("G7 ci.yml check cache step must come before the first cargo command")
         if (cstep.get("with") or {}).get("cache-directories") != "${{ env.CARGO_TARGET_DIR }}":
             found.append("G7 ci.yml check cache step must cache env.CARGO_TARGET_DIR")
+        cwith = cstep.get("with") or {}
+        if cwith.get("cache-targets") != "false":
+            found.append(
+                f"G7 ci.yml check cache step must keep cache-targets 'false', got {cwith.get('cache-targets')!r}")
+        if "workspaces" in cwith:
+            found.append("G7 ci.yml check cache step must not set workspaces (path.join nests an absolute target)")
+        if cwith.get("cache-bin") != "false":
+            found.append(f"G7 ci.yml check cache step must set cache-bin 'false', got {cwith.get('cache-bin')!r}")
     return found
 
 
@@ -348,10 +358,20 @@ def cache_wrong_dir(doc):
     cache_step(doc)["with"]["cache-directories"] = ""
 
 
+def cache_targets_flipped(doc):
+    cache_step(doc)["with"]["cache-targets"] = "true"
+
+
+def cache_bin_on(doc):
+    cache_step(doc)["with"]["cache-bin"] = "true"
+
+
 mutate("M19 cache step if dropped (would run on goko)", CI, cache_drop_if, "G7")
 mutate("M20 cache step condition broadened to all but push", CI, cache_broaden_if, "G7")
 mutate("M21 cache action not SHA-pinned", CI, cache_unpin, "G7")
 mutate("M22 cache step stops caching CARGO_TARGET_DIR", CI, cache_wrong_dir, "G7")
+mutate("M23 cache-targets flipped alone", CI, cache_targets_flipped, "G7")
+mutate("M24 cache-bin turned on", CI, cache_bin_on, "G7")
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")

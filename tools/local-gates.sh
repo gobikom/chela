@@ -385,10 +385,13 @@ def refusals(doc, job, steps, run_steps, skipped):
                     found.append(f"step uses {uses!r}: keys"
                                  f" {sorted(map(str, set(step) - {'uses', 'name', 'id', 'if', 'with'}))}"
                                  " are not supported")
-                elif set(step["with"]) - {"cache-targets", "cache-directories"}:
+                elif set(step["with"]) - {"cache-targets", "cache-directories", "cache-bin"}:
                     found.append(f"step uses {uses!r}: with keys"
-                                 f" {sorted(map(str, set(step['with']) - {'cache-targets', 'cache-directories'}))}"
+                                 f" {sorted(map(str, set(step['with']) - {'cache-targets', 'cache-directories', 'cache-bin'}))}"
                                  " are not supported")
+            elif uses.startswith("Swatinem/rust-cache@"):
+                found.append(f"step uses {uses!r}: cache action must be pinned to a 40-hex"
+                             " commit SHA")
             else:
                 found.append(f"step uses {step.get('uses')!r}: only actions/checkout is"
                              " supported")
