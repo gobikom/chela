@@ -400,10 +400,11 @@ fn run_exec_claude(
             )
         }
     };
-    let subagent = match crate::resolve_startup_confinement(&defaults, &config) {
-        Ok(resolved) => resolved.subagent,
-        Err(_) => return refuse(err, "confinement"),
-    };
+    let subagent =
+        match crate::resolve_startup_confinement(&defaults, &config, crate::LegacyRoots::Exclude) {
+            Ok(resolved) => resolved.subagent,
+            Err(_) => return refuse(err, "confinement"),
+        };
     if confinement_required(&config, subagent) {
         return refuse(err, "confinement");
     }
