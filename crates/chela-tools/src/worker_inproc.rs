@@ -955,9 +955,9 @@ mod tests {
             "p6e2a-t1",
             &logging(
                 "echo $$ > \"$(dirname \"$0\")/pid\"\n\
-                 echo '{\"type\":\"tool_call\",\"name\":\"Read\"}' >> \"$L\"\n\
+                 printf '{\"agent\":\"%s\",\"type\":\"tool_call\",\"name\":\"Read\"}\\n' \"$CHELA_AGENT_ID\" >> \"$L\"\n\
                  while [ ! -f \"$(dirname \"$0\")/go\" ]; do sleep 0.02; done\n\
-                 echo '{\"type\":\"tool_result\"}' >> \"$L\"\n\
+                 printf '{\"agent\":\"%s\",\"type\":\"tool_result\"}\\n' \"$CHELA_AGENT_ID\" >> \"$L\"\n\
                  while :; do sleep 0.05; done",
             ),
         );
@@ -1011,7 +1011,7 @@ mod tests {
             "p6e2a-t3",
             &logging(
                 "echo $$ > \"$(dirname \"$0\")/pid\"\n\
-                 while :; do echo '{\"type\":\"heartbeat\"}' >> \"$L\"; sleep 0.05; done",
+                 while :; do printf '{\"agent\":\"%s\",\"type\":\"heartbeat\"}\\n' \"$CHELA_AGENT_ID\" >> \"$L\"; sleep 0.05; done",
             ),
         );
         let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(3, &spec_for(CALL)));
