@@ -34,7 +34,7 @@
 //! A [`Job`] carries no lease token ([`Lease`] stays in the supervisor). The supervisor
 //! completes/block/refuses from `leased` or `running` with the lease it was given.
 
-use crate::capability::{check_enforceable, Ceiling, Granted, Request};
+use crate::capability::{Ceiling, Granted, Request};
 use crate::gate::{sanitize_reason, Composed, GateCtx, GateDecision, GatePoint, Verdict};
 use crate::worker::{
     CadenceClock, Collected, DispatchId, Job, Liveness, NudgeCtx, NudgeOutcome, Worker,
@@ -536,9 +536,9 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         // X4 (chela#43 P4-a): a dimension the grant needs and the worker cannot enforce is
         // refused before `ledger.start`, `dispatch_started` and `worker.dispatch`. Dropping
         // the freshly admitted `granted` refunds its task-budget carve (Carve's Drop).
-        if let Err(what) = check_enforceable(granted.needs(), self.worker.enforces()) {
-            return Err(format!("unenforceable:{what}"));
-        }
+        // P4-c2: the worker's own admission hook decides (default = the X4 check above);
+        // a gate-only foreign worker admits a grant only when `foreign_admissible()`.
+        self.worker.admit(&granted)?;
         let active = self.active.as_mut().expect("active");
         if let Stage::Starting { grant, .. } = &mut active.stage {
             *grant = Some(Box::new(granted));
@@ -5885,5 +5885,183 @@ mod tests {
                 "{token}: no secret in ledger"
             );
         }
+    }
+
+    // ---- chela#43 P4-c2: worker-level admission hook (C1, C2) ----
+
+    /// A worker wrapping a `FakeWorker` whose `admit` returns `answer` (recording dispatch
+    /// calls), so a test can prove the supervisor asks the hook and acts on its answer.
+    struct AdmitWorker {
+        inner: FakeWorker,
+        answer: Result<(), String>,
+        dispatches: Arc<AtomicUsize>,
+    }
+
+    impl Worker for AdmitWorker {
+        type Handle = crate::worker::FakeHandle;
+
+        fn kind(&self) -> &'static str {
+            self.inner.kind()
+        }
+
+        fn enforces(&self) -> Enforces {
+            self.inner.enforces()
+        }
+
+        fn admit(&self, _granted: &Granted) -> Result<(), String> {
+            self.answer.clone()
+        }
+
+        fn dispatch(&mut self, job: &Job, grant: Granted) -> Result<Self::Handle, WorkerError> {
+            self.dispatches.fetch_add(1, Ordering::SeqCst);
+            self.inner.dispatch(job, grant)
+        }
+
+        fn heartbeat(&mut self, h: &Self::Handle) -> Liveness {
+            self.inner.heartbeat(h)
+        }
+
+        fn cancel(&mut self, h: &Self::Handle) -> Result<(), WorkerError> {
+            self.inner.cancel(h)
+        }
+
+        fn collect(&mut self, h: &Self::Handle) -> Collected {
+            self.inner.collect(h)
+        }
+
+        fn nudge(&mut self, h: &Self::Handle, ctx: &NudgeCtx) -> NudgeOutcome {
+            self.inner.nudge(h, ctx)
+        }
+    }
+
+    /// C1: a worker with `Enforces::NONE` keeps the default `admit` = the X4 check: refused
+    /// `unenforceable:budget` for a carved grant and `unenforceable:tools` for an uncapped
+    /// one; an `Enforces::ALL` worker admits both; the supervisor still refuses the weak
+    /// worker before any dispatch.
+    #[test]
+    fn p4c2_c1_default_admit_is_the_x4_check() {
+        use crate::capability::Enforces;
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = BudgetLedger::new(dir.path().join("budget.db"), 1_000_000);
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(100)));
+        let (carved, _) = ceiling().with_budget(Arc::clone(&guard), 0.5);
+        let weak = FakeWorker::new("fake").with_enforces(Enforces::NONE);
+        let strong = FakeWorker::new("fake");
+        let g = carved.admit(&Request::default()).expect("admit carved");
+        assert_eq!(
+            Worker::admit(&weak, &g),
+            Err("unenforceable:budget".to_owned())
+        );
+        assert_eq!(Worker::admit(&strong, &g), Ok(()));
+        drop(g);
+        let g2 = uncapped_ceiling()
+            .admit(&Request::default())
+            .expect("admit uncapped");
+        assert_eq!(
+            Worker::admit(&weak, &g2),
+            Err("unenforceable:tools".to_owned())
+        );
+        assert_eq!(Worker::admit(&strong, &g2), Ok(()));
+        drop(g2);
+        let (outcome, status, reason, dispatched, _ev) = run_one(
+            &uncapped_ceiling(),
+            FakeWorker::new("fake").with_enforces(Enforces::NONE),
+            "{}",
+            "p4c2-c1",
+        );
+        assert!(matches!(outcome, TickOutcome::Refused(_)), "{outcome:?}");
+        assert_eq!(status, TaskStatus::Failed);
+        assert_eq!(reason.as_deref(), Some("unenforceable:tools"));
+        assert_eq!(dispatched, 0, "the weak worker saw no dispatch");
+    }
+
+    /// C2: an override of `Worker::admit` decides: `Ok` dispatches a grant the default X4
+    /// check would have refused (a budget-carved grant on an `Enforces::NONE` worker), and
+    /// `Err("x")` is refused with reason `x`, 0 dispatches, and the carve refunded.
+    #[test]
+    fn p4c2_c2_worker_admit_override_decides_and_refusal_refunds_carve() {
+        use crate::capability::Enforces;
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = BudgetLedger::new(dir.path().join("budget.db"), 1_000_000);
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(100)));
+        let (carved, _) = ceiling().with_budget(Arc::clone(&guard), 0.5);
+
+        // Ok override: dispatched despite the default X4 refusal (`budget` on a NONE worker).
+        let path_ok = db_file(&dir, "p4c2-c2-ok");
+        let mut db_ok = open(&path_ok);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id_ok = submit(&mut db_ok, &clock, &cwd, "q", "{}", 3);
+        let cadence = FakeCadence::new(0);
+        let ok_dispatches = Arc::new(AtomicUsize::new(0));
+        let worker_ok = AdmitWorker {
+            inner: FakeWorker::new("fake")
+                .with_enforces(Enforces::NONE)
+                .script(FakeDispatch::result(
+                    &[],
+                    result(WorkerStatus::Completed, "done", "ok"),
+                )),
+            answer: Ok(()),
+            dispatches: Arc::clone(&ok_dispatches),
+        };
+        let mut sup_ok = Supervisor::new(
+            Ledger::new(&mut db_ok, &clock),
+            &carved,
+            worker_ok,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup_ok.tick().unwrap(), TickOutcome::Dispatched(id_ok));
+        assert_eq!(
+            ok_dispatches.load(Ordering::SeqCst),
+            1,
+            "override Ok dispatched"
+        );
+        assert_eq!(
+            guard.remaining(),
+            Some(100),
+            "the FakeWorker dropped the grant and refunded the carve"
+        );
+        drop(sup_ok);
+
+        // Err("x") override: refused with exactly "x", nothing dispatched, carve refunded.
+        let path_err = db_file(&dir, "p4c2-c2-err");
+        let mut db_err = open(&path_err);
+        let id_err = submit(&mut db_err, &clock, &cwd, "q", "{}", 3);
+        let err_dispatches = Arc::new(AtomicUsize::new(0));
+        let worker_err = AdmitWorker {
+            inner: FakeWorker::new("fake").with_enforces(Enforces::NONE),
+            answer: Err("x".to_owned()),
+            dispatches: Arc::clone(&err_dispatches),
+        };
+        let mut sup_err = Supervisor::new(
+            Ledger::new(&mut db_err, &clock),
+            &carved,
+            worker_err,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let outcome = sup_err.tick().unwrap();
+        assert!(matches!(outcome, TickOutcome::Refused(_)), "{outcome:?}");
+        let row = task_row(&open(&path_err), id_err);
+        assert_eq!(row.status, TaskStatus::Failed);
+        assert_eq!(row.reason.as_deref(), Some("x"));
+        assert_eq!(
+            err_dispatches.load(Ordering::SeqCst),
+            0,
+            "nothing dispatched"
+        );
+        assert_eq!(
+            guard.remaining(),
+            Some(100),
+            "the refused grant dropped and refunded the carve"
+        );
+        let ev = ledger::events(&open(&path_err), id_err).unwrap();
+        assert_eq!(transitions(&ev), ["queued", "leased", "failed"]);
+        assert!(dispatch_started(&ev).is_empty(), "no dispatch_started row");
     }
 }
