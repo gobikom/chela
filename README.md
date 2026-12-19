@@ -777,15 +777,19 @@ MCP-discovered tool names and `msg_send` are not included.
 
 ### Irreversible actions in supervised children
 
-Ledger-supervised Chela children deny model-requested `bash` calls classified as irreversible,
-even if normal policy or session approval allows them. This covers `git push`, `gh pr merge`,
-`gh release create/delete/edit/upload`, `gh repo delete`, and `gh api` with an explicit write
-method or field/input flags. The model receives `gate.irreversible` and can continue.
+Ledger-supervised Chela children deny model-requested command tool calls (`bash` and
+`monitor_start`) classified as irreversible, even if normal policy or session approval allows
+them. This covers `git push`, `gh pr merge`, `gh release create/delete/edit/upload`, `gh repo delete`,
+and `gh api` with a write method (POST, PUT, PATCH, DELETE) or field/input flags. The model receives
+`gate.irreversible` and can continue.
 
-This is a fail-closed rule for **matches** in a best-effort token scan, not a shell security
-boundary. Quoted text can overmatch; variable indirection, shell quoting, line continuations,
-and indirect invocations can hide work from the scan. Ordinary sessions, other tools and foreign
-workers (`exec-claude`) are not covered. Supervisor approval for these actions comes in P5-c2b.
+This is a best-effort token scan, not a shell security boundary. It recognizes command separators
+(including grouping, command substitution, pipes, backgrounding, and redirection), trims quotes
+at token edges, and skips `gh` repository and hostname options before the action. Over-matching
+is intentional: `git commit -m "fix push logic"` and `git push --dry-run` can both be denied.
+The scan does not resolve variables, quotes or escapes within a token, line continuations, aliases,
+or indirect invocations such as scripts. Ordinary sessions, non-command tools, and foreign workers
+(`exec-claude`) are not covered. Supervisor approval for these actions comes in P5-c2b.
 
 ## Operator mailbox
 

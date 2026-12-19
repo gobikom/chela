@@ -1790,39 +1790,66 @@ impl PolicyEngine for GitSafetyPolicy {
     }
 }
 
-/// Classify known irreversible bash actions. A best-effort whitespace token scan,
+/// Classify known irreversible command-tool actions. This is a best-effort token scan,
 /// not a shell parser or security boundary. It can overmatch quoted text and miss
-/// variable indirection, shell quoting, line continuations and indirect invocations
-/// (e.g. scripts). Literal path-qualified git/gh binaries are matched by basename.
+/// variables, quoting or escapes within a token, line continuations and indirect
+/// invocations (e.g. aliases and scripts). Path-qualified git/gh match by basename.
 #[must_use]
 pub fn irreversible_action(tool: &str, input: &Value) -> Option<&'static str> {
-    if tool != "bash" {
+    if !is_command_tool(tool) {
         return None;
     }
     let command = input.get("command")?.as_str()?;
-    for segment in command.split([';', '|', '\n']).flat_map(|s| s.split("&&")) {
-        let tokens: Vec<_> = segment.split_whitespace().collect();
-        let push = tokens
-            .iter()
-            .rposition(|arg| arg.trim_matches(['\'', '"']) == "push");
+    for segment in command.split([';', '&', '|', '\n', '(', ')', '`', '>', '<']) {
+        let tokens: Vec<_> = segment
+            .split_whitespace()
+            .map(|arg| arg.trim_matches(['\'', '"']))
+            .collect();
+        let push = tokens.iter().rposition(|&arg| arg == "push");
         for (i, token) in tokens.iter().enumerate() {
-            let binary = token.trim_matches(['\'', '"']).rsplit('/').next();
-            let args = &tokens[i + 1..];
-            match (binary, args) {
-                (Some("git"), _) if push.is_some_and(|push| push > i) => return Some("git_push"),
-                (Some("gh"), ["pr", "merge", ..]) => return Some("gh_pr_merge"),
-                (Some("gh"), ["release", "create" | "delete" | "edit" | "upload", ..]) => {
-                    return Some("gh_release")
-                }
-                (Some("gh"), ["repo", "delete", ..]) => return Some("gh_repo_delete"),
-                (Some("gh"), ["api", rest @ ..]) if gh_api_writes(rest) => {
-                    return Some("gh_api_write")
+            match token.rsplit('/').next() {
+                Some("git") if push.is_some_and(|push| push > i) => return Some("git_push"),
+                Some("gh") => {
+                    if let Some(action) = gh_irreversible_action(&tokens[i + 1..]) {
+                        return Some(action);
+                    }
                 }
                 _ => {}
             }
         }
     }
     None
+}
+
+fn gh_irreversible_action(mut args: &[&str]) -> Option<&'static str> {
+    fn next_word<'a>(args: &mut &[&'a str]) -> Option<&'a str> {
+        while let Some((&arg, rest)) = args.split_first() {
+            *args = rest;
+            match arg.split_once('=') {
+                None if matches!(arg, "-R" | "--repo" | "--hostname") => {
+                    *args = args.get(1..)?;
+                }
+                Some(("-R" | "--repo" | "--hostname", _)) => {}
+                _ if arg.starts_with("-R") => {} // attached repository value
+                _ => return Some(arg),
+            }
+        }
+        None
+    }
+    match next_word(&mut args)? {
+        "pr" if next_word(&mut args) == Some("merge") => Some("gh_pr_merge"),
+        "release"
+            if matches!(
+                next_word(&mut args),
+                Some("create" | "delete" | "edit" | "upload")
+            ) =>
+        {
+            Some("gh_release")
+        }
+        "repo" if next_word(&mut args) == Some("delete") => Some("gh_repo_delete"),
+        "api" if gh_api_writes(args) => Some("gh_api_write"),
+        _ => None,
+    }
 }
 
 fn gh_api_writes(args: &[&str]) -> bool {
@@ -1838,6 +1865,7 @@ fn gh_api_writes(args: &[&str]) -> bool {
             "-X" | "--method" => args.get(i + 1).copied(),
             _ => arg
                 .strip_prefix("--method=")
+                .or_else(|| arg.strip_prefix("-X="))
                 .or_else(|| arg.strip_prefix("-X")),
         };
         method.is_some_and(|m| {
@@ -2971,11 +2999,28 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 mod tests {
     #[test]
     fn p5c2a_t1_classifier_positive() {
+        let mut mismatches = Vec::new();
         for (command, action) in [
             ("git push origin feat", "git_push"),
             ("/usr/bin/git -C x push", "git_push"),
             ("cd a && git push", "git_push"),
             ("echo \"git push\"", "git_push"),
+            ("git commit -m 'fix push logic'", "git_push"),
+            ("git push --dry-run", "git_push"),
+            ("(cd x && git push)", "git_push"),
+            ("$(git push)", "git_push"),
+            ("`git push`", "git_push"),
+            ("git push&", "git_push"),
+            ("git push>log", "git_push"),
+            ("git push<input", "git_push"),
+            ("git push|cat", "git_push"),
+            ("gh 'pr' 'merge'", "gh_pr_merge"),
+            ("bash -c 'gh pr merge'", "gh_pr_merge"),
+            ("gh -R o/r pr merge 1", "gh_pr_merge"),
+            ("gh pr -R o/r merge 1", "gh_pr_merge"),
+            ("gh pr --repo=o/r merge 1", "gh_pr_merge"),
+            ("gh release -R o/r delete", "gh_release"),
+            ("gh --hostname h api endpoint -X=PUT", "gh_api_write"),
             ("x; gh pr merge 1", "gh_pr_merge"),
             ("x\n/opt/bin/gh release upload v1 file", "gh_release"),
             ("gh release create v1", "gh_release"),
@@ -2986,6 +3031,9 @@ mod tests {
             ("gh api endpoint --method=Patch", "gh_api_write"),
             ("gh api endpoint -XPUT", "gh_api_write"),
             ("gh api endpoint --method POST", "gh_api_write"),
+            ("gh api endpoint -X=POST", "gh_api_write"),
+            ("gh api endpoint -X=PATCH", "gh_api_write"),
+            ("gh api endpoint -X=DELETE", "gh_api_write"),
             ("gh api endpoint -f base=main", "gh_api_write"),
             ("gh api endpoint -Ffield=value", "gh_api_write"),
             ("gh api endpoint --field a=b", "gh_api_write"),
@@ -2993,12 +3041,25 @@ mod tests {
             ("x | gh api endpoint --input payload.json", "gh_api_write"),
         ] {
             let input = serde_json::json!({"command": command});
-            assert_eq!(
-                super::irreversible_action("bash", &input),
-                Some(action),
-                "{command}"
-            );
+            for tool in super::COMMAND_TOOLS {
+                let actual = super::irreversible_action(tool, &input);
+                if actual != Some(action) {
+                    mismatches.push(format!("{tool}: {command:?}: {actual:?} != {action}"));
+                }
+            }
         }
+        for tool in super::COMMAND_TOOLS {
+            for separator in ["&&", "|", "\n"] {
+                let isolated =
+                    serde_json::json!({"command": format!("git status{separator}echo push")});
+                assert_eq!(
+                    super::irreversible_action(tool, &isolated),
+                    None,
+                    "separator {separator:?}"
+                );
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     #[test]

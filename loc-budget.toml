@@ -2454,10 +2454,9 @@ chela = 21964
 # 107700 -> 107776 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +76, the chela-kernel (+29) and chela (+47) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # #206 merged with origin/main 9a41baa3: total 110495 to 110510, this PR adds 15 over its base 110465. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 [total]
-# sync main 22f4a39 merged with origin/main 22f4a39d: total 110574 to 110655, this PR adds 81 over its base 110510. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 110655
-# P5-c2a (Refs #43): exact +81, kernel +25 and policy +56 (within its existing crate cap).
-[total]
+# P5-c2a (Refs #43): exact +108 over merged main 110574 (kernel +25, policy +83); round-one fixes add 27 policy LOC.
+max = 110682
+# Original P5-c2a implementation: exact +81, kernel +25 and policy +56 (within its existing crate cap).
 # sync main 205a595 merged with origin/main 205a5951: total 110569 to 110574, this PR adds 5 over its base 110510. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 110510 -> 110515 (chela#180, Refs #43): exact +5 in chela-kernel, measured via scripts/loc-gate.sh.
 # 110545 -> 110569 (chela#203 round 1, Refs #43): +24 in chela-kernel, measured via scripts/loc-gate.sh.

@@ -3888,7 +3888,7 @@ where
         );
         // Classify the effective input after any edit and all approval answers.
         if self.ledger_supervised
-            && tool_name == "bash"
+            && chela_policy::is_command_tool(tool_name)
             && matches!(decision, PolicyDecision::Allow)
         {
             if let Ok(parsed) = serde_json::from_str(&input) {
@@ -22037,6 +22037,57 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 matches!(&result.tool_results[0].blocks[0], ContentBlock::ToolResult { is_error: true, output, .. }
                 if output == "irreversible_requires_human:git_push")
             );
+        }
+
+        #[test]
+        fn p5c2a_supervised_monitor_start_denied() {
+            let mut runtime = gate_runtime(vec![("one", "monitor_start", bash(PUSH))], true);
+            let result = runtime.run_turn("go").unwrap();
+            assert!(runtime.tool_executor.ran.is_empty());
+            assert!(
+                matches!(&result.tool_results[0].blocks[0], ContentBlock::ToolResult { is_error: true, output, .. }
+                if output == "irreversible_requires_human:git_push")
+            );
+            assert_irreversible(
+                runtime
+                    .decide_with_approval("monitor_start", bash(PUSH), None)
+                    .0,
+            );
+        }
+
+        #[test]
+        fn p5c2a_runtime_reads_parent_call_id() {
+            const KEY: &str = "CHELA_PARENT_CALL_ID";
+            struct Restore(Option<std::ffi::OsString>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    match &self.0 {
+                        Some(old) => std::env::set_var(KEY, old),
+                        None => std::env::remove_var(KEY),
+                    }
+                }
+            }
+            let _lock = crate::test_env_lock();
+            let _restore = Restore(std::env::var_os(KEY));
+            for id in ["ledger-1-d", "call-x"] {
+                std::env::set_var(KEY, id);
+                let mut runtime = ConversationRuntime::new(
+                    Session::new(),
+                    ToolsThenText {
+                        tools: vec![],
+                        calls: 0,
+                    },
+                    GateExec::default(),
+                    Box::new(chela_policy::GitSafetyPolicy) as Box<dyn PolicyEngine>,
+                    vec![],
+                );
+                let decision = runtime.decide_with_approval("bash", bash(PUSH), None).0;
+                if id.starts_with("ledger-") {
+                    assert_irreversible(decision);
+                } else {
+                    assert!(matches!(decision, PolicyDecision::Allow));
+                }
+            }
         }
 
         #[test]
