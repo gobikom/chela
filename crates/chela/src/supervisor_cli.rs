@@ -155,8 +155,8 @@ fn exit_for(token: &CancellationToken, exit: SupervisorExit) -> SupervisorExit {
     if token.is_cancelled() { SupervisorExit::Signal } else { exit }
 }
 
-/// The cancelled-token gate (loop top and immediately before `tick()`): idle -> 130 at once;
-/// an active dispatch gets the grace period, then 130 and a drop of the worker.
+/// Check cancellation before each tick: idle exits immediately with 130;
+/// an active dispatch gets the grace period before the worker is dropped and the loop exits.
 #[rustfmt::skip] // compact: chela crate LOC budget
 fn cancelled_signal(token: &CancellationToken, active: bool, grace_deadline: &mut Option<Instant>, grace: Duration, stderr: &mut dyn Write, redactor: &SecretRedactor) -> Option<SupervisorExit> {
     if !token.is_cancelled() { return None; }
@@ -291,13 +291,10 @@ pub(crate) fn run(options: SupervisorCliOptions) -> SupervisorExit {
     exit
 }
 
-/// Whether confinement is required for this run (chela#43 P4-c3 / #196): a filesystem-
-/// confinement sandbox preset is configured, the process itself is a confinement-scoped
-/// subagent (the `subagent` flag `resolve_startup_confinement` reports), or the operator
-/// set `CHELA_REQUIRE_CONFINEMENT`. The env switch is read through the canonical
-/// `chela_tools::sandbox` parser (`confinement_required_by_env`: ASCII-only trim, an
-/// unrecognized value fails closed, as bash does) — never re-implemented here. The foreign
-/// `claude` child is unconfined by design (I6), so such a run may not start it.
+/// Return the first fixed diagnostic key requiring confinement: the rendered subagent
+/// marker, a filesystem-confining sandbox preset, or `CHELA_REQUIRE_CONFINEMENT`.
+/// The env switch uses the canonical fail-closed parser. The foreign child is unconfined
+/// by design (I6), so any matching key rules it out.
 fn confinement_key(config: &chela_kernel::ChelaConfig) -> Option<&'static str> {
     use chela_kernel::config::SandboxPreset;
     if std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some() {
@@ -411,6 +408,10 @@ fn run_exec_claude(
         return refuse(err, &format!("unenforceable:foreign:{what}"), key);
     }
     drop(grant);
+    // Retain shared task-state and mailbox initialization, but only after admission.
+    if crate::resolve_startup_confinement(&defaults, &config, redactor).is_err() {
+        return refuse(err, "confinement", None);
+    }
     let _ = err.write_all(redactor_note);
     if let Err(error) = chela_tools::install_session_root() {
         say(
@@ -1386,6 +1387,9 @@ mod tests {
 
     #[test]
     fn f184_foreign_paid_ledger_error_refuses_admission() {
+        let _lock = crate::tests::test_env_lock();
+        let _confinement = crate::tests::EnvVarGuard::unset("CHELA_REQUIRE_CONFINEMENT");
+        let _subagent = crate::tests::EnvVarGuard::unset(chela_kernel::capability::SUBAGENT_ENV);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let mut config = chela_kernel::ChelaConfig::defaults_in(dir.path());

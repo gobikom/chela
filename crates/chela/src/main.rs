@@ -4294,8 +4294,8 @@ fn subagent_ceiling(
             ceiling
         }
     };
-    for tool in ceiling.dropped_tools() {
-        eprintln!("[agents] WARNING: tool {tool:?} is not one CLI token: no subagent gets it");
+    if !ceiling.dropped_tools().is_empty() {
+        eprintln!("[agents] WARNING: discarded tool names that are not single CLI tokens; no subagent gets them");
     }
     Ok(ceiling)
 }
@@ -16562,7 +16562,7 @@ truncated-stream gap"
     }
 
     /// Serialises tests that mutate `CHELA_HOME`, which credential auto-detect reads.
-    fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         LOCK.get_or_init(|| std::sync::Mutex::new(()))
             .lock()
@@ -16573,7 +16573,7 @@ truncated-stream gap"
     /// it panics partway through — a bare "restore at the end of the function" leaves the
     /// real env pointed at a (possibly deleted) temp dir for every later test if an
     /// assertion in between panics. Mirrors `chela_providers::client::PinnedCredentialSources`.
-    struct EnvVarGuard {
+    pub(super) struct EnvVarGuard {
         key: &'static str,
         previous: Option<std::ffi::OsString>,
     }
@@ -16596,7 +16596,7 @@ truncated-stream gap"
         /// straight from the environment, and a dev box that exports them (this
         /// ops server runs Claude Code) makes the "nothing exists yet"
         /// precondition false no matter how many HOMEs are redirected.
-        fn unset(key: &'static str) -> Self {
+        pub(super) fn unset(key: &'static str) -> Self {
             let previous = std::env::var_os(key);
             std::env::remove_var(key);
             Self { key, previous }
@@ -23343,6 +23343,23 @@ mod p3b1b_ceiling_tests {
         ConfinementContext::with_trusted(roots.collect()).unwrap()
     }
 
+    #[test]
+    fn f213_dropped_tool_warning_uses_a_fixed_message() {
+        let body = include_str!("main.rs")
+            .split_once("\nfn subagent_ceiling(")
+            .unwrap()
+            .1;
+        let body = body.split_once("\n}\n").unwrap().0;
+        let warning = body
+            .lines()
+            .find(|line| line.contains("no subagent gets"))
+            .unwrap();
+        assert_eq!(
+            warning.trim(),
+            r#"eprintln!("[agents] WARNING: discarded tool names that are not single CLI tokens; no subagent gets them");"#
+        );
+    }
+
     /// `subagent_ceiling` with the policy auto-detected allow-all, no roots and no gh, tmux or
     /// approval set.
     fn plain(tools: &BTreeSet<String>) -> Ceiling {
@@ -23615,6 +23632,42 @@ mod p3b1b_ceiling_tests {
         }
     }
 
+    // This guard recognizes same-line calls (method or UFCS), not split-line expressions.
+    fn foreign_budget_markers(line: &str) -> impl Iterator<Item = &'static str> + '_ {
+        ["with_budget_uncapped(", "with_run_cap("]
+            .into_iter()
+            .filter(move |marker| !line.trim_start().starts_with("//") && line.contains(marker))
+    }
+
+    #[test]
+    fn f213_pin_scan_sees_production_after_inline_test_attribute() {
+        for src in [
+            "#[cfg(test)] use example::TestOnly;\nfn p() { ceiling.with_run_cap(); }",
+            "#[cfg(all(test, unix))] use example::TestOnly;\nfn p() { ceiling.with_run_cap(); }",
+        ] {
+            assert_eq!(
+                production_lines(src)
+                    .into_iter()
+                    .flat_map(foreign_budget_markers)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn f213_pin_scan_sees_qualified_budget_markers() {
+        let src =
+            "fn p(c: Ceiling) { Ceiling::with_run_cap(c); Ceiling::with_budget_uncapped(c); }";
+        assert_eq!(
+            production_lines(src)
+                .into_iter()
+                .flat_map(foreign_budget_markers)
+                .count(),
+            2
+        );
+    }
+
     /// chela#43 P4-c3 fix round 1 (M2): the in-process subagent ceiling never carries the
     /// foreign-only `budget_uncapped` / `run_capped` markers. With no guard its grant stays
     /// `NotWired` (budget needs enforcement and the parent's pinned budget env passes
@@ -23710,17 +23763,15 @@ mod p3b1b_ceiling_tests {
                     } else if line == "}" {
                         inside = false;
                     }
-                    for marker in [".with_budget_uncapped(", ".with_run_cap("] {
-                        if !line.trim_start().starts_with("//") && line.contains(marker) {
-                            assert!(inside, "foreign-only marker at {}: {line}", path.display());
-                            markers.push(marker);
-                        }
+                    for marker in foreign_budget_markers(line) {
+                        assert!(inside, "foreign-only marker at {}: {line}", path.display());
+                        markers.push(marker);
                     }
                 }
             }
         }
         markers.sort_unstable();
-        assert_eq!(markers, [".with_budget_uncapped(", ".with_run_cap("]);
+        assert_eq!(markers, ["with_budget_uncapped(", "with_run_cap("]);
     }
 
     /// Every tool the parent registers reaches the ceiling unchanged (no normalisation or
@@ -24016,14 +24067,19 @@ mod p3b1b_ceiling_tests {
             }
             if t.starts_with("#[cfg(test)]") || t.starts_with("#[cfg(all(test") {
                 let at = indent(line);
-                while lines
-                    .peek()
-                    .is_some_and(|l| l.trim_start().starts_with("#["))
-                {
-                    lines.next();
-                }
-                let header = lines.next().unwrap_or_default().trim_end();
-                if !(header.ends_with(';') || header.ends_with(',')) {
+                let inline = t.split_once(']').map_or("", |(_, tail)| tail.trim_start());
+                let header = if inline.is_empty() || inline.starts_with("//") {
+                    while lines
+                        .peek()
+                        .is_some_and(|l| l.trim_start().starts_with("#["))
+                    {
+                        lines.next();
+                    }
+                    lines.next().unwrap_or_default().trim_end()
+                } else {
+                    inline.split("//").next().unwrap().trim_end()
+                };
+                if !header.ends_with([';', ',', '}']) {
                     skip = Some(at);
                 }
                 continue;

@@ -649,6 +649,11 @@ fn p4c3_t10_exec_claude_completes_queued_task() {
     ]);
     let err = stderr_text(&out);
     assert_eq!(out.status.code(), Some(0), "stderr: {err}");
+    assert!(sb.0.join(".task-state").is_dir());
+    assert!(
+        sb.0.join("home/.task-state/ping-reply").is_dir(),
+        "admitted startup initializes the shared mailbox: {err}"
+    );
     assert!(
         err.contains(&format!("task {id} completed")),
         "stderr: {err}"
