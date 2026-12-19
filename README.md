@@ -761,7 +761,7 @@ and no `nudge` event or nudged line is emitted.
 With `ExecWorker`-launched children (`exec-chela`), a nudge is a mailbox message: the child writes
 its persisted session id to the per-dispatch `session-id` file the parent named in
 `CHELA_SESSION_ID_FILE` (once, create-new, 0600, never following or overwriting), and the parent
-mails the fixed text `[supervisor nudge <n>] no progress seen for <s>s. Continue the task, or
+mails the fixed text `[supervisor nudge <n>] no progress seen recently. Continue the task, or
 finish and report your result.` to that session with dedupe key `nudge:<dispatch_id>:<n>`. The
 child reads mail at its next turn boundary, never mid tool call; mail is a notification, not
 authority. A child that never reaches a turn boundary is not interrupted. In-process workers have

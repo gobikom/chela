@@ -655,15 +655,16 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
             Ok(meta) if meta.is_file() => {}
             _ => return NudgeOutcome::Failed("no-store".to_owned()),
         }
-        let secs = ctx.stalled_ms / 1000;
         let mail = NewMail {
             addressed_session_id: session_id,
             sender: "supervisor".to_owned(),
             cwd: slot.cwd.clone(),
             cross_cwd: false,
             dedupe_key: Some(format!("nudge:{}:{}", ctx.dispatch_id, ctx.n)),
+            // Dedupe-stable body (R1 I1): a function of `n` only, never the measured stall,
+            // so a retry of the same `(dispatch_id, n)` reuses the same row (byte-equal).
             body: format!(
-                "[supervisor nudge {n}] no progress seen for {secs}s. Continue the task, or finish and report your result.",
+                "[supervisor nudge {n}] no progress seen recently. Continue the task, or finish and report your result.",
                 n = ctx.n
             ),
         };
@@ -672,6 +673,10 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
         match sent {
             Ok(_) => NudgeOutcome::Delivered,
             Err(MailError::UnknownRecipient) => NudgeOutcome::Failed("unknown-session".to_owned()),
+            // Belt and braces (R1 I1): the sender is the fixed `supervisor` and the key is
+            // per-`(dispatch_id, n)`, so a prior row with this identity can only be an
+            // earlier delivery of this same nudge.
+            Err(MailError::DedupeConflict { .. }) => NudgeOutcome::Delivered,
             Err(_) => NudgeOutcome::Failed("mail-error".to_owned()),
         }
     }
@@ -1575,6 +1580,11 @@ mod tests {
 
     // ---- P6-e2b: parent nudge delivery (N5–N13) ----
 
+    /// A fixture child that stays alive until the test cancels and reaps it (R1 CI race:
+    /// `exit 0` let the dispatch thread drop its scratch dir before the test wrote the
+    /// session-id file there).
+    const ALIVE_CHILD: &str = "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30\n";
+
     fn nudge_ctx(job: &Job, n: u32, stalled_ms: u64) -> NudgeCtx {
         NudgeCtx {
             task_id: job.task_id,
@@ -1615,13 +1625,24 @@ mod tests {
             .expect("count")
     }
 
+    /// Cancel a test's still-running child and prove it was stopped and reaped.
+    fn stop_and_reap<K: ExecKind>(worker: &mut ExecWorker<K>, handle: &ExecHandle, f: &Fixture) {
+        // Wait for the child to record its pid before cancelling: cancelling first would
+        // race the shell's `echo $$ > .../pid`, leaving assert_reaped nothing to check.
+        wait_for_file(&f.dir.join("pid"));
+        assert_eq!(worker.cancel(handle), Ok(()));
+        let r = wait_result_n(worker, handle, 20);
+        assert_eq!(r.status, WorkerStatus::Stopped, "{r:?}");
+        assert_reaped(f);
+    }
+
     /// N5 (B5): the child has not written its session-id file yet -> `no-session-yet`.
     #[test]
     fn p6e2b_n5_missing_session_id_file_is_no_session_yet() {
         let _lock = crate::test_env_lock();
         let home = tempfile::tempdir().unwrap();
         let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
-        let f = Fixture::new("p6e2b-n5", "exit 0");
+        let f = Fixture::new("p6e2b-n5", ALIVE_CHILD);
         let mut worker = worker_for(&f, None);
         let job = job(5, &spec("look", None));
         let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
@@ -1637,6 +1658,7 @@ mod tests {
             worker.nudge(&handle, &nudge_ctx(&job, 1, 1000)),
             NudgeOutcome::Failed("no-session-yet".to_owned())
         );
+        stop_and_reap(&mut worker, &handle, &f);
     }
 
     /// N6 (B6): empty, over 128 bytes, or bytes outside `[A-Za-z0-9_-]` -> `bad-session-id`.
@@ -1645,7 +1667,7 @@ mod tests {
         let _lock = crate::test_env_lock();
         let home = tempfile::tempdir().unwrap();
         let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
-        let f = Fixture::new("p6e2b-n6", "exit 0");
+        let f = Fixture::new("p6e2b-n6", ALIVE_CHILD);
         let mut worker = worker_for(&f, None);
         let job = job(6, &spec("look", None));
         let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
@@ -1672,6 +1694,7 @@ mod tests {
                 "bytes {bytes:?}"
             );
         }
+        stop_and_reap(&mut worker, &handle, &f);
     }
 
     /// N7 (B7): a symlink (live or dangling) or a non-regular file at the session-id path is
@@ -1681,7 +1704,7 @@ mod tests {
         let _lock = crate::test_env_lock();
         let home = tempfile::tempdir().unwrap();
         let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
-        let f = Fixture::new("p6e2b-n7", "exit 0");
+        let f = Fixture::new("p6e2b-n7", ALIVE_CHILD);
         let mut worker = worker_for(&f, None);
         let job = job(7, &spec("look", None));
         let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
@@ -1713,6 +1736,7 @@ mod tests {
             NudgeOutcome::Failed("bad-session-id".to_owned()),
             "directory at path"
         );
+        stop_and_reap(&mut worker, &handle, &f);
     }
 
     /// N8 (B8): a missing sessions DB, or a non-file at its path, -> `no-store`.
@@ -1721,7 +1745,7 @@ mod tests {
         let _lock = crate::test_env_lock();
         let home = tempfile::tempdir().unwrap();
         let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
-        let f = Fixture::new("p6e2b-n8", "exit 0");
+        let f = Fixture::new("p6e2b-n8", ALIVE_CHILD);
         let mut worker = worker_for(&f, None);
         let job = job(8, &spec("look", None));
         let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
@@ -1738,6 +1762,7 @@ mod tests {
             NudgeOutcome::Failed("no-store".to_owned()),
             "sessions.db is a directory"
         );
+        stop_and_reap(&mut worker, &handle, &f);
     }
 
     /// N9 (B9): an id not in the store, or one stored in another cwd, -> `unknown-session`.
@@ -1746,7 +1771,7 @@ mod tests {
         let _lock = crate::test_env_lock();
         let home = tempfile::tempdir().unwrap();
         let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
-        let f = Fixture::new("p6e2b-n9", "exit 0");
+        let f = Fixture::new("p6e2b-n9", ALIVE_CHILD);
         let mut worker = worker_for(&f, None);
         let job = job(9, &spec("look", None));
         let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
@@ -1769,6 +1794,7 @@ mod tests {
             NudgeOutcome::Failed("unknown-session".to_owned()),
             "id not in the store"
         );
+        stop_and_reap(&mut worker, &handle, &f);
     }
 
     /// N10 (B10): any other mail failure is the closed `mail-error` token.
@@ -1777,7 +1803,7 @@ mod tests {
         let _lock = crate::test_env_lock();
         let home = tempfile::tempdir().unwrap();
         let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
-        let f = Fixture::new("p6e2b-n10", "exit 0");
+        let f = Fixture::new("p6e2b-n10", ALIVE_CHILD);
         let mut worker = worker_for(&f, None);
         let job = job(10, &spec("look", None));
         let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
@@ -1792,6 +1818,7 @@ mod tests {
             worker.nudge(&handle, &nudge_ctx(&job, 1, 1000)),
             NudgeOutcome::Failed("mail-error".to_owned())
         );
+        stop_and_reap(&mut worker, &handle, &f);
     }
 
     /// N11 (B11): a delivered nudge writes one mail row addressed to the child's session with
@@ -1801,7 +1828,7 @@ mod tests {
         let _lock = crate::test_env_lock();
         let home = tempfile::tempdir().unwrap();
         let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
-        let f = Fixture::new("p6e2b-n11", "exit 0");
+        let f = Fixture::new("p6e2b-n11", ALIVE_CHILD);
         let mut worker = worker_for(&f, None);
         let job = job(11, &spec("look", None));
         let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
@@ -1816,7 +1843,7 @@ mod tests {
         let row = only_mail_row(&db_path);
         assert_eq!(
             row.body,
-            "[supervisor nudge 1] no progress seen for 2s. Continue the task, or finish and report your result."
+            "[supervisor nudge 1] no progress seen recently. Continue the task, or finish and report your result."
         );
         assert!(!row.body.contains("SECRET"), "{}", row.body);
         assert!(
@@ -1833,6 +1860,7 @@ mod tests {
             Some(format!("nudge:{}:1", job.dispatch_id).as_str())
         );
         assert_eq!(row.state, mailbox::MailState::Pending);
+        stop_and_reap(&mut worker, &handle, &f);
     }
 
     /// N12 (B12): the same `(dispatch_id, n)` sent twice is `Delivered` both times and still
@@ -1842,7 +1870,7 @@ mod tests {
         let _lock = crate::test_env_lock();
         let home = tempfile::tempdir().unwrap();
         let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
-        let f = Fixture::new("p6e2b-n12", "exit 0");
+        let f = Fixture::new("p6e2b-n12", ALIVE_CHILD);
         let mut worker = worker_for(&f, None);
         let job = job(12, &spec("look", None));
         let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
@@ -1861,6 +1889,46 @@ mod tests {
             row.dedupe_key.as_deref(),
             Some(format!("nudge:{}:1", job.dispatch_id).as_str())
         );
+        stop_and_reap(&mut worker, &handle, &f);
+    }
+
+    /// N12b (R1 I1): the same `(dispatch_id, n)` nudged with a different measured stall is
+    /// still `Delivered` twice and one row, because the body depends on `n` only (a body
+    /// carrying the stall would be a `DedupeConflict`).
+    #[test]
+    fn p6e2b_n12b_same_dispatch_n_with_different_stalled_ms_is_delivered_and_one_row() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
+        let f = Fixture::new("p6e2b-n12b", ALIVE_CHILD);
+        let mut worker = worker_for(&f, None);
+        let job = job(12, &spec("look", None));
+        let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
+        let cwd = slot_cwd(&worker, &handle);
+        let parent = SessionStore::open_or_create(&home.path().join("sessions.db"), "m", &cwd)
+            .expect("store");
+        let path = session_id_path(&worker, &handle);
+        std::fs::write(&path, parent.session_id()).expect("session id");
+        let first = nudge_ctx(&job, 1, 1000);
+        let later = nudge_ctx(&job, 1, 1500);
+        assert_eq!(worker.nudge(&handle, &first), NudgeOutcome::Delivered);
+        assert_eq!(worker.nudge(&handle, &later), NudgeOutcome::Delivered);
+        let db_path = home.path().join("sessions.db");
+        assert_eq!(
+            mail_row_count(&db_path),
+            1,
+            "a stalled_ms change must not create a second row"
+        );
+        let row = only_mail_row(&db_path);
+        assert_eq!(
+            row.body,
+            "[supervisor nudge 1] no progress seen recently. Continue the task, or finish and report your result."
+        );
+        assert_eq!(
+            row.dedupe_key.as_deref(),
+            Some(format!("nudge:{}:1", job.dispatch_id).as_str())
+        );
+        stop_and_reap(&mut worker, &handle, &f);
     }
 
     /// A kind that keeps the default `session_id_file() == false` (no opt-in).
@@ -1897,7 +1965,7 @@ mod tests {
         let _lock = crate::test_env_lock();
         let home = tempfile::tempdir().unwrap();
         let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
-        let f = Fixture::new("p6e2b-n13", "exit 0");
+        let f = Fixture::new("p6e2b-n13", ALIVE_CHILD);
         let job_13 = job(13, &spec("look", None));
         let paths = ExecPaths {
             prompt_file: f.dir.join("prompt.md"),
@@ -1938,7 +2006,7 @@ mod tests {
             worker.heartbeat(&handle),
             Liveness::Alive { progressed: true }
         );
-        let _ = wait_result_n(&mut worker, &handle, 20);
+        stop_and_reap(&mut worker, &handle, &f);
     }
 
     /// `wait_result` for any kind.
