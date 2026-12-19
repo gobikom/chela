@@ -1901,6 +1901,8 @@ mod tests {
                 "CHELA_TASK_BUDGET_USD",
                 "CHELA_EVENT_LOG",
                 "CHELA_PARENT_CALL_ID",
+                // chela#43 P4-c3 / #196 M2: a foreign child gets no parent-pid watch key.
+                "CHELA_SUBAGENT_PARENT_PID",
             ] {
                 assert!(!env.contains_key(key), "{tag}: {key} leaked: {env:?}");
             }
