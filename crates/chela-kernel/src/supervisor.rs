@@ -36,7 +36,8 @@
 use crate::capability::{check_enforceable, Ceiling, Granted, Request};
 use crate::gate::{sanitize_reason, Composed, GateCtx, GateDecision, GatePoint, Verdict};
 use crate::worker::{
-    CadenceClock, Collected, DispatchId, Job, Liveness, Worker, WorkerError, WorkerResult,
+    CadenceClock, Collected, DispatchId, Job, Liveness, NudgeCtx, NudgeOutcome, Worker,
+    WorkerError, WorkerResult,
 };
 use chela_context::ledger::{EventKind, Lease, Ledger, LedgerError, Outcome, TaskStatus};
 use chela_context::WorkerStatus;
@@ -83,6 +84,36 @@ impl SupervisorConfig {
     }
 }
 
+/// A stall-nudge policy (P6-e): when a running worker reports `Alive { progressed: false }`
+/// continuously for `after_ms`, nudge it, at most `max` times per dispatch. Built through
+/// [`NudgePolicy::new`] so zero values cannot be constructed; without a policy installed
+/// via [`Supervisor::with_nudge`] no nudge call or `nudge` event ever happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NudgePolicy {
+    after_ms: u64,
+    max: u32,
+}
+
+impl NudgePolicy {
+    /// Build a policy; `after_ms` and `max` must both be positive.
+    ///
+    /// # Errors
+    /// [`SupervisorError::Config`] when `after_ms == 0` or `max == 0`.
+    pub fn new(after_ms: u64, max: u32) -> Result<Self, SupervisorError> {
+        if after_ms == 0 {
+            return Err(SupervisorError::Config(
+                "nudge after_ms must be positive".to_owned(),
+            ));
+        }
+        if max == 0 {
+            return Err(SupervisorError::Config(
+                "nudge max must be positive".to_owned(),
+            ));
+        }
+        Ok(Self { after_ms, max })
+    }
+}
+
 /// What one [`Supervisor::tick`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TickOutcome {
@@ -92,6 +123,10 @@ pub enum TickOutcome {
     Dispatched(i64),
     /// The lease was renewed: the worker was `Alive` and a ledger heartbeat was due.
     Renewed,
+    /// A stall nudge was attempted for this task id (P6-e) and no renewal happened this
+    /// tick. If a renewal was also due in the same tick the outcome is
+    /// [`TickOutcome::Renewed`] instead (the renewal is the safety-critical write).
+    Nudged(i64),
     /// The active dispatch's terminal completion was committed (`ledger.complete` succeeded,
     /// whatever the outcome: `Done` or `Failed`).
     Completed(i64),
@@ -174,6 +209,12 @@ enum Stage<H> {
         handle: H,
         /// Cadence clock reading of the last dispatch or successful ledger renewal.
         last_heartbeat_ms: u64,
+        /// Cadence clock reading of the last observed progress (`dispatch` or
+        /// `Alive { progressed: true }`) or the last nudge attempt; the stall window runs
+        /// from here.
+        last_progress_ms: u64,
+        /// How many nudges have been recorded for this dispatch (`nudge:<dispatch_id>:<n>`).
+        nudges_sent: u32,
     },
 }
 
@@ -210,6 +251,7 @@ pub struct Supervisor<'a, W: Worker> {
     cfg: SupervisorConfig,
     cadence: &'a dyn CadenceClock,
     gate: Composed,
+    nudge: Option<NudgePolicy>,
     active: Option<Active<W::Handle>>,
 }
 
@@ -339,6 +381,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             cfg,
             cadence,
             gate: Composed::new(Vec::new()),
+            nudge: None,
             active: None,
         })
     }
@@ -359,6 +402,15 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     #[must_use]
     pub fn with_gate(mut self, gate: Composed) -> Self {
         self.gate = gate;
+        self
+    }
+
+    /// Install the stall-nudge policy (P6-e). Without one (the default) the supervisor
+    /// never calls [`Worker::nudge`] and never writes a `nudge` ledger event; behaviour is
+    /// identical to a policy-less supervisor.
+    #[must_use]
+    pub fn with_nudge(mut self, policy: NudgePolicy) -> Self {
+        self.nudge = Some(policy);
         self
     }
 
@@ -560,6 +612,8 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                 active.stage = Stage::Running {
                     handle,
                     last_heartbeat_ms: now,
+                    last_progress_ms: now,
+                    nudges_sent: 0,
                 };
                 Ok(TickOutcome::Dispatched(task_id))
             }
@@ -579,8 +633,113 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         };
         match liveness {
             Liveness::Exited => self.collect_active(),
-            Liveness::Alive { .. } => {
+            Liveness::Alive { progressed } => {
                 let now = self.cadence.now_ms();
+                let task_id = self.active.as_ref().expect("active").job.task_id;
+                // (a) progress bookkeeping: a progressed probe resets the stall window.
+                if progressed {
+                    let active = self.active.as_mut().expect("active");
+                    if let Stage::Running {
+                        last_progress_ms, ..
+                    } = &mut active.stage
+                    {
+                        *last_progress_ms = now;
+                    }
+                }
+                // (b) nudge if due: the worker made no progress for `after_ms` and has
+                // fewer than `max` nudges recorded for this dispatch.
+                let mut nudged = false;
+                let due = self.nudge.and_then(|policy| {
+                    let active = self.active.as_ref().expect("active");
+                    let Stage::Running {
+                        last_progress_ms,
+                        nudges_sent,
+                        ..
+                    } = &active.stage
+                    else {
+                        unreachable!("poll_running runs only in the running stage");
+                    };
+                    let stalled_ms = now.saturating_sub(*last_progress_ms);
+                    (!progressed && stalled_ms >= policy.after_ms && *nudges_sent < policy.max)
+                        .then_some((*nudges_sent + 1, stalled_ms))
+                });
+                if let Some((n, stalled_ms)) = due {
+                    // Ownership guard before touching the worker: a holder-checked lease
+                    // renewal both proves this supervisor still owns the live attempt and
+                    // keeps the lease alive. A stale supervisor must neither nudge another
+                    // owner's worker nor append a `nudge` event to that attempt.
+                    let lease = self.active.as_ref().expect("active").lease.clone();
+                    match self.ledger.heartbeat(&lease, self.cfg.lease_ttl_ms) {
+                        Ok(_) => {}
+                        Err(e) if ownership_loss(&e) => return self.lose_active(),
+                        Err(e) => return Err(SupervisorError::Ledger(e)),
+                    }
+                    let outcome = {
+                        let active = self.active.as_ref().expect("active");
+                        let Stage::Running { handle, .. } = &active.stage else {
+                            unreachable!("poll_running runs only in the running stage");
+                        };
+                        let ctx = NudgeCtx {
+                            task_id,
+                            dispatch_id: active.job.dispatch_id.clone(),
+                            n,
+                            stalled_ms,
+                        };
+                        self.worker.nudge(handle, &ctx)
+                    };
+                    let outcome_token = match outcome {
+                        NudgeOutcome::Delivered => "delivered",
+                        NudgeOutcome::Unsupported => "unsupported",
+                        // Worker free text is never persisted: the ledger records only the
+                        // closed `failed` token, with no `reason` field.
+                        NudgeOutcome::Failed(_) => "failed",
+                    };
+                    let (attempt, dispatch_id) = {
+                        let active = self.active.as_ref().expect("active");
+                        (active.job.attempt, active.job.dispatch_id.clone())
+                    };
+                    let payload = serde_json::json!({
+                        "task_id": task_id,
+                        "attempt": attempt,
+                        "dispatch_id": dispatch_id.as_str(),
+                        "n": n,
+                        "stalled_ms": stalled_ms,
+                        "outcome": outcome_token,
+                    })
+                    .to_string();
+                    let key = format!("nudge:{}:{}", dispatch_id, n);
+                    // A transient append failure leaves `nudges_sent` and the stall window
+                    // unchanged so the next tick retries the same `n`; the key makes the
+                    // event idempotent, though the worker may be nudged twice for the same
+                    // `n` (best effort, acceptable).
+                    match self.ledger.append_event(
+                        task_id,
+                        EventKind::Nudge,
+                        &payload,
+                        Some(dispatch_id.as_str()),
+                        &key,
+                        &self.cfg.owner,
+                    ) {
+                        Ok(_) => {
+                            let active = self.active.as_mut().expect("active");
+                            if let Stage::Running {
+                                last_progress_ms,
+                                nudges_sent,
+                                ..
+                            } = &mut active.stage
+                            {
+                                // A nudge attempt resets the stall window whatever the
+                                // outcome so nudges are spaced by `after_ms`.
+                                *last_progress_ms = now;
+                                *nudges_sent = n;
+                            }
+                            nudged = true;
+                        }
+                        Err(e) if ownership_loss(&e) => return self.lose_active(),
+                        Err(e) => return Err(SupervisorError::Ledger(e)),
+                    }
+                }
+                // (c) the existing heartbeat-renewal logic unchanged.
                 let last = match &self.active.as_ref().expect("active").stage {
                     Stage::Running {
                         last_heartbeat_ms, ..
@@ -589,7 +748,11 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                 };
                 let every = self.cfg.heartbeat_every_ms.max(0) as u64;
                 if now.saturating_sub(last) < every {
-                    return Ok(TickOutcome::Waiting);
+                    return Ok(if nudged {
+                        TickOutcome::Nudged(task_id)
+                    } else {
+                        TickOutcome::Waiting
+                    });
                 }
                 let lease = self.active.as_ref().expect("active").lease.clone();
                 match self.ledger.heartbeat(&lease, self.cfg.lease_ttl_ms) {
@@ -4876,5 +5039,535 @@ mod tests {
             row.reason.as_deref(),
             Some("worker_blocked:awaiting_approval:gate:accept:forged1")
         );
+    }
+
+    // ---- P6-e1 nudge tests (T1-T10) ----
+
+    const STALLED: Liveness = Liveness::Alive { progressed: false };
+    const PROGRESS: Liveness = Liveness::Alive { progressed: true };
+
+    fn policy(after_ms: u64, max: u32) -> NudgePolicy {
+        NudgePolicy::new(after_ms, max).expect("valid nudge policy")
+    }
+
+    fn nudge_calls(worker: &FakeWorker) -> Vec<(u64, i64, DispatchId, u32, u64)> {
+        worker
+            .calls()
+            .iter()
+            .filter_map(|c| match c {
+                FakeCall::Nudge {
+                    handle,
+                    task_id,
+                    dispatch_id,
+                    n,
+                    stalled_ms,
+                } => Some((*handle, *task_id, dispatch_id.clone(), *n, *stalled_ms)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `(idempotency_key, actor, dispatch_id, payload)` of `task_id`'s `nudge` rows.
+    fn nudge_rows(
+        db: &Connection,
+        task_id: i64,
+    ) -> Vec<(String, String, Option<String>, serde_json::Value)> {
+        let mut stmt = db
+            .prepare(
+                "SELECT idempotency_key, actor, dispatch_id, payload_json \
+                 FROM ledger_events WHERE task_id=?1 AND kind='nudge' ORDER BY id",
+            )
+            .expect("prepare nudge rows");
+        let rows = stmt
+            .query_map(rusqlite::params![task_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .expect("query nudge rows")
+            .map(|r| r.expect("nudge row"))
+            .map(|(k, a, d, p)| {
+                (
+                    k,
+                    a,
+                    d,
+                    serde_json::from_str(&p).expect("nudge payload json"),
+                )
+            })
+            .collect();
+        rows
+    }
+
+    #[test]
+    fn p6e1_t1_no_policy_never_nudges_and_outcomes_stay_renewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p6e1-t1");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[STALLED; 20],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let mut outcomes = Vec::new();
+        for _ in 0..20 {
+            cadence.advance(HB as u64);
+            outcomes.push(sup.tick().unwrap());
+        }
+        assert_eq!(outcomes, vec![TickOutcome::Renewed; 20]);
+        assert!(nudge_calls(&sup.worker).is_empty());
+        let db2 = open(&path);
+        assert!(nudge_rows(&db2, id).is_empty());
+    }
+
+    #[test]
+    fn p6e1_t2_nudge_due_records_one_event_and_nudged_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p6e1-t2");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[STALLED, STALLED],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_nudge(policy(100, 2));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        cadence.advance(100);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Nudged(id));
+        let calls = nudge_calls(&sup.worker);
+        assert_eq!(calls.len(), 1, "exactly one nudge call");
+        let (_, task_id, dispatch_id, n, stalled_ms) = &calls[0];
+        assert_eq!((*task_id, *n), (id, 1));
+        assert!(*stalled_ms >= 100, "stalled_ms={stalled_ms}");
+        let did = dispatch_ids(&sup.worker, id).remove(0);
+        assert_eq!(dispatch_id.as_str(), did.as_str());
+        let db2 = open(&path);
+        let rows = nudge_rows(&db2, id);
+        assert_eq!(rows.len(), 1);
+        let (key, actor, row_dispatch, payload) = &rows[0];
+        assert_eq!(key, &format!("nudge:{did}:1"));
+        assert_eq!(actor, "sup-1");
+        assert_eq!(row_dispatch.as_deref(), Some(did.as_str()));
+        assert_eq!(payload["task_id"], serde_json::json!(id));
+        assert_eq!(payload["attempt"], serde_json::json!(1));
+        let row_attempt: i64 = db2
+            .query_row(
+                "SELECT attempt FROM ledger_events WHERE task_id=?1 AND kind='nudge'",
+                [id],
+                |r| r.get(0),
+            )
+            .expect("nudge row attempt");
+        assert_eq!(
+            payload["attempt"],
+            serde_json::json!(row_attempt),
+            "event row attempt equals payload attempt"
+        );
+        assert_eq!(payload["dispatch_id"], serde_json::json!(did));
+        assert_eq!(payload["n"], serde_json::json!(1));
+        assert!(payload["stalled_ms"].as_u64().unwrap() >= 100);
+        assert_eq!(payload["outcome"], serde_json::json!("unsupported"));
+        assert!(payload.get("reason").is_none());
+        assert_eq!(task_row(&db2, id).status, TaskStatus::Running);
+    }
+
+    #[test]
+    fn p6e1_t3_not_due_yet_sends_no_nudge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p6e1-t3");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[STALLED],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_nudge(policy(100, 2));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        cadence.advance(99);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Waiting);
+        assert!(nudge_calls(&sup.worker).is_empty());
+        assert!(nudge_rows(&open(&path), id).is_empty());
+    }
+
+    #[test]
+    fn p6e1_t4_progress_resets_the_stall_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p6e1-t4");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[STALLED, PROGRESS, STALLED],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_nudge(policy(100, 2));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        for _ in 0..3 {
+            cadence.advance(60);
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Waiting);
+        }
+        assert!(nudge_calls(&sup.worker).is_empty());
+        assert!(nudge_rows(&open(&path), id).is_empty());
+    }
+
+    #[test]
+    fn p6e1_t5_max_nudges_caps_and_spaces_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p6e1-t5");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[STALLED; 10],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_nudge(policy(100, 2));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+
+        cadence.advance(100);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Nudged(id));
+        cadence.advance(99);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Waiting);
+        assert_eq!(nudge_calls(&sup.worker).len(), 1, "window not reset early");
+        cadence.advance(1);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Nudged(id));
+        cadence.advance(100);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Waiting);
+
+        let calls = nudge_calls(&sup.worker);
+        assert_eq!(calls.len(), 2, "exactly max nudges");
+        assert_eq!(
+            calls.iter().map(|c| c.3).collect::<Vec<_>>(),
+            vec![1, 2],
+            "nudge numbers are 1-based and sequential"
+        );
+        assert!(calls.iter().all(|c| c.4 >= 100));
+        let db2 = open(&path);
+        let rows = nudge_rows(&db2, id);
+        assert_eq!(rows.len(), 2);
+        let did = dispatch_ids(&sup.worker, id).remove(0);
+        assert_eq!(rows[0].0, format!("nudge:{did}:1"));
+        assert_eq!(rows[1].0, format!("nudge:{did}:2"));
+    }
+
+    #[test]
+    fn p6e1_t6_outcome_tokens_and_failed_reason_tokenised() {
+        // Delivered -> "delivered".
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_file(&dir, "p6e1-t6-delivered");
+            let mut db = open(&path);
+            let clock = TestClock::new(1_000);
+            let cwd = cwd_for(&dir);
+            let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+            let ceiling = ceiling();
+            let cadence = FakeCadence::new(0);
+            let worker = FakeWorker::new("fake")
+                .with_nudge_outcome(NudgeOutcome::Delivered)
+                .script(FakeDispatch::result(
+                    &[STALLED],
+                    result(WorkerStatus::Completed, "done", "ok"),
+                ));
+            let mut sup = Supervisor::new(
+                Ledger::new(&mut db, &clock),
+                &ceiling,
+                worker,
+                cfg(&cwd, "q"),
+                &cadence,
+            )
+            .unwrap()
+            .with_nudge(policy(100, 1));
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            cadence.advance(100);
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Nudged(id));
+            let rows = nudge_rows(&open(&path), id);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].3["outcome"], serde_json::json!("delivered"));
+            assert!(rows[0].3.get("reason").is_none());
+        }
+        // Failed(raw) -> "failed" and NO reason field: no worker text is persisted.
+        {
+            let raw = "Free text with spaces\nand secrets sk-SECRET123!!!!";
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_file(&dir, "p6e1-t6-failed");
+            let mut db = open(&path);
+            let clock = TestClock::new(1_000);
+            let cwd = cwd_for(&dir);
+            let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+            let ceiling = ceiling();
+            let cadence = FakeCadence::new(0);
+            let worker = FakeWorker::new("fake")
+                .with_nudge_outcome(NudgeOutcome::Failed(raw.to_owned()))
+                .script(FakeDispatch::result(
+                    &[STALLED],
+                    result(WorkerStatus::Completed, "done", "ok"),
+                ));
+            let mut sup = Supervisor::new(
+                Ledger::new(&mut db, &clock),
+                &ceiling,
+                worker,
+                cfg(&cwd, "q"),
+                &cadence,
+            )
+            .unwrap()
+            .with_nudge(policy(100, 1));
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            cadence.advance(100);
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Nudged(id));
+            let rows = nudge_rows(&open(&path), id);
+            assert_eq!(rows.len(), 1);
+            let payload = &rows[0].3;
+            assert_eq!(payload["outcome"], serde_json::json!("failed"));
+            assert!(
+                payload.get("reason").is_none(),
+                "no worker-supplied reason field: {payload}"
+            );
+            let stored = payload.to_string();
+            assert!(!stored.contains("SECRET"), "stored={stored}");
+            assert!(
+                !stored.to_ascii_lowercase().contains("secret"),
+                "stored={stored}"
+            );
+            assert!(!stored.contains("spaces"), "stored={stored}");
+            assert!(!stored.contains(raw), "stored={stored}");
+        }
+    }
+
+    #[test]
+    fn p6e1_t7_renewal_takes_precedence_over_nudge_in_the_same_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p6e1-t7");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[STALLED],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_nudge(policy(100, 2));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let db2 = open(&path);
+        cadence.advance(HB as u64);
+        clock.advance(10);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Renewed);
+        assert_eq!(nudge_calls(&sup.worker).len(), 1, "nudge still attempted");
+        assert_eq!(nudge_rows(&db2, id).len(), 1, "nudge recorded");
+        assert_eq!(
+            task_row(&db2, id).lease_expires_ms,
+            Some(clock.now_ms().unwrap() + TTL),
+            "renewal happened"
+        );
+    }
+
+    #[test]
+    fn p6e1_t8_transient_append_error_retries_same_n_with_one_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p6e1-t8");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[STALLED, STALLED, STALLED],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_nudge(policy(100, 1));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let db2 = open(&path);
+        // Fail only the `nudge` event insert (the guard heartbeat still succeeds), so the
+        // worker is nudged and then the append errors.
+        db2.execute_batch(
+            "CREATE TRIGGER test_fail_nudge BEFORE INSERT ON ledger_events \
+             WHEN NEW.kind = 'nudge' \
+             BEGIN SELECT RAISE(ABORT, 'injected nudge append failure'); END;",
+        )
+        .expect("install nudge failure trigger");
+        cadence.advance(100);
+        let err = sup.tick().unwrap_err();
+        assert!(
+            matches!(&err, SupervisorError::Ledger(_)),
+            "nudge append error surfaces: {err:?}"
+        );
+        assert_eq!(nudge_calls(&sup.worker).len(), 1, "worker was nudged");
+        assert!(nudge_rows(&db2, id).is_empty(), "append failed: no event");
+        assert_eq!(
+            task_row(&db2, id).status,
+            TaskStatus::Running,
+            "not bumped/terminal"
+        );
+        drop_test_trigger(&db2, "test_fail_nudge");
+
+        // Next tick retries the same n=1; the key makes one event row total.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Nudged(id));
+        let calls = nudge_calls(&sup.worker);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].3, 1);
+        assert_eq!(calls[1].3, 1, "same n retried");
+        let rows = nudge_rows(&db2, id);
+        assert_eq!(rows.len(), 1);
+        let did = dispatch_ids(&sup.worker, id).remove(0);
+        assert_eq!(rows[0].0, format!("nudge:{did}:1"));
+
+        // max=1 reached: a later stalled tick sends nothing and writes nothing.
+        cadence.advance(100);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Waiting);
+        assert_eq!(nudge_calls(&sup.worker).len(), 2);
+        assert_eq!(nudge_rows(&db2, id).len(), 1);
+    }
+
+    #[test]
+    fn p6e1_t9_ownership_loss_during_nudge_tick_loses_and_cancels_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p6e1-t9");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[STALLED, STALLED],
+            result(WorkerStatus::Completed, "done", "late"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_nudge(policy(100, 2));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let db2 = open(&path);
+
+        // Another owner reclaims and re-leases after the lease expires.
+        clock.advance(TTL + 1);
+        let mut other = open(&path);
+        {
+            let mut l = Ledger::new(&mut other, &clock);
+            assert_eq!(
+                l.reclaim_expired(&cwd, "q", "other").unwrap().requeued,
+                [id]
+            );
+            let ls = l.lease_next(&cwd, "q", "other", TTL).unwrap().unwrap();
+            l.start(&ls.lease).unwrap();
+        }
+        let before = task_row(&db2, id);
+        let transitions_before = transitions(&ledger::events(&db2, id).unwrap());
+
+        // Nudge due, heartbeat renewal NOT due: the ownership guard before the nudge
+        // (holder-checked heartbeat) sees the stolen lease -> lose_active, Lost, and the
+        // stale supervisor neither nudges the worker nor writes a `nudge` event.
+        cadence.advance(100);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(id));
+        assert!(nudge_calls(&sup.worker).is_empty(), "worker not nudged");
+        assert!(nudge_rows(&db2, id).is_empty(), "no nudge event");
+        assert_eq!(cancels(&sup.worker), 1, "cancelled exactly once");
+        assert_eq!(collects(&sup.worker), 0, "result never collected");
+        assert!(sup.active.is_none());
+        assert_eq!(task_row(&db2, id), before, "other owner's lease untouched");
+        assert_eq!(
+            transitions(&ledger::events(&db2, id).unwrap()),
+            transitions_before,
+            "no transition event from the loss"
+        );
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+        assert_eq!(cancels(&sup.worker), 1, "no second cancel");
+    }
+
+    #[test]
+    fn p6e1_t10_policy_rejects_zero_values() {
+        for (after_ms, max) in [(0, 1), (1, 0), (0, 0)] {
+            match NudgePolicy::new(after_ms, max) {
+                Err(SupervisorError::Config(msg)) => {
+                    assert!(!msg.is_empty(), "config error names the field")
+                }
+                other => panic!("after={after_ms} max={max}: expected Config, got {other:?}"),
+            }
+        }
+        let p = NudgePolicy::new(100, 2).expect("positive values accepted");
+        assert_eq!((p.after_ms, p.max), (100, 2));
     }
 }
