@@ -2465,10 +2465,7 @@ chela = 21972
 # sync main 69f95edd merged with origin/main 69f95edd: total 110675 to 110832, this PR adds 157 over its base 110567. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 max = 110832
 # sync main 9b846b5 merged with origin/main 9b846b5d: total 110567 to 110724, this PR adds 157 over its base 110574. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-# PR #212 round 3: 110721 to 110731 after the 22f4a39d sync, matching the exact 10 line chela-tools increase.
 # #206 merged with origin/main 9a41baa3: total 110495 to 110510, this PR adds 15 over its base 110465. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-[total]
-# sync main 9b846b5 merged with origin/main 9b846b5d: total 110567 to 110675, this PR adds 108 over its base 110574. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # P5-c2a (Refs #43): exact +108 over merged main 110574 (kernel +25, policy +83); round-one fixes add 27 policy LOC.
 # Original P5-c2a implementation: exact +81, kernel +25 and policy +56 (within its existing crate cap).
 # sync main 22f4a39 merged with origin/main 22f4a39d: total 110574 to 110567, this PR adds -7 over its base 110569. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
