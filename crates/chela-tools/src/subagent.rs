@@ -1034,15 +1034,54 @@ fn effective_caller_cap(
     Some(requested.max(floor))
 }
 
-/// Incremental reader of the child's events log: `Some((tool calls so far, last tool name))`
-/// when a NEW progress event appeared. Only tool_call, tool_result, turn_end and message
-/// count; heartbeats are liveness, not work. Read bounded chunks, keeping at most one
-/// bounded partial line. Oversized lines are discarded through their next newline.
-pub(crate) struct Progress {
-    path: Option<PathBuf>,
+/// Bounded JSONL framing shared by the event log and ChelaPrint stdout. Lines over 256 KiB
+/// (including the newline) are skipped through the next newline.
+#[derive(Default)]
+pub(crate) struct ProgressLines {
     offset: u64,
     partial: Vec<u8>,
     discard_line: bool,
+}
+
+impl ProgressLines {
+    pub(crate) fn advance(
+        &mut self,
+        mut file: &std::fs::File,
+        mut line: impl FnMut(&[u8]),
+    ) -> std::io::Result<()> {
+        const CHUNK: usize = 256 * 1024;
+        const LINE_MAX: usize = 256 * 1024;
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut fresh = Vec::new();
+        file.take(CHUNK as u64).read_to_end(&mut fresh)?;
+        self.offset += fresh.len() as u64;
+        for part in fresh.split_inclusive(|b| *b == b'\n') {
+            if !self.discard_line {
+                if self.partial.len() + part.len() > LINE_MAX {
+                    self.partial.clear();
+                    self.discard_line = true;
+                } else {
+                    self.partial.extend_from_slice(part);
+                }
+            }
+            if part.ends_with(b"\n") {
+                if !self.discard_line {
+                    line(&self.partial);
+                }
+                self.partial.clear();
+                self.discard_line = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Incremental reader of the child's events log: `Some((tool calls so far, last tool name))`
+/// when a new, dispatch-bound tool_call, tool_result, turn_end or message appears.
+pub(crate) struct Progress {
+    path: Option<PathBuf>,
+    lines: ProgressLines,
     tools: usize,
     last_tool: Option<String>,
     child_agent_id: String,
@@ -1053,9 +1092,7 @@ impl Progress {
     pub(crate) fn new(child_agent_id: &str, spawned_at: SystemTime) -> Self {
         Self {
             path: None,
-            offset: 0,
-            partial: Vec::new(),
-            discard_line: false,
+            lines: ProgressLines::default(),
             tools: 0,
             last_tool: None,
             child_agent_id: child_agent_id.to_string(),
@@ -1064,13 +1101,16 @@ impl Progress {
     }
 
     pub(crate) fn advance(&mut self, logs: &Path, pid: u32) -> Option<(usize, Option<String>)> {
-        const CHUNK: usize = 256 * 1024;
-        const LINE_MAX: usize = 256 * 1024;
         #[derive(Deserialize)]
         struct Ev {
             r#type: String,
-            #[serde(default)]
+            agent: String,
+            #[serde(default, deserialize_with = "present_pid")]
+            pid: Option<u32>,
             name: Option<String>,
+        }
+        fn present_pid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+            u32::deserialize(d).map(Some)
         }
         if self.path.is_none() {
             self.path =
@@ -1083,39 +1123,28 @@ impl Progress {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
         }
-        let mut file = options.open(self.path.as_ref()?).ok()?;
+        let file = options.open(self.path.as_ref()?).ok()?;
         if !file.metadata().ok()?.is_file() {
             return None;
         }
-        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(self.offset)).ok()?;
-        let mut fresh = Vec::new();
-        file.take(CHUNK as u64).read_to_end(&mut fresh).ok()?;
-        self.offset += fresh.len() as u64;
         let mut progressed = false;
-        for part in fresh.split_inclusive(|b| *b == b'\n') {
-            let complete = part.ends_with(b"\n");
-            if !self.discard_line {
-                if self.partial.len() + part.len() > LINE_MAX {
-                    self.partial.clear();
-                    self.discard_line = true;
-                } else {
-                    self.partial.extend_from_slice(part);
+        self.lines
+            .advance(&file, |line| {
+                let Ok(ev) = serde_json::from_slice::<Ev>(line) else {
+                    return;
+                };
+                if ev.agent != self.child_agent_id || ev.pid.is_some_and(|recorded| recorded != pid)
+                {
+                    return;
                 }
-            }
-            if complete {
-                if let Ok(ev) = serde_json::from_slice::<Ev>(&self.partial) {
-                    let kind = ev.r#type.as_str();
-                    progressed |=
-                        matches!(kind, "tool_call" | "tool_result" | "turn_end" | "message");
-                    if kind == "tool_call" {
-                        self.tools += 1;
-                        self.last_tool = ev.name.or(self.last_tool.take());
-                    }
+                let kind = ev.r#type.as_str();
+                progressed |= matches!(kind, "tool_call" | "tool_result" | "turn_end" | "message");
+                if kind == "tool_call" {
+                    self.tools += 1;
+                    self.last_tool = ev.name.or(self.last_tool.take());
                 }
-                self.partial.clear();
-                self.discard_line = false;
-            }
-        }
+            })
+            .ok()?;
         progressed.then(|| (self.tools, self.last_tool.clone()))
     }
 }
@@ -3377,7 +3406,7 @@ pub(crate) mod tests {
         let f = Fixture::new(
             "p6e2a-t4",
             &logging(&format!(
-                "echo '{{\"type\":\"tool_call\",\"name\":\"Read\"}}' >> \"$L\"\n{}",
+                "echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"tool_call\",\"name\":\"Read\"}}' >> \"$L\"\n{}",
                 writes("done")
             )),
         );
@@ -4819,7 +4848,7 @@ pub(crate) mod tests {
         let f = Fixture::new(
             "progress",
             &logging(&format!(
-                "echo $$ > \"$(dirname \"$0\")/pid\"\ni=0; while [ $i -lt 12 ]; do echo '{{\"type\":\"tool_call\"}}' >> \"$L\"; echo '{{\"type\":\"heartbeat\"}}' >> \"$L\"; sleep 0.25; i=$((i+1)); done\n{}",
+                "echo $$ > \"$(dirname \"$0\")/pid\"\ni=0; while [ $i -lt 12 ]; do echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"tool_call\"}}' >> \"$L\"; echo '{{\"type\":\"heartbeat\"}}' >> \"$L\"; sleep 0.25; i=$((i+1)); done\n{}",
                 writes("done")
             )),
         );
@@ -7784,10 +7813,10 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let log = dir.join("events-a-a-20261211T000000-77.jsonl");
         let lines = [
-            r#"{"type":"tool_call","name":"bash"}"#,
-            r#"{"type":"tool_call","name":"grep"}"#,
-            r#"{"type":"tool_call","name":"read_file"}"#,
-            r#"{"type":"message","text":"x"}"#,
+            r#"{"agent":"a","type":"tool_call","name":"bash"}"#,
+            r#"{"agent":"a","type":"tool_call","name":"grep"}"#,
+            r#"{"agent":"a","type":"tool_call","name":"read_file"}"#,
+            r#"{"agent":"a","type":"message","text":"x"}"#,
         ];
         std::fs::write(&log, format!("{}\n", lines.join("\n"))).expect("log");
         let mut progress = Progress::new("a", std::time::SystemTime::now());
@@ -7800,13 +7829,15 @@ pub(crate) mod tests {
             .append(true)
             .open(&log)
             .expect("open");
-        std::io::Write::write_all(&mut more, b"{\"type\":\"heartbeat\"}\n").expect("w");
+        std::io::Write::write_all(&mut more, b"{\"agent\":\"a\",\"type\":\"heartbeat\"}\n")
+            .expect("w");
         assert_eq!(
             progress.advance(&dir, 77),
             None,
             "a heartbeat is not progress"
         );
-        std::io::Write::write_all(&mut more, b"{\"type\":\"tool_result\"}\n").expect("w");
+        std::io::Write::write_all(&mut more, b"{\"agent\":\"a\",\"type\":\"tool_result\"}\n")
+            .expect("w");
         assert_eq!(
             progress.advance(&dir, 77),
             Some((3, Some("read_file".to_string())))
@@ -7815,17 +7846,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn f212_progress_rejects_wrong_dispatch_identity() {
+        let scratch = Scratch::new().unwrap();
+        let log = scratch.0.join("events-a-a-stamp-77.jsonl");
+        std::fs::write(
+            &log,
+            "{\"agent\":\"another-dispatch\",\"pid\":77,\"type\":\"tool_call\"}\n",
+        )
+        .unwrap();
+        let mut progress = Progress::new("a", SystemTime::now());
+        assert_eq!(progress.advance(&scratch.0, 77), None, "wrong dispatch");
+        let mut more = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+        use std::io::Write;
+        for (event, case) in [
+            (r#"{"type":"message"}"#, "missing dispatch"),
+            (r#"{"agent":"a","pid":78,"type":"message"}"#, "wrong pid"),
+            (
+                r#"{"agent":"a","pid":null,"type":"message"}"#,
+                "invalid pid",
+            ),
+        ] {
+            writeln!(more, "{event}").unwrap();
+            assert_eq!(progress.advance(&scratch.0, 77), None, "{case}");
+        }
+        for event in [
+            r#"{"agent":"a","pid":77,"type":"message"}"#,
+            r#"{"agent":"a","type":"message"}"#,
+        ] {
+            writeln!(more, "{event}").unwrap();
+            assert_eq!(progress.advance(&scratch.0, 77), Some((0, None)));
+        }
+    }
+
+    #[test]
     fn f189_progress_discards_an_oversized_record_and_resumes_at_the_next_line() {
         let scratch = Scratch::new().unwrap();
         let log = scratch.0.join("events-a-a-stamp-77.jsonl");
-        let mut input = b"{\"type\":\"message\",\"text\":\"".to_vec();
+        let mut input = b"{\"agent\":\"a\",\"type\":\"message\",\"text\":\"".to_vec();
         input.extend(std::iter::repeat_n(b'x', 256 * 1024));
-        input.extend_from_slice(b"\"}\n{\"type\":\"heartbeat\"}\n{\"type\":\"turn_end\"}\n");
-        std::fs::write(log, input).unwrap();
+        input.extend_from_slice(b"\"}\n");
+        std::fs::write(&log, input).unwrap();
         let mut progress = Progress::new("a", SystemTime::now());
         assert_eq!(progress.advance(&scratch.0, 77), None);
+        assert_eq!(
+            progress.advance(&scratch.0, 77),
+            None,
+            "oversized line completed without progress"
+        );
+        let mut more = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+        std::io::Write::write_all(&mut more, b"{\"agent\":\"a\",\"type\":\"turn_end\"}\n").unwrap();
         assert_eq!(progress.advance(&scratch.0, 77), Some((0, None)));
-        assert_eq!(progress.advance(&scratch.0, 77), None);
     }
 
     /// The hook's events, and each note it drained with the index of its `Note` event.
@@ -8165,7 +8235,7 @@ pub(crate) mod tests {
         let f = Fixture::new(
             "final-scan",
             &logging(&format!(
-                "sleep 0.05\nfor i in 1 2 3; do echo '{{\"type\":\"tool_call\",\"name\":\"grep\"}}' >> \"$L\"; done\n{}",
+                "sleep 0.05\nfor i in 1 2 3; do echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"tool_call\",\"name\":\"grep\"}}' >> \"$L\"; done\n{}",
                 writes("done")
             )),
         );
@@ -8183,7 +8253,7 @@ pub(crate) mod tests {
             "three",
             &logging(&format!(
                 "case \"$CHELA_PARENT_CALL_ID\" in a*) N=2;; b*) N=3;; *) N=4;; esac\n\
-                 i=0; while [ $i -lt $N ]; do echo '{{\"type\":\"tool_call\",\"name\":\"read_file\"}}' >> \"$L\"; i=$((i+1)); done\n\
+                 i=0; while [ $i -lt $N ]; do echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"tool_call\",\"name\":\"read_file\"}}' >> \"$L\"; i=$((i+1)); done\n\
                  while [ ! -f \"$(dirname \"$0\")/go\" ]; do sleep 0.05; done\n{}\n\
                  case \"$CHELA_PARENT_CALL_ID\" in c*) exit 1;; esac",
                 writes("done")

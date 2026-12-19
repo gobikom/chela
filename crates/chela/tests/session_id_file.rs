@@ -181,12 +181,25 @@ fn f189_blank_session_id_file_is_ignored() {
     for (tag, value) in [("empty", ""), ("spaces", " \t\r\n\x0b\x0c")] {
         let sb = Sandbox::new(tag);
         let result = sb.result_path();
+        let seen_path = install_mcp_env_probe(&sb);
         let out = sb.run(
-            &["-p", "hi", "--result", result.to_str().unwrap()],
+            &[
+                "-p",
+                "hi",
+                "--mcp",
+                "probe",
+                "--result",
+                result.to_str().unwrap(),
+            ],
             Some(Path::new(value)),
         );
         let err = stderr(&out);
         assert_eq!(out.status.code(), Some(0), "stderr: {err}");
+        assert_eq!(
+            std::fs::read_to_string(seen_path).unwrap(),
+            "unset",
+            "{tag}: MCP inherited a blank value: {err}"
+        );
         assert!(result.is_file(), "result persisted: {err}");
         assert_eq!(session_ids(&sb).len(), 1, "one persisted session: {err}");
         assert!(sb.0.join("cwd").read_dir().unwrap().next().is_none());
@@ -339,16 +352,22 @@ fn p6e2b_n4_child_that_does_not_persist_writes_no_file() {
 }
 
 /// The MCP stdio child inherits operational env keys (unlike the bash tool).
+fn install_mcp_env_probe(sb: &Sandbox) -> PathBuf {
+    let seen = sb.0.join("grandchild-env.txt");
+    let config = serde_json::json!({"mcp_servers": {"probe": {
+        "command": "/bin/sh",
+        "args": ["-c", "{ /usr/bin/printenv CHELA_SESSION_ID_FILE || printf unset; } > \"$1\"", "probe", &seen]
+    }}});
+    std::fs::write(sb.0.join("chela-home/config.json"), config.to_string()).unwrap();
+    seen
+}
+
 #[test]
 fn f189_grandchild_does_not_inherit_the_session_id_file_env() {
     let sb = Sandbox::new("m1");
     let result = sb.result_path();
     let path = sb.0.join("session-id");
-    let config = serde_json::json!({"mcp_servers": {"probe": {
-        "command": "/bin/sh",
-        "args": ["-c", "{ /usr/bin/printenv CHELA_SESSION_ID_FILE || printf unset; } > \"$1\"", "probe", sb.0.join("grandchild-env.txt")]
-    }}});
-    std::fs::write(sb.0.join("chela-home/config.json"), config.to_string()).unwrap();
+    let seen_path = install_mcp_env_probe(&sb);
     let out = sb.run(
         &[
             "-p",
@@ -362,7 +381,7 @@ fn f189_grandchild_does_not_inherit_the_session_id_file_env() {
     );
     let err = stderr(&out);
     assert_eq!(out.status.code(), Some(0), "stderr: {err}");
-    let seen = std::fs::read_to_string(sb.0.join("grandchild-env.txt"))
+    let seen = std::fs::read_to_string(seen_path)
         .unwrap_or_else(|e| panic!("grandchild env file: {e}; stderr: {err}"));
     assert_eq!(
         seen, "unset",
