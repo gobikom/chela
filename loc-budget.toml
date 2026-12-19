@@ -1309,7 +1309,8 @@ chela-store = 700
 # l2_secret_pattern_check (glob match on *secret*/*token*/*.env/*credential*/*password*
 # for content-reading commands, metadata allowlist, ~80). Approved: นุด 2026-09-22.
 # chela#228 P5-c2b-1, Refs #43: exact +230 for the supervised command allowlist.
-chela-policy = 3010
+# PR #229 round one: exact +108 for whole-line policy and option checks.
+chela-policy = 3118
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,
@@ -2464,9 +2465,10 @@ chela = 22034
 # #206 merged with origin/main 9a41baa3: total 110495 to 110510, this PR adds 15 over its base 110465. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # sync main 9b846b5 merged with origin/main 9b846b5d: total 110567 to 110675, this PR adds 108 over its base 110574. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # chela#228 P5-c2b-1, Refs #43: exact +230 over 110675, all in chela-policy.
+# PR #229 round one: total 111343 to 111451, all 108 lines in chela-policy.
 [total]
-# sync main de7db13 merged with origin/main de7db133: total 111063 to 111343, this PR adds 280 over its base 110906. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 111343
+# Production LOC counted by scripts/loc-gate.sh.
+max = 111451
 # sync main 86c8d08 merged with origin/main 86c8d081: total 110906 to 111186, this PR adds 280 over its base 110675. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # Production LOC counted by scripts/loc-gate.sh.
 # chela#189 and chela#199: 110510 to 110565, exact production LOC from scripts/loc-gate.sh.

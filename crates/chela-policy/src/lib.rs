@@ -1920,15 +1920,83 @@ fn lex_simple_commands(command: &str) -> Result<Vec<SimpleCmd>, Unprovable> {
 
 fn git_mention<'a>(words: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
     let mut gh = false;
-    for piece in words.into_iter().flat_map(|word| {
-        word.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '-'))
-    }) {
-        if piece.eq_ignore_ascii_case("git") || git_exec_name(piece) {
-            return Some("git_unproven");
+    for word in words {
+        let piece_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+        for piece in word.split(|c| !piece_char(c)) {
+            if piece.eq_ignore_ascii_case("git") || git_exec_name(piece) {
+                return Some("git_unproven");
+            }
+            gh |= piece.eq_ignore_ascii_case("gh");
         }
-        gh |= piece.eq_ignore_ascii_case("gh");
+        for piece in
+            word.split(|c| !piece_char(c) && !matches!(c, '*' | '?' | '[' | ']' | '!' | '^'))
+        {
+            if !piece.contains(['*', '?', '[']) {
+                continue;
+            }
+            if glob_could_name(piece, b"git", false) || glob_could_name(piece, b"git-", true) {
+                return Some("git_unproven");
+            }
+            gh |= glob_could_name(piece, b"gh", false);
+        }
     }
     gh.then_some("gh_unproven")
+}
+
+// The target is at most four bytes. Track which prefix lengths the pattern
+// can match, with a terminal self-loop for the arbitrary git-* suffix.
+fn glob_could_name(pattern: &str, target: &[u8], prefix: bool) -> bool {
+    let mut bytes = pattern.as_bytes();
+    let mut states = 1u8;
+    let end = 1 << target.len();
+    let mask = (end << 1) - 1;
+    while let Some((&c, rest)) = bytes.split_first() {
+        bytes = rest;
+        let advance = |matches: &dyn Fn(u8) -> bool| {
+            let mut next = if prefix { states & end } else { 0 };
+            for (i, &byte) in target.iter().enumerate() {
+                if states & (1 << i) != 0 && matches(byte) {
+                    next |= 1 << (i + 1);
+                }
+            }
+            next
+        };
+        states = match c {
+            b'*' => (states | states << 1 | states << 2 | states << 3 | states << 4) & mask,
+            b'?' => advance(&|_| true),
+            b'[' => {
+                let Some(close) = bytes.iter().position(|&b| b == b']') else {
+                    return prefix && states & end != 0;
+                };
+                let class = &bytes[..close];
+                bytes = &bytes[close + 1..];
+                advance(&|byte| glob_class_contains(class, byte))
+            }
+            c => advance(&|byte| c.eq_ignore_ascii_case(&byte)),
+        };
+        if states == 0 {
+            return false;
+        }
+    }
+    states & end != 0
+}
+
+fn glob_class_contains(class: &[u8], byte: u8) -> bool {
+    let (negated, mut class) = match class {
+        [b'!' | b'^', rest @ ..] => (true, rest),
+        _ => (false, class),
+    };
+    let mut found = false;
+    while let Some((&first, tail)) = class.split_first() {
+        if let [b'-', last, rest @ ..] = tail {
+            found |= (first.to_ascii_lowercase()..=last.to_ascii_lowercase()).contains(&byte);
+            class = rest;
+        } else {
+            found |= first.eq_ignore_ascii_case(&byte);
+            class = tail;
+        }
+    }
+    found != negated
 }
 
 fn git_exec_name(program: &str) -> bool {
@@ -1947,55 +2015,56 @@ fn shell_assignment(word: &str) -> Option<&str> {
     .then_some(name)
 }
 
-/// Classify supervised command-tool Git and GitHub CLI actions. Only the
-/// syntax below and commands in `GIT_LOCAL`, `GH_READ`, `GH_API_SAFE` and
-/// `TEXT_WORDS` are allowlisted. This inspects command text, not scripts on
-/// disk, repository hooks, or encoded commands with no Git/gh mention.
+/// Classify supervised command-tool actions with a line-wide Git/gh allowlist.
 #[must_use]
 pub fn irreversible_action(tool: &str, input: &Value) -> Option<&'static str> {
     if !is_command_tool(tool) {
         return None;
     }
     let command = input.get("command")?.as_str()?;
+    let normalized = command.replace("\\\n", "").replace(['\'', '"', '\\'], "");
+    let raw = git_mention([normalized.as_str()]);
     let Ok(commands) = lex_simple_commands(command) else {
-        let normalized = command.replace("\\\n", "").replace(['\'', '"', '\\'], "");
-        return git_mention([normalized.as_str()]);
+        return raw;
     };
+    let lexed = git_mention(commands.iter().flatten().map(|word| word.text.as_str()));
+    let mention = match (raw, lexed) {
+        (Some("git_unproven"), _) | (_, Some("git_unproven")) => Some("git_unproven"),
+        _ => raw.or(lexed),
+    };
+    if mention.is_some()
+        && commands.iter().any(|argv| {
+            argv.first()
+                .is_some_and(|w| shell_assignment(&w.text).is_some())
+        })
+    {
+        return Some("git_unproven");
+    }
     commands
         .iter()
-        .find_map(|argv| simple_irreversible_action(argv))
+        .find_map(|argv| simple_irreversible_action(argv, mention))
 }
 
 // Local work and reads (fetch/pull/clone may use the network).
-const GIT_LOCAL: &str = "status log diff show rev-parse rev-list ls-files ls-tree cat-file blame grep describe shortlog merge-base name-rev for-each-ref show-ref branch tag stash worktree remote config fetch pull add rm mv restore checkout switch commit reset merge rebase cherry-pick revert clean apply am format-patch notes reflog init clone archive range-diff whatchanged count-objects fsck gc help version var check-ignore check-attr";
+const GIT_LOCAL: &str = "status log diff show rev-parse rev-list ls-files ls-tree ls-remote cat-file blame grep describe shortlog merge-base name-rev for-each-ref show-ref branch tag stash worktree remote config fetch pull add rm mv restore checkout switch commit reset merge rebase cherry-pick revert clean apply am format-patch notes reflog init clone archive range-diff whatchanged count-objects fsck gc help version var check-ignore check-attr";
 
-// Text and filesystem utilities that don't run Git/gh from literal arguments.
-const TEXT_WORDS: &str = "echo printf grep egrep fgrep rg cat ls head tail wc cd pwd which jq sort uniq cut tr diff basename dirname realpath readlink test [ true false mkdir touch";
+// Utilities permitted on lines that mention Git/gh.
+const SAFE_TEXT: &str = "echo printf cat ls head tail wc cd pwd test [ true false basename dirname realpath readlink mkdir touch grep egrep fgrep cut tr jq diff uniq which";
 
-fn simple_irreversible_action(argv: &[ShellWord]) -> Option<&'static str> {
+fn simple_irreversible_action(
+    argv: &[ShellWord],
+    mention: Option<&'static str>,
+) -> Option<&'static str> {
     let assignments = argv
         .iter()
         .take_while(|w| shell_assignment(&w.text).is_some())
         .count();
-    let (env, words) = argv.split_at(assignments);
-    if let Some(action) = git_mention(env.iter().map(|w| w.text.as_str())) {
-        return Some(action);
-    }
-    let (command, args) = words.split_first()?;
+    let (command, args) = argv[assignments..].split_first()?;
     if command.glob && command.text != "[" {
         return Some("git_unproven");
     }
-    let mention = git_mention(words.iter().map(|w| w.text.as_str()))?;
+    let mention = mention?;
     let program = shell_basename(&command.text);
-    if env.iter().any(|w| {
-        shell_assignment(&w.text).is_some_and(|name| {
-            name.starts_with("GIT_")
-                || name.starts_with("GH_")
-                || matches!(name, "PATH" | "BASH_ENV" | "ENV")
-        })
-    }) {
-        return Some(mention);
-    }
     if program.eq_ignore_ascii_case("git") {
         git_irreversible_action(args)
     } else if program.eq_ignore_ascii_case("gh") {
@@ -2005,7 +2074,7 @@ fn simple_irreversible_action(argv: &[ShellWord]) -> Option<&'static str> {
         gh_irreversible_action(&args.iter().map(|w| w.text.as_str()).collect::<Vec<_>>())
     } else if git_exec_name(program) {
         Some("git_unproven")
-    } else if TEXT_WORDS
+    } else if SAFE_TEXT
         .split_ascii_whitespace()
         .any(|word| word == program)
     {
@@ -2040,8 +2109,14 @@ fn git_irreversible_action(mut args: &[ShellWord]) -> Option<&'static str> {
     }
     let first = tail.first().map(|w| w.text.as_str());
     let allowed = GIT_LOCAL.split_ascii_whitespace().any(|word| word == sub)
+        && !tail.iter().any(|w| git_option_unproven(sub, w))
         && match sub {
-            "remote" => matches!(first, None | Some("-v" | "show" | "get-url")),
+            "remote" => matches!(
+                tail.iter()
+                    .find(|w| !matches!(w.text.as_str(), "-v" | "--verbose"))
+                    .map(|w| w.text.as_str()),
+                None | Some("show" | "get-url")
+            ),
             "worktree" => matches!(first, Some("list" | "add" | "remove" | "prune")),
             "rebase" => !tail.iter().any(|w| {
                 let arg = w.text.as_str();
@@ -2062,6 +2137,37 @@ fn git_irreversible_action(mut args: &[ShellWord]) -> Option<&'static str> {
     (!allowed).then_some("git_unproven")
 }
 
+fn git_option_unproven(sub: &str, word: &ShellWord) -> bool {
+    let arg = word.text.as_str();
+    if arg.contains("::") || (word.glob && sub != "add") {
+        return true;
+    }
+    if let Some(long) = arg.strip_prefix("--") {
+        let key = long.split('=').next().unwrap_or(long);
+        if key.is_empty() {
+            return false;
+        }
+        return [
+            "upload-pack",
+            "receive-pack",
+            "exec",
+            "config",
+            "template",
+            "output",
+        ]
+        .iter()
+        .any(|flag| flag.starts_with(key) || key.starts_with(flag))
+            || (sub == "grep" && "open-files-in-pager".starts_with(key))
+            || (sub == "archive" && "remote".starts_with(key));
+    }
+    arg.strip_prefix('-').is_some_and(|short| {
+        short.contains('c')
+            || (matches!(sub, "log" | "diff" | "format-patch") && short.contains('o'))
+            || (sub == "grep" && short.contains('O'))
+            || (matches!(sub, "clone" | "pull" | "fetch" | "ls-remote") && short.contains('u'))
+    })
+}
+
 // GitHub CLI commands that read remote state or copy it locally.
 const GH_READ: &[(&str, &[&str])] = &[
     (
@@ -2069,7 +2175,7 @@ const GH_READ: &[(&str, &[&str])] = &[
         &["view", "list", "diff", "checks", "status", "checkout"],
     ),
     ("issue", &["view", "list", "status"]),
-    ("repo", &["view", "clone"]),
+    ("repo", &["view"]),
     ("run", &["view", "list", "watch", "download"]),
     ("release", &["view", "list", "download"]),
     ("workflow", &["list", "view"]),
@@ -2078,6 +2184,13 @@ const GH_READ: &[(&str, &[&str])] = &[
 ];
 
 fn gh_irreversible_action(mut args: &[&str]) -> Option<&'static str> {
+    if args.iter().any(|arg| {
+        let key = arg.split('=').next().unwrap_or(arg);
+        matches!(key, "--" | "--web" | "--show-token")
+            || (key.starts_with('-') && !key.starts_with("--") && key[1..].contains('w'))
+    }) {
+        return Some("gh_unproven");
+    }
     fn next_word<'a>(args: &mut &[&'a str]) -> Option<&'a str> {
         while let Some((&arg, rest)) = args.split_first() {
             *args = rest;
@@ -2129,8 +2242,6 @@ const GH_API_SAFE: &[(&str, bool)] = &[
     ("-i", false),
     ("--verbose", false),
     ("--cache", true),
-    ("-H", true),
-    ("--header", true),
     ("--hostname", true),
 ];
 
@@ -3293,6 +3404,94 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn p5c2b1_round_one() {
+        let cases = [
+            ("S1", "git status | sh", Some("git_unproven")),
+            (
+                "S2",
+                r#"sh -c 'g""it push origin main'"#,
+                Some("git_unproven"),
+            ),
+            ("S3", "env /usr/bin/g?t push origin x", Some("git_unproven")),
+            (
+                "S3",
+                "nice /usr/bin/g[i]t push origin x",
+                Some("git_unproven"),
+            ),
+            ("S3", "command /usr/bin/g*t push", Some("git_unproven")),
+            (
+                "S3",
+                r#"{ bin/g[i]t-push pr close 1; }"#,
+                Some("git_unproven"),
+            ),
+            ("S4", "EDITOR=editor git commit", Some("git_unproven")),
+            ("S4", "A=x; gh status", Some("git_unproven")),
+            (
+                "S5",
+                "git fetch --upload-pack=helper .",
+                Some("git_unproven"),
+            ),
+            ("S5", "git clone -quhelper a b", Some("git_unproven")),
+            ("S5", "git clone --config a=b a b", Some("git_unproven")),
+            ("S5", "git grep -Ohelper sample", Some("git_unproven")),
+            (
+                "S5",
+                "git archive --remote=origin HEAD",
+                Some("git_unproven"),
+            ),
+            ("S5", "git archive --exec=helper HEAD", Some("git_unproven")),
+            (
+                "S5",
+                "git ls-remote --upload-pack=helper origin",
+                Some("git_unproven"),
+            ),
+            ("S5", "git log --output=out", Some("git_unproven")),
+            ("S5", "git clone ext::helper", Some("git_unproven")),
+            ("S5", "gh repo clone o/r", Some("gh_unproven")),
+            ("S5", "gh pr view 1 --web", Some("gh_unproven")),
+            ("S5", "gh pr view 1 -w", Some("gh_unproven")),
+            ("S5", "gh auth status --show-token", Some("gh_unproven")),
+            ("S5", "gh pr view 1 -- extra", Some("gh_unproven")),
+            ("S5", "gh api r -H Accept:text/plain", Some("gh_api_write")),
+            ("S6", "git remote -v add x u", Some("git_unproven")),
+            ("S6", "git remote -v set-url x u", Some("git_unproven")),
+            ("S6", "git remote --verbose get-url origin", None),
+            ("S7", "rg --pre git . push", Some("git_unproven")),
+            (
+                "S7",
+                "sort -S 1 --compress-program=git-push f",
+                Some("git_unproven"),
+            ),
+            ("S8", "git ls-remote origin", None),
+            ("S8", "git commit -F message.txt", None),
+            ("S8", "git show HEAD@{1}", Some("git_unproven")),
+            ("S8", "git status; echo $?", Some("git_unproven")),
+            (
+                "S8",
+                r#"git commit -m "$(cat msg.txt)""#,
+                Some("git_unproven"),
+            ),
+            ("S10", r"$'\x67it' push", None),
+            ("B11", "echo git | grep git", None),
+            ("B17", "git add *.rs", None),
+            ("B17", "for f in a b; do echo \"$f\"; done", None),
+        ];
+        let mut failures = Vec::new();
+        for (rule, command, expected) in cases {
+            for tool in super::COMMAND_TOOLS {
+                let actual =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                if actual != expected {
+                    failures.push(format!(
+                        "{rule}: {tool} {command:?}: {actual:?} != {expected:?}"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
     fn p5c2b1_boundaries() {
         let cases: &[(&str, Option<&str>, &[&str])] = &[
             (
@@ -3511,12 +3710,12 @@ mod tests {
             ("gh pr --repo=o/r merge 1", "gh_pr_merge"),
             ("gh release -R o/r delete", "gh_release"),
             ("gh --hostname h api endpoint -X=PUT", "gh_api_write"),
-            ("x; gh pr merge 1", "gh_pr_merge"),
-            ("x\n/opt/bin/gh release upload v1 file", "gh_release"),
+            ("x; gh pr merge 1", "gh_unproven"),
+            ("x\n/opt/bin/gh release upload v1 file", "gh_unproven"),
             ("gh release create v1", "gh_release"),
             ("gh release delete v1", "gh_release"),
             ("gh release edit v1", "gh_release"),
-            ("x || gh repo delete example/repo", "gh_repo_delete"),
+            ("x || gh repo delete example/repo", "gh_unproven"),
             ("gh api endpoint -X delete", "gh_api_write"),
             ("gh api endpoint --method=Patch", "gh_api_write"),
             ("gh api endpoint -XPUT", "gh_api_write"),
@@ -3528,7 +3727,7 @@ mod tests {
             ("gh api endpoint -Ffield=value", "gh_api_write"),
             ("gh api endpoint --field a=b", "gh_api_write"),
             ("gh api endpoint --raw-field=a=b", "gh_api_write"),
-            ("x | gh api endpoint --input payload.json", "gh_api_write"),
+            ("x | gh api endpoint --input payload.json", "gh_unproven"),
         ] {
             let input = serde_json::json!({"command": command});
             for tool in super::COMMAND_TOOLS {

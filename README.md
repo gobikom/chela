@@ -777,16 +777,19 @@ MCP-discovered tool names and `msg_send` are not included.
 
 ### Irreversible actions in supervised children
 
-For ledger-supervised Chela children, the `bash` and `monitor_start` command gate uses an
-allowlist for Git and GitHub CLI invocations. It checks quote-aware command words and denies
-unknown Git/gh commands, wrappers that mention Git/gh, and API calls not recognized as GETs.
-It still allows Git/gh mentions as data in basic text commands such as `echo` and `grep`.
+In ledger-supervised sessions, `bash` and `monitor_start` check the entire command line
+for Git or GitHub CLI names, including quote-split names and matching globs. When the line
+mentions either, every simple command must be a supported Git operation, a supported GitHub
+CLI read, or an approved text or filesystem utility. Shell wrappers, environment assignments,
+and unrecognized shell syntax on such lines are denied. To commit a multiline message, write
+it to a file and use `git commit -F <file>` instead of command substitution.
+
 A denial returns `irreversible_requires_human:<action>` to the model and records policy ID
 `gate.irreversible`, even if normal policy or session approval would allow the call.
 
-This is a command-text check, not a shell sandbox. It cannot inspect a script on disk or Git
-hooks, and it does not resolve run-time-encoded command construction with no recognizable
-Git/gh text (for example, ANSI-C escapes, `printf`, base64, or environment variable contents).
+This is a command-text check, not a shell sandbox. It does not inspect scripts or hooks
+written by the child, host environment or configuration set outside the child, or runtime
+construction that has no recognizable Git/gh text after quote removal and glob matching.
 Ordinary sessions, non-command tools, and foreign workers (`exec-claude`) are not covered.
 Supervisor approval for these actions comes in P5-c2b.
 
