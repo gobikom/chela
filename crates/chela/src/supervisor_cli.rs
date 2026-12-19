@@ -315,10 +315,12 @@ fn confinement_required(config: &chela_kernel::ChelaConfig, subagent: bool) -> b
 
 /// chela#43 P4-c3 (#196): the `--worker exec-claude` arm. `claude -p` is gate-only and
 /// unconfined by design (I6), so it starts only when confinement is not required, no
-/// paid-budget cap is configured (config, host policy or env), and the dedicated foreign
+/// budget or run cap is configured (config, host policy or env), and the dedicated foreign
 /// ceiling admits the default request. Every refusal prints one `chela supervisor:` line
 /// naming fixed tokens only (never a config or env value) and returns `TaskFailed` before
-/// the loop; a state change after start is refused per dispatch by `Worker::admit`.
+/// the loop. Config and host policy are read once at startup (`paid_budget_usd_per_period`,
+/// `task_budget_usd`, `budget_max_output_tokens`); the `PINNED_BUDGET_ENV` keys are also
+/// re-checked per dispatch by `Worker::admit`.
 fn run_exec_claude(
     options: &SupervisorCliOptions,
     cwd: &str,
@@ -355,10 +357,14 @@ fn run_exec_claude(
     if confinement_required(&config, subagent) {
         return refuse(err, "confinement");
     }
-    // A paid-budget cap (`paid_budget_usd_per_period`, config or host policy) configures a
-    // cap the kernel cannot delegate to a foreign child; a ledger error with a cap set
-    // fails closed the same way.
-    let run_capped = !matches!(config.paid_budget_ledger(), Ok(None));
+    // A budget/run cap configured for the parent — `paid_budget_usd_per_period` (config or
+    // host policy; a ledger error with a cap set fails closed too), `task_budget_usd`, or
+    // `budget_max_output_tokens` — configures a cap the kernel cannot delegate to a foreign
+    // child. Checked at startup; the `PINNED_BUDGET_ENV` keys are also re-checked per
+    // dispatch by `Worker::admit`.
+    let run_capped = !matches!(config.paid_budget_ledger(), Ok(None))
+        || config.paid_budget().task_cap_micros.is_some()
+        || config.budget_max_output_tokens().is_some();
     let ceiling = match crate::foreign_supervisor_ceiling(&bin, run_capped) {
         Ok(ceiling) => ceiling,
         Err(_) => return refuse(err, "claude-bin"),

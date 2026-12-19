@@ -105,7 +105,7 @@ USAGE:
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
     chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude] [--claude-bin <abs path>] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
                           # fail-closed child ceiling: no MCP-discovered tools, no msg_send
-                          # exec-claude runs claude -p unconfined; chela gates dispatch and accept only (I6). Refuses to start if a paid budget or confinement is configured.
+                          # exec-claude runs claude -p unconfined; chela gates dispatch and accept only (I6). Refuses to start if a budget or run cap (config or env) or confinement is configured.
     chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
     chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
@@ -4535,7 +4535,9 @@ fn supervisor_subagent_context(
 /// construction). An empty, AllowAll parent with no profile, paths, roots, sandbox, flags,
 /// approval or mailbox; `with_budget_uncapped` passes the `budget` check without a ledger,
 /// `with_unrestricted_tools` and `with_foreign_program` opt the foreign render in, and
-/// `with_run_cap` is set when a paid-budget cap is configured (`run-budget` refusal).
+/// `with_run_cap` is set when any configured budget/run cap is present
+/// (`paid_budget_usd_per_period`, `task_budget_usd`, `budget_max_output_tokens`; `run-budget`
+/// refusal).
 #[rustfmt::skip] // compact: chela crate LOC budget
 pub(crate) fn foreign_supervisor_ceiling(
     claude_bin: &Path,
@@ -23568,6 +23570,104 @@ mod p3b1b_ceiling_tests {
             )
             .unwrap();
             assert_eq!(rendered(c, &dump_script(&base), None), want);
+        }
+    }
+
+    /// chela#43 P4-c3 fix round 1 (M2): the in-process subagent ceiling never carries the
+    /// foreign-only `budget_uncapped` / `run_capped` markers. With no guard its grant stays
+    /// `NotWired` (budget needs enforcement and the parent's pinned budget env passes
+    /// through, not removed) and a wired guard carves as before. `.with_budget_uncapped()`
+    /// on `subagent_ceiling` turns the `needs().budget` and `env_remove` assertions red;
+    /// `.with_run_cap()` turns the structural marker assertion red.
+    #[test]
+    fn p4c3_in_process_ceiling_never_carries_foreign_budget_markers() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        use chela_kernel::capability::{Request, TASK_BUDGET_ENV};
+        let tmp = tempfile::tempdir().unwrap();
+        let (gh, tmux, c) = (SandboxGh::default(), SandboxTmux::default(), config());
+        let roots = confinement(Path::new("/"), &[]);
+        let o = interactive(&[]);
+        let ceiling = subagent_ceiling(
+            &o,
+            &c,
+            &set(&["bash"]),
+            PolicyChoice::AllowAll,
+            &roots,
+            &gh,
+            &tmux,
+            set(&[]),
+            None,
+            None,
+        )
+        .unwrap();
+        let grant = ceiling.admit(&Request::default()).unwrap();
+        assert!(
+            grant.needs().budget,
+            "no guard wired: budget must stay NotWired, never Uncapped"
+        );
+        let spawn = grant.render();
+        assert!(spawn.carve_micros().is_none(), "no guard wired: no carve");
+        assert!(
+            !spawn.env_remove().iter().any(|k| k == TASK_BUDGET_ENV),
+            "NotWired leaves the pinned budget env to pass through: {:?}",
+            spawn.env_remove()
+        );
+        let ledger = BudgetLedger::new(tmp.path().join("budget.db"), 1_000_000);
+        let guard: Option<Arc<TaskGuard>> = Some(Arc::new(TaskGuard::new(ledger, None, Some(100))));
+        let ceiling = subagent_ceiling(
+            &o,
+            &c,
+            &set(&["bash"]),
+            PolicyChoice::AllowAll,
+            &roots,
+            &gh,
+            &tmux,
+            set(&[]),
+            None,
+            guard.as_ref(),
+        )
+        .unwrap();
+        let grant = ceiling.admit(&Request::default()).unwrap();
+        assert!(
+            grant.needs().budget,
+            "a wired guard carves: budget needs enforcement"
+        );
+        let spawn = grant.render();
+        assert!(
+            spawn.carve_micros().is_some(),
+            "a wired guard carves the child's share"
+        );
+
+        // Structural guard: the foreign-only markers appear only inside
+        // `foreign_supervisor_ceiling`, never on the in-process ceiling.
+        let src =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let prod = production_lines(&src);
+        let is_marker =
+            |l: &&str| l.contains(".with_budget_uncapped(") || l.contains(".with_run_cap(");
+        let markers: Vec<&str> = prod.iter().copied().filter(is_marker).collect();
+        assert_eq!(
+            markers.len(),
+            2,
+            "one with_budget_uncapped + one with_run_cap: {markers:?}"
+        );
+        let start = prod
+            .iter()
+            .position(|l| l.contains("fn foreign_supervisor_ceiling("))
+            .expect("foreign_supervisor_ceiling");
+        let end = prod[start..]
+            .iter()
+            .position(|l| *l == "}")
+            .map(|i| start + i)
+            .expect("end of foreign_supervisor_ceiling");
+        for (i, line) in prod.iter().enumerate() {
+            if is_marker(line) {
+                assert!(
+                    (start..=end).contains(&i),
+                    "foreign-only budget marker outside foreign_supervisor_ceiling: {line}"
+                );
+            }
         }
     }
 

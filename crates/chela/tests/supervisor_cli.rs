@@ -362,6 +362,64 @@ fn p4c3_t7_host_policy_paid_budget_refuses_exec_claude() {
     );
 }
 
+/// T15 (fix round 1 M1): a `task_budget_usd` cap in `config.json` refuses exec-claude at
+/// startup like the paid period cap and the env form of the same key.
+#[test]
+fn p4c3_t15_config_task_budget_usd_refuses_exec_claude() {
+    let sb = Sandbox::new("p4c3-t15");
+    std::fs::write(
+        sb.0.join("chela-home/config.json"),
+        r#"{"task_budget_usd": 0.5}"#,
+    )
+    .expect("config.json");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    let id = submit_task(&sb, r#"{"prompt":"do it"}"#);
+    let out = sb.run(&[
+        "supervisor",
+        "run",
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        bin.to_str().unwrap(),
+        "--once",
+    ]);
+    assert_refused(&out, &sb, "unenforceable:foreign:run-budget");
+    assert_eq!(
+        task_row(&sb, id).status,
+        chela_context::ledger::TaskStatus::Queued,
+        "the task was never leased"
+    );
+}
+
+/// T16 (fix round 1 M1): a `budget_max_output_tokens` cap in `config.json` refuses
+/// exec-claude at startup like the env form of the same key.
+#[test]
+fn p4c3_t16_config_budget_max_output_tokens_refuses_exec_claude() {
+    let sb = Sandbox::new("p4c3-t16");
+    std::fs::write(
+        sb.0.join("chela-home/config.json"),
+        r#"{"budget_max_output_tokens": 1000}"#,
+    )
+    .expect("config.json");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    let id = submit_task(&sb, r#"{"prompt":"do it"}"#);
+    let out = sb.run(&[
+        "supervisor",
+        "run",
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        bin.to_str().unwrap(),
+        "--once",
+    ]);
+    assert_refused(&out, &sb, "unenforceable:foreign:run-budget");
+    assert_eq!(
+        task_row(&sb, id).status,
+        chela_context::ledger::TaskStatus::Queued,
+        "the task was never leased"
+    );
+}
+
 /// T8: any pinned budget env key set in the parent env refuses exec-claude at startup.
 #[test]
 fn p4c3_t8_budget_env_key_refuses_exec_claude() {
