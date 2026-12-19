@@ -441,7 +441,8 @@
 # 18284 -> 18518 (chela#43 P5-b, loc_bump): exact +234, supervisor.rs gate field, with_gate, cached gate_point and Dispatch/Accept hooks, plus gate.rs invisible-format sanitizer carry-in and duplicate-id renaming. Measured via scripts/loc-gate.sh. No cap lowered.
 # 18518 -> 18614 (chela#43 P5-c1, Refs #43, loc_bump): exact +96, supervisor.rs human_verdict lookup, GateCache and one-shot consumed_human_event in gate_point, with_gate doc, gate.rs sanitize_reason public. Measured via scripts/loc-gate.sh. No cap lowered.
 # 18614 -> 18652 (chela#43 P5-c1 fix round 2, loc_bump): exact +38, supervisor.rs human_verdict bound to the latest gate block dispatch id, any-point human deny at Dispatch and Accept, parse helper. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 18652
+# 18652 -> 18681 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +29, supervisor.rs human Deny never consumed, need_human anti-forgery check and worker block reason rewrite. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 18681
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -2028,7 +2029,8 @@ chela-tui = 4500
 # 20831 -> 20884 (#177 fix round 2, loc_bump): exact +53, proactive.rs watch panic backoff and wait, transient busy short retry, pending offer after a gate close, panic hook counter and seam, main.rs ledger_watch_active taking only the mode. Measured via scripts/loc-gate.sh. No cap lowered.
 # 20884 -> 21181 (chela#43 P5-c1, Refs #43, loc_bump): exact +297, tasks_cli.rs approve/deny write path, gate reason parsing and sanitized human event, main.rs usage lines. Measured via scripts/loc-gate.sh. No cap lowered.
 # 21181 -> 21254 (chela#43 P5-c1 fix round 2, loc_bump): exact +73, tasks_cli.rs first-verdict-wins conflict refusal, cwd scope, ledger read error propagation, reason display redactor and module docs. Measured via scripts/loc-gate.sh. No cap lowered.
-chela = 21254
+# 21254 -> 21301 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +47, tasks_cli.rs need_human anti-forgery check, redacted actor, cwd before status, no-create open, usage text. Measured via scripts/loc-gate.sh. No cap lowered.
+chela = 21301
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2409,9 +2411,11 @@ chela = 21254
 # chela#43 P6-d2 #177 resynced onto main 5be45ae5 after #175 merged with origin/main 5be45ae5: total 105952 to 106480, this PR adds 528 over its base 105689. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 106533 -> 106653 (chela#43 P4-a, Refs #43, loc_bump): exact +120, the chela-kernel (+117) and chela-tools (+3) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 107153 -> 107584 (chela#43 P5-c1, Refs #43, loc_bump): exact +431, the chela-context (+38), chela-kernel (+96) and chela (+297) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
-[total]
 # 107584 -> 107700 (chela#43 P5-c1 fix round 2, loc_bump): exact +116, the chela-context (+5), chela-kernel (+38) and chela (+73) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
-max = 107700
+[total]
+# 107700 -> 107776 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +76, the chela-kernel (+29) and chela (+47) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
+max = 107776
+# 106919 -> 107153 (chela#43 P5-b, loc_bump): exact +234, the chela-kernel row above. Measured via scripts/loc-gate.sh. No cap lowered.
 # #179 merged with origin/main 14d6cea2: total 106780 to 106919, this PR adds 139 over its base 106533. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 106653 -> 106672 (chela#43 P4-a fix round 2, Refs #43, loc_bump): exact +19, the chela-kernel row above (+19). Measured via scripts/loc-gate.sh. No cap lowered.
 # 106480 -> 106533 (#177 fix round 2, loc_bump): exact +53, the chela row (watch panic backoff and wait, transient busy short retry, pending offer after a gate close, single-arg ledger_watch_active). Measured via scripts/loc-gate.sh. No cap lowered.

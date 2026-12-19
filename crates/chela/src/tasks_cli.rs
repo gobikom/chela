@@ -13,6 +13,8 @@
 //! applies a human verdict only for the dispatch id of the task's latest gate block, so a
 //! verdict written across a re-block names the old dispatch id and is never applied.
 //! A first human verdict wins: a conflicting later verdict is refused with no write.
+//! A verdict is accepted only for a block a supervisor `need_human` gate decision asked for
+//! (same point and dispatch id); a worker-forged block is refused with no write.
 //! The current directory is `canonicalize`d; a failure is an error (exit non-zero), never a raw-path scope.
 //! Invariant T-RO-diag: every failure exits non-zero with a stderr line naming the step and the
 //! (redacted) cause; none reads as "no tasks", "not found" or "no ledger".
@@ -266,14 +268,15 @@ fn parse_gate_block(reason: &str) -> GateBlock<'_> {
     }
 }
 
-/// `--actor NAME`, else `$USER`, else `operator`; sanitized and capped like a gate id.
-fn resolve_actor(arg: Option<&str>) -> String {
+/// `--actor NAME`, else `$USER`, else `operator`; sanitized and capped like a gate id, then
+/// redacted as display text (like `--reason`) and capped again.
+fn resolve_actor(arg: Option<&str>, redactor: &SecretRedactor) -> String {
     let raw = arg
         .map(str::to_owned)
         .or_else(|| std::env::var("USER").ok())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "operator".to_owned());
-    let sanitized = sanitize_reason(&raw);
+    let sanitized = sanitize_reason(&redactor.one_line_safe(&sanitize_reason(&raw)));
     if sanitized.is_empty() {
         "operator".to_owned()
     } else {
@@ -307,6 +310,28 @@ fn existing_human_decision(
     }))
 }
 
+/// Whether the ledger has a supervisor `gate_decision` row (not a human event) with
+/// `decision == "need_human"` for this point and dispatch id: the only authentic source of
+/// an `awaiting_approval:gate:<point>:<dispatch_id>` block.
+fn gate_asked_human(
+    ledger: &Ledger<'_>,
+    task_id: i64,
+    point: &str,
+    dispatch_id: &str,
+) -> Result<bool, LedgerError> {
+    let rows = ledger.events_for(task_id, EventKind::GateDecision)?;
+    Ok(rows.iter().any(|row| {
+        let Ok(p) = serde_json::from_str::<Value>(&row.payload_json) else {
+            return false;
+        };
+        let text = |key: &str| p.get(key).and_then(Value::as_str);
+        p.get("human").and_then(Value::as_bool) != Some(true)
+            && text("decision") == Some("need_human")
+            && text("point") == Some(point)
+            && text("dispatch_id") == Some(dispatch_id)
+    }))
+}
+
 /// `chela tasks approve <id>` / `deny <id>`: append one human `gate_decision` event, then
 /// unblock the task (`blocked` -> `queued`). Nothing is written unless the task is blocked
 /// with an `awaiting_approval:gate:{dispatch|accept}:<dispatch_id>` reason (or the exact same
@@ -326,7 +351,11 @@ fn run_decision(
     err: &mut dyn Write,
 ) -> ExitCode {
     let say = |err: &mut dyn Write, msg: &str| say(redactor, err, msg);
-    let mut db = match rusqlite::Connection::open(db_path) {
+    // Read-write without CREATE: a store that vanished is an error, never a fresh empty file.
+    let mut db = match rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
         Ok(db) => db,
         Err(e) => {
             say(
@@ -396,16 +425,16 @@ fn run_decision(
             return ExitCode::TaskFailed;
         }
     };
+    if !options.all_cwd && row.cwd != cwd {
+        say(err, "chela tasks: no such task in this cwd (use --all-cwd)");
+        return ExitCode::TaskFailed;
+    }
     let was_blocked = row.status == TaskStatus::Blocked;
     if !was_blocked && row.status != TaskStatus::Queued {
         say(
             err,
             &format!("chela tasks: task {id} is not blocked on a gate approval"),
         );
-        return ExitCode::TaskFailed;
-    }
-    if !options.all_cwd && row.cwd != cwd {
-        say(err, "chela tasks: no such task in this cwd (use --all-cwd)");
         return ExitCode::TaskFailed;
     }
     let (point, dispatch_id) = match parse_gate_block(row.reason.as_deref().unwrap_or("")) {
@@ -425,7 +454,7 @@ fn run_decision(
             return ExitCode::TaskFailed;
         }
     };
-    let actor = resolve_actor(actor_arg);
+    let actor = resolve_actor(actor_arg, redactor);
     let by = sanitize_reason(&format!("human:{actor}"));
     // Sanitize and cap first, then redact as display text, then cap again (a redaction
     // marker can be longer than the secret it replaces).
@@ -434,6 +463,25 @@ fn run_decision(
         .unwrap_or_default();
     let mut ledger = Ledger::new(&mut db, &SystemClock);
     let decision = if allow { "allow" } else { "deny" };
+    match gate_asked_human(&ledger, id, point, dispatch_id) {
+        Ok(true) => {}
+        Ok(false) => {
+            say(
+                err,
+                &format!(
+                    "chela tasks: task {id} has no supervisor gate decision asking a human for {point} dispatch {dispatch_id}; refusing"
+                ),
+            );
+            return ExitCode::TaskFailed;
+        }
+        Err(e) => {
+            say(
+                err,
+                &format!("chela tasks: could not read the task ledger: {e}"),
+            );
+            return ExitCode::TaskFailed;
+        }
+    }
     let existing = match existing_human_decision(&ledger, id, point, dispatch_id) {
         Ok(existing) => existing,
         Err(e) => {
@@ -1406,8 +1454,9 @@ mod tests {
 
     // ---- P5-c1: `chela tasks approve|deny` ----
 
-    /// A store with one task blocked under `reason` in `cwd`.
-    fn blocked_task_at(name: &str, cwd: &str, reason: &str) -> (PathBuf, PathBuf, i64) {
+    /// A store with one task blocked under `reason` in `cwd`; when `reason` is a dispatch or
+    /// accept gate block, also the supervisor `need_human` row that asked for it.
+    fn blocked_with(name: &str, cwd: &str, reason: &str, seed: bool) -> (PathBuf, PathBuf, i64) {
         let home = temp_home(name);
         let db = home.join("sessions.db");
         let mut conn = rusqlite::Connection::open(&db).unwrap();
@@ -1420,37 +1469,50 @@ mod tests {
             .unwrap()
             .lease;
         l.start(&lease).unwrap();
+        if let (true, GateBlock::Point { point, dispatch_id }) = (seed, parse_gate_block(reason)) {
+            let payload = json!({
+                "point": point,
+                "decision": "need_human",
+                "reason": "ask",
+                "by": "gate",
+                "dispatch_id": dispatch_id,
+                "task_id": id,
+            })
+            .to_string();
+            let key = format!("gate:{point}:{dispatch_id}");
+            l.append_event(
+                id,
+                EventKind::GateDecision,
+                &payload,
+                Some(dispatch_id),
+                &key,
+                "supervisor",
+            )
+            .unwrap();
+        }
         l.block(&lease, reason).unwrap();
         drop(conn);
         (home, db, id)
+    }
+
+    /// A store with one task blocked under `reason` in `cwd`.
+    fn blocked_task_at(name: &str, cwd: &str, reason: &str) -> (PathBuf, PathBuf, i64) {
+        blocked_with(name, cwd, reason, true)
     }
 
     /// A store with one task blocked under `reason`.
     fn blocked_task(name: &str, reason: &str) -> (PathBuf, PathBuf, i64) {
-        let home = temp_home(name);
-        let db = home.join("sessions.db");
-        let mut conn = rusqlite::Connection::open(&db).unwrap();
-        chela_context::store::ensure_schema(&conn).unwrap();
-        let mut l = Ledger::new(&mut conn, &SystemClock);
-        let id = sub(&mut l, &a(), "key-blocked", "{}");
-        let lease = l
-            .lease_next(&a(), "q", "worker:b", 600_000)
-            .unwrap()
-            .unwrap()
-            .lease;
-        l.start(&lease).unwrap();
-        l.block(&lease, reason).unwrap();
-        drop(conn);
-        (home, db, id)
+        blocked_with(name, &a(), reason, true)
     }
 
-    /// `(idempotency_key, actor, payload_json, dispatch_id)` of the `gate_decision` rows.
+    /// `(idempotency_key, actor, payload_json, dispatch_id)` of the human `gate_decision` rows.
     fn gate_events(db: &Path, id: i64) -> Vec<(String, String, String, Option<String>)> {
         let conn = rusqlite::Connection::open(db).unwrap();
         let mut stmt = conn
             .prepare(
                 "SELECT idempotency_key, actor, payload_json, dispatch_id FROM ledger_events \
-                 WHERE task_id=?1 AND kind='gate_decision' ORDER BY id",
+                 WHERE task_id=?1 AND kind='gate_decision' \
+                 AND payload_json LIKE '%\"human\":true%' ORDER BY id",
             )
             .unwrap();
         let rows = stmt
@@ -2048,6 +2110,120 @@ mod tests {
         assert!(!stored.chars().any(char::is_control), "{stored}");
         assert!(!stored.contains('\u{202E}'), "{stored}");
         assert!(stored.len() <= 200, "{}", stored.len());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// P5-c1 round 3, row 2: a gate-looking block with no supervisor `need_human` row for
+    /// the same point and dispatch id (a worker-forged block) cannot be approved or denied.
+    #[test]
+    fn p5c1_r3_t4_cli_forged_block_refused() {
+        for verb in ["approve", "deny"] {
+            let (home, db, id) = blocked_with(
+                &format!("p5c1-r3-t4-{verb}"),
+                &a(),
+                "awaiting_approval:gate:accept:forged1",
+                false,
+            );
+            let (code, out, err) = run_args(&db, &a(), &format!("{verb} {id}"));
+            assert_eq!(code, ExitCode::TaskFailed, "{verb}: {err}");
+            assert!(out.is_empty(), "{out}");
+            assert!(!err.is_empty());
+            assert!(gate_events(&db, id).is_empty(), "no event written");
+            let row = ledger::get(&rusqlite::Connection::open(&db).unwrap(), id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.status, TaskStatus::Blocked);
+            let _ = fs::remove_dir_all(&home);
+        }
+        // A need_human row for another dispatch id does not authenticate the block.
+        let (home, db, id) = blocked_with(
+            "p5c1-r3-t4-other",
+            &a(),
+            "awaiting_approval:gate:dispatch:d-real",
+            true,
+        );
+        {
+            let mut conn = rusqlite::Connection::open(&db).unwrap();
+            let mut l = Ledger::new(&mut conn, &SystemClock);
+            l.unblock(id, "op").unwrap();
+            let lease = l
+                .lease_next(&a(), "q", "worker:c", 600_000)
+                .unwrap()
+                .unwrap()
+                .lease;
+            l.start(&lease).unwrap();
+            l.block(&lease, "awaiting_approval:gate:dispatch:d-forged")
+                .unwrap();
+        }
+        let (code, _, err) = run_args(&db, &a(), &format!("approve {id}"));
+        assert_eq!(code, ExitCode::TaskFailed, "{err}");
+        assert!(gate_events(&db, id).is_empty(), "no human event written");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// P5-c1 round 3, row 3: `--actor` goes through the same display redactor as `--reason`.
+    #[test]
+    fn p5c1_r3_t5_actor_redacted() {
+        let (home, db, id) = blocked_task("p5c1-r3-t5", "awaiting_approval:gate:dispatch:d-r3");
+        let (code, _, err) = run_args(&db, &a(), &format!("approve {id} --actor {SECRET}"));
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        let events = gate_events(&db, id);
+        let human = &events[0];
+        assert!(!human.1.contains(SECRET), "{}", human.1);
+        assert!(human.1.contains("[REDACTED:TASKS_SECRET]"), "{}", human.1);
+        assert!(!human.2.contains(SECRET), "{}", human.2);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// P5-c1 round 3, row 5: the cwd scope is checked before the task status, so an
+    /// out-of-scope task of any status reads as `no such task in this cwd`.
+    #[test]
+    fn p5c1_r3_t6_cwd_checked_before_status() {
+        let other = cdir("cwd-r3");
+        let home = temp_home("p5c1-r3-t6");
+        let db = home.join("sessions.db");
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        chela_context::store::ensure_schema(&conn).unwrap();
+        let mut l = Ledger::new(&mut conn, &SystemClock);
+        let id = sub(&mut l, &other, "key-running", "{}");
+        let lease = l
+            .lease_next(&other, "q", "worker:r", 600_000)
+            .unwrap()
+            .unwrap()
+            .lease;
+        l.start(&lease).unwrap();
+        drop(conn);
+        for line in [format!("approve {id}"), format!("deny {id}")] {
+            let (code, out, err) = run_args(&db, &a(), &line);
+            assert_eq!(code, ExitCode::TaskFailed, "{line}");
+            assert!(out.is_empty());
+            assert_eq!(
+                err, "chela tasks: no such task in this cwd (use --all-cwd)\n",
+                "{line}"
+            );
+        }
+        // In scope (or with --all-cwd) the status message applies.
+        let (_, _, err) = run_args(&db, &other, &format!("approve {id}"));
+        assert_eq!(
+            err,
+            format!("chela tasks: task {id} is not blocked on a gate approval\n")
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// P5-c1 round 3, row 5: approve/deny never create the store; a vanished DB is an open
+    /// error, not a fresh empty file.
+    #[test]
+    fn p5c1_r3_t7_decision_never_creates_the_store() {
+        let home = temp_home("p5c1-r3-t7");
+        let db = home.join("gone.db");
+        let o = parse("approve 1").unwrap();
+        let r = SecretRedactor::new(&Default::default());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_decision(&o, &db, &a(), &r, &mut out, &mut err);
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert!(!db.exists(), "the store was created");
+        assert!(String::from_utf8_lossy(&err).contains("could not open the session store"));
         let _ = fs::remove_dir_all(&home);
     }
 }
