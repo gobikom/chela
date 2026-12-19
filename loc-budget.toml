@@ -461,8 +461,9 @@
 # chela#211: resolve sanitized audit ids and retain raw approver matching, measured 19449 to 19442.
 # 19449 -> 19454 (chela#180, Refs #43): exact +5 for the tool predicate extraction and fail-closed sandbox mapping, measured via scripts/loc-gate.sh.
 # 19484 -> 19508 (chela#203 round 1, Refs #43): +24 for fail-closed ledger digest diagnostics, measured via scripts/loc-gate.sh.
+# 19506 -> 19642 (P4-e, Refs #43): carve view and bounded, terminal-first budget observation retries.
 # #226 R1: shared ledger call-ID prefix and formatted dispatch ID constructor (+5).
-chela-kernel = 19705
+chela-kernel = 19841
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1229,7 +1230,8 @@ chela-providers = 12616
 # 11833 -> 11838 (chela#43 P5-c1 fix round 2, loc_bump): exact +5, ledger.rs Ledger::events read accessor. Measured via scripts/loc-gate.sh. No cap lowered.
 # 11838 -> 11840 (chela#43 P6-e1, Refs #43, loc_bump): exact +2, ledger.rs EventKind::Nudge and as_str arm. Measured via scripts/loc-gate.sh. No cap lowered.
 # 11840 -> 11912 (chela#182 P5-b follow-ups, Refs #43, loc_bump): exact +72, ledger.rs holder-guarded append_event_held sharing the append_event validation and dedupe body via the private EventWrite struct. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-context = 11912
+# 11912 -> 11920 (P4-e, Refs #43): carve generation accessor and reporting-only USD conversion.
+chela-context = 11920
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2466,8 +2468,13 @@ chela = 22088
 # PR #212 round 1: 110565 to 110634, matching the +69 chela-tools row.
 # PR #212 round 2: 110634 to 110657, matching the exact 23 line chela-tools increase.
 [total]
+# sync main 9a240f9 merged with origin/main 9a240f99: total 111115 to 111259, this PR adds 144 over its base 111063. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 111259
+# sync main de7db13 merged with origin/main de7db133: total 111063 to 111207, this PR adds 144 over its base 110906. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# sync main 86c8d08 merged with origin/main 86c8d081: total 110906 to 111050, this PR adds 144 over its base 110675. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# sync main 69f95edd merged with origin/main 69f95edd: total 110675 to 110819, this PR adds 144 over its base 110567. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# 110567 -> 110711 (P4-e, Refs #43): +8 chela-context and +136 chela-kernel, measured by loc-gate.
 # sync main de7db13 merged with origin/main de7db133: total 111063 to 111115, this PR adds 52 over its base 110906. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 111115
 # sync main 86c8d081 merged with origin/main 86c8d081: total 110906 to 110958, this PR adds 52 over its base 110675. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # sync main 69f95edd merged with origin/main 69f95edd: total 110675 to 110729, this PR adds 54 over its base 110567. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # sync main 9b846b5 merged with origin/main 9b846b5d: total 110567 to 110621, this PR adds 54 over its base 110574. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
