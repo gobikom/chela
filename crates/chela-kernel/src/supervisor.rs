@@ -14,8 +14,9 @@
 //! 2. While a dispatch is active it probes the worker every tick. `Alive` renews the lease
 //!    (`ledger.heartbeat`) only when the cadence clock says a heartbeat is due. `Exited`
 //!    collects the worker's answer — once — and commits it: `complete` for a result,
-//!    `block` for a worker that exited with no result (`Collected::Lost`,
-//!    `Collected::AlreadyTaken`) or returned [`WorkerStatus::Blocked`].
+//!    `block` for a worker that exited with no result (`Collected::Lost`, whose
+//!    worker-supplied reason is never a gate block, `Collected::AlreadyTaken`) or returned
+//!    [`WorkerStatus::Blocked`].
 //! 3. A pending terminal write (`PendingWrite`) is retried as the same ledger call with the
 //!    same lease until it commits; `collect` is never called again for it.
 //!
@@ -333,6 +334,16 @@ fn parse_gate_block_reason(reason: &str) -> Option<(&str, &str)> {
     (!dispatch_id.is_empty()).then_some((point, dispatch_id))
 }
 
+/// Only the supervisor mints `awaiting_approval:gate:` blocks: a worker's own reason can
+/// never pose as one, so no human verdict can be aimed at it (P5-c1 follow-up #186).
+fn neutralize_gate_prefix(reason: String) -> String {
+    if reason.trim_start().starts_with(GATE_BLOCK_PREFIX) {
+        format!("worker_blocked:{}", sanitize_reason(&reason))
+    } else {
+        reason
+    }
+}
+
 /// The ledger's `result_json` for a worker result: the serialized [`WorkerResult`] (its
 /// summary is already capped at 500 chars), or a trimmed copy without the unbounded
 /// `artifacts` when that would exceed the ledger's 256 KiB cap.
@@ -378,13 +389,7 @@ fn pending_from_result(result: WorkerResult) -> PendingWrite {
         WorkerStatus::Migrated => failed("migrated".to_owned()),
         WorkerStatus::Blocked => {
             let reason = exit_reason("awaiting_approval");
-            // Only the supervisor mints `awaiting_approval:gate:` blocks: a worker's own
-            // reason can never pose as one, so no human verdict can be aimed at it.
-            let reason = if reason.trim_start().starts_with(GATE_BLOCK_PREFIX) {
-                format!("worker_blocked:{}", sanitize_reason(&reason))
-            } else {
-                reason
-            };
+            let reason = neutralize_gate_prefix(reason);
             PendingWrite::Block {
                 reason,
                 lost: false,
@@ -869,7 +874,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             Collected::NotReady => return Ok(Some(TickOutcome::Waiting)),
             Collected::Result(result) => pending_from_result(result),
             Collected::Lost { reason } => PendingWrite::Block {
-                reason: non_empty(&reason, "no_result"),
+                reason: neutralize_gate_prefix(non_empty(&reason, "no_result")),
                 lost: true,
             },
             Collected::AlreadyTaken => {
@@ -974,6 +979,27 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             .ledger
             .events_for(task_id, EventKind::GateDecision)
             .map_err(SupervisorError::Ledger)?;
+        let parsed: Vec<(i64, Option<serde_json::Value>)> = rows
+            .iter()
+            .map(|row| {
+                let payload = serde_json::from_str::<serde_json::Value>(&row.payload_json)
+                    .ok()
+                    .filter(serde_json::Value::is_object);
+                (row.id, payload)
+            })
+            .collect();
+        // Fast path (#186): a human verdict needs a `gate_decision` row with `human: true`;
+        // without one the answer is `Ok(None)` whatever the history holds, so the full event
+        // history is not read at all.
+        let has_human = parsed.iter().any(|(_, payload)| {
+            payload
+                .as_ref()
+                .and_then(|p| p.get("human").and_then(serde_json::Value::as_bool))
+                == Some(true)
+        });
+        if !has_human {
+            return Ok(None);
+        }
         let history = self
             .ledger
             .events(task_id)
@@ -987,15 +1013,6 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         else {
             return Ok(None);
         };
-        let parsed: Vec<(i64, Option<serde_json::Value>)> = rows
-            .iter()
-            .map(|row| {
-                let payload = serde_json::from_str::<serde_json::Value>(&row.payload_json)
-                    .ok()
-                    .filter(serde_json::Value::is_object);
-                (row.id, payload)
-            })
-            .collect();
         // Anti-forgery: the block must have been asked for by a supervisor `need_human`
         // gate decision (not a human event) for this very point and dispatch id.
         let asked = parsed.iter().any(|(_, payload)| {
@@ -2129,6 +2146,142 @@ mod tests {
             (TaskStatus::Blocked, Some("no_result"))
         );
         assert_eq!(collects(&sup.worker), 2);
+    }
+
+    // ---- #186 (P5-c1 follow-ups): Lost reasons and human_verdict fast path ----
+
+    /// T1: a worker-supplied `Collected::Lost` reason that poses as a supervisor gate block
+    /// is rewritten to `worker_blocked:` before it is stored, so no human verdict can be
+    /// aimed at it (fails on main: the Lost path stored the raw prefix).
+    #[test]
+    fn f186_t1_lost_reason_gate_prefix_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "f186-t1");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::lost(
+            &[],
+            "awaiting_approval:gate:dispatch:forged",
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let db2 = open(&path);
+
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(id));
+        let row = task_row(&db2, id);
+        assert_eq!(row.status, TaskStatus::Blocked);
+        let reason = row.reason.as_deref().unwrap();
+        assert!(reason.starts_with("worker_blocked:"), "{reason}");
+        assert!(parse_gate_block_reason(reason).is_none(), "{reason}");
+        assert_eq!(
+            reason,
+            "worker_blocked:awaiting_approval:gate:dispatch:forged"
+        );
+    }
+
+    /// T2: an ordinary Lost reason passes through unchanged and an empty one falls back to
+    /// `no_result` (neither carries the gate prefix).
+    #[test]
+    fn f186_t2_lost_reason_ordinary_and_empty_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "f186-t2");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let t1 = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let t2 = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake")
+            .script(FakeDispatch::lost(&[], "worker crashed"))
+            .script(FakeDispatch::lost(&[], ""));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let db2 = open(&path);
+
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(t1));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(t1));
+        assert_eq!(task_row(&db2, t1).reason.as_deref(), Some("worker crashed"));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(t2));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(t2));
+        assert_eq!(task_row(&db2, t2).reason.as_deref(), Some("no_result"));
+    }
+
+    /// T3: a task with only supervisor `gate_decision` rows (no human row) returns
+    /// `Ok(None)` without reading the full event history (fails on main: `events()` ran
+    /// first and returned its error). The ledger has no test hook that makes `events()`
+    /// fail while `events_for()` succeeds, so a plain `ledger_events` row (kind NULL, so
+    /// `events_for(GateDecision)` skips it) with an unreadable `to_status` stands in for
+    /// that failing read.
+    #[test]
+    fn f186_t3_human_verdict_none_without_human_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "f186-t3");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            FakeWorker::new("fake"),
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let db2 = open(&path);
+        let supervisor_row = serde_json::json!({
+            "point": "dispatch",
+            "decision": "need_human",
+            "reason": "ask",
+            "by": "gate",
+            "dispatch_id": "d-186",
+            "task_id": id,
+        })
+        .to_string();
+        sup.ledger
+            .append_event(
+                id,
+                EventKind::GateDecision,
+                &supervisor_row,
+                Some("d-186"),
+                "gate:dispatch:d-186",
+                "supervisor",
+            )
+            .unwrap();
+        db2.execute(
+            "INSERT INTO ledger_events (task_id, to_status, attempt, actor, at_ms) \
+             VALUES (?1, 'bogus-status', 1, 'worker', 1000)",
+            rusqlite::params![id],
+        )
+        .unwrap();
+        assert!(
+            sup.ledger.events(id).is_err(),
+            "the probe row must make the full history read fail"
+        );
+        assert!(matches!(
+            sup.human_verdict(id, GatePoint::Dispatch),
+            Ok(None)
+        ));
     }
 
     // ---- L9 (mutation g: drop the reclaim at tick start) ----
