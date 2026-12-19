@@ -737,6 +737,23 @@ verdict แรกชนะ verdict ที่ขัดแย้งถูกปฏ
 และการตรวจสถานะ blocked กับการ `unblock` เป็นคนละคำสั่ง (ไม่มี transaction ครอบ) โดย `unblock`
 ถูกตรวจ `blocked` เอง และ supervisor ใช้ verdict เฉพาะที่ระบุ dispatch id ของ gate block ล่าสุด
 
+## Supervisor run
+
+```bash
+chela supervisor run [--cwd DIR] [--queue NAME] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS]
+```
+
+`chela supervisor run` drives `Supervisor::tick` with `InProcessWorker`: it leases tasks from the
+task ledger (`sessions.db`) for `--cwd` (canonicalized and made the process cwd and session root
+before children, sandbox and ledger resolve) and `--queue` (default `default`; 1..=256 bytes),
+runs each through the same `SubagentContext`/ceiling the interactive path computes for subagents,
+and exits 0 on a normal exit, 130 on a terminal signal (SIGTERM/SIGINT; an active dispatch gets a
+30 s grace), 2 on a bad flag or config, 1 on a startup failure and 10 on an internal error.
+`--once` stops after the first outcome (or an empty queue), `--max-tasks N` (1..=10000), and
+`--idle-exit-secs S` (1..=86400) stop the loop; `--poll-ms MS` (50..=60000) is the idle poll.
+The supervisor child ceiling is deliberately narrower than the interactive one (fail-closed):
+MCP-discovered tool names and `msg_send` are not included. No policy gate is wired in this phase.
+
 ## Operator mailbox
 
 ```bash

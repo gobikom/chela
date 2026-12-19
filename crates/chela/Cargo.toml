@@ -32,6 +32,9 @@ libc = { workspace = true }
 
 [dev-dependencies]
 chela-policy = { workspace = true, features = ["test-support"] }
+# chela#43 P4-w: supervisor_cli tests inject `chela_kernel::worker::FakeWorker` (the kernel's
+# `test-hooks` fake, the same pattern chela-kernel's own dev-dependency uses for TaskGuard).
+chela-kernel = { workspace = true, features = ["test-hooks"] }
 
 [[bin]]
 name = "chela"

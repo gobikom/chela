@@ -2027,10 +2027,12 @@ chela-tui = 4500
 # 20544 -> 20719 (chela#43 P6-d d2, loc_bump): exact +175, proactive.rs LedgerWatch thread and spawn_ledger_watch, main.rs effective_ledger_watch, ledger_watch_active and proactive wiring. Measured 20544 at base 3184368 and 20719 at this head via scripts/loc-gate.sh. No cap lowered.
 # 20719 -> 20831 (#177 fix round 1, loc_bump): exact +112, proactive.rs watch gate through StopGate (STOP, disarmed or paused), stop-aware sweep with short-timeout window, one-shot sweep failure log and backoff, catch_unwind loop, poll and sweep counters, main.rs ledger_watch_active dropping the dead store check. Measured via scripts/loc-gate.sh. No cap lowered.
 # 20831 -> 20884 (#177 fix round 2, loc_bump): exact +53, proactive.rs watch panic backoff and wait, transient busy short retry, pending offer after a gate close, panic hook counter and seam, main.rs ledger_watch_active taking only the mode. Measured via scripts/loc-gate.sh. No cap lowered.
+# 20884 -> 21252 (chela#43 P4-w fix round 2, Refs #43, loc_bump): exact +368, shared startup resolution in main.rs and supervisor_cli.rs (signal-first, cwd, 130 exits, grace backoff, redaction, docs; compact: chela crate LOC budget). Measured via scripts/loc-gate.sh. No cap lowered.
 # 20884 -> 21181 (chela#43 P5-c1, Refs #43, loc_bump): exact +297, tasks_cli.rs approve/deny write path, gate reason parsing and sanitized human event, main.rs usage lines. Measured via scripts/loc-gate.sh. No cap lowered.
 # 21181 -> 21254 (chela#43 P5-c1 fix round 2, loc_bump): exact +73, tasks_cli.rs first-verdict-wins conflict refusal, cwd scope, ledger read error propagation, reason display redactor and module docs. Measured via scripts/loc-gate.sh. No cap lowered.
 # 21254 -> 21301 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +47, tasks_cli.rs need_human anti-forgery check, redacted actor, cwd before status, no-create open, usage text. Measured via scripts/loc-gate.sh. No cap lowered.
-chela = 21301
+# #185 merged with origin/main 95aed192: chela row 21252 plus this PR delta 417 gives 21669. Recomputed via scripts/loc-gate.sh. No cap lowered.
+chela = 21669
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2412,9 +2414,12 @@ chela = 21301
 # 106533 -> 106653 (chela#43 P4-a, Refs #43, loc_bump): exact +120, the chela-kernel (+117) and chela-tools (+3) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 107153 -> 107584 (chela#43 P5-c1, Refs #43, loc_bump): exact +431, the chela-context (+38), chela-kernel (+96) and chela (+297) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 107584 -> 107700 (chela#43 P5-c1 fix round 2, loc_bump): exact +116, the chela-context (+5), chela-kernel (+38) and chela (+73) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
-[total]
 # 107700 -> 107776 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +76, the chela-kernel (+29) and chela (+47) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
-max = 107776
+[total]
+# #185 merged with origin/main 95aed192: total 107521 to 108144, this PR adds 623 over its base 107153. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 108144
+# #183 merged with origin/main 3690b3af: total 107153 to 107521, this PR adds 368 over its base 106919. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# 106919 -> 107287 (chela#43 P4-w fix round 2, Refs #43, loc_bump): exact +368, the chela row above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 106919 -> 107153 (chela#43 P5-b, loc_bump): exact +234, the chela-kernel row above. Measured via scripts/loc-gate.sh. No cap lowered.
 # #179 merged with origin/main 14d6cea2: total 106780 to 106919, this PR adds 139 over its base 106533. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 106653 -> 106672 (chela#43 P4-a fix round 2, Refs #43, loc_bump): exact +19, the chela-kernel row above (+19). Measured via scripts/loc-gate.sh. No cap lowered.
