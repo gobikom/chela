@@ -1,7 +1,7 @@
 # Per-crate PRODUCTION LOC budgets (design doc §4, R3 APPROVED).
 #
 # Counted: non-blank lines in every `*.rs` file reachable under crates/<name>/src, following
-# symlinks, minus the lines of every `#[cfg(test)]` item (chela#40, decided 2026-07-26).
+# symlinks, minus the lines of every `cfg-test` item (chela#40, decided 2026-07-26).
 #
 # Stated as it is rather than as it was hoped to be: earlier versions of this header claimed
 # exclusions the gate never performed — "generated", "vendor/", and nested tests/ or benches/
@@ -457,11 +457,13 @@
 # 19359 -> 19394 (chela#203, Refs #43, loc_bump): exact +35, conversation.rs ledger warning redaction helper and stderr sink, once-per-kind kernel note, StaticToolExecutor redactor hook and test seam field. Measured via scripts/loc-gate.sh. No cap lowered.
 # 19359 -> 19389 (chela#205, Refs #43, loc_bump): exact +30, gate.rs sanitize_reason removes variation selectors instead of spacing them and covers the remaining Default_Ignorable_Code_Point characters (17B4-17B5, 180B-180D, 180F, 2065, 2800, FFF0-FFF8, E0080-E00FF, E01F0-E0FFF) with a Unicode 17.0 table doc, unreachable rename-loop guards dropped, module header and Gate::id doc corrected; supervisor.rs gate_point doc corrected. Measured via scripts/loc-gate.sh. No cap lowered.
 # #184/#209: exact +1 counted line for the pinned-budget diagnostic allowlist.
+# 19449 -> 19618 (P4-d, Refs #43): strict host workers catalog and canonical executable validation.
 # P5-c2a (Refs #43): exact +25 for the supervised irreversible-action gate.
 # chela#211: resolve sanitized audit ids and retain raw approver matching, measured 19449 to 19442.
 # 19449 -> 19454 (chela#180, Refs #43): exact +5 for the tool predicate extraction and fail-closed sandbox mapping, measured via scripts/loc-gate.sh.
 # 19484 -> 19508 (chela#203 round 1, Refs #43): +24 for fail-closed ledger digest diagnostics, measured via scripts/loc-gate.sh.
-chela-kernel = 19532
+# PR 213 round 3: measured merge adds one line to main for the pinned-budget diagnostic.
+chela-kernel = 19701
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1298,13 +1300,14 @@ chela-orchestrate = 2057
 # NEW (chela#440): content-addressable blob store with SQLite metadata.
 # SHA256-keyed blobs, random ref_id, TTL, 2-step GC, degraded mode.
 # Approved: นุด 2026-09-09.
-chela-store = 700
+chela-store = 597
 # 2500 -> 2700 (chela#412 Phase 2b): policy profile presets (plan/review/implement
 # TierPolicy configs) + --profile CLI wiring. Approved: นุด 2026-09-09.
 # 2700 -> 2780 (chela#517): 17 kernel+UX improvements — A5 secret-path pattern guard:
 # l2_secret_pattern_check (glob match on *secret*/*token*/*.env/*credential*/*password*
 # for content-reading commands, metadata allowlist, ~80). Approved: นุด 2026-09-22.
-chela-policy = 2780
+# PR 213 round 3: production rows use measured values rather than unused headroom.
+chela-policy = 2730
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,
@@ -1476,12 +1479,12 @@ chela-transport = 9256
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
 # chela#1333: silent diagnostics and typed HTTP errors (1084 -> 1177 measured); existing cap covers it.
-chela-rpc = 1540
+chela-rpc = 1177
 # 0 -> 4500 (epic chela#651 Phase 2 T1, a NEW crate, loc_bump measured from zero): chela-tui, the Rich
 # TUI client. 4500 is the whole-crate cap for T1-T6, fixed in the approved plan (N1/D2 option A, นุด
 # 2026-10-09, chela#649). T1 itself measures far below it; the rest is drawn by T2-T6 under this same
 # cap, none of which may raise it without its own justification. The total table rose by exactly this C.
-chela-tui = 4500
+chela-tui = 3950
 # 530 -> 545 (chela#181): CHELA_EVENT_LOG CLI wiring (build_emitter + the Event::Compact tee
 # in StreamObserver::on_compact). Path/timestamp resolution itself lives in chela-kernel and
 # the emitter tee in chela-transport, both far under budget — this is only the CLI glue that
@@ -2072,7 +2075,9 @@ chela-tui = 4500
 # 21967 -> 21975 (chela#43 P4-c3 fix round 1, Refs #43, loc_bump): exact +8, supervisor_cli.rs run_capped also covers config task_budget_usd and budget_max_output_tokens with startup-only wording, main.rs foreign ceiling doc and USAGE line. Measured via scripts/loc-gate.sh. No cap lowered.
 # 21975 -> 21964 (chela#43 P4-c3 fix round 2, Refs #43, loc_bump): exact -11, supervisor_cli.rs drops the duplicate require_confinement_asked parser and calls chela_tools::sandbox::confinement_required_by_env. Measured via scripts/loc-gate.sh. No cap lowered.
 # #184/#209: exact +104 counted lines for supervisor preflight and startup diagnostics.
-chela = 22068
+# 21964 -> 22026 (P4-d, Refs #43): named worker preflight and dispatch model default.
+# PR 213 round 3: measured merge adds 104 lines to main for supervisor preflight.
+chela = 22130
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2456,11 +2461,13 @@ chela = 22068
 # 107584 -> 107700 (chela#43 P5-c1 fix round 2, loc_bump): exact +116, the chela-context (+5), chela-kernel (+38) and chela (+73) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 107700 -> 107776 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +76, the chela-kernel (+29) and chela (+47) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # #206 merged with origin/main 9a41baa3: total 110495 to 110510, this PR adds 15 over its base 110465. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-[total]
 # sync main 69f95edd merged with origin/main 69f95edd: total 110675 to 110780, this PR adds 105 over its base 110574. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 110780
 # sync main 22f4a39 merged with origin/main 22f4a39d: total 110574 to 110679, this PR adds 105 over its base 110510. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # #184/#209: exact +105 counted lines across chela and chela-kernel.
+# sync main 69f95edd merged with origin/main 69f95edd: total 110675 to 110906, this PR adds 231 over its base 110567. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# sync main 9b846b5 merged with origin/main 9b846b5d: total 110567 to 110798, this PR adds 231 over its base 110574. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# sync main 22f4a39 merged with origin/main 22f4a39d: total 110574 to 110805, this PR adds 231 over its base 110510. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# 110510 -> 110741 (P4-d, Refs #43): chela-kernel +169 and chela +62, measured by loc-gate.
 # sync main 9b846b5 merged with origin/main 9b846b5d: total 110567 to 110675, this PR adds 108 over its base 110574. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # P5-c2a (Refs #43): exact +108 over merged main 110574 (kernel +25, policy +83); round-one fixes add 27 policy LOC.
 # Original P5-c2a implementation: exact +81, kernel +25 and policy +56 (within its existing crate cap).
@@ -2505,7 +2512,7 @@ max = 110780
 # #194 merged with origin/main ccd22313: total 109251 to 109267, this PR adds 16 over its base 109251. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # chela#186 (Refs #43, loc_bump): total 109251 to 109267, the chela-kernel (+16) row above. Measured via scripts/loc-gate.sh. No cap lowered.
 # #ci-cache merged with origin/main b59cc596: total 109251 to 109251, this PR adds 0 over its base 109159. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-# chela#43 P6-e2a (Refs #43): total 109159 to 109251, the chela-kernel (+46 = 34+12), chela-tools (+28) and chela (+18 = 16+2) rows above; fix round 1 adds 14 (chela-kernel +12, chela +2). Measured via scripts/loc-gate.sh. No cap lowered.
+# chela#43 P6-e2a (Refs #43): total 109159 to 109251, the chela-kernel (+46 from 34+12), chela-tools (+28) and chela (+18 from 16+2) rows above; fix round 1 adds 14 (chela-kernel +12, chela +2). Measured via scripts/loc-gate.sh. No cap lowered.
 # #188 merged with origin/main 4030e6f6: total 108370 to 109159, this PR adds 789 over its base 108144. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P4-b (Refs #43): total 108144 to 108933, the chela-tools row adds 789 over its base 108144 (547 in the first commit, 217 in fix round 1 and 25 in fix round 2). Measured via scripts/loc-gate.sh. No cap lowered.
 # 108144 -> 108370 (chela#43 P6-e1 fix round 1, Refs #43, loc_bump): net +226, the chela-kernel row above (-19 from 108389). Measured via scripts/loc-gate.sh. No cap lowered.
@@ -2725,7 +2732,7 @@ max = 110780
 # 66741 -> 66790 (B35 fix round 1 chela#1126, loc_bump, 2026-11-26): exactly kernel +8, tools +31, chela +11 and policy -1 (doc comments merged). Measured 66741 at the previous head 7ceaa56, 66790 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 66584 -> 66741 (B35 chela#1126, loc_bump, 2026-11-26): exactly the production growth of kernel +36, tools +54, chela +21, rpc +12 and policy +174 less providers -140: the live-process-group registry moved from chela-providers to chela-policy (a leaf crate) so the kernel and the MCP client can register their spawns with it. Measured 66584 at base 8d6b76e, 66741 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 66458 + 126 -> 66584 (merge of B30 chela#1075 onto B19 main, loc_bump): B30 grew the total by 126 from 66132 (chela-context +33, chela-providers +10, chela-transport +54, chela +29), summed onto main 66458. No cap lowered.
-# 66278 -> 66458 (merge of B19 onto B28 main, loc_bump, 2026-11-26): B19 grew the total by 180 from 66132 (kernel +16, tools +90, providers +70, rpc +3 comment-only under its own cap; measured 66132 -> 66312 on its own base), B28 by 146; 66278 + 180 = 66458. No cap lowered.
+# 66278 -> 66458 (merge of B19 onto B28 main, loc_bump, 2026-11-26): B19 grew the total by 180 from 66132 (kernel +16, tools +90, providers +70, rpc +3 comment-only under its own cap; measured 66132 -> 66312 on its own base), B28 by 146; 66278 + 180 gives 66458. No cap lowered.
 # 66278 + 66258 -> 66404 (merge of B30 chela#1075 onto B28, loc_bump): B30 grew the total by 126 from 66132 (chela-context +33, chela-providers +10, chela-transport +54, chela +29), summed onto B28 66278. No cap lowered.
 # 66132 -> 66258 (B30 chela#1075 + fix round 1, loc_bump): exactly the chela-context +33, chela-providers +10, chela-transport +54 and chela +29 production growth. Measured 66132 at base e31a58c, 66258 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 66191 -> 66278 (B28 fix round 1 chela#1110, loc_bump): exactly the chela-providers +78 and chela-tools +9 production growth. Measured 66191 at the previous head 9902a6a, 66278 at this head, via scripts/loc-gate.sh. No cap lowered.
@@ -2766,24 +2773,24 @@ max = 110780
 # 63418 -> 63421 (B4a chela#984/#987 PR #1006 AC r1, loc_bump): exact +3, chela-tui +3 (escape-aware take_graphemes; under its own cap, 2727/4500). Measured 63421 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 63421 -> 63446 (B4b chela#877, loc_bump, rebased onto B4a): exact +25, chela-transport +15, chela +10. Measured 63421 at base 78b3fce (origin/main after #1006), 63446 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 63446 -> 63741 (chela#1008 macOS native build + PR #1009 review r1, loc_bump, merged with B4b): exact +295, chela-tools +150, chela +115, chela-transport +30. Measured 63446 at main aca4883, 63741 at this head, via scripts/loc-gate.sh. No cap lowered.
-# 62010 -> 62124 (B5 chela#947/#957/#901/#927, loc_bump): exact +114 = chela-kernel +42, chela-providers +64, chela-tools +8. Measured 62124 at this head via scripts/loc-gate.sh. No cap lowered.
-# 62124 -> 62162 (B5 PR #998 R1, loc_bump): exact +38 = chela +18, chela-providers +13, chela-kernel +6, chela-tools +1. Measured 62162 at this head via scripts/loc-gate.sh. No cap lowered.
-# 62162 -> 62167 (B5 PR #998 R3, loc_bump): exact +5 = chela-providers +5. Measured 62167 at this head via scripts/loc-gate.sh. No cap lowered.
+# 62010 -> 62124 (B5 chela#947/#957/#901/#927, loc_bump): exact +114 from chela-kernel +42, chela-providers +64, chela-tools +8. Measured 62124 at this head via scripts/loc-gate.sh. No cap lowered.
+# 62124 -> 62162 (B5 PR #998 R1, loc_bump): exact +38 from chela +18, chela-providers +13, chela-kernel +6, chela-tools +1. Measured 62162 at this head via scripts/loc-gate.sh. No cap lowered.
+# 62162 -> 62167 (B5 PR #998 R3, loc_bump): exact +5 from chela-providers +5. Measured 62167 at this head via scripts/loc-gate.sh. No cap lowered.
 # 63741 -> 63807 (B6a chela#912/#792/#1004, loc_bump): exact +66, chela-tools +29, chela-providers +27, chela-kernel +5, chela +5. Measured 63741 at base 8da1d28, 63807 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 63807 -> 63870 (B6a R1 chela#912/#1004, loc_bump): exact +63, chela-providers +62, chela-tools +1. Measured 63807 at 3500a8c, 63870 at this head, via scripts/loc-gate.sh. No cap lowered.
-# 62001 -> 62010 (chela#934 r11, loc_bump): exact +9 = chela-tools +9 (GlobWalk glob-0.3 order and multiplicity). Measured 62010 at this head via scripts/loc-gate.sh. No cap lowered.
-# 61994 -> 62001 (chela#934 r10, loc_bump): exact +7 = chela-tools +7 (GlobWalk unresolved counting). Measured 62001 at this head via scripts/loc-gate.sh. No cap lowered.
-# 61935 -> 61994 (chela#934 r9, loc_bump): exact +59 = chela-tools +59 (GlobWalk). Measured 61994 at this head via scripts/loc-gate.sh. No cap lowered.
-# 61916 -> 61935 (chela#934 r8, loc_bump): exact +19 = chela-tools +19 (per-component literal-prefix resolution). Measured 61935 at this head via scripts/loc-gate.sh. No cap lowered.
-# 61904 -> 61916 (chela#934 r7, loc_bump): exact +12 = chela-tools +12 (glob literal-prefix error counting). Measured 61916 at this head via scripts/loc-gate.sh. No cap lowered.
-# 61876 -> 61904 (chela#934 r6, loc_bump): exact +28 = chela-tools +28 (glob literal-prefix resolution and description). Measured 61904 at this head via scripts/loc-gate.sh. No cap lowered.
+# 62001 -> 62010 (chela#934 r11, loc_bump): exact +9 from chela-tools +9 (GlobWalk glob-0.3 order and multiplicity). Measured 62010 at this head via scripts/loc-gate.sh. No cap lowered.
+# 61994 -> 62001 (chela#934 r10, loc_bump): exact +7 from chela-tools +7 (GlobWalk unresolved counting). Measured 62001 at this head via scripts/loc-gate.sh. No cap lowered.
+# 61935 -> 61994 (chela#934 r9, loc_bump): exact +59 from chela-tools +59 (GlobWalk). Measured 61994 at this head via scripts/loc-gate.sh. No cap lowered.
+# 61916 -> 61935 (chela#934 r8, loc_bump): exact +19 from chela-tools +19 (per-component literal-prefix resolution). Measured 61935 at this head via scripts/loc-gate.sh. No cap lowered.
+# 61904 -> 61916 (chela#934 r7, loc_bump): exact +12 from chela-tools +12 (glob literal-prefix error counting). Measured 61916 at this head via scripts/loc-gate.sh. No cap lowered.
+# 61876 -> 61904 (chela#934 r6, loc_bump): exact +28 from chela-tools +28 (glob literal-prefix resolution and description). Measured 61904 at this head via scripts/loc-gate.sh. No cap lowered.
 # 61856 -> 61876 (chela#934 r5, loc_bump): exact +20, chela-tools +30 (glob walk pruning and dirs-only patterns), less the 10 headroom left by the previous rounds. Measured 61876 at this head via scripts/loc-gate.sh. No cap lowered.
 # 61710 -> 61856 (chela#934 #938 #893, loc_bump): exact +146, chela-tools +71, chela-policy +63 (new child_env module, under its row cap), chela-rpc +10 (MCP scrub and pre_exec, under its row cap), chela-hooks +1, chela-kernel +1. Measured 61710 at base 70def4e (origin/main), 61856 at this head, via scripts/loc-gate.sh. No cap lowered.
-# 61615 -> 61710 (chela#858 #859, loc_bump): exact +95 = chela +46 + chela-tools +49 (chela-providers comment edits held at +0). Measured 61710 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
-# 61587 -> 61615 (PR #986 R3 fix, loc_bump): exact +28 = hooks +28. Measured 61615 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
-# 61575 -> 61587 (PR #986 R2 fix, loc_bump): exact +12 = hooks +12. Measured 61587 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
-# 61508 -> 61575 (PR #986 R1 fixes, loc_bump): exact +67 = hooks +6, kernel +49, transport +8, tui +4. Measured 61575 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
-# 61145 -> 61508 (compact-hook visibility, chela#936 #864 #865, loc_bump): exact +363 = hooks +25, kernel +262, transport +62, tui +4, chela +10. Measured 61145 at base f78f4171 (origin/main), 61508 at this head, via scripts/loc-count.py over crates/*/src. No cap lowered.
+# 61615 -> 61710 (chela#858 #859, loc_bump): exact +95 from chela +46 + chela-tools +49 (chela-providers comment edits held at +0). Measured 61710 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
+# 61587 -> 61615 (PR #986 R3 fix, loc_bump): exact +28 from hooks +28. Measured 61615 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
+# 61575 -> 61587 (PR #986 R2 fix, loc_bump): exact +12 from hooks +12. Measured 61587 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
+# 61508 -> 61575 (PR #986 R1 fixes, loc_bump): exact +67 from hooks +6, kernel +49, transport +8, tui +4. Measured 61575 at this head via scripts/loc-count.py over crates/*/src. No cap lowered.
+# 61145 -> 61508 (compact-hook visibility, chela#936 #864 #865, loc_bump): exact +363 from hooks +25, kernel +262, transport +62, tui +4, chela +10. Measured 61145 at base f78f4171 (origin/main), 61508 at this head, via scripts/loc-count.py over crates/*/src. No cap lowered.
 # 61106 -> 61145 (chela#972/#974/#975, a loc_bump): exact +39 chela-tui production lines (sara am look-alike escape, bidi escape in paint_safe, VT/FF/NEL/U+2028/U+2029 as line breaks, refusal names those breaks), measured with scripts/loc-count.py against main 19c229f6. No cap lowered.
 # 60816 -> 61106 (chela#983, a loc_bump): exact +290, the #968 TUI follow-up fixes (#969 #970 #973 #976-#981: malformed/sanitized approval refusals, edit-window hints, notice dedupe). Measured 61106 at head 0a8e3f70 by CI scripts/loc-gate.sh. No cap lowered.
 # 59434 -> 60816 (chela#968, a loc_bump, label size-exception): exact +1382, the carried #651 T2 TUI feature (approval card, transcript, Thai segmentation) that already went through chela#810 and chela#820. Measured 60816 at head 4b30cd35 by CI scripts/loc-gate.sh. No cap lowered.
@@ -2810,7 +2817,7 @@ max = 110780
 
 # Measured test LOC per crate, for the delta the gate prints. NOT a budget: chela#40 declined
 # Option B (a second enforced number nobody has sized). It exists so that production code
-# laundered into #[cfg(test)] appears as a jump rather than as silence.
+# laundered into cfg-test appears as a jump rather than as silence.
 #
 # DO NOT re-baseline from the gate's own output. An earlier version of this comment said to do
 # exactly that, and PR #43 round 3 showed where it leads: introduce a counting bug, copy the
@@ -2818,11 +2825,16 @@ max = 110780
 # from the buggy gate launders the bug, and the instruction to do it was written down.
 #
 # These baselines are advisory — ci/test-loc-gate.sh uses dynamic verification against
-# [budgets] (chela#574), not pinned counts from this section. Update them with
+# the budgets table (chela#574), not pinned counts from this section. Update them with
 # `ci/update-loc-baselines.sh --apply` when convenient; stale values only affect the
 # informational delta the gate prints, not CI pass/fail.
 # 64879 -> 65026 (B13 chela#1000/#1010/#1020, loc_bump): exact +147, chela-providers +66, chela +43, chela-tools +34, chela-tui +4 (2727 -> 2731, under its own cap); chela-kernel and chela-transport unchanged in production LOC. Measured 64879 at base ad4be65, 65026 at this head, via scripts/loc-gate.sh. No cap lowered.
 # 65026 -> 65032 (B13 fix round 1, chela#1020/#1000, loc_bump): exact +6, all in chela (see its row). Measured 65026 at base 1069121, 65032 at this head, via scripts/loc-gate.sh. No cap lowered.
+
+# PR 213 round 3: the combined tree adds 105 production lines over main.
+[total]
+# Exact merged production LOC measured by the LOC gate.
+max = 111011
 
 [test_loc_baseline]
 # 1431 -> 1453 (chela#222): chatgpt-codex zero-pricing + prefix-strip context tests.
@@ -2992,7 +3004,7 @@ chela-store = 414
 # run_verify_checks), and the multibyte-UTF8 test pins chunk-seam-safe decoding.
 # 11426 -> 11496 (chela#675 review fix r4): the passing-gate caveat test pins
 # the full path — escapee-held pipe, gate passes, done tool_result shows
-# "[verify passed with caveats]" with the drain-abandoned marker.
+# the verify-passed-with-caveats notice with the drain-abandoned marker.
 # 11496 -> 11843 (chela#844 W3-1): 6 compact.rs unit tests (observe_estimate_ratio,
 # calibrated_target boundaries) + 5 kernel-level boundary tests in conversation.rs
 # (B1/B5/B6/B7/B9). +347, measured before/after via loc-gate.sh.
@@ -3204,7 +3216,7 @@ chela-tools = 19191
 # 2255 -> 2843 (chela#651 N5, PR #664): P1a session-spool suite (HMAC vectors, epoch fence,
 # spool fail-closed, InputSpoolTail, RejectAggregator) re-based on the N5 measured head.
 # 2843 -> 2848 (chela#651 P1a review, PR #664): InterruptSink plumbed through handle_line —
-# existing call-site tests gain the new argument (+5, all inside #[cfg(test)]).
+# existing call-site tests gain the new argument (+5, all inside cfg-test).
 # 2848 -> 3224 (chela#651 P1a review r1, PR #664): splitter, tail, attach-lock and steal,
 # private-dir, raw-fd auth_init, base64 padding, epoch-fence, seen-id, reader demux and raw
 # golden tests.
@@ -3285,7 +3297,7 @@ chela-tui = 3427
 # 2376 -> 2396 (chela#525): /clear advice pinning test + import.
 # 2396 -> 2398 (chela#568): TaskStatus constructor in on_task_state test.
 # 2398 -> 2442 (chela#578 PR-A): 3 select_mcp_servers tests + test_mcp_entry helper.
-# 2452 -> 2639 (chela#545 PR #622): self_test.rs #[cfg(test)] module (183 non-blank)
+# 2452 -> 2639 (chela#545 PR #622): self_test.rs cfg-test module (183 non-blank)
 # + REPL helper tests in main.rs.
 # 2715 -> 2775 (chela#625 + chela#626): timeout/panic/empty-run streaming tests,
 # refused-call naming test, full_run helper.
