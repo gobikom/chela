@@ -775,6 +775,28 @@ no delivery yet and record `unsupported`.
 The supervisor child ceiling is deliberately narrower than the interactive one (fail-closed):
 MCP-discovered tool names and `msg_send` are not included. No policy gate is wired in this phase.
 
+One worker is selected for the whole run. The default (`in-process`) needs no worker file.
+Use `--worker exec-claude --claude-bin /absolute/path/to/claude` for the built-in foreign worker,
+or put a named entry in the operator’s `$HOME/.chela/workers.toml` (not `$CHELA_HOME`):
+
+```toml
+[[worker]]
+name = "claude-review"
+kind = "exec-claude"
+bin = "/absolute/path/to/claude"
+model = "sonnet" # optional; a task's own model takes precedence
+```
+
+Select it with `chela supervisor run --worker claude-review`. Do not also pass `--claude-bin`.
+The catalog is read only for named workers. It must be a regular file, not a symlink; on Unix
+it must be owned by the current user and not writable by group or others. Keep the host home
+and the configured executable under operator control, outside child-writable directories.
+Only `exec-claude` entries are supported. Names are 1–32 lowercase ASCII letters, digits or
+hyphens, starting with a letter or digit, and cannot be built-in names. The executable must
+resolve to a regular file and have an execute bit on Unix. Named workers use the same foreign
+admission checks as `exec-claude`, including refusals when confinement or a run cap is required.
+A missing entry exits 2; an invalid catalog exits 1 before the supervisor opens its store.
+
 ## Operator mailbox
 
 ```bash

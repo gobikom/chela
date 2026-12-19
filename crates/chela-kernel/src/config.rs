@@ -628,6 +628,179 @@ fn apply_host_paid_budget(
     Ok(())
 }
 
+/// A validated named worker. This file format currently admits only `exec-claude`.
+#[derive(Debug)]
+pub struct NamedWorker {
+    pub bin: PathBuf,
+    pub model: Option<String>,
+}
+
+pub type Workers = HashMap<String, NamedWorker>;
+
+/// Load the worker catalog from the same absolute `$HOME` as host paid-budget policy.
+pub fn load_host_workers() -> Result<Workers, ConfigError> {
+    let home = home_env().ok_or_else(|| ConfigError::Field {
+        key: "HOME",
+        message: "HOME must be set to an absolute path for workers.toml".into(),
+    })?;
+    load_workers(&home)
+}
+
+/// Read the operator's `$HOME/.chela/workers.toml`. A missing file is an empty catalog.
+pub fn load_workers(host_home: &Path) -> Result<Workers, ConfigError> {
+    use std::io::Read;
+    let path = host_home.join(".chela/workers.toml");
+    let error = |message: String| ConfigError::Parse {
+        path: path.clone(),
+        message,
+    };
+    let regular = || error("workers.toml must be a regular file, not a symlink".into());
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(regular()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Workers::new()),
+        Err(_) => return Err(error("cannot inspect workers.toml".into())),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|_| error("cannot open workers.toml".into()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| error("cannot inspect opened workers.toml".into()))?;
+    if !metadata.is_file() {
+        return Err(regular());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: getuid has no arguments or memory preconditions.
+        if metadata.uid() != unsafe { libc::getuid() } {
+            return Err(error(
+                "workers.toml must be owned by the current uid".into(),
+            ));
+        }
+        if metadata.mode() & 0o022 != 0 {
+            return Err(error(
+                "workers.toml must not be group- or world-writable".into(),
+            ));
+        }
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .map_err(|_| error("cannot read workers.toml as UTF-8".into()))?;
+    let document: HashMap<String, toml::Spanned<toml::Value>> =
+        toml::from_str(&contents).map_err(|err| {
+            // TOML error text may quote input values; only report the location.
+            let start = err.span().map_or(0, |span| span.start.min(contents.len()));
+            let prefix = &contents.as_bytes()[..start];
+            let line = prefix.split(|&b| b == b'\n').count();
+            let column = prefix
+                .rsplit(|&b| b == b'\n')
+                .next()
+                .map_or(1, |tail| String::from_utf8_lossy(tail).chars().count() + 1);
+            error(format!("line {line}, column {column}: invalid TOML"))
+        })?;
+    if let Some(key) = document.keys().filter(|key| key.as_str() != "worker").min() {
+        return Err(error(format!(
+            "unknown top-level key {key:?}; expected [[worker]]"
+        )));
+    }
+    let mut workers = Workers::new();
+    let Some(entries) = document.get("worker") else {
+        return Ok(workers);
+    };
+    // An inline array also deserializes as an array; its source span starts with a single '['.
+    let entries = entries
+        .get_ref()
+        .as_array()
+        .filter(|_| {
+            contents
+                .as_bytes()
+                .get(entries.span())
+                .is_some_and(|span| span.starts_with(b"[["))
+        })
+        .ok_or_else(|| error("expected [[worker]] tables".into()))?;
+    for entry in entries {
+        let entry = entry
+            .as_table()
+            .ok_or_else(|| error("expected a [[worker]] table".into()))?;
+        if let Some(key) = entry
+            .keys()
+            .find(|key| !matches!(key.as_str(), "name" | "kind" | "bin" | "model"))
+        {
+            return Err(error(format!("unknown worker key {key:?}")));
+        }
+        let required = |key: &str| {
+            entry
+                .get(key)
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| error(format!("worker {key} must be a string")))
+        };
+        let name = required("name")?;
+        let lower_or_digit = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        if name.len() > 32
+            || !name.bytes().next().is_some_and(lower_or_digit)
+            || !name.bytes().all(|b| lower_or_digit(b) || b == b'-')
+        {
+            return Err(error("invalid worker name".into()));
+        }
+        if matches!(name, "in-process" | "exec-claude") {
+            return Err(error("reserved worker name".into()));
+        }
+        if workers.contains_key(name) {
+            return Err(error("duplicate worker name".into()));
+        }
+        if required("kind")? != "exec-claude" {
+            return Err(error("unsupported kind".into()));
+        }
+        let bin = Path::new(required("bin")?);
+        if !bin.is_absolute() {
+            return Err(error("worker bin must be absolute".into()));
+        }
+        let bin = bin
+            .canonicalize()
+            .map_err(|_| error("cannot canonicalize worker bin".into()))?;
+        let meta = bin
+            .metadata()
+            .map_err(|_| error("cannot inspect worker bin".into()))?;
+        if !meta.is_file() {
+            return Err(error("worker bin must be a regular file".into()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.mode() & 0o111 == 0 {
+                return Err(error("worker bin must be executable".into()));
+            }
+        }
+        let model = if entry.contains_key("model") {
+            let model = required("model")?;
+            // Mirror capability::validate_foreign_model; render_foreign still rechecks at dispatch.
+            if model.is_empty()
+                || model.len() > 64
+                || model.starts_with('-')
+                || !model
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+            {
+                return Err(error("invalid worker model".into()));
+            }
+            Some(model.to_owned())
+        } else {
+            None
+        };
+        workers.insert(name.to_owned(), NamedWorker { bin, model });
+    }
+    Ok(workers)
+}
+
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
@@ -1803,6 +1976,36 @@ fn non_empty_env(key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn p4d_t11_loader_reports_location_without_values() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(super::load_workers(home.path()).unwrap().is_empty());
+        std::fs::create_dir(home.path().join(".chela")).unwrap();
+        let path = home.path().join(".chela/workers.toml");
+        std::fs::write(&path, "[[worker]]\nname = 'private-marker\n").unwrap();
+        let super::ConfigError::Parse {
+            path: actual,
+            message,
+        } = super::load_workers(home.path()).unwrap_err()
+        else {
+            panic!("expected Parse")
+        };
+        assert_eq!(actual, path);
+        assert!(message.contains("line 2, column "), "{message}");
+        assert!(!message.contains("private-marker"), "{message}");
+    }
+
+    #[test]
+    fn p4d_t11_loader_rejects_inline_array() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".chela")).unwrap();
+        std::fs::write(home.path().join(".chela/workers.toml"), "worker = []\n").unwrap();
+        assert!(super::load_workers(home.path())
+            .unwrap_err()
+            .to_string()
+            .contains("[[worker]]"));
+    }
+
     #[test]
     fn gh_disabled_and_token_file_conflict_across_config_sources() {
         use super::SandboxGh;
