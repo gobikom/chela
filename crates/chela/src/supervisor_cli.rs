@@ -408,7 +408,7 @@ fn run_exec_claude(
         return refuse(err, &format!("unenforceable:foreign:{what}"), key);
     }
     drop(grant);
-    // Retain shared task-state and mailbox initialization, but only after admission.
+    // Retain the shared startup-state and mailbox initialization, but only after admission.
     if crate::resolve_startup_confinement(&defaults, &config, redactor).is_err() {
         return refuse(err, "confinement", None);
     }
