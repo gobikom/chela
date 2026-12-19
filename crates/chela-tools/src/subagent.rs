@@ -1034,13 +1034,76 @@ fn effective_caller_cap(
     Some(requested.max(floor))
 }
 
-/// Incremental reader of the child's events log: `Some((tool calls so far, last tool name))`
-/// when a NEW progress event appeared. Only tool_call, tool_result, turn_end and message
-/// count; heartbeats are liveness, not work. chela#759: every line is read (no short-circuit).
-struct Progress {
-    path: Option<PathBuf>,
+/// Bounded JSONL framing shared by the event log and ChelaPrint stdout. Lines over 256 KiB
+/// (including the newline) are skipped through the next newline.
+#[derive(Default)]
+pub(crate) struct ProgressLines {
     offset: u64,
     partial: Vec<u8>,
+    discard_line: bool,
+}
+
+impl ProgressLines {
+    pub(crate) fn advance(
+        &mut self,
+        file: &std::fs::File,
+        line: impl FnMut(&[u8]),
+    ) -> std::io::Result<()> {
+        self.scan(file, None, line)
+    }
+
+    fn scan(
+        &mut self,
+        mut file: &std::fs::File,
+        end: Option<u64>,
+        mut line: impl FnMut(&[u8]),
+    ) -> std::io::Result<()> {
+        const CHUNK: u64 = 256 * 1024;
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut fresh = Vec::new();
+        loop {
+            let limit = end.map_or(CHUNK, |end| end.saturating_sub(self.offset).min(CHUNK));
+            if limit == 0 {
+                return Ok(());
+            }
+            fresh.clear();
+            file.take(limit).read_to_end(&mut fresh)?;
+            self.offset += fresh.len() as u64;
+            self.frame(&fresh, &mut line);
+            if end.is_none() || (fresh.len() as u64) < limit {
+                return Ok(());
+            }
+        }
+    }
+
+    fn frame(&mut self, fresh: &[u8], mut line: impl FnMut(&[u8])) {
+        const LINE_MAX: usize = 256 * 1024;
+        for part in fresh.split_inclusive(|b| *b == b'\n') {
+            if !self.discard_line {
+                if self.partial.len() + part.len() > LINE_MAX {
+                    self.partial.clear();
+                    self.discard_line = true;
+                } else {
+                    self.partial.extend_from_slice(part);
+                }
+            }
+            if part.ends_with(b"\n") {
+                if !self.discard_line {
+                    line(&self.partial);
+                }
+                self.partial.clear();
+                self.discard_line = false;
+            }
+        }
+    }
+}
+
+/// Incremental reader of the child's events log: `Some((tool calls so far, last tool name))`
+/// when a new, dispatch-bound tool_call, tool_result, turn_end or message appears.
+pub(crate) struct Progress {
+    path: Option<PathBuf>,
+    lines: ProgressLines,
     tools: usize,
     last_tool: Option<String>,
     child_agent_id: String,
@@ -1048,11 +1111,10 @@ struct Progress {
 }
 
 impl Progress {
-    fn new(child_agent_id: &str, spawned_at: SystemTime) -> Self {
+    pub(crate) fn new(child_agent_id: &str, spawned_at: SystemTime) -> Self {
         Self {
             path: None,
-            offset: 0,
-            partial: Vec::new(),
+            lines: ProgressLines::default(),
             tools: 0,
             last_tool: None,
             child_agent_id: child_agent_id.to_string(),
@@ -1060,40 +1122,66 @@ impl Progress {
         }
     }
 
-    fn advance(&mut self, logs: &Path, pid: u32) -> Option<(usize, Option<String>)> {
+    fn finish(&mut self, logs: &Path, pid: u32) -> Option<(usize, Option<String>)> {
+        self.scan(logs, pid, true)
+    }
+
+    pub(crate) fn advance(&mut self, logs: &Path, pid: u32) -> Option<(usize, Option<String>)> {
+        self.scan(logs, pid, false)
+    }
+
+    fn scan(&mut self, logs: &Path, pid: u32, drain: bool) -> Option<(usize, Option<String>)> {
         #[derive(Deserialize)]
         struct Ev {
             r#type: String,
-            #[serde(default)]
+            agent: String,
+            #[serde(default, deserialize_with = "present_pid")]
+            pid: Option<u32>,
             name: Option<String>,
+        }
+        fn present_pid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+            u32::deserialize(d).map(Some)
         }
         if self.path.is_none() {
             self.path =
                 find_child_log(logs, &self.child_agent_id, pid, self.spawned_at).map(PathBuf::from);
         }
-        let mut file = self
-            .path
-            .as_ref()
-            .and_then(|p| std::fs::File::open(p).ok())?;
-        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(self.offset)).ok()?;
-        let mut fresh = Vec::new();
-        file.read_to_end(&mut fresh).ok()?;
-        self.offset += fresh.len() as u64;
-        self.partial.extend_from_slice(&fresh);
-        let end = self.partial.iter().rposition(|b| *b == b'\n')?;
-        let complete: Vec<u8> = self.partial.drain(..=end).collect();
-        let mut progressed = false;
-        for ev in complete
-            .split(|b| *b == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Ev>(line).ok())
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
         {
-            let kind = ev.r#type.as_str();
-            progressed |= matches!(kind, "tool_call" | "tool_result" | "turn_end" | "message");
-            if kind == "tool_call" {
-                self.tools += 1;
-                self.last_tool = ev.name.or(self.last_tool.take());
-            }
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
         }
+        let file = options.open(self.path.as_ref()?).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        // A surviving writer must not extend the post-exit scan.
+        let end = drain.then_some(metadata.len());
+        #[cfg(test)]
+        if drain {
+            chela_policy::process_registry::seam("subagent-progress-after-snapshot");
+        }
+        let mut progressed = false;
+        self.lines
+            .scan(&file, end, |line| {
+                let Ok(ev) = serde_json::from_slice::<Ev>(line) else {
+                    return;
+                };
+                if ev.agent != self.child_agent_id || ev.pid.is_some_and(|recorded| recorded != pid)
+                {
+                    return;
+                }
+                let kind = ev.r#type.as_str();
+                progressed |= matches!(kind, "tool_call" | "tool_result" | "turn_end" | "message");
+                if kind == "tool_call" {
+                    self.tools += 1;
+                    self.last_tool = ev.name.or(self.last_tool.take());
+                }
+            })
+            .ok()?;
         progressed.then(|| (self.tools, self.last_tool.clone()))
     }
 }
@@ -2428,8 +2516,8 @@ impl SubagentContext {
                     // chela#1444 I2: reaped — from here the pid is not ours to signal.
                     guard.mark_reaped();
                     chela_policy::process_registry::seam("subagent-reaped");
-                    // R1: one last scan, so the finish line counts calls logged since the last.
-                    if let Some((tools, last)) = progress.advance(&logs, pid) {
+                    // Drain the snapshot of calls logged since the last poll before publishing the finish summary.
+                    if let Some((tools, last)) = progress.finish(&logs, pid) {
                         if let Some(counter) = progress_counter {
                             counter.fetch_add(1, Ordering::Relaxed);
                         }
@@ -3355,7 +3443,7 @@ pub(crate) mod tests {
         let f = Fixture::new(
             "p6e2a-t4",
             &logging(&format!(
-                "echo '{{\"type\":\"tool_call\",\"name\":\"Read\"}}' >> \"$L\"\n{}",
+                "echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"tool_call\",\"name\":\"Read\"}}' >> \"$L\"\n{}",
                 writes("done")
             )),
         );
@@ -4797,7 +4885,7 @@ pub(crate) mod tests {
         let f = Fixture::new(
             "progress",
             &logging(&format!(
-                "echo $$ > \"$(dirname \"$0\")/pid\"\ni=0; while [ $i -lt 12 ]; do echo '{{\"type\":\"tool_call\"}}' >> \"$L\"; echo '{{\"type\":\"heartbeat\"}}' >> \"$L\"; sleep 0.25; i=$((i+1)); done\n{}",
+                "echo $$ > \"$(dirname \"$0\")/pid\"\ni=0; while [ $i -lt 12 ]; do echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"tool_call\"}}' >> \"$L\"; echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"heartbeat\"}}' >> \"$L\"; sleep 0.25; i=$((i+1)); done\n{}",
                 writes("done")
             )),
         );
@@ -4815,7 +4903,7 @@ pub(crate) mod tests {
         // (b) + (d)
         let f = Fixture::new(
             "stall",
-            &logging("echo $$ > \"$(dirname \"$0\")/pid\"\nwhile :; do echo '{\"type\":\"heartbeat\"}' >> \"$L\"; sleep 0.2; done"),
+            &logging(&format!("echo $$ > \"$(dirname \"$0\")/pid\"\ni=0; while [ \"$i\" -lt 15 ]; do printf '{{\"agent\":\"%s\",\"type\":\"heartbeat\"}}\\n' \"$CHELA_AGENT_ID\" >> \"$L\"; sleep 0.2; i=$((i+1)); done\n{}", writes("done"))),
         );
         let mut ctx = f.ctx();
         ctx.stall = Duration::from_secs(1);
@@ -7762,10 +7850,10 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let log = dir.join("events-a-a-20261211T000000-77.jsonl");
         let lines = [
-            r#"{"type":"tool_call","name":"bash"}"#,
-            r#"{"type":"tool_call","name":"grep"}"#,
-            r#"{"type":"tool_call","name":"read_file"}"#,
-            r#"{"type":"message","text":"x"}"#,
+            r#"{"agent":"a","type":"tool_call","name":"bash"}"#,
+            r#"{"agent":"a","type":"tool_call","name":"grep"}"#,
+            r#"{"agent":"a","type":"tool_call","name":"read_file"}"#,
+            r#"{"agent":"a","type":"message","text":"x"}"#,
         ];
         std::fs::write(&log, format!("{}\n", lines.join("\n"))).expect("log");
         let mut progress = Progress::new("a", std::time::SystemTime::now());
@@ -7778,18 +7866,149 @@ pub(crate) mod tests {
             .append(true)
             .open(&log)
             .expect("open");
-        std::io::Write::write_all(&mut more, b"{\"type\":\"heartbeat\"}\n").expect("w");
+        std::io::Write::write_all(&mut more, b"{\"agent\":\"a\",\"type\":\"heartbeat\"}\n")
+            .expect("w");
         assert_eq!(
             progress.advance(&dir, 77),
             None,
             "a heartbeat is not progress"
         );
-        std::io::Write::write_all(&mut more, b"{\"type\":\"tool_result\"}\n").expect("w");
+        std::io::Write::write_all(&mut more, b"{\"agent\":\"a\",\"type\":\"tool_result\"}\n")
+            .expect("w");
         assert_eq!(
             progress.advance(&dir, 77),
             Some((3, Some("read_file".to_string())))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f212_final_progress_drains_all_chunks_after_last_poll() {
+        let scratch = Scratch::new().unwrap();
+        let log = scratch.0.join("events-a-a-stamp-77.jsonl");
+        let record = "{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"read_file\"}\n";
+        std::fs::write(&log, record).unwrap();
+        let mut progress = Progress::new("a", SystemTime::now());
+        assert_eq!(progress.advance(&scratch.0, 77).unwrap().0, 1);
+
+        let count = (256 * 1024) / record.len() + 10;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        use std::io::Write;
+        file.write_all(record.repeat(count).as_bytes()).unwrap();
+        writeln!(
+            file,
+            "{{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"{}\"}}",
+            "x".repeat(256 * 1024)
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"last\"}}"
+        )
+        .unwrap();
+        drop(file);
+
+        assert_eq!(
+            progress.finish(&scratch.0, 77),
+            Some((count + 2, Some("last".to_owned())))
+        );
+        assert_eq!(progress.finish(&scratch.0, 77), None);
+    }
+
+    #[test]
+    fn f212_final_progress_ignores_appends_after_snapshot() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let scan = std::thread::spawn(move || {
+            let scratch = Scratch::new().unwrap();
+            let log = scratch.0.join("events-a-a-stamp-77.jsonl");
+            let before = "{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"before\"}\n";
+            let after = b"{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"after\"}\n";
+            let count = 256 * 1024 / before.len() + 2;
+            std::fs::write(&log, before.repeat(count)).unwrap();
+            let _lock = crate::SEAM_LOCK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let thread = std::thread::current().id();
+            chela_policy::process_registry::set_seam_for_tests(Some(Box::new(move |point| {
+                if point == "subagent-progress-after-snapshot"
+                    && std::thread::current().id() == thread
+                {
+                    use std::io::Write;
+                    // A single fixed-size append; no writer survives the hook.
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&log)
+                        .unwrap()
+                        .write_all(after)
+                        .unwrap();
+                }
+            })));
+            let hook = SeamPanicHook;
+            let mut progress = Progress::new("a", SystemTime::now());
+            let final_count = progress.finish(&scratch.0, 77);
+            drop(hook);
+            let next_count = progress.advance(&scratch.0, 77);
+            send.send((count, final_count, next_count)).unwrap();
+        });
+        let (count, final_count, next_count) = receive
+            .recv_timeout(Duration::from_secs(10))
+            .expect("final scan did not complete within the deadline");
+        scan.join().unwrap();
+        assert_eq!(final_count, Some((count, Some("before".to_owned()))));
+        assert_eq!(next_count, Some((count + 1, Some("after".to_owned()))));
+    }
+
+    #[test]
+    fn f212_progress_rejects_wrong_dispatch_identity() {
+        let scratch = Scratch::new().unwrap();
+        let log = scratch.0.join("events-a-a-stamp-77.jsonl");
+        std::fs::write(
+            &log,
+            "{\"agent\":\"another-dispatch\",\"pid\":77,\"type\":\"tool_call\"}\n",
+        )
+        .unwrap();
+        let mut progress = Progress::new("a", SystemTime::now());
+        assert_eq!(progress.advance(&scratch.0, 77), None, "wrong dispatch");
+        let mut more = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+        use std::io::Write;
+        for (event, case) in [
+            (r#"{"type":"message"}"#, "missing dispatch"),
+            (r#"{"agent":"a","pid":78,"type":"message"}"#, "wrong pid"),
+            (
+                r#"{"agent":"a","pid":null,"type":"message"}"#,
+                "invalid pid",
+            ),
+        ] {
+            writeln!(more, "{event}").unwrap();
+            assert_eq!(progress.advance(&scratch.0, 77), None, "{case}");
+        }
+        for event in [
+            r#"{"agent":"a","pid":77,"type":"message"}"#,
+            r#"{"agent":"a","type":"message"}"#,
+        ] {
+            writeln!(more, "{event}").unwrap();
+            assert_eq!(progress.advance(&scratch.0, 77), Some((0, None)));
+        }
+    }
+
+    #[test]
+    fn f189_progress_discards_an_oversized_record_and_resumes_at_the_next_line() {
+        let scratch = Scratch::new().unwrap();
+        let log = scratch.0.join("events-a-a-stamp-77.jsonl");
+        let mut input = b"{\"agent\":\"a\",\"type\":\"message\",\"text\":\"".to_vec();
+        input.extend(std::iter::repeat_n(b'x', 256 * 1024));
+        input.extend_from_slice(b"\"}\n");
+        std::fs::write(&log, input).unwrap();
+        let mut progress = Progress::new("a", SystemTime::now());
+        assert_eq!(progress.advance(&scratch.0, 77), None);
+        assert_eq!(
+            progress.advance(&scratch.0, 77),
+            None,
+            "oversized line completed without progress"
+        );
+        let mut more = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+        std::io::Write::write_all(&mut more, b"{\"agent\":\"a\",\"type\":\"turn_end\"}\n").unwrap();
+        assert_eq!(progress.advance(&scratch.0, 77), Some((0, None)));
     }
 
     /// The hook's events, and each note it drained with the index of its `Note` event.
@@ -8129,7 +8348,7 @@ pub(crate) mod tests {
         let f = Fixture::new(
             "final-scan",
             &logging(&format!(
-                "sleep 0.05\nfor i in 1 2 3; do echo '{{\"type\":\"tool_call\",\"name\":\"grep\"}}' >> \"$L\"; done\n{}",
+                "sleep 0.05\nfor i in 1 2 3; do echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"tool_call\",\"name\":\"grep\"}}' >> \"$L\"; done\n{}",
                 writes("done")
             )),
         );
@@ -8147,7 +8366,7 @@ pub(crate) mod tests {
             "three",
             &logging(&format!(
                 "case \"$CHELA_PARENT_CALL_ID\" in a*) N=2;; b*) N=3;; *) N=4;; esac\n\
-                 i=0; while [ $i -lt $N ]; do echo '{{\"type\":\"tool_call\",\"name\":\"read_file\"}}' >> \"$L\"; i=$((i+1)); done\n\
+                 i=0; while [ $i -lt $N ]; do echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"tool_call\",\"name\":\"read_file\"}}' >> \"$L\"; i=$((i+1)); done\n\
                  while [ ! -f \"$(dirname \"$0\")/go\" ]; do sleep 0.05; done\n{}\n\
                  case \"$CHELA_PARENT_CALL_ID\" in c*) exit 1;; esac",
                 writes("done")

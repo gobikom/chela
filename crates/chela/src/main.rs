@@ -373,6 +373,14 @@ fn take_session_id_file_env() -> Option<std::ffi::OsString> {
     // environment access. On this crate's 2021 edition the call is a safe fn; the invariant
     // is the single-threaded point in `main()`.
     std::env::remove_var("CHELA_SESSION_ID_FILE");
+    if value
+        .as_encoded_bytes()
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t'..=b'\r'))
+    {
+        elog!("CHELA_SESSION_ID_FILE is empty; ignored");
+        return None;
+    }
     Some(value)
 }
 

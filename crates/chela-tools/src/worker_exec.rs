@@ -10,10 +10,12 @@
 //! command. Each dispatch runs on its own named std thread (`chela-exec-<task_id>`) and yields
 //! exactly one [`Collected::Result`] with a token `exit_reason` and `cost.usd == None` whenever
 //! the child did not exit by itself. `heartbeat` reports real output growth so P6-e2 can tell a
-//! working child from a stalled one. The stdout/stderr caps and progress are `fstat`s of the
-//! parent-held descriptors, so unlinking or replacing the log paths cannot dodge them; a child
+//! working child from a stalled one. The stdout/stderr caps use `fstat` on parent-held
+//! descriptors, so unlinking or replacing the log paths cannot dodge them; a child
 //! writing large files elsewhere inside its granted roots is for the sandbox/OS disk quota, not
-//! this cap.
+//! this cap. This also applies to writes through a child-held result descriptor after unlink:
+//! the removed inode no longer contributes either to the result cap or to progress.
+//! A child with no explicit spawn cwd inherits the supervisor's working directory.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -56,7 +58,7 @@ struct Slot {
     thread: Option<JoinHandle<WorkerResult>>,
     taken: bool,
     progress: Arc<AtomicU64>,
-    /// The output byte count at the previous heartbeat (`None` before the first one).
+    /// The count of progress observations at the previous heartbeat (`None` before the first one).
     last_seen: Option<u64>,
     /// P6-e2b: the per-dispatch file the child writes its persisted session id to.
     session_id_file: PathBuf,
@@ -169,8 +171,8 @@ impl Watched {
     }
 
     /// Total watched bytes; result bytes past [`RESULT_MAX`] are never progress.
-    fn total(&self) -> u64 {
-        self.stdout
+    fn total(&self, raw_stdout: bool) -> u64 {
+        (if raw_stdout { self.stdout } else { 0 })
             .saturating_add(self.stderr)
             .saturating_add(self.result.min(RESULT_MAX as u64))
     }
@@ -194,6 +196,20 @@ impl Watched {
 struct Logs {
     stdout: std::fs::File,
     stderr: std::fs::File,
+    // A separate open file description: seeking the read cursor must not move the child's writer.
+    stream_stdout: Option<std::fs::File>,
+}
+
+fn stdout_progress(lines: &mut subagent::ProgressLines, stdout: &std::fs::File) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Event {
+        r#type: String,
+    }
+    let mut progressed = false;
+    let _ = lines.advance(stdout, |line| {
+        progressed |= !serde_json::from_slice::<Event>(line).is_ok_and(|e| e.r#type == "heartbeat");
+    });
+    progressed
 }
 
 /// How the wait ended: the child exited by itself, or the worker stopped it (its result is
@@ -340,9 +356,63 @@ fn read_session_id(path: &Path) -> Result<String, &'static str> {
     String::from_utf8(buf).map_err(|_| "bad-session-id")
 }
 
+/// Observe leader exit without reaping it, so its PID cannot be recycled before we signal
+/// descendants still in the group. Reaping afterwards preserves the leader's exit status.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn poll_exit(
+    child: &mut std::process::Child,
+    pgid: i32,
+    group: &mut Option<TrackedGroup>,
+) -> std::io::Result<Option<ExitStatus>> {
+    // SAFETY: waitid writes into a local siginfo and observes only our own child.
+    let exited = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) != 0
+        {
+            let error = std::io::Error::last_os_error();
+            return if error.kind() == std::io::ErrorKind::Interrupted {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        info.si_pid() != 0
+    };
+    if !exited {
+        return Ok(None);
+    }
+    // SAFETY: the exited but unreaped leader still pins the ID of our child group.
+    if unsafe { libc::kill(-pgid, libc::SIGKILL) } != 0 {
+        let error = std::io::Error::last_os_error();
+        // A group with no signalable members can report either error after leader exit.
+        if !matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
+            return Err(error);
+        }
+    }
+    // Synchronize with the lock-held sweep before the leader PID can be recycled.
+    drop(group.take());
+    #[cfg(test)]
+    chela_policy::process_registry::seam("exec-worker-before-reap");
+    child.try_wait()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn poll_exit(
+    child: &mut std::process::Child,
+    _pgid: i32,
+    _group: &mut Option<TrackedGroup>,
+) -> std::io::Result<Option<ExitStatus>> {
+    child.try_wait()
+}
+
 /// The wait loop of one spawned child: poll every [`subagent::POLL`]; stop on exit, cancel,
-/// an output cap or a stall. The stall timer resets only when the total watched bytes grow past
-/// their high-water mark, so a file that shrinks or oscillates is never progress.
+/// an output cap or a stall. Work events and new watched-byte high-water marks reset only the
+/// stall timer; any caller-imposed overall run limit still applies.
 #[allow(clippy::too_many_arguments)] // one wait loop; its inputs are all distinct
 fn supervise(
     child: &mut std::process::Child,
@@ -353,10 +423,16 @@ fn supervise(
     cancel: &CancellationToken,
     progress: &AtomicU64,
     stall: Duration,
+    mut events: Option<(PathBuf, subagent::Progress)>,
+    group: TrackedGroup,
 ) -> Ended {
-    let pgid = child.id() as i32;
+    let mut group = Some(group);
+    let mut stdout_lines = subagent::ProgressLines::default();
+    let pid = child.id();
+    let pgid = pid as i32;
     let mut last_progress = Instant::now();
     let mut high_water = 0u64;
+    let mut observations = 0u64;
     loop {
         let watched = Watched::read(paths, logs);
         if let Some(which) = watched.over_cap() {
@@ -364,10 +440,9 @@ fn supervise(
             let summary = with_note(format!("{which} exceeded the output cap"), note);
             return stopped(job, WorkerStatus::Error, "output_cap", summary);
         }
-        match child.try_wait() {
+        match poll_exit(child, pgid, &mut group) {
             Ok(Some(status)) => {
                 guard.mark_reaped();
-                progress.fetch_max(watched.total().max(high_water), Ordering::Relaxed);
                 return Ended::Exited(status);
             }
             Ok(None) => {}
@@ -382,11 +457,20 @@ fn supervise(
             let summary = with_note("interrupted".to_owned(), note);
             return stopped(job, WorkerStatus::Stopped, "interrupted", summary);
         }
-        if watched.total() > high_water {
-            high_water = watched.total();
+        let event_progress = events
+            .as_mut()
+            .is_some_and(|(dir, reader)| reader.advance(dir, pid).is_some());
+        let stream_progress = logs
+            .stream_stdout
+            .as_ref()
+            .is_some_and(|stdout| stdout_progress(&mut stdout_lines, stdout));
+        let total = watched.total(logs.stream_stdout.is_none());
+        if total > high_water || event_progress || stream_progress {
+            high_water = high_water.max(total);
             last_progress = Instant::now();
+            observations = observations.saturating_add(1);
+            progress.store(observations, Ordering::Relaxed);
         }
-        progress.fetch_max(high_water, Ordering::Relaxed);
         if last_progress.elapsed() >= stall {
             let note = stop(child, pgid, guard);
             let summary = with_note(
@@ -436,6 +520,17 @@ fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
         dispatched,
     } = run;
     let _scratch = scratch;
+    let events = request
+        .env
+        .iter()
+        .find(|(key, _)| key == "CHELA_AGENT_ID")
+        .and_then(|(_, id)| {
+            let dir = chela_kernel::default_home().ok()?.join("logs");
+            Some((
+                dir,
+                subagent::Progress::new(id.to_str()?, std::time::SystemTime::now()),
+            ))
+        });
     let spawned = prepared.spawn_with(request, |spawner| {
         subagent::spawn_with_retry(spawner, || cancel.is_cancelled() || shutdown())
     });
@@ -462,8 +557,8 @@ fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
     let pid = child.id();
     let mut guard = subagent::PanicKillGuard::new(pid);
     let ended = match TrackedGroup::new(pid) {
-        Ok(_group) => supervise(
-            &mut child, &mut guard, &job, &paths, &logs, &cancel, &progress, stall,
+        Ok(group) => supervise(
+            &mut child, &mut guard, &job, &paths, &logs, &cancel, &progress, stall, events, group,
         ),
         Err(refused) => {
             let note = stop(&mut child, pid as i32, &mut guard);
@@ -548,7 +643,21 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
         };
         let child_stdout = clone(&stdout, "stdout")?;
         let child_stderr = clone(&stderr, "stderr")?;
-        let logs = Logs { stdout, stderr };
+        let stream_stdout = if self.kind.name() == "exec-chela" {
+            // Non-TTY ChelaPrint defaults to stream-json. Open before spawning so the
+            // reader, like the cap checks, stays bound to the original log inode.
+            Some(
+                std::fs::File::open(&paths.stdout_file)
+                    .map_err(|e| WorkerError::Spawn(format!("cannot read stdout log: {e}")))?,
+            )
+        } else {
+            None
+        };
+        let logs = Logs {
+            stdout,
+            stderr,
+            stream_stdout,
+        };
         let invocation = self.kind.invocation(&spec, &paths, job);
         let (args, env, stdin, prepared) = if let Some(kind) = self.kind.foreign() {
             // A foreign kind (chela#43 P4-c2) passes no caller flag or env: a kind that
@@ -783,6 +892,66 @@ mod tests {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn f212_unregisters_group_before_reaping_leader() {
+        use chela_policy::process_registry::{is_tracked_for_tests, set_seam_for_tests};
+        use std::os::unix::process::CommandExt;
+        use std::sync::Mutex;
+        let _lock = crate::SEAM_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let pgid = pid as i32;
+        let mut group = Some(TrackedGroup::new(pid).unwrap());
+        assert!(is_tracked_for_tests(pgid));
+        let observed = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&observed);
+        let thread = std::thread::current().id();
+        set_seam_for_tests(Some(Box::new(move |point| {
+            if point == "exec-worker-before-reap" && std::thread::current().id() == thread {
+                // SAFETY: observe our own leader without consuming its exit status.
+                let unreaped = unsafe {
+                    let mut info: libc::siginfo_t = std::mem::zeroed();
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    ) == 0
+                        && info.si_pid() == pgid
+                };
+                *capture.lock().unwrap() = Some((is_tracked_for_tests(pgid), unreaped));
+            }
+        })));
+        let _hook = crate::subagent::tests::SeamPanicHook;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match poll_exit(&mut child, pgid, &mut group) {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                outcome => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("leader not reaped: {outcome:?}");
+                }
+            }
+        };
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some((false, true)),
+            "registry and leader state immediately before reap"
+        );
+    }
+
     fn worker_for(f: &Fixture, stall: Option<Duration>) -> ExecWorker<ChelaPrint> {
         let worker = ExecWorker::new(ChelaPrint::new(f.dir.join("fake-chela")));
         match stall {
@@ -855,6 +1024,105 @@ mod tests {
             "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
              cat > \"$R\" <<'CHELA_RESULT_EOF'\n{json}\nCHELA_RESULT_EOF\n"
         )
+    }
+
+    #[test]
+    fn f212_stdout_heartbeats_do_not_prevent_stall() {
+        let f = Fixture::new(
+            "f212-heartbeats",
+            r#"
+            i=1
+            while [ "$i" -le 30 ]; do
+                printf '{"seq":%s,"ts":"2026-12-20T00:00:00Z","agent":"%s","type":"heartbeat","heartbeat_unix_secs":1797724800}\n' "$i" "$CHELA_AGENT_ID"
+                i=$((i+1)); sleep 0.1
+            done
+        "#,
+        );
+        assert_eq!(
+            run_to_result(&f, 212, Some(Duration::from_secs(1))).exit_reason,
+            "timeout"
+        );
+    }
+
+    /// A silent chela child completes when it makes progress only in its event log.
+    #[test]
+    fn f189_event_log_counts_as_progress() {
+        const TEST: &str = "worker_exec::tests::f189_event_log_counts_as_progress";
+        let home = std::env::temp_dir().join(format!("chela-f189-events-{}", std::process::id()));
+        if std::env::var_os("CHELA_HOME")
+            .as_deref()
+            .is_none_or(|home| {
+                !Path::new(home)
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("chela-f189-events-"))
+            })
+        {
+            std::fs::create_dir_all(home.join("logs")).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("CHELA_HOME", &home)
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(home).unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            return;
+        }
+        let json = valid_result_json("completed", "done", "ok", 0.0);
+        let f = Fixture::new("f189-events", &format!(
+            "L=\"$CHELA_HOME/logs/events-$CHELA_PARENT_CALL_ID-$CHELA_PARENT_CALL_ID-stamp-$$.jsonl\"\n\
+             for i in 1 2 3 4 5 6 7 8 9 10 11 12; do\n\
+             printf '{{\"agent\":\"%s\",\"type\":\"tool_result\"}}\\n' \"$CHELA_AGENT_ID\" >> \"$L\"; sleep 0.2; done\n{}",
+            result_script(&json),
+        ));
+        let mut worker = worker_for(&f, Some(Duration::from_millis(1100)));
+        let handle = worker
+            .dispatch(&job(189, &spec("look", None)), grant_for(&f))
+            .unwrap();
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.status, WorkerStatus::Completed, "{result:?}");
+    }
+
+    /// A decode error retains an error class but not the scratch path.
+    #[test]
+    fn f189_decode_error_omits_scratch_path() {
+        let f = Fixture::new("f189-decode-path", "exit 0");
+        let mut worker = worker_for(&f, None);
+        let handle = worker
+            .dispatch(&job(189, &spec("look", None)), grant_for(&f))
+            .unwrap();
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.exit_reason, "undecodable_result", "{result:?}");
+        assert!(
+            result.summary.contains("cannot read result file"),
+            "{result:?}"
+        );
+        assert!(!result.summary.contains("chela-subagent-"), "{result:?}");
+    }
+
+    /// Self-exit still ends descendants in the process group before collection.
+    #[test]
+    fn f189_self_exit_ends_descendants() {
+        let f = Fixture::new(
+            "f189-self-exit",
+            "(sleep 2; touch \"$(dirname \"$0\")/escaped\") &\nexit 0",
+        );
+        let mut worker = worker_for(&f, None);
+        let handle = worker
+            .dispatch(&job(189, &spec("look", None)), grant_for(&f))
+            .unwrap();
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.exit_reason, "undecodable_result", "{result:?}");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !f.dir.join("escaped").exists(),
+            "grandchild continued after collection"
+        );
     }
 
     /// T1: a child that writes a valid WorkerResult and exits 0 -> `heartbeat` `Exited`,
@@ -1369,7 +1637,7 @@ mod tests {
         let f = Fixture::new(
             "p4b-t19",
             &format!(
-                "{BIND}echo $$ > \"$D/pid\"\nwhile :; do head -c 200 /dev/zero > \"$R\"; sleep 0.1; head -c 10 /dev/zero > \"$R\"; sleep 0.1; done\n"
+                "{BIND}echo $$ > \"$D/pid\"\nhead -c 200 /dev/zero > \"$R.next\"; mv \"$R.next\" \"$R\"\nwhile [ ! -f \"$D/oscillate\" ]; do sleep 0.05; done\nwhile :; do head -c 10 /dev/zero > \"$R\"; sleep 0.1; head -c 200 /dev/zero > \"$R\"; sleep 0.1; done\n"
             ),
         );
         let mut worker = worker_for(&f, Some(Duration::from_secs(2)));
@@ -1380,8 +1648,19 @@ mod tests {
             worker.heartbeat(&handle),
             Liveness::Alive { progressed: true }
         );
-        std::thread::sleep(Duration::from_millis(400));
-        let _ = worker.heartbeat(&handle);
+        // The first heartbeat is unconditional. Wait for the next positive sample while
+        // the child is holding its initial 200-byte high-water mark.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match worker.heartbeat(&handle) {
+                Liveness::Alive { progressed: true } => break,
+                Liveness::Alive { progressed: false } => {}
+                other => panic!("child exited before reaching the high-water mark: {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "no initial growth observed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::write(f.dir.join("oscillate"), "start").unwrap();
         for _ in 0..8 {
             std::thread::sleep(Duration::from_millis(60));
             assert_eq!(
@@ -1569,10 +1848,11 @@ mod tests {
         let logs = Logs {
             stdout: held("held-out", ""),
             stderr: held("held-err", "12345"),
+            stream_stdout: None,
         };
         let watched = Watched::read(&paths, &logs);
         assert_eq!((watched.stdout, watched.stderr, watched.result), (0, 5, 0));
-        assert_eq!(watched.total(), 5);
+        assert_eq!(watched.total(true), 5);
     }
 
     /// T26 (R2 I1): a child that unlinks, renames or symlinks over its own `stdout.log`, then
