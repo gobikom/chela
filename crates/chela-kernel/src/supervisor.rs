@@ -1110,10 +1110,12 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     /// consumed once (its id recorded as `consumed_human_event`) in place of asking the
     /// gates. The verdict is cached before the append, so a transient append failure is
     /// retried next tick without asking the gates again or losing the consumed event id.
-    /// The append is holder-guarded (`Ledger::append_event_held`): a stale owner appends
-    /// no row and returns `SupervisorError::Ledger(StaleLease)` for the caller to drop the
-    /// active dispatch on (`lose_active`). `Appended::Duplicate` is an idempotent retry;
-    /// any other error is returned as [`SupervisorError::Ledger`].
+    /// The append is holder-guarded (`Ledger::append_event_held`): a stale owner writes
+    /// no row and the caller gets `SupervisorError::Ledger(StaleLease)` (or
+    /// `AlreadyTerminal`) — the Dispatch caller drops the undispatched attempt
+    /// (`drop_undispatched`), the Accept caller cancels the worker and reports `Lost`
+    /// (`lose_active`). `Appended::Duplicate` is an idempotent retry; any other error is
+    /// returned as [`SupervisorError::Ledger`].
     fn gate_point(&mut self, point: GatePoint) -> Result<Verdict, SupervisorError> {
         let (task_id, dispatch_id, action) = {
             let active = self.active.as_ref().expect("active");
@@ -5970,6 +5972,112 @@ mod tests {
         );
         assert!(sup.active.is_none());
         assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+    }
+
+    /// #205 (Medium): the Dispatch ownership-loss arm: the lease is lost between the
+    /// holder-checked `start` and the holder-guarded `gate_decision` append (the gate
+    /// reclaims it under another owner while deciding). The undispatched attempt is
+    /// dropped as `Lost` with no `gate_decision` row, no `dispatch_started` fact and no
+    /// worker call; the next tick leases the requeued task again and dispatches it.
+    #[test]
+    fn f205_dispatch_lost_lease_drops_undispatched_with_no_gate_row_or_dispatch() {
+        struct ReclaimOnDecide {
+            path: PathBuf,
+            cwd: String,
+            clock: Arc<TestClock>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Gate for ReclaimOnDecide {
+            fn id(&self) -> &str {
+                "reclaim-on-decide"
+            }
+
+            fn decide(&self, ctx: &GateCtx<'_>) -> Result<GateDecision, GateError> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call == 1 {
+                    let task_id = ctx.task_id.expect("task id");
+                    self.clock.advance(TTL + 1);
+                    let mut other = Connection::open(&self.path).expect("other owner conn");
+                    let mut ledger = Ledger::new(&mut other, &*self.clock);
+                    let requeued = ledger
+                        .reclaim_expired(&self.cwd, "q", "other")
+                        .expect("reclaim")
+                        .requeued;
+                    assert_eq!(
+                        requeued,
+                        [task_id],
+                        "the lease was reclaimed under another owner while deciding"
+                    );
+                }
+                Ok(GateDecision::Allow)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "f205-dispatch-lost");
+        let mut db = open(&path);
+        let clock = Arc::new(TestClock::new(1_000));
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "second lease"),
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = ReclaimOnDecide {
+            path: path.clone(),
+            cwd: cwd.clone(),
+            clock: Arc::clone(&clock),
+            calls: Arc::clone(&calls),
+        };
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &*clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_gate(Composed::new(vec![Box::new(gate) as Box<dyn Gate>]));
+        let db2 = open(&path);
+        let events_before = ledger::events(&db2, id).unwrap();
+
+        // Tick 1: `start` committed, the gate reclaimed the lease while deciding, the
+        // holder-guarded append refused (`StaleLease`) and the ownership-loss arm dropped
+        // the undispatched attempt.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "gate asked once");
+        assert_eq!(dispatches(&sup.worker), 0, "no worker dispatch");
+        assert_eq!(collects(&sup.worker), 0);
+        assert_eq!(cancels(&sup.worker), 0, "no worker was ever dispatched");
+        assert!(sup.active.is_none(), "the undispatched attempt is dropped");
+        assert!(
+            gate_rows(&db2, id).is_empty(),
+            "no gate_decision row from the stale owner"
+        );
+        let ev = ledger::events(&db2, id).unwrap();
+        assert!(dispatch_started(&ev).is_empty(), "no dispatch_started fact");
+        assert_eq!(
+            transitions(&ev),
+            ["queued", "leased", "running", "queued"],
+            "only the owner's start and the other owner's reclaim are recorded"
+        );
+        assert_eq!(ev.len(), events_before.len() + 3);
+        let row = task_row(&db2, id);
+        assert_eq!(row.status, TaskStatus::Queued, "the reclaim requeued it");
+        assert_eq!(row.attempt, 1, "the attributed attempt was not refunded");
+        assert_eq!(row.lease_owner, None);
+        assert_eq!(row.lease_token, None);
+
+        // Tick 2: the next lease dispatches the requeued task normally (attempt 2).
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the gate is asked again");
+        assert_eq!(dispatches(&sup.worker), 1);
+        assert_eq!(gate_rows(&db2, id).len(), 1, "the new dispatch's row");
+        assert_eq!(task_row(&db2, id).attempt, 2);
     }
 
     /// #182 T4/T5: the retry-cache rule holds for `Deny` and `NeedHuman` verdicts too:
