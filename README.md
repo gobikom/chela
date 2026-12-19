@@ -758,6 +758,14 @@ seconds is nudged at most N times per dispatch. Each nudged attempt logs one red
 event with the same `n` and closed `outcome` token (`delivered`, `unsupported`, `failed`).
 Outcomes are tokens only and never carry worker text. With neither flag, no nudge is attempted
 and no `nudge` event or nudged line is emitted.
+With `ExecWorker`-launched children (`exec-chela`), a nudge is a mailbox message: the child writes
+its persisted session id to the per-dispatch `session-id` file the parent named in
+`CHELA_SESSION_ID_FILE` (once, create-new, 0600, never following or overwriting), and the parent
+mails the fixed text `[supervisor nudge <n>] no progress seen recently. Continue the task, or
+finish and report your result.` to that session with dedupe key `nudge:<dispatch_id>:<n>`. The
+child reads mail at its next turn boundary, never mid tool call; mail is a notification, not
+authority. A child that never reaches a turn boundary is not interrupted. In-process workers have
+no delivery yet and record `unsupported`.
 The supervisor child ceiling is deliberately narrower than the interactive one (fail-closed):
 MCP-discovered tool names and `msg_send` are not included. No policy gate is wired in this phase.
 

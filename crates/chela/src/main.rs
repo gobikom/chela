@@ -345,11 +345,40 @@ fn close_inherited_fds() -> std::io::Result<()> {
 fn close_inherited_fds() {}
 
 fn main() -> ProcessExitCode {
+    // R1 M1: take the parent's `CHELA_SESSION_ID_FILE` once at process start, before any
+    // thread or runtime exists, and remove it from the process env so no grandchild (the
+    // agent tool, an exec kind) inherits the parent's session-id file path.
+    session_id_file_env_once();
     let code = run_main();
     // chela#1120: a credential warning no stream carried (a fallback candidate that never
     // ran, a failed login) still reaches the user before exit.
     chela_providers::codex_auth::flush_pending_warnings_to_stderr();
     code
+}
+
+/// The parent-named session-id file for this one `chela -p` run (P6-e2b, R1 M1): read and
+/// removed from the process env once at `main` entry, so nested children never inherit it.
+static SESSION_ID_FILE: std::sync::OnceLock<Option<std::path::PathBuf>> =
+    std::sync::OnceLock::new();
+
+/// Read `CHELA_SESSION_ID_FILE` and remove it from the process environment. Call this first
+/// thing in `main()`, before any thread or runtime starts: from then on the process env no
+/// longer carries the parent's per-dispatch file, so a grandchild (agent tool, exec) cannot
+/// see it. The value is kept in [`SESSION_ID_FILE`] for [`write_session_id_file`].
+fn take_session_id_file_env() -> Option<std::ffi::OsString> {
+    let value = std::env::var_os("CHELA_SESSION_ID_FILE")?;
+    // SAFETY (Rust 2024 `remove_var`): called from `main()` before any thread is spawned
+    // (chela's runtime, heartbeat and children all start later), so there is no concurrent
+    // environment access. On this crate's 2021 edition the call is a safe fn; the invariant
+    // is the single-threaded point in `main()`.
+    std::env::remove_var("CHELA_SESSION_ID_FILE");
+    Some(value)
+}
+
+/// Initialize [`SESSION_ID_FILE`] once from [`take_session_id_file_env`].
+fn session_id_file_env_once() {
+    let _ =
+        SESSION_ID_FILE.get_or_init(|| take_session_id_file_env().map(std::path::PathBuf::from));
 }
 
 fn run_main() -> ProcessExitCode {
@@ -6637,6 +6666,9 @@ fn build_runtime_with_emitter(
     } else {
         (Session::new(), 0)
     };
+    if let Some(store) = &session_store {
+        write_session_id_file(store.session_id());
+    }
 
     // chela#43 P3-b1b-2 (I2-live): after the last store re-open, so a child mails the FINAL session.
     let executor = match &background {
@@ -7361,6 +7393,51 @@ fn one_shot_common(
         proactive_raise_limits: false,
         unattended_idle_min: None,
         include_partial_messages: false,
+    }
+}
+
+/// chela#43 P6-e2b: when the parent (`ExecWorker`) set `CHELA_SESSION_ID_FILE`, write this
+/// run's persisted session id there once (atomic: create `<path>.tmp` create-new 0600
+/// O_NOFOLLOW, write all, then hard-link to `<path>`, which refuses an existing file or
+/// symlink; the tmp is always removed), so the parent can mail a stall nudge to this session
+/// and never sees a partial file. At most one write per process; the path comes from the
+/// once-taken [`SESSION_ID_FILE`], never the (now removed) process env. Any failure is one
+/// `[chela]` warning naming only the io error kind, never the path contents, and the run
+/// continues.
+fn write_session_id_file(session_id: &str) {
+    static ATTEMPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(path) = SESSION_ID_FILE.get().and_then(|p| p.as_deref()) else {
+        return;
+    };
+    if ATTEMPTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match options.open(&tmp) {
+        Ok(file) => file,
+        Err(error) => {
+            elog!("[chela] session id file not written: {:?}", error.kind());
+            return;
+        }
+    };
+    let written = {
+        use std::io::Write as _;
+        let mut file = file;
+        file.write_all(session_id.as_bytes())
+            .and_then(|()| std::fs::hard_link(&tmp, path))
+    };
+    let _ = std::fs::remove_file(&tmp);
+    if let Err(error) = written {
+        elog!("[chela] session id file not written: {:?}", error.kind());
     }
 }
 
@@ -16383,6 +16460,31 @@ truncated-stream gap"
         assert!(
             has,
             "ANTHROPIC_API_KEY in env must be detected as credentials"
+        );
+    }
+
+    /// R1 M1 (P6-e2b): `take_session_id_file_env` returns the parent's session-id file path
+    /// and removes the var from the process env, so a grandchild cannot inherit it; a second
+    /// take finds nothing.
+    #[test]
+    fn take_session_id_file_env_removes_the_var_from_the_process_env() {
+        let _lock = test_env_lock();
+        let _guard = EnvVarGuard::set_str("CHELA_SESSION_ID_FILE", "/tmp/p6e2b-session-id");
+        let taken = super::take_session_id_file_env();
+        assert_eq!(
+            taken,
+            Some(std::ffi::OsString::from("/tmp/p6e2b-session-id")),
+            "the value is returned"
+        );
+        assert_eq!(
+            std::env::var_os("CHELA_SESSION_ID_FILE"),
+            None,
+            "removed from the process env"
+        );
+        assert_eq!(
+            super::take_session_id_file_env(),
+            None,
+            "a second take finds nothing"
         );
     }
 
