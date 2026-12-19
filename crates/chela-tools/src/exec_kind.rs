@@ -46,6 +46,8 @@ pub struct ExecPaths {
     pub result_file: PathBuf,
     pub stdout_file: PathBuf,
     pub stderr_file: PathBuf,
+    /// P6-e2b: where the child writes its persisted session id (nobody creates it up front).
+    pub session_id_file: PathBuf,
 }
 
 /// One dispatch's spec (`job.spec_json`): `{"caps"?: {...}, "prompt": "...", "model"?: "..."}`.
@@ -81,6 +83,12 @@ pub trait ExecKind: Send + Sync + 'static {
     /// stdin and preceded by no caller flag or env.
     fn foreign(&self) -> Option<ForeignKind> {
         None
+    }
+    /// Whether a dispatch passes the scratch `session_id_file` to the child as
+    /// `CHELA_SESSION_ID_FILE` (P6-e2b). Default: no opt-in, so `Worker::nudge` stays
+    /// `Unsupported`. A foreign kind never opts in (a foreign launch carries no caller env).
+    fn session_id_file(&self) -> bool {
+        false
     }
     /// Decode the child's result file (`Err` = undecodable; the message is capped by the caller).
     fn decode(&self, exit: Option<i32>, paths: &ExecPaths) -> Result<WorkerResult, String>;
@@ -128,21 +136,27 @@ impl ExecKind for ClaudeStream {
     }
 }
 
-/// The closed token for a `result` event's `subtype` (B8): lowercased bytes in `[a-z0-9_]`,
-/// at most 32, never empty. A subtype with nothing left of that shape becomes `unknown`;
-/// worker-supplied text can never reach `exit_reason`.
-fn subtype_token(subtype: &str) -> String {
-    let cleaned: String = subtype
-        .chars()
-        .map(|c| c.to_ascii_lowercase())
-        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
-        .take(32)
-        .collect();
-    if cleaned.is_empty() {
-        "unknown".to_owned()
-    } else {
-        cleaned
+/// The closed token for a `result` event's error `subtype` (plan B8, R1 M1): only the known
+/// claude error subtypes are allowed; anything else (arbitrary worker text, empty, over-long,
+/// `success`, ...) becomes the literal `unknown`. No worker-supplied text can reach
+/// `exit_reason`.
+fn subtype_token(subtype: &str) -> &'static str {
+    match subtype {
+        "error_max_turns" => "error_max_turns",
+        "error_during_execution" => "error_during_execution",
+        "error_max_budget_usd" => "error_max_budget_usd",
+        "error_max_structured_output_retries" => "error_max_structured_output_retries",
+        _ => "unknown",
     }
+}
+
+/// Whether a line that failed to parse is a malformed `result`-typed event (R1 L2): the line
+/// names `"type":"result"` once ASCII whitespace is removed. Fail-closed: a malformed
+/// `result`-typed line makes the whole decode `Err`, so an earlier (decoy) `result` event can
+/// never win over a malformed final one. Non-result noise lines are not matched.
+fn looks_like_result_line(line: &str) -> bool {
+    let compact: String = line.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    compact.contains("\"type\":\"result\"")
 }
 
 /// The session id carried by a `result` event (B11): a string matching
@@ -155,10 +169,12 @@ fn session_id_from(value: &serde_json::Value) -> Option<String> {
     ok.then(|| s.to_owned())
 }
 
-/// A usage token count from the `usage` object: a JSON integer in `0..=u32::MAX`, else `None`.
+/// A usage token count from the `usage` object: a JSON unsigned integer in `0..=u64::MAX`,
+/// saturating at `u32::MAX` (plan B10 `u64 saturating to u32`, R1 L4); any other value
+/// (negative, float, string, null, absent) is `None` (the count is missing).
 fn usage_u32(usage: Option<&serde_json::Value>, key: &str) -> Option<u32> {
     let n = usage?.get(key)?.as_u64()?;
-    u32::try_from(n).ok()
+    Some(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 /// Decode a `claude --output-format stream-json` stdout log (chela#43 P4-c2): bounded read,
@@ -194,8 +210,19 @@ fn decode_claude_stream(exit: Option<i32>, stdout: &Path) -> Result<WorkerResult
     let text = String::from_utf8_lossy(&buf);
     let mut result: Option<serde_json::Value> = None;
     for line in text.lines() {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue; // non-JSON / blank noise lines are skipped
+        let value = match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(value) => value,
+            Err(error) => {
+                // R1 L2: a `result`-typed line that fails to parse is undecodable — never
+                // fall back to an earlier result event.
+                if looks_like_result_line(line) {
+                    return Err(format!(
+                        "stdout log {} has a malformed result event (exit {exit:?}): {error}",
+                        stdout.display()
+                    ));
+                }
+                continue; // non-JSON / blank noise lines are skipped
+            }
         };
         if value.get("type").and_then(serde_json::Value::as_str) == Some("result") {
             result = Some(value); // last result wins
@@ -211,11 +238,14 @@ fn decode_claude_stream(exit: Option<i32>, stdout: &Path) -> Result<WorkerResult
         .get("subtype")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    let is_error = result
-        .get("is_error")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let (status, exit_reason) = if subtype == "success" && !is_error {
+    // R1 L1: `is_error` must be absent or a JSON bool; any non-bool value fails closed to
+    // Error (only absent or `false` may be Completed).
+    let is_error_ok = match result.get("is_error") {
+        None => true,
+        Some(serde_json::Value::Bool(is_error)) => !is_error,
+        Some(_) => false,
+    };
+    let (status, exit_reason) = if subtype == "success" && is_error_ok {
         (WorkerStatus::Completed, "done".to_owned())
     } else {
         (
@@ -299,6 +329,10 @@ impl ExecKind for ChelaPrint {
         Enforces::ALL
     }
 
+    fn session_id_file(&self) -> bool {
+        true
+    }
+
     fn invocation(&self, spec: &ExecSpec, paths: &ExecPaths, job: &Job) -> Invocation {
         let mut flags = vec![
             ("--prompt-file", paths.prompt_file.clone().into_os_string()),
@@ -307,16 +341,20 @@ impl ExecKind for ChelaPrint {
         if let Some(model) = &spec.model {
             flags.push(("--model", OsString::from(model)));
         }
-        Invocation {
-            flags,
-            env: vec![
-                ("CHELA_EVENT_LOG".to_owned(), OsString::from("1")),
-                (
-                    "CHELA_PARENT_CALL_ID".to_owned(),
-                    OsString::from(job.call_id()),
-                ),
-            ],
+        let mut env = vec![
+            ("CHELA_EVENT_LOG".to_owned(), OsString::from("1")),
+            (
+                "CHELA_PARENT_CALL_ID".to_owned(),
+                OsString::from(job.call_id()),
+            ),
+        ];
+        if self.session_id_file() {
+            env.push((
+                "CHELA_SESSION_ID_FILE".to_owned(),
+                paths.session_id_file.clone().into_os_string(),
+            ));
         }
+        Invocation { flags, env }
     }
 
     fn decode(&self, exit: Option<i32>, paths: &ExecPaths) -> Result<WorkerResult, String> {
