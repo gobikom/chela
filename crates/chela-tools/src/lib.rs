@@ -7118,6 +7118,94 @@ mod tests {
         assert_eq!(super::request_tail_text(&bare), None);
     }
 
+    /// chela#203: T2 checked only the `openai_messages_for_request` helper for the
+    /// OpenAI-compatible arm; this drives `OpenAIRuntimeClient::stream` itself against a
+    /// loopback server and reads the wire body it sent: the last message carries
+    /// `task_state + "\n\n" + ledger_block`.
+    #[test]
+    fn openai_stream_sends_the_ledger_block_in_the_request_tail() {
+        use std::io::{Read, Write};
+        let _lock = crate::test_env_lock();
+        let _no_proxy = crate::TestEnvVar::set("NO_PROXY", "*");
+        let _no_proxy_lower = crate::TestEnvVar::set("no_proxy", "*");
+        const SSE: &str = concat!(
+            "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"ok\"},",
+            "\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            let Ok((mut conn, _)) = listener.accept() else {
+                return;
+            };
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("timeout");
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 8192];
+            while let Ok(n @ 1..) = conn.read(&mut buf) {
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let body = text
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b.to_string())
+                .unwrap_or_default();
+            let _ = tx.send(body);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{SSE}",
+                SSE.len()
+            );
+            let _ = conn.write_all(response.as_bytes());
+            let _ = conn.flush();
+        });
+        let block = "[chela ledger digest nonce=0123456789abcdef]\n\
+                     queue q: blocked=1\n\
+                     [/chela ledger digest 0123456789abcdef]";
+        let request = chela_kernel::conversation::ApiRequest {
+            system_prompt: vec!["sys".to_string()],
+            task_state: Some("[ ] AC1".to_string()),
+            ledger_block: Some(block.to_string()),
+            messages: vec![chela_kernel::ConversationMessage::user_text("hi")],
+        };
+        let mut client = super::OpenAIRuntimeClient::new_from_client(
+            chela_providers::openai::OpenAIClient::new(chela_providers::Credential::new("k"))
+                .with_base_url(format!("http://127.0.0.1:{port}")),
+            "gpt-6",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("local client");
+        chela_kernel::ApiClient::stream(&mut client, request).expect("stream");
+        server.join().expect("server");
+        let sent = rx.recv().expect("captured request body");
+        let body: serde_json::Value = serde_json::from_str(&sent).expect("JSON request body");
+        let messages = body["messages"].as_array().expect("messages");
+        let last = messages.last().expect("a last message");
+        let want = chela_kernel::wrap_task_state(&format!("[ ] AC1\n\n{block}"));
+        assert_eq!(last["role"], "user", "body: {body}");
+        assert_eq!(last["content"], json!(want), "body: {body}");
+        // The system prompt stays in the leading system message, without the tail.
+        let system = body["messages"][0]["content"].as_str().unwrap_or_default();
+        assert_eq!(system, "sys", "body: {body}");
+    }
+
     #[test]
     fn join_system_sections_strips_and_joins() {
         // Review round 1 (Important): the C2 guarantee for the non-Anthropic
