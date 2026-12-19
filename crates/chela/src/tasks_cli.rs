@@ -414,7 +414,7 @@ fn run_decision(
     let row = match ledger::get(&db, id) {
         Ok(Some(row)) => row,
         Ok(None) => {
-            say(err, &format!("chela tasks: no such task: {id}"));
+            say(err, "chela tasks: no such task in this cwd (use --all-cwd)");
             return ExitCode::TaskFailed;
         }
         Err(e) => {
@@ -2172,6 +2172,26 @@ mod tests {
         assert!(!human.1.contains(SECRET), "{}", human.1);
         assert!(human.1.contains("[REDACTED:TASKS_SECRET]"), "{}", human.1);
         assert!(!human.2.contains(SECRET), "{}", human.2);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// T5 (#186): `chela tasks approve|deny <unknown id>` on a store with no such task
+    /// prints the same cwd-scoped text as `show`, with the exit code unchanged (fails on
+    /// main: the old text was `chela tasks: no such task: <id>`).
+    #[test]
+    fn f186_t5_cli_approve_deny_unknown_id_message() {
+        let home = temp_home("f186-t5");
+        let db = home.join("sessions.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        chela_context::store::ensure_schema(&conn).unwrap();
+        drop(conn);
+        let want = (
+            ExitCode::TaskFailed,
+            String::new(),
+            "chela tasks: no such task in this cwd (use --all-cwd)\n".to_string(),
+        );
+        assert_eq!(run_args(&db, &a(), "approve 999999"), want);
+        assert_eq!(run_args(&db, &a(), "deny 999999 --reason no"), want);
         let _ = fs::remove_dir_all(&home);
     }
 
