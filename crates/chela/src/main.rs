@@ -6637,6 +6637,9 @@ fn build_runtime_with_emitter(
     } else {
         (Session::new(), 0)
     };
+    if let Some(store) = &session_store {
+        write_session_id_file(store.session_id());
+    }
 
     // chela#43 P3-b1b-2 (I2-live): after the last store re-open, so a child mails the FINAL session.
     let executor = match &background {
@@ -7361,6 +7364,35 @@ fn one_shot_common(
         proactive_raise_limits: false,
         unattended_idle_min: None,
         include_partial_messages: false,
+    }
+}
+
+/// chela#43 P6-e2b: when the parent (`ExecWorker`) set `CHELA_SESSION_ID_FILE`, write this
+/// run's persisted session id there once (create-new, 0600, never following or overwriting an
+/// existing file), so the parent can mail a stall nudge to this session. At most one write per
+/// process; any failure is one `[chela]` warning naming only the io error kind, never the path
+/// contents, and the run continues.
+fn write_session_id_file(session_id: &str) {
+    static ATTEMPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(path) = std::env::var_os("CHELA_SESSION_ID_FILE") else {
+        return;
+    };
+    if ATTEMPTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let written = options.open(&path).and_then(|mut file| {
+        use std::io::Write as _;
+        file.write_all(session_id.as_bytes())
+    });
+    if let Err(error) = written {
+        elog!("[chela] session id file not written: {:?}", error.kind());
     }
 }
 

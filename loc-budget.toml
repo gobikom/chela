@@ -446,7 +446,8 @@
 # 18924 -> 18905 (chela#43 P6-e1 fix round 1, Refs #43, loc_bump): exact -19, supervisor.rs drops the worker reason tokenizer and adds the pre-nudge holder-checked heartbeat guard. Measured via scripts/loc-gate.sh. No cap lowered.
 # 18905 -> 18939 (chela#43 P6-e2a, Refs #43, loc_bump): exact +34, supervisor.rs NudgeKind and TickOutcome::Nudged with the task_id/n/outcome payload, lib.rs re-export. Measured via scripts/loc-gate.sh. No cap lowered.
 # 18939 -> 18951 (chela#43 P6-e2a fix round 1, Refs #43, loc_bump): exact +12, supervisor.rs last_nudge field, take_last_nudge and poll_running record. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 18951
+# 18951 -> 18953 (chela#43 P6-e2b, Refs #43, loc_bump): exact +2, capability.rs ALLOWED_CHILD_ENV CHELA_SESSION_ID_FILE entry and doc comment. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 18953
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -856,7 +857,8 @@ chela-kernel = 18951
 # 23435 -> 23652 (chela#43 P4-b fix round 1, Refs #43, loc_bump): exact +217, exec_kind.rs bounded nonblocking nofollow result open and model validation, worker_exec.rs exit status mapping, output caps, high-water stall, shutdown checks, budget charge and the round 1 tests. Measured via scripts/loc-gate.sh. No cap lowered.
 # 23652 -> 23677 (chela#43 P4-b fix round 2, Refs #43, loc_bump): exact +25, worker_exec.rs fstat of parent-held stdout/stderr descriptors for the caps and progress, result file cap. Measured via scripts/loc-gate.sh. No cap lowered.
 # 23677 -> 23705 (chela#43 P6-e2a, Refs #43, loc_bump): exact +28, subagent.rs optional progress counter through run_granted/run_parsed_with/wait bumped where Progress::advance returns Some, worker_inproc.rs per-slot progress counter and real heartbeat compare. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 23705
+# 23705 -> 23813 (chela#43 P6-e2b, Refs #43, loc_bump): exact +108, exec_kind.rs ExecPaths session_id_file and ExecKind session_id_file opt-in plus ChelaPrint env, worker_exec.rs slot session-id file and cwd, read_session_id and nudge via mailbox. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 23813
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2043,7 +2045,8 @@ chela-tui = 4500
 # #185 merged with origin/main 95aed192: chela row 21252 plus this PR delta 417 gives 21669. Recomputed via scripts/loc-gate.sh. No cap lowered.
 # 21669 -> 21685 (chela#43 P6-e2a, Refs #43, loc_bump): exact +16, supervisor_cli.rs nudge flags parse, with_nudge wiring and nudged log line, main.rs usage line. Measured via scripts/loc-gate.sh. No cap lowered.
 # 21685 -> 21687 (chela#43 P6-e2a fix round 1, Refs #43, loc_bump): exact +2, supervisor_cli.rs drains take_last_nudge after every tick and logs once. Measured via scripts/loc-gate.sh. No cap lowered.
-chela = 21687
+# 21687 -> 21718 (chela#43 P6-e2b, Refs #43, loc_bump): exact +31, main.rs write_session_id_file helper and call after the final session store. Measured via scripts/loc-gate.sh. No cap lowered.
+chela = 21718
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2427,8 +2430,9 @@ chela = 21687
 # 107584 -> 107700 (chela#43 P5-c1 fix round 2, loc_bump): exact +116, the chela-context (+5), chela-kernel (+38) and chela (+73) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 107700 -> 107776 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +76, the chela-kernel (+29) and chela (+47) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 [total]
+# chela#43 P6-e2b (Refs #43): total 109251 to 109392, the chela-kernel (+2), chela-tools (+108) and chela (+31) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
+max = 109392
 # chela#43 P6-e2a (Refs #43): total 109159 to 109251, the chela-kernel (+46 = 34+12), chela-tools (+28) and chela (+18 = 16+2) rows above; fix round 1 adds 14 (chela-kernel +12, chela +2). Measured via scripts/loc-gate.sh. No cap lowered.
-max = 109251
 # #188 merged with origin/main 4030e6f6: total 108370 to 109159, this PR adds 789 over its base 108144. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P4-b (Refs #43): total 108144 to 108933, the chela-tools row adds 789 over its base 108144 (547 in the first commit, 217 in fix round 1 and 25 in fix round 2). Measured via scripts/loc-gate.sh. No cap lowered.
 # 108144 -> 108370 (chela#43 P6-e1 fix round 1, Refs #43, loc_bump): net +226, the chela-kernel row above (-19 from 108389). Measured via scripts/loc-gate.sh. No cap lowered.

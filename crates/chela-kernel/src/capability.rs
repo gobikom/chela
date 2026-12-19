@@ -96,14 +96,16 @@ const ALLOWED_CHILD_FLAGS: [&str; 4] = [
     "--system-prompt-file",
 ];
 
-/// The env keys a caller may set: the live launch's operational keys (subagent.rs `run_parsed_if`).
-/// A caller cannot set any other key, nor remove or clear any.
-const ALLOWED_CHILD_ENV: [&str; 5] = [
+/// The env keys a caller may set: the live launch's operational keys (subagent.rs `run_parsed_if`)
+/// plus P6-e2b `CHELA_SESSION_ID_FILE` (the ExecWorker child's session-id file). A caller cannot
+/// set any other key, nor remove or clear any.
+const ALLOWED_CHILD_ENV: [&str; 6] = [
     "CHELA_EVENT_LOG",
     "CHELA_SUBAGENT_FULL_TEXT",
     "CHELA_PARENT_CALL_ID",
     "CHELA_AGENT_ID",
     "CHELA_SESSION_NAME",
+    "CHELA_SESSION_ID_FILE",
 ];
 
 /// Inherited env that grants a capability (a fetch carve-out, commands run on `done` or after an
@@ -2478,6 +2480,22 @@ mod tests {
             .map(|k| (k.to_owned(), "1".into()))
             .to_vec();
         reached(launch(Some("Y"), vec![]), r);
+    }
+
+    /// P6-e2b (kernel): `spawn_with` accepts the new caller env key `CHELA_SESSION_ID_FILE`
+    /// (ExecWorker's per-dispatch session-id file) and still refuses a key off the allow-list.
+    #[test]
+    fn p6e2b_k1_spawn_with_accepts_session_id_file_env_and_refuses_unlisted() {
+        let mut r = request(&[]);
+        r.env = vec![("CHELA_SESSION_ID_FILE".to_owned(), "/s/session-id".into())];
+        reached(launch(Some("Y"), vec![]), r);
+        let mut bad = request(&[]);
+        bad.env = vec![("CHELA_SESSION_ID_FILE_X".to_owned(), "/s/x".into())];
+        let err = refused(launch(Some("Y"), vec![]), bad);
+        assert!(
+            matches!(&err, SpawnError::UnlistedEnv(k) if k == "CHELA_SESSION_ID_FILE_X"),
+            "{err}"
+        );
     }
 
     type Seen = (Vec<String>, BTreeMap<String, Option<String>>);
