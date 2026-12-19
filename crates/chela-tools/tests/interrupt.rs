@@ -279,6 +279,7 @@ fn interrupt_drops_a_stalled_provider_stream_at_once() {
     let result = client.stream(ApiRequest {
         system_prompt: vec!["interrupt test".to_string()],
         task_state: None,
+        ledger_block: None,
         messages: vec![ConversationMessage::user_text("hello")],
     });
     let elapsed = start.elapsed();
@@ -396,6 +397,7 @@ fn truncated_stream_retry_counts_as_its_own_call() {
         let result = client.stream(ApiRequest {
             system_prompt: vec!["truncation test".to_string()],
             task_state: None,
+            ledger_block: None,
             messages: vec![ConversationMessage::user_text("hello")],
         });
         canceller.join().expect("canceller");
@@ -440,6 +442,7 @@ fn interrupt_counts_an_issued_request(
     let request = || ApiRequest {
         system_prompt: vec!["interrupt test".to_string()],
         task_state: None,
+        ledger_block: None,
         messages: vec![ConversationMessage::user_text("hello")],
     };
     let canceller = {
@@ -535,6 +538,7 @@ fn hello() -> ApiRequest {
     ApiRequest {
         system_prompt: vec!["provider test".to_string()],
         task_state: None,
+        ledger_block: None,
         messages: vec![ConversationMessage::user_text("hello")],
     }
 }
@@ -794,6 +798,7 @@ fn agent_interrupt_counts_only_after_the_user_message_was_sent() {
             let result = client.stream(ApiRequest {
                 system_prompt: vec!["interrupt test".to_string()],
                 task_state: None,
+                ledger_block: None,
                 messages: vec![ConversationMessage::user_text("hello")],
             });
             canceller.join().expect("canceller");

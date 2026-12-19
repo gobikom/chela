@@ -1557,7 +1557,7 @@ impl LedgerDigest {
             out.push_str("(caps clamped)\n");
         }
         if self.truncated {
-            out.push_str("(truncated)\n");
+            out.push_str("(truncated: digest cap)\n");
         }
         out
     }
@@ -5580,11 +5580,11 @@ mod tests {
         let d = digest(&db, &cw("w"), &opts).unwrap();
         let names: Vec<_> = d.queues.iter().map(|q| q.queue.as_str()).collect();
         assert_eq!((names, d.truncated), (vec!["a", "b"], true));
-        assert!(d.render().ends_with("(truncated)\n"));
+        assert!(d.render().ends_with("(truncated: digest cap)\n"));
         opts.max_queues = 0;
         let none = digest(&db, &cw("w"), &opts).unwrap();
         assert!(none.queues.is_empty() && none.truncated);
-        assert_eq!(none.render(), "(truncated)\n");
+        assert_eq!(none.render(), "(truncated: digest cap)\n");
     }
 
     #[test]
@@ -5737,7 +5737,7 @@ mod tests {
             "{why}"
         );
         assert!(d.truncated(), "a reason cut by the char cap is truncated");
-        assert!(d.render().ends_with("(truncated)\n"));
+        assert!(d.render().ends_with("(truncated: digest cap)\n"));
         opts.max_reason_chars = 300;
         assert!(!digest(&db, &cw("w"), &opts).unwrap().truncated());
         opts.max_reason_chars = 299;
