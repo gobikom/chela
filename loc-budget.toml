@@ -458,7 +458,8 @@
 # 19359 -> 19389 (chela#205, Refs #43, loc_bump): exact +30, gate.rs sanitize_reason removes variation selectors instead of spacing them and covers the remaining Default_Ignorable_Code_Point characters (17B4-17B5, 180B-180D, 180F, 2065, 2800, FFF0-FFF8, E0080-E00FF, E01F0-E0FFF) with a Unicode 17.0 table doc, unreachable rename-loop guards dropped, module header and Gate::id doc corrected; supervisor.rs gate_point doc corrected. Measured via scripts/loc-gate.sh. No cap lowered.
 # 19449 -> 19454 (chela#180, Refs #43): exact +5 for the tool predicate extraction and fail-closed sandbox mapping, measured via scripts/loc-gate.sh.
 # 19484 -> 19508 (chela#203 round 1, Refs #43): +24 for fail-closed ledger digest diagnostics, measured via scripts/loc-gate.sh.
-chela-kernel = 19513
+# 19513 -> 19615 (P4-e, Refs #43): carve view and supervisor budget observation writes/retries.
+chela-kernel = 19615
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1221,7 +1222,8 @@ chela-providers = 12616
 # 11833 -> 11838 (chela#43 P5-c1 fix round 2, loc_bump): exact +5, ledger.rs Ledger::events read accessor. Measured via scripts/loc-gate.sh. No cap lowered.
 # 11838 -> 11840 (chela#43 P6-e1, Refs #43, loc_bump): exact +2, ledger.rs EventKind::Nudge and as_str arm. Measured via scripts/loc-gate.sh. No cap lowered.
 # 11840 -> 11912 (chela#182 P5-b follow-ups, Refs #43, loc_bump): exact +72, ledger.rs holder-guarded append_event_held sharing the append_event validation and dedupe body via the private EventWrite struct. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-context = 11912
+# 11912 -> 11920 (P4-e, Refs #43): carve generation accessor and reporting-only USD conversion.
+chela-context = 11920
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2452,8 +2454,8 @@ chela = 21964
 # 107584 -> 107700 (chela#43 P5-c1 fix round 2, loc_bump): exact +116, the chela-context (+5), chela-kernel (+38) and chela (+73) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 107700 -> 107776 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +76, the chela-kernel (+29) and chela (+47) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 [total]
-# sync main 205a595 merged with origin/main 205a5951: total 110569 to 110574, this PR adds 5 over its base 110510. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 110574
+# 110574 -> 110684 (P4-e, Refs #43): +8 chela-context and +102 chela-kernel, measured by loc-gate.
+max = 110684
 # 110510 -> 110515 (chela#180, Refs #43): exact +5 in chela-kernel, measured via scripts/loc-gate.sh.
 # 110545 -> 110569 (chela#203 round 1, Refs #43): +24 in chela-kernel, measured via scripts/loc-gate.sh.
 
