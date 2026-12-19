@@ -37,6 +37,14 @@ impl Sandbox {
         self.cmd(args).output().expect("spawn chela")
     }
 
+    fn run_env(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
+        let mut cmd = self.cmd(args);
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        cmd.output().expect("spawn chela")
+    }
+
     fn stderr_path(&self, name: &str) -> PathBuf {
         self.0.join(name)
     }
@@ -138,5 +146,364 @@ fn supervisor_once_empty_queue_exits_0() {
         Some(0),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+// ---- chela#43 P4-c3 / #196: --worker exec-claude wiring ----
+
+fn stderr_text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn write_script(sandbox: &Sandbox, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = sandbox.0.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path
+}
+
+fn submit_task(sandbox: &Sandbox, spec_json: &str) -> i64 {
+    let cwd = std::fs::canonicalize(sandbox.0.join("cwd")).expect("canonical cwd");
+    let db_path = sandbox.0.join("chela-home/sessions.db");
+    let mut db = rusqlite::Connection::open(&db_path).expect("open ledger");
+    chela_context::store::ensure_schema(&db).expect("schema");
+    chela_context::ledger::Ledger::new(&mut db, &chela_context::ledger::SystemClock)
+        .submit(
+            &chela_context::ledger::NewTask {
+                cwd: cwd.to_str().expect("utf8 cwd").to_owned(),
+                queue: "default".to_owned(),
+                dedupe_key: None,
+                batch_id: None,
+                spec_json: spec_json.to_owned(),
+                max_attempts: 3,
+            },
+            "tester",
+        )
+        .expect("submit")
+        .id
+}
+
+fn task_row(sandbox: &Sandbox, id: i64) -> chela_context::ledger::TaskRow {
+    let db =
+        rusqlite::Connection::open(sandbox.0.join("chela-home/sessions.db")).expect("open ledger");
+    chela_context::ledger::get(&db, id)
+        .expect("get")
+        .expect("task row")
+}
+
+const MARKER_SCRIPT: &str = "D=\"$(dirname \"$0\")\"\necho ran > \"$D/spawned\"\n";
+
+fn assert_refused(out: &Output, sandbox: &Sandbox, want: &str) {
+    let err = stderr_text(out);
+    assert_eq!(out.status.code(), Some(1), "exit code; stderr: {err}");
+    assert!(
+        err.contains(&format!("chela supervisor: exec-claude refused: {want}")),
+        "stderr: {err}"
+    );
+    assert!(
+        !sandbox.0.join("spawned").exists(),
+        "no claude child spawned: {err}"
+    );
+}
+
+/// T1: no `--worker` (and `--worker in-process`) is the unchanged in-process arm.
+#[test]
+fn p4c3_t1_no_worker_flag_is_in_process_unchanged() {
+    let sb = Sandbox::new("p4c3-t1");
+    for args in [
+        vec!["supervisor", "run", "--once"],
+        vec!["supervisor", "run", "--worker", "in-process", "--once"],
+    ] {
+        let out = sb.run(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            stderr_text(&out)
+        );
+    }
+}
+
+/// T2: `--worker exec-claude` without `--claude-bin` is a usage error (exit 2).
+#[test]
+fn p4c3_t2_exec_claude_without_claude_bin_exits_2() {
+    let sb = Sandbox::new("p4c3-t2");
+    let out = sb.run(&["supervisor", "run", "--worker", "exec-claude", "--once"]);
+    let err = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(2), "stderr: {err}");
+    assert!(
+        err.contains("--worker exec-claude requires --claude-bin"),
+        "stderr: {err}"
+    );
+}
+
+/// T3: a relative or missing `--claude-bin` is a usage error (exit 2), the flag is named
+/// and the path value is not echoed.
+#[test]
+fn p4c3_t3_claude_bin_relative_or_missing_exits_2() {
+    let sb = Sandbox::new("p4c3-t3");
+    for (bin, why) in [
+        ("relative/claude", "must be an absolute path"),
+        ("/nonexistent/p4c3-not-here", "must be an existing file"),
+    ] {
+        let out = sb.run(&[
+            "supervisor",
+            "run",
+            "--worker",
+            "exec-claude",
+            "--claude-bin",
+            bin,
+            "--once",
+        ]);
+        let err = stderr_text(&out);
+        assert_eq!(out.status.code(), Some(2), "{bin}: {err}");
+        assert!(err.contains("--claude-bin"), "{bin}: {err}");
+        assert!(err.contains(why), "{bin}: {err}");
+        assert!(!err.contains(bin), "path value echoed for {bin}: {err}");
+    }
+}
+
+/// T4: an unknown `--worker` value is a usage error (exit 2).
+#[test]
+fn p4c3_t4_worker_bogus_exits_2() {
+    let sb = Sandbox::new("p4c3-t4");
+    let out = sb.run(&["supervisor", "run", "--worker", "bogus", "--once"]);
+    let err = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(2), "stderr: {err}");
+    assert!(
+        err.contains("--worker must be in-process or exec-claude"),
+        "stderr: {err}"
+    );
+}
+
+/// T5: `--claude-bin` without `--worker exec-claude` is a usage error (exit 2).
+#[test]
+fn p4c3_t5_claude_bin_without_exec_claude_exits_2() {
+    let sb = Sandbox::new("p4c3-t5");
+    let bin = write_script(&sb, "fake-claude", "exit 0\n");
+    let bin = bin.to_str().unwrap();
+    for args in [
+        vec!["supervisor", "run", "--claude-bin", bin, "--once"],
+        vec![
+            "supervisor",
+            "run",
+            "--worker",
+            "in-process",
+            "--claude-bin",
+            bin,
+            "--once",
+        ],
+    ] {
+        let out = sb.run(&args);
+        let err = stderr_text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(
+            err.contains("--claude-bin requires --worker exec-claude"),
+            "{args:?}: {err}"
+        );
+    }
+}
+
+/// T6: a paid-budget cap configured in `config.json` refuses exec-claude at startup.
+#[test]
+fn p4c3_t6_paid_budget_config_refuses_exec_claude() {
+    let sb = Sandbox::new("p4c3-t6");
+    std::fs::write(
+        sb.0.join("chela-home/config.json"),
+        r#"{"paid_budget_usd_per_period": 1.0}"#,
+    )
+    .expect("config.json");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    let id = submit_task(&sb, r#"{"prompt":"do it"}"#);
+    let out = sb.run(&[
+        "supervisor",
+        "run",
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        bin.to_str().unwrap(),
+        "--once",
+    ]);
+    assert_refused(&out, &sb, "unenforceable:foreign:run-budget");
+    assert_eq!(
+        task_row(&sb, id).status,
+        chela_context::ledger::TaskStatus::Queued,
+        "the task was never leased"
+    );
+}
+
+/// T7: a host policy `[paid_budget]` cap refuses exec-claude at startup.
+#[test]
+fn p4c3_t7_host_policy_paid_budget_refuses_exec_claude() {
+    let sb = Sandbox::new("p4c3-t7");
+    let policy_dir = sb.0.join("home/.chela");
+    std::fs::create_dir_all(&policy_dir).expect("policy dir");
+    std::fs::write(
+        policy_dir.join("config.toml"),
+        "[paid_budget]\npaid_budget_usd_per_period = 1.00\n",
+    )
+    .expect("host policy");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    let id = submit_task(&sb, r#"{"prompt":"do it"}"#);
+    let out = sb.run(&[
+        "supervisor",
+        "run",
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        bin.to_str().unwrap(),
+        "--once",
+    ]);
+    assert_refused(&out, &sb, "unenforceable:foreign:run-budget");
+    assert_eq!(
+        task_row(&sb, id).status,
+        chela_context::ledger::TaskStatus::Queued
+    );
+}
+
+/// T8: any pinned budget env key set in the parent env refuses exec-claude at startup.
+#[test]
+fn p4c3_t8_budget_env_key_refuses_exec_claude() {
+    let sb = Sandbox::new("p4c3-t8");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    for (key, value) in [
+        ("CHELA_RUN_BUDGET", "1"),
+        ("CHELA_TASK_BUDGET_USD", "0.000001"),
+        ("CHELA_BUDGET_MAX_OUTPUT_TOKENS", "1"),
+        ("CHELA_PAID_BUDGET_MODE", "warn"),
+        ("CHELA_PAID_BUDGET_PERIOD", "month"),
+        ("CHELA_PAID_BUDGET_USD_PER_PERIOD", "1"),
+        ("CHELA_PAID_BUDGET_WARN_PERCENT", "[60,90]"),
+    ] {
+        let id = submit_task(&sb, r#"{"prompt":"do it"}"#);
+        let out = sb.run_env(
+            &[
+                "supervisor",
+                "run",
+                "--worker",
+                "exec-claude",
+                "--claude-bin",
+                bin.to_str().unwrap(),
+                "--once",
+            ],
+            &[(key, value)],
+        );
+        assert_refused(&out, &sb, "unenforceable:foreign:run-budget");
+        let err = stderr_text(&out);
+        assert!(
+            !err.contains(&format!("{key}=")),
+            "{key}: env value never echoed: {err}"
+        );
+        assert_eq!(
+            task_row(&sb, id).status,
+            chela_context::ledger::TaskStatus::Queued,
+            "{key}"
+        );
+    }
+}
+
+/// T9: confinement required (a filesystem-confinement sandbox preset in config, the
+/// operator `CHELA_REQUIRE_CONFINEMENT` switch, or a confinement-scoped subagent launch)
+/// refuses exec-claude at startup, never spawning claude.
+#[test]
+fn p4c3_t9_confinement_required_refuses_exec_claude() {
+    for preset in ["read-only", "workspace-write"] {
+        let sb = Sandbox::new(&format!("p4c3-t9-{preset}"));
+        std::fs::write(
+            sb.0.join("chela-home/config.json"),
+            format!(r#"{{"sandbox":{{"preset":"{preset}"}}}}"#),
+        )
+        .expect("config.json");
+        let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+        let id = submit_task(&sb, r#"{"prompt":"do it"}"#);
+        let out = sb.run(&[
+            "supervisor",
+            "run",
+            "--worker",
+            "exec-claude",
+            "--claude-bin",
+            bin.to_str().unwrap(),
+            "--once",
+        ]);
+        assert_refused(&out, &sb, "confinement");
+        assert_eq!(
+            task_row(&sb, id).status,
+            chela_context::ledger::TaskStatus::Queued,
+            "{preset}"
+        );
+    }
+    let sb = Sandbox::new("p4c3-t9-env");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    let out = sb.run_env(
+        &[
+            "supervisor",
+            "run",
+            "--worker",
+            "exec-claude",
+            "--claude-bin",
+            bin.to_str().unwrap(),
+            "--once",
+        ],
+        &[("CHELA_REQUIRE_CONFINEMENT", "1")],
+    );
+    assert_refused(&out, &sb, "confinement");
+    let sb = Sandbox::new("p4c3-t9-subagent");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    let out = sb.run_env(
+        &[
+            "supervisor",
+            "run",
+            "--worker",
+            "exec-claude",
+            "--claude-bin",
+            bin.to_str().unwrap(),
+            "--once",
+        ],
+        &[("CHELA_SUBAGENT", "1")],
+    );
+    assert_refused(&out, &sb, "confinement");
+}
+
+/// T10: all clear with a fake claude: the queued task completes through exec-claude, the
+/// ledger row is Completed, the prompt arrives on stdin and the summary/cost come from
+/// the stream-json `result` event.
+#[test]
+fn p4c3_t10_exec_claude_completes_queued_task() {
+    let sb = Sandbox::new("p4c3-t10");
+    let result_line = r#"{"type":"result","subtype":"success","is_error":false,"result":"fake claude done","total_cost_usd":0.02,"usage":{"input_tokens":5,"output_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"session_id":"sess-t10"}"#;
+    let bin = write_script(
+        &sb,
+        "fake-claude",
+        &format!(
+            "D=\"$(dirname \"$0\")\"\ncat > \"$D/stdin.txt\"\nprintf '%s\\n' '{result_line}'\n"
+        ),
+    );
+    let id = submit_task(&sb, r#"{"prompt":"do the thing"}"#);
+    let out = sb.run(&[
+        "supervisor",
+        "run",
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        bin.to_str().unwrap(),
+        "--once",
+    ]);
+    let err = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr: {err}");
+    assert!(
+        err.contains(&format!("task {id} completed")),
+        "stderr: {err}"
+    );
+    let row = task_row(&sb, id);
+    assert_eq!(row.status, chela_context::ledger::TaskStatus::Done);
+    let result_json = row.result_json.expect("result_json is recorded");
+    let value: serde_json::Value = serde_json::from_str(&result_json).expect("result json");
+    assert_eq!(value["summary"], "fake claude done", "{result_json}");
+    assert_eq!(value["session_id"], "sess-t10", "{result_json}");
+    assert_eq!(value["cost"]["usd"], 0.02, "{result_json}");
+    assert_eq!(
+        std::fs::read_to_string(sb.0.join("stdin.txt")).expect("stdin.txt"),
+        "do the thing"
     );
 }
