@@ -470,8 +470,10 @@ fn run_exec_claude(
         return refuse(err, &format!("unenforceable:foreign:{what}"), key);
     }
     drop(grant);
-    // Retain the shared startup-state and mailbox initialization, but only after admission.
-    if crate::resolve_startup_confinement(&defaults, &config, redactor).is_err() {
+    // Resolve confinement only after admission, without granting legacy roots.
+    if crate::resolve_startup_confinement(&defaults, &config, crate::LegacyRoots::Exclude, redactor)
+        .is_err()
+    {
         return refuse(err, "confinement", None);
     }
     let _ = err.write_all(redactor_note);

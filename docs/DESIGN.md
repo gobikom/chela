@@ -1109,13 +1109,13 @@ of their own. The `i4_no_legacy_coupling` test checks literal strings, including
 comments, in the ledger, mail, supervisor, worker, gate, execution-kind, and
 CLI files it lists and their submodule directories. Files under `tests/` are excluded.
 
-Runtime isolation is not complete ([gobikom/chela#219](https://github.com/gobikom/chela/issues/219)).
-For both worker kinds, `chela supervisor run` calls `resolve_startup_confinement`
-in `main.rs`, which creates `$HOME/.task-state` and `$HOME/.task-state/ping-reply`
-under the default operator setup. In-process workers inherit `task_state_root`
-and `ping_reply_root` from `subagent_ceiling`. The exec-claude child's foreign
-ceiling holds neither root, and the launch removes both grant variables without
-isolating the child's `HOME`. `chela tasks` touches neither root.
+Both `chela supervisor run` worker paths select `Exclude`: neither creates
+`$HOME/.task-state` or its `ping-reply` mailbox, and in-process workers receive
+neither root. In-process supervisor startup inside a rendered subagent carrying
+a legacy task-state grant is intentionally refused. Ordinary one-shot and
+interactive startup still select `Include` and retain both roots. The foreign
+exec-claude launcher removes both grant variables but does not isolate the
+child's `HOME`. `chela tasks` touches neither root.
 
 No compatibility adapter ships. The existing integrations are:
 
