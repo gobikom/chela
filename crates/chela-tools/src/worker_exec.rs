@@ -396,6 +396,8 @@ fn poll_exit(
     }
     // Synchronize with the lock-held sweep before the leader PID can be recycled.
     drop(group.take());
+    #[cfg(test)]
+    chela_policy::process_registry::seam("exec-worker-before-reap");
     child.try_wait()
 }
 
@@ -889,6 +891,66 @@ mod tests {
     use chela_kernel::worker::{DispatchId, InstantClock};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn f212_unregisters_group_before_reaping_leader() {
+        use chela_policy::process_registry::{is_tracked_for_tests, set_seam_for_tests};
+        use std::os::unix::process::CommandExt;
+        use std::sync::Mutex;
+        let _lock = crate::SEAM_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let pgid = pid as i32;
+        let mut group = Some(TrackedGroup::new(pid).unwrap());
+        assert!(is_tracked_for_tests(pgid));
+        let observed = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&observed);
+        let thread = std::thread::current().id();
+        set_seam_for_tests(Some(Box::new(move |point| {
+            if point == "exec-worker-before-reap" && std::thread::current().id() == thread {
+                // SAFETY: observe our own leader without consuming its exit status.
+                let unreaped = unsafe {
+                    let mut info: libc::siginfo_t = std::mem::zeroed();
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    ) == 0
+                        && info.si_pid() == pgid
+                };
+                *capture.lock().unwrap() = Some((is_tracked_for_tests(pgid), unreaped));
+            }
+        })));
+        let _hook = crate::subagent::tests::SeamPanicHook;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match poll_exit(&mut child, pgid, &mut group) {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                outcome => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("leader not reaped: {outcome:?}");
+                }
+            }
+        };
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some((false, true)),
+            "registry and leader state immediately before reap"
+        );
+    }
 
     fn worker_for(f: &Fixture, stall: Option<Duration>) -> ExecWorker<ChelaPrint> {
         let worker = ExecWorker::new(ChelaPrint::new(f.dir.join("fake-chela")));

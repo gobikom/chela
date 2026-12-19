@@ -874,7 +874,8 @@ chela-kernel = 19449
 # 24094 -> 24102 (chela#43 P4-c3 fix round 2, Refs #43, loc_bump): exact +8, sandbox.rs confinement_required_by_env canonical CHELA_REQUIRE_CONFINEMENT switch shared with the supervisor. Measured via scripts/loc-gate.sh. No cap lowered.
 # chela#189: 24117 to 24164 for event progress, group cleanup, and path-free decode errors.
 # PR #212 round 1: 24164 to 24233 for bounded stdout progress, record identity and exit ordering.
-chela-tools = 24233
+# PR #212 round 2: 24233 to 24256 for the bounded final event-log drain.
+chela-tools = 24256
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2454,7 +2455,8 @@ chela = 21972
 # chela#189 and chela#199: 110510 to 110565, exact production LOC from scripts/loc-gate.sh.
 # PR #212 round 1: 110565 to 110634, matching the +69 chela-tools row.
 [total]
-max = 110634
+# PR #212 round 2: 110634 to 110657, matching the exact 23 line chela-tools increase.
+max = 110657
 # #202 merged merged with origin/main 30f725aa: total 110465 to 110480, this PR adds 15 over its base 110193. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 110193 -> 110208 (chela#201, Refs #43, loc_bump): exact +15, the chela-tools row above. Measured via scripts/loc-gate.sh. No cap lowered.
 # #202 merged merged with origin/main 30f725aa: total 110465 to 110495, this PR adds 30 over its base 110193. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

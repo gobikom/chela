@@ -1046,16 +1046,35 @@ pub(crate) struct ProgressLines {
 impl ProgressLines {
     pub(crate) fn advance(
         &mut self,
+        file: &std::fs::File,
+        line: impl FnMut(&[u8]),
+    ) -> std::io::Result<()> {
+        self.scan(file, false, line)
+    }
+
+    fn scan(
+        &mut self,
         mut file: &std::fs::File,
+        drain: bool,
         mut line: impl FnMut(&[u8]),
     ) -> std::io::Result<()> {
         const CHUNK: usize = 256 * 1024;
-        const LINE_MAX: usize = 256 * 1024;
         use std::io::{Seek, SeekFrom};
         file.seek(SeekFrom::Start(self.offset))?;
         let mut fresh = Vec::new();
-        file.take(CHUNK as u64).read_to_end(&mut fresh)?;
-        self.offset += fresh.len() as u64;
+        loop {
+            fresh.clear();
+            file.take(CHUNK as u64).read_to_end(&mut fresh)?;
+            self.offset += fresh.len() as u64;
+            self.frame(&fresh, &mut line);
+            if !drain || fresh.len() < CHUNK {
+                return Ok(());
+            }
+        }
+    }
+
+    fn frame(&mut self, fresh: &[u8], mut line: impl FnMut(&[u8])) {
+        const LINE_MAX: usize = 256 * 1024;
         for part in fresh.split_inclusive(|b| *b == b'\n') {
             if !self.discard_line {
                 if self.partial.len() + part.len() > LINE_MAX {
@@ -1073,7 +1092,6 @@ impl ProgressLines {
                 self.discard_line = false;
             }
         }
-        Ok(())
     }
 }
 
@@ -1100,7 +1118,15 @@ impl Progress {
         }
     }
 
+    fn finish(&mut self, logs: &Path, pid: u32) -> Option<(usize, Option<String>)> {
+        self.scan(logs, pid, true)
+    }
+
     pub(crate) fn advance(&mut self, logs: &Path, pid: u32) -> Option<(usize, Option<String>)> {
+        self.scan(logs, pid, false)
+    }
+
+    fn scan(&mut self, logs: &Path, pid: u32, drain: bool) -> Option<(usize, Option<String>)> {
         #[derive(Deserialize)]
         struct Ev {
             r#type: String,
@@ -1129,7 +1155,7 @@ impl Progress {
         }
         let mut progressed = false;
         self.lines
-            .advance(&file, |line| {
+            .scan(&file, drain, |line| {
                 let Ok(ev) = serde_json::from_slice::<Ev>(line) else {
                     return;
                 };
@@ -2479,8 +2505,8 @@ impl SubagentContext {
                     // chela#1444 I2: reaped — from here the pid is not ours to signal.
                     guard.mark_reaped();
                     chela_policy::process_registry::seam("subagent-reaped");
-                    // R1: one last scan, so the finish line counts calls logged since the last.
-                    if let Some((tools, last)) = progress.advance(&logs, pid) {
+                    // Drain calls logged since the last poll before publishing the finish summary.
+                    if let Some((tools, last)) = progress.finish(&logs, pid) {
                         if let Some(counter) = progress_counter {
                             counter.fetch_add(1, Ordering::Relaxed);
                         }
@@ -7843,6 +7869,39 @@ pub(crate) mod tests {
             Some((3, Some("read_file".to_string())))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f212_final_progress_drains_all_chunks_after_last_poll() {
+        let scratch = Scratch::new().unwrap();
+        let log = scratch.0.join("events-a-a-stamp-77.jsonl");
+        let record = "{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"read_file\"}\n";
+        std::fs::write(&log, record).unwrap();
+        let mut progress = Progress::new("a", SystemTime::now());
+        assert_eq!(progress.advance(&scratch.0, 77).unwrap().0, 1);
+
+        let count = (256 * 1024) / record.len() + 10;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        use std::io::Write;
+        file.write_all(record.repeat(count).as_bytes()).unwrap();
+        writeln!(
+            file,
+            "{{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"{}\"}}",
+            "x".repeat(256 * 1024)
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"last\"}}"
+        )
+        .unwrap();
+        drop(file);
+
+        assert_eq!(
+            progress.finish(&scratch.0, 77),
+            Some((count + 2, Some("last".to_owned())))
+        );
+        assert_eq!(progress.finish(&scratch.0, 77), None);
     }
 
     #[test]
