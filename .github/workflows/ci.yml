@@ -157,6 +157,16 @@ jobs:
       # cargo command runs — agent-devops#1347 item 2.
       - name: ensure cargo target cache dir
         run: bash scripts/ci-target-dir.sh
+      # Hosted PR runs start cold every time; cache cargo and the hosted target dir only for
+      # pull_request runs (never on goko/push, so a PR-scoped cache can never feed a push run).
+      - name: cargo cache (hosted PR only)
+        if: github.event_name == 'pull_request'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The hosted arm of scripts/ci-target-dir.sh sets CARGO_TARGET_DIR outside the
+          # workspace ($RUNNER_TEMP/target), so cache that path rather than the default ./target.
+          cache-targets: "false"
+          cache-directories: ${{ env.CARGO_TARGET_DIR }}
       # The YAML-parsing gates hard-fail without PyYAML rather than skipping, so make the
       # dependency explicit instead of trusting the runner image to keep shipping it.
       - name: install gate dependencies

@@ -27,9 +27,10 @@
 #       expression that reads only github.event_name and the PR's label names, calls only
 #       fromJSON/contains, and whose JSON-list literals are all hosted labels.
 # A job-level `uses:` (reusable workflow) fails: its runner is not visible here.
-# On top: the gate jobs keep their ids (= check names), events and guards (G1-G5), and
-# bench.yml's events are pinned (G6), as G2 pins ci.yml's.
-# Mutations M1-M18 below prove each rule rejects what it should.
+# On top: the gate jobs keep their ids (= check names), events and guards (G1-G5), the hosted
+# pull_request-only cargo cache step keeps its `if:` and its SHA pin (G7), and bench.yml's
+# events are pinned (G6), as G2 pins ci.yml's.
+# Mutations M1-M22 below prove each rule rejects what it should.
 # Plain `python3` (not -I), as in ci/test-guard-workflow.sh; missing PyYAML fails closed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -61,6 +62,9 @@ BENCH_PATHS = ["bench/**", "ci/**", "scripts/**", "tools/**", ".github/workflows
 BENCH_ON = {"pull_request": {"paths": BENCH_PATHS},
             "push": {"branches": ["main"], "paths": BENCH_PATHS}}
 DRAFT_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.draft == false"
+CACHE_IF = "github.event_name == 'pull_request'"
+CACHE_USES = re.compile(r"^Swatinem/rust-cache@[0-9a-f]{40}$")
+CARGO_CMD = re.compile(r"\bcargo\s+(fmt|clippy|check|test)\b")
 
 
 def triggers(doc):
@@ -188,6 +192,35 @@ def check(docs):
             found.append(f"G5 {path} job {jid}: runs-on is not the pull_request/goko split: {value!r}")
         elif json.loads(m.group(2)) != GOKO:
             found.append(f"G5 {path} job {jid}: push/workflow_dispatch runner is {m.group(2)}, not {GOKO}")
+    # G7: the hosted pull_request-only cargo cache step: present once, SHA-pinned, after the
+    # ensure-target-dir step and before the first cargo command, gated on pull_request so it can
+    # never run on the self-hosted goko runner (push/workflow_dispatch), caching CARGO_TARGET_DIR.
+    check_job = jobs.get("check")
+    check_steps = check_job.get("steps") if isinstance(check_job, dict) else None
+    if not isinstance(check_steps, list):
+        check_steps = []
+    caches = [s for s in check_steps
+              if isinstance(s, dict) and str(s.get("uses", "")).startswith("Swatinem/rust-cache@")]
+    if len(caches) != 1:
+        found.append(f"G7 ci.yml check: expected exactly one Swatinem/rust-cache step, found {len(caches)}")
+    else:
+        cstep = caches[0]
+        if cstep.get("if") != CACHE_IF:
+            found.append(f"G7 ci.yml check cache step must be gated on `{CACHE_IF}`, got {cstep.get('if')!r}")
+        if not CACHE_USES.match(str(cstep.get("uses", ""))):
+            found.append(f"G7 ci.yml check cache step uses {cstep.get('uses')!r} is not a 40-hex commit SHA pin")
+        ensure_at = next((i for i, s in enumerate(check_steps)
+                          if isinstance(s, dict) and s.get("name") == "ensure cargo target cache dir"), None)
+        cargo_at = next((i for i, s in enumerate(check_steps)
+                         if isinstance(s, dict) and "run" in s
+                         and CARGO_CMD.search(str(s.get("run", "")))), None)
+        pos = check_steps.index(cstep)
+        if ensure_at is None or pos < ensure_at:
+            found.append("G7 ci.yml check cache step must come after 'ensure cargo target cache dir'")
+        if cargo_at is None or pos > cargo_at:
+            found.append("G7 ci.yml check cache step must come before the first cargo command")
+        if (cstep.get("with") or {}).get("cache-directories") != "${{ env.CARGO_TARGET_DIR }}":
+            found.append("G7 ci.yml check cache step must cache env.CARGO_TARGET_DIR")
     return found
 
 
@@ -291,6 +324,34 @@ mutate("M15 bench on S2 also triggered by pull_request_target", BENCH, add_trigg
 mutate("M16 bench on S2 also triggered by pull_request_review", BENCH, add_trigger("pull_request_review"), "S2 needs")
 mutate("M17 pull_request_target job on S2 (resolves to goko)", ".github/workflows/gate-rules-guard.yml", grg_split, "S2 needs")
 mutate("M18 bench events changed (workflow_dispatch added)", BENCH, add_trigger("workflow_dispatch"), "G6")
+
+
+def cache_step(doc):
+    return next(s for s in doc["jobs"]["check"]["steps"]
+                if str(s.get("uses", "")).startswith("Swatinem/rust-cache@"))
+
+
+def cache_drop_if(doc):
+    cache_step(doc).pop("if", None)
+
+
+def cache_broaden_if(doc):
+    cache_step(doc)["if"] = "github.event_name != 'push'"
+
+
+def cache_unpin(doc):
+    cache_step(doc)["uses"] = "Swatinem/rust-cache@v2.9.3"
+
+
+def cache_wrong_dir(doc):
+    cache_step(doc)["with"]["cache-targets"] = "true"
+    cache_step(doc)["with"]["cache-directories"] = ""
+
+
+mutate("M19 cache step if dropped (would run on goko)", CI, cache_drop_if, "G7")
+mutate("M20 cache step condition broadened to all but push", CI, cache_broaden_if, "G7")
+mutate("M21 cache action not SHA-pinned", CI, cache_unpin, "G7")
+mutate("M22 cache step stops caching CARGO_TARGET_DIR", CI, cache_wrong_dir, "G7")
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")

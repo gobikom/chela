@@ -83,13 +83,16 @@
 #     runner, not "pre-existing" — run it on goko.
 #   - `github.*` context and the GITHUB_*/RUNNER_* variables. None are set.
 #   - `uses: actions/checkout` with no other key — reported, never run. A checkout with
-#     `with:`/`if:`, or any other `uses:` step, is refused.
+#     `with:`/`if:`, or any other `uses:` step, is refused. The one exception is the
+#     pull_request-gated `uses: Swatinem/rust-cache@<40-hex sha>` step from ci.yml, also
+#     reported, never run: a local run is not a pull_request event and the cache is hosted-only.
 #   - background processes a step leaves behind. The runner reaps them at job end; this
 #     script kills what is left in each step's process group after the last step, before it
 #     exits. A process that left the group (setsid, a daemon) is not reached.
 #
-# Anything else the workflow asks for that cannot be honoured is refused: a step `if:` or a
-# job `if:` other than the literal CI draft guard,
+# Anything else the workflow asks for that cannot be honoured is refused: a step `if:` (other
+# than the literal pull_request guard on that cache action) or a job `if:` other than the
+# literal CI draft guard,
 # `continue-on-error`, `defaults:`, `container:`/`services:`/`strategy:`/`needs:`, a shell
 # other than bash or sh, a non-string scalar where the runner reads a string (YAML turns
 # `true` into "True"), `${{ }}` in `run:` or `working-directory:`, a working directory that
@@ -214,6 +217,8 @@ SHELLS = {
 JOB_KEYS = {"name", "runs-on", "timeout-minutes", "steps", "env", "permissions"}
 RUN_STEP_KEYS = {"name", "id", "run", "env", "shell", "working-directory"}
 CHECKOUT = re.compile(r"^actions/checkout@")
+CACHE_ACTION = re.compile(r"^Swatinem/rust-cache@[0-9a-f]{40}$")
+CACHE_IF = "github.event_name == 'pull_request'"
 PASSTHROUGH = {"HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR", "PATH",
                "XDG_RUNTIME_DIR", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"}
 
@@ -361,13 +366,32 @@ def refusals(doc, job, steps, run_steps, skipped):
         if not isinstance(step, dict):
             found.append(f"step {step!r} is not a mapping")
         elif "run" not in step:
-            if not CHECKOUT.match(str(step.get("uses", ""))):
+            uses = str(step.get("uses", ""))
+            if CHECKOUT.match(uses):
+                if set(step) - {"uses", "name", "id"}:
+                    found.append(f"step uses {step.get('uses')!r}: keys"
+                                 f" {sorted(map(str, set(step) - {'uses', 'name', 'id'}))} change"
+                                 " the checkout, which this script does not reproduce")
+            elif CACHE_ACTION.match(uses):
+                # The hosted pull_request-only cargo cache: a local run is not a pull_request
+                # event, so it is reported and never run. Condition and inputs are pinned so an
+                # ungated or differently shaped cache step cannot slip past this script.
+                if step.get("if") != CACHE_IF:
+                    found.append(f"step uses {uses!r}: the cache step must be gated on"
+                                 f" `{CACHE_IF}`")
+                elif not isinstance(step.get("with"), dict):
+                    found.append(f"step uses {uses!r}: with: is not a mapping")
+                elif set(step) - {"uses", "name", "id", "if", "with"}:
+                    found.append(f"step uses {uses!r}: keys"
+                                 f" {sorted(map(str, set(step) - {'uses', 'name', 'id', 'if', 'with'}))}"
+                                 " are not supported")
+                elif set(step["with"]) - {"cache-targets", "cache-directories"}:
+                    found.append(f"step uses {uses!r}: with keys"
+                                 f" {sorted(map(str, set(step['with']) - {'cache-targets', 'cache-directories'}))}"
+                                 " are not supported")
+            else:
                 found.append(f"step uses {step.get('uses')!r}: only actions/checkout is"
                              " supported")
-            elif set(step) - {"uses", "name", "id"}:
-                found.append(f"step uses {step.get('uses')!r}: keys"
-                             f" {sorted(map(str, set(step) - {'uses', 'name', 'id'}))} change"
-                             " the checkout, which this script does not reproduce")
     labels = [label(s) for s in run_steps]
     for name in sorted({n for n in labels if labels.count(n) > 1}):
         found.append(f"step name {name!r} is used by more than one step")
@@ -803,7 +827,9 @@ def main():
               " the merge with main")
     for step in steps:
         if isinstance(step, dict) and "run" not in step:
-            print(f"  not run: uses {step.get('uses')} (the working tree is used as-is)")
+            how = ("the working tree is used as-is" if CHECKOUT.match(str(step.get("uses", "")))
+                   else "pull_request-only; not run locally")
+            print(f"  not run: uses {step.get('uses')} ({how})")
     for note in sorted(notes):
         print(f"  note: {note}")
     advisory = 0
