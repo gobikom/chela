@@ -454,6 +454,16 @@ pub struct EventRow {
     pub dispatch_id: Option<String>,
 }
 
+/// A typed event with its id, raw payload JSON and creation time (see [`events_of_kind`]
+/// and [`Ledger::events_for`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadEventRow {
+    pub id: i64,
+    /// The stored payload JSON, or `""` when the row has none.
+    pub payload_json: String,
+    pub at_ms: i64,
+}
+
 /// A typed, non-transition fact about a task (PRD contracts X2, X5, X7, X8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
@@ -1023,6 +1033,22 @@ impl<'a> Ledger<'a> {
         tx.commit()?;
         Ok(())
     }
+
+    /// The `kind` events of `task_id`, oldest first, with their payload and creation time;
+    /// empty for an unknown id. Read-only.
+    pub fn events_for(
+        &self,
+        task_id: i64,
+        kind: EventKind,
+    ) -> Result<Vec<PayloadEventRow>, LedgerError> {
+        events_of_kind(self.db, task_id, kind)
+    }
+
+    /// The task's events, oldest first, transitions and typed facts (see [`events`]); empty
+    /// for an unknown id. Read-only.
+    pub fn events(&self, task_id: i64) -> Result<Vec<EventRow>, LedgerError> {
+        events(self.db, task_id)
+    }
 }
 
 /// The holder guard (mutations a, b, c): the row's current token and attempt, unexpired at the
@@ -1369,6 +1395,27 @@ pub fn events(db: &Connection, task_id: i64) -> Result<Vec<EventRow>, LedgerErro
         .query_map([task_id], event_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+/// The events of `kind` for `task_id`, oldest first, with their payload and creation time;
+/// empty for an unknown id.
+pub fn events_of_kind(
+    db: &Connection,
+    task_id: i64,
+    kind: EventKind,
+) -> Result<Vec<PayloadEventRow>, LedgerError> {
+    let mut stmt = db.prepare(
+        "SELECT id, payload_json, at_ms FROM ledger_events \
+         WHERE task_id=?1 AND kind=?2 ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map(params![task_id, kind.as_str()], |r| {
+        Ok(PayloadEventRow {
+            id: r.get(0)?,
+            payload_json: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            at_ms: r.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// Whether both ledger tables exist (an older DB opened read-only has neither).
@@ -4925,6 +4972,39 @@ mod tests {
             (e.kind.as_deref(), e.attempt),
             (Some("budget_observation"), 1)
         );
+    }
+
+    #[test]
+    fn events_for_filters_kind_in_order_with_payload() {
+        let mut db = open("ev-for");
+        let clock = FakeClock::new(2_000);
+        let id = add(&mut db, "{}", 3);
+        let other = add(&mut db, "{}", 3);
+        let mut l = Ledger::new(&mut db, &clock);
+        let gate = EventKind::GateDecision;
+        let budget = EventKind::BudgetObservation;
+        let a = l
+            .append_event(id, gate, r#"{"n":1}"#, None, "k1", "sup")
+            .unwrap();
+        l.append_event(id, budget, r#"{"b":1}"#, None, "k2", "sup")
+            .unwrap();
+        let b = l
+            .append_event(id, gate, r#"{"n":2}"#, None, "k3", "sup")
+            .unwrap();
+        l.append_event(other, gate, r#"{"n":9}"#, None, "k1", "sup")
+            .unwrap();
+        let rows = l.events_for(id, gate).unwrap();
+        assert_eq!(rows.len(), 2);
+        let ids = [a, b].map(|x| match x {
+            Appended::Appended { id } | Appended::Duplicate { id } => id,
+        });
+        assert_eq!((rows[0].id, rows[1].id), (ids[0], ids[1]));
+        assert_eq!(
+            (rows[0].payload_json.as_str(), rows[1].payload_json.as_str()),
+            (r#"{"n":1}"#, r#"{"n":2}"#)
+        );
+        assert_eq!((rows[0].at_ms, rows[1].at_ms), (2_000, 2_000));
+        assert!(l.events_for(999_999, gate).unwrap().is_empty());
     }
 
     #[test]

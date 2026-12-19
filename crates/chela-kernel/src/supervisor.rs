@@ -34,12 +34,13 @@
 //! completes/block/refuses from `leased` or `running` with the lease it was given.
 
 use crate::capability::{check_enforceable, Ceiling, Granted, Request};
-use crate::gate::{Composed, GateCtx, GateDecision, GatePoint, Verdict};
+use crate::gate::{sanitize_reason, Composed, GateCtx, GateDecision, GatePoint, Verdict};
 use crate::worker::{
     CadenceClock, Collected, DispatchId, Job, Liveness, Worker, WorkerError, WorkerResult,
 };
 use chela_context::ledger::{EventKind, Lease, Ledger, LedgerError, Outcome, TaskStatus};
 use chela_context::WorkerStatus;
+use std::collections::HashSet;
 
 /// The ledger's `result_json` cap (256 KiB, `chela-context`'s `MAX_RESULT_BYTES`).
 const RESULT_JSON_MAX: usize = 256 * 1024;
@@ -176,6 +177,15 @@ enum Stage<H> {
     },
 }
 
+/// One cached gate verdict and, when it came from a human verdict event, the id of that
+/// event. The id is carried into the `gate_decision` row's `consumed_human_event` field,
+/// also when the append is retried on a later tick.
+#[derive(Debug, Clone)]
+struct GateCache {
+    verdict: Verdict,
+    consumed_human_event: Option<i64>,
+}
+
 /// The supervisor's active dispatch. Keyed by `job.dispatch_id` (never by
 /// `(task_id, attempt)`: a re-lease after an unblock reuses the attempt with a new dispatch
 /// id, row L23).
@@ -186,9 +196,9 @@ struct Active<H> {
     stage: Stage<H>,
     pending: Option<PendingWrite>,
     /// The Dispatch verdict, evaluated once per active dispatch (P5-b).
-    gate_dispatch: Option<Verdict>,
+    gate_dispatch: Option<GateCache>,
     /// The Accept verdict, evaluated once per active dispatch (P5-b).
-    gate_accept: Option<Verdict>,
+    gate_accept: Option<GateCache>,
 }
 
 /// One supervisor: owns the ledger handle and the worker, borrows the ceiling and the
@@ -237,6 +247,16 @@ fn point_token(point: GatePoint) -> &'static str {
     }
 }
 
+/// The prefix of a supervisor gate block reason.
+const GATE_BLOCK_PREFIX: &str = "awaiting_approval:gate:";
+
+/// `awaiting_approval:gate:<point>:<dispatch_id>` -> `(point, dispatch_id)`.
+fn parse_gate_block_reason(reason: &str) -> Option<(&str, &str)> {
+    let rest = reason.strip_prefix(GATE_BLOCK_PREFIX)?;
+    let (point, dispatch_id) = rest.split_once(':')?;
+    (!dispatch_id.is_empty()).then_some((point, dispatch_id))
+}
+
 /// The ledger's `result_json` for a worker result: the serialized [`WorkerResult`] (its
 /// summary is already capped at 500 chars), or a trimmed copy without the unbounded
 /// `artifacts` when that would exceed the ledger's 256 KiB cap.
@@ -280,10 +300,20 @@ fn pending_from_result(result: WorkerResult) -> PendingWrite {
         WorkerStatus::Error => failed(exit_reason("error")),
         WorkerStatus::ContextExhausted => failed("context_exhausted".to_owned()),
         WorkerStatus::Migrated => failed("migrated".to_owned()),
-        WorkerStatus::Blocked => PendingWrite::Block {
-            reason: exit_reason("awaiting_approval"),
-            lost: false,
-        },
+        WorkerStatus::Blocked => {
+            let reason = exit_reason("awaiting_approval");
+            // Only the supervisor mints `awaiting_approval:gate:` blocks: a worker's own
+            // reason can never pose as one, so no human verdict can be aimed at it.
+            let reason = if reason.trim_start().starts_with(GATE_BLOCK_PREFIX) {
+                format!("worker_blocked:{}", sanitize_reason(&reason))
+            } else {
+                reason
+            };
+            PendingWrite::Block {
+                reason,
+                lost: false,
+            }
+        }
     }
 }
 
@@ -319,9 +349,13 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     /// evaluated once per active dispatch and recorded as one `gate_decision` ledger
     /// event keyed `gate:<point>:<dispatch_id>`.
     ///
-    /// Resuming after a human approval is not implemented in this phase: the
-    /// `ProposalBook` is wired in P5-c. Until then an operator `unblock` re-leases the
-    /// task under a new dispatch id and the gate is asked again.
+    /// A human verdict recorded in the ledger by `chela tasks approve|deny` for this task
+    /// and point is consumed once before the gates are asked: the `gate_decision` row
+    /// records its event id as `consumed_human_event`, and a later re-lease asks the gates
+    /// again. At the Accept point an approval applies to the re-run's Done result: the
+    /// block lost the earlier worker result, the operator's `unblock` queues the task, and
+    /// the next dispatch runs the worker again; the approval is consumed when that re-run's
+    /// result is accepted.
     #[must_use]
     pub fn with_gate(mut self, gate: Composed) -> Self {
         self.gate = gate;
@@ -707,12 +741,126 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         Ok(TickOutcome::Lost(task_id))
     }
 
+    /// The newest unconsumed human verdict for `(task_id, point)`, if any.
+    ///
+    /// A human verdict is a `gate_decision` row whose payload has `human: true`; it is
+    /// consumed by any supervisor `gate_decision` row whose payload names its id in
+    /// `consumed_human_event`. Malformed rows are ignored; a malformed decision on an
+    /// otherwise matching human event fails closed as a Deny.
+    ///
+    /// A verdict counts only if its `approves_dispatch_id` equals the dispatch id of the
+    /// task's most recent `awaiting_approval:gate:` block from the ledger history;
+    /// otherwise it is ignored, stays unconsumed and is never applied. That block must also
+    /// have a supervisor `gate_decision` row with `decision == "need_human"` for the same
+    /// point and dispatch id, or nothing counts. A human Allow is point-scoped (its `point`
+    /// must be `point`) and one-shot; any human Deny for the task, whatever its point, is
+    /// returned first and is never consumed (a Deny never leads to a dispatch or Done).
+    fn human_verdict(
+        &self,
+        task_id: i64,
+        point: GatePoint,
+    ) -> Result<Option<(Verdict, i64)>, SupervisorError> {
+        let rows = self
+            .ledger
+            .events_for(task_id, EventKind::GateDecision)
+            .map_err(SupervisorError::Ledger)?;
+        let history = self
+            .ledger
+            .events(task_id)
+            .map_err(SupervisorError::Ledger)?;
+        let Some((block_point, latest_dispatch_id)) = history
+            .iter()
+            .rev()
+            .filter(|e| e.kind.is_none() && e.to_status == TaskStatus::Blocked)
+            .find_map(|e| e.detail.as_deref().and_then(parse_gate_block_reason))
+            .map(|(point, dispatch_id)| (point.to_owned(), dispatch_id.to_owned()))
+        else {
+            return Ok(None);
+        };
+        let parsed: Vec<(i64, Option<serde_json::Value>)> = rows
+            .iter()
+            .map(|row| {
+                let payload = serde_json::from_str::<serde_json::Value>(&row.payload_json)
+                    .ok()
+                    .filter(serde_json::Value::is_object);
+                (row.id, payload)
+            })
+            .collect();
+        // Anti-forgery: the block must have been asked for by a supervisor `need_human`
+        // gate decision (not a human event) for this very point and dispatch id.
+        let asked = parsed.iter().any(|(_, payload)| {
+            payload.as_ref().is_some_and(|p| {
+                let text = |key: &str| p.get(key).and_then(serde_json::Value::as_str);
+                p.get("human").and_then(serde_json::Value::as_bool) != Some(true)
+                    && text("decision") == Some("need_human")
+                    && text("point") == Some(block_point.as_str())
+                    && text("dispatch_id") == Some(latest_dispatch_id.as_str())
+            })
+        });
+        if !asked {
+            return Ok(None);
+        }
+        let consumed: HashSet<i64> = parsed
+            .iter()
+            .filter_map(|(_, payload)| payload.as_ref()?.get("consumed_human_event")?.as_i64())
+            .collect();
+        let token = point_token(point);
+        let mut allow: Option<(Verdict, i64)> = None;
+        for (id, payload) in parsed.iter().rev() {
+            let Some(payload) = payload else { continue };
+            if payload.get("human").and_then(serde_json::Value::as_bool) != Some(true) {
+                continue;
+            }
+            if payload
+                .get("approves_dispatch_id")
+                .and_then(serde_json::Value::as_str)
+                != Some(latest_dispatch_id.as_str())
+            {
+                continue;
+            }
+            let reason = sanitize_reason(
+                payload
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+            );
+            let by = sanitize_reason(
+                payload
+                    .get("by")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("human"),
+            );
+            let decision = match payload.get("decision").and_then(serde_json::Value::as_str) {
+                Some("allow") => GateDecision::Allow,
+                Some("deny") => GateDecision::Deny(sanitize_reason(&format!("human:{reason}"))),
+                _ => GateDecision::Deny(sanitize_reason("human:malformed")),
+            };
+            if matches!(decision, GateDecision::Allow) {
+                // Only an Allow is one-shot; a Deny applies on every lease.
+                if consumed.contains(id) {
+                    continue;
+                }
+                if payload.get("point").and_then(serde_json::Value::as_str) == Some(token)
+                    && allow.is_none()
+                {
+                    allow = Some((Verdict { decision, by }, *id));
+                }
+                continue;
+            }
+            return Ok(Some((Verdict { decision, by }, *id)));
+        }
+        Ok(allow)
+    }
+
     /// Evaluate the gate at `point` for the active dispatch (or reuse its cached verdict)
     /// and record one `gate_decision` ledger event keyed `gate:<point>:<dispatch_id>`.
     ///
-    /// The verdict is cached before the append, so a transient append failure is retried
-    /// next tick without asking the gates again. `Appended::Duplicate` is an idempotent
-    /// retry; any other error is returned as [`SupervisorError::Ledger`].
+    /// At the Dispatch and Accept points a human verdict event for this task and point is
+    /// consumed once (its id recorded as `consumed_human_event`) in place of asking the
+    /// gates. The verdict is cached before the append, so a transient append failure is
+    /// retried next tick without asking the gates again or losing the consumed event id.
+    /// `Appended::Duplicate` is an idempotent retry; any other error is returned as
+    /// [`SupervisorError::Ledger`].
     fn gate_point(&mut self, point: GatePoint) -> Result<Verdict, SupervisorError> {
         let (task_id, dispatch_id, action) = {
             let active = self.active.as_ref().expect("active");
@@ -730,24 +878,39 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                 GatePoint::Irreversible => None,
             }
         };
-        let verdict = match cached {
-            Some(verdict) => verdict,
+        let (verdict, consumed_human_event) = match cached {
+            Some(cache) => (cache.verdict, cache.consumed_human_event),
             None => {
-                let ctx = GateCtx {
-                    point,
-                    task_id: Some(task_id),
-                    dispatch_id: Some(dispatch_id.as_str()),
-                    action,
-                    chain: &[],
+                let human = match point {
+                    GatePoint::Dispatch | GatePoint::Accept => {
+                        self.human_verdict(task_id, point)?
+                    }
+                    GatePoint::Irreversible => None,
                 };
-                let verdict = self.gate.decide(&ctx);
+                let (verdict, consumed) = match human {
+                    Some((verdict, event_id)) => (verdict, Some(event_id)),
+                    None => {
+                        let ctx = GateCtx {
+                            point,
+                            task_id: Some(task_id),
+                            dispatch_id: Some(dispatch_id.as_str()),
+                            action,
+                            chain: &[],
+                        };
+                        (self.gate.decide(&ctx), None)
+                    }
+                };
                 let active = self.active.as_mut().expect("active");
+                let cache = GateCache {
+                    verdict: verdict.clone(),
+                    consumed_human_event: consumed,
+                };
                 match point {
-                    GatePoint::Dispatch => active.gate_dispatch = Some(verdict.clone()),
-                    GatePoint::Accept => active.gate_accept = Some(verdict.clone()),
+                    GatePoint::Dispatch => active.gate_dispatch = Some(cache),
+                    GatePoint::Accept => active.gate_accept = Some(cache),
                     GatePoint::Irreversible => {}
                 }
-                verdict
+                (verdict, consumed)
             }
         };
         let (decision, reason) = match &verdict.decision {
@@ -755,15 +918,18 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             GateDecision::NeedHuman(reason) => ("need_human", reason.as_str()),
             GateDecision::Deny(reason) => ("deny", reason.as_str()),
         };
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "point": action,
             "decision": decision,
             "reason": reason,
             "by": verdict.by.clone(),
             "dispatch_id": dispatch_id.as_str(),
             "task_id": task_id,
-        })
-        .to_string();
+        });
+        if let Some(event_id) = consumed_human_event {
+            payload["consumed_human_event"] = serde_json::Value::from(event_id);
+        }
+        let payload = payload.to_string();
         let key = format!("gate:{action}:{dispatch_id}");
         self.ledger
             .append_event(
@@ -3884,5 +4050,831 @@ mod tests {
         assert!(seen.iter().all(|s| s.point != GatePoint::Irreversible));
         let payloads = gate_payloads(&db2, id);
         assert!(payloads.iter().all(|p| p["point"] != "irreversible"));
+    }
+
+    // ---- P5-c1: human approve/deny consumed once at a gate point ----
+
+    /// The blocked dispatch id in `awaiting_approval:gate:<point>:<dispatch_id>`.
+    fn blocked_dispatch(row: &ledger::TaskRow, point: &str) -> String {
+        let prefix = format!("awaiting_approval:gate:{point}:");
+        row.reason
+            .as_deref()
+            .and_then(|r| r.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("not blocked at {point}: {:?}", row.reason))
+            .to_owned()
+    }
+
+    /// Write the human verdict the CLI records and re-queue the task (`unblock`); returns
+    /// the human event's id. The payload and key match `chela tasks approve|deny`.
+    fn record_human_verdict<W: Worker>(
+        sup: &mut Supervisor<'_, W>,
+        task_id: i64,
+        point: &str,
+        dispatch_id: &str,
+        decision: &str,
+        reason: &str,
+        actor: &str,
+    ) -> i64 {
+        let by = format!("human:{actor}");
+        let payload = serde_json::json!({
+            "point": point,
+            "decision": decision,
+            "reason": sanitize_reason(reason),
+            "by": by,
+            "human": true,
+            "approves_dispatch_id": dispatch_id,
+            "task_id": task_id,
+        })
+        .to_string();
+        let key = format!("gate:human:{point}:{dispatch_id}");
+        let appended = sup
+            .ledger
+            .append_event(
+                task_id,
+                EventKind::GateDecision,
+                &payload,
+                Some(dispatch_id),
+                &key,
+                &by,
+            )
+            .expect("append human verdict");
+        let ledger::Appended::Appended { id } = appended else {
+            panic!("human verdict not appended: {appended:?}")
+        };
+        sup.ledger.unblock(task_id, &by).expect("unblock");
+        id
+    }
+
+    /// T1 / b1: an approval at a Dispatch block re-queues the task; the next lease
+    /// dispatches without asking the gates, and the supervisor row records the consumed
+    /// human event id.
+    #[test]
+    fn p5c1_t1_approve_requeues_and_skips_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p5c1-t1");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let (gate, calls) =
+            StubGate::per_point("need-human", Answer::NeedHuman("ask"), Answer::Allow).counted();
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_gate(composed(vec![gate]));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let db2 = open(&path);
+        let blocked = blocked_dispatch(&task_row(&db2, id), "dispatch");
+        let event_id =
+            record_human_verdict(&mut sup, id, "dispatch", &blocked, "allow", "", "alice");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the gate must not be asked at dispatch"
+        );
+        let db3 = open(&path);
+        let row = task_row(&db3, id);
+        assert_eq!((row.status, row.attempt), (TaskStatus::Running, 1));
+        let ev = ledger::events(&db3, id).unwrap();
+        let want = [
+            "queued", "leased", "running", "blocked", "queued", "leased", "running",
+        ];
+        assert_eq!(transitions(&ev), want);
+        let rows = gate_rows(&db3, id);
+        assert_eq!(
+            rows.len(),
+            3,
+            "block row, human event, supervisor allow row"
+        );
+        assert_eq!(rows[1].0, format!("gate:human:dispatch:{blocked}"));
+        assert_eq!(rows[1].1, "human:alice");
+        let human: serde_json::Value = serde_json::from_str(&rows[1].2).unwrap();
+        assert_eq!(human["human"], true);
+        assert_eq!(human["by"], "human:alice");
+        assert_eq!(human["approves_dispatch_id"], blocked.as_str());
+        let supervisor: serde_json::Value = serde_json::from_str(&rows[2].2).unwrap();
+        assert_eq!(supervisor["decision"], "allow");
+        assert_eq!(supervisor["by"], "human:alice");
+        assert_eq!(
+            supervisor["consumed_human_event"],
+            serde_json::json!(event_id)
+        );
+        assert_eq!(rows[2].1, "sup-1");
+        let new_dispatch = dispatch_started(&ev)
+            .last()
+            .unwrap()
+            .dispatch_id
+            .clone()
+            .unwrap();
+        assert_ne!(new_dispatch, blocked);
+        assert_eq!(rows[2].0, format!("gate:dispatch:{new_dispatch}"));
+    }
+
+    /// T2 / b2: a human Deny at a Dispatch block fails the task
+    /// (`gate_denied:human:<reason>`) with no worker dispatch and no gate call.
+    #[test]
+    fn p5c1_t2_deny_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p5c1-t2");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "must not run"),
+        ));
+        let (gate, calls) =
+            StubGate::per_point("need-human", Answer::NeedHuman("ask"), Answer::Allow).counted();
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_gate(composed(vec![gate]));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        let db2 = open(&path);
+        let blocked = blocked_dispatch(&task_row(&db2, id), "dispatch");
+        let event_id =
+            record_human_verdict(&mut sup, id, "dispatch", &blocked, "deny", "no way", "bob");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Refused(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the gate is not asked");
+        assert_eq!(dispatches(&sup.worker), 0);
+        let db3 = open(&path);
+        let row = task_row(&db3, id);
+        assert_eq!((row.status, row.attempt), (TaskStatus::Failed, 1));
+        assert_eq!(row.reason.as_deref(), Some("gate_denied:human:no way"));
+        let ev = ledger::events(&db3, id).unwrap();
+        let want = [
+            "queued", "leased", "running", "blocked", "queued", "leased", "running", "failed",
+        ];
+        assert_eq!(transitions(&ev), want);
+        assert!(dispatch_started(&ev).is_empty(), "no dispatch_started row");
+        let rows = gate_rows(&db3, id);
+        assert_eq!(rows.len(), 3);
+        let supervisor: serde_json::Value = serde_json::from_str(&rows[2].2).unwrap();
+        assert_eq!(supervisor["decision"], "deny");
+        assert_eq!(supervisor["reason"], "human:no way");
+        assert_eq!(supervisor["by"], "human:bob");
+        assert_eq!(
+            supervisor["consumed_human_event"],
+            serde_json::json!(event_id)
+        );
+    }
+
+    /// T3 / b3: a human approval is consumed once; the next re-lease after that asks the
+    /// gates again.
+    #[test]
+    fn p5c1_t3_human_verdict_one_shot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p5c1-t3");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Blocked, "awaiting_approval:again", ""),
+        ));
+        let (gate, calls) =
+            StubGate::per_point("need-human", Answer::NeedHuman("ask"), Answer::Allow).counted();
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_gate(composed(vec![gate]));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        let db2 = open(&path);
+        let old = blocked_dispatch(&task_row(&db2, id), "dispatch");
+        let event_id = record_human_verdict(&mut sup, id, "dispatch", &old, "allow", "", "alice");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "consumed human allow");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "accept still Allow");
+        sup.ledger.unblock(id, "operator").unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the consumed approval is not reused"
+        );
+        let db3 = open(&path);
+        let row = task_row(&db3, id);
+        let new = blocked_dispatch(&row, "dispatch");
+        assert_ne!(new, old);
+        assert_eq!(dispatches(&sup.worker), 1);
+        let rows = gate_rows(&db3, id);
+        let consumed: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(_, _, p)| serde_json::from_str(p).unwrap())
+            .filter(|p: &serde_json::Value| p.get("consumed_human_event").is_some())
+            .collect();
+        assert_eq!(consumed.len(), 1);
+        assert_eq!(
+            consumed[0]["consumed_human_event"],
+            serde_json::json!(event_id)
+        );
+    }
+
+    /// T4 / b10: a human event for one point does not satisfy the other point.
+    #[test]
+    fn p5c1_t4_point_mismatch_ignored() {
+        // A: an accept-point approval on a dispatch block is ignored at Dispatch.
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p5c1-t4a");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceil = ceiling();
+        let cadence = FakeCadence::new(0);
+        let (gate, calls) =
+            StubGate::per_point("dispatch-human", Answer::NeedHuman("ask"), Answer::Allow)
+                .counted();
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceil,
+            FakeWorker::new("fake"),
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_gate(composed(vec![gate]));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        let db2 = open(&path);
+        let old = blocked_dispatch(&task_row(&db2, id), "dispatch");
+        record_human_verdict(&mut sup, id, "accept", &old, "allow", "", "alice");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(dispatches(&sup.worker), 0);
+        let db3 = open(&path);
+        let row = task_row(&db3, id);
+        assert_eq!(row.status, TaskStatus::Blocked);
+        assert_ne!(blocked_dispatch(&row, "dispatch"), old);
+
+        // B: a dispatch-point approval on an accept block is ignored at Accept (it is
+        // consumed at the re-lease's Dispatch, and Accept asks the gates again).
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p5c1-t4b");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceil = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake")
+            .script(FakeDispatch::result(
+                &[],
+                result(WorkerStatus::Completed, "done", "first"),
+            ))
+            .script(FakeDispatch::result(
+                &[],
+                result(WorkerStatus::Completed, "done", "second"),
+            ));
+        let (gate, calls) =
+            StubGate::per_point("accept-human", Answer::Allow, Answer::NeedHuman("review"))
+                .counted();
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceil,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_gate(composed(vec![gate]));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let db2 = open(&path);
+        let old = blocked_dispatch(&task_row(&db2, id), "accept");
+        let event_id = record_human_verdict(&mut sup, id, "dispatch", &old, "allow", "", "alice");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "dispatch used the event");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "Accept must ask the gates, not reuse the dispatch event"
+        );
+        let db3 = open(&path);
+        let row = task_row(&db3, id);
+        assert_eq!(row.status, TaskStatus::Blocked);
+        assert!(row
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("awaiting_approval:gate:accept:"));
+        assert_eq!(dispatches(&sup.worker), 2);
+        let rows = gate_rows(&db3, id);
+        let dispatch_rows: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(_, _, p)| serde_json::from_str::<serde_json::Value>(p).unwrap())
+            .filter(|p| p["point"] == "dispatch" && p.get("consumed_human_event").is_some())
+            .collect();
+        assert_eq!(dispatch_rows.len(), 1);
+        assert_eq!(
+            dispatch_rows[0]["consumed_human_event"],
+            serde_json::json!(event_id)
+        );
+    }
+
+    /// T5 / b7: an accept-point approval applies to the re-run's Done result: the first
+    /// result is lost with the block, the task re-runs, and the second Done is committed
+    /// without asking the gate at Accept.
+    #[test]
+    fn p5c1_t5_accept_approval_applies_to_rerun() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p5c1-t5");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake")
+            .script(FakeDispatch::result(
+                &[],
+                result(WorkerStatus::Completed, "done", "first"),
+            ))
+            .script(FakeDispatch::result(
+                &[],
+                result(WorkerStatus::Completed, "done", "second"),
+            ));
+        let (gate, calls) =
+            StubGate::per_point("acc-human", Answer::Allow, Answer::NeedHuman("review")).counted();
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_gate(composed(vec![gate]));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        let db2 = open(&path);
+        let blocked_row = task_row(&db2, id);
+        assert_eq!(blocked_row.result_json, None, "the first result was lost");
+        let old = blocked_dispatch(&blocked_row, "accept");
+        let event_id = record_human_verdict(&mut sup, id, "accept", &old, "allow", "", "alice");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "re-run's Dispatch asked");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "Accept used the approval, not the gate"
+        );
+        let db3 = open(&path);
+        let row = task_row(&db3, id);
+        assert_eq!(row.status, TaskStatus::Done);
+        assert_eq!(row.attempt, 1);
+        let stored: WorkerResult =
+            serde_json::from_str(row.result_json.as_deref().expect("result")).unwrap();
+        assert_eq!(stored.summary, "second");
+        assert_eq!(dispatches(&sup.worker), 2);
+        let ev = ledger::events(&db3, id).unwrap();
+        let want = [
+            "queued", "leased", "running", "blocked", "queued", "leased", "running", "done",
+        ];
+        assert_eq!(transitions(&ev), want);
+        let rows = gate_rows(&db3, id);
+        assert_eq!(rows.len(), 5);
+        let last: serde_json::Value = serde_json::from_str(&rows[4].2).unwrap();
+        assert_eq!(last["point"], "accept");
+        assert_eq!(last["decision"], "allow");
+        assert_eq!(last["reason"], "");
+        assert_eq!(last["by"], "human:alice");
+        assert_eq!(last["consumed_human_event"], serde_json::json!(event_id));
+    }
+
+    /// T6 / b8: with no human event the supervisor is unchanged from P5-b: the same two
+    /// `gate_decision` rows with the same six payload keys and no human fields.
+    #[test]
+    fn p5c1_t6_no_human_event_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p5c1-t6");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let (gate, calls) = StubGate::all("plain", Answer::Allow).counted();
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_gate(composed(vec![gate]));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let db2 = open(&path);
+        let rows = gate_rows(&db2, id);
+        assert_eq!(rows.len(), 2);
+        let keys: BTreeSet<&str> = BTreeSet::from([
+            "point",
+            "decision",
+            "reason",
+            "by",
+            "dispatch_id",
+            "task_id",
+        ]);
+        for (index, point) in ["dispatch", "accept"].into_iter().enumerate() {
+            let p: serde_json::Value = serde_json::from_str(&rows[index].2).unwrap();
+            let got: BTreeSet<&str> = p
+                .as_object()
+                .expect("object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(got, keys, "{point}");
+            assert!(p.get("human").is_none());
+            assert!(p.get("consumed_human_event").is_none());
+            assert_eq!(p["point"], point);
+            assert_eq!(p["decision"], "allow");
+            assert_eq!(p["by"], "plain");
+        }
+        let ev = ledger::events(&db2, id).unwrap();
+        assert_eq!(transitions(&ev), ["queued", "leased", "running", "done"]);
+        assert_eq!(
+            transitions(&ev).len() + dispatch_started(&ev).len() + rows.len(),
+            ev.len(),
+            "no extra rows"
+        );
+    }
+
+    /// Row 2 (P5-c1 fix round 2): a human Deny recorded at the Accept point blocks the
+    /// next re-dispatch: at the Dispatch point any unconsumed human Deny for the task,
+    /// whatever its point, refuses it with `gate_denied:human:<reason>`, is consumed, and
+    /// the worker never runs again.
+    #[test]
+    fn p5c1_r2_t2_accept_deny_blocks_redispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p5c1-r2-t2");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake")
+            .script(FakeDispatch::result(
+                &[],
+                result(WorkerStatus::Completed, "done", "first"),
+            ))
+            .script(FakeDispatch::result(
+                &[],
+                result(WorkerStatus::Completed, "done", "second"),
+            ));
+        let (gate, calls) =
+            StubGate::per_point("r2-accept-deny", Answer::Allow, Answer::NeedHuman("review"))
+                .counted();
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_gate(composed(vec![gate]));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(dispatches(&sup.worker), 1);
+        let db2 = open(&path);
+        let old = blocked_dispatch(&task_row(&db2, id), "accept");
+        let event_id = record_human_verdict(&mut sup, id, "accept", &old, "deny", "not-now", "bob");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Refused(id));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the Dispatch deny replaced the gate call"
+        );
+        assert_eq!(dispatches(&sup.worker), 1, "no second worker dispatch");
+        let db3 = open(&path);
+        let row = task_row(&db3, id);
+        assert_eq!(row.status, TaskStatus::Failed);
+        assert_eq!(row.reason.as_deref(), Some("gate_denied:human:not-now"));
+        assert_eq!(
+            dispatch_started(&ledger::events(&db3, id).unwrap()).len(),
+            1
+        );
+        let rows = gate_rows(&db3, id);
+        let last: serde_json::Value = serde_json::from_str(&rows.last().unwrap().2).unwrap();
+        assert_eq!(last["point"], "dispatch");
+        assert_eq!(last["decision"], "deny");
+        assert_eq!(last["reason"], "human:not-now");
+        assert_eq!(last["by"], "human:bob");
+        assert_eq!(last["consumed_human_event"], serde_json::json!(event_id));
+    }
+
+    /// Row 3 (P5-c1 fix round 2): a human verdict counts only when its
+    /// `approves_dispatch_id` equals the dispatch id of the task's most recent
+    /// `awaiting_approval:gate:` block from the ledger history; a stale verdict is ignored,
+    /// stays unconsumed and is never applied.
+    #[test]
+    fn p5c1_r2_t3_stale_verdict_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p5c1-r2-t3");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "must not run"),
+        ));
+        let (gate, calls) =
+            StubGate::per_point("r2-stale", Answer::NeedHuman("ask"), Answer::Allow).counted();
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_gate(composed(vec![gate]));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let db2 = open(&path);
+        let old = blocked_dispatch(&task_row(&db2, id), "dispatch");
+        // An unconsumed allow verdict for the old block.
+        let stale = record_human_verdict(&mut sup, id, "dispatch", &old, "allow", "", "alice");
+        // A newer gate block with a different dispatch id becomes the most recent block.
+        let lease = sup
+            .ledger
+            .lease_next(&cwd, "q", "other-owner", 600_000)
+            .unwrap()
+            .unwrap()
+            .lease;
+        sup.ledger.start(&lease).unwrap();
+        let newer = "d-newer";
+        sup.ledger
+            .block(&lease, &format!("awaiting_approval:gate:dispatch:{newer}"))
+            .unwrap();
+        sup.ledger.unblock(id, "operator").unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the stale verdict must not skip the gate"
+        );
+        assert_eq!(dispatches(&sup.worker), 0);
+        let db3 = open(&path);
+        let rows = gate_rows(&db3, id);
+        for (_, _, payload) in &rows {
+            let p: serde_json::Value = serde_json::from_str(payload).unwrap();
+            if let Some(consumed) = p.get("consumed_human_event") {
+                assert_ne!(
+                    *consumed,
+                    serde_json::json!(stale),
+                    "the stale verdict must stay unconsumed"
+                );
+            }
+        }
+        let row = task_row(&db3, id);
+        assert_eq!(row.status, TaskStatus::Blocked);
+        assert_ne!(
+            blocked_dispatch(&row, "dispatch"),
+            "d-newer",
+            "the NeedHuman block mints a new dispatch id"
+        );
+    }
+
+    /// P5-c1 round 3, row 1: a human Deny is never consumed. A previous supervisor attempt
+    /// recorded consumption of the Deny and lost its lease before the terminal write; the
+    /// next lease still refuses with `gate_denied:human:<reason>` and dispatches nothing.
+    #[test]
+    fn p5c1_r3_t1_deny_is_never_consumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p5c1-r3-t1");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "must not run"),
+        ));
+        let (gate, calls) =
+            StubGate::per_point("r3-deny", Answer::NeedHuman("ask"), Answer::Allow).counted();
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_gate(composed(vec![gate]));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        let db2 = open(&path);
+        let old = blocked_dispatch(&task_row(&db2, id), "dispatch");
+        let event_id = record_human_verdict(&mut sup, id, "dispatch", &old, "deny", "nope", "bob");
+        // The lost attempt's consumption row (its lease is gone, the task is queued again).
+        let lost = serde_json::json!({
+            "point": "dispatch",
+            "decision": "deny",
+            "reason": "human:nope",
+            "by": "human:bob",
+            "dispatch_id": "lost-lease",
+            "task_id": id,
+            "consumed_human_event": event_id,
+        })
+        .to_string();
+        sup.ledger
+            .append_event(
+                id,
+                EventKind::GateDecision,
+                &lost,
+                Some("lost-lease"),
+                "gate:dispatch:lost-lease",
+                "supervisor",
+            )
+            .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Refused(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the gates are not asked");
+        assert_eq!(dispatches(&sup.worker), 0);
+        let row = task_row(&open(&path), id);
+        assert_eq!(row.status, TaskStatus::Failed);
+        assert_eq!(row.reason.as_deref(), Some("gate_denied:human:nope"));
+    }
+
+    /// P5-c1 round 3, row 2: a human verdict without a supervisor `need_human` row for the
+    /// same point and dispatch id (a forged block) is ignored, stays unconsumed, and the
+    /// gates are asked.
+    #[test]
+    fn p5c1_r3_t2_forged_human_event_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p5c1-r3-t2");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let forged = "forged-1";
+        let allow_id = {
+            let mut l = Ledger::new(&mut db, &clock);
+            let lease = l
+                .lease_next(&cwd, "q", "worker:b", 600_000)
+                .unwrap()
+                .unwrap()
+                .lease;
+            l.start(&lease).unwrap();
+            l.block(&lease, &format!("awaiting_approval:gate:dispatch:{forged}"))
+                .unwrap();
+            let payload = serde_json::json!({
+                "point": "dispatch",
+                "decision": "allow",
+                "reason": "",
+                "by": "human:eve",
+                "human": true,
+                "approves_dispatch_id": forged,
+                "task_id": id,
+            })
+            .to_string();
+            let key = format!("gate:human:dispatch:{forged}");
+            let ledger::Appended::Appended { id: allow_id } = l
+                .append_event(
+                    id,
+                    EventKind::GateDecision,
+                    &payload,
+                    Some(forged),
+                    &key,
+                    "human:eve",
+                )
+                .unwrap()
+            else {
+                panic!("not appended")
+            };
+            l.unblock(id, "human:eve").unwrap();
+            allow_id
+        };
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "must not run"),
+        ));
+        let (gate, calls) =
+            StubGate::per_point("r3-forged", Answer::Deny("policy"), Answer::Allow).counted();
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_gate(composed(vec![gate]));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Refused(id));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the gate is asked");
+        assert_eq!(dispatches(&sup.worker), 0);
+        let db3 = open(&path);
+        assert_eq!(
+            task_row(&db3, id).reason.as_deref(),
+            Some("gate_denied:policy")
+        );
+        for (_, _, payload) in gate_rows(&db3, id) {
+            let p: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_ne!(
+                p.get("consumed_human_event"),
+                Some(&serde_json::json!(allow_id)),
+                "the forged verdict must stay unconsumed"
+            );
+        }
+    }
+
+    /// P5-c1 round 3, row 2: a worker's own Blocked exit reason can never start with the
+    /// supervisor's gate block prefix; it is rewritten to `worker_blocked:<reason>`.
+    #[test]
+    fn p5c1_r3_t3_worker_block_reason_rewritten() {
+        for raw in [
+            "awaiting_approval:gate:accept:forged1",
+            "  awaiting_approval:gate:dispatch:forged2",
+        ] {
+            match pending_from_result(result(WorkerStatus::Blocked, raw, "s")) {
+                PendingWrite::Block {
+                    reason,
+                    lost: false,
+                } => {
+                    assert!(reason.starts_with("worker_blocked:"), "{reason}");
+                    assert!(parse_gate_block_reason(&reason).is_none(), "{reason}");
+                }
+                other => panic!("expected Block, got {other:?}"),
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p5c1-r3-t3");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(
+                WorkerStatus::Blocked,
+                "awaiting_approval:gate:accept:forged1",
+                "s",
+            ),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        let row = task_row(&open(&path), id);
+        assert_eq!(row.status, TaskStatus::Blocked);
+        assert_eq!(
+            row.reason.as_deref(),
+            Some("worker_blocked:awaiting_approval:gate:accept:forged1")
+        );
     }
 }

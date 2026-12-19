@@ -696,8 +696,8 @@ chela tasks list [--status S] [--batch B] [--queue Q] [--limit 1..1000] [--all-c
 chela tasks show <id> [--all-cwd] [--json]
 ```
 
-`chela tasks` reads the task ledger in `sessions.db` read-only (never creates, writes or locks
-it). `list` prints `id status attempt/max batch dedupe_key age`, newest first (default 50);
+`chela tasks list` and `chela tasks show` read the task ledger in `sessions.db` read-only
+(never create, write or lock it). `list` prints `id status attempt/max batch dedupe_key age`, newest first (default 50);
 `show` adds the spec, the result and the events. Only tasks submitted from this directory
 (canonical path) are visible unless `--all-cwd`. A lease token or an event payload is never
 printed, and every printed string goes through the display redactor. A store without a
@@ -705,12 +705,37 @@ ledger prints `no task ledger in <path>`: exit 0 for `list` (`[]` with `--json`)
 Any other failure (unreadable cwd, half-present ledger, a read or write error) exits non-zero
 with the failing step and its redacted cause on stderr.
 
-ภาษาไทย — `chela tasks` อ่าน task ledger ใน `sessions.db` แบบอ่านอย่างเดียว (ไม่สร้าง ไม่เขียน
+`chela tasks approve <id> [--actor NAME] [--all-cwd]` and `chela tasks deny <id> [--reason TEXT]
+[--actor NAME] [--all-cwd]` open the store read-write (no schema creation) and act on a task
+blocked at a gate point (`awaiting_approval:gate:dispatch:<id>`
+or `awaiting_approval:gate:accept:<id>`). They record one human `gate_decision` ledger event
+(idempotency key `gate:human:<point>:<blocked dispatch id>`, actor/reason sanitized and
+capped at 200 bytes, reason also passed through the display redactor, actor defaulting to
+`$USER` then `operator`) and re-queue the task. The task must belong to the current canonical
+cwd unless `--all-cwd` is given, as for `show`. The first verdict wins: a later contrary
+verdict is refused (exit 1, no write) and does not re-queue the task; repeating the same
+verdict is idempotent (`already re-queued`). The blocked-state check and `unblock` are
+separate statements (no wrapping transaction): `unblock` itself is guarded on `blocked`, and
+the supervisor applies a verdict only when it names the dispatch id of the task's most
+recent gate block, so a stale verdict stays unconsumed and is never applied.
+The supervisor consumes the verdict once at that point without asking the gates: an approval
+lets the dispatch proceed (at the Accept point it applies to the re-run's Done result after
+the block lost the earlier result); a denial fails the task with
+`gate_denied:human:<reason>`, at the Dispatch point for any unconsumed human denial
+whatever point it was recorded at. Any other status or blocked reason is refused with no
+write, and irreversible-point approval is not supported yet (P5-c2).
+
+ภาษาไทย — `chela tasks list` และ `show` อ่าน task ledger ใน `sessions.db` แบบอ่านอย่างเดียว (ไม่สร้าง ไม่เขียน
 ไม่ล็อก) `list` แสดงงานละบรรทัด ใหม่สุดก่อน (ค่าเริ่มต้น 50) `show` เพิ่ม spec ผลลัพธ์ และ event
 เห็นเฉพาะงานที่ส่งจากไดเรกทอรีนี้เว้นแต่ใส่ `--all-cwd` ไม่พิมพ์ lease token หรือ payload ของ event
 และทุกข้อความผ่านตัวกรองแสดงผล ถ้ายังไม่มี ledger จะพิมพ์ `no task ledger in <path>` แล้วจบด้วย
 รหัส 0 สำหรับ `list` และ 1 สำหรับ `show` ความล้มเหลวอื่น (อ่าน cwd ไม่ได้, ledger ไม่ครบ, อ่าน/เขียนผิดพลาด)
 จบด้วยรหัสไม่เป็นศูนย์ และพิมพ์ขั้นตอนที่ล้มเหลวพร้อมสาเหตุ (ผ่านตัวกรอง) ทาง stderr
+ส่วน `approve`/`deny` เปิด store แบบอ่าน-เขียน (ไม่สร้าง schema) เขียนหนึ่ง human `gate_decision` event
+กับหนึ่ง transition `blocked` เป็น `queued` โดยมีขอบเขต cwd เดียวกับ `show` เว้นแต่ใส่ `--all-cwd`
+verdict แรกชนะ verdict ที่ขัดแย้งถูกปฏิเสธโดยไม่เขียนอะไร reason ผ่านตัวกรองแสดงผลก่อนบันทึก
+และการตรวจสถานะ blocked กับการ `unblock` เป็นคนละคำสั่ง (ไม่มี transaction ครอบ) โดย `unblock`
+ถูกตรวจ `blocked` เอง และ supervisor ใช้ verdict เฉพาะที่ระบุ dispatch id ของ gate block ล่าสุด
 
 ## Supervisor run
 

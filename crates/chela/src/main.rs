@@ -101,6 +101,8 @@ USAGE:
     chela sessions show <id> [--all-cwd] [--full]
     chela tasks list [--status S] [--batch B] [--queue Q] [--limit N] [--all-cwd] [--json]
     chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
+    chela tasks approve <id> [--actor NAME] [--all-cwd]  # approve a gate-blocked task (re-queues it)
+    chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
     chela supervisor run [--cwd DIR] [--queue NAME] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS]
                           # fail-closed child ceiling: no MCP-discovered tools, no msg_send
     chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
