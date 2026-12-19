@@ -2472,8 +2472,6 @@ max = 111343
 # chela#189 and chela#199: 110510 to 110565, exact production LOC from scripts/loc-gate.sh.
 # PR #212 round 1: 110565 to 110634, matching the +69 chela-tools row.
 # PR #212 round 2: 110634 to 110657, matching the exact 23 line chela-tools increase.
-[total]
-# sync main 86c8d08 merged with origin/main 86c8d081: total 110906 to 111063, this PR adds 157 over its base 110675. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # sync main 69f95edd merged with origin/main 69f95edd: total 110675 to 110832, this PR adds 157 over its base 110567. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # sync main 9b846b5 merged with origin/main 9b846b5d: total 110567 to 110724, this PR adds 157 over its base 110574. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # #206 merged with origin/main 9a41baa3: total 110495 to 110510, this PR adds 15 over its base 110465. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
