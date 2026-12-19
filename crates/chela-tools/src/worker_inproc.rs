@@ -75,7 +75,7 @@ impl InProcessWorker {
 }
 
 /// A result carrying no child process: `cost` unknown (`usd: None`) and `exit_code` -1.
-fn synthetic_result(
+pub(crate) fn synthetic_result(
     job: &Job,
     status: WorkerStatus,
     reason: &str,
@@ -160,7 +160,7 @@ fn token_for(reason: &str, status: &WorkerStatus, exit_code: i32) -> &'static st
 
 /// Normalize `exit_reason` to a stable token and move the replaced free text into `summary`
 /// (prepended so it survives the cap; then cap the result; `capped()` is idempotent).
-fn normalize_result(mut result: WorkerResult) -> WorkerResult {
+pub(crate) fn normalize_result(mut result: WorkerResult) -> WorkerResult {
     if !is_token(&result.exit_reason) {
         let free = std::mem::take(&mut result.exit_reason);
         result.exit_reason = token_for(&free, &result.status, result.exit_code).to_owned();

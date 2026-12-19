@@ -848,7 +848,8 @@ chela-kernel = 18681
 # 22200 -> 22622 (chela#43 P3-d1, loc_bump): exact +422, subagent.rs InprocOutcome, run_granted, the shared run body with the per-call cancel token (launch_refusal, spawn_with_retry closure, wait) and the P3-d1 tests; +43 in review round 1 (validate_input, gate grant tools, exit_reason cap, shutdown outcome). Measured 22200 at origin/main 20e7c084 and 22622 at this head via scripts/loc-gate.sh. No cap lowered.
 # 22622 -> 22885 (chela#43 P3-d2, Refs #43, loc_bump): exact +263, worker_inproc.rs (InProcessWorker, WorkerSpec parser, stable exit_reason token normalizer, Drop cancel/join, refusal class tokens, one ledger task_id and the review 1 and 2 tests). Measured 22622 at origin/main 049049e5 and 22885 at this head via scripts/loc-gate.sh. No cap lowered.
 # 22885 -> 22888 (chela#43 P4-a, Refs #43, loc_bump): exact +3, worker_inproc.rs enforces returns Enforces ALL. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 22888
+# 22888 -> 23435 (chela#43 P4-b, Refs #43, loc_bump): exact +547, exec_kind.rs (Invocation, ExecPaths, ExecSpec, ExecKind, ChelaPrint) and worker_exec.rs (ExecWorker, slots, wait loop, progress heartbeat, Drop join). Measured via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 23435
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2416,8 +2417,9 @@ chela = 21669
 # 107584 -> 107700 (chela#43 P5-c1 fix round 2, loc_bump): exact +116, the chela-context (+5), chela-kernel (+38) and chela (+73) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 107700 -> 107776 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +76, the chela-kernel (+29) and chela (+47) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 [total]
+# chela#43 P4-b (Refs #43): total 108144 to 108691, the chela-tools row adds 547 over its base 108144. Measured via scripts/loc-gate.sh. No cap lowered.
+max = 108691
 # #185 merged with origin/main 95aed192: total 107521 to 108144, this PR adds 623 over its base 107153. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 108144
 # #183 merged with origin/main 3690b3af: total 107153 to 107521, this PR adds 368 over its base 106919. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # 106919 -> 107287 (chela#43 P4-w fix round 2, Refs #43, loc_bump): exact +368, the chela row above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 106919 -> 107153 (chela#43 P5-b, loc_bump): exact +234, the chela-kernel row above. Measured via scripts/loc-gate.sh. No cap lowered.

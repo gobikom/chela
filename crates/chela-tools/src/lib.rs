@@ -61,6 +61,7 @@ pub mod agent_defs;
 pub mod agents;
 pub mod bash;
 pub mod budget;
+pub mod exec_kind;
 pub mod fallback_client;
 pub mod file_ops;
 pub mod http;
@@ -69,6 +70,7 @@ pub mod msg_send;
 pub mod sandbox;
 pub mod spawn_gate;
 pub mod subagent;
+pub mod worker_exec;
 pub mod worker_inproc;
 
 mod await_reply;
