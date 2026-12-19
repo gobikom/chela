@@ -1790,6 +1790,64 @@ impl PolicyEngine for GitSafetyPolicy {
     }
 }
 
+/// Classify known irreversible bash actions. A best-effort whitespace token scan,
+/// not a shell parser or security boundary. It can overmatch quoted text and miss
+/// variable indirection, shell quoting, line continuations and indirect invocations
+/// (e.g. scripts). Literal path-qualified git/gh binaries are matched by basename.
+#[must_use]
+pub fn irreversible_action(tool: &str, input: &Value) -> Option<&'static str> {
+    if tool != "bash" {
+        return None;
+    }
+    let command = input.get("command")?.as_str()?;
+    for segment in command.split([';', '|', '\n']).flat_map(|s| s.split("&&")) {
+        let tokens: Vec<_> = segment.split_whitespace().collect();
+        let push = tokens
+            .iter()
+            .rposition(|arg| arg.trim_matches(['\'', '"']) == "push");
+        for (i, token) in tokens.iter().enumerate() {
+            let binary = token.trim_matches(['\'', '"']).rsplit('/').next();
+            let args = &tokens[i + 1..];
+            match (binary, args) {
+                (Some("git"), _) if push.is_some_and(|push| push > i) => return Some("git_push"),
+                (Some("gh"), ["pr", "merge", ..]) => return Some("gh_pr_merge"),
+                (Some("gh"), ["release", "create" | "delete" | "edit" | "upload", ..]) => {
+                    return Some("gh_release")
+                }
+                (Some("gh"), ["repo", "delete", ..]) => return Some("gh_repo_delete"),
+                (Some("gh"), ["api", rest @ ..]) if gh_api_writes(rest) => {
+                    return Some("gh_api_write")
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn gh_api_writes(args: &[&str]) -> bool {
+    args.iter().enumerate().any(|(i, &arg)| {
+        let key = arg.split('=').next().unwrap_or(arg);
+        if matches!(key, "--field" | "--raw-field" | "--input")
+            || arg.starts_with("-f")
+            || arg.starts_with("-F")
+        {
+            return true;
+        }
+        let method = match arg {
+            "-X" | "--method" => args.get(i + 1).copied(),
+            _ => arg
+                .strip_prefix("--method=")
+                .or_else(|| arg.strip_prefix("-X")),
+        };
+        method.is_some_and(|m| {
+            ["POST", "PUT", "PATCH", "DELETE"]
+                .iter()
+                .any(|verb| m.trim_matches(['\'', '"']).eq_ignore_ascii_case(verb))
+        })
+    })
+}
+
 fn is_push_to_protected(command: &str) -> bool {
     let tokens: Vec<&str> = command.split_whitespace().collect();
     let mut i = 0;
@@ -2911,6 +2969,65 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn p5c2a_t1_classifier_positive() {
+        for (command, action) in [
+            ("git push origin feat", "git_push"),
+            ("/usr/bin/git -C x push", "git_push"),
+            ("cd a && git push", "git_push"),
+            ("echo \"git push\"", "git_push"),
+            ("x; gh pr merge 1", "gh_pr_merge"),
+            ("x\n/opt/bin/gh release upload v1 file", "gh_release"),
+            ("gh release create v1", "gh_release"),
+            ("gh release delete v1", "gh_release"),
+            ("gh release edit v1", "gh_release"),
+            ("x || gh repo delete example/repo", "gh_repo_delete"),
+            ("gh api endpoint -X delete", "gh_api_write"),
+            ("gh api endpoint --method=Patch", "gh_api_write"),
+            ("gh api endpoint -XPUT", "gh_api_write"),
+            ("gh api endpoint --method POST", "gh_api_write"),
+            ("gh api endpoint -f base=main", "gh_api_write"),
+            ("gh api endpoint -Ffield=value", "gh_api_write"),
+            ("gh api endpoint --field a=b", "gh_api_write"),
+            ("gh api endpoint --raw-field=a=b", "gh_api_write"),
+            ("x | gh api endpoint --input payload.json", "gh_api_write"),
+        ] {
+            let input = serde_json::json!({"command": command});
+            assert_eq!(
+                super::irreversible_action("bash", &input),
+                Some(action),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn p5c2a_t2_classifier_negative() {
+        for (tool, input) in [
+            ("bash", serde_json::json!({"command":"git status"})),
+            ("bash", serde_json::json!({"command":"git pull"})),
+            (
+                "bash",
+                serde_json::json!({"command":"git status; echo push"}),
+            ),
+            ("bash", serde_json::json!({"command":"gh pr view"})),
+            ("bash", serde_json::json!({"command":"gh api endpoint"})),
+            (
+                "bash",
+                serde_json::json!({"command":"gh api endpoint --method get"}),
+            ),
+            ("bash", serde_json::json!({"command":""})),
+            ("bash", serde_json::json!({})),
+            ("read_file", serde_json::json!({"command":"git push"})),
+        ] {
+            assert_eq!(
+                super::irreversible_action(tool, &input),
+                None,
+                "{tool}: {input}"
+            );
+        }
+    }
+
     // chela#1178 T4: the pre-spawn check reports what `register` can do on this OS.
     #[cfg(unix)]
     #[test]
