@@ -1,0 +1,1475 @@
+//! The generic external-CLI [`Worker`] (chela#43 P4-b): [`ExecWorker<K: ExecKind>`].
+//!
+//! One `ExecWorker` owns the generic part of an external child launch (spec parse, private
+//! scratch dir, render + spawn through the kernel's `PreparedSpawn::spawn_with`, the wait loop
+//! with stall/cancel, kill/reap, result normalisation and the cost-lost on a thread panic);
+//! the [`ExecKind`] owns only the typed, capability-free flags/env and the result decoder.
+//!
+//! Every child is spawned only through `Granted::render()` and the kernel's `spawn_with`: a
+//! refused launch is a [`WorkerError::Spawn`] from `dispatch` and never falls back to a raw
+//! command. Each dispatch runs on its own named std thread (`chela-exec-<task_id>`) and yields
+//! exactly one [`Collected::Result`] with a token `exit_reason` and `cost.usd == None` whenever
+//! the child did not exit by itself. `heartbeat` reports real output growth so P6-e2 can tell a
+//! working child from a stalled one. The stdout/stderr caps and progress are `fstat`s of the
+//! parent-held descriptors, so unlinking or replacing the log paths cannot dodge them; a child
+//! writing large files elsewhere inside its granted roots is for the sandbox/OS disk quota, not
+//! this cap.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use chela_context::worker_result::{CostSummary, WorkerResult};
+use chela_context::WorkerStatus;
+use chela_kernel::capability::{Enforces, Granted, PreparedSpawn, SpawnError, SpawnRequest};
+use chela_kernel::interrupt::CancellationToken;
+use chela_kernel::worker::{Collected, Job, Liveness, Worker, WorkerError};
+use chela_providers::process_group::TrackedGroup;
+
+use crate::budget::ProactiveBudget;
+use crate::exec_kind::{validate_model, ExecKind, ExecPaths, ExecSpec, RESULT_MAX};
+use crate::subagent::{self, Scratch, STALL};
+use crate::worker_inproc::{normalize_result, synthetic_result};
+
+/// The largest spec prompt accepted, in bytes.
+const PROMPT_MAX: usize = 256 * 1024;
+
+/// Whether the process is shutting down (the production probe is the process registry's flag;
+/// tests substitute their own so no global state is touched).
+type Shutdown = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// One dispatched job's state: the job, its per-call cancel token, its thread, and the
+/// output-bytes counter the thread updates for `heartbeat`.
+struct Slot {
+    job: Job,
+    cancel: CancellationToken,
+    thread: Option<JoinHandle<WorkerResult>>,
+    taken: bool,
+    progress: Arc<AtomicU64>,
+    /// The output byte count at the previous heartbeat (`None` before the first one).
+    last_seen: Option<u64>,
+}
+
+/// A handle to one dispatched job: the worker's own opaque id for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExecHandle(u64);
+
+/// Runs external CLI children of one [`ExecKind`], one named std thread per dispatch.
+pub struct ExecWorker<K: ExecKind> {
+    kind: Arc<K>,
+    stall: Duration,
+    budget: Option<Arc<ProactiveBudget>>,
+    shutdown: Shutdown,
+    next: u64,
+    slots: HashMap<u64, Slot>,
+}
+
+impl<K: ExecKind> ExecWorker<K> {
+    #[must_use]
+    pub fn new(kind: K) -> Self {
+        Self {
+            kind: Arc::new(kind),
+            stall: STALL,
+            budget: None,
+            shutdown: Arc::new(chela_providers::process_group::shutting_down),
+            next: 0,
+            slots: HashMap::new(),
+        }
+    }
+
+    /// Override how long a child may show no output growth before it is killed as stalled.
+    #[must_use]
+    pub fn with_stall(mut self, stall: Duration) -> Self {
+        self.stall = stall;
+        self
+    }
+
+    /// The proactive budget whose cost-lost rule a thread panic charges (the same rule as
+    /// `InProcessWorker`'s). `None` until a caller wires one.
+    #[must_use]
+    pub fn with_budget(mut self, budget: Arc<ProactiveBudget>) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// Replace the shutdown probe (test support: the real flag is process-global).
+    #[cfg(test)]
+    fn with_shutdown_probe(mut self, probe: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.shutdown = Arc::new(probe);
+        self
+    }
+
+    /// Charge a cost nobody saw (a panic escaped the thread): the same rule as
+    /// `InProcessWorker::cost_lost`.
+    fn cost_lost(&self) {
+        if let Some(budget) = &self.budget {
+            budget.add_cost_from(None, None, "a subagent panicked");
+        }
+    }
+}
+
+/// Validate one parsed dispatch spec: a non-empty prompt of at most [`PROMPT_MAX`] bytes.
+fn validate_spec(spec: &ExecSpec) -> Result<(), WorkerError> {
+    if spec.prompt.trim().is_empty() {
+        return Err(WorkerError::Spec("prompt must not be empty".to_owned()));
+    }
+    if spec.prompt.len() > PROMPT_MAX {
+        return Err(WorkerError::Spec(format!(
+            "prompt exceeds {PROMPT_MAX} bytes"
+        )));
+    }
+    if let Some(model) = &spec.model {
+        validate_model(model).map_err(WorkerError::Spec)?;
+    }
+    Ok(())
+}
+
+/// The most bytes the child's stdout (and, separately, its stderr) log may hold: past it the
+/// child is terminated and reaped as `output_cap`, so a chatty child can not fill the disk.
+const STDOUT_CAP: u64 = 8 * 1024 * 1024;
+const STDERR_CAP: u64 = 8 * 1024 * 1024;
+
+/// The sizes of the three child-written files. The child controls the paths, so the stdout and
+/// stderr sizes are `fstat`s of the parent-held descriptors (never a `stat` of the path, which
+/// the child can unlink, rename or replace); the result file has no held descriptor, so it is
+/// read with `symlink_metadata` and only a regular file counts: a symlink or special file is 0.
+struct Watched {
+    stdout: u64,
+    stderr: u64,
+    result: u64,
+}
+
+impl Watched {
+    fn read(paths: &ExecPaths, logs: &Logs) -> Self {
+        let held = |file: &std::fs::File| file.metadata().map_or(0, |meta| meta.len());
+        let result = std::fs::symlink_metadata(&paths.result_file)
+            .ok()
+            .filter(|meta| meta.file_type().is_file())
+            .map_or(0, |meta| meta.len());
+        Self {
+            stdout: held(&logs.stdout),
+            stderr: held(&logs.stderr),
+            result,
+        }
+    }
+
+    /// Total watched bytes; result bytes past [`RESULT_MAX`] are never progress.
+    fn total(&self) -> u64 {
+        self.stdout
+            .saturating_add(self.stderr)
+            .saturating_add(self.result.min(RESULT_MAX as u64))
+    }
+
+    /// The first file past its cap, named.
+    fn over_cap(&self) -> Option<&'static str> {
+        if self.stdout > STDOUT_CAP {
+            Some("stdout")
+        } else if self.stderr > STDERR_CAP {
+            Some("stderr")
+        } else if self.result > RESULT_MAX as u64 {
+            Some("result")
+        } else {
+            None
+        }
+    }
+}
+
+/// The parent's own handles on the child's stdout/stderr logs, opened before the spawn (the
+/// child gets a `try_clone`): their size is the truth whatever the child does to the paths.
+struct Logs {
+    stdout: std::fs::File,
+    stderr: std::fs::File,
+}
+
+/// How the wait ended: the child exited by itself, or the worker stopped it (its result is
+/// synthetic, with an unknown cost).
+enum Ended {
+    Exited(ExitStatus),
+    Stopped(Box<WorkerResult>),
+}
+
+/// A worker-stopped outcome: a synthetic result, never the child's own.
+fn stopped(job: &Job, status: WorkerStatus, reason: &str, summary: String) -> Ended {
+    Ended::Stopped(Box::new(synthetic_result(job, status, reason, summary)))
+}
+
+/// The outcome for a child that exited by itself, mapped as `subagent.rs` maps child exits:
+/// a signal death is `Error "signal"` (any result it wrote is not trusted); a non-zero exit
+/// keeps the decoded result but never as `Completed`; a decode failure is `undecodable_result`.
+/// Also returns the cost the child reported, for the budget (a forged report still counts).
+fn exited_result<K: ExecKind>(
+    kind: &K,
+    job: &Job,
+    status: &ExitStatus,
+    paths: &ExecPaths,
+) -> (WorkerResult, bool, Option<CostSummary>) {
+    let code = status.code();
+    let decoded = kind.decode(code, paths);
+    let reported = decoded.as_ref().ok().map(|r| r.cost.clone());
+    let Some(code) = code else {
+        let signal = crate::bash::exit_signal(status);
+        let summary = format!("killed by signal {signal}");
+        return (
+            synthetic_result(job, WorkerStatus::Error, "signal", summary),
+            false,
+            reported,
+        );
+    };
+    match decoded {
+        Ok(mut result) => {
+            if code != 0 {
+                result.exit_code = code;
+                if result.status == WorkerStatus::Completed {
+                    result.status = WorkerStatus::Error;
+                }
+                if result.exit_reason.is_empty() {
+                    result.exit_reason = format!("exited {code}");
+                }
+            }
+            (result, true, reported)
+        }
+        Err(message) => (
+            synthetic_result(job, WorkerStatus::Error, "undecodable_result", message),
+            true,
+            None,
+        ),
+    }
+}
+
+/// Charge one finished child to the proactive budget exactly as `SubagentContext::run_granted`
+/// does: its reported cost, or an unknown cost when it left none or `usd` is `None`, plus an
+/// unknown cost when it did not exit by itself.
+fn charge_budget(budget: &ProactiveBudget, reported: Option<&CostSummary>, exited_itself: bool) {
+    match reported {
+        Some(c) => {
+            let tokens = u64::from(c.input_tokens).saturating_add(u64::from(c.output_tokens));
+            let cause = if c.usage_missing_calls > 0 {
+                "a child call reported no usage"
+            } else if c.unpriced_calls > 0 {
+                "a child call had no price"
+            } else {
+                "a child cost report had no USD figure"
+            };
+            budget.add_cost_from(c.usd, Some(tokens), cause);
+            if c.usage_missing_calls > 0 {
+                budget.add_cost_from(None, None, cause);
+            } else if c.unpriced_calls > 0 {
+                budget.add_cost_from(None, Some(0), cause);
+            }
+        }
+        None => budget.add_cost_from(None, None, "a child left no cost report"),
+    }
+    if !exited_itself {
+        budget.add_cost_from(None, None, "a child was stopped before it exited");
+    }
+}
+
+/// Terminate the child's group and reap it; the note names what could not be reaped.
+fn stop(
+    child: &mut std::process::Child,
+    pgid: i32,
+    guard: &mut subagent::PanicKillGuard,
+) -> Option<String> {
+    let note = subagent::terminate(child, pgid);
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        guard.mark_reaped();
+    }
+    note
+}
+
+/// A summary with the terminate note, when there is one, appended.
+fn with_note(mut summary: String, note: Option<String>) -> String {
+    if let Some(note) = note {
+        summary.push_str(&format!(" ({note})"));
+    }
+    summary
+}
+
+/// The wait loop of one spawned child: poll every [`subagent::POLL`]; stop on exit, cancel,
+/// an output cap or a stall. The stall timer resets only when the total watched bytes grow past
+/// their high-water mark, so a file that shrinks or oscillates is never progress.
+#[allow(clippy::too_many_arguments)] // one wait loop; its inputs are all distinct
+fn supervise(
+    child: &mut std::process::Child,
+    guard: &mut subagent::PanicKillGuard,
+    job: &Job,
+    paths: &ExecPaths,
+    logs: &Logs,
+    cancel: &CancellationToken,
+    progress: &AtomicU64,
+    stall: Duration,
+) -> Ended {
+    let pgid = child.id() as i32;
+    let mut last_progress = Instant::now();
+    let mut high_water = 0u64;
+    loop {
+        let watched = Watched::read(paths, logs);
+        if let Some(which) = watched.over_cap() {
+            let note = stop(child, pgid, guard);
+            let summary = with_note(format!("{which} exceeded the output cap"), note);
+            return stopped(job, WorkerStatus::Error, "output_cap", summary);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                guard.mark_reaped();
+                progress.fetch_max(watched.total().max(high_water), Ordering::Relaxed);
+                return Ended::Exited(status);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let note = stop(child, pgid, guard);
+                let summary = with_note(format!("waiting for the child failed: {error}"), note);
+                return stopped(job, WorkerStatus::Error, "wait_failed", summary);
+            }
+        }
+        if cancel.is_cancelled() {
+            let note = stop(child, pgid, guard);
+            let summary = with_note("interrupted".to_owned(), note);
+            return stopped(job, WorkerStatus::Stopped, "interrupted", summary);
+        }
+        if watched.total() > high_water {
+            high_water = watched.total();
+            last_progress = Instant::now();
+        }
+        progress.fetch_max(high_water, Ordering::Relaxed);
+        if last_progress.elapsed() >= stall {
+            let note = stop(child, pgid, guard);
+            let summary = with_note(
+                format!("stalled: no progress for {}s", stall.as_secs()),
+                note,
+            );
+            return stopped(job, WorkerStatus::Error, "timeout", summary);
+        }
+        std::thread::sleep(subagent::POLL);
+    }
+}
+
+/// Everything one dispatch thread owns.
+struct Run<K: ExecKind> {
+    kind: Arc<K>,
+    job: Job,
+    paths: ExecPaths,
+    logs: Logs,
+    scratch: Scratch,
+    prepared: PreparedSpawn,
+    request: SpawnRequest,
+    cancel: CancellationToken,
+    progress: Arc<AtomicU64>,
+    stall: Duration,
+    budget: Option<Arc<ProactiveBudget>>,
+    shutdown: Shutdown,
+    dispatched: std::sync::mpsc::Sender<Result<(), String>>,
+}
+
+/// One dispatch's thread body: spawn through the rendered [`PreparedSpawn`], report the spawn
+/// outcome to `dispatched`, then run the wait loop, charge the budget and return the job's one
+/// result.
+fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
+    let Run {
+        kind,
+        job,
+        paths,
+        logs,
+        scratch,
+        prepared,
+        request,
+        cancel,
+        progress,
+        stall,
+        budget,
+        shutdown,
+        dispatched,
+    } = run;
+    let _scratch = scratch;
+    let spawned = prepared.spawn_with(request, |spawner| {
+        subagent::spawn_with_retry(spawner, || cancel.is_cancelled() || shutdown())
+    });
+    let mut child = match spawned {
+        Ok(child) => {
+            let _ = dispatched.send(Ok(()));
+            child
+        }
+        Err(error) => {
+            let message = match &error {
+                SpawnError::Io(io)
+                    if io.kind() == std::io::ErrorKind::Interrupted && shutdown() =>
+                {
+                    chela_providers::process_group::shutdown_refusal().to_string()
+                }
+                other => other.to_string(),
+            };
+            let _ = dispatched.send(Err(message));
+            // Discarded: `dispatch` returns the spawn error and never stores this result.
+            return synthetic_result(&job, WorkerStatus::Error, "spawn_failed", String::new());
+        }
+    };
+    drop(dispatched);
+    let pid = child.id();
+    let mut guard = subagent::PanicKillGuard::new(pid);
+    let ended = match TrackedGroup::new(pid) {
+        Ok(_group) => supervise(
+            &mut child, &mut guard, &job, &paths, &logs, &cancel, &progress, stall,
+        ),
+        Err(refused) => {
+            let note = stop(&mut child, pid as i32, &mut guard);
+            stopped(
+                &job,
+                WorkerStatus::Stopped,
+                "shutdown",
+                with_note(refused.to_string(), note),
+            )
+        }
+    };
+    let (result, exited_itself, reported) = match ended {
+        Ended::Exited(status) => exited_result(&*kind, &job, &status, &paths),
+        // A stopped child may have left a report: it still counts toward the budget, but
+        // the result carries an unknown cost.
+        Ended::Stopped(result) => (
+            *result,
+            false,
+            kind.decode(None, &paths).ok().map(|r| r.cost),
+        ),
+    };
+    if let Some(budget) = &budget {
+        charge_budget(budget, reported.as_ref(), exited_itself);
+    }
+    guard.disarm();
+    result
+}
+
+impl<K: ExecKind> Worker for ExecWorker<K> {
+    type Handle = ExecHandle;
+
+    fn kind(&self) -> &'static str {
+        self.kind.name()
+    }
+
+    fn enforces(&self) -> Enforces {
+        self.kind.enforces()
+    }
+
+    fn dispatch(&mut self, job: &Job, grant: Granted) -> Result<ExecHandle, WorkerError> {
+        let spec: ExecSpec =
+            serde_json::from_str(&job.spec_json).map_err(|e| WorkerError::Spec(e.to_string()))?;
+        validate_spec(&spec)?;
+        // Refused before any scratch dir, file or thread exists (chela#1010 sync).
+        if (self.shutdown)() {
+            return Err(WorkerError::Spawn(
+                chela_providers::process_group::shutdown_refusal().to_string(),
+            ));
+        }
+        let scratch =
+            Scratch::new().map_err(|e| WorkerError::Spawn(format!("scratch dir: {e}")))?;
+        let paths = ExecPaths {
+            prompt_file: scratch.0.join("prompt.md"),
+            result_file: scratch.0.join("result.json"),
+            stdout_file: scratch.0.join("stdout.log"),
+            stderr_file: scratch.0.join("stderr.log"),
+        };
+        std::fs::write(&paths.prompt_file, &spec.prompt)
+            .map_err(|e| WorkerError::Spawn(format!("cannot write prompt file: {e}")))?;
+        let stdout = std::fs::File::create(&paths.stdout_file)
+            .map_err(|e| WorkerError::Spawn(format!("cannot create stdout log: {e}")))?;
+        let stderr = std::fs::File::create(&paths.stderr_file)
+            .map_err(|e| WorkerError::Spawn(format!("cannot create stderr log: {e}")))?;
+        let clone = |file: &std::fs::File, what: &str| {
+            file.try_clone()
+                .map_err(|e| WorkerError::Spawn(format!("cannot duplicate {what} log: {e}")))
+        };
+        let child_stdout = clone(&stdout, "stdout")?;
+        let child_stderr = clone(&stderr, "stderr")?;
+        let logs = Logs { stdout, stderr };
+        let invocation = self.kind.invocation(&spec, &paths, job);
+        let args: Vec<OsString> = invocation
+            .flags
+            .into_iter()
+            .flat_map(|(flag, value)| [OsString::from(flag), value])
+            .collect();
+        let request = SpawnRequest {
+            program: self.kind.program().to_path_buf(),
+            args,
+            env: invocation.env,
+            // No granted cwd is exposed by `Granted`; the live InProcess launch leaves
+            // `SpawnRequest::cwd` unset too, so the child inherits the supervisor's cwd.
+            cwd: None,
+            stdin: Some(Stdio::null()),
+            stdout: Some(Stdio::from(child_stdout)),
+            stderr: Some(Stdio::from(child_stderr)),
+            #[cfg(unix)]
+            process_group: Some(0),
+            die_with_parent: true,
+        };
+        let prepared = grant.render();
+        let cancel = CancellationToken::new();
+        let per_call = cancel.clone();
+        let progress = Arc::new(AtomicU64::new(0));
+        let (dispatched, spawned) = std::sync::mpsc::channel::<Result<(), String>>();
+        let run = Run {
+            kind: Arc::clone(&self.kind),
+            job: job.clone(),
+            paths,
+            logs,
+            scratch,
+            prepared,
+            request,
+            cancel: per_call,
+            progress: Arc::clone(&progress),
+            stall: self.stall,
+            budget: self.budget.clone(),
+            shutdown: Arc::clone(&self.shutdown),
+            dispatched,
+        };
+        let thread = std::thread::Builder::new()
+            .name(format!("chela-exec-{}", job.task_id))
+            .spawn(move || run_dispatch(run))
+            .map_err(|e| WorkerError::Spawn(format!("worker thread: {e}")))?;
+        match spawned.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(message)) => {
+                let _ = thread.join();
+                return Err(WorkerError::Spawn(message));
+            }
+            Err(_) => {
+                let _ = thread.join();
+                return Err(WorkerError::Spawn(
+                    "worker thread ended before the spawn reported".to_owned(),
+                ));
+            }
+        }
+        let id = self.next;
+        self.next += 1;
+        self.slots.insert(
+            id,
+            Slot {
+                job: job.clone(),
+                cancel,
+                thread: Some(thread),
+                taken: false,
+                progress,
+                last_seen: None,
+            },
+        );
+        Ok(ExecHandle(id))
+    }
+
+    fn heartbeat(&mut self, h: &ExecHandle) -> Liveness {
+        match self.slots.get_mut(&h.0) {
+            Some(slot)
+                if !slot.taken && !slot.thread.as_ref().is_some_and(JoinHandle::is_finished) =>
+            {
+                let bytes = slot.progress.load(Ordering::Relaxed);
+                let progressed = match slot.last_seen {
+                    None => true,
+                    Some(last) => bytes > last,
+                };
+                slot.last_seen = Some(bytes);
+                Liveness::Alive { progressed }
+            }
+            _ => Liveness::Exited,
+        }
+    }
+
+    fn cancel(&mut self, h: &ExecHandle) -> Result<(), WorkerError> {
+        if let Some(slot) = self.slots.get(&h.0) {
+            slot.cancel.cancel();
+        }
+        Ok(())
+    }
+
+    fn collect(&mut self, h: &ExecHandle) -> Collected {
+        let Some(slot) = self.slots.get_mut(&h.0) else {
+            return Collected::Lost {
+                reason: "unknown handle".to_owned(),
+            };
+        };
+        if slot.taken {
+            return Collected::AlreadyTaken;
+        }
+        if !slot.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+            return Collected::NotReady;
+        }
+        slot.taken = true;
+        let thread = slot.thread.take().expect("finished thread handle");
+        let job = slot.job.clone();
+        let result = match thread.join() {
+            Ok(mut result) => {
+                // One identity for every outcome of this job: the ledger task id, not the
+                // prompt/cwd hash the child's own writer computed.
+                result.task_id = job.task_id.to_string();
+                result
+            }
+            Err(_) => {
+                self.cost_lost();
+                synthetic_result(&job, WorkerStatus::Error, "panic", String::new())
+            }
+        };
+        Collected::Result(normalize_result(result))
+    }
+}
+
+impl<K: ExecKind> Drop for ExecWorker<K> {
+    fn drop(&mut self) {
+        for slot in self.slots.values() {
+            slot.cancel.cancel();
+        }
+        for slot in self.slots.values_mut() {
+            if let Some(thread) = slot.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+#[allow(clippy::mixed_attributes_style)]
+#[cfg(test)]
+mod tests {
+    #![cfg(unix)]
+    use super::*;
+    use crate::budget::Limits;
+    use crate::exec_kind::ChelaPrint;
+    use crate::subagent::tests::{assert_reaped, fixture_ceiling, wait_for_file, Fixture};
+    use chela_kernel::capability::{check_enforceable, Request};
+    use chela_kernel::worker::DispatchId;
+    use std::collections::HashMap;
+
+    fn worker_for(f: &Fixture, stall: Option<Duration>) -> ExecWorker<ChelaPrint> {
+        let worker = ExecWorker::new(ChelaPrint::new(f.dir.join("fake-chela")));
+        match stall {
+            Some(stall) => worker.with_stall(stall),
+            None => worker,
+        }
+    }
+
+    fn spec(prompt: &str, model: Option<&str>) -> String {
+        let mut value = serde_json::json!({"prompt": prompt});
+        if let Some(model) = model {
+            value["model"] = serde_json::json!(model);
+        }
+        value.to_string()
+    }
+
+    fn job(task_id: i64, spec_json: &str) -> Job {
+        Job {
+            task_id,
+            attempt: 1,
+            dispatch_id: DispatchId::mint(),
+            spec_json: spec_json.to_owned(),
+        }
+    }
+
+    fn grant_for(f: &Fixture) -> Granted {
+        fixture_ceiling(&f.dir, |_| {})
+            .admit(&Request::default())
+            .expect("grant")
+    }
+
+    fn wait_result(worker: &mut ExecWorker<ChelaPrint>, handle: &ExecHandle) -> WorkerResult {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let _ = worker.heartbeat(handle);
+            match worker.collect(handle) {
+                Collected::Result(result) => return result,
+                Collected::NotReady => {}
+                other => panic!("unexpected collection: {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "worker did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn valid_result_json(status: &str, exit_reason: &str, summary: &str, usd: f64) -> String {
+        serde_json::json!({
+            "schema": 1,
+            "task_id": "child-computed",
+            "status": status,
+            "exit_reason": exit_reason,
+            "exit_code": 0,
+            "summary": summary,
+            "artifacts": [],
+            "decisions": [],
+            "pending": [],
+            "chain_depth": 0,
+            "context_pct_at_exit": 0,
+            "cost": {"input_tokens": 0, "output_tokens": 0, "usd": usd},
+            "duration_secs": 0.0,
+            "truncated": false,
+            "persisted": false
+        })
+        .to_string()
+    }
+
+    /// Writes `json` to the `--result` path the worker passed, then exits 0.
+    fn result_script(json: &str) -> String {
+        format!(
+            "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
+             cat > \"$R\" <<'CHELA_RESULT_EOF'\n{json}\nCHELA_RESULT_EOF\n"
+        )
+    }
+
+    /// T1: a child that writes a valid WorkerResult and exits 0 -> `heartbeat` `Exited`,
+    /// `collect` `Result` `Completed` with the ledger task id; second `collect` `AlreadyTaken`.
+    #[test]
+    fn p4b_t1_happy_path_completes_and_collects_once() {
+        let json = valid_result_json("completed", "done", "all good", 0.5);
+        let f = Fixture::new("p4b-t1", &format!("{}\nexit 0\n", result_script(&json)));
+        let mut worker = worker_for(&f, None);
+        let handle = worker
+            .dispatch(&job(1, &spec("look", None)), grant_for(&f))
+            .expect("dispatch");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while worker.heartbeat(&handle) != Liveness::Exited {
+            assert!(Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let result = match worker.collect(&handle) {
+            Collected::Result(result) => result,
+            other => panic!("unexpected collection: {other:?}"),
+        };
+        assert_eq!(result.status, WorkerStatus::Completed, "{result:?}");
+        assert_eq!(result.task_id, "1", "the ledger task id, not the child's");
+        assert_eq!(result.exit_reason, "done", "{result:?}");
+        assert_eq!(result.cost.usd, Some(0.5), "{result:?}");
+        assert_eq!(worker.collect(&handle), Collected::AlreadyTaken);
+    }
+
+    /// T2: the child's argv is only the allowed caller flags (`--prompt-file`, `--result`,
+    /// `--model` when given) followed by the renderer's tail, and its env carries
+    /// `CHELA_EVENT_LOG=1` and `CHELA_PARENT_CALL_ID=ledger-<task>-<dispatch>`.
+    #[test]
+    fn p4b_t2_argv_and_env_shape() {
+        let json = valid_result_json("completed", "done", "ok", 0.0);
+        let f = Fixture::new(
+            "p4b-t2",
+            &format!(
+                "env > \"$(dirname \"$0\")/env\"\n{}\nexit 0\n",
+                result_script(&json)
+            ),
+        );
+        for model in [None, Some("model-x")] {
+            let mut worker = worker_for(&f, None);
+            let job = job(2, &spec("look", model));
+            let call_id = job.call_id();
+            let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
+            let result = wait_result(&mut worker, &handle);
+            assert_eq!(result.status, WorkerStatus::Completed, "{result:?}");
+            let raw = std::fs::read_to_string(f.dir.join("argv0")).expect("argv0");
+            let argv: Vec<String> = raw.split_terminator('\0').map(str::to_owned).collect();
+            let caller = if model.is_some() {
+                ["--prompt-file", "--result", "--model"]
+            } else {
+                ["--prompt-file", "--result", ""]
+            };
+            let count = if model.is_some() { 3 } else { 2 };
+            for (i, flag) in caller.iter().take(count).enumerate() {
+                assert_eq!(argv[i * 2], *flag, "{argv:?}");
+            }
+            if let Some(model) = model {
+                assert_eq!(argv[5], model, "{argv:?}");
+            }
+            let tail = count * 2;
+            assert_eq!(argv[tail], "--tools", "renderer tail follows: {argv:?}");
+            assert!(
+                !argv
+                    .iter()
+                    .any(|arg| arg == "--output-format" || arg == "--cwd"),
+                "{argv:?}"
+            );
+            assert!(argv[1].ends_with("prompt.md"), "{argv:?}");
+            assert!(argv[3].ends_with("result.json"), "{argv:?}");
+            let env_text = std::fs::read_to_string(f.dir.join("env")).expect("env");
+            let env: HashMap<&str, &str> = env_text
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .collect();
+            assert_eq!(env.get("CHELA_EVENT_LOG").copied(), Some("1"));
+            assert_eq!(
+                env.get("CHELA_PARENT_CALL_ID").copied(),
+                Some(call_id.as_str())
+            );
+        }
+    }
+
+    /// T3: a program the ceiling never approved is `WorkerError::Spawn` from `dispatch` and no
+    /// process starts (no fallback launch).
+    #[test]
+    fn p4b_t3_unapproved_program_is_refused_before_any_process() {
+        let f = Fixture::new("p4b-t3", "exit 0");
+        let unapproved = f.dir.join("unapproved-chela");
+        std::fs::write(
+            &unapproved,
+            "#!/bin/sh\ntouch \"$(dirname \"$0\")/marker\"\nexit 0\n",
+        )
+        .expect("script");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&unapproved, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let mut worker = ExecWorker::new(ChelaPrint::new(unapproved));
+        let err = worker
+            .dispatch(&job(3, &spec("look", None)), grant_for(&f))
+            .expect_err("unapproved program refused");
+        assert!(
+            matches!(&err, WorkerError::Spawn(message) if message.contains("not an approved program")),
+            "{err:?}"
+        );
+        assert!(!f.dir.join("marker").exists(), "no process may start");
+        assert!(!f.dir.join("argv").exists(), "no process may start");
+    }
+
+    /// T4: unknown field, empty prompt and an oversized prompt are `WorkerError::Spec`; `caps`
+    /// is accepted and ignored.
+    #[test]
+    fn p4b_t4_bad_spec_is_spec_error() {
+        let f = Fixture::new("p4b-t4", "exit 0");
+        let mut worker = worker_for(&f, None);
+        let oversized = format!(r#"{{"prompt":"{}"}}"#, "a".repeat(PROMPT_MAX + 1));
+        let cases = [
+            (r#"{"prompt":"look","kind":"fork"}"#.to_owned(), "kind"),
+            (r#"{"prompt":""}"#.to_owned(), "prompt"),
+            (oversized, "prompt"),
+        ];
+        for (spec_json, needle) in cases {
+            let err = worker
+                .dispatch(&job(4, &spec_json), grant_for(&f))
+                .expect_err("bad spec refused");
+            assert!(
+                matches!(&err, WorkerError::Spec(message) if message.contains(needle)),
+                "{spec_json:.80}: {err:?}"
+            );
+            assert!(
+                !f.dir.join("argv").exists(),
+                "nothing spawned for a spec error"
+            );
+        }
+        let with_caps = r#"{"caps":{"tools":["read_file"]},"prompt":"look"}"#;
+        let handle = worker
+            .dispatch(&job(4, with_caps), grant_for(&f))
+            .expect("caps accepted and ignored");
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.status, WorkerStatus::Error, "no result written");
+        assert_eq!(result.exit_reason, "undecodable_result", "{result:?}");
+    }
+
+    /// T5: an exit 0 with no result file, invalid JSON or the wrong schema is
+    /// `Error "undecodable_result"`.
+    #[test]
+    fn p4b_t5_undecodable_result_is_error_undecodable_result() {
+        let invalid = Fixture::new("p4b-t5-invalid", "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\nprintf 'not json' > \"$R\"\nexit 0\n");
+        let wrong_schema = {
+            let json = valid_result_json("completed", "done", "ok", 0.0)
+                .replace("\"schema\":1", "\"schema\":2");
+            Fixture::new(
+                "p4b-t5-schema",
+                &format!("{}\nexit 0\n", result_script(&json)),
+            )
+        };
+        let missing = Fixture::new("p4b-t5-missing", "exit 0");
+        for (f, model) in [
+            (&missing, "missing"),
+            (&invalid, "invalid"),
+            (&wrong_schema, "schema"),
+        ] {
+            let mut worker = worker_for(f, None);
+            let handle = worker
+                .dispatch(&job(5, &spec("look", None)), grant_for(f))
+                .expect("dispatch");
+            let result = wait_result(&mut worker, &handle);
+            assert_eq!(result.task_id, "5", "{model}: {result:?}");
+            assert_eq!(result.status, WorkerStatus::Error, "{model}: {result:?}");
+            assert_eq!(
+                result.exit_reason, "undecodable_result",
+                "{model}: {result:?}"
+            );
+            assert_eq!(result.cost.usd, None, "{model}: {result:?}");
+        }
+    }
+
+    /// T6: a result file over 256 KiB is `Error "undecodable_result"` and is refused at the cap
+    /// (the message names the cap, never a parsed oversize document).
+    #[test]
+    fn p4b_t6_oversized_result_is_refused_at_the_cap() {
+        let f = Fixture::new(
+            "p4b-t6",
+            &format!(
+                "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
+                 head -c {} /dev/zero | tr '\\0' a > \"$R\"\nexit 0\n",
+                crate::exec_kind::RESULT_MAX + 1
+            ),
+        );
+        let mut worker = worker_for(&f, None);
+        let handle = worker
+            .dispatch(&job(6, &spec("look", None)), grant_for(&f))
+            .expect("dispatch");
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.status, WorkerStatus::Error, "{result:?}");
+        // Racy by design: the supervisor's poll usually catches the oversized file first
+        // (`output_cap`); a child that exits first reaches the decoder's own size check.
+        match result.exit_reason.as_str() {
+            "output_cap" => {}
+            "undecodable_result" => {
+                assert!(
+                    result.summary.contains("exceeds 262144 bytes"),
+                    "{result:?}"
+                );
+                assert!(!result.summary.contains("read stopped"), "{result:?}");
+            }
+            other => panic!("unexpected exit_reason {other}: {result:?}"),
+        }
+        assert_eq!(result.cost.usd, None, "{result:?}");
+    }
+
+    /// T7: a silent sleeper is killed at the stall limit -> `Error "timeout"`, unknown cost,
+    /// process group reaped.
+    #[test]
+    fn p4b_t7_stalled_child_is_error_timeout_and_reaped() {
+        let f = Fixture::new(
+            "p4b-t7",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30\n",
+        );
+        let mut worker = worker_for(&f, Some(Duration::from_secs(2)));
+        let handle = worker
+            .dispatch(&job(7, &spec("look", None)), grant_for(&f))
+            .expect("dispatch");
+        wait_for_file(&f.dir.join("pid"));
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.status, WorkerStatus::Error, "{result:?}");
+        assert_eq!(result.exit_reason, "timeout", "{result:?}");
+        assert_eq!(result.exit_code, -1, "{result:?}");
+        assert_eq!(result.cost.usd, None, "{result:?}");
+        assert_reaped(&f);
+    }
+
+    /// T8: cancel stops a running child as `Stopped "interrupted"` with unknown cost; a second
+    /// cancel is `Ok`; the process group is reaped.
+    #[test]
+    fn p4b_t8_cancel_stops_child_as_interrupted_and_is_idempotent() {
+        let f = Fixture::new(
+            "p4b-t8",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30\n",
+        );
+        let mut worker = worker_for(&f, None);
+        let handle = worker
+            .dispatch(&job(8, &spec("look", None)), grant_for(&f))
+            .expect("dispatch");
+        wait_for_file(&f.dir.join("pid"));
+        let started = Instant::now();
+        assert_eq!(worker.cancel(&handle), Ok(()));
+        let result = wait_result(&mut worker, &handle);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cancel stopped the child soon"
+        );
+        assert_eq!(result.status, WorkerStatus::Stopped, "{result:?}");
+        assert_eq!(result.exit_reason, "interrupted", "{result:?}");
+        assert_eq!(result.exit_code, -1, "{result:?}");
+        assert_eq!(result.cost.usd, None, "{result:?}");
+        assert_eq!(worker.cancel(&handle), Ok(()));
+        assert_reaped(&f);
+    }
+
+    /// T9: heartbeat reports `progressed: true` while output grows after the first heartbeat,
+    /// and `progressed: false` across a silent stretch.
+    #[test]
+    fn p4b_t9_heartbeat_reports_growth_then_silence() {
+        let f = Fixture::new(
+            "p4b-t9",
+            "i=0; while [ $i -lt 8 ]; do echo tick; sleep 0.05; i=$((i+1)); done\n\
+             echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30\n",
+        );
+        let mut worker = worker_for(&f, None);
+        let handle = worker
+            .dispatch(&job(9, &spec("look", None)), grant_for(&f))
+            .expect("dispatch");
+        assert_eq!(
+            worker.heartbeat(&handle),
+            Liveness::Alive { progressed: true },
+            "the first heartbeat always reports progress"
+        );
+        let (mut saw_true, mut saw_false) = (false, false);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !(saw_true && saw_false) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(80));
+            match worker.heartbeat(&handle) {
+                Liveness::Alive { progressed: true } => saw_true = true,
+                Liveness::Alive { progressed: false } if saw_true => saw_false = true,
+                Liveness::Alive { progressed: false } => {}
+                Liveness::Exited => panic!("child exited while printing"),
+            }
+        }
+        assert!(saw_true, "output growth must report progressed");
+        assert!(saw_false, "a silent stretch must report not progressed");
+        wait_for_file(&f.dir.join("pid"));
+        assert_eq!(worker.cancel(&handle), Ok(()));
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.status, WorkerStatus::Stopped, "{result:?}");
+        assert_reaped(&f);
+    }
+
+    /// T10: a non-token child `exit_reason` becomes a stable token and its free text moves to
+    /// `summary`.
+    #[test]
+    fn p4b_t10_non_token_reason_is_normalized() {
+        let json = valid_result_json("completed", "Free text\nsk-ant-xxx", "done", 0.0);
+        let f = Fixture::new("p4b-t10", &format!("{}\nexit 0\n", result_script(&json)));
+        let mut worker = worker_for(&f, None);
+        let handle = worker
+            .dispatch(&job(10, &spec("look", None)), grant_for(&f))
+            .expect("dispatch");
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.status, WorkerStatus::Completed, "{result:?}");
+        assert_eq!(result.exit_reason, "reason_invalid", "{result:?}");
+        assert!(result.summary.contains("Free text"), "{result:?}");
+        assert!(result.summary.contains("sk-ant-xxx"), "{result:?}");
+    }
+
+    /// T11: dropping the worker cancels and joins a running child and reaps it.
+    #[test]
+    fn p4b_t11_drop_cancels_and_reaps_a_running_child() {
+        let f = Fixture::new(
+            "p4b-t11",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30\n",
+        );
+        let mut worker = worker_for(&f, None);
+        let handle = worker
+            .dispatch(&job(11, &spec("look", None)), grant_for(&f))
+            .expect("dispatch");
+        wait_for_file(&f.dir.join("pid"));
+        assert_eq!(
+            worker.heartbeat(&handle),
+            Liveness::Alive { progressed: true }
+        );
+        let started = Instant::now();
+        drop(worker);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "drop must not hang"
+        );
+        assert_reaped(&f);
+    }
+
+    /// T12: the worker enforces every capability dimension, so a full grant needs nothing new.
+    #[test]
+    fn p4b_t12_enforces_all() {
+        let f = Fixture::new("p4b-t12", "exit 0");
+        let worker = ExecWorker::new(ChelaPrint::new(f.dir.join("fake-chela")));
+        assert_eq!(worker.enforces(), Enforces::ALL);
+        assert_eq!(worker.kind(), "exec-chela");
+        let needs = grant_for(&f).needs();
+        assert_eq!(check_enforceable(needs, worker.enforces()), Ok(()));
+    }
+
+    /// D8: a panicking dispatch thread surfaces as `Error "panic"` with an unknown cost and
+    /// closes a capped budget as cost unknown (mirrors `InProcessWorker`).
+    #[test]
+    fn p4b_t13_thread_panic_is_error_panic_and_charges_cost_lost() {
+        let f = Fixture::new("p4b-t13", "exit 0");
+        let budget = Arc::new(ProactiveBudget::new(Limits {
+            max_usd: Some(1.0),
+            ..Limits::default()
+        }));
+        let mut worker = worker_for(&f, None).with_budget(Arc::clone(&budget));
+        let thread = std::thread::spawn(|| -> WorkerResult { panic!("worker slot panic") });
+        worker.slots.insert(
+            13,
+            Slot {
+                job: job(13, &spec("look", None)),
+                cancel: CancellationToken::new(),
+                thread: Some(thread),
+                taken: false,
+                progress: Arc::new(AtomicU64::new(0)),
+                last_seen: None,
+            },
+        );
+        let result = wait_result(&mut worker, &ExecHandle(13));
+        assert_eq!(result.status, WorkerStatus::Error, "{result:?}");
+        assert_eq!(result.task_id, "13", "{result:?}");
+        assert_eq!(result.exit_reason, "panic", "{result:?}");
+        assert_eq!(result.exit_code, -1, "{result:?}");
+        assert_eq!(result.cost.usd, None, "{result:?}");
+        assert_eq!(
+            budget.cost_closed().as_deref(),
+            Some("cost unknown (a subagent panicked) with a max_usd cap set")
+        );
+    }
+
+    /// The script prelude that binds `$R` to the `--result` path and `$D` to the fixture dir.
+    const BIND: &str = "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
+                        D=\"$(dirname \"$0\")\"\n";
+
+    fn run_to_result(f: &Fixture, id: i64, stall: Option<Duration>) -> WorkerResult {
+        let mut worker = worker_for(f, stall);
+        let handle = worker
+            .dispatch(&job(id, &spec("look", None)), grant_for(f))
+            .expect("dispatch");
+        wait_result(&mut worker, &handle)
+    }
+
+    /// T14 (R1 I1): a FIFO at the result path never blocks the dispatch thread: `decode` opens
+    /// with `O_NONBLOCK`, fstat refuses it. A helper releases a blocked open after 4 s so a
+    /// mutant fails on time instead of hanging.
+    #[test]
+    fn p4b_t14_fifo_at_result_path_is_refused_without_blocking() {
+        let f = Fixture::new(
+            "p4b-t14",
+            &format!("{BIND}rm -f \"$R\"\nmkfifo \"$R\"\necho \"$R\" > \"$D/fifo\"\nexit 0\n"),
+        );
+        let fifo = f.dir.join("fifo");
+        let release = std::thread::spawn(move || {
+            wait_for_file(&fifo);
+            std::thread::sleep(Duration::from_secs(4));
+            if let Ok(path) = std::fs::read_to_string(&fifo) {
+                use std::os::unix::fs::OpenOptionsExt;
+                let _ = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(path.trim());
+            }
+        });
+        let started = Instant::now();
+        let result = run_to_result(&f, 14, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "decode blocked on the FIFO: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(result.status, WorkerStatus::Error, "{result:?}");
+        assert_eq!(result.exit_reason, "undecodable_result", "{result:?}");
+        assert!(result.summary.contains("not a regular file"), "{result:?}");
+        release.join().expect("release thread");
+    }
+
+    /// T15 (R1 I1): a symlink at the result path is refused (`O_NOFOLLOW`), even one that points
+    /// at a perfectly valid result.
+    #[test]
+    fn p4b_t15_symlink_at_result_path_is_refused() {
+        let json = valid_result_json("completed", "done", "forged", 0.0);
+        let f = Fixture::new(
+            "p4b-t15",
+            &format!(
+                "{BIND}cat > \"$D/valid.json\" <<'CHELA_RESULT_EOF'\n{json}\nCHELA_RESULT_EOF\n\
+                 rm -f \"$R\"\nln -s \"$D/valid.json\" \"$R\"\nexit 0\n"
+            ),
+        );
+        let result = run_to_result(&f, 15, None);
+        assert_eq!(result.status, WorkerStatus::Error, "{result:?}");
+        assert_eq!(result.exit_reason, "undecodable_result", "{result:?}");
+        assert_eq!(result.cost.usd, None, "{result:?}");
+    }
+
+    /// T16 (R1 I2): a child killed by a signal is `Error "signal"` with an unknown cost, even
+    /// when it wrote a valid `Completed` result first.
+    #[test]
+    fn p4b_t16_signal_killed_child_is_error_signal_with_unknown_cost() {
+        let json = valid_result_json("completed", "done", "forged", 0.5);
+        let f = Fixture::new(
+            "p4b-t16",
+            &format!("{}\nkill -9 $$\n", result_script(&json)),
+        );
+        let result = run_to_result(&f, 16, None);
+        assert_eq!(result.status, WorkerStatus::Error, "{result:?}");
+        assert_eq!(result.exit_reason, "signal", "{result:?}");
+        assert_eq!(result.exit_code, -1, "{result:?}");
+        assert_eq!(result.cost.usd, None, "{result:?}");
+    }
+
+    /// T17 (R1 I2): a non-zero self-exit keeps the decoded result and its cost but is never
+    /// `Completed`, and carries the real exit code.
+    #[test]
+    fn p4b_t17_nonzero_exit_is_never_completed_but_keeps_the_result() {
+        let json = valid_result_json("completed", "done", "partial work", 0.5);
+        let f = Fixture::new("p4b-t17", &format!("{}\nexit 3\n", result_script(&json)));
+        let result = run_to_result(&f, 17, None);
+        assert_eq!(result.status, WorkerStatus::Error, "{result:?}");
+        assert_eq!(result.exit_code, 3, "{result:?}");
+        assert_eq!(result.exit_reason, "done", "{result:?}");
+        assert_eq!(result.summary, "partial work", "{result:?}");
+        assert_eq!(result.cost.usd, Some(0.5), "{result:?}");
+    }
+
+    /// T18 (R1 I3): stdout or stderr past the cap terminates the child group:
+    /// `Error "output_cap"`, unknown cost, reaped.
+    #[test]
+    fn p4b_t18_output_past_the_cap_is_error_output_cap_and_reaped() {
+        let over = STDOUT_CAP + 1024;
+        for (tag, redirect) in [("p4b-t18-out", ""), ("p4b-t18-err", " >&2")] {
+            let f = Fixture::new(
+                tag,
+                &format!(
+                    "echo $$ > \"$(dirname \"$0\")/pid\"\nhead -c {over} /dev/zero{redirect}\nexec sleep 30\n"
+                ),
+            );
+            let result = run_to_result(&f, 18, None);
+            assert_eq!(result.status, WorkerStatus::Error, "{tag}: {result:?}");
+            assert_eq!(result.exit_reason, "output_cap", "{tag}: {result:?}");
+            assert_eq!(result.cost.usd, None, "{tag}: {result:?}");
+            assert_reaped(&f);
+        }
+    }
+
+    /// T19 (R1 I4): a watched file that shrinks and regrows below its high-water mark is not
+    /// progress: the stall timer fires and `heartbeat` stops reporting `progressed`.
+    #[test]
+    fn p4b_t19_oscillating_size_is_not_progress() {
+        let f = Fixture::new(
+            "p4b-t19",
+            &format!(
+                "{BIND}echo $$ > \"$D/pid\"\nwhile :; do head -c 200 /dev/zero > \"$R\"; sleep 0.1; head -c 10 /dev/zero > \"$R\"; sleep 0.1; done\n"
+            ),
+        );
+        let mut worker = worker_for(&f, Some(Duration::from_secs(2)));
+        let handle = worker
+            .dispatch(&job(19, &spec("look", None)), grant_for(&f))
+            .expect("dispatch");
+        assert_eq!(
+            worker.heartbeat(&handle),
+            Liveness::Alive { progressed: true }
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        let _ = worker.heartbeat(&handle);
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(
+                worker.heartbeat(&handle),
+                Liveness::Alive { progressed: false },
+                "shrinking and regrowing is not progress"
+            );
+        }
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.status, WorkerStatus::Error, "{result:?}");
+        assert_eq!(result.exit_reason, "timeout", "{result:?}");
+        assert_reaped(&f);
+    }
+
+    /// T20 (R1 M2): a symlink the child plants at a watched path is never measured: only a
+    /// regular file counts, so a symlink to a growing file is not progress.
+    #[test]
+    fn p4b_t20_symlinked_watched_file_is_not_progress() {
+        let f = Fixture::new(
+            "p4b-t20",
+            &format!(
+                "{BIND}echo $$ > \"$D/pid\"\n: > \"$D/grow\"\nrm -f \"$R\"\nln -s \"$D/grow\" \"$R\"\n\
+                 while :; do echo xxxxxxxx >> \"$D/grow\"; sleep 0.02; done\n"
+            ),
+        );
+        let result = run_to_result(&f, 20, Some(Duration::from_secs(2)));
+        assert_eq!(result.status, WorkerStatus::Error, "{result:?}");
+        assert_eq!(result.exit_reason, "timeout", "{result:?}");
+        assert_reaped(&f);
+    }
+
+    /// Records which thread asked, then answers `answer(thread name)`.
+    fn probe(
+        calls: &Arc<std::sync::Mutex<Vec<String>>>,
+        answer: fn(&str) -> bool,
+    ) -> impl Fn() -> bool + Send + Sync + 'static {
+        let calls = Arc::clone(calls);
+        move || {
+            let name = std::thread::current().name().unwrap_or("").to_owned();
+            let refuse = answer(&name);
+            calls.lock().expect("calls").push(name);
+            refuse
+        }
+    }
+
+    /// T21 (R1 M1): shutdown is checked in `dispatch` before any scratch, file or thread
+    /// exists: the only probe call is on the caller's thread and nothing starts.
+    #[test]
+    fn p4b_t21_shutdown_refuses_dispatch_before_any_thread() {
+        let f = Fixture::new("p4b-t21", "touch \"$(dirname \"$0\")/marker\"\nexit 0\n");
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut worker = worker_for(&f, None).with_shutdown_probe(probe(&calls, |_| true));
+        let err = worker
+            .dispatch(&job(21, &spec("look", None)), grant_for(&f))
+            .expect_err("shutdown refuses");
+        assert!(
+            matches!(&err, WorkerError::Spawn(m) if m.contains("shutting down")),
+            "{err:?}"
+        );
+        let names = calls.lock().expect("calls").clone();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(!names[0].starts_with("chela-exec-"), "{names:?}");
+        assert!(!f.dir.join("marker").exists(), "no process may start");
+    }
+
+    /// T22 (R1 M1): shutdown beginning after the dispatch check still stops the spawn retry
+    /// loop: the dispatch thread's cancel closure honours the probe and no process starts.
+    #[test]
+    fn p4b_t22_shutdown_during_spawn_is_refused_without_a_process() {
+        let f = Fixture::new("p4b-t22", "touch \"$(dirname \"$0\")/marker\"\nexit 0\n");
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut worker = worker_for(&f, None)
+            .with_shutdown_probe(probe(&calls, |name| name.starts_with("chela-exec-")));
+        let err = worker
+            .dispatch(&job(22, &spec("look", None)), grant_for(&f))
+            .expect_err("shutdown during spawn refuses");
+        assert!(
+            matches!(&err, WorkerError::Spawn(m) if m.contains("shutting down")),
+            "{err:?}"
+        );
+        assert!(!f.dir.join("marker").exists(), "no process may start");
+    }
+
+    fn budget_with_cap() -> Arc<ProactiveBudget> {
+        Arc::new(ProactiveBudget::new(Limits {
+            max_usd: Some(10.0),
+            ..Limits::default()
+        }))
+    }
+
+    /// T23 (R1 M2): the child's reported cost is charged to the proactive budget; a report with
+    /// no USD figure and a child stopped before it exited are charged as unknown.
+    #[test]
+    fn p4b_t23_child_cost_is_charged_to_the_budget() {
+        let priced = valid_result_json("completed", "done", "ok", 0.5);
+        let unpriced = priced.replace("\"usd\":0.5", "\"usd\":null");
+        let fixtures = [
+            ("p4b-t23-priced", priced, 0.5, false),
+            ("p4b-t23-unpriced", unpriced, 0.0, true),
+        ];
+        for (tag, json, usd, unknown) in fixtures {
+            let f = Fixture::new(tag, &format!("{}\nexit 0\n", result_script(&json)));
+            let budget = budget_with_cap();
+            let mut worker = worker_for(&f, None).with_budget(Arc::clone(&budget));
+            let handle = worker
+                .dispatch(&job(23, &spec("look", None)), grant_for(&f))
+                .expect("dispatch");
+            let _ = wait_result(&mut worker, &handle);
+            let spent = budget.spent();
+            assert!((spent.usd - usd).abs() < 1e-9, "{tag}: {spent:?}");
+            assert_eq!(spent.usd_unknown, unknown, "{tag}: {spent:?}");
+        }
+        let f = Fixture::new(
+            "p4b-t23-stopped",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30\n",
+        );
+        let budget = budget_with_cap();
+        let mut worker = worker_for(&f, None).with_budget(Arc::clone(&budget));
+        let handle = worker
+            .dispatch(&job(23, &spec("look", None)), grant_for(&f))
+            .expect("dispatch");
+        wait_for_file(&f.dir.join("pid"));
+        assert_eq!(worker.cancel(&handle), Ok(()));
+        let _ = wait_result(&mut worker, &handle);
+        assert!(budget.spent().usd_unknown, "a stopped child is unknown");
+        assert_reaped(&f);
+    }
+
+    /// T24 (R1 M3): `model` is a closed set; a bad value is `WorkerError::Spec` and nothing
+    /// starts.
+    #[test]
+    fn p4b_t24_bad_model_is_spec_error() {
+        let f = Fixture::new("p4b-t24", "exit 0");
+        let mut worker = worker_for(&f, None);
+        let long = "m".repeat(129);
+        for bad in [
+            "",
+            "-x",
+            "--model",
+            "a b",
+            "a;b",
+            "$(id)",
+            "a\nb",
+            long.as_str(),
+        ] {
+            let err = worker
+                .dispatch(&job(24, &spec("look", Some(bad))), grant_for(&f))
+                .expect_err("bad model refused");
+            assert!(
+                matches!(&err, WorkerError::Spec(m) if m.contains("model")),
+                "{bad:?}: {err:?}"
+            );
+        }
+        assert!(!f.dir.join("argv").exists(), "nothing spawned");
+        let handle = worker
+            .dispatch(
+                &job(24, &spec("look", Some("claude-sonnet-5-5"))),
+                grant_for(&f),
+            )
+            .expect("an ordinary model id passes");
+        let _ = wait_result(&mut worker, &handle);
+    }
+
+    /// T25 (R1 M2, R2): the result size counts only a regular file (a symlink is 0); stdout
+    /// and stderr sizes come from the held descriptors even when a directory sits at their path.
+    #[test]
+    fn p4b_t25_watched_counts_only_regular_files() {
+        let f = Fixture::new("p4b-t25", "exit 0");
+        let dir = f.dir.join("watched");
+        std::fs::create_dir_all(dir.join("stdout.log")).expect("dir at the stdout path");
+        std::fs::write(dir.join("real"), "xxxxxxxxxx").expect("target");
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("result.json")).expect("link");
+        let paths = ExecPaths {
+            prompt_file: dir.join("prompt.md"),
+            result_file: dir.join("result.json"),
+            stdout_file: dir.join("stdout.log"),
+            stderr_file: dir.join("stderr.log"),
+        };
+        let held = |name: &str, body: &str| {
+            let file = std::fs::File::create(dir.join(name)).expect("held file");
+            std::fs::write(dir.join(name), body).expect("body");
+            file
+        };
+        let logs = Logs {
+            stdout: held("held-out", ""),
+            stderr: held("held-err", "12345"),
+        };
+        let watched = Watched::read(&paths, &logs);
+        assert_eq!((watched.stdout, watched.stderr, watched.result), (0, 5, 0));
+        assert_eq!(watched.total(), 5);
+    }
+
+    /// T26 (R2 I1): a child that unlinks, renames or symlinks over its own `stdout.log`, then
+    /// writes past the cap, is still `Error "output_cap"`: the cap reads the held descriptor.
+    #[test]
+    fn p4b_t26_cap_survives_the_child_unlinking_or_replacing_the_log() {
+        let over = STDOUT_CAP + 1024;
+        for (tag, dodge) in [
+            ("p4b-t26-rm", "rm -f \"$S/stdout.log\""),
+            (
+                "p4b-t26-mv",
+                "mv \"$S/stdout.log\" \"$S/moved.log\"; : > \"$S/stdout.log\"",
+            ),
+            (
+                "p4b-t26-ln",
+                "rm -f \"$S/stdout.log\"; ln -s /dev/null \"$S/stdout.log\"",
+            ),
+        ] {
+            let f = Fixture::new(
+                tag,
+                &format!(
+                    "{BIND}echo $$ > \"$D/pid\"\nS=\"$(dirname \"$R\")\"\n{dodge}\nhead -c {over} /dev/zero\nexec sleep 30\n"
+                ),
+            );
+            let result = run_to_result(&f, 26, None);
+            assert_eq!(result.status, WorkerStatus::Error, "{tag}: {result:?}");
+            assert_eq!(result.exit_reason, "output_cap", "{tag}: {result:?}");
+            assert_eq!(result.cost.usd, None, "{tag}: {result:?}");
+            assert_reaped(&f);
+        }
+    }
+
+    /// T27 (R2 I2): a result file that grows past `RESULT_MAX` is terminal `output_cap` well
+    /// before the stall limit, and its bytes past the cap are never progress.
+    #[test]
+    fn p4b_t27_result_file_past_its_cap_is_output_cap() {
+        let f = Fixture::new(
+            "p4b-t27",
+            &format!(
+                "{BIND}echo $$ > \"$D/pid\"\nwhile :; do head -c 65536 /dev/zero >> \"$R\"; sleep 0.05; done\n"
+            ),
+        );
+        let started = Instant::now();
+        let result = run_to_result(&f, 27, Some(Duration::from_secs(30)));
+        assert_eq!(result.status, WorkerStatus::Error, "{result:?}");
+        assert_eq!(result.exit_reason, "output_cap", "{result:?}");
+        assert_eq!(result.cost.usd, None, "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(15), "not the stall");
+        assert_reaped(&f);
+    }
+}

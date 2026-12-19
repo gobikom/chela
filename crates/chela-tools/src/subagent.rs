@@ -59,7 +59,7 @@ const FATAL_LINE_CAP: u64 = 1024 * 1024;
 const FATAL_LOOKBACK_CHUNK: u64 = 8 * 1024;
 /// chela#912: the parent reads at most this much of the child's full final text.
 const FULL_TEXT_CAP: usize = 256 * 1024;
-const POLL: Duration = Duration::from_millis(25);
+pub(crate) const POLL: Duration = Duration::from_millis(25);
 
 /// chela#1041: the refusal while a (latched) hard STOP holds; removing the file does not lift it.
 const HARD_STOP_MSG: &str = "proactive_hard_stop: a hard STOP is in force; background agents stay stopped until the operator runs /proactive resume with no hard STOP file present, or restarts chela";
@@ -1099,11 +1099,11 @@ impl Progress {
 }
 
 /// A private scratch dir under the OS temp dir (never inside the repo), removed on drop.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
     #[cfg(not(unix))]
-    fn new() -> std::io::Result<Self> {
+    pub(crate) fn new() -> std::io::Result<Self> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "a private scratch dir is unsupported on this OS",
@@ -1111,7 +1111,7 @@ impl Scratch {
     }
 
     #[cfg(unix)]
-    fn new() -> std::io::Result<Self> {
+    pub(crate) fn new() -> std::io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         let dir = std::env::temp_dir().join(format!(
             "chela-subagent-{}-{}",
@@ -2637,14 +2637,14 @@ fn with_note(message: String, note: Option<String>) -> String {
 /// chela#1444 I2: it never acts on a reaped identity. `reaped` is set at the exact point the
 /// leader is reaped (every `wait`/`try_wait` success), before anything that could panic, and
 /// the guard is also disarmed on the normal path. Inert on every other path.
-struct PanicKillGuard {
+pub(crate) struct PanicKillGuard {
     pid: u32,
     armed: bool,
     reaped: std::sync::atomic::AtomicBool,
 }
 
 impl PanicKillGuard {
-    fn new(pid: u32) -> Self {
+    pub(crate) fn new(pid: u32) -> Self {
         Self {
             pid,
             armed: true,
@@ -2652,12 +2652,12 @@ impl PanicKillGuard {
         }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 
     /// The leader has been reaped: its pid may be reused, so the guard must never signal it.
-    fn mark_reaped(&self) {
+    pub(crate) fn mark_reaped(&self) {
         self.reaped.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
@@ -2756,14 +2756,14 @@ fn group_alive(pgid: i32) -> bool {
 /// chela#1178 T4: no group exists off unix (`run_parsed_if` refuses before the spawn), so
 /// the only thing to do is not leave the child running. The reap is still bounded.
 #[cfg(not(unix))]
-fn terminate(child: &mut Child, _pgid: i32) -> Option<String> {
+pub(crate) fn terminate(child: &mut Child, _pgid: i32) -> Option<String> {
     kill_and_reap(child)
 }
 
 /// SIGTERM the group, [`TERM_GRACE`] for it to exit, then SIGKILL only if the group is
 /// still alive, then a bounded reap. The note names a kill error or a leader still running.
 #[cfg(unix)]
-fn terminate(child: &mut Child, pgid: i32) -> Option<String> {
+pub(crate) fn terminate(child: &mut Child, pgid: i32) -> Option<String> {
     let mut errors = Vec::new();
     if let Some(error) = signal_group(pgid, libc::SIGTERM) {
         errors.push(error);
@@ -2833,7 +2833,10 @@ fn child_request(
 }
 
 /// ETXTBSY: another thread's fork can briefly hold a just-written script open.
-fn spawn_with_retry(s: &mut Spawner, cancelled: impl Fn() -> bool) -> std::io::Result<Child> {
+pub(crate) fn spawn_with_retry(
+    s: &mut Spawner,
+    cancelled: impl Fn() -> bool,
+) -> std::io::Result<Child> {
     let mut tries = 0;
     // Once per call, not per ETXTBSY retry: a retry is the same attempt.
     #[cfg(test)]
