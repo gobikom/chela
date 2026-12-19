@@ -37,6 +37,8 @@ pub struct ExecPaths {
     pub result_file: PathBuf,
     pub stdout_file: PathBuf,
     pub stderr_file: PathBuf,
+    /// P6-e2b: where the child writes its persisted session id (nobody creates it up front).
+    pub session_id_file: PathBuf,
 }
 
 /// One dispatch's spec (`job.spec_json`): `{"caps"?: {...}, "prompt": "...", "model"?: "..."}`.
@@ -65,6 +67,12 @@ pub trait ExecKind: Send + Sync + 'static {
     fn enforces(&self) -> Enforces;
     /// The typed, capability-free flags and env for one dispatch.
     fn invocation(&self, spec: &ExecSpec, paths: &ExecPaths, job: &Job) -> Invocation;
+    /// Whether a dispatch passes the scratch `session_id_file` to the child as
+    /// `CHELA_SESSION_ID_FILE` (P6-e2b). Default: no opt-in, so `Worker::nudge` stays
+    /// `Unsupported`.
+    fn session_id_file(&self) -> bool {
+        false
+    }
     /// Decode the child's result file (`Err` = undecodable; the message is capped by the caller).
     fn decode(&self, exit: Option<i32>, paths: &ExecPaths) -> Result<WorkerResult, String>;
 }
@@ -97,6 +105,10 @@ impl ExecKind for ChelaPrint {
         Enforces::ALL
     }
 
+    fn session_id_file(&self) -> bool {
+        true
+    }
+
     fn invocation(&self, spec: &ExecSpec, paths: &ExecPaths, job: &Job) -> Invocation {
         let mut flags = vec![
             ("--prompt-file", paths.prompt_file.clone().into_os_string()),
@@ -105,16 +117,20 @@ impl ExecKind for ChelaPrint {
         if let Some(model) = &spec.model {
             flags.push(("--model", OsString::from(model)));
         }
-        Invocation {
-            flags,
-            env: vec![
-                ("CHELA_EVENT_LOG".to_owned(), OsString::from("1")),
-                (
-                    "CHELA_PARENT_CALL_ID".to_owned(),
-                    OsString::from(job.call_id()),
-                ),
-            ],
+        let mut env = vec![
+            ("CHELA_EVENT_LOG".to_owned(), OsString::from("1")),
+            (
+                "CHELA_PARENT_CALL_ID".to_owned(),
+                OsString::from(job.call_id()),
+            ),
+        ];
+        if self.session_id_file() {
+            env.push((
+                "CHELA_SESSION_ID_FILE".to_owned(),
+                paths.session_id_file.clone().into_os_string(),
+            ));
         }
+        Invocation { flags, env }
     }
 
     fn decode(&self, exit: Option<i32>, paths: &ExecPaths) -> Result<WorkerResult, String> {

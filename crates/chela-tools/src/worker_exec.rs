@@ -17,17 +17,21 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use chela_context::ledger::SystemClock;
+use chela_context::mailbox::{self, MailError, MailStore, NewMail};
 use chela_context::worker_result::{CostSummary, WorkerResult};
 use chela_context::WorkerStatus;
 use chela_kernel::capability::{Enforces, Granted, PreparedSpawn, SpawnError, SpawnRequest};
 use chela_kernel::interrupt::CancellationToken;
-use chela_kernel::worker::{Collected, Job, Liveness, Worker, WorkerError};
+use chela_kernel::worker::{Collected, Job, Liveness, NudgeCtx, NudgeOutcome, Worker, WorkerError};
 use chela_providers::process_group::TrackedGroup;
 
 use crate::budget::ProactiveBudget;
@@ -52,6 +56,10 @@ struct Slot {
     progress: Arc<AtomicU64>,
     /// The output byte count at the previous heartbeat (`None` before the first one).
     last_seen: Option<u64>,
+    /// P6-e2b: the per-dispatch file the child writes its persisted session id to.
+    session_id_file: PathBuf,
+    /// The child's inherited cwd, as the session row records it (the same cwd the spawn uses).
+    cwd: String,
 }
 
 /// A handle to one dispatched job: the worker's own opaque id for it.
@@ -289,6 +297,44 @@ fn with_note(mut summary: String, note: Option<String>) -> String {
     summary
 }
 
+/// The most bytes a child-written session-id file may hold (P6-e2b B6).
+const SESSION_ID_MAX: usize = 128;
+
+/// Read the child-written session id file (P6-e2b B5–B7): never blocks, never follows a
+/// symlink, counts only a regular file, and accepts 1..=128 bytes of `[A-Za-z0-9_-]`.
+/// Every failure is a closed token, never the child-controlled text.
+fn read_session_id(path: &Path) -> Result<String, &'static str> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("no-session-yet"),
+        Err(_) => return Err("bad-session-id"),
+    };
+    let meta = file.metadata().map_err(|_| "bad-session-id")?;
+    if !meta.file_type().is_file() {
+        return Err("bad-session-id");
+    }
+    let mut buf = Vec::new();
+    file.take(SESSION_ID_MAX as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| "bad-session-id")?;
+    if buf.is_empty()
+        || buf.len() > SESSION_ID_MAX
+        || !buf
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err("bad-session-id");
+    }
+    String::from_utf8(buf).map_err(|_| "bad-session-id")
+}
+
 /// The wait loop of one spawned child: poll every [`subagent::POLL`]; stop on exit, cancel,
 /// an output cap or a stall. The stall timer resets only when the total watched bytes grow past
 /// their high-water mark, so a file that shrinks or oscillates is never progress.
@@ -469,6 +515,7 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
             result_file: scratch.0.join("result.json"),
             stdout_file: scratch.0.join("stdout.log"),
             stderr_file: scratch.0.join("stderr.log"),
+            session_id_file: scratch.0.join("session-id"),
         };
         std::fs::write(&paths.prompt_file, &spec.prompt)
             .map_err(|e| WorkerError::Spawn(format!("cannot write prompt file: {e}")))?;
@@ -507,6 +554,12 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
         let cancel = CancellationToken::new();
         let per_call = cancel.clone();
         let progress = Arc::new(AtomicU64::new(0));
+        let session_id_file = paths.session_id_file.clone();
+        // `SpawnRequest::cwd` is None: the child inherits this process's cwd, so the slot
+        // records the same current dir (what the child's session row will hold).
+        let cwd = std::env::current_dir()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let (dispatched, spawned) = std::sync::mpsc::channel::<Result<(), String>>();
         let run = Run {
             kind: Arc::clone(&self.kind),
@@ -551,6 +604,8 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
                 taken: false,
                 progress,
                 last_seen: None,
+                session_id_file,
+                cwd,
             },
         );
         Ok(ExecHandle(id))
@@ -578,6 +633,52 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
             slot.cancel.cancel();
         }
         Ok(())
+    }
+
+    /// P6-e2b: mail one stall nudge to the child's own session, whose id the child wrote to
+    /// the per-dispatch session-id file. Only a kind that opted in (`ChelaPrint`) is
+    /// supported; every failure is a closed token (`unknown-handle`, `no-session-yet`,
+    /// `bad-session-id`, `no-store`, `unknown-session`, `mail-error`), never a panic.
+    fn nudge(&mut self, h: &ExecHandle, ctx: &NudgeCtx) -> NudgeOutcome {
+        let Some(slot) = self.slots.get(&h.0) else {
+            return NudgeOutcome::Failed("unknown-handle".to_owned());
+        };
+        if !self.kind.session_id_file() {
+            return NudgeOutcome::Unsupported;
+        }
+        let session_id = match read_session_id(&slot.session_id_file) {
+            Ok(id) => id,
+            Err(token) => return NudgeOutcome::Failed(token.to_owned()),
+        };
+        let store_path = chela_context::SessionStore::default_path();
+        match std::fs::metadata(&store_path) {
+            Ok(meta) if meta.is_file() => {}
+            _ => return NudgeOutcome::Failed("no-store".to_owned()),
+        }
+        let mail = NewMail {
+            addressed_session_id: session_id,
+            sender: "supervisor".to_owned(),
+            cwd: slot.cwd.clone(),
+            cross_cwd: false,
+            dedupe_key: Some(format!("nudge:{}:{}", ctx.dispatch_id, ctx.n)),
+            // Dedupe-stable body (R1 I1): a function of `n` only, never the measured stall,
+            // so a retry of the same `(dispatch_id, n)` reuses the same row (byte-equal).
+            body: format!(
+                "[supervisor nudge {n}] no progress seen recently. Continue the task, or finish and report your result.",
+                n = ctx.n
+            ),
+        };
+        let sent = MailStore::open_writer(&store_path)
+            .and_then(|mut db| mailbox::send(db.conn(), &SystemClock, &mail));
+        match sent {
+            Ok(_) => NudgeOutcome::Delivered,
+            Err(MailError::UnknownRecipient) => NudgeOutcome::Failed("unknown-session".to_owned()),
+            // Belt and braces (R1 I1): the sender is the fixed `supervisor` and the key is
+            // per-`(dispatch_id, n)`, so a prior row with this identity can only be an
+            // earlier delivery of this same nudge.
+            Err(MailError::DedupeConflict { .. }) => NudgeOutcome::Delivered,
+            Err(_) => NudgeOutcome::Failed("mail-error".to_owned()),
+        }
     }
 
     fn collect(&mut self, h: &ExecHandle) -> Collected {
@@ -630,8 +731,9 @@ mod tests {
     #![cfg(unix)]
     use super::*;
     use crate::budget::Limits;
-    use crate::exec_kind::ChelaPrint;
+    use crate::exec_kind::{ChelaPrint, Invocation};
     use crate::subagent::tests::{assert_reaped, fixture_ceiling, wait_for_file, Fixture};
+    use chela_context::SessionStore;
     use chela_kernel::capability::{check_enforceable, Request};
     use chela_kernel::worker::DispatchId;
     use std::collections::HashMap;
@@ -1083,6 +1185,8 @@ mod tests {
                 taken: false,
                 progress: Arc::new(AtomicU64::new(0)),
                 last_seen: None,
+                session_id_file: f.dir.join("session-id"),
+                cwd: String::new(),
             },
         );
         let result = wait_result(&mut worker, &ExecHandle(13));
@@ -1409,6 +1513,7 @@ mod tests {
             result_file: dir.join("result.json"),
             stdout_file: dir.join("stdout.log"),
             stderr_file: dir.join("stderr.log"),
+            session_id_file: dir.join("session-id"),
         };
         let held = |name: &str, body: &str| {
             let file = std::fs::File::create(dir.join(name)).expect("held file");
@@ -1471,5 +1576,454 @@ mod tests {
         assert_eq!(result.cost.usd, None, "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(15), "not the stall");
         assert_reaped(&f);
+    }
+
+    // ---- P6-e2b: parent nudge delivery (N5–N13) ----
+
+    /// A fixture child that stays alive until the test cancels and reaps it (R1 CI race:
+    /// `exit 0` let the dispatch thread drop its scratch dir before the test wrote the
+    /// session-id file there).
+    const ALIVE_CHILD: &str = "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30\n";
+
+    fn nudge_ctx(job: &Job, n: u32, stalled_ms: u64) -> NudgeCtx {
+        NudgeCtx {
+            task_id: job.task_id,
+            dispatch_id: job.dispatch_id.clone(),
+            n,
+            stalled_ms,
+        }
+    }
+
+    fn session_id_path(worker: &ExecWorker<ChelaPrint>, handle: &ExecHandle) -> PathBuf {
+        worker.slots[&handle.0].session_id_file.clone()
+    }
+
+    fn slot_cwd(worker: &ExecWorker<ChelaPrint>, handle: &ExecHandle) -> String {
+        worker.slots[&handle.0].cwd.clone()
+    }
+
+    /// The single `mail_messages` row in `db`.
+    fn only_mail_row(db: &Path) -> mailbox::MailRow {
+        let db = rusqlite::Connection::open(db).expect("open db");
+        let mut stmt = db
+            .prepare("SELECT id FROM mail_messages ORDER BY id")
+            .expect("prepare");
+        let ids: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))
+            .expect("query")
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(ids.len(), 1, "exactly one mail row: {ids:?}");
+        mailbox::get(&db, ids[0])
+            .expect("get mail")
+            .expect("row exists")
+    }
+
+    fn mail_row_count(db: &Path) -> i64 {
+        let db = rusqlite::Connection::open(db).expect("open db");
+        db.query_row("SELECT COUNT(*) FROM mail_messages", [], |r| r.get(0))
+            .expect("count")
+    }
+
+    /// Cancel a test's still-running child and prove it was stopped and reaped.
+    fn stop_and_reap<K: ExecKind>(worker: &mut ExecWorker<K>, handle: &ExecHandle, f: &Fixture) {
+        // Wait for the child to record its pid before cancelling: cancelling first would
+        // race the shell's `echo $$ > .../pid`, leaving assert_reaped nothing to check.
+        wait_for_file(&f.dir.join("pid"));
+        assert_eq!(worker.cancel(handle), Ok(()));
+        let r = wait_result_n(worker, handle, 20);
+        assert_eq!(r.status, WorkerStatus::Stopped, "{r:?}");
+        assert_reaped(f);
+    }
+
+    /// N5 (B5): the child has not written its session-id file yet -> `no-session-yet`.
+    #[test]
+    fn p6e2b_n5_missing_session_id_file_is_no_session_yet() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
+        let f = Fixture::new("p6e2b-n5", ALIVE_CHILD);
+        let mut worker = worker_for(&f, None);
+        let job = job(5, &spec("look", None));
+        let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
+        let _parent = SessionStore::open_or_create(
+            &home.path().join("sessions.db"),
+            "m",
+            &slot_cwd(&worker, &handle),
+        )
+        .expect("store");
+        let path = session_id_path(&worker, &handle);
+        assert!(!path.exists(), "the child has written nothing");
+        assert_eq!(
+            worker.nudge(&handle, &nudge_ctx(&job, 1, 1000)),
+            NudgeOutcome::Failed("no-session-yet".to_owned())
+        );
+        stop_and_reap(&mut worker, &handle, &f);
+    }
+
+    /// N6 (B6): empty, over 128 bytes, or bytes outside `[A-Za-z0-9_-]` -> `bad-session-id`.
+    #[test]
+    fn p6e2b_n6_bad_session_id_content_is_bad_session_id() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
+        let f = Fixture::new("p6e2b-n6", ALIVE_CHILD);
+        let mut worker = worker_for(&f, None);
+        let job = job(6, &spec("look", None));
+        let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
+        let _parent = SessionStore::open_or_create(
+            &home.path().join("sessions.db"),
+            "m",
+            &slot_cwd(&worker, &handle),
+        )
+        .expect("store");
+        let path = session_id_path(&worker, &handle);
+        let cases: [Vec<u8>; 6] = [
+            Vec::new(),
+            b"abc$def".to_vec(),
+            b"abc def".to_vec(),
+            b"line\n".to_vec(),
+            b"abc\xff".to_vec(),
+            vec![b'a'; SESSION_ID_MAX + 1],
+        ];
+        for bytes in cases {
+            std::fs::write(&path, &bytes).expect("write session id");
+            assert_eq!(
+                worker.nudge(&handle, &nudge_ctx(&job, 1, 1000)),
+                NudgeOutcome::Failed("bad-session-id".to_owned()),
+                "bytes {bytes:?}"
+            );
+        }
+        stop_and_reap(&mut worker, &handle, &f);
+    }
+
+    /// N7 (B7): a symlink (live or dangling) or a non-regular file at the session-id path is
+    /// refused as `bad-session-id`, never followed.
+    #[test]
+    fn p6e2b_n7_symlink_or_non_regular_session_id_file_is_bad_session_id() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
+        let f = Fixture::new("p6e2b-n7", ALIVE_CHILD);
+        let mut worker = worker_for(&f, None);
+        let job = job(7, &spec("look", None));
+        let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
+        let parent = SessionStore::open_or_create(
+            &home.path().join("sessions.db"),
+            "m",
+            &slot_cwd(&worker, &handle),
+        )
+        .expect("store");
+        let path = session_id_path(&worker, &handle);
+        let target = f.dir.join("target-id");
+        std::fs::write(&target, parent.session_id()).expect("target");
+        std::os::unix::fs::symlink(&target, &path).expect("symlink");
+        assert_eq!(
+            worker.nudge(&handle, &nudge_ctx(&job, 1, 1000)),
+            NudgeOutcome::Failed("bad-session-id".to_owned()),
+            "live symlink"
+        );
+        std::fs::remove_file(&target).expect("unlink target");
+        assert_eq!(
+            worker.nudge(&handle, &nudge_ctx(&job, 1, 1000)),
+            NudgeOutcome::Failed("bad-session-id".to_owned()),
+            "dangling symlink"
+        );
+        std::fs::remove_file(&path).expect("unlink");
+        std::fs::create_dir(&path).expect("dir at path");
+        assert_eq!(
+            worker.nudge(&handle, &nudge_ctx(&job, 1, 1000)),
+            NudgeOutcome::Failed("bad-session-id".to_owned()),
+            "directory at path"
+        );
+        stop_and_reap(&mut worker, &handle, &f);
+    }
+
+    /// N8 (B8): a missing sessions DB, or a non-file at its path, -> `no-store`.
+    #[test]
+    fn p6e2b_n8_missing_or_non_file_store_is_no_store() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
+        let f = Fixture::new("p6e2b-n8", ALIVE_CHILD);
+        let mut worker = worker_for(&f, None);
+        let job = job(8, &spec("look", None));
+        let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
+        let path = session_id_path(&worker, &handle);
+        std::fs::write(&path, "abc123").expect("session id");
+        assert_eq!(
+            worker.nudge(&handle, &nudge_ctx(&job, 1, 1000)),
+            NudgeOutcome::Failed("no-store".to_owned()),
+            "no sessions DB"
+        );
+        std::fs::create_dir(home.path().join("sessions.db")).expect("dir as store");
+        assert_eq!(
+            worker.nudge(&handle, &nudge_ctx(&job, 1, 1000)),
+            NudgeOutcome::Failed("no-store".to_owned()),
+            "sessions.db is a directory"
+        );
+        stop_and_reap(&mut worker, &handle, &f);
+    }
+
+    /// N9 (B9): an id not in the store, or one stored in another cwd, -> `unknown-session`.
+    #[test]
+    fn p6e2b_n9_unknown_or_other_cwd_session_is_unknown_session() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
+        let f = Fixture::new("p6e2b-n9", ALIVE_CHILD);
+        let mut worker = worker_for(&f, None);
+        let job = job(9, &spec("look", None));
+        let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
+        let other = SessionStore::open_or_create(
+            &home.path().join("sessions.db"),
+            "m",
+            "/nonexistent-p6e2b-other-cwd",
+        )
+        .expect("store");
+        let path = session_id_path(&worker, &handle);
+        std::fs::write(&path, other.session_id()).expect("other session id");
+        assert_eq!(
+            worker.nudge(&handle, &nudge_ctx(&job, 1, 1000)),
+            NudgeOutcome::Failed("unknown-session".to_owned()),
+            "session in another cwd"
+        );
+        std::fs::write(&path, "nosuchsession").expect("unknown session id");
+        assert_eq!(
+            worker.nudge(&handle, &nudge_ctx(&job, 1, 1000)),
+            NudgeOutcome::Failed("unknown-session".to_owned()),
+            "id not in the store"
+        );
+        stop_and_reap(&mut worker, &handle, &f);
+    }
+
+    /// N10 (B10): any other mail failure is the closed `mail-error` token.
+    #[test]
+    fn p6e2b_n10_other_mail_error_is_mail_error() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
+        let f = Fixture::new("p6e2b-n10", ALIVE_CHILD);
+        let mut worker = worker_for(&f, None);
+        let job = job(10, &spec("look", None));
+        let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
+        let path = session_id_path(&worker, &handle);
+        std::fs::write(&path, "abc123").expect("session id");
+        std::fs::write(
+            home.path().join("sessions.db"),
+            "this is not a sqlite database file at all, only garbage bytes padded past one hundred bytes so sqlite refuses it instead of treating it as empty",
+        )
+        .expect("garbage db");
+        assert_eq!(
+            worker.nudge(&handle, &nudge_ctx(&job, 1, 1000)),
+            NudgeOutcome::Failed("mail-error".to_owned())
+        );
+        stop_and_reap(&mut worker, &handle, &f);
+    }
+
+    /// N11 (B11): a delivered nudge writes one mail row addressed to the child's session with
+    /// the fixed body, dedupe key `nudge:<dispatch_id>:<n>` and no path or secret.
+    #[test]
+    fn p6e2b_n11_nudge_mails_the_childs_session_once_with_fixed_text() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
+        let f = Fixture::new("p6e2b-n11", ALIVE_CHILD);
+        let mut worker = worker_for(&f, None);
+        let job = job(11, &spec("look", None));
+        let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
+        let cwd = slot_cwd(&worker, &handle);
+        let parent = SessionStore::open_or_create(&home.path().join("sessions.db"), "m", &cwd)
+            .expect("store");
+        let path = session_id_path(&worker, &handle);
+        std::fs::write(&path, parent.session_id()).expect("session id");
+        let ctx = nudge_ctx(&job, 1, 2500);
+        assert_eq!(worker.nudge(&handle, &ctx), NudgeOutcome::Delivered);
+        let db_path = home.path().join("sessions.db");
+        let row = only_mail_row(&db_path);
+        assert_eq!(
+            row.body,
+            "[supervisor nudge 1] no progress seen recently. Continue the task, or finish and report your result."
+        );
+        assert!(!row.body.contains("SECRET"), "{}", row.body);
+        assert!(
+            !row.body.contains(f.dir.to_string_lossy().as_ref()),
+            "no path in the body: {}",
+            row.body
+        );
+        assert_eq!(row.addressed_session_id, parent.session_id());
+        assert_eq!(row.sender, "supervisor");
+        assert_eq!(row.cwd, cwd);
+        assert!(!row.cross_cwd);
+        assert_eq!(
+            row.dedupe_key.as_deref(),
+            Some(format!("nudge:{}:1", job.dispatch_id).as_str())
+        );
+        assert_eq!(row.state, mailbox::MailState::Pending);
+        stop_and_reap(&mut worker, &handle, &f);
+    }
+
+    /// N12 (B12): the same `(dispatch_id, n)` sent twice is `Delivered` both times and still
+    /// one row (dedupe reuse).
+    #[test]
+    fn p6e2b_n12_repeated_nudge_same_dispatch_is_delivered_and_one_row() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
+        let f = Fixture::new("p6e2b-n12", ALIVE_CHILD);
+        let mut worker = worker_for(&f, None);
+        let job = job(12, &spec("look", None));
+        let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
+        let cwd = slot_cwd(&worker, &handle);
+        let parent = SessionStore::open_or_create(&home.path().join("sessions.db"), "m", &cwd)
+            .expect("store");
+        let path = session_id_path(&worker, &handle);
+        std::fs::write(&path, parent.session_id()).expect("session id");
+        let ctx = nudge_ctx(&job, 1, 1500);
+        assert_eq!(worker.nudge(&handle, &ctx), NudgeOutcome::Delivered);
+        assert_eq!(worker.nudge(&handle, &ctx), NudgeOutcome::Delivered);
+        let db_path = home.path().join("sessions.db");
+        assert_eq!(mail_row_count(&db_path), 1, "dedupe keeps one row");
+        let row = only_mail_row(&db_path);
+        assert_eq!(
+            row.dedupe_key.as_deref(),
+            Some(format!("nudge:{}:1", job.dispatch_id).as_str())
+        );
+        stop_and_reap(&mut worker, &handle, &f);
+    }
+
+    /// N12b (R1 I1): the same `(dispatch_id, n)` nudged with a different measured stall is
+    /// still `Delivered` twice and one row, because the body depends on `n` only (a body
+    /// carrying the stall would be a `DedupeConflict`).
+    #[test]
+    fn p6e2b_n12b_same_dispatch_n_with_different_stalled_ms_is_delivered_and_one_row() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
+        let f = Fixture::new("p6e2b-n12b", ALIVE_CHILD);
+        let mut worker = worker_for(&f, None);
+        let job = job(12, &spec("look", None));
+        let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
+        let cwd = slot_cwd(&worker, &handle);
+        let parent = SessionStore::open_or_create(&home.path().join("sessions.db"), "m", &cwd)
+            .expect("store");
+        let path = session_id_path(&worker, &handle);
+        std::fs::write(&path, parent.session_id()).expect("session id");
+        let first = nudge_ctx(&job, 1, 1000);
+        let later = nudge_ctx(&job, 1, 1500);
+        assert_eq!(worker.nudge(&handle, &first), NudgeOutcome::Delivered);
+        assert_eq!(worker.nudge(&handle, &later), NudgeOutcome::Delivered);
+        let db_path = home.path().join("sessions.db");
+        assert_eq!(
+            mail_row_count(&db_path),
+            1,
+            "a stalled_ms change must not create a second row"
+        );
+        let row = only_mail_row(&db_path);
+        assert_eq!(
+            row.body,
+            "[supervisor nudge 1] no progress seen recently. Continue the task, or finish and report your result."
+        );
+        assert_eq!(
+            row.dedupe_key.as_deref(),
+            Some(format!("nudge:{}:1", job.dispatch_id).as_str())
+        );
+        stop_and_reap(&mut worker, &handle, &f);
+    }
+
+    /// A kind that keeps the default `session_id_file() == false` (no opt-in).
+    struct NoOptIn {
+        bin: PathBuf,
+    }
+
+    impl ExecKind for NoOptIn {
+        fn name(&self) -> &'static str {
+            "exec-nooptin"
+        }
+
+        fn program(&self) -> &Path {
+            &self.bin
+        }
+
+        fn enforces(&self) -> Enforces {
+            Enforces::ALL
+        }
+
+        fn invocation(&self, _spec: &ExecSpec, _paths: &ExecPaths, _job: &Job) -> Invocation {
+            Invocation::default()
+        }
+
+        fn decode(&self, _exit: Option<i32>, _paths: &ExecPaths) -> Result<WorkerResult, String> {
+            Err("no result".to_owned())
+        }
+    }
+
+    /// N13 (B13): a kind without opt-in stays `Unsupported` and an unknown handle is
+    /// `Failed("unknown-handle")`; `ChelaPrint` opts in and passes `CHELA_SESSION_ID_FILE`.
+    #[test]
+    fn p6e2b_n13_kind_without_opt_in_is_unsupported_and_unknown_handle_fails() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
+        let f = Fixture::new("p6e2b-n13", ALIVE_CHILD);
+        let job_13 = job(13, &spec("look", None));
+        let paths = ExecPaths {
+            prompt_file: f.dir.join("prompt.md"),
+            result_file: f.dir.join("result.json"),
+            stdout_file: f.dir.join("stdout.log"),
+            stderr_file: f.dir.join("stderr.log"),
+            session_id_file: f.dir.join("session-id"),
+        };
+        let spec_13 = ExecSpec {
+            caps: None,
+            prompt: "look".to_owned(),
+            model: None,
+        };
+        let chela = ChelaPrint::new(f.dir.join("fake-chela"));
+        assert!(chela.session_id_file(), "ChelaPrint opts in");
+        let inv = chela.invocation(&spec_13, &paths, &job_13);
+        assert!(
+            inv.env.iter().any(|(k, v)| {
+                k == "CHELA_SESSION_ID_FILE"
+                    && v.to_str() == Some(paths.session_id_file.to_string_lossy().as_ref())
+            }),
+            "opt-in passes the scratch file: {:?}",
+            inv.env
+        );
+        let mut worker = ExecWorker::new(NoOptIn {
+            bin: f.dir.join("fake-chela"),
+        });
+        let handle = worker.dispatch(&job_13, grant_for(&f)).expect("dispatch");
+        assert_eq!(
+            worker.nudge(&handle, &nudge_ctx(&job_13, 1, 1000)),
+            NudgeOutcome::Unsupported
+        );
+        assert_eq!(
+            worker.nudge(&ExecHandle(999), &nudge_ctx(&job_13, 1, 1000)),
+            NudgeOutcome::Failed("unknown-handle".to_owned())
+        );
+        assert_eq!(
+            worker.heartbeat(&handle),
+            Liveness::Alive { progressed: true }
+        );
+        stop_and_reap(&mut worker, &handle, &f);
+    }
+
+    /// `wait_result` for any kind.
+    fn wait_result_n<K: ExecKind>(
+        worker: &mut ExecWorker<K>,
+        handle: &ExecHandle,
+        secs: u64,
+    ) -> WorkerResult {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            match worker.collect(handle) {
+                Collected::Result(result) => return result,
+                Collected::NotReady => {}
+                other => panic!("unexpected collection: {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "worker did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
