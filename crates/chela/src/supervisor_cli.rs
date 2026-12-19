@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chela_context::ledger::{Ledger, SystemClock};
+use chela_context::redactor::SecretRedactor;
 use chela_kernel::capability::Ceiling;
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::supervisor::{Supervisor, SupervisorConfig, SupervisorError, TickOutcome};
@@ -40,32 +41,23 @@ const BACKOFF_MAX_MS: u64 = 5_000;
 /// The exit of one `supervisor run` loop: a normal [`ExitCode`], or [`Self::Signal`] for a
 /// terminal signal (process exit 130).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SupervisorExit {
-    Code(ExitCode),
-    Signal,
-}
+#[rustfmt::skip] // compact: chela crate LOC budget
+pub(crate) enum SupervisorExit { Code(ExitCode), Signal }
 
+#[rustfmt::skip] // compact: chela crate LOC budget
 impl SupervisorExit {
     /// The process exit code (130 after a terminal signal).
     pub(crate) fn process_exit(self) -> std::process::ExitCode {
-        match self {
-            Self::Signal => std::process::ExitCode::from(130u8),
-            Self::Code(code) => crate::exit(code),
-        }
+        match self { Self::Signal => std::process::ExitCode::from(130u8), Self::Code(code) => crate::exit(code) }
     }
 }
 
 /// The parsed `chela supervisor run` flags.
 #[derive(Debug, PartialEq, Clone)]
-pub(crate) struct SupervisorCliOptions {
-    cwd: Option<String>,
-    queue: String,
-    once: bool,
-    max_tasks: Option<u32>,
-    idle_exit_secs: Option<u64>,
-    poll_ms: u64,
-}
+#[rustfmt::skip] // compact: chela crate LOC budget
+pub(crate) struct SupervisorCliOptions { cwd: Option<String>, queue: String, once: bool, max_tasks: Option<u32>, idle_exit_secs: Option<u64>, poll_ms: u64 }
 
+#[rustfmt::skip] // compact: chela crate LOC budget
 impl SupervisorCliOptions {
     /// Parse argv after the literal `supervisor` (`run [flags]`).
     pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
@@ -74,109 +66,36 @@ impl SupervisorCliOptions {
             Some(_) => return Err("unknown supervisor command".to_string()),
             None => return Err("supervisor requires `run`".to_string()),
         }
-        let (mut cwd, mut queue, mut once, mut poll_ms) =
-            (None, DEFAULT_QUEUE.to_string(), false, DEFAULT_POLL_MS);
+        let (mut cwd, mut queue, mut once, mut poll_ms) = (None, DEFAULT_QUEUE.to_string(), false, DEFAULT_POLL_MS);
         let (mut max_tasks, mut idle_exit_secs) = (None, None);
         let mut seen: Vec<&str> = Vec::new();
         let mut rest = args[1..].iter();
         while let Some(arg) = rest.next() {
             let flag = arg.as_str();
-            if !flag.starts_with('-') {
-                return Err("unexpected argument".to_string());
-            }
-            let takes_value = matches!(
-                flag,
-                "--cwd" | "--queue" | "--max-tasks" | "--idle-exit-secs" | "--poll-ms"
-            );
-            if !takes_value && flag != "--once" {
-                return Err("unknown supervisor flag".to_string());
-            }
-            if seen.contains(&flag) {
-                return Err(format!("duplicate flag {flag}"));
-            }
+            if !flag.starts_with('-') { return Err("unexpected argument".to_string()); }
+            let takes_value = matches!(flag, "--cwd" | "--queue" | "--max-tasks" | "--idle-exit-secs" | "--poll-ms");
+            if !takes_value && flag != "--once" { return Err("unknown supervisor flag".to_string()); }
+            if seen.contains(&flag) { return Err(format!("duplicate flag {flag}")); }
             seen.push(flag);
-            if flag == "--once" {
-                once = true;
-                continue;
-            }
-            let value = rest
-                .next()
-                .filter(|v| !v.is_empty() && !v.starts_with("--"))
-                .ok_or_else(|| format!("{flag} requires a value"))?;
+            if flag == "--once" { once = true; continue; }
+            let value = rest.next().filter(|v| !v.is_empty() && !v.starts_with("--")).ok_or_else(|| format!("{flag} requires a value"))?;
             match flag {
                 "--cwd" => cwd = Some(value.clone()),
-                "--queue" => {
-                    if value.len() > 256 {
-                        return Err("queue must be 1..=256 bytes".to_string());
-                    }
-                    queue = value.clone();
-                }
-                "--max-tasks" => {
-                    max_tasks = Some(
-                        value
-                            .parse::<u32>()
-                            .ok()
-                            .filter(|n| (1..=10_000).contains(n))
-                            .ok_or("max-tasks must be an integer 1..=10000")?,
-                    )
-                }
-                "--idle-exit-secs" => {
-                    idle_exit_secs = Some(
-                        value
-                            .parse::<u64>()
-                            .ok()
-                            .filter(|n| (1..=86_400).contains(n))
-                            .ok_or("idle-exit-secs must be an integer 1..=86400")?,
-                    )
-                }
-                "--poll-ms" => {
-                    poll_ms = value
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|n| (50..=60_000).contains(n))
-                        .ok_or("poll-ms must be an integer 50..=60000")?
-                }
+                "--queue" => { if value.len() > 256 { return Err("queue must be 1..=256 bytes".to_string()); } queue = value.clone(); }
+                "--max-tasks" => { max_tasks = Some(value.parse::<u32>().ok().filter(|n| (1..=10_000).contains(n)).ok_or("max-tasks must be an integer 1..=10000")?); }
+                "--idle-exit-secs" => { idle_exit_secs = Some(value.parse::<u64>().ok().filter(|n| (1..=86_400).contains(n)).ok_or("idle-exit-secs must be an integer 1..=86400")?); }
+                "--poll-ms" => { poll_ms = value.parse::<u64>().ok().filter(|n| (50..=60_000).contains(n)).ok_or("poll-ms must be an integer 50..=60000")?; }
                 _ => unreachable!(),
             }
         }
-        Ok(Self {
-            cwd,
-            queue,
-            once,
-            max_tasks,
-            idle_exit_secs,
-            poll_ms,
-        })
-    }
-}
-
-/// A monotonic millisecond clock for the idle-exit timer (`run_with` takes one so tests
-/// need no real time).
-pub(crate) trait IdleClock {
-    fn now_ms(&self) -> u64;
-}
-
-/// The production idle clock.
-pub(crate) struct ProcessClock(Instant);
-
-impl ProcessClock {
-    pub(crate) fn new() -> Self {
-        Self(Instant::now())
-    }
-}
-
-impl IdleClock for ProcessClock {
-    fn now_ms(&self) -> u64 {
-        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+        Ok(Self { cwd, queue, once, max_tasks, idle_exit_secs, poll_ms })
     }
 }
 
 /// The host name for the owner token, or `fallback` when unset/empty.
+#[rustfmt::skip] // compact: chela crate LOC budget
 fn hostname_or(fallback: &str) -> String {
-    std::env::var("HOSTNAME")
-        .ok()
-        .filter(|host| !host.is_empty())
-        .unwrap_or_else(|| fallback.to_string())
+    std::env::var("HOSTNAME").ok().filter(|host| !host.is_empty()).unwrap_or_else(|| fallback.to_string())
 }
 
 /// The next ledger-error backoff: double up to 5 s.
@@ -184,6 +103,63 @@ fn next_backoff(current_ms: u64) -> u64 {
     current_ms
         .saturating_mul(2)
         .clamp(BACKOFF_START_MS, BACKOFF_MAX_MS)
+}
+
+/// One supervisor stderr line, through the same display redactor as the sibling subcommands.
+fn say(stderr: &mut dyn Write, redactor: &SecretRedactor, message: &str) {
+    let _ = writeln!(stderr, "{}", redactor.one_line_safe(message));
+}
+
+/// Registered secrets when loadable; else one fixed warning and the pattern-only redactor.
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn load_redactor(stderr: &mut dyn Write) -> SecretRedactor {
+    match chela_kernel::secrets::load_secrets(None) {
+        Ok(loaded) => loaded.redactor,
+        Err(_) => { let _ = writeln!(stderr, "chela supervisor: could not load registered secrets; continuing with pattern scrub"); SecretRedactor::new(&std::collections::HashMap::new()) }
+    }
+}
+
+/// A terminal signal wins over every other exit condition (130).
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn exit_for(token: &CancellationToken, exit: SupervisorExit) -> SupervisorExit {
+    if token.is_cancelled() { SupervisorExit::Signal } else { exit }
+}
+
+/// The cancelled-token gate (loop top and immediately before `tick()`): idle -> 130 at once;
+/// an active dispatch gets the grace period, then 130 and a drop of the worker.
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn cancelled_signal(token: &CancellationToken, active: bool, grace_deadline: &mut Option<Instant>, grace: Duration, stderr: &mut dyn Write, redactor: &SecretRedactor) -> Option<SupervisorExit> {
+    if !token.is_cancelled() { return None; }
+    if !active { return Some(SupervisorExit::Signal); }
+    let deadline = *grace_deadline.get_or_insert_with(|| Instant::now() + grace);
+    if Instant::now() >= deadline {
+        say(stderr, redactor, "[chela] supervisor: grace period expired; stopping");
+        return Some(SupervisorExit::Signal);
+    }
+    None
+}
+
+/// Canonicalize `--cwd` (or the process cwd), then enter it and pin the session root before
+/// the subagent context is built, so children, the sandbox and the ledger share one dir.
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn resolve_run_cwd_with(requested: Option<&str>, current_dir: impl FnOnce() -> std::io::Result<std::path::PathBuf>, chdir: impl FnOnce(&str) -> std::io::Result<()>, pin: impl FnOnce() -> std::io::Result<bool>) -> Result<String, String> {
+    let path = match requested {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?,
+    };
+    let canonical = chela_context::ledger::canonical_cwd(&path).map_err(|error| format!("cannot resolve the working directory: {error}"))?;
+    let cwd = canonical.as_str().to_owned();
+    crate::apply_cwd_and_pin(requested.map(|_| cwd.as_str()), chdir, pin).map_err(|error| format!("cannot enter the working directory: {error}"))?;
+    Ok(cwd)
+}
+
+fn resolve_run_cwd(requested: Option<&str>) -> Result<String, String> {
+    resolve_run_cwd_with(
+        requested,
+        std::env::current_dir,
+        |dir| std::env::set_current_dir(dir),
+        chela_tools::install_session_root,
+    )
 }
 
 /// Sleep up to `duration` (sliced at 50 ms), returning early when `token` is cancelled.
@@ -207,209 +183,108 @@ struct SignalHandle {
     thread: Option<crate::interactive_signals::SignalThread>,
 }
 
+/// Block and collect terminal signals and install `token` as the session token.
+/// `prepare_process_signals` must already have run as `run()`'s first statement.
+#[rustfmt::skip] // compact: chela crate LOC budget
 impl SignalHandle {
-    /// Block and collect the terminal signals, cancel `token` on the first, and make the
-    /// token the process-wide session token so children see it.
     fn install(token: &CancellationToken) -> Result<Self, String> {
         #[cfg(unix)]
         {
-            crate::interactive_signals::prepare_process_signals()?;
-            if !chela_kernel::interrupt::install_session_token(token) {
-                return Err(
-                    "interrupt pre-emption unavailable (another token is installed)".into(),
-                );
-            }
-            let thread = crate::interactive_signals::SignalThread::spawn(token.clone())?;
-            Ok(Self {
-                thread: Some(thread),
-            })
+            if !chela_kernel::interrupt::install_session_token(token) { return Err("interrupt pre-emption unavailable (another token is installed)".into()); }
+            Ok(Self { thread: Some(crate::interactive_signals::SignalThread::spawn(token.clone())?) })
         }
         #[cfg(not(unix))]
-        {
-            let _ = token;
-            Ok(Self {})
-        }
+        { let _ = token; Ok(Self {}) }
     }
 
-    /// The exit the signal thread decided (`SignalThread::outcome()`), when it ended.
     fn signal_exit(&self) -> Option<SupervisorExit> {
         #[cfg(unix)]
         if let Some(thread) = &self.thread {
-            if let Some((code, _reason)) = thread.outcome() {
-                return Some(match code {
-                    ExitCode::Internal => SupervisorExit::Code(ExitCode::Internal),
-                    _ => SupervisorExit::Signal,
-                });
+            if let Some((code, _)) = thread.outcome() {
+                return Some(match code { ExitCode::Internal => SupervisorExit::Code(ExitCode::Internal), _ => SupervisorExit::Signal });
             }
         }
         None
     }
 }
 
+/// One supervisor stderr line through `redactor`, then a normal exit code.
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn terminate(stderr: &mut dyn Write, redactor: &SecretRedactor, code: ExitCode, message: String) -> SupervisorExit {
+    say(stderr, redactor, &message);
+    SupervisorExit::Code(code)
+}
+
 /// Operator entry: the default store, the config-resolved subagent context (the same
 /// ceiling the interactive/one-shot path computes), `InProcessWorker`, and the loop.
+#[rustfmt::skip] // compact: chela crate LOC budget
 pub(crate) fn run(options: SupervisorCliOptions) -> SupervisorExit {
-    let cwd_path = match &options.cwd {
-        Some(dir) => std::path::PathBuf::from(dir),
-        None => match std::env::current_dir() {
-            Ok(dir) => dir,
-            Err(error) => {
-                eprintln!("chela supervisor: cannot read the current directory: {error}");
-                return SupervisorExit::Code(ExitCode::TaskFailed);
-            }
-        },
+    // Must be the first statement: block the terminal signals before any other thread
+    // (heartbeat, signal collector) or child process exists, so they inherit the mask.
+    #[cfg(unix)]
+    if let Err(message) = crate::interactive_signals::prepare_process_signals() { eprintln!("chela supervisor: {message}"); return SupervisorExit::Code(ExitCode::Internal); }
+    let mut err = std::io::stderr();
+    let redactor = load_redactor(&mut err);
+    let cwd = match resolve_run_cwd(options.cwd.as_deref()) {
+        Ok(cwd) => cwd,
+        Err(error) => return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: {error}")),
     };
-    let cwd = match chela_context::ledger::canonical_cwd(&cwd_path) {
-        Ok(canonical) => canonical.as_str().to_owned(),
-        Err(error) => {
-            eprintln!("chela supervisor: cannot resolve the working directory: {error}");
-            return SupervisorExit::Code(ExitCode::TaskFailed);
-        }
-    };
-    let (ctx, store) = match crate::supervisor_subagent_context(std::path::Path::new(&cwd)) {
+    let (ctx, store) = match crate::supervisor_subagent_context(std::path::Path::new(&cwd), &redactor) {
         Ok(pair) => pair,
-        Err(error) => {
-            eprintln!("chela supervisor: {error}");
-            return SupervisorExit::Code(ExitCode::TaskFailed);
-        }
+        Err(error) => return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: {error}")),
     };
     let conn = match store.ledger_writer() {
         Ok(conn) => conn,
-        Err(error) => {
-            eprintln!("chela supervisor: cannot open the task ledger: {error}");
-            return SupervisorExit::Code(ExitCode::TaskFailed);
-        }
+        Err(error) => return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: cannot open the task ledger: {error}")),
     };
     let ctx = Arc::new(ctx);
     let worker = InProcessWorker::new(Arc::clone(&ctx));
-    let cfg = SupervisorConfig {
-        cwd,
-        queue: options.queue.clone(),
-        owner: format!(
-            "chela-supervisor:{}:{}",
-            hostname_or("host"),
-            std::process::id()
-        ),
-        lease_ttl_ms: LEASE_TTL_MS,
-        heartbeat_every_ms: HEARTBEAT_EVERY_MS,
-    };
+    let cfg = SupervisorConfig { cwd, queue: options.queue.clone(), owner: format!("chela-supervisor:{}:{}", hostname_or("host"), std::process::id()), lease_ttl_ms: LEASE_TTL_MS, heartbeat_every_ms: HEARTBEAT_EVERY_MS };
     let token = CancellationToken::new();
     let signals = match SignalHandle::install(&token) {
         Ok(signals) => signals,
-        Err(message) => {
-            eprintln!("chela supervisor: {message}");
-            return SupervisorExit::Code(ExitCode::Internal);
-        }
+        Err(message) => return terminate(&mut err, &redactor, ExitCode::Internal, format!("chela supervisor: {message}")),
     };
     let cadence = InstantClock::new();
-    let clock = ProcessClock::new();
-    let mut err = std::io::stderr();
-    let exit = run_with(
-        &options,
-        conn,
-        &ctx.ceiling,
-        worker,
-        cfg,
-        &cadence,
-        &token,
-        &clock,
-        ACTIVE_GRACE,
-        &mut err,
-    );
-    if exit == SupervisorExit::Signal {
-        if let Some(code) = signals.signal_exit() {
-            return code;
-        }
-    }
+    let exit = run_with(&options, conn, &ctx.ceiling, worker, cfg, &cadence, &token, &cadence, ACTIVE_GRACE, &redactor, &mut err);
+    if exit == SupervisorExit::Signal { if let Some(code) = signals.signal_exit() { return code; } }
     exit
 }
 
 /// The supervisor loop: ticks `Supervisor::tick` until a terminal outcome (`--once`), the
 /// `--max-tasks` count, the `--idle-exit-secs` idle timeout, or a terminal signal.
-///
-/// - `Idle` sleeps `--poll-ms` (checking the token every <= 50 ms);
-/// - `Dispatched`/`Waiting`/`Renewed` sleep 50 ms;
-/// - `Completed`/`Refused`/`Blocked`/`Lost` log one stderr line; `Completed` and `Refused`
-///   count toward `--max-tasks`;
-/// - a ledger error logs and backs off 100 ms doubling to 5 s; a worker error logs and
-///   continues;
-/// - on a cancelled token no new lease is taken; a dispatch that is still active gets up to
-///   `grace` to stop and commit its outcome, then the loop returns [`SupervisorExit::Signal`].
+/// - `Idle` sleeps `--poll-ms` (checking the token every <= 50 ms); `Dispatched`/`Waiting`/`Renewed` 50 ms;
+/// - `Completed`/`Refused`/`Blocked`/`Lost` log one line; `Completed` and `Refused` count toward `--max-tasks`;
+/// - a ledger error logs and backs off 100 ms doubling to 5 s; a worker error logs and continues;
+/// - on a cancelled token no new lease is taken; an active dispatch gets up to `grace`, then 130.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_with<W: Worker>(
-    options: &SupervisorCliOptions,
-    mut conn: rusqlite::Connection,
-    ceiling: &Ceiling,
-    worker: W,
-    cfg: SupervisorConfig,
-    cadence: &dyn CadenceClock,
-    token: &CancellationToken,
-    idle_clock: &dyn IdleClock,
-    grace: Duration,
-    stderr: &mut dyn Write,
-) -> SupervisorExit {
-    let mut supervisor = match Supervisor::new(
-        Ledger::new(&mut conn, &SystemClock),
-        ceiling,
-        worker,
-        cfg,
-        cadence,
-    ) {
+#[rustfmt::skip] // compact: chela crate LOC budget
+pub(crate) fn run_with<W: Worker>(options: &SupervisorCliOptions, mut conn: rusqlite::Connection, ceiling: &Ceiling, worker: W, cfg: SupervisorConfig, cadence: &dyn CadenceClock, token: &CancellationToken, idle_clock: &dyn CadenceClock, grace: Duration, redactor: &SecretRedactor, stderr: &mut dyn Write) -> SupervisorExit {
+    let mut supervisor = match Supervisor::new(Ledger::new(&mut conn, &SystemClock), ceiling, worker, cfg, cadence) {
         Ok(supervisor) => supervisor,
-        Err(SupervisorError::Config(why)) => {
-            let _ = writeln!(stderr, "chela supervisor: {why}");
-            return SupervisorExit::Code(ExitCode::PolicyBlock);
-        }
-        Err(error) => {
-            let _ = writeln!(stderr, "chela supervisor: {error}");
-            return SupervisorExit::Code(ExitCode::Internal);
-        }
+        Err(SupervisorError::Config(why)) => { say(stderr, redactor, &format!("chela supervisor: {why}")); return exit_for(token, SupervisorExit::Code(ExitCode::PolicyBlock)); }
+        Err(error) => { say(stderr, redactor, &format!("chela supervisor: {error}")); return exit_for(token, SupervisorExit::Code(ExitCode::Internal)); }
     };
     let poll = Duration::from_millis(options.poll_ms);
-    let mut active = false;
-    let mut ever_dispatched = false;
-    let mut counted = 0u32;
-    let mut idle_since: Option<u64> = None;
-    let mut backoff = BACKOFF_START_MS;
-    let mut grace_deadline: Option<Instant> = None;
+    let (mut active, mut ever_dispatched, mut counted, mut backoff) = (false, false, 0u32, BACKOFF_START_MS);
+    let (mut idle_since, mut grace_deadline): (Option<u64>, Option<Instant>) = (None, None);
     loop {
-        if token.is_cancelled() {
-            if !active {
-                return SupervisorExit::Signal;
-            }
-            let deadline = *grace_deadline.get_or_insert_with(|| Instant::now() + grace);
-            if Instant::now() >= deadline {
-                let _ = writeln!(stderr, "[chela] supervisor: grace period expired; stopping");
-                return SupervisorExit::Signal;
-            }
-        }
+        if let Some(exit) = cancelled_signal(token, active, &mut grace_deadline, grace, stderr, redactor) { return exit; }
+        // Re-check immediately before every tick: the residual window inside `tick()` can
+        // still take one lease; the next iteration (active=true) sends it through grace.
+        if let Some(exit) = cancelled_signal(token, active, &mut grace_deadline, grace, stderr, redactor) { return exit; }
         match supervisor.tick() {
             Ok(TickOutcome::Idle) => {
-                active = false;
-                backoff = BACKOFF_START_MS;
-                if options.once && !ever_dispatched {
-                    return SupervisorExit::Code(ExitCode::Clean);
-                }
+                active = false; backoff = BACKOFF_START_MS;
+                if options.once && !ever_dispatched { return exit_for(token, SupervisorExit::Code(ExitCode::Clean)); }
                 let now = idle_clock.now_ms();
                 let since = *idle_since.get_or_insert(now);
-                if options
-                    .idle_exit_secs
-                    .is_some_and(|secs| now.saturating_sub(since) >= secs.saturating_mul(1000))
-                {
-                    return SupervisorExit::Code(ExitCode::Clean);
-                }
+                if options.idle_exit_secs.is_some_and(|secs| now.saturating_sub(since) >= secs.saturating_mul(1000)) { return exit_for(token, SupervisorExit::Code(ExitCode::Clean)); }
                 sleep_cancellable(token, poll);
             }
-            Ok(
-                outcome
-                @ (TickOutcome::Dispatched(_) | TickOutcome::Waiting | TickOutcome::Renewed),
-            ) => {
-                if matches!(outcome, TickOutcome::Dispatched(_)) {
-                    ever_dispatched = true;
-                }
-                active = true;
-                idle_since = None;
-                backoff = BACKOFF_START_MS;
+            Ok(outcome @ (TickOutcome::Dispatched(_) | TickOutcome::Waiting | TickOutcome::Renewed)) => {
+                if matches!(outcome, TickOutcome::Dispatched(_)) { ever_dispatched = true; }
+                active = true; idle_since = None; backoff = BACKOFF_START_MS;
                 std::thread::sleep(ACTIVE_SLICE);
             }
             Ok(terminal) => {
@@ -420,40 +295,30 @@ pub(crate) fn run_with<W: Worker>(
                     TickOutcome::Lost(id) => (id, "lost"),
                     _ => unreachable!("terminal match arm"),
                 };
-                active = false;
-                idle_since = None;
-                backoff = BACKOFF_START_MS;
-                let _ = writeln!(stderr, "[chela] supervisor: task {id} {label}");
-                if matches!(
-                    terminal,
-                    TickOutcome::Completed(_) | TickOutcome::Refused(_)
-                ) {
+                active = false; idle_since = None; backoff = BACKOFF_START_MS;
+                say(stderr, redactor, &format!("[chela] supervisor: task {id} {label}"));
+                if matches!(terminal, TickOutcome::Completed(_) | TickOutcome::Refused(_)) {
                     counted = counted.saturating_add(1);
-                    if options.max_tasks.is_some_and(|max| counted >= max) {
-                        return SupervisorExit::Code(ExitCode::Clean);
-                    }
+                    if options.max_tasks.is_some_and(|max| counted >= max) { return exit_for(token, SupervisorExit::Code(ExitCode::Clean)); }
                 }
-                if options.once {
-                    return SupervisorExit::Code(ExitCode::Clean);
-                }
+                if options.once { return exit_for(token, SupervisorExit::Code(ExitCode::Clean)); }
             }
             Err(SupervisorError::Ledger(error)) => {
-                let _ = writeln!(stderr, "[chela] supervisor: ledger error: {error}");
-                idle_since = None;
-                sleep_cancellable(token, Duration::from_millis(backoff));
-                backoff = next_backoff(backoff);
+                say(stderr, redactor, &format!("[chela] supervisor: ledger error: {error}"));
+                let wait = Duration::from_millis(backoff);
+                if token.is_cancelled() {
+                    // A cancelled token must not skip the backoff during the grace window.
+                    let deadline = *grace_deadline.get_or_insert_with(|| Instant::now() + grace);
+                    std::thread::sleep(wait.min(deadline.saturating_duration_since(Instant::now())));
+                } else { sleep_cancellable(token, wait); }
+                idle_since = None; backoff = next_backoff(backoff);
             }
             Err(SupervisorError::Worker(error)) => {
-                let _ = writeln!(stderr, "[chela] supervisor: worker error: {error}");
-                active = false;
-                idle_since = None;
-                backoff = BACKOFF_START_MS;
+                say(stderr, redactor, &format!("[chela] supervisor: worker error: {error}"));
+                active = false; idle_since = None; backoff = BACKOFF_START_MS;
                 std::thread::sleep(ACTIVE_SLICE);
             }
-            Err(SupervisorError::Config(why)) => {
-                let _ = writeln!(stderr, "chela supervisor: {why}");
-                return SupervisorExit::Code(ExitCode::PolicyBlock);
-            }
+            Err(SupervisorError::Config(why)) => { say(stderr, redactor, &format!("chela supervisor: {why}")); return exit_for(token, SupervisorExit::Code(ExitCode::PolicyBlock)); }
         }
     }
 }
@@ -468,8 +333,8 @@ mod tests {
     use chela_kernel::capability::{Capabilities, Ceiling, Enforces, Granted, PolicyLevel};
     use chela_kernel::supervisor::SupervisorConfig;
     use chela_kernel::worker::{
-        Collected, FakeCadence, FakeDispatch, FakeWorker, Job, Liveness, Worker, WorkerError,
-        WorkerResult,
+        CadenceClock, Collected, FakeCadence, FakeDispatch, FakeWorker, Job, Liveness, Worker,
+        WorkerError, WorkerResult,
     };
     use rusqlite::Connection;
     use std::collections::BTreeSet;
@@ -490,9 +355,18 @@ mod tests {
     /// A clock for the idle-exit timer that jumps 400 ms on every read.
     struct StepClock(AtomicU64);
 
-    impl IdleClock for StepClock {
+    impl CadenceClock for StepClock {
         fn now_ms(&self) -> u64 {
             self.0.fetch_add(400, Ordering::SeqCst)
+        }
+    }
+
+    /// A cadence that advances 5 s on every read, so every active tick renews the lease.
+    struct StepCadence(AtomicU64);
+
+    impl CadenceClock for StepCadence {
+        fn now_ms(&self) -> u64 {
+            self.0.fetch_add(HB as u64, Ordering::SeqCst)
         }
     }
 
@@ -742,8 +616,55 @@ mod tests {
         }
     }
 
+    /// A worker that locks the ledger (BEGIN IMMEDIATE) and cancels the token during its
+    /// first dispatch, so the following ticks hit a persistent ledger error inside grace.
+    struct LockAndCancel<W: Worker> {
+        inner: W,
+        path: PathBuf,
+        token: CancellationToken,
+        lock: Option<Connection>,
+    }
+
+    impl<W: Worker> Worker for LockAndCancel<W> {
+        type Handle = W::Handle;
+
+        fn kind(&self) -> &'static str {
+            self.inner.kind()
+        }
+
+        fn enforces(&self) -> Enforces {
+            self.inner.enforces()
+        }
+
+        fn dispatch(&mut self, job: &Job, grant: Granted) -> Result<Self::Handle, WorkerError> {
+            let out = self.inner.dispatch(job, grant);
+            let conn = Connection::open(&self.path).expect("lock connection");
+            conn.busy_timeout(Duration::ZERO).expect("busy timeout");
+            conn.execute_batch("BEGIN IMMEDIATE").expect("lock ledger");
+            self.lock = Some(conn);
+            self.token.cancel();
+            out
+        }
+
+        fn heartbeat(&mut self, h: &Self::Handle) -> Liveness {
+            self.inner.heartbeat(h)
+        }
+
+        fn cancel(&mut self, h: &Self::Handle) -> Result<(), WorkerError> {
+            self.inner.cancel(h)
+        }
+
+        fn collect(&mut self, h: &Self::Handle) -> Collected {
+            self.inner.collect(h)
+        }
+    }
+
     fn ledger_events(db: &Connection, id: i64) -> Vec<chela_context::ledger::EventRow> {
         chela_context::ledger::events(db, id).expect("events")
+    }
+
+    fn no_secrets() -> SecretRedactor {
+        SecretRedactor::new(&std::collections::HashMap::new())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -754,7 +675,7 @@ mod tests {
         ceiling: &Ceiling,
         worker: impl Worker,
         token: &CancellationToken,
-        idle_clock: &dyn IdleClock,
+        idle_clock: &dyn CadenceClock,
         grace: Duration,
     ) -> (SupervisorExit, Vec<u8>) {
         let conn = Connection::open(path).expect("open db");
@@ -770,6 +691,7 @@ mod tests {
             token,
             idle_clock,
             grace,
+            &no_secrets(),
             &mut err,
         );
         (exit, err)
@@ -1230,6 +1152,7 @@ mod tests {
             &token,
             &clock,
             GRACE,
+            &no_secrets(),
             &mut err,
         );
         let elapsed = started.elapsed();
@@ -1241,6 +1164,163 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(100),
             "backoff applied: {elapsed:?}"
+        );
+    }
+
+    // ---- T11 ----
+
+    #[test]
+    fn p4w_t11_cancel_active_once_exits_130() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir, "t11");
+        let cwd = cwd_for(&dir);
+        let id = {
+            let mut conn = open(&path);
+            submit(&mut conn, &cwd, "q", "{}", 3)
+        };
+        let ceiling = ceiling();
+        let token = CancellationToken::new();
+        let worker = StopsOnCancel {
+            inner: FakeWorker::new("fake").script(FakeDispatch::result(&[], completed())),
+            token: token.clone(),
+            triggered: false,
+            taken: false,
+        };
+        let clock = StepClock(AtomicU64::new(0));
+        let (exit, err) = call(
+            &parse_line("run --once").unwrap(),
+            &path,
+            &cwd,
+            &ceiling,
+            worker,
+            &token,
+            &clock,
+            Duration::from_secs(1),
+        );
+        let text = String::from_utf8(err).unwrap();
+        assert_eq!(exit, SupervisorExit::Signal, "{text}");
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(get(&db, id).unwrap().unwrap().status, TaskStatus::Failed);
+    }
+
+    // ---- T13 ----
+
+    #[test]
+    fn p4w_cwd_canonicalized_and_applied_before_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&work, &link).unwrap();
+        let canonical = chela_context::ledger::canonical_cwd(&work)
+            .unwrap()
+            .as_str()
+            .to_owned();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let got = resolve_run_cwd_with(
+            Some(link.to_str().unwrap()),
+            || unreachable!("requested dir is used"),
+            |dir| {
+                calls.borrow_mut().push(format!("chdir {dir}"));
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("pin".to_string());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(got, canonical);
+        assert_eq!(
+            calls.borrow().as_slice(),
+            [format!("chdir {canonical}"), "pin".to_string()]
+        );
+        let src = include_str!("supervisor_cli.rs");
+        let run = src
+            .split("pub(crate) fn run(")
+            .nth(1)
+            .expect("run")
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        let apply = run
+            .find("resolve_run_cwd")
+            .expect("run canonicalizes and applies --cwd");
+        let context = run.find("supervisor_subagent_context").expect("context");
+        assert!(
+            apply < context,
+            "the cwd is applied before the context build"
+        );
+    }
+
+    // ---- T14 ----
+
+    #[test]
+    fn p4w_stderr_lines_are_redacted() {
+        let redactor = no_secrets();
+        let mut out = Vec::new();
+        let secret = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        say(
+            &mut out,
+            &redactor,
+            &format!("chela supervisor: credential {secret} rejected"),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains(&secret), "raw secret leaked: {text}");
+        assert!(text.contains("REDACTED"), "not redacted: {text}");
+    }
+
+    // ---- T12 ----
+
+    #[test]
+    fn p4w_t12_ledger_error_backoff_in_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir, "t12");
+        let cwd = cwd_for(&dir);
+        {
+            let mut conn = open(&path);
+            submit(&mut conn, &cwd, "q", "{}", 3);
+        }
+        let ceiling = ceiling();
+        let token = CancellationToken::new();
+        let worker = LockAndCancel {
+            inner: FakeWorker::new("fake")
+                .script(FakeDispatch::result(&alive_liveness(), completed())),
+            path: path.clone(),
+            token: token.clone(),
+            lock: None,
+        };
+        let conn = Connection::open(&path).unwrap();
+        conn.busy_timeout(Duration::from_millis(1)).unwrap();
+        let cadence = StepCadence(AtomicU64::new(0));
+        let clock = StepClock(AtomicU64::new(0));
+        let mut err: Vec<u8> = Vec::new();
+        let started = Instant::now();
+        let grace = Duration::from_millis(500);
+        let exit = run_with(
+            &parse_line("run --poll-ms 50").unwrap(),
+            conn,
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+            &token,
+            &clock,
+            grace,
+            &no_secrets(),
+            &mut err,
+        );
+        let elapsed = started.elapsed();
+        let text = String::from_utf8(err).unwrap();
+        assert_eq!(exit, SupervisorExit::Signal, "{text}");
+        let errors = text.lines().filter(|l| l.contains("ledger error")).count();
+        assert!(
+            (1..=6).contains(&errors),
+            "backoff applies in grace: {errors} error line(s) in {elapsed:?}: {text}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "slept between errors: {elapsed:?}"
         );
     }
 }

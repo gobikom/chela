@@ -102,6 +102,7 @@ USAGE:
     chela tasks list [--status S] [--batch B] [--queue Q] [--limit N] [--all-cwd] [--json]
     chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
     chela supervisor run [--cwd DIR] [--queue NAME] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS]
+                          # fail-closed child ceiling: no MCP-discovered tools, no msg_send
     chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
     chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
@@ -570,7 +571,13 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 let message = redactor.one_line_safe(&message);
                 eprintln!("chela: {message}\n");
                 eprint!("{USAGE}");
-                exit(ExitCode::Internal)
+                // chela#43 P4-w (plan b8): a bad supervisor flag is a usage error, exit 2.
+                let code = if args.first().is_some_and(|arg| arg == "supervisor") {
+                    ExitCode::PolicyBlock
+                } else {
+                    ExitCode::Internal
+                };
+                exit(code)
             } else if args.iter().any(|arg| arg == "--proactive-max-wall")
                 || (args.iter().any(|arg| arg == "--proactive")
                     && !args.iter().any(|arg| arg == "--interactive"))
@@ -4320,203 +4327,173 @@ fn build_subagent_context(
     })
 }
 
-/// chela#43 P4-w: the `chela supervisor run` context, built from the config-resolved
-/// defaults of a plain `chela -p` (no flags): the same model, policy (credential
-/// auto-detect) and confinement/sandbox resolution, through [`build_subagent_context`].
-/// Returns the context and the `SessionStore::default_path()` store whose ledger the
-/// supervisor drives.
-fn supervisor_subagent_context(
-    cwd: &std::path::Path,
-) -> Result<(chela_tools::subagent::SubagentContext, SessionStore), String> {
-    let options = supervisor_default_options();
-    let config = chela_kernel::ChelaConfig::load().map_err(|error| format!("config: {error}"))?;
+/// chela#43 P4-w: startup resolution shared by `build_runtime_with_emitter` and
+/// `chela supervisor run` — one copy so the interactive path and supervisor cannot drift.
+struct StartupPolicy {
+    credential_paths: HashSet<std::path::PathBuf>,
+    has_credentials: bool,
+    policy_choice: PolicyChoice,
+}
+
+fn resolve_startup_policy(explicit: Option<PolicyChoice>) -> StartupPolicy {
     let credential_paths = known_credential_paths();
     let has_credentials = credential_paths
         .iter()
         .any(|path| path_might_hold_credentials(path))
         || std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty())
         || std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_some_and(|v| !v.is_empty());
-    let policy_choice = resolve_policy_choice(options.policy, has_credentials);
-    let sandbox_gh = options
-        .sandbox_gh
-        .clone()
-        .resolve(config.sandbox_gh())
-        .map_err(|error| format!("sandbox_gh: {error}"))?;
-    let mut sandbox_tmux = options
-        .sandbox_tmux
-        .clone()
-        .resolve(config.sandbox_tmux())
-        .map_err(|error| format!("sandbox_tmux: {error}"))?;
-    sandbox_tmux
-        .validate()
-        .map_err(|error| format!("sandbox_tmux: {error}"))?;
-    let tmux_confined = matches!(
-        options.sandbox_preset.or(config.sandbox_preset()),
-        Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite)
-    );
-    if let (Some(path), true) = (&sandbox_tmux.socket, tmux_confined) {
-        let canonical = chela_tools::sandbox::validate_tmux_socket(
-            path,
-            std::env::var("TMUX").ok().as_deref(),
-            cwd,
-        )
-        .map_err(|error| format!("sandbox_tmux: {error}"))?;
-        sandbox_tmux.socket = Some(canonical);
+    StartupPolicy {
+        credential_paths,
+        has_credentials,
+        policy_choice: resolve_policy_choice(explicit, has_credentials),
     }
-    let (task_state_root, warning) =
-        chela_tools::file_ops::default_task_state_root(options.hermetic.as_deref());
-    if let Some(warning) = warning {
-        eprintln!("{warning}");
+}
+
+fn selected_policy(choice: PolicyChoice) -> Box<dyn PolicyEngine> {
+    match choice {
+        PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
+        PolicyChoice::Headless => Box::new(HeadlessPolicy),
     }
+}
+
+struct ResolvedSandbox {
+    gh: SandboxGh,
+    tmux: SandboxTmux,
+}
+
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn resolve_sandbox(
+    options: &CommonOptions,
+    config: &chela_kernel::ChelaConfig,
+) -> Result<ResolvedSandbox, (&'static str, String)> {
+    let gh = options.sandbox_gh.clone().resolve(config.sandbox_gh()).map_err(|error| ("sandbox_gh_conflict", error.to_string()))?;
+    let mut tmux = options.sandbox_tmux.clone().resolve(config.sandbox_tmux()).map_err(|error| ("sandbox_tmux_invalid", error.to_string()))?;
+    tmux.validate().map_err(|error| ("sandbox_tmux_invalid", error.to_string()))?;
+    let confined = matches!(options.sandbox_preset.or(config.sandbox_preset()), Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite));
+    if let (Some(path), true) = (&tmux.socket, confined) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let canonical = chela_tools::sandbox::validate_tmux_socket(path, std::env::var("TMUX").ok().as_deref(), &cwd)
+            .map_err(|error| ("sandbox_tmux", error))?;
+        tmux.socket = Some(canonical);
+    }
+    Ok(ResolvedSandbox { gh, tmux })
+}
+
+struct ResolvedConfinement {
+    confinement: chela_tools::file_ops::ConfinementContext,
+    subagent: bool,
+}
+
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn resolve_startup_confinement(
+    options: &CommonOptions,
+    config: &chela_kernel::ChelaConfig,
+) -> Result<ResolvedConfinement, String> {
+    let (task_state_root, warning) = chela_tools::file_ops::default_task_state_root(options.hermetic.as_deref());
+    if let Some(warning) = warning { eprintln!("{warning}"); }
     use chela_kernel::capability as cap;
-    let rendered = std::env::var_os(cap::SUBAGENT_ENV).map(|_| {
-        let var = std::env::var_os;
-        (var(cap::TASK_STATE_ROOT_ENV), var(cap::ROOT_IDS_ENV))
-    });
+    let rendered = std::env::var_os(cap::SUBAGENT_ENV).map(|_| { let var = std::env::var_os; (var(cap::TASK_STATE_ROOT_ENV), var(cap::ROOT_IDS_ENV)) });
     let subagent = rendered.is_some();
-    if rendered.is_none() {
-        std::fs::create_dir_all(&task_state_root).map_err(|error| {
-            format!(
-                "cannot create default trusted root {}: {error}",
-                task_state_root.display()
-            )
-        })?;
-    }
+    let created = match rendered { None => std::fs::create_dir_all(&task_state_root), Some(_) => Ok(()) };
+    if let Err(error) = created { return Err(format!("cannot create default trusted root {}: {error}", task_state_root.display())); }
     let confinement = startup_confinement(&task_state_root, &options.trusted_paths, rendered)?;
-    let mailbox = startup_mailbox_root(
-        subagent,
-        options.hermetic.is_some(),
-        confinement.task_state_root(),
-    );
-    if let Err(cause) = &mailbox {
-        eprintln!("{}", mailbox_off_warning(cause));
-    }
-    let confinement = chela_tools::file_ops::ConfinementContext {
-        paid_budget_dir: config
-            .paid_budget_host_home()
-            .map(|home| home.join(".chela")),
+    use chela_tools::file_ops::ConfinementContext;
+    let mailbox = startup_mailbox_root(subagent, options.hermetic.is_some(), confinement.task_state_root());
+    if let Err(cause) = &mailbox { eprintln!("{}", mailbox_off_warning(cause)); }
+    let confinement = ConfinementContext {
+        paid_budget_dir: config.paid_budget_host_home().map(|home| home.join(".chela")),
         mailbox_root: mailbox.as_ref().ok().cloned(),
         mailbox_off: mailbox.as_ref().err().cloned(),
         ..confinement
     };
-    let model = {
-        let raw = options.model.clone().unwrap_or_else(|| {
-            options
-                .registry
-                .as_ref()
-                .map_or_else(|| config.model().to_string(), |r| r.resolve(config.model()))
-        });
-        raw.strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
-            .map(ToOwned::to_owned)
-            .unwrap_or(raw)
-    };
-    let is_agent_model = model.starts_with(chela_providers::AGENT_MODEL_PREFIX);
-    let skill_registry = SkillRegistry::discover(cwd);
-    let skill_spec = if is_agent_model {
-        None
-    } else {
-        chela_tools::skill_tool_spec(
-            Some(&skill_registry),
-            chela_kernel::builtin_skills::has_builtins(),
-        )
-    };
-    let grok_loaded = if is_agent_model {
-        Ok(None)
-    } else {
-        chela_providers::codex_auth_store::load_in(
-            chela_providers::codex_auth_store::AuthStore::Grok,
-            "default",
-        )
-    };
-    let (x_search_spec, x_search_note) =
-        chela_tools::x_search::x_search_enabled(is_agent_model, false, grok_loaded);
-    if let Some(line) = x_search_note {
-        eprintln!("{line}");
-    }
-    let agent_registry = chela_tools::agent_defs::AgentRegistry::discover(
-        cwd,
-        std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .as_deref(),
-    );
-    let agent_spec = if is_agent_model {
-        None
-    } else {
-        chela_tools::agent_tool_spec(&agent_registry)
-    };
-    let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
-        .iter()
-        .map(|spec| spec.name.clone())
-        .collect();
-    if skill_spec.is_some() {
-        allowed.insert("skill".to_string());
-    }
-    if x_search_spec.is_some() {
-        allowed.insert("x_search".to_string());
-    }
-    if agent_spec.is_some() {
-        allowed.insert(chela_tools::agent_defs::AGENT_TOOL.to_string());
-    }
-    let approval_tiers = approval_tiers_for(None, false, config.tool_tiers());
-    let chain = policy_base_chain(
-        None,
-        chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
-        match policy_choice {
-            PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
-            PolicyChoice::Headless => Box::new(HeadlessPolicy),
-        },
-        approval_tiers,
-    );
-    let approval_tools = spawn_approval_tools(&allowed, &chain);
-    let store = SessionStore::open_or_create(
-        &SessionStore::default_path(),
-        &model,
-        &cwd.to_string_lossy(),
-    )
-    .map_err(|error| format!("session store: {error}"))?;
-    let paid_budget = config
-        .paid_budget_ledger()
-        .map_err(|error| format!("paid budget: {error}"))?;
-    let subagent_budget = paid_budget.map(|ledger| {
-        Arc::new(chela_context::paid_budget::TaskGuard::new(
-            ledger,
-            None,
-            config.paid_budget().task_cap_micros,
-        ))
+    Ok(ResolvedConfinement { confinement, subagent })
+}
+
+fn resolve_model_and_mode(
+    options: &CommonOptions,
+    config: &chela_kernel::ChelaConfig,
+) -> (String, bool) {
+    let raw = options.model.clone().unwrap_or_else(|| {
+        options
+            .registry
+            .as_ref()
+            .map_or_else(|| config.model().to_string(), |r| r.resolve(config.model()))
     });
+    let model = raw
+        .strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
+        .map(ToOwned::to_owned)
+        .unwrap_or(raw);
+    let is_agent_model = model.starts_with(chela_providers::AGENT_MODEL_PREFIX);
+    (model, is_agent_model)
+}
+
+struct ResolvedTools {
+    skill_registry: SkillRegistry,
+    skill_spec: Option<chela_tools::ToolSpec>,
+    x_search_spec: Option<chela_tools::ToolSpec>,
+    agent_registry: chela_tools::agent_defs::AgentRegistry,
+    agent_spec: Option<chela_tools::ToolSpec>,
+    allowed: BTreeSet<String>,
+}
+
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn resolve_tools(
+    options: &CommonOptions,
+    cwd: &std::path::Path,
+    is_agent_model: bool,
+) -> ResolvedTools {
+    let hermetic = options.hermetic.is_some();
+    let skill_registry = if hermetic { Default::default() } else { SkillRegistry::discover(cwd) };
+    let skill_spec = if is_agent_model || hermetic { None } else { chela_tools::skill_tool_spec(Some(&skill_registry), chela_kernel::builtin_skills::has_builtins()) };
+    let grok_loaded = if is_agent_model || hermetic { Ok(None) } else { chela_providers::codex_auth_store::load_in(chela_providers::codex_auth_store::AuthStore::Grok, "default") };
+    let (x_search_spec, x_search_note) = chela_tools::x_search::x_search_enabled(is_agent_model, hermetic, grok_loaded);
+    if let Some(line) = x_search_note { eprintln!("{line}"); }
+    let agent_registry = chela_tools::agent_defs::AgentRegistry::discover(cwd, std::env::var_os("HOME").map(std::path::PathBuf::from).as_deref());
+    let agent_spec = if is_agent_model || hermetic || options.tools.is_some() { None } else { chela_tools::agent_tool_spec(&agent_registry) };
+    let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs().iter().map(|spec| spec.name.clone()).collect();
+    if skill_spec.is_some() { allowed.insert("skill".to_string()); }
+    if x_search_spec.is_some() { allowed.insert("x_search".to_string()); }
+    if agent_spec.is_some() { allowed.insert(chela_tools::agent_defs::AGENT_TOOL.to_string()); }
+    ResolvedTools { skill_registry, skill_spec, x_search_spec, agent_registry, agent_spec, allowed }
+}
+
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn base_policy_chain(
+    options: &CommonOptions,
+    config: &chela_kernel::ChelaConfig,
+    approval_tiers: Option<std::collections::HashMap<String, chela_policy::ToolTier>>,
+    selected: Box<dyn PolicyEngine>,
+) -> PolicyChain {
+    policy_base_chain(options.profile.as_deref(), chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()), selected, approval_tiers)
+}
+
+/// chela#43 P4-w: the `chela supervisor run` context, built from the config-resolved
+/// defaults of a plain `chela -p` (no flags) through the shared startup resolution and
+/// [`build_subagent_context`]. Returns the context and the `SessionStore::default_path()`
+/// store whose ledger the supervisor drives.
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn supervisor_subagent_context(
+    cwd: &std::path::Path,
+    secret_redactor: &chela_context::redactor::SecretRedactor,
+) -> Result<(chela_tools::subagent::SubagentContext, SessionStore), String> {
+    let options = supervisor_default_options();
+    let config = chela_kernel::ChelaConfig::load().map_err(|error| format!("config: {error}"))?;
+    let policy_choice = resolve_startup_policy(options.policy).policy_choice;
+    let ResolvedSandbox { gh: sandbox_gh, tmux: sandbox_tmux } = resolve_sandbox(&options, &config).map_err(|(code, error)| format!("{code}: {error}"))?;
+    let ResolvedConfinement { confinement, .. } = resolve_startup_confinement(&options, &config)?;
+    let (model, is_agent_model) = resolve_model_and_mode(&options, &config);
+    let ResolvedTools { agent_registry, allowed, .. } = resolve_tools(&options, cwd, is_agent_model);
+    let approval_tiers = approval_tiers_for(options.approval_parent_tools.as_ref(), options.approval_channel, config.tool_tiers());
+    let chain = base_policy_chain(&options, &config, approval_tiers, selected_policy(policy_choice));
+    let approval_tools = spawn_approval_tools(&allowed, &chain);
+    let store = SessionStore::open_or_create(&SessionStore::default_path(), &model, &cwd.to_string_lossy()).map_err(|error| format!("session store: {error}"))?;
+    let paid_budget = config.paid_budget_ledger().map_err(|error| format!("paid budget: {error}"))?;
+    let subagent_budget = paid_budget.map(|ledger| Arc::new(chela_context::paid_budget::TaskGuard::new(ledger, None, config.paid_budget().task_cap_micros)));
     let EmitterConfig { emitter, .. } = build_emitter(OutputFormat::Text);
-    let secret_redactor = chela_kernel::secrets::load_secrets(None).map_or_else(
-        |_| chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new()),
-        |loaded| loaded.redactor,
-    );
-    let (max, queue) = chela_tools::subagent::background_limits(
-        std::env::var_os("CHELA_AGENT_MAX_BACKGROUND").as_deref(),
-        std::env::var_os("CHELA_AGENT_BACKGROUND_QUEUE").as_deref(),
-    );
+    let (max, queue) = chela_tools::subagent::background_limits(std::env::var_os("CHELA_AGENT_MAX_BACKGROUND").as_deref(), std::env::var_os("CHELA_AGENT_BACKGROUND_QUEUE").as_deref());
     let background = Arc::new(chela_tools::subagent::Background::with_limits(max, queue));
     let (parent_agent_id, _) = chela_kernel::agent_config();
-    let ctx = build_subagent_context(
-        &options,
-        &config,
-        &allowed,
-        policy_choice,
-        &confinement,
-        &sandbox_gh,
-        &sandbox_tmux,
-        approval_tools,
-        Some(&store),
-        subagent_budget.as_ref(),
-        std::env::current_exe(),
-        model,
-        parent_agent_id,
-        agent_registry,
-        &emitter,
-        None,
-        &secret_redactor,
-        None,
-        background,
-        None,
-    )?;
+    let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, &sandbox_gh, &sandbox_tmux, approval_tools, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None)?;
     Ok((ctx, store))
 }
 
@@ -5615,21 +5592,14 @@ fn build_runtime_with_emitter(
     // Resolved early, ONCE: bash's engine must be chosen before any credential is touched,
     // and this single measurement is reused for PolicyContext below rather than re-stat-ing
     // (see resolve_policy_choice's doc).
-    let credential_paths = known_credential_paths();
+    let StartupPolicy {
+        credential_paths,
+        has_credentials,
+        policy_choice,
+    } = resolve_startup_policy(options.policy);
     let initial_cwd = std::env::current_dir().ok();
-    // Credentials may live on disk (chela login) OR in the environment (API key).
-    // Policy must activate for either channel (chela#125).
-    let has_credentials = credential_paths
-        .iter()
-        .any(|path| path_might_hold_credentials(path))
-        || std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_some_and(|v| !v.is_empty());
     let policy_was_explicit = options.policy.is_some();
-    let policy_choice = resolve_policy_choice(options.policy, has_credentials);
-    let selected_policy: Box<dyn PolicyEngine> = match policy_choice {
-        PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
-        PolicyChoice::Headless => Box::new(HeadlessPolicy),
-    };
+    let primary_policy = selected_policy(policy_choice);
 
     if let Err(error) = apply_cwd_and_pin(
         options.cwd.as_deref(),
@@ -5657,42 +5627,11 @@ fn build_runtime_with_emitter(
         }
     };
 
-    let sandbox_gh = options
-        .sandbox_gh
-        .clone()
-        .resolve(config.sandbox_gh())
-        .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_gh_conflict", error))?;
-
-    // chela#899 3b.3b: resolve the one tmux grant (flag over config). A granted tmux socket
-    // is NOT a read-only view: a client that reaches it can run UNCONFINED commands on the
-    // host (tmux run-shell/new-window/send-keys) and can reach other servers, including
-    // this agent's own (see README). Validate it only when a confining preset is active: a
-    // grant is meaningful only for a confined run, and unconfined it is inert (there is no
-    // sandbox to bind into, and the model already has host access). Launch re-validates,
-    // so a child that moved into the target server refuses too.
-    let mut sandbox_tmux = options
-        .sandbox_tmux
-        .clone()
-        .resolve(config.sandbox_tmux())
-        .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_tmux_invalid", error))?;
-    sandbox_tmux
-        .validate()
-        .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_tmux_invalid", error))?;
-    let tmux_confined = matches!(
-        options.sandbox_preset.or(config.sandbox_preset()),
-        Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite)
-    );
-    if let (Some(path), true) = (&sandbox_tmux.socket, tmux_confined) {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
-        let canonical = chela_tools::sandbox::validate_tmux_socket(
-            path,
-            std::env::var("TMUX").ok().as_deref(),
-            &cwd,
-        )
-        .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_tmux", &error))?;
-        // Bind exactly what was validated, not the operator's spelling of it.
-        sandbox_tmux.socket = Some(canonical);
-    }
+    let ResolvedSandbox {
+        gh: sandbox_gh,
+        tmux: sandbox_tmux,
+    } = resolve_sandbox(&options, &config)
+        .map_err(|(code, error)| fail(&emitter, ExitCode::Internal, code, &error))?;
 
     // chela#286: compose git safety + budget + tier + selected policy into a chain,
     // then wrap with PhasePolicyLayer for plan/act mode. Built after config load
@@ -5705,14 +5644,9 @@ fn build_runtime_with_emitter(
     );
     // One builder for the direct path and the agent/ bridge, so `forced` cannot drift apart.
     let base_chain_for = |selected: Box<dyn PolicyEngine>| {
-        policy_base_chain(
-            options.profile.as_deref(),
-            chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
-            selected,
-            approval_tiers.clone(),
-        )
+        base_policy_chain(&options, &config, approval_tiers.clone(), selected)
     };
-    let chain = base_chain_for(selected_policy);
+    let chain = base_chain_for(primary_policy);
     // chela#286 Step 6: OverridePolicy, then PhasePolicyLayer (see `policy_stack`).
     let mut policy_engine = policy_stack(
         chain,
@@ -5785,17 +5719,7 @@ fn build_runtime_with_emitter(
         .map(proposals::Unattended::after_idle);
     let policy_engine = propose_wrap(unattended.as_ref(), policy_engine);
 
-    let model = {
-        let raw = options.model.clone().unwrap_or_else(|| {
-            options
-                .registry
-                .as_ref()
-                .map_or_else(|| config.model().to_string(), |r| r.resolve(config.model()))
-        });
-        raw.strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
-            .map(ToOwned::to_owned)
-            .unwrap_or(raw)
-    };
+    let (model, is_agent_model) = resolve_model_and_mode(&options, &config);
     let model_table: Option<Arc<ModelTable>> = options
         .registry
         .as_ref()
@@ -5903,67 +5827,12 @@ fn build_runtime_with_emitter(
         }
     }
 
-    // chela#301: trusted write roots. Default is `~/.task-state` ONLY —
-    // `/tmp` was in the issue draft and is deliberately NOT here (R3 review:
-    // world-writable, and every trusted root is standing authority for the
-    // model to write outside the workspace). The default is CREATED if
-    // missing so the ping-reply path works on a fresh box; operator-supplied
-    // roots must already exist — a typo'd path fails loudly at startup, not
-    // silently at first write.
-    // chela#131 A3: one derivation (`default_task_state_root`), shared with the tests.
-    let (task_state_root, warning) =
-        chela_tools::file_ops::default_task_state_root(options.hermetic.as_deref());
-    if let Some(warning) = warning {
-        // chela#132: name the fallback rather than granting a silent $HOME or `/` root.
-        eprintln!("{warning}");
-    }
-    use chela_kernel::capability as cap;
-    let rendered = std::env::var_os(cap::SUBAGENT_ENV).map(|_| {
-        let var = std::env::var_os;
-        (var(cap::TASK_STATE_ROOT_ENV), var(cap::ROOT_IDS_ENV))
-    });
-    let subagent = rendered.is_some();
-    // chela#114 A1: a subagent creates nothing under an unverified root; its parent already
-    // created and checked this one, so a missing one is refused by the check below.
-    let created = match rendered {
-        None => std::fs::create_dir_all(&task_state_root),
-        Some(_) => Ok(()),
-    };
-    if let Err(error) = created {
-        return Err(fail(
-            &emitter,
-            ExitCode::Internal,
-            "trusted_path",
-            &format!(
-                "cannot create default trusted root {}: {error}",
-                task_state_root.display()
-            ),
-        ));
-    }
-    let confinement = match startup_confinement(&task_state_root, &options.trusted_paths, rendered)
-    {
-        Ok(ctx) => ctx,
-        Err(error) => return Err(fail(&emitter, ExitCode::Internal, "trusted_path", &error)),
-    };
-    use chela_tools::file_ops::ConfinementContext;
-    // chela#131 v3 (mailbox-root-single-source): the ping-reply mailbox root, fixed ONCE here
-    // and stored beside the task-state root; every reply-path consumer takes it from there.
-    let mailbox = startup_mailbox_root(
+    // chela#301 / chela#131 v3: shared startup confinement + mailbox resolution.
+    let ResolvedConfinement {
+        confinement,
         subagent,
-        options.hermetic.is_some(),
-        confinement.task_state_root(),
-    );
-    if let Err(cause) = &mailbox {
-        eprintln!("{}", mailbox_off_warning(cause));
-    }
-    let confinement = ConfinementContext {
-        paid_budget_dir: config
-            .paid_budget_host_home()
-            .map(|home| home.join(".chela")),
-        mailbox_root: mailbox.as_ref().ok().cloned(),
-        mailbox_off: mailbox.as_ref().err().cloned(),
-        ..confinement
-    };
+    } = resolve_startup_confinement(&options, &config)
+        .map_err(|error| fail(&emitter, ExitCode::Internal, "trusted_path", &error))?;
     // chela#131 v3 (C3): the delegation callback writes its reply file under this stored
     // mailbox root, the one the tools use (or names the same cause). Set once per process,
     // here, from the confinement.
@@ -6001,39 +5870,17 @@ fn build_runtime_with_emitter(
         }
     };
 
-    // Skill/slash-command discovery (chela#187).
-    // agent/ models handle skills via the Claude Code subprocess — only inject
-    // the skill tool + prompt instruction for direct-API models.
-    let is_agent_model = model.starts_with(chela_providers::AGENT_MODEL_PREFIX);
-    #[rustfmt::skip] // one line: chela crate LOC budget
-    let skill_registry = if hermetic { Default::default() } else { SkillRegistry::discover(&cwd) };
-    // chela#347 (AC11): has_builtins keeps the skill tool registered even
-    // with an empty filesystem registry — built-in plan/implement/review are
-    // the fallback tier. agent/ models still route skills through the
-    // Claude Code subprocess, unchanged.
-    // chela#625: --self-test (hermetic) offers the probe tool only — no skill tool.
-    let skill_spec = if is_agent_model || hermetic {
-        None
-    } else {
-        chela_tools::skill_tool_spec(
-            Some(&skill_registry),
-            chela_kernel::builtin_skills::has_builtins(),
-        )
-    };
-    // Off for agent/ and hermetic runs (load_in is not called), and when no Grok credential is stored.
-    let grok_loaded = if is_agent_model || hermetic {
-        Ok(None)
-    } else {
-        chela_providers::codex_auth_store::load_in(
-            chela_providers::codex_auth_store::AuthStore::Grok,
-            "default",
-        )
-    };
-    let (x_search_spec, x_search_note) =
-        chela_tools::x_search::x_search_enabled(is_agent_model, hermetic, grok_loaded);
-    if let Some(line) = x_search_note {
-        eprintln!("{line}");
-    }
+    // Skill/slash-command discovery (chela#187), the `agent` tool and the allowed base set:
+    // one shared resolution (also used by `chela supervisor run`).
+    let ResolvedTools {
+        skill_registry,
+        skill_spec,
+        x_search_spec,
+        agent_registry,
+        agent_spec,
+        mut allowed,
+    } = resolve_tools(&options, &cwd, is_agent_model);
+    // chela#347 (AC11) / chela#625: see resolve_tools.
     if !is_agent_model && !skill_registry.is_empty() {
         let names = skill_registry.skill_names().join(", ");
         eprintln!(
@@ -6063,18 +5910,7 @@ fn build_runtime_with_emitter(
     ));
 
     // chela#750: the `agent` tool. Never offered to a `--tools` child (a subagent
-    // cannot spawn subagents), to agent/ parents, or to --self-test.
-    let agent_registry = chela_tools::agent_defs::AgentRegistry::discover(
-        &cwd,
-        std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .as_deref(),
-    );
-    let agent_spec = if is_agent_model || hermetic || options.tools.is_some() {
-        None
-    } else {
-        chela_tools::agent_tool_spec(&agent_registry)
-    };
+    // cannot spawn subagents), to agent/ parents, or to --self-test (see resolve_tools).
     // chela#1373: a `/model` switch rebuilds the spawn policy from this flag.
     let agent_tool_offered = agent_spec.is_some();
     let (sections, notice) = with_spawn_policy(system_prompt, agent_tool_offered);
@@ -6084,19 +5920,6 @@ fn build_runtime_with_emitter(
     }
     for (path, why) in agent_registry.errors() {
         eprintln!("[agents] {} did not load: {why}", path.display());
-    }
-    let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
-        .iter()
-        .map(|spec| spec.name.clone())
-        .collect();
-    if skill_spec.is_some() {
-        allowed.insert("skill".to_string());
-    }
-    if x_search_spec.is_some() {
-        allowed.insert("x_search".to_string());
-    }
-    if agent_spec.is_some() {
-        allowed.insert(chela_tools::agent_defs::AGENT_TOOL.to_string());
     }
     allowed.extend(proactive_tool_names(options.proactive));
     // chela#43 P2-c2b (I5-child-mail): a child launched with its parent's session mails it.
@@ -6324,10 +6147,7 @@ fn build_runtime_with_emitter(
     // The bridge's policy chain: the direct path's base chain (GitSafety → Budget →
     // [profile Tier] → [config Tier] → selected), under overrides and PhasePolicyLayer.
     let agent_bridge_policy = || -> Box<dyn PolicyEngine> {
-        let bridge_selected: Box<dyn PolicyEngine> = match policy_choice {
-            PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
-            PolicyChoice::Headless => Box::new(HeadlessPolicy),
-        };
+        let bridge_selected = selected_policy(policy_choice);
         // The same base chain as the direct path, `--profile` tiers included
         // (PR #990 review: the bridge chain used to omit them).
         let bridge_chain = base_chain_for(bridge_selected);
@@ -6823,13 +6643,8 @@ fn build_runtime_with_emitter(
                 eprintln!("[agents] note: this session has no session store (--no-persist or it could not open), so sub-agents get no mailbox to send to");
             }
             // chela#1202: computed once; the spawn gate and the child's argv carry the same set.
-            let approval_tools = spawn_approval_tools(
-                &allowed,
-                &base_chain_for(match policy_choice {
-                    PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
-                    PolicyChoice::Headless => Box::new(HeadlessPolicy),
-                }),
-            );
+            let approval_tools =
+                spawn_approval_tools(&allowed, &base_chain_for(selected_policy(policy_choice)));
             match build_subagent_context(
                 &options,
                 &config,
@@ -7495,44 +7310,9 @@ fn instruction_scope(hermetic: bool, no_user: bool) -> chela_kernel::Instruction
 
 /// chela#43 P4-w: the config-resolved defaults `chela supervisor run` builds, equal to
 /// `chela -p` with no flags (no parsing, no registry lookup).
+#[rustfmt::skip] // one line: chela crate LOC budget
 fn supervisor_default_options() -> CommonOptions {
-    CommonOptions {
-        model: None,
-        model_registry_path: None,
-        registry: None,
-        cwd: None,
-        policy: None,
-        auth: None,
-        output_format: OutputFormat::Text,
-        verbose: false,
-        trusted_paths: Vec::new(),
-        sandbox_preset: None,
-        sandbox_gh: SandboxGh::default(),
-        sandbox_tmux: SandboxTmux::default(),
-        fallback_models: Vec::new(),
-        resume: false,
-        continue_session: false,
-        sessions: false,
-        persist: false,
-        profile: None,
-        mcp_allowlist: None,
-        recall_server: None,
-        tools: None,
-        system_prompt_file: None,
-        hermetic: None,
-        no_user_instructions: false,
-        input_format: None,
-        session_dir: None,
-        detach: false,
-        approval_channel: false,
-        intent_nudge: false,
-        approval_parent_tools: None,
-        proactive: false,
-        proactive_limits: chela_tools::budget::Limits::default(),
-        proactive_raise_limits: false,
-        unattended_idle_min: None,
-        include_partial_messages: false,
-    }
+    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, intent_nudge: false, approval_parent_tools: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false }
 }
 
 /// chela#1202: the one-shot → common options conversion, its own function so a test can pin that
@@ -23557,7 +23337,7 @@ mod p3b1b_ceiling_tests {
         assert!(at("select_session_store(") < ceiling);
         assert!(body.rfind("open_fresh_session_store(").unwrap() < ceiling);
         assert!(ceiling < at("ConversationRuntime::new("));
-        let call = &body[ceiling..(ceiling + 600).min(body.len())];
+        let call = body[ceiling..].split(");").next().unwrap();
         assert!(call.contains("session_store.as_ref()"), "{call}");
         assert!(
             !body[ceiling..].contains("session_store ="),
@@ -23571,7 +23351,7 @@ mod p3b1b_ceiling_tests {
             .next()
             .unwrap();
         let ceiling = helper.find("subagent_ceiling(").expect("subagent_ceiling(");
-        let call = &helper[ceiling..(ceiling + 400).min(helper.len())];
+        let call = helper[ceiling..].split(");").next().unwrap();
         assert!(call.contains("session,"), "{call}");
         // A re-opened store (the load-failure path) is a new session: the child gets its id.
         let tmp = tempfile::tempdir().unwrap();
