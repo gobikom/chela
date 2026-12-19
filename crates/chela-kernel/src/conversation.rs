@@ -2940,13 +2940,20 @@ pub struct ConversationRuntime<C, T> {
     compact_transcript_dir: Option<std::path::PathBuf>,
     /// chela#43 P6-b: what compaction does with the ledger digest (`Off` injects and reads nothing).
     ledger_digest_mode: crate::config::LedgerDigestMode,
-    /// A failed shadow digest is printed to stderr once per session; the observer hears every one.
+    /// A failed digest is printed to stderr once per session; the shadow observer hears every one.
     ledger_digest_warned: bool,
+    /// chela#203: failing turn-start digest kinds already reported as a
+    /// `ledger_digest_failed` observer note (once per kind, not every failing turn).
+    ledger_digest_failed_kinds: Vec<&'static str>,
     /// chela#43 P6-c: the cached framed ledger digest block for the request tail (`On` only).
     ledger_block: Option<String>,
     /// Test seam: ledger digest probes performed by this runtime (P6c-bounded).
     #[cfg(test)]
     ledger_probe_calls: usize,
+    /// chela#203 test seam: ledger warning lines written to stderr this session, so tests read
+    /// the emitted line instead of swapping the process-wide fd 2 under parallel tests.
+    #[cfg(test)]
+    ledger_stderr: Vec<String>,
     /// `None` means never measured — distinct from `Some(PolicyContext::default())`, which
     /// an explicit `.with_policy_context(..)` call chose. See the [`PolicyEngine::check`]
     /// trait doc for why a credential-aware engine must be able to tell the two apart.
@@ -3243,9 +3250,12 @@ where
             compact_transcript_dir: None,
             ledger_digest_mode: crate::config::LedgerDigestMode::Off,
             ledger_digest_warned: false,
+            ledger_digest_failed_kinds: Vec::new(),
             ledger_block: None,
             #[cfg(test)]
             ledger_probe_calls: 0,
+            #[cfg(test)]
+            ledger_stderr: Vec::new(),
             policy_context: None,
             system_prompt,
             intent_nudge_section: None,
@@ -5425,11 +5435,12 @@ where
 
     /// chela#43 P6-c: probe the ledger once for this session's canonical cwd. The error is
     /// `(kind, detail)`: `kind` is a fixed token (`no_session_store`, `cwd_unresolved`, or a
-    /// `LedgerErrorKind::as_str()` value), `detail` a human reason kept for stderr/notices.
+    /// `LedgerErrorKind::as_str()` value), `detail` is restricted to operator diagnostics.
     fn probe_ledger_digest(
         &mut self,
     ) -> Result<chela_context::ledger::LedgerDigest, (&'static str, String)> {
-        use chela_context::ledger::SystemClock;
+        use chela_context::ledger::{LedgerError, SystemClock};
+        use chela_context::StoreError;
         #[cfg(test)]
         {
             self.ledger_probe_calls += 1;
@@ -5439,16 +5450,39 @@ where
         };
         // `canonical_cwd` is UTF-8 or an error: a non-UTF-8 directory is never mapped onto
         // another directory's rows (chela#127).
-        let dir = std::env::current_dir()
-            .map_err(|e| ("cwd_unresolved", format!("cwd unresolved: {e}")))?;
+        let dir =
+            std::env::current_dir().map_err(|_| ("cwd_unresolved", "cwd unresolved".into()))?;
         let dir = chela_context::ledger::canonical_cwd(&dir)
-            .map_err(|e| ("cwd_unresolved", format!("cwd unresolved: {e}")))?;
-        let probe = store
-            .ledger_probe()
-            .map_err(|e| (e.kind().as_str(), e.to_string()))?;
-        probe
-            .digest(&dir, &SystemClock)
-            .map_err(|e| (e.kind().as_str(), e.to_string()))
+            .map_err(|_| ("cwd_unresolved", "cwd unresolved".into()))?;
+        let probe = store.ledger_probe().map_err(|e| {
+            let detail = match &e {
+                // Opening the operator's path has not read any ledger rows.
+                StoreError::Open { sql, .. } => sql.to_string(),
+                StoreError::Sql(sql) => sql.sqlite_error().map_or_else(
+                    || "ledger database is unavailable".into(),
+                    ToString::to_string,
+                ),
+                _ => "ledger database is unavailable".into(),
+            };
+            (e.kind().as_str(), detail)
+        })?;
+        probe.digest(&dir, &SystemClock).map_err(|e| {
+            // Ledger errors can carry row text already sanitized or truncated before the
+            // display redactor sees it. Never format their payloads. For SQLite query errors,
+            // keep only the error code, not messages that can incorporate database text.
+            let detail = match &e {
+                LedgerError::UnreadableStatus { .. } | LedgerError::UnreadableField { .. } => {
+                    "ledger task data is unreadable".into()
+                }
+                LedgerError::Inconsistent { .. } => "ledger data is inconsistent".into(),
+                LedgerError::Store(StoreError::Sql(sql)) => sql.sqlite_error().map_or_else(
+                    || "ledger digest could not be read".into(),
+                    ToString::to_string,
+                ),
+                _ => "ledger digest could not be read".into(),
+            };
+            (e.kind().as_str(), detail)
+        })
     }
 
     /// chela#43 P6-c: render the framed request-tail block for a probe result, or for an error
@@ -5465,10 +5499,28 @@ where
         render_ledger_block(&cap_digest(&inner))
     }
 
+    /// chela#203: the one sink for the ledger digest's stderr warning lines. The line is already
+    /// redacted and capped by the caller; a closed stderr is ignored because a digest must
+    /// never fail a turn or a compaction. In tests the line is also recorded here.
+    fn ledger_stderr_warning(&mut self, line: &str) {
+        #[cfg(test)]
+        self.ledger_stderr.push(line.to_string());
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+
+    /// chela#203: `kind: detail` for a failed probe, with `detail` passed through the
+    /// executor's registered-secret display redactor BEFORE the 200-char cap (a cut first can
+    /// leave a fragment no later redaction recognises). Both the stderr warning and the
+    /// observer note carry this redacted text.
+    fn ledger_failure_why(&self, kind: &'static str, detail: &str) -> String {
+        let detail = self.tool_executor.redact_display(detail);
+        format!("{kind}: {detail}").chars().take(200).collect()
+    }
+
     /// chela#43 P6-c: refresh the cached request-tail ledger block — once per user turn and
     /// once per compaction, never per loop iteration. `Off` and `Shadow` keep it `None`.
-    /// chela#174: a failed probe is reported — stderr once per session, the observer every
-    /// time (`ledger_digest_failed`) — while the model-visible text stays the fixed
+    /// chela#174: a failed probe is reported — stderr once per session, the observer once per
+    /// failing kind (`ledger_digest_failed`) — while the model-visible text stays the fixed
     /// `ledger digest unavailable: <kind>` line (the detail never enters the prompt).
     fn refresh_ledger_block(&mut self) {
         if self.ledger_digest_mode != crate::config::LedgerDigestMode::On {
@@ -5478,15 +5530,15 @@ where
         let block = match self.probe_ledger_digest() {
             Ok(digest) => Self::ledger_prompt_block(Ok(&digest.render())),
             Err((kind, detail)) => {
-                let why: String = format!("{kind}: {detail}").chars().take(200).collect();
+                let why = self.ledger_failure_why(kind, &detail);
                 if !std::mem::replace(&mut self.ledger_digest_warned, true) {
-                    // `eprintln!` panics when stderr is closed; a digest must never fail a turn.
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[chela] WARNING: ledger digest unavailable: {why}"
-                    );
+                    let line = format!("[chela] WARNING: ledger digest unavailable: {why}");
+                    self.ledger_stderr_warning(&line);
                 }
-                self.observer.on_kernel_note("ledger_digest_failed", &why);
+                if !self.ledger_digest_failed_kinds.contains(&kind) {
+                    self.ledger_digest_failed_kinds.push(kind);
+                    self.observer.on_kernel_note("ledger_digest_failed", &why);
+                }
                 Self::ledger_prompt_block(Err(kind))
             }
         };
@@ -5564,13 +5616,11 @@ where
                 Some(LedgerDigestField::Digest(payload))
             }
             Err((kind, detail)) => {
-                let why: String = format!("{kind}: {detail}").chars().take(200).collect();
+                let why = self.ledger_failure_why(kind, &detail);
                 if !std::mem::replace(&mut self.ledger_digest_warned, true) {
-                    // `eprintln!` panics when stderr is closed; a digest must never fail a compaction.
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[chela] WARNING: ledger digest (shadow) unavailable: {why}"
-                    );
+                    let line =
+                        format!("[chela] WARNING: ledger digest (shadow) unavailable: {why}");
+                    self.ledger_stderr_warning(&line);
                 }
                 self.observer.on_compact_notice(
                     "ledger_digest_shadow_failed",
@@ -8496,12 +8546,22 @@ type ToolHandler = Box<dyn FnMut(&str) -> Result<String, ToolError>>;
 #[derive(Default)]
 pub struct StaticToolExecutor {
     handlers: BTreeMap<String, ToolHandler>,
+    /// chela#203: registered-secret display redactor for the `redact_display` trait hook;
+    /// `None` (the default) masks nothing.
+    redactor: Option<chela_context::redactor::SecretRedactor>,
 }
 
 impl StaticToolExecutor {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// chela#203: mask `redactor`'s registered values on display surfaces (`redact_display`).
+    #[must_use]
+    pub fn with_redactor(mut self, redactor: chela_context::redactor::SecretRedactor) -> Self {
+        self.redactor = Some(redactor);
+        self
     }
 
     #[must_use]
@@ -8520,6 +8580,12 @@ impl ToolExecutor for StaticToolExecutor {
         self.handlers
             .get_mut(tool_name)
             .ok_or_else(|| ToolError::new(format!("unknown tool: {tool_name}")))?(input)
+    }
+
+    fn redact_display(&self, text: &str) -> String {
+        self.redactor
+            .as_ref()
+            .map_or_else(|| text.to_string(), |r| r.redact_for_display(text))
     }
 }
 
@@ -13828,6 +13894,16 @@ mod tests {
         }
 
         fn fx(mode: LedgerDigestMode, with_store: bool, hooks: bool) -> Fx {
+            fx_with_exec(mode, with_store, hooks, StaticToolExecutor::new())
+        }
+
+        /// As [`fx`], with a chosen executor (e.g. one carrying a secret redactor).
+        fn fx_with_exec(
+            mode: LedgerDigestMode,
+            with_store: bool,
+            hooks: bool,
+            executor: StaticToolExecutor,
+        ) -> Fx {
             let env = crate::test_env_lock();
             let dir = tempfile::tempdir().unwrap();
             let store = SessionStore::open_or_create(&db_path(&dir), "m", "/tmp/shadow").unwrap();
@@ -13844,7 +13920,7 @@ mod tests {
             let mut runtime = ConversationRuntime::new(
                 session,
                 SummaryApi(requests.clone()),
-                StaticToolExecutor::new(),
+                executor,
                 PermissionPolicy::allow_all(),
                 vec!["system".to_string()],
             )
@@ -13899,6 +13975,15 @@ mod tests {
 
         /// A small-session fixture: one `run_turn` makes a request without compaction.
         fn fx_turn(mode: LedgerDigestMode, with_store: bool) -> Fx {
+            fx_turn_with_exec(mode, with_store, StaticToolExecutor::new())
+        }
+
+        /// As [`fx_turn`], with a chosen executor (e.g. one carrying a secret redactor).
+        fn fx_turn_with_exec(
+            mode: LedgerDigestMode,
+            with_store: bool,
+            executor: StaticToolExecutor,
+        ) -> Fx {
             let env = crate::test_env_lock();
             let dir = tempfile::tempdir().unwrap();
             let notices = Notices::default();
@@ -13907,7 +13992,7 @@ mod tests {
             let mut runtime = ConversationRuntime::new(
                 Session::new(),
                 SummaryApi(requests.clone()),
-                StaticToolExecutor::new(),
+                executor,
                 PermissionPolicy::allow_all(),
                 vec!["system".to_string()],
             )
@@ -14261,7 +14346,8 @@ mod tests {
         }
 
         /// P6c-bounded: the inner text is at most 4096 bytes, cut at a newline, marked
-        /// `(truncated)`, and the framing line stays first.
+        /// `(truncated: prompt cap)` (distinct from the digest's `(truncated: digest cap)`),
+        /// and the framing line stays first.
         #[test]
         fn prompt_block_is_capped_at_4096_bytes() {
             let mut f = fx_turn(LedgerDigestMode::On, true);
@@ -14506,6 +14592,34 @@ mod tests {
             assert_eq!(f.codes(), ["ledger_digest_shadow_failed"; 2]);
         }
 
+        /// Shadow uses the same fixed diagnostic as turn start; hooks still get only the kind.
+        #[test]
+        fn shadow_warning_and_notice_omit_ledger_status() {
+            let mut f = fx(LedgerDigestMode::Shadow, true, true);
+            seed_blocked(&f.dir, "stuck");
+            {
+                let db = rusqlite::Connection::open(db_path(&f.dir)).unwrap();
+                db.execute_batch("PRAGMA ignore_check_constraints=ON")
+                    .unwrap();
+                db.execute("UPDATE ledger_tasks SET status=?1", ["worker-written"])
+                    .unwrap();
+            }
+            f.compact();
+            let why = "unreadable_field: ledger task data is unreadable";
+            assert_eq!(
+                f.runtime.ledger_stderr,
+                [format!(
+                    "[chela] WARNING: ledger digest (shadow) unavailable: {why}"
+                )]
+            );
+            assert_eq!(f.codes(), ["ledger_digest_shadow_failed"]);
+            assert_eq!(f.notices.borrow()[0].1.as_deref(), Some(why));
+            assert_eq!(
+                field(&f),
+                serde_json::json!({ "error": "unreadable_field" })
+            );
+        }
+
         #[test]
         fn shadow_without_hooks_still_compacts_and_reports() {
             let mut f = fx(LedgerDigestMode::Shadow, true, false);
@@ -14536,50 +14650,27 @@ mod tests {
             ledger.block(&l.lease, reason).unwrap();
         }
 
-        /// Runs `f` with fd 2 pointed at a temp file and returns what was written
-        /// there (`writeln!(io::stderr(), ...)` lands there directly).
-        #[cfg(unix)]
-        fn capture_stderr(f: impl FnOnce()) -> String {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            struct Restore(libc::c_int);
-            impl Drop for Restore {
-                fn drop(&mut self) {
-                    // SAFETY: dup2/close on this process's own descriptors.
-                    unsafe {
-                        libc::dup2(self.0, 2);
-                        libc::close(self.0);
-                    }
-                }
-            }
-            let _guard = LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let file = tempfile::NamedTempFile::new().expect("capture file");
-            let fd = std::os::fd::AsRawFd::as_raw_fd(file.as_file());
-            // SAFETY: dup/dup2 on this process's own descriptors; the guard restores fd 2.
-            let saved = unsafe { libc::dup(2) };
-            assert!(saved >= 0);
-            {
-                let _restore = Restore(saved);
-                unsafe { libc::dup2(fd, 2) };
-                f();
-            }
-            std::fs::read_to_string(file.path()).unwrap_or_default()
-        }
-
-        /// chela#174 T3: a failed turn-start probe emits a `ledger_digest_failed`
-        /// kernel note every turn, a stderr warning once per session, and the
-        /// prompt carries only the fixed kind line (never the detail).
-        #[cfg(unix)]
+        /// chela#174 T3 / chela#203: a failed turn-start probe emits one `ledger_digest_failed`
+        /// kernel note per failing kind (not every failing turn), a stderr warning once per
+        /// session (recorded on `ledger_stderr`, no fd-2 swap), and the prompt carries only
+        /// the fixed kind line (never the detail).
         #[test]
         fn on_error_emits_kernel_note_and_warns_once() {
             let mut f = fx_turn(LedgerDigestMode::On, false);
-            let stderr = capture_stderr(|| {
-                f.runtime.run_turn("one").unwrap();
-                f.runtime.run_turn("two").unwrap();
-            });
+            f.runtime.run_turn("one").unwrap();
+            f.runtime.run_turn("two").unwrap();
+            assert_eq!(
+                f.runtime.ledger_stderr.len(),
+                1,
+                "one warning: {:?}",
+                f.runtime.ledger_stderr
+            );
             let notes = f.notes();
-            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert_eq!(
+                notes.len(),
+                1,
+                "one note per failing kind, not per turn: {notes:?}"
+            );
             for (code, message) in &notes {
                 assert_eq!(code, "ledger_digest_failed");
                 assert!(
@@ -14587,11 +14678,14 @@ mod tests {
                     "{message}"
                 );
             }
-            let warned: Vec<&str> = stderr
-                .lines()
+            let warned: Vec<&str> = f
+                .runtime
+                .ledger_stderr
+                .iter()
+                .map(String::as_str)
                 .filter(|line| line.contains("[chela] WARNING: ledger digest unavailable:"))
                 .collect();
-            assert_eq!(warned.len(), 1, "{stderr:?}");
+            assert_eq!(warned.len(), 1, "{:?}", f.runtime.ledger_stderr);
             assert_eq!(
                 warned[0],
                 "[chela] WARNING: ledger digest unavailable: no_session_store: no session store"
@@ -14604,6 +14698,124 @@ mod tests {
                 "{block}"
             );
             assert!(!block.contains("no session store"), "{block}");
+        }
+
+        /// chela#203: the note is once per failing KIND, not once per session — a later turn
+        /// failing for a different kind emits a note for that kind.
+        #[test]
+        fn kernel_note_is_emitted_once_per_failing_kind() {
+            let mut f = fx_turn(LedgerDigestMode::On, false);
+            f.runtime.run_turn("one").unwrap();
+            let store = SessionStore::open_or_create(&db_path(&f.dir), "m", "/tmp/shadow").unwrap();
+            f.runtime = f.runtime.with_session_store(store);
+            {
+                let db = rusqlite::Connection::open(db_path(&f.dir)).unwrap();
+                db.execute_batch("DROP TABLE ledger_events").unwrap();
+            }
+            f.runtime.run_turn("two").unwrap();
+            f.runtime.run_turn("three").unwrap();
+            let notes = f.notes();
+            let codes: Vec<&str> = notes.iter().map(|(c, _)| c.as_str()).collect();
+            assert_eq!(codes, ["ledger_digest_failed", "ledger_digest_failed"]);
+            assert!(
+                notes[0].1.starts_with("no_session_store: "),
+                "{:?}",
+                notes[0]
+            );
+            assert!(
+                notes[1].1.starts_with("inconsistent: "),
+                "the half-present ledger fails for another kind: {:?}",
+                notes[1]
+            );
+            assert_eq!(
+                f.runtime.ledger_stderr.len(),
+                1,
+                "stderr stays once per session"
+            );
+        }
+
+        #[test]
+        fn warning_and_note_omit_long_ledger_status() {
+            assert_unreadable_status_detail_is_omitted(&"QaSyntheticBlueCedar7174".repeat(5));
+        }
+
+        #[test]
+        fn warning_and_note_omit_status_changed_by_sanitization() {
+            assert_unreadable_status_detail_is_omitted("QaSynthetic`Blue~  Cedar7174");
+        }
+
+        fn assert_unreadable_status_detail_is_omitted(value: &str) {
+            let redactor = chela_context::redactor::SecretRedactor::new(
+                &std::collections::HashMap::from([("TOKEN_A".to_string(), value.to_string())]),
+            );
+            let mut f = fx_turn_with_exec(
+                LedgerDigestMode::On,
+                true,
+                StaticToolExecutor::new().with_redactor(redactor),
+            );
+            seed_blocked(&f.dir, "stuck");
+            {
+                let db = rusqlite::Connection::open(db_path(&f.dir)).unwrap();
+                db.execute_batch("PRAGMA ignore_check_constraints=ON")
+                    .unwrap();
+                db.execute("UPDATE ledger_tasks SET status=?1", [value])
+                    .unwrap();
+            }
+            f.runtime.run_turn("status").unwrap();
+            let why = "unreadable_field: ledger task data is unreadable";
+            assert_eq!(
+                f.runtime.ledger_stderr,
+                [format!("[chela] WARNING: ledger digest unavailable: {why}")]
+            );
+            assert_eq!(f.notes(), [("ledger_digest_failed".into(), why.into())]);
+            let (inner, _) = parse_block(&f.last_tail());
+            assert!(inner.ends_with("\nledger digest unavailable: unreadable_field"));
+        }
+
+        /// chela#203: `detail` is redacted BEFORE the 200-char cap, so a secret straddling
+        /// the cut (a generated db path inside the `missing_db` detail, swept across the
+        /// boundary) never leaves even a prefix fragment in the stderr warning.
+        #[test]
+        fn secret_straddling_the_200_char_cut_leaves_no_fragment() {
+            const VALUE: &str = "QaSyntheticBlueCedar7174";
+            let _lock = crate::test_env_lock();
+            let redactor = chela_context::redactor::SecretRedactor::new(
+                &std::collections::HashMap::from([("TOKEN_A".to_string(), VALUE.to_string())]),
+            );
+            for straddle in 0..5usize {
+                let dir = tempfile::tempdir().unwrap();
+                // In `why` = `"missing_db: unable to open database file: <path>"`, start VALUE
+                // at 200 - 5 + straddle so the cut at 200 lands inside it.
+                let prefix = format!(
+                    "missing_db: unable to open database file: {}/",
+                    dir.path().display()
+                )
+                .len();
+                let pad = "a".repeat((195 + straddle).saturating_sub(prefix));
+                let dbp = dir.path().join(format!("{pad}{VALUE}.db"));
+                let store = SessionStore::open_or_create(&dbp, "m", "/tmp/shadow").unwrap();
+                std::fs::remove_file(&dbp).unwrap();
+                let mut rt = ConversationRuntime::new(
+                    Session::new(),
+                    SummaryApi(Requests::default()),
+                    StaticToolExecutor::new().with_redactor(redactor.clone()),
+                    PermissionPolicy::allow_all(),
+                    vec!["system".to_string()],
+                )
+                .with_session_store(store)
+                .with_ledger_digest(LedgerDigestMode::On);
+                rt.run_turn("status").unwrap();
+                let line = rt.ledger_stderr.join("\n");
+                assert!(
+                    line.contains("[chela] WARNING: ledger digest unavailable: missing_db: "),
+                    "{line:?}"
+                );
+                assert!(
+                    !line.contains(&VALUE[..5]),
+                    "straddle {straddle}: a secret fragment reached stderr: {line:?}"
+                );
+                assert!(!line.contains(VALUE), "{line:?}");
+            }
         }
 
         /// chela#174 T4: a locked read-only probe (non-WAL database with an
@@ -14631,9 +14843,7 @@ mod tests {
             std::os::unix::fs::symlink(&locked_path, &store_path).unwrap();
             let locker = rusqlite::Connection::open(&locked_path).unwrap();
             locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
-            let stderr = capture_stderr(|| {
-                f.runtime.run_turn("hi").unwrap();
-            });
+            f.runtime.run_turn("hi").unwrap();
             locker.execute_batch("ROLLBACK").unwrap();
             assert_eq!(f.requests.borrow().len(), 1, "the request still goes out");
             let tail = f.last_tail();
@@ -14647,6 +14857,7 @@ mod tests {
             assert_eq!(notes.len(), 1, "{notes:?}");
             assert_eq!(notes[0].0, "ledger_digest_failed");
             assert!(notes[0].1.starts_with("locked: "), "{:?}", notes[0].1);
+            let stderr = f.runtime.ledger_stderr.join("\n");
             assert!(
                 stderr.contains("[chela] WARNING: ledger digest unavailable: locked: "),
                 "{stderr:?}"
