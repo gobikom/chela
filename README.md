@@ -43,6 +43,12 @@ architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
   `.githooks/pre-commit` export `RUSTUP_TOOLCHAIN` from the pin when it is unset; a plain
   shell can run `export RUSTUP_TOOLCHAIN=$(cat ci/rust-toolchain.version)` or
   `cargo +$(cat ci/rust-toolchain.version)`.
+- Hosted `pull_request` CI cache (`Swatinem/rust-cache`, `check` job only): caches cargo plus the
+  hosted `$CARGO_TARGET_DIR` through `cache-directories` (v2.9.3 joins an absolute `workspaces`
+  target under the checkout, so the target cannot be a workspace target) and leaves `cache-bin`
+  off. Trade-off: the target dir is not pre-cleaned on a prefix restore or pruned at save (first
+  save ≈1.07 GB of the 10 GB cache quota); the action also exports `CARGO_INCREMENTAL=0` on
+  hosted PR builds (chela#195).
 
 ## Bench quickstart
 

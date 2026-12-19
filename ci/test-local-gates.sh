@@ -651,6 +651,7 @@ jobs:
         with:
           cache-targets: "false"
           cache-directories: \${{ env.CARGO_TARGET_DIR }}
+          cache-bin: "false"
 $FIRST
 YML
 reset_markers
@@ -670,7 +671,7 @@ jobs:
           cache-directories: \${{ env.CARGO_TARGET_DIR }}
 $FIRST
 YML
-refuse_case refuse-cache-unpinned "only actions/checkout is supported" <<YML
+refuse_case refuse-cache-unpinned "cache action must be pinned to a 40-hex commit SHA" <<YML
 jobs:
   check:
     steps:

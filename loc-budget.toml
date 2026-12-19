@@ -2435,8 +2435,9 @@ chela = 21760
 # 107584 -> 107700 (chela#43 P5-c1 fix round 2, loc_bump): exact +116, the chela-context (+5), chela-kernel (+38) and chela (+73) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 107700 -> 107776 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +76, the chela-kernel (+29) and chela (+47) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 [total]
-# #192 merged with origin/main 0c53c7af: total 109546 to 109734, this PR adds 188 over its base 109267. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# #197 merged with origin/main 9fdc9f40: total 109734 to 109734, this PR adds 0 over its base 109546. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 max = 109734
+# #192 merged with origin/main 0c53c7af: total 109546 to 109734, this PR adds 188 over its base 109267. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # #192 merged with origin/main e43fce7b: total 109267 to 109455, this PR adds 188 over its base 109251. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # #192 merged with origin/main ccd22313: total 109251 to 109439, this PR adds 188 over its base 109251. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P6-e2b R1 (Refs #43): total 109392 to 109439, the chela-tools (+5) and chela (+42) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
