@@ -23605,6 +23605,11 @@ mod p3b1b_ceiling_tests {
             grant.needs().budget,
             "no guard wired: budget must stay NotWired, never Uncapped"
         );
+        assert_eq!(
+            grant.foreign_admissible_with(&|_| None),
+            Err("budget"),
+            "the in-process ceiling's foreign gate must fail closed on budget, not reach tools"
+        );
         let spawn = grant.render();
         assert!(spawn.carve_micros().is_none(), "no guard wired: no carve");
         assert!(
@@ -23639,13 +23644,17 @@ mod p3b1b_ceiling_tests {
         );
 
         // Structural guard: the foreign-only markers appear only inside
-        // `foreign_supervisor_ceiling`, never on the in-process ceiling.
+        // `foreign_supervisor_ceiling`, never on the in-process ceiling. Comment lines are
+        // skipped, so prose mentioning a builder never affects the scan.
         let src =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
                 .unwrap();
         let prod = production_lines(&src);
-        let is_marker =
-            |l: &&str| l.contains(".with_budget_uncapped(") || l.contains(".with_run_cap(");
+        let is_marker = |l: &&str| {
+            let t = l.trim_start();
+            !t.starts_with("//")
+                && (t.contains(".with_budget_uncapped(") || t.contains(".with_run_cap("))
+        };
         let markers: Vec<&str> = prod.iter().copied().filter(is_marker).collect();
         assert_eq!(
             markers.len(),

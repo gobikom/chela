@@ -284,25 +284,13 @@ pub(crate) fn run(options: SupervisorCliOptions) -> SupervisorExit {
     exit
 }
 
-/// `CHELA_REQUIRE_CONFINEMENT` asks for filesystem confinement (chela#917 spellings: unset
-/// or a false spelling is off; a truthy or unrecognized value fails closed, as bash does).
-fn require_confinement_asked() -> bool {
-    let Some(raw) = std::env::var_os("CHELA_REQUIRE_CONFINEMENT") else {
-        return false;
-    };
-    !raw.to_str().is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    })
-}
-
 /// Whether confinement is required for this run (chela#43 P4-c3 / #196): a filesystem-
 /// confinement sandbox preset is configured, the process itself is a confinement-scoped
 /// subagent (the `subagent` flag `resolve_startup_confinement` reports), or the operator
-/// set `CHELA_REQUIRE_CONFINEMENT`. The foreign `claude` child is unconfined by design
-/// (I6), so such a run may not start it.
+/// set `CHELA_REQUIRE_CONFINEMENT`. The env switch is read through the canonical
+/// `chela_tools::sandbox` parser (`confinement_required_by_env`: ASCII-only trim, an
+/// unrecognized value fails closed, as bash does) — never re-implemented here. The foreign
+/// `claude` child is unconfined by design (I6), so such a run may not start it.
 fn confinement_required(config: &chela_kernel::ChelaConfig, subagent: bool) -> bool {
     use chela_kernel::config::SandboxPreset;
     subagent
@@ -310,7 +298,7 @@ fn confinement_required(config: &chela_kernel::ChelaConfig, subagent: bool) -> b
             config.sandbox_preset(),
             Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite)
         )
-        || require_confinement_asked()
+        || chela_tools::sandbox::confinement_required_by_env()
 }
 
 /// chela#43 P4-c3 (#196): the `--worker exec-claude` arm. `claude -p` is gate-only and

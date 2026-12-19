@@ -869,7 +869,8 @@ chela-kernel = 19419
 # 23818 -> 23847 (chela#174, Refs #43, loc_bump): exact +29, request_tail_text and openai_messages_for_request helpers in lib.rs, Anthropic/OpenAI/Codex tail wiring and agent_system_prompt doc line. Measured via scripts/loc-gate.sh. No cap lowered.
 # 23818 -> 24042 (chela#43 P4-c2, Refs #43, loc_bump): exact +224, exec_kind.rs ExecKind foreign, ClaudeStream kind and decode_claude_stream decoder plus STDOUT_MAX, worker_exec.rs admit override and foreign dispatch branch. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24042 -> 24065 (chela#43 P4-c2 R1, Refs #43, loc_bump): exact +23, exec_kind.rs allowlist subtype_token, malformed result-typed line refusal, non-bool is_error fail-closed, u64 saturating token counts, exited_code downgrade. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 24094
+# 24094 -> 24102 (chela#43 P4-c3 fix round 2, Refs #43, loc_bump): exact +8, sandbox.rs confinement_required_by_env canonical CHELA_REQUIRE_CONFINEMENT switch shared with the supervisor. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 24102
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2061,7 +2062,8 @@ chela-tui = 4500
 # 21718 -> 21760 (chela#43 P6-e2b R1, Refs #43, loc_bump): exact +42, main.rs take_session_id_file_env and SESSION_ID_FILE OnceLock read at main entry (removed from the child env), write_session_id_file atomic temp plus hard_link. Measured via scripts/loc-gate.sh. No cap lowered.
 # 21760 -> 21967 (chela#43 P4-c3, Refs #43, loc_bump): exact +207, main.rs foreign_supervisor_ceiling and usage lines, supervisor_cli.rs WorkerChoice and worker/claude-bin flags with parse checks, run_exec_claude arm, confinement_required and require_confinement_asked. Measured via scripts/loc-gate.sh. No cap lowered.
 # 21967 -> 21975 (chela#43 P4-c3 fix round 1, Refs #43, loc_bump): exact +8, supervisor_cli.rs run_capped also covers config task_budget_usd and budget_max_output_tokens with startup-only wording, main.rs foreign ceiling doc and USAGE line. Measured via scripts/loc-gate.sh. No cap lowered.
-chela = 21975
+# 21975 -> 21964 (chela#43 P4-c3 fix round 2, Refs #43, loc_bump): exact -11, supervisor_cli.rs drops the duplicate require_confinement_asked parser and calls chela_tools::sandbox::confinement_required_by_env. Measured via scripts/loc-gate.sh. No cap lowered.
+chela = 21964
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2445,8 +2447,9 @@ chela = 21975
 # 107584 -> 107700 (chela#43 P5-c1 fix round 2, loc_bump): exact +116, the chela-context (+5), chela-kernel (+38) and chela (+73) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 107700 -> 107776 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +76, the chela-kernel (+29) and chela (+47) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 [total]
+# chela#43 P4-c3 fix round 2 (Refs #43, loc_bump): net -3, total 110468 to 110465, the chela-tools (+8) and chela (-11) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
+max = 110465
 # #202 merged with origin/main 4e44c730: total 110193 to 110468, this PR adds 275 over its base 110043. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 110468
 # #202 merged with origin/main e27228a8: total 110043 to 110318, this PR adds 275 over its base 109991. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P4-c3 fix round 1 (Refs #43, loc_bump): total 110258 to 110266, the chela row above (+8). Measured via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P4-c3 (Refs #43, loc_bump): total 109991 to 110258, the chela-kernel (+60) and chela (+207) rows above. Measured via scripts/loc-gate.sh. No cap lowered.

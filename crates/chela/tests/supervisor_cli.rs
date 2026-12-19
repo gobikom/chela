@@ -565,3 +565,84 @@ fn p4c3_t10_exec_claude_completes_queued_task() {
         "do the thing"
     );
 }
+
+/// T17 (fix round 2 Important): the `CHELA_REQUIRE_CONFINEMENT` gate uses the canonical
+/// switch (`chela_tools::sandbox`), not a second parser: values the canonical parser calls
+/// unrecognized (fail closed) refuse exec-claude, while the ASCII false spellings proceed.
+#[test]
+fn p4c3_t17_require_confinement_spellings_match_the_canonical_switch() {
+    let result_line = r#"{"type":"result","subtype":"success","is_error":false,"result":"fake claude done","total_cost_usd":0.02,"usage":{"input_tokens":5,"output_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"session_id":"sess-t17"}"#;
+    let body = format!(
+        "D=\"$(dirname \"$0\")\"\ncat > \"$D/stdin.txt\"\nprintf '%s\\n' '{result_line}'\n"
+    );
+    for (i, value) in [
+        "\u{a0}off",
+        "\u{2003}off",
+        "\x0boff",
+        "\u{85}false",
+        "\u{3000}no",
+        "\u{2028}0",
+        "\u{feff}off",
+        "bogus",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sb = Sandbox::new(&format!("p4c3-t17-refuse-{i}"));
+        let bin = write_script(&sb, "fake-claude", &body);
+        let id = submit_task(&sb, r#"{"prompt":"do it"}"#);
+        let out = sb.run_env(
+            &[
+                "supervisor",
+                "run",
+                "--worker",
+                "exec-claude",
+                "--claude-bin",
+                bin.to_str().unwrap(),
+                "--once",
+            ],
+            &[("CHELA_REQUIRE_CONFINEMENT", value)],
+        );
+        assert_refused(&out, &sb, "confinement");
+        assert_eq!(
+            task_row(&sb, id).status,
+            chela_context::ledger::TaskStatus::Queued,
+            "{value:?}"
+        );
+    }
+    for (i, value) in ["off", " OFF ", "\tNo\n", "  false  ", "0", "no", "Off"]
+        .into_iter()
+        .enumerate()
+    {
+        let sb = Sandbox::new(&format!("p4c3-t17-proceed-{i}"));
+        let bin = write_script(&sb, "fake-claude", &body);
+        let id = submit_task(&sb, r#"{"prompt":"do it"}"#);
+        let out = sb.run_env(
+            &[
+                "supervisor",
+                "run",
+                "--worker",
+                "exec-claude",
+                "--claude-bin",
+                bin.to_str().unwrap(),
+                "--once",
+            ],
+            &[("CHELA_REQUIRE_CONFINEMENT", value)],
+        );
+        let err = stderr_text(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{value:?} must proceed; stderr: {err}"
+        );
+        assert!(
+            err.contains(&format!("task {id} completed")),
+            "{value:?}: stderr: {err}"
+        );
+        assert_eq!(
+            task_row(&sb, id).status,
+            chela_context::ledger::TaskStatus::Done,
+            "{value:?}"
+        );
+    }
+}
