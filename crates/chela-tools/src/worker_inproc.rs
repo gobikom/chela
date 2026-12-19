@@ -1087,4 +1087,29 @@ mod tests {
             "child_error"
         );
     }
+
+    /// P6-e2b N13 (B13): `InProcessWorker` inherits the default `nudge` = `Unsupported`.
+    #[test]
+    fn p6e2b_n13_inproc_nudge_stays_unsupported() {
+        let f = Fixture::new(
+            "p6e2b-n13-inproc",
+            &logging("echo $$ > \"$(dirname \"$0\")/pid\"\nsleep 30"),
+        );
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(13, &spec_for(CALL)));
+        let ctx = chela_kernel::worker::NudgeCtx {
+            task_id: 13,
+            dispatch_id: DispatchId::mint(),
+            n: 1,
+            stalled_ms: 1000,
+        };
+        assert_eq!(
+            worker.nudge(&handle, &ctx),
+            chela_kernel::worker::NudgeOutcome::Unsupported
+        );
+        wait_for_file(&f.dir.join("pid"));
+        assert_eq!(worker.cancel(&handle), Ok(()));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Stopped, "{r:?}");
+        assert_reaped(&f);
+    }
 }
