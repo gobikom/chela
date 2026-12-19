@@ -213,6 +213,10 @@ fn decode_claude_stream(exit: Option<i32>, stdout: &Path) -> Result<WorkerResult
         let value = match serde_json::from_str::<serde_json::Value>(line) {
             Ok(value) => value,
             Err(error) => {
+                // chela#201: a blank line carries no event; keep skipping it.
+                if line.trim().is_empty() {
+                    continue;
+                }
                 // R1 L2: a `result`-typed line that fails to parse is undecodable — never
                 // fall back to an earlier result event.
                 if looks_like_result_line(line) {
@@ -221,7 +225,18 @@ fn decode_claude_stream(exit: Option<i32>, stdout: &Path) -> Result<WorkerResult
                         stdout.display()
                     ));
                 }
-                continue; // non-JSON / blank noise lines are skipped
+                // chela#201: the literal-text guard above is evadable by an escaped key
+                // (`"typ\u0065"`), truncation before the `type` key, or single-quoted JSON.
+                // Once a `result` event has been parsed, any later non-empty line that
+                // fails to parse makes the whole stream undecodable — never a fallback to
+                // the earlier (possibly decoy) result event.
+                if result.is_some() {
+                    return Err(format!(
+                        "stdout log {} has an undecodable line after a result event (exit {exit:?}): {error}",
+                        stdout.display()
+                    ));
+                }
+                continue; // non-JSON noise lines before any result are skipped
             }
         };
         if value.get("type").and_then(serde_json::Value::as_str) == Some("result") {

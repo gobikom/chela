@@ -2103,7 +2103,8 @@ mod tests {
 
     /// R1 L2: a `result`-typed line that fails to parse makes the log undecodable — it never
     /// falls back to an earlier (possibly decoy) `result` event. Noise lines of other types
-    /// that fail to parse are still skipped.
+    /// that fail to parse are still skipped before any result event (#201: after one, any
+    /// non-empty malformed line is undecodable too).
     #[test]
     fn p4c2_r1_l2_malformed_result_line_is_undecodable_no_fallback() {
         let decoy = r#"{"type":"result","subtype":"success","result":"decoy","total_cost_usd":0.0,"session_id":"decoy"}"#;
@@ -2130,10 +2131,51 @@ mod tests {
                 .expect_err(&format!("{tag}: malformed result line must be undecodable"));
             assert!(err.contains("malformed result"), "{tag}: {err}");
         }
-        // Non-result malformed lines are still skipped after a valid result.
+        // #201: a non-result malformed line after a valid result is undecodable too — the
+        // line's type can be hidden behind escaping, truncation or single quotes, so the
+        // decoder cannot trust the literal-text guard to tell noise from a late result.
         let stdout = format!("{decoy}\n{{\"type\":\"assistant\",\"truncated\":\n");
-        let r = decode_claude("r1-l2b", &stdout, Some(0)).expect("non-result noise skipped");
-        assert_eq!(r.summary, "decoy", "{r:?}");
+        let err = decode_claude("r1-l2b", &stdout, Some(0))
+            .expect_err("malformed line after a result must be undecodable");
+        assert!(err.contains("after a result event"), "{err}");
+    }
+
+    /// #201: the R1 L2 guard matched only the literal text `"type":"result"`; an escaped
+    /// key, an escaped value, truncation before the `type` key, or single-quoted JSON all
+    /// evaded it and fell back to the earlier decoy result. Once a `result` event has been
+    /// parsed, any later non-empty line that fails to parse makes the whole stream
+    /// undecodable.
+    #[test]
+    fn p4c2_issue201_evasions_after_result_are_undecodable() {
+        let decoy = r#"{"type":"result","subtype":"success","result":"decoy","total_cost_usd":0.0,"session_id":"decoy"}"#;
+        for (tag, late) in [
+            (
+                "escaped-key",
+                r#"{"typ\u0065":"result","subtype":"error_max_turns","is_error":true,"result":"late""#,
+            ),
+            (
+                "escaped-value",
+                r#"{"type":"res\u0075lt","subtype":"error_max_turns","is_error":true,"result":"late""#,
+            ),
+            (
+                "truncated-before-type",
+                r#"{"subtype":"error_max_turns","is_error":true,"result":"late""#,
+            ),
+            (
+                "single-quoted",
+                "{'type':'result','subtype':'error_max_turns','is_error':true,'result':'late'}",
+            ),
+        ] {
+            let stdout = format!("{decoy}\n{late}\n");
+            let err = decode_claude("issue-201", &stdout, Some(0)).expect_err(&format!(
+                "{tag}: malformed line after a result must be undecodable"
+            ));
+            assert!(err.contains("after a result event"), "{tag}: {err}");
+        }
+        // A blank or whitespace-only line carries no event and stays skipped after a result.
+        let blank = decode_claude("issue-201-blank", &format!("{decoy}\n\n   \n"), Some(0))
+            .expect("blank lines after a result stay skipped");
+        assert_eq!(blank.summary, "decoy", "{blank:?}");
     }
 
     /// C9: a stdout log with no `result` event is undecodable — the decoder error names it
@@ -2344,9 +2386,12 @@ mod tests {
         over.push_str(&"x".repeat(pad));
         let err = decode_claude("c15", &over, Some(0)).expect_err("over cap must refuse");
         assert!(err.contains("exceeds"), "{err}");
-        let mut exact = format!("{SUCCESS_FULL}\n");
-        let pad = STDOUT_MAX - exact.len();
-        exact.push_str(&"x".repeat(pad));
+        // #201: an unparsable non-empty line after a `result` event is now undecodable, so
+        // the cap padding is a noise line BEFORE the result event (the cap-boundary intent
+        // is unchanged).
+        let pad = STDOUT_MAX - SUCCESS_FULL.len() - 2;
+        let exact = format!("{}\n{SUCCESS_FULL}\n", "x".repeat(pad));
+        assert_eq!(exact.len(), STDOUT_MAX);
         let r = decode_claude("c15b", &exact, Some(0)).expect("exactly at the cap is allowed");
         assert_eq!(r.status, WorkerStatus::Completed, "{r:?}");
         assert_eq!(r.summary, "hello there");
