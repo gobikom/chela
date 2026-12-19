@@ -710,8 +710,8 @@ with the failing step and its redacted cause on stderr.
 blocked at a gate point (`awaiting_approval:gate:dispatch:<id>`
 or `awaiting_approval:gate:accept:<id>`). They record one human `gate_decision` ledger event
 (idempotency key `gate:human:<point>:<blocked dispatch id>`, actor/reason sanitized and
-capped at 200 bytes, reason also passed through the display redactor, actor defaulting to
-`$USER` then `operator`) and re-queue the task. The task must belong to the current canonical
+capped at 200 bytes, both the reason and the actor passed through the display redactor,
+actor defaulting to `$USER` then `operator`) and re-queue the task. The task must belong to the current canonical
 cwd unless `--all-cwd` is given, as for `show`. The first verdict wins: a later contrary
 verdict is refused (exit 1, no write) and does not re-queue the task; repeating the same
 verdict is idempotent (`already re-queued`). The blocked-state check and `unblock` are
