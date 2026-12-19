@@ -1036,11 +1036,13 @@ fn effective_caller_cap(
 
 /// Incremental reader of the child's events log: `Some((tool calls so far, last tool name))`
 /// when a NEW progress event appeared. Only tool_call, tool_result, turn_end and message
-/// count; heartbeats are liveness, not work. chela#759: every line is read (no short-circuit).
-struct Progress {
+/// count; heartbeats are liveness, not work. Read bounded chunks, keeping at most one
+/// bounded partial line. Oversized lines are discarded through their next newline.
+pub(crate) struct Progress {
     path: Option<PathBuf>,
     offset: u64,
     partial: Vec<u8>,
+    discard_line: bool,
     tools: usize,
     last_tool: Option<String>,
     child_agent_id: String,
@@ -1048,11 +1050,12 @@ struct Progress {
 }
 
 impl Progress {
-    fn new(child_agent_id: &str, spawned_at: SystemTime) -> Self {
+    pub(crate) fn new(child_agent_id: &str, spawned_at: SystemTime) -> Self {
         Self {
             path: None,
             offset: 0,
             partial: Vec::new(),
+            discard_line: false,
             tools: 0,
             last_tool: None,
             child_agent_id: child_agent_id.to_string(),
@@ -1060,7 +1063,9 @@ impl Progress {
         }
     }
 
-    fn advance(&mut self, logs: &Path, pid: u32) -> Option<(usize, Option<String>)> {
+    pub(crate) fn advance(&mut self, logs: &Path, pid: u32) -> Option<(usize, Option<String>)> {
+        const CHUNK: usize = 256 * 1024;
+        const LINE_MAX: usize = 256 * 1024;
         #[derive(Deserialize)]
         struct Ev {
             r#type: String,
@@ -1071,27 +1076,44 @@ impl Progress {
             self.path =
                 find_child_log(logs, &self.child_agent_id, pid, self.spawned_at).map(PathBuf::from);
         }
-        let mut file = self
-            .path
-            .as_ref()
-            .and_then(|p| std::fs::File::open(p).ok())?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(self.path.as_ref()?).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
         std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(self.offset)).ok()?;
         let mut fresh = Vec::new();
-        file.read_to_end(&mut fresh).ok()?;
+        file.take(CHUNK as u64).read_to_end(&mut fresh).ok()?;
         self.offset += fresh.len() as u64;
-        self.partial.extend_from_slice(&fresh);
-        let end = self.partial.iter().rposition(|b| *b == b'\n')?;
-        let complete: Vec<u8> = self.partial.drain(..=end).collect();
         let mut progressed = false;
-        for ev in complete
-            .split(|b| *b == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Ev>(line).ok())
-        {
-            let kind = ev.r#type.as_str();
-            progressed |= matches!(kind, "tool_call" | "tool_result" | "turn_end" | "message");
-            if kind == "tool_call" {
-                self.tools += 1;
-                self.last_tool = ev.name.or(self.last_tool.take());
+        for part in fresh.split_inclusive(|b| *b == b'\n') {
+            let complete = part.ends_with(b"\n");
+            if !self.discard_line {
+                if self.partial.len() + part.len() > LINE_MAX {
+                    self.partial.clear();
+                    self.discard_line = true;
+                } else {
+                    self.partial.extend_from_slice(part);
+                }
+            }
+            if complete {
+                if let Ok(ev) = serde_json::from_slice::<Ev>(&self.partial) {
+                    let kind = ev.r#type.as_str();
+                    progressed |=
+                        matches!(kind, "tool_call" | "tool_result" | "turn_end" | "message");
+                    if kind == "tool_call" {
+                        self.tools += 1;
+                        self.last_tool = ev.name.or(self.last_tool.take());
+                    }
+                }
+                self.partial.clear();
+                self.discard_line = false;
             }
         }
         progressed.then(|| (self.tools, self.last_tool.clone()))
@@ -7790,6 +7812,20 @@ pub(crate) mod tests {
             Some((3, Some("read_file".to_string())))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f189_progress_discards_an_oversized_record_and_resumes_at_the_next_line() {
+        let scratch = Scratch::new().unwrap();
+        let log = scratch.0.join("events-a-a-stamp-77.jsonl");
+        let mut input = b"{\"type\":\"message\",\"text\":\"".to_vec();
+        input.extend(std::iter::repeat_n(b'x', 256 * 1024));
+        input.extend_from_slice(b"\"}\n{\"type\":\"heartbeat\"}\n{\"type\":\"turn_end\"}\n");
+        std::fs::write(log, input).unwrap();
+        let mut progress = Progress::new("a", SystemTime::now());
+        assert_eq!(progress.advance(&scratch.0, 77), None);
+        assert_eq!(progress.advance(&scratch.0, 77), Some((0, None)));
+        assert_eq!(progress.advance(&scratch.0, 77), None);
     }
 
     /// The hook's events, and each note it drained with the index of its `Note` event.

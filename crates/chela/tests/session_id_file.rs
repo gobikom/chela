@@ -118,63 +118,23 @@ fn read_request(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
 
 /// Loopback Anthropic mock that answers every request with [`TEXT_SSE`].
 fn mock_provider() -> String {
-    mock_provider_script(vec![TEXT_SSE.to_owned()])
-}
-
-/// Loopback Anthropic mock serving `replies` in order (the last repeats).
-fn mock_provider_script(replies: Vec<String>) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let replies = std::sync::Arc::new(replies);
-    let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let replies = std::sync::Arc::clone(&replies);
-            let next = std::sync::Arc::clone(&next);
             std::thread::spawn(move || {
-                let Some(_request) = read_request(&mut stream) else {
+                if read_request(&mut stream).is_none() {
                     return;
-                };
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let reply = &replies[i.min(replies.len() - 1)];
+                }
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{TEXT_SSE}"
                 );
             });
         }
     });
     url
-}
-
-/// One Anthropic SSE stream that asks the `bash` tool to run `command`.
-fn tool_call_sse(command: &str) -> String {
-    let delta = serde_json::json!({
-        "type": "input_json_delta",
-        "partial_json": serde_json::json!({"command": command}).to_string(),
-    });
-    concat!(
-        "event: message_start\n",
-        r#"data: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[],"model":"mock","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1200,"output_tokens":40,"cache_creation_input_tokens":800,"cache_read_input_tokens":0}}}"#,
-        "\n\n",
-        "event: content_block_start\n",
-        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}}"#,
-        "\n\n",
-        "event: content_block_delta\n",
-        r#"data: {"type":"content_block_delta","index":0,"delta":__DELTA__}"#,
-        "\n\n",
-        "event: content_block_stop\n",
-        r#"data: {"type":"content_block_stop","index":0}"#,
-        "\n\n",
-        "event: message_delta\n",
-        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":1200,"output_tokens":40}}"#,
-        "\n\n",
-        "event: message_stop\n",
-        r#"data: {"type":"message_stop"}"#,
-        "\n\n",
-    )
-    .replace("__DELTA__", &delta.to_string())
 }
 
 fn stderr(out: &Output) -> String {
@@ -213,6 +173,31 @@ fn p6e2b_n1_child_without_env_writes_no_session_id_file() {
         !err.contains("session id file"),
         "no session-id warning: {err}"
     );
+}
+
+/// A persisting run treats an empty or ASCII-whitespace-only value as unset.
+#[test]
+fn f189_blank_session_id_file_is_ignored() {
+    for (tag, value) in [("empty", ""), ("spaces", " \t\r\n\x0b\x0c")] {
+        let sb = Sandbox::new(tag);
+        let result = sb.result_path();
+        let out = sb.run(
+            &["-p", "hi", "--result", result.to_str().unwrap()],
+            Some(Path::new(value)),
+        );
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(0), "stderr: {err}");
+        assert!(result.is_file(), "result persisted: {err}");
+        assert_eq!(session_ids(&sb).len(), 1, "one persisted session: {err}");
+        assert!(sb.0.join("cwd").read_dir().unwrap().next().is_none());
+        assert!(!err.contains("session id file not written"), "{err}");
+        assert_eq!(
+            err.matches("CHELA_SESSION_ID_FILE is empty; ignored")
+                .count(),
+            1,
+            "{err}"
+        );
+    }
 }
 
 /// N2 (B2): env set on a persisting run — the file holds exactly the session id, no newline,
@@ -353,53 +338,35 @@ fn p6e2b_n4_child_that_does_not_persist_writes_no_file() {
     );
 }
 
-/// R1 M1 (child env): the child removes `CHELA_SESSION_ID_FILE` from its own env at startup,
-/// so a grandchild (a `bash` tool call) never sees the parent's per-dispatch file path, while
-/// the session id itself is still written to that file by the child.
+/// The MCP stdio child inherits operational env keys (unlike the bash tool).
 #[test]
-fn p6e2b_m1_grandchild_does_not_inherit_the_session_id_file_env() {
+fn f189_grandchild_does_not_inherit_the_session_id_file_env() {
     let sb = Sandbox::new("m1");
     let result = sb.result_path();
     let path = sb.0.join("session-id");
-    let base_url = mock_provider_script(vec![
-        tool_call_sse("printf '%s' \"${CHELA_SESSION_ID_FILE-unset}\" > grandchild-env.txt"),
-        TEXT_SSE.to_owned(),
-    ]);
-    let out = Command::new(env!("CARGO_BIN_EXE_chela"))
-        .args([
-            "--output-format",
-            "stream-json",
-            "--policy",
-            "allow-all",
+    let config = serde_json::json!({"mcp_servers": {"probe": {
+        "command": "/bin/sh",
+        "args": ["-c", "{ /usr/bin/printenv CHELA_SESSION_ID_FILE || printf unset; } > \"$1\"", "probe", sb.0.join("grandchild-env.txt")]
+    }}});
+    std::fs::write(sb.0.join("chela-home/config.json"), config.to_string()).unwrap();
+    let out = sb.run(
+        &[
             "-p",
             "hi",
+            "--mcp",
+            "probe",
             "--result",
             result.to_str().unwrap(),
-        ])
-        .current_dir(sb.0.join("cwd"))
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", sb.0.join("home"))
-        .env("CHELA_HOME", sb.0.join("chela-home"))
-        .env("TMPDIR", sb.0.join("tmp"))
-        .env("CHELA_MODEL", MODEL)
-        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
-        .env("ANTHROPIC_BASE_URL", &base_url)
-        .env("CHELA_AUTH_BACKOFF_SECS", "0,0,0")
-        .env("CHELA_EVENT_LOG", "0")
-        .env("CHELA_SESSION_ID_FILE", &path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run chela");
+        ],
+        Some(&path),
+    );
     let err = stderr(&out);
     assert_eq!(out.status.code(), Some(0), "stderr: {err}");
-    let seen = std::fs::read_to_string(sb.0.join("cwd/grandchild-env.txt"))
+    let seen = std::fs::read_to_string(sb.0.join("grandchild-env.txt"))
         .unwrap_or_else(|e| panic!("grandchild env file: {e}; stderr: {err}"));
     assert_eq!(
         seen, "unset",
-        "a grandchild (bash tool) must not inherit CHELA_SESSION_ID_FILE: {err}"
+        "the MCP subprocess must not inherit CHELA_SESSION_ID_FILE: {err}"
     );
     let ids = session_ids(&sb);
     assert_eq!(ids.len(), 1, "one persisted session: {err}");

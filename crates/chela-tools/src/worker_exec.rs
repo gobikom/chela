@@ -13,7 +13,9 @@
 //! working child from a stalled one. The stdout/stderr caps and progress are `fstat`s of the
 //! parent-held descriptors, so unlinking or replacing the log paths cannot dodge them; a child
 //! writing large files elsewhere inside its granted roots is for the sandbox/OS disk quota, not
-//! this cap.
+//! this cap. This also applies to writes through a child-held result descriptor after unlink:
+//! the removed inode no longer contributes either to the result cap or to progress.
+//! A child with no explicit spawn cwd inherits the supervisor's working directory.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -56,7 +58,7 @@ struct Slot {
     thread: Option<JoinHandle<WorkerResult>>,
     taken: bool,
     progress: Arc<AtomicU64>,
-    /// The output byte count at the previous heartbeat (`None` before the first one).
+    /// The count of progress observations at the previous heartbeat (`None` before the first one).
     last_seen: Option<u64>,
     /// P6-e2b: the per-dispatch file the child writes its persisted session id to.
     session_id_file: PathBuf,
@@ -340,9 +342,53 @@ fn read_session_id(path: &Path) -> Result<String, &'static str> {
     String::from_utf8(buf).map_err(|_| "bad-session-id")
 }
 
+/// Observe leader exit without reaping it, so its PID cannot be recycled before we signal
+/// descendants still in the group. Reaping afterwards preserves the leader's exit status.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn poll_exit(child: &mut std::process::Child, pgid: i32) -> std::io::Result<Option<ExitStatus>> {
+    // SAFETY: waitid writes into a local siginfo and observes only our own child.
+    let exited = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) != 0
+        {
+            let error = std::io::Error::last_os_error();
+            return if error.kind() == std::io::ErrorKind::Interrupted {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        info.si_pid() != 0
+    };
+    if !exited {
+        return Ok(None);
+    }
+    // SAFETY: the exited but unreaped leader still pins the ID of our child group.
+    if unsafe { libc::kill(-pgid, libc::SIGKILL) } != 0 {
+        let error = std::io::Error::last_os_error();
+        // Darwin reports EPERM for a zombie-only group (no member can take the signal).
+        if error.raw_os_error() != Some(libc::ESRCH)
+            && !(cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM))
+        {
+            return Err(error);
+        }
+    }
+    child.try_wait()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn poll_exit(child: &mut std::process::Child, _pgid: i32) -> std::io::Result<Option<ExitStatus>> {
+    child.try_wait()
+}
+
 /// The wait loop of one spawned child: poll every [`subagent::POLL`]; stop on exit, cancel,
-/// an output cap or a stall. The stall timer resets only when the total watched bytes grow past
-/// their high-water mark, so a file that shrinks or oscillates is never progress.
+/// an output cap or a stall. Progress is a new watched-byte high-water mark or a fresh work
+/// event from the child's own log; neither shrinking files nor heartbeat events count.
 #[allow(clippy::too_many_arguments)] // one wait loop; its inputs are all distinct
 fn supervise(
     child: &mut std::process::Child,
@@ -353,10 +399,13 @@ fn supervise(
     cancel: &CancellationToken,
     progress: &AtomicU64,
     stall: Duration,
+    mut events: Option<(PathBuf, subagent::Progress)>,
 ) -> Ended {
-    let pgid = child.id() as i32;
+    let pid = child.id();
+    let pgid = pid as i32;
     let mut last_progress = Instant::now();
     let mut high_water = 0u64;
+    let mut observations = 0u64;
     loop {
         let watched = Watched::read(paths, logs);
         if let Some(which) = watched.over_cap() {
@@ -364,10 +413,9 @@ fn supervise(
             let summary = with_note(format!("{which} exceeded the output cap"), note);
             return stopped(job, WorkerStatus::Error, "output_cap", summary);
         }
-        match child.try_wait() {
+        match poll_exit(child, pgid) {
             Ok(Some(status)) => {
                 guard.mark_reaped();
-                progress.fetch_max(watched.total().max(high_water), Ordering::Relaxed);
                 return Ended::Exited(status);
             }
             Ok(None) => {}
@@ -382,11 +430,16 @@ fn supervise(
             let summary = with_note("interrupted".to_owned(), note);
             return stopped(job, WorkerStatus::Stopped, "interrupted", summary);
         }
-        if watched.total() > high_water {
-            high_water = watched.total();
+        let event_progress = events
+            .as_mut()
+            .is_some_and(|(dir, reader)| reader.advance(dir, pid).is_some());
+        let total = watched.total();
+        if total > high_water || event_progress {
+            high_water = high_water.max(total);
             last_progress = Instant::now();
+            observations = observations.saturating_add(1);
+            progress.store(observations, Ordering::Relaxed);
         }
-        progress.fetch_max(high_water, Ordering::Relaxed);
         if last_progress.elapsed() >= stall {
             let note = stop(child, pgid, guard);
             let summary = with_note(
@@ -436,6 +489,17 @@ fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
         dispatched,
     } = run;
     let _scratch = scratch;
+    let events = request
+        .env
+        .iter()
+        .find(|(key, _)| key == "CHELA_AGENT_ID")
+        .and_then(|(_, id)| {
+            let dir = chela_kernel::default_home().ok()?.join("logs");
+            Some((
+                dir,
+                subagent::Progress::new(id.to_str()?, std::time::SystemTime::now()),
+            ))
+        });
     let spawned = prepared.spawn_with(request, |spawner| {
         subagent::spawn_with_retry(spawner, || cancel.is_cancelled() || shutdown())
     });
@@ -463,7 +527,7 @@ fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
     let mut guard = subagent::PanicKillGuard::new(pid);
     let ended = match TrackedGroup::new(pid) {
         Ok(_group) => supervise(
-            &mut child, &mut guard, &job, &paths, &logs, &cancel, &progress, stall,
+            &mut child, &mut guard, &job, &paths, &logs, &cancel, &progress, stall, events,
         ),
         Err(refused) => {
             let note = stop(&mut child, pid as i32, &mut guard);
@@ -855,6 +919,87 @@ mod tests {
             "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
              cat > \"$R\" <<'CHELA_RESULT_EOF'\n{json}\nCHELA_RESULT_EOF\n"
         )
+    }
+
+    /// A silent chela child completes when it makes progress only in its event log.
+    #[test]
+    fn f189_event_log_counts_as_progress() {
+        const TEST: &str = "worker_exec::tests::f189_event_log_counts_as_progress";
+        let home = std::env::temp_dir().join(format!("chela-f189-events-{}", std::process::id()));
+        if std::env::var_os("CHELA_HOME")
+            .as_deref()
+            .is_none_or(|home| {
+                !Path::new(home)
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("chela-f189-events-"))
+            })
+        {
+            std::fs::create_dir_all(home.join("logs")).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("CHELA_HOME", &home)
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(home).unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            return;
+        }
+        let json = valid_result_json("completed", "done", "ok", 0.0);
+        let f = Fixture::new("f189-events", &format!(
+            "L=\"$CHELA_HOME/logs/events-$CHELA_PARENT_CALL_ID-$CHELA_PARENT_CALL_ID-stamp-$$.jsonl\"\n\
+             for i in 1 2 3 4 5 6 7 8 9 10 11 12; do\n\
+             printf '%s\\n' '{{\"type\":\"tool_result\"}}' >> \"$L\"; sleep 0.2; done\n{}",
+            result_script(&json),
+        ));
+        let mut worker = worker_for(&f, Some(Duration::from_millis(1100)));
+        let handle = worker
+            .dispatch(&job(189, &spec("look", None)), grant_for(&f))
+            .unwrap();
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.status, WorkerStatus::Completed, "{result:?}");
+    }
+
+    /// A decode error retains an error class but not the scratch path.
+    #[test]
+    fn f189_decode_error_omits_scratch_path() {
+        let f = Fixture::new("f189-decode-path", "exit 0");
+        let mut worker = worker_for(&f, None);
+        let handle = worker
+            .dispatch(&job(189, &spec("look", None)), grant_for(&f))
+            .unwrap();
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.exit_reason, "undecodable_result", "{result:?}");
+        assert!(
+            result.summary.contains("cannot read result file"),
+            "{result:?}"
+        );
+        assert!(!result.summary.contains("chela-subagent-"), "{result:?}");
+    }
+
+    /// Self-exit still ends descendants in the process group before collection.
+    #[test]
+    fn f189_self_exit_ends_descendants() {
+        let f = Fixture::new(
+            "f189-self-exit",
+            "(sleep 2; touch \"$(dirname \"$0\")/escaped\") &\nexit 0",
+        );
+        let mut worker = worker_for(&f, None);
+        let handle = worker
+            .dispatch(&job(189, &spec("look", None)), grant_for(&f))
+            .unwrap();
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.exit_reason, "undecodable_result", "{result:?}");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !f.dir.join("escaped").exists(),
+            "grandchild continued after collection"
+        );
     }
 
     /// T1: a child that writes a valid WorkerResult and exits 0 -> `heartbeat` `Exited`,
@@ -1369,7 +1514,7 @@ mod tests {
         let f = Fixture::new(
             "p4b-t19",
             &format!(
-                "{BIND}echo $$ > \"$D/pid\"\nwhile :; do head -c 200 /dev/zero > \"$R\"; sleep 0.1; head -c 10 /dev/zero > \"$R\"; sleep 0.1; done\n"
+                "{BIND}echo $$ > \"$D/pid\"\nhead -c 200 /dev/zero > \"$R.next\"; mv \"$R.next\" \"$R\"\nwhile [ ! -f \"$D/oscillate\" ]; do sleep 0.05; done\nwhile :; do head -c 10 /dev/zero > \"$R\"; sleep 0.1; head -c 200 /dev/zero > \"$R\"; sleep 0.1; done\n"
             ),
         );
         let mut worker = worker_for(&f, Some(Duration::from_secs(2)));
@@ -1380,8 +1525,19 @@ mod tests {
             worker.heartbeat(&handle),
             Liveness::Alive { progressed: true }
         );
-        std::thread::sleep(Duration::from_millis(400));
-        let _ = worker.heartbeat(&handle);
+        // The first heartbeat is unconditional. Wait for the next positive sample while
+        // the child is holding its initial 200-byte high-water mark.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match worker.heartbeat(&handle) {
+                Liveness::Alive { progressed: true } => break,
+                Liveness::Alive { progressed: false } => {}
+                other => panic!("child exited before reaching the high-water mark: {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "no initial growth observed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::write(f.dir.join("oscillate"), "start").unwrap();
         for _ in 0..8 {
             std::thread::sleep(Duration::from_millis(60));
             assert_eq!(
