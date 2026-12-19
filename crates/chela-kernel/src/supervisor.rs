@@ -283,6 +283,9 @@ pub struct Supervisor<'a, W: Worker> {
     cadence: &'a dyn CadenceClock,
     gate: Composed,
     nudge: Option<NudgePolicy>,
+    /// The most recent committed nudge attempt `(task_id, n, outcome)`, drained by
+    /// [`Self::take_last_nudge`] (P6-e2a: a same-tick renewal returns `Renewed`).
+    last_nudge: Option<(i64, u32, NudgeKind)>,
     active: Option<Active<W::Handle>>,
 }
 
@@ -413,6 +416,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             cadence,
             gate: Composed::new(Vec::new()),
             nudge: None,
+            last_nudge: None,
             active: None,
         })
     }
@@ -443,6 +447,14 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     pub fn with_nudge(mut self, policy: NudgePolicy) -> Self {
         self.nudge = Some(policy);
         self
+    }
+
+    /// Return and clear the most recent committed nudge attempt `(task_id, n, outcome)`.
+    ///
+    /// A tick that both nudges and renews the lease returns [`TickOutcome::Renewed`], so the
+    /// caller drains this after every tick to log each recorded nudge exactly once (P6-e2a).
+    pub fn take_last_nudge(&mut self) -> Option<(i64, u32, NudgeKind)> {
+        self.last_nudge.take()
     }
 
     /// Advance the supervisor one step (see the module documentation for the order).
@@ -765,6 +777,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                                 *nudges_sent = n;
                             }
                             nudged = Some((n, kind));
+                            self.last_nudge = Some((task_id, n, kind));
                         }
                         Err(e) if ownership_loss(&e) => return self.lose_active(),
                         Err(e) => return Err(SupervisorError::Ledger(e)),

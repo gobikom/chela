@@ -260,6 +260,7 @@ pub(crate) fn run(options: SupervisorCliOptions) -> SupervisorExit {
 /// The supervisor loop: ticks `Supervisor::tick` until a terminal outcome (`--once`), the
 /// `--max-tasks` count, the `--idle-exit-secs` idle timeout, or a terminal signal.
 /// - `Idle` sleeps `--poll-ms` (checking the token every <= 50 ms); `Dispatched`/`Waiting`/`Renewed`/`Nudged { .. }` 50 ms;
+/// - a committed nudge is logged once after every tick via `Supervisor::take_last_nudge`, whatever the tick outcome;
 /// - `Completed`/`Refused`/`Blocked`/`Lost` log one line; `Completed` and `Refused` count toward `--max-tasks`;
 /// - a ledger error logs and backs off 100 ms doubling to 5 s; a worker error logs and continues;
 /// - on a cancelled token no new lease is taken; an active dispatch gets up to `grace`, then 130.
@@ -286,7 +287,11 @@ pub(crate) fn run_with<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
         // Re-check immediately before every tick: the residual window inside `tick()` can
         // still take one lease; the next iteration (active=true) sends it through grace.
         if let Some(exit) = cancelled_signal(token, active, &mut grace_deadline, grace, stderr, redactor) { return exit; }
-        match supervisor.tick() {
+        let tick = supervisor.tick();
+        if let Some((task_id, n, kind)) = supervisor.take_last_nudge() {
+            say(stderr, redactor, &format!("[chela] supervisor: task {task_id} nudged (n={n}, outcome={})", kind.token()));
+        }
+        match tick {
             Ok(TickOutcome::Idle) => {
                 active = false; backoff = BACKOFF_START_MS;
                 if options.once && !ever_dispatched { return exit_for(token, SupervisorExit::Code(ExitCode::Clean)); }
@@ -297,9 +302,6 @@ pub(crate) fn run_with<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
             }
             Ok(outcome @ (TickOutcome::Dispatched(_) | TickOutcome::Waiting | TickOutcome::Renewed | TickOutcome::Nudged { .. })) => {
                 if matches!(outcome, TickOutcome::Dispatched(_)) { ever_dispatched = true; }
-                if let TickOutcome::Nudged { task_id, n, outcome } = outcome {
-                    say(stderr, redactor, &format!("[chela] supervisor: task {task_id} nudged (n={n}, outcome={})", outcome.token()));
-                }
                 active = true; idle_since = None; backoff = BACKOFF_START_MS;
                 std::thread::sleep(ACTIVE_SLICE);
             }
@@ -1561,5 +1563,76 @@ mod tests {
             !raw.windows(needle_text.len()).any(|w| w == needle_text),
             "worker text found in the DB file bytes"
         );
+    }
+
+    // ---- P6-e2a T10: a nudge on a lease-renewal tick is logged once ----
+
+    /// A cadence that advances 1 s per read: four `progressed` probes keep the stall
+    /// window fresh until the fifth tick, where the 1 s nudge and the 5 s heartbeat
+    /// renewal fall due together.
+    struct StepSec(AtomicU64);
+
+    impl CadenceClock for StepSec {
+        fn now_ms(&self) -> u64 {
+            self.0.fetch_add(1_000, Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn p6e2a_t10_nudge_on_renewal_tick_logs_and_records_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir, "p6e2a-t10");
+        let cwd = cwd_for(&dir);
+        let id = {
+            let mut conn = open(&path);
+            submit(&mut conn, &cwd, "q", "{}", 3)
+        };
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[
+                Liveness::Alive { progressed: true },
+                Liveness::Alive { progressed: true },
+                Liveness::Alive { progressed: true },
+                Liveness::Alive { progressed: true },
+                Liveness::Alive { progressed: false },
+            ],
+            completed(),
+        ));
+        let conn = Connection::open(&path).unwrap();
+        let cadence = StepSec(AtomicU64::new(0));
+        let idle_clock = StepClock(AtomicU64::new(0));
+        let token = CancellationToken::new();
+        let mut err: Vec<u8> = Vec::new();
+        let exit = run_with(
+            &parse_line("run --once --nudge-after-secs 1 --nudge-max 1").unwrap(),
+            conn,
+            &ceiling(),
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+            &token,
+            &idle_clock,
+            GRACE,
+            &no_secrets(),
+            &mut err,
+        );
+        let text = String::from_utf8(err).unwrap();
+        assert_eq!(exit, SupervisorExit::Code(ExitCode::Clean), "{text}");
+        let db = Connection::open(&path).unwrap();
+        let events = nudge_payloads(&db, id);
+        assert_eq!(events.len(), 1, "one nudge ledger event: {text}");
+        assert_eq!(events[0]["n"], serde_json::json!(1));
+        assert_eq!(events[0]["outcome"], serde_json::json!("unsupported"));
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains(" nudged ")).collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "the renewal-tick nudge is logged once: {text}"
+        );
+        assert_eq!(
+            lines[0],
+            format!("[chela] supervisor: task {id} nudged (n=1, outcome=unsupported)"),
+            "{text}"
+        );
+        assert!(text.contains(&format!("task {id} completed")), "{text}");
     }
 }
