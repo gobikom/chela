@@ -1790,36 +1790,292 @@ impl PolicyEngine for GitSafetyPolicy {
     }
 }
 
-/// Classify known irreversible command-tool actions. This is a best-effort token scan,
-/// not a shell parser or security boundary. It can overmatch quoted text and miss
-/// variables, quoting or escapes within a token, line continuations and indirect
-/// invocations (e.g. aliases and scripts). Path-qualified git/gh match by basename.
+#[derive(Default)]
+struct ShellWord {
+    text: String,
+    glob: bool,
+}
+
+type SimpleCmd = Vec<ShellWord>;
+
+struct Unprovable;
+
+fn finish_shell_word(word: &mut Option<ShellWord>, argv: &mut SimpleCmd, redirect: &mut bool) {
+    if let Some(word) = word.take() {
+        if !std::mem::take(redirect) {
+            argv.push(word);
+        }
+    }
+}
+
+fn lex_simple_commands(command: &str) -> Result<Vec<SimpleCmd>, Unprovable> {
+    let mut chars = command.chars().peekable();
+    let mut commands = Vec::new();
+    let mut argv = Vec::new();
+    let mut word: Option<ShellWord> = None;
+    let mut quote = None;
+    let mut redirect = false;
+    let mut literal_digits = true;
+    while let Some(c) = chars.next() {
+        if c == '\0' {
+            return Err(Unprovable);
+        }
+        if c == '\\' && quote != Some('\'') {
+            let next = chars.next().ok_or(Unprovable)?;
+            match (quote, next) {
+                (_, '\n') => continue,
+                (Some('"'), '\\' | '"' | '$' | '`') | (None, _) => {}
+                _ => word.get_or_insert_default().text.push('\\'),
+            }
+            if next == '\0' {
+                return Err(Unprovable);
+            }
+            word.get_or_insert_default().text.push(next);
+            literal_digits = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '"' && matches!(c, '$' | '`') {
+                return Err(Unprovable);
+            } else {
+                word.get_or_insert_default().text.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                word.get_or_insert_default();
+                literal_digits = false;
+                quote = Some(c);
+            }
+            '$' | '`' | '{' | '}' => return Err(Unprovable),
+            '#' if word.is_none() => {
+                while chars.peek().is_some_and(|&c| c != '\n') {
+                    chars.next();
+                }
+            }
+            ' ' | '\t' => {
+                finish_shell_word(&mut word, &mut argv, &mut redirect);
+                literal_digits = true;
+            }
+            ';' | '&' | '|' | '\n' | '(' | ')' => {
+                finish_shell_word(&mut word, &mut argv, &mut redirect);
+                if redirect || (c == '(' && !argv.is_empty()) {
+                    return Err(Unprovable);
+                }
+                if !argv.is_empty() {
+                    commands.push(std::mem::take(&mut argv));
+                }
+                literal_digits = true;
+            }
+            '>' | '<' => {
+                let fd = if !redirect && literal_digits {
+                    word.take()
+                } else {
+                    None
+                };
+                finish_shell_word(&mut word, &mut argv, &mut redirect);
+                if redirect {
+                    return Err(Unprovable);
+                }
+                if c == '>' && chars.next_if_eq(&'&').is_some() {
+                    if !fd.is_some_and(|fd| fd.text == "2")
+                        || chars.next() != Some('1')
+                        || chars.peek().is_some_and(|c| {
+                            !matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&' | ')')
+                        })
+                    {
+                        return Err(Unprovable);
+                    }
+                } else {
+                    if c == '<' && chars.peek().is_some_and(|c| matches!(c, '<' | '(')) {
+                        return Err(Unprovable);
+                    }
+                    if c == '>' {
+                        chars.next_if_eq(&'>');
+                    }
+                    redirect = true;
+                }
+                literal_digits = true;
+            }
+            _ => {
+                literal_digits &= c.is_ascii_digit();
+                let word = word.get_or_insert_default();
+                word.text.push(c);
+                word.glob |= matches!(c, '*' | '?' | '[');
+            }
+        }
+    }
+    finish_shell_word(&mut word, &mut argv, &mut redirect);
+    if quote.is_some() || redirect {
+        return Err(Unprovable);
+    }
+    if !argv.is_empty() {
+        commands.push(argv);
+    }
+    Ok(commands)
+}
+
+fn git_mention<'a>(words: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
+    let mut gh = false;
+    for piece in words.into_iter().flat_map(|word| {
+        word.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '-'))
+    }) {
+        if piece.eq_ignore_ascii_case("git") || git_exec_name(piece) {
+            return Some("git_unproven");
+        }
+        gh |= piece.eq_ignore_ascii_case("gh");
+    }
+    gh.then_some("gh_unproven")
+}
+
+fn git_exec_name(program: &str) -> bool {
+    program
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("git-"))
+}
+
+fn shell_assignment(word: &str) -> Option<&str> {
+    let (name, _) = word.split_once('=')?;
+    let mut chars = name.chars();
+    (chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric()))
+    .then_some(name)
+}
+
+/// Classify supervised command-tool Git and GitHub CLI actions. Only the
+/// syntax below and commands in `GIT_LOCAL`, `GH_READ`, `GH_API_SAFE` and
+/// `TEXT_WORDS` are allowlisted. This inspects command text, not scripts on
+/// disk, repository hooks, or encoded commands with no Git/gh mention.
 #[must_use]
 pub fn irreversible_action(tool: &str, input: &Value) -> Option<&'static str> {
     if !is_command_tool(tool) {
         return None;
     }
     let command = input.get("command")?.as_str()?;
-    for segment in command.split([';', '&', '|', '\n', '(', ')', '`', '>', '<']) {
-        let tokens: Vec<_> = segment
-            .split_whitespace()
-            .map(|arg| arg.trim_matches(['\'', '"']))
-            .collect();
-        let push = tokens.iter().rposition(|&arg| arg == "push");
-        for (i, token) in tokens.iter().enumerate() {
-            match token.rsplit('/').next() {
-                Some("git") if push.is_some_and(|push| push > i) => return Some("git_push"),
-                Some("gh") => {
-                    if let Some(action) = gh_irreversible_action(&tokens[i + 1..]) {
-                        return Some(action);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    None
+    let Ok(commands) = lex_simple_commands(command) else {
+        let normalized = command.replace("\\\n", "").replace(['\'', '"', '\\'], "");
+        return git_mention([normalized.as_str()]);
+    };
+    commands
+        .iter()
+        .find_map(|argv| simple_irreversible_action(argv))
 }
+
+// Local work and reads (fetch/pull/clone may use the network).
+const GIT_LOCAL: &str = "status log diff show rev-parse rev-list ls-files ls-tree cat-file blame grep describe shortlog merge-base name-rev for-each-ref show-ref branch tag stash worktree remote config fetch pull add rm mv restore checkout switch commit reset merge rebase cherry-pick revert clean apply am format-patch notes reflog init clone archive range-diff whatchanged count-objects fsck gc help version var check-ignore check-attr";
+
+// Text and filesystem utilities that don't run Git/gh from literal arguments.
+const TEXT_WORDS: &str = "echo printf grep egrep fgrep rg cat ls head tail wc cd pwd which jq sort uniq cut tr diff basename dirname realpath readlink test [ true false mkdir touch";
+
+fn simple_irreversible_action(argv: &[ShellWord]) -> Option<&'static str> {
+    let assignments = argv
+        .iter()
+        .take_while(|w| shell_assignment(&w.text).is_some())
+        .count();
+    let (env, words) = argv.split_at(assignments);
+    if let Some(action) = git_mention(env.iter().map(|w| w.text.as_str())) {
+        return Some(action);
+    }
+    let (command, args) = words.split_first()?;
+    if command.glob && command.text != "[" {
+        return Some("git_unproven");
+    }
+    let mention = git_mention(words.iter().map(|w| w.text.as_str()))?;
+    let program = shell_basename(&command.text);
+    if env.iter().any(|w| {
+        shell_assignment(&w.text).is_some_and(|name| {
+            name.starts_with("GIT_")
+                || name.starts_with("GH_")
+                || matches!(name, "PATH" | "BASH_ENV" | "ENV")
+        })
+    }) {
+        return Some(mention);
+    }
+    if program.eq_ignore_ascii_case("git") {
+        git_irreversible_action(args)
+    } else if program.eq_ignore_ascii_case("gh") {
+        if args.iter().any(|w| w.glob) {
+            return Some("gh_unproven");
+        }
+        gh_irreversible_action(&args.iter().map(|w| w.text.as_str()).collect::<Vec<_>>())
+    } else if git_exec_name(program) {
+        Some("git_unproven")
+    } else if TEXT_WORDS
+        .split_ascii_whitespace()
+        .any(|word| word == program)
+    {
+        None
+    } else {
+        Some(mention)
+    }
+}
+
+fn git_irreversible_action(mut args: &[ShellWord]) -> Option<&'static str> {
+    let (sub, tail) = loop {
+        let Some((word, tail)) = args.split_first() else {
+            return Some("git_unproven");
+        };
+        if word.glob {
+            return Some("git_unproven");
+        }
+        let word = word.text.as_str();
+        args = match word {
+            "-C" => match tail.split_first() {
+                Some((dir, rest)) if !dir.glob => rest,
+                _ => return Some("git_unproven"),
+            },
+            "--no-pager" | "-P" | "--no-optional-locks" => tail,
+            w if w.starts_with("--git-dir=") || w.starts_with("--work-tree=") => tail,
+            w if w.starts_with('-') => return Some("git_unproven"),
+            _ => break (word, tail),
+        };
+    };
+    if sub == "push" {
+        return Some("git_push");
+    }
+    let first = tail.first().map(|w| w.text.as_str());
+    let allowed = GIT_LOCAL.split_ascii_whitespace().any(|word| word == sub)
+        && match sub {
+            "remote" => matches!(first, None | Some("-v" | "show" | "get-url")),
+            "worktree" => matches!(first, Some("list" | "add" | "remove" | "prune")),
+            "rebase" => !tail.iter().any(|w| {
+                let arg = w.text.as_str();
+                w.glob
+                    || arg.starts_with("--ex")
+                    || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('x'))
+            }),
+            "config" => {
+                matches!(
+                    first,
+                    Some("--get" | "--get-all" | "--get-regexp" | "--list" | "-l")
+                ) && tail[1..]
+                    .iter()
+                    .all(|w| !w.glob && !w.text.starts_with('-'))
+            }
+            _ => true,
+        };
+    (!allowed).then_some("git_unproven")
+}
+
+// GitHub CLI commands that read remote state or copy it locally.
+const GH_READ: &[(&str, &[&str])] = &[
+    (
+        "pr",
+        &["view", "list", "diff", "checks", "status", "checkout"],
+    ),
+    ("issue", &["view", "list", "status"]),
+    ("repo", &["view", "clone"]),
+    ("run", &["view", "list", "watch", "download"]),
+    ("release", &["view", "list", "download"]),
+    ("workflow", &["list", "view"]),
+    ("label", &["list"]),
+    ("auth", &["status"]),
+];
 
 fn gh_irreversible_action(mut args: &[&str]) -> Option<&'static str> {
     fn next_word<'a>(args: &mut &[&'a str]) -> Option<&'a str> {
@@ -1836,44 +2092,79 @@ fn gh_irreversible_action(mut args: &[&str]) -> Option<&'static str> {
         }
         None
     }
-    match next_word(&mut args)? {
-        "pr" if next_word(&mut args) == Some("merge") => Some("gh_pr_merge"),
-        "release"
-            if matches!(
-                next_word(&mut args),
-                Some("create" | "delete" | "edit" | "upload")
-            ) =>
+    let Some(command) = next_word(&mut args) else {
+        return Some("gh_unproven");
+    };
+    if command == "api" {
+        return (!gh_api_read(args)).then_some("gh_api_write");
+    }
+    if matches!(command, "status" | "search") {
+        return None;
+    }
+    let sub = next_word(&mut args);
+    match (command, sub) {
+        ("pr", Some("merge")) => Some("gh_pr_merge"),
+        ("release", Some("create" | "delete" | "edit" | "upload")) => Some("gh_release"),
+        ("repo", Some("delete")) => Some("gh_repo_delete"),
+        _ if GH_READ
+            .iter()
+            .any(|(name, subs)| *name == command && sub.is_some_and(|sub| subs.contains(&sub))) =>
         {
-            Some("gh_release")
+            None
         }
-        "repo" if next_word(&mut args) == Some("delete") => Some("gh_repo_delete"),
-        "api" if gh_api_writes(args) => Some("gh_api_write"),
-        _ => None,
+        _ => Some("gh_unproven"),
     }
 }
 
-fn gh_api_writes(args: &[&str]) -> bool {
-    args.iter().enumerate().any(|(i, &arg)| {
-        let key = arg.split('=').next().unwrap_or(arg);
-        if matches!(key, "--field" | "--raw-field" | "--input")
-            || arg.starts_with("-f")
-            || arg.starts_with("-F")
-        {
-            return true;
+// The API endpoint and values must be literal; only the method value GET is safe.
+const GH_API_SAFE: &[(&str, bool)] = &[
+    ("--jq", true),
+    ("-q", true),
+    ("--template", true),
+    ("-t", true),
+    ("--paginate", false),
+    ("--slurp", false),
+    ("--silent", false),
+    ("--include", false),
+    ("-i", false),
+    ("--verbose", false),
+    ("--cache", true),
+    ("-H", true),
+    ("--header", true),
+    ("--hostname", true),
+];
+
+fn gh_api_read(args: &[&str]) -> bool {
+    let mut args = args.iter().copied();
+    let mut endpoint = false;
+    while let Some(arg) = args.next() {
+        let (key, attached) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        if matches!(key, "-X" | "--method") {
+            if !attached
+                .or_else(|| args.next())
+                .is_some_and(|v| v.eq_ignore_ascii_case("GET"))
+            {
+                return false;
+            }
+        } else if arg.eq_ignore_ascii_case("-XGET") && arg.starts_with("-X") {
+            continue;
+        } else if arg.starts_with('-') {
+            match GH_API_SAFE.iter().find(|(name, _)| *name == key) {
+                Some((_, true))
+                    if (attached.is_none() || key.starts_with("--"))
+                        && attached
+                            .or_else(|| args.next())
+                            .is_some_and(|v| !v.starts_with('-')) => {}
+                Some((_, false)) if attached.is_none() => {}
+                _ => return false,
+            }
+        } else if arg.is_empty() || std::mem::replace(&mut endpoint, true) {
+            return false;
         }
-        let method = match arg {
-            "-X" | "--method" => args.get(i + 1).copied(),
-            _ => arg
-                .strip_prefix("--method=")
-                .or_else(|| arg.strip_prefix("-X="))
-                .or_else(|| arg.strip_prefix("-X")),
-        };
-        method.is_some_and(|m| {
-            ["POST", "PUT", "PATCH", "DELETE"]
-                .iter()
-                .any(|verb| m.trim_matches(['\'', '"']).eq_ignore_ascii_case(verb))
-        })
-    })
+    }
+    endpoint
 }
 
 fn is_push_to_protected(command: &str) -> bool {
@@ -2813,12 +3104,16 @@ fn shell_command_word(command: &str) -> Option<&str> {
             continue;
         }
         // Strip leading path (e.g. /usr/bin/cat → cat).
-        let basename = word.rsplit('/').next().unwrap_or(word);
+        let basename = shell_basename(word);
         if !basename.is_empty() {
             return Some(basename);
         }
     }
     None
+}
+
+fn shell_basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
 }
 
 /// Like [`path_ends_with`] but also returns `true` when the token path is
@@ -2998,24 +3293,219 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn p5c2b1_boundaries() {
+        let cases: &[(&str, Option<&str>, &[&str])] = &[
+            (
+                "B1",
+                Some("git_push"),
+                &["git push origin x", "/usr/bin/git push"],
+            ),
+            ("B2", Some("git_push"), &["GIT push"]),
+            ("B2", Some("gh_pr_merge"), &["Gh pr merge 1"]),
+            ("B2", None, &["GIT status"]),
+            (
+                "B3",
+                Some("git_unproven"),
+                &[
+                    "/usr/libexec/git-core/git-push origin x",
+                    r#""$(git --exec-path)/git-push" o x"#,
+                ],
+            ),
+            (
+                "B4",
+                Some("gh_api_write"),
+                &["gh api -iX PUT r", "gh api -iXPUT r", "gh api -if a=b r"],
+            ),
+            (
+                "B5",
+                Some("git_unproven"),
+                &[
+                    "echo push | xargs git",
+                    "git `echo push`",
+                    "git $(echo push)",
+                    "git log $REF",
+                    "git log `echo main`",
+                    "git {push,}",
+                    "git log {a,b}",
+                    "G=git; $G push",
+                    "git log <<EOF",
+                ],
+            ),
+            (
+                "B6",
+                Some("gh_api_write"),
+                &["gh api r --jq '.a | .b' -X DELETE"],
+            ),
+            (
+                "B7",
+                Some("git_unproven"),
+                &[
+                    "env git push",
+                    "sudo git push",
+                    "command git push",
+                    "nice git push",
+                    r"find . -exec git push \;",
+                    "sh -c 'git push'",
+                    "ssh h git push",
+                ],
+            ),
+            (
+                "B8",
+                Some("git_unproven"),
+                &[
+                    "git st",
+                    "git -c alias.x=push x",
+                    "git PUSH",
+                    "git remote set-url origin x",
+                    "git worktree move x y",
+                    "git config user.name x",
+                ],
+            ),
+            (
+                "B9",
+                Some("git_unproven"),
+                &[
+                    "git rebase -x 'git push' main",
+                    "git submodule foreach git push",
+                    "git bisect run x",
+                    "git filter-branch",
+                    "git rebase --exec=helper",
+                    "git rebase -ixhelper",
+                ],
+            ),
+            (
+                "B10",
+                Some("git_unproven"),
+                &["git log \"abc", "git log \\"],
+            ),
+            (
+                "B11",
+                None,
+                &[
+                    "git status",
+                    "git -C d log --oneline",
+                    "git add -A && git commit -m 'push it'",
+                    "git checkout -b x",
+                    "git fetch origin",
+                    "gh pr view 1 --json state --jq '.state'",
+                    "gh api repos/o/r/pulls/1",
+                    "gh api -X GET r",
+                    "gh api -XGET r",
+                    "gh api --method=GET r",
+                    "gh api -X=GET r",
+                    "gh run list",
+                    "cargo test git_safety",
+                    "ls .github",
+                    "echo git",
+                    "grep -rn gh src",
+                    "git config --get user.name",
+                    "git remote -v",
+                    "git worktree list",
+                    "echo 'git push'",
+                ],
+            ),
+            (
+                "B13",
+                Some("git_push"),
+                &[
+                    "g'i't push o x",
+                    "\"g\"it push",
+                    "gi\"\"t push",
+                    r"g\it push",
+                ],
+            ),
+            (
+                "B14",
+                Some("git_unproven"),
+                &[
+                    "/usr/bin/g?t push",
+                    "g[i]t push",
+                    "/usr/bin/g*t push",
+                    "./scrip* x",
+                ],
+            ),
+            (
+                "B15",
+                Some("git_unproven"),
+                &["G=\"gi\"'t'; $G push", "`echo g'i't` push"],
+            ),
+            ("B16", Some("gh_pr_merge"), &["\"gh\" pr merge 1"]),
+            ("B16", Some("gh_api_write"), &["'GH' api -X DELETE r"]),
+            (
+                "B17",
+                None,
+                &[
+                    "git add *.rs",
+                    "ls src/*.rs",
+                    "echo $HOME",
+                    "for f in a b; do echo \"$f\"; done",
+                ],
+            ),
+            (
+                "D6",
+                Some("gh_unproven"),
+                &[
+                    "gh pr create",
+                    "gh issue comment",
+                    "gh issue create",
+                    "gh browse",
+                ],
+            ),
+            (
+                "A8",
+                Some("git_push"),
+                &["gi\\\nt push", "git push 2>&1", "git push 2>out"],
+            ),
+            (
+                "A8",
+                Some("git_unproven"),
+                &[
+                    "git p*",
+                    "git -C",
+                    "GIT_DIR=git git status",
+                    "git config --get --add a b",
+                ],
+            ),
+            (
+                "D5",
+                Some("gh_pr_merge"),
+                &["git status; gh pr merge 1; git push"],
+            ),
+        ];
+        let mut mismatches = Vec::new();
+        for &(boundary, expected, commands) in cases {
+            for &command in commands {
+                for tool in super::COMMAND_TOOLS {
+                    let actual =
+                        super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                    if actual != expected {
+                        mismatches.push(format!(
+                            "{boundary} {tool} {command:?}: {actual:?} != {expected:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    #[test]
     fn p5c2a_t1_classifier_positive() {
         let mut mismatches = Vec::new();
         for (command, action) in [
             ("git push origin feat", "git_push"),
             ("/usr/bin/git -C x push", "git_push"),
             ("cd a && git push", "git_push"),
-            ("echo \"git push\"", "git_push"),
-            ("git commit -m 'fix push logic'", "git_push"),
             ("git push --dry-run", "git_push"),
             ("(cd x && git push)", "git_push"),
-            ("$(git push)", "git_push"),
-            ("`git push`", "git_push"),
+            ("$(git push)", "git_unproven"),
+            ("`git push`", "git_unproven"),
             ("git push&", "git_push"),
             ("git push>log", "git_push"),
             ("git push<input", "git_push"),
             ("git push|cat", "git_push"),
             ("gh 'pr' 'merge'", "gh_pr_merge"),
-            ("bash -c 'gh pr merge'", "gh_pr_merge"),
+            ("bash -c 'gh pr merge'", "gh_unproven"),
             ("gh -R o/r pr merge 1", "gh_pr_merge"),
             ("gh pr -R o/r merge 1", "gh_pr_merge"),
             ("gh pr --repo=o/r merge 1", "gh_pr_merge"),
@@ -3064,6 +3554,15 @@ mod tests {
 
     #[test]
     fn p5c2a_t2_classifier_negative() {
+        for tool in super::COMMAND_TOOLS {
+            for command in [r#"echo "git push""#, "git commit -m 'fix push logic'"] {
+                assert_eq!(
+                    super::irreversible_action(tool, &serde_json::json!({"command": command})),
+                    None,
+                    "{tool}: {command}"
+                );
+            }
+        }
         for (tool, input) in [
             ("bash", serde_json::json!({"command":"git status"})),
             ("bash", serde_json::json!({"command":"git pull"})),

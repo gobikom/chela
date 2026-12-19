@@ -777,19 +777,18 @@ MCP-discovered tool names and `msg_send` are not included.
 
 ### Irreversible actions in supervised children
 
-Ledger-supervised Chela children deny model-requested command tool calls (`bash` and
-`monitor_start`) classified as irreversible, even if normal policy or session approval allows
-them. This covers `git push`, `gh pr merge`, `gh release create/delete/edit/upload`, `gh repo delete`,
-and `gh api` with a write method (POST, PUT, PATCH, DELETE) or field/input flags. The model receives
-`gate.irreversible` and can continue.
+For ledger-supervised Chela children, the `bash` and `monitor_start` command gate uses an
+allowlist for Git and GitHub CLI invocations. It checks quote-aware command words and denies
+unknown Git/gh commands, wrappers that mention Git/gh, and API calls not recognized as GETs.
+It still allows Git/gh mentions as data in basic text commands such as `echo` and `grep`.
+A denial returns `irreversible_requires_human:<action>` to the model and records policy ID
+`gate.irreversible`, even if normal policy or session approval would allow the call.
 
-This is a best-effort token scan, not a shell security boundary. It recognizes command separators
-(including grouping, command substitution, pipes, backgrounding, and redirection), trims quotes
-at token edges, and skips `gh` repository and hostname options before the action. Over-matching
-is intentional: `git commit -m "fix push logic"` and `git push --dry-run` can both be denied.
-The scan does not resolve variables, quotes or escapes within a token, line continuations, aliases,
-or indirect invocations such as scripts. Ordinary sessions, non-command tools, and foreign workers
-(`exec-claude`) are not covered. Supervisor approval for these actions comes in P5-c2b.
+This is a command-text check, not a shell sandbox. It cannot inspect a script on disk or Git
+hooks, and it does not resolve run-time-encoded command construction with no recognizable
+Git/gh text (for example, ANSI-C escapes, `printf`, base64, or environment variable contents).
+Ordinary sessions, non-command tools, and foreign workers (`exec-claude`) are not covered.
+Supervisor approval for these actions comes in P5-c2b.
 
 ## Operator mailbox
 
