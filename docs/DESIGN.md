@@ -1101,3 +1101,36 @@ index. It does not call `open_or_create`, `resume_latest` or `init_db`.
 **Accepted SQLite behaviour (review S1):** when a live writer is present, SQLite may rewrite
 the `-shm` content during an in-place read; that is expected SQLite behaviour, not a store
 write by `chela sessions`.
+
+## Orchestrator mode and legacy couplings (I4)
+
+The epic's ledger, supervisor, supervisor CLI, workers (`worker_*`), execution
+kinds, gates, and tasks CLI do not read or write `~/.task-state` or
+soul-orchestra paths, and do not use the ping-reply protocol. The
+`i4_no_legacy_coupling` source test guards those modules, including comments.
+
+Existing integrations stay where they are. They support callers that opt into
+those tools, delegations, or task-state grants, not the epic's orchestration:
+
+- `chela-tools/src/lib.rs`: exposes the reply and task-state tools and wires their dispatch.
+- `chela-kernel/src/callback.rs`: validates and delivers delegation replies through the mailbox.
+- `chela/src/main.rs`: establishes the session roots and wires delegation reply delivery.
+- `chela-tools/src/file_ops.rs`: establishes and stores separate task-state and reply mailbox roots.
+- `chela-tools/src/await_reply.rs`: waits for replies in the caller's mailbox scope.
+- `chela-kernel/src/conversation.rs`: handles task-state tool calls and delegation context.
+- `chela-kernel/src/capability.rs`: renders the existing task-state and mailbox grant roots.
+- `chela-context/src/delegation.rs`: parses delegation messages and their reply paths.
+- `chela-tools/src/agents.rs`: opens and manages scoped reply mailbox directories.
+- `chela-transport/src/text.rs`: renders task-state tool activity without collapsing it into other tool runs.
+
+Other inventory hits are outside the guarded modules too:
+
+- `chela-providers/src/model_registry.rs`: looks for `soul-orchestra/models.lastgood.yaml` as the default model registry.
+- `chela-providers/src/provider.rs`: notes soul-orchestra compatibility in the provider configuration.
+- `chela-context/src/render.rs`: describes rendering task-state tool acknowledgements.
+- `chela-orchestrate/src/continue_session.rs`: describes passing a task-state digest in handoff context.
+- `chela-policy/src/lib.rs`: refers to task-state tools in a policy prompt.
+- `chela-context/src/session.rs`: has a task-state test fixture only.
+
+No compatibility adapter ships (PRD Q3: none). goko continues to work through
+its existing opt-in tools.
