@@ -1104,17 +1104,24 @@ write by `chela sessions`.
 
 ## Orchestrator mode and legacy couplings (I4)
 
-The epic's ledger, supervisor, supervisor CLI, workers (`worker_*`), execution
-kinds, gates, and tasks CLI do not read or write `~/.task-state` or
-soul-orchestra paths, and do not use the ping-reply protocol. The
-`i4_no_legacy_coupling` source test guards those modules, including comments.
+The guarded epic files contain no task-state, soul-orchestra, or ping-reply logic
+of their own. The `i4_no_legacy_coupling` test checks literal strings, including
+comments, in the ledger, mail, supervisor, worker, gate, execution-kind, and
+CLI files it lists and their submodule directories. Files under `tests/` are excluded.
 
-Existing integrations stay where they are. They support callers that opt into
-those tools, delegations, or task-state grants, not the epic's orchestration:
+Runtime isolation is not complete ([gobikom/chela#219](https://github.com/gobikom/chela/issues/219)).
+For both worker kinds, `chela supervisor run` calls `resolve_startup_confinement`
+in `main.rs`, which creates `$HOME/.task-state` and `$HOME/.task-state/ping-reply`
+under the default operator setup. In-process workers inherit `task_state_root`
+and `ping_reply_root` from `subagent_ceiling`. The exec-claude child's foreign
+ceiling holds neither root, and the launch removes both grant variables without
+isolating the child's `HOME`. `chela tasks` touches neither root.
+
+No compatibility adapter ships. The existing integrations are:
 
 - `chela-tools/src/lib.rs`: exposes the reply and task-state tools and wires their dispatch.
 - `chela-kernel/src/callback.rs`: validates and delivers delegation replies through the mailbox.
-- `chela/src/main.rs`: establishes the session roots and wires delegation reply delivery.
+- `chela/src/main.rs`: sets up session roots, wires reply delivery, and names the soul-orchestra model registry in `--help`.
 - `chela-tools/src/file_ops.rs`: establishes and stores separate task-state and reply mailbox roots.
 - `chela-tools/src/await_reply.rs`: waits for replies in the caller's mailbox scope.
 - `chela-kernel/src/conversation.rs`: handles task-state tool calls and delegation context.
@@ -1126,11 +1133,8 @@ those tools, delegations, or task-state grants, not the epic's orchestration:
 Other inventory hits are outside the guarded modules too:
 
 - `chela-providers/src/model_registry.rs`: looks for `soul-orchestra/models.lastgood.yaml` as the default model registry.
-- `chela-providers/src/provider.rs`: notes soul-orchestra compatibility in the provider configuration.
+- `chela-providers/src/provider.rs`: notes soul-orchestra compatibility in provider detection.
 - `chela-context/src/render.rs`: describes rendering task-state tool acknowledgements.
 - `chela-orchestrate/src/continue_session.rs`: describes passing a task-state digest in handoff context.
 - `chela-policy/src/lib.rs`: refers to task-state tools in a policy prompt.
 - `chela-context/src/session.rs`: has a task-state test fixture only.
-
-No compatibility adapter ships (PRD Q3: none). goko continues to work through
-its existing opt-in tools.

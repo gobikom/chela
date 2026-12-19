@@ -1,57 +1,66 @@
-use std::{fs, path::Path};
+use std::{fs, io::ErrorKind, path::Path};
 
+/// This guard checks literal strings only, not indirect calls or runtime behavior.
 #[test]
 fn i4_no_legacy_coupling() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let prefixes = ["ledger", "supervisor", "worker_", "exec_kind", "gate"];
-    let forbidden = ["task-state", "ping-reply", "soul-orchestra", "gg-replies"];
-    let mut matched = [false; 5];
-    let mut found_tasks_cli = false;
+    for file in [
+        "chela-context/src/ledger.rs",
+        "chela-context/src/mailbox.rs",
+        "chela-kernel/src/conversation/inbound.rs",
+        "chela-kernel/src/gate.rs",
+        "chela-kernel/src/supervisor.rs",
+        "chela-kernel/src/worker.rs",
+        "chela-tools/src/exec_kind.rs",
+        "chela-tools/src/msg_send.rs",
+        "chela-tools/src/worker_exec.rs",
+        "chela-tools/src/worker_inproc.rs",
+        "chela/src/supervisor_cli.rs",
+        "chela/src/tasks_cli.rs",
+    ] {
+        let path = crates.join(file);
+        check_source(&path);
 
-    for entry in fs::read_dir(crates).expect("read crates directory") {
-        let krate = entry.expect("read crate entry").path();
-        let src = krate.join("src");
-        if !src.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(&src).unwrap_or_else(|e| panic!("read {}: {e}", src.display())) {
-            let path = entry.expect("read source entry").path();
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            if !name.ends_with(".rs") {
-                continue;
-            }
-            if let Some(i) = prefixes.iter().position(|prefix| name.starts_with(prefix)) {
-                matched[i] = true;
-            } else if name == "tasks_cli.rs" {
-                found_tasks_cli = true;
-            } else {
-                continue;
-            }
-
-            let source = fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-            assert!(
-                !source.trim().is_empty(),
-                "{} has no source",
-                path.display()
-            );
-            for literal in forbidden {
-                assert!(
-                    !source.contains(literal),
-                    "{} contains forbidden I4 literal {literal:?}",
-                    path.display()
-                );
-            }
+        // A file module can have children in a sibling directory with the same stem.
+        let children = path.with_extension("");
+        match fs::read_dir(&children) {
+            Ok(entries) => check_submodules(&children, entries),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => panic!("read {}: {e}", children.display()),
         }
     }
+}
 
-    for (prefix, found) in prefixes.into_iter().zip(matched) {
-        assert!(found, "no source matches crates/*/src/{prefix}*.rs");
+fn check_submodules(dir: &Path, entries: fs::ReadDir) {
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|e| panic!("read entry in {}: {e}", dir.display()));
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .unwrap_or_else(|e| panic!("read type of {}: {e}", path.display()));
+        if kind.is_dir() {
+            let entries =
+                fs::read_dir(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            check_submodules(&path, entries);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            check_source(&path);
+        }
     }
+}
+
+fn check_source(path: &Path) {
+    let source =
+        fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     assert!(
-        found_tasks_cli,
-        "no source matches crates/*/src/tasks_cli.rs"
+        !source.trim().is_empty(),
+        "{} has no source",
+        path.display()
     );
+    for literal in ["task-state", "ping-reply", "soul-orchestra", "gg-replies"] {
+        assert!(
+            !source.contains(literal),
+            "{} contains forbidden I4 literal {literal:?}",
+            path.display()
+        );
+    }
 }
