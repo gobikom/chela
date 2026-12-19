@@ -115,8 +115,8 @@ pub enum NudgeOutcome {
     Delivered,
     /// The worker cannot accept nudges (the default).
     Unsupported,
-    /// The nudge could not be delivered; `reason` is worker-supplied and is tokenised
-    /// before it reaches the ledger.
+    /// The nudge could not be delivered; `reason` is worker-supplied and is never
+    /// persisted to the ledger (only the closed `failed` outcome token is recorded).
     Failed(String),
 }
 

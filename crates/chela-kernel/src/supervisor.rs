@@ -124,8 +124,8 @@ pub enum TickOutcome {
     /// The lease was renewed: the worker was `Alive` and a ledger heartbeat was due.
     Renewed,
     /// A stall nudge was attempted for this task id (P6-e) and no renewal happened this
-    /// tick. If a renewal was also due in the same tick the outcome is [`Renewed`]
-    /// instead (the renewal is the safety-critical write).
+    /// tick. If a renewal was also due in the same tick the outcome is
+    /// [`TickOutcome::Renewed`] instead (the renewal is the safety-critical write).
     Nudged(i64),
     /// The active dispatch's terminal completion was committed (`ledger.complete` succeeded,
     /// whatever the outcome: `Done` or `Failed`).
@@ -277,33 +277,6 @@ fn non_empty(reason: &str, fallback: &str) -> String {
         fallback.to_owned()
     } else {
         reason.to_owned()
-    }
-}
-
-/// A stable ≤64-byte token for a worker-supplied nudge failure reason (P6-e): lowercase
-/// ASCII letters, digits and `_.:-` survive, everything else becomes `_`. The worker's
-/// free text never reaches the ledger verbatim.
-fn nudge_reason_token(reason: &str) -> String {
-    let mut out = String::new();
-    for ch in reason.chars() {
-        let ch = ch.to_ascii_lowercase();
-        let ch = if ch.is_ascii_lowercase()
-            || ch.is_ascii_digit()
-            || matches!(ch, '_' | '.' | ':' | '-')
-        {
-            ch
-        } else {
-            '_'
-        };
-        if out.len() >= 64 {
-            break;
-        }
-        out.push(ch);
-    }
-    if out.is_empty() {
-        "unknown".to_owned()
-    } else {
-        out
     }
 }
 
@@ -691,6 +664,16 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                         .then_some((*nudges_sent + 1, stalled_ms))
                 });
                 if let Some((n, stalled_ms)) = due {
+                    // Ownership guard before touching the worker: a holder-checked lease
+                    // renewal both proves this supervisor still owns the live attempt and
+                    // keeps the lease alive. A stale supervisor must neither nudge another
+                    // owner's worker nor append a `nudge` event to that attempt.
+                    let lease = self.active.as_ref().expect("active").lease.clone();
+                    match self.ledger.heartbeat(&lease, self.cfg.lease_ttl_ms) {
+                        Ok(_) => {}
+                        Err(e) if ownership_loss(&e) => return self.lose_active(),
+                        Err(e) => return Err(SupervisorError::Ledger(e)),
+                    }
                     let outcome = {
                         let active = self.active.as_ref().expect("active");
                         let Stage::Running { handle, .. } = &active.stage else {
@@ -704,29 +687,26 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                         };
                         self.worker.nudge(handle, &ctx)
                     };
-                    let (outcome_token, reason) = match &outcome {
-                        NudgeOutcome::Delivered => ("delivered", None),
-                        NudgeOutcome::Unsupported => ("unsupported", None),
-                        NudgeOutcome::Failed(reason) => {
-                            ("failed", Some(nudge_reason_token(reason)))
-                        }
+                    let outcome_token = match outcome {
+                        NudgeOutcome::Delivered => "delivered",
+                        NudgeOutcome::Unsupported => "unsupported",
+                        // Worker free text is never persisted: the ledger records only the
+                        // closed `failed` token, with no `reason` field.
+                        NudgeOutcome::Failed(_) => "failed",
                     };
                     let (attempt, dispatch_id) = {
                         let active = self.active.as_ref().expect("active");
                         (active.job.attempt, active.job.dispatch_id.clone())
                     };
-                    let mut payload = serde_json::json!({
+                    let payload = serde_json::json!({
                         "task_id": task_id,
                         "attempt": attempt,
                         "dispatch_id": dispatch_id.as_str(),
                         "n": n,
                         "stalled_ms": stalled_ms,
                         "outcome": outcome_token,
-                    });
-                    if let Some(reason) = reason {
-                        payload["reason"] = serde_json::Value::from(reason);
-                    }
-                    let payload = payload.to_string();
+                    })
+                    .to_string();
                     let key = format!("nudge:{}:{}", dispatch_id, n);
                     // A transient append failure leaves `nudges_sent` and the stall window
                     // unchanged so the next tick retries the same `n`; the key makes the
@@ -5121,17 +5101,6 @@ mod tests {
         rows
     }
 
-    /// Equivalent of `^[a-z0-9_.:-]{1,64}$`.
-    fn is_reason_token(s: &str) -> bool {
-        !s.is_empty()
-            && s.len() <= 64
-            && s.bytes().all(|b| {
-                b.is_ascii_lowercase()
-                    || b.is_ascii_digit()
-                    || matches!(b, b'_' | b'.' | b':' | b'-')
-            })
-    }
-
     #[test]
     fn p6e1_t1_no_policy_never_nudges_and_outcomes_stay_renewed() {
         let dir = tempfile::tempdir().unwrap();
@@ -5208,6 +5177,18 @@ mod tests {
         assert_eq!(row_dispatch.as_deref(), Some(did.as_str()));
         assert_eq!(payload["task_id"], serde_json::json!(id));
         assert_eq!(payload["attempt"], serde_json::json!(1));
+        let row_attempt: i64 = db2
+            .query_row(
+                "SELECT attempt FROM ledger_events WHERE task_id=?1 AND kind='nudge'",
+                [id],
+                |r| r.get(0),
+            )
+            .expect("nudge row attempt");
+        assert_eq!(
+            payload["attempt"],
+            serde_json::json!(row_attempt),
+            "event row attempt equals payload attempt"
+        );
         assert_eq!(payload["dispatch_id"], serde_json::json!(did));
         assert_eq!(payload["n"], serde_json::json!(1));
         assert!(payload["stalled_ms"].as_u64().unwrap() >= 100);
@@ -5364,7 +5345,7 @@ mod tests {
             assert_eq!(rows[0].3["outcome"], serde_json::json!("delivered"));
             assert!(rows[0].3.get("reason").is_none());
         }
-        // Failed(raw) -> "failed" + a token reason, never the raw worker text.
+        // Failed(raw) -> "failed" and NO reason field: no worker text is persisted.
         {
             let raw = "Free text with spaces\nand secrets sk-SECRET123!!!!";
             let dir = tempfile::tempdir().unwrap();
@@ -5397,11 +5378,18 @@ mod tests {
             assert_eq!(rows.len(), 1);
             let payload = &rows[0].3;
             assert_eq!(payload["outcome"], serde_json::json!("failed"));
-            let reason = payload["reason"].as_str().expect("failed carries reason");
-            assert!(is_reason_token(reason), "reason={reason:?}");
-            assert_ne!(reason, raw);
-            assert!(!reason.contains(' ') && !reason.contains('\n'));
-            assert!(!reason.contains(raw));
+            assert!(
+                payload.get("reason").is_none(),
+                "no worker-supplied reason field: {payload}"
+            );
+            let stored = payload.to_string();
+            assert!(!stored.contains("SECRET"), "stored={stored}");
+            assert!(
+                !stored.to_ascii_lowercase().contains("secret"),
+                "stored={stored}"
+            );
+            assert!(!stored.contains("spaces"), "stored={stored}");
+            assert!(!stored.contains(raw), "stored={stored}");
         }
     }
 
@@ -5466,20 +5454,29 @@ mod tests {
         .unwrap()
         .with_nudge(policy(100, 1));
         assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let db2 = open(&path);
+        // Fail only the `nudge` event insert (the guard heartbeat still succeeds), so the
+        // worker is nudged and then the append errors.
+        db2.execute_batch(
+            "CREATE TRIGGER test_fail_nudge BEFORE INSERT ON ledger_events \
+             WHEN NEW.kind = 'nudge' \
+             BEGIN SELECT RAISE(ABORT, 'injected nudge append failure'); END;",
+        )
+        .expect("install nudge failure trigger");
         cadence.advance(100);
-        let err = holding_write_lock(&path, || sup.tick().unwrap_err());
+        let err = sup.tick().unwrap_err();
         assert!(
-            matches!(&err, SupervisorError::Ledger(e) if is_locked(e)),
-            "{err:?}"
+            matches!(&err, SupervisorError::Ledger(_)),
+            "nudge append error surfaces: {err:?}"
         );
         assert_eq!(nudge_calls(&sup.worker).len(), 1, "worker was nudged");
-        let db2 = open(&path);
         assert!(nudge_rows(&db2, id).is_empty(), "append failed: no event");
         assert_eq!(
             task_row(&db2, id).status,
             TaskStatus::Running,
             "not bumped/terminal"
         );
+        drop_test_trigger(&db2, "test_fail_nudge");
 
         // Next tick retries the same n=1; the key makes one event row total.
         assert_eq!(sup.tick().unwrap(), TickOutcome::Nudged(id));
@@ -5540,11 +5537,13 @@ mod tests {
         let before = task_row(&db2, id);
         let transitions_before = transitions(&ledger::events(&db2, id).unwrap());
 
-        // Due nudge + due renewal in one tick: the nudge append is not
-        // holder-guarded, then the renewal heartbeat sees StaleLease -> lose_active
-        // cancels once and reports Lost; no transition/terminal event is written.
-        cadence.advance(HB as u64);
+        // Nudge due, heartbeat renewal NOT due: the ownership guard before the nudge
+        // (holder-checked heartbeat) sees the stolen lease -> lose_active, Lost, and the
+        // stale supervisor neither nudges the worker nor writes a `nudge` event.
+        cadence.advance(100);
         assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(id));
+        assert!(nudge_calls(&sup.worker).is_empty(), "worker not nudged");
+        assert!(nudge_rows(&db2, id).is_empty(), "no nudge event");
         assert_eq!(cancels(&sup.worker), 1, "cancelled exactly once");
         assert_eq!(collects(&sup.worker), 0, "result never collected");
         assert!(sup.active.is_none());
@@ -5553,11 +5552,6 @@ mod tests {
             transitions(&ledger::events(&db2, id).unwrap()),
             transitions_before,
             "no transition event from the loss"
-        );
-        assert_eq!(
-            nudge_rows(&db2, id).len(),
-            1,
-            "append_event has no holder guard"
         );
         assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
         assert_eq!(cancels(&sup.worker), 1, "no second cancel");

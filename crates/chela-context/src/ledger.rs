@@ -2749,6 +2749,77 @@ mod tests {
     }
 
     #[test]
+    fn nudge_event_append_on_fresh_db_and_after_old_trigger_reopen() {
+        // Fresh DB: a `nudge` typed event is accepted.
+        let path = temp_db("nudge-fresh");
+        {
+            let mut db = Connection::open(&path).unwrap();
+            ensure_schema(&db).unwrap();
+            let id = queued(&db, "fresh");
+            let clock = FakeClock::new(1_000);
+            let appended = Ledger::new(&mut db, &clock)
+                .append_event(
+                    id,
+                    EventKind::Nudge,
+                    r#"{"outcome":"unsupported"}"#,
+                    Some("d1"),
+                    "nudge:d1:1",
+                    "sup",
+                )
+                .unwrap();
+            assert!(matches!(appended, Appended::Appended { .. }));
+        }
+
+        // A pre-`nudge` DB has the old trigger whitelist. Its `nudge` append is rejected
+        // until the store is reopened; reopening runs `ensure_schema`, replaces the stale
+        // trigger body, and the append then succeeds.
+        let path = temp_db("nudge-old-trigger");
+        let id;
+        {
+            let mut db = Connection::open(&path).unwrap();
+            ensure_schema(&db).unwrap();
+            id = queued(&db, "old");
+            let current = LEDGER_TRIGGERS
+                .iter()
+                .find(|(name, _)| *name == "ledger_events_typed_no_transition")
+                .unwrap()
+                .1;
+            let old = current.replace(",'nudge'", "");
+            assert_ne!(old, current, "old trigger text differs");
+            db.execute_batch(&format!(
+                "DROP TRIGGER ledger_events_typed_no_transition; {old}"
+            ))
+            .unwrap();
+            let clock = FakeClock::new(1_000);
+            let rejected = Ledger::new(&mut db, &clock).append_event(
+                id,
+                EventKind::Nudge,
+                r#"{"outcome":"unsupported"}"#,
+                Some("d2"),
+                "nudge:d2:1",
+                "sup",
+            );
+            assert!(rejected.is_err(), "old trigger rejects a nudge event");
+        }
+        {
+            let mut db = Connection::open(&path).unwrap();
+            ensure_schema(&db).unwrap();
+            let clock = FakeClock::new(1_000);
+            let appended = Ledger::new(&mut db, &clock)
+                .append_event(
+                    id,
+                    EventKind::Nudge,
+                    r#"{"outcome":"unsupported"}"#,
+                    Some("d2"),
+                    "nudge:d2:1",
+                    "sup",
+                )
+                .unwrap();
+            assert!(matches!(appended, Appended::Appended { .. }));
+        }
+    }
+
+    #[test]
     fn failed_first_install_leaves_no_ledger_object() {
         // Invariant I1-install: a table is never committed without its triggers. A fresh file
         // whose install fails on its last trigger must show no ledger table or trigger, to the
