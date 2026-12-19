@@ -1043,6 +1043,12 @@ impl<'a> Ledger<'a> {
     ) -> Result<Vec<PayloadEventRow>, LedgerError> {
         events_of_kind(self.db, task_id, kind)
     }
+
+    /// The task's events, oldest first, transitions and typed facts (see [`events`]); empty
+    /// for an unknown id. Read-only.
+    pub fn events(&self, task_id: i64) -> Result<Vec<EventRow>, LedgerError> {
+        events(self.db, task_id)
+    }
 }
 
 /// The holder guard (mutations a, b, c): the row's current token and attempt, unexpired at the
