@@ -4878,6 +4878,9 @@ fn join_system_sections(sections: &[String]) -> Option<String> {
 
 /// chela#862: agent/ consumes system at subprocess spawn, rather than
 /// a per-iteration tail; keep its task-state context in that system string.
+/// chela#174: the ledger digest is per-turn data; the agent subprocess's
+/// system prompt is frozen at spawn, so it (`request.ledger_block`) is never
+/// included here.
 fn agent_system_prompt(request: &ApiRequest) -> Option<String> {
     let system = join_system_sections(&request.system_prompt);
     request
@@ -4887,6 +4890,36 @@ fn agent_system_prompt(request: &ApiRequest) -> Option<String> {
             let framed = chela_kernel::wrap_task_state(state);
             Some(format!("{}\n\n{framed}", system.as_deref().unwrap_or("")))
         })
+}
+
+/// chela#174: the per-request tail text every per-request provider sends:
+/// `task_state`, then the cached `ledger_block`, joined by a blank line (either
+/// may be absent). One helper so all three providers emit the same bytes the
+/// single `task_state` tail carried before the ledger block became its own field.
+fn request_tail_text(request: &ApiRequest) -> Option<String> {
+    match (
+        request.task_state.as_deref(),
+        request.ledger_block.as_deref(),
+    ) {
+        (Some(task), Some(block)) => Some(format!("{task}\n\n{block}")),
+        (task, block) => task.or(block).map(str::to_owned),
+    }
+}
+
+/// chela#174: OpenAI-compatible chat messages for one request — the shared
+/// tail composition (`request_tail_text`) appended after the history.
+fn openai_messages_for_request(
+    request: &ApiRequest,
+    system: Option<&str>,
+    echo_reasoning: bool,
+) -> Vec<chela_providers::openai::OpenAIMessage> {
+    let tail = request_tail_text(request);
+    chela_providers::openai::messages_to_openai(
+        system,
+        &request.messages,
+        tail.as_deref(),
+        echo_reasoning,
+    )
 }
 
 /// chela#792: set once the duplicate-boundary-marker note was written.
@@ -4979,9 +5012,10 @@ fn build_anthropic_request(
     };
     apply_message_cache_breakpoint(&mut msg_request);
     // chela#862: append only after marking the last session block as cached.
-    if let Some(state) = request.task_state.as_deref() {
+    // chela#174: the tail is task state plus the ledger block, composed once.
+    if let Some(state) = request_tail_text(request) {
         let block = InputContentBlock::Text {
-            text: chela_kernel::wrap_task_state(state),
+            text: chela_kernel::wrap_task_state(&state),
             cache_control: None,
         };
         match msg_request.messages.last_mut() {
@@ -5354,12 +5388,8 @@ impl ApiClient for OpenAIRuntimeClient {
         let thinking = self
             .thinking_enabled()
             .then(|| serde_json::json!({"type": "enabled"}));
-        let openai_messages = chela_providers::openai::messages_to_openai(
-            system.as_deref(),
-            &request.messages,
-            request.task_state.as_deref(),
-            thinking.is_some(),
-        );
+        let openai_messages =
+            openai_messages_for_request(&request, system.as_deref(), thinking.is_some());
         let chat_request = chela_providers::openai::OpenAIChatRequest {
             model: wire_model,
             messages: openai_messages,
@@ -5474,12 +5504,13 @@ impl ChatGptCodexRuntimeClient {
             });
         }
 
+        let tail = request_tail_text(request);
         chela_providers::responses_api::ResponsesApiRequest {
             model: self.model.clone(),
             input: chela_providers::responses_api::messages_to_responses_input(
                 system.as_deref(),
                 &request.messages,
-                request.task_state.as_deref(),
+                tail.as_deref(),
             ),
             // `loop_config.max_output_tokens` is deliberately NOT mapped:
             // the subscription endpoint rejects `max_output_tokens` with
@@ -5788,6 +5819,7 @@ mod unfinished_warning_tests {
                 ApiRequest {
                     system_prompt: vec!["provider test".to_string()],
                     task_state: None,
+                    ledger_block: None,
                     messages: vec![ConversationMessage::user_text("hello")],
                 },
                 &mut sink,
@@ -5827,6 +5859,7 @@ mod unfinished_warning_tests {
         let request = || ApiRequest {
             system_prompt: vec!["provider test".to_string()],
             task_state: None,
+            ledger_block: None,
             messages: vec![ConversationMessage::user_text("hello")],
         };
         chela_providers::codex_auth::push_pending_warning_for_test("fake grok warning");
@@ -6446,6 +6479,7 @@ mod tests {
         let request = super::ApiRequest {
             system_prompt: vec!["sys".to_string()],
             task_state: Some("[ ] AC1".to_string()),
+            ledger_block: None,
             messages: vec![chela_kernel::ConversationMessage::user_text("hi")],
         };
         let primary = codex_client().build_request(&request);
@@ -6480,6 +6514,7 @@ mod tests {
         let request = super::ApiRequest {
             system_prompt: vec!["sys".to_string()],
             task_state: Some("[ ] AC1".to_string()),
+            ledger_block: None,
             messages: vec![chela_kernel::ConversationMessage::user_text("hi")],
         };
         let built = codex.build_request(&request);
@@ -6949,6 +6984,7 @@ mod tests {
         let request = chela_kernel::conversation::ApiRequest {
             system_prompt: vec!["base".into()],
             task_state: None,
+            ledger_block: None,
             messages: vec![chela_kernel::ConversationMessage::user_text("run a tool")],
         };
         let error = client
@@ -6967,6 +7003,7 @@ mod tests {
                 "env".into(),
             ],
             task_state: Some("[ ] AC1".into()),
+            ledger_block: None,
             messages: vec![],
         };
         let system =
@@ -6983,6 +7020,102 @@ mod tests {
         );
         request.system_prompt.clear();
         assert!(super::agent_system_prompt(&request).is_none());
+    }
+
+    /// chela#174 T1: the `agent/` spawn-time system prompt keeps task state and
+    /// never the per-turn ledger digest block.
+    #[test]
+    fn agent_system_prompt_excludes_ledger_block() {
+        let block = "[chela ledger digest nonce=0123456789abcdef]\n\
+                     queue q: blocked=1\n\
+                     [/chela ledger digest 0123456789abcdef]";
+        let request = chela_kernel::conversation::ApiRequest {
+            system_prompt: vec![
+                "base".into(),
+                chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.into(),
+                "env".into(),
+            ],
+            task_state: Some("[ ] AC1".into()),
+            ledger_block: Some(block.to_string()),
+            messages: vec![],
+        };
+        let system =
+            super::agent_system_prompt(&request).expect("the subprocess spawn uses this system");
+        assert!(system.ends_with("[ ] AC1"), "{system}");
+        assert!(!system.contains("chela ledger digest"), "{system}");
+        assert!(!system.contains("blocked=1"), "{system}");
+        assert!(!system.contains(block), "{system}");
+    }
+
+    /// chela#174 T2: every per-request provider (Anthropic, OpenAI-compatible,
+    /// Codex) still receives `task_state + "\n\n" + ledger_block` as one tail —
+    /// the exact bytes the single `task_state` carried on main.
+    #[test]
+    fn per_request_tail_bytes_unchanged() {
+        let block = "[chela ledger digest nonce=0123456789abcdef]\n\
+                     queue q: blocked=1\n\
+                     [/chela ledger digest 0123456789abcdef]";
+        let request = chela_kernel::conversation::ApiRequest {
+            system_prompt: vec!["sys".to_string()],
+            task_state: Some("[ ] AC1".to_string()),
+            ledger_block: Some(block.to_string()),
+            messages: vec![chela_kernel::ConversationMessage::user_text("hi")],
+        };
+        let want = format!("[ ] AC1\n\n{block}");
+        let wrapped = chela_kernel::wrap_task_state(&want);
+        assert_eq!(
+            super::request_tail_text(&request).as_deref(),
+            Some(want.as_str())
+        );
+
+        // Anthropic: the tail is the last (uncached) text block of the last message.
+        let anthropic = serde_json::to_value(super::build_anthropic_request(
+            &request,
+            "m",
+            64,
+            vec![],
+            &BTreeSet::new(),
+        ))
+        .unwrap();
+        let last = anthropic["messages"].as_array().unwrap().last().unwrap();
+        let last_block = last["content"].as_array().unwrap().last().unwrap();
+        assert_eq!(last_block["text"], serde_json::json!(wrapped), "anthropic");
+
+        // OpenAI-compatible: the tail is the last message's string content.
+        let openai = super::openai_messages_for_request(&request, Some("sys"), false);
+        let last = openai.last().unwrap();
+        assert_eq!(last.role, "user", "openai");
+        assert_eq!(
+            last.content.as_ref().and_then(serde_json::Value::as_str),
+            Some(wrapped.as_str()),
+            "openai"
+        );
+
+        // Codex: the tail is the last Responses input item's content.
+        let codex = super::ChatGptCodexRuntimeClient::new_from_client(
+            chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new("test-token"),
+                "acct".to_string(),
+            ),
+            "codex-5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("local client construction cannot fail");
+        let built = codex.build_request(&request);
+        let last = built.input.last().unwrap();
+        assert_eq!(last["role"], "user", "codex");
+        assert_eq!(last["content"], serde_json::json!(wrapped), "codex");
+
+        // Edge cases: either side may be absent; both absent gives no tail.
+        let mut bare = request.clone();
+        bare.ledger_block = None;
+        assert_eq!(super::request_tail_text(&bare).as_deref(), Some("[ ] AC1"));
+        bare.task_state = None;
+        bare.ledger_block = Some("block".to_string());
+        assert_eq!(super::request_tail_text(&bare).as_deref(), Some("block"));
+        bare.ledger_block = None;
+        assert_eq!(super::request_tail_text(&bare), None);
     }
 
     #[test]
@@ -7015,6 +7148,7 @@ mod tests {
         let api_request = chela_kernel::conversation::ApiRequest {
             system_prompt: vec!["sys".to_string()],
             task_state: None,
+            ledger_block: None,
             messages: vec![
                 ConversationMessage::user_text("first"),
                 ConversationMessage::user_text("second"),
@@ -7087,6 +7221,7 @@ mod tests {
         let api_request = chela_kernel::conversation::ApiRequest {
             system_prompt: vec!["sys".to_string()],
             task_state: None,
+            ledger_block: None,
             messages: vec![ConversationMessage::user_text("hi")],
         };
         let tools = vec![chela_providers::ToolDefinition {
@@ -7112,6 +7247,7 @@ mod tests {
         let mut request = chela_kernel::conversation::ApiRequest {
             system_prompt: vec!["sys".into()],
             task_state: Some("[ ] AC1".into()),
+            ledger_block: None,
             messages: history,
         };
         let wire = |r: &chela_kernel::conversation::ApiRequest| {
@@ -7186,6 +7322,7 @@ mod tests {
                 "env".to_string(),
             ],
             task_state: None,
+            ledger_block: None,
             messages: vec![
                 ConversationMessage::user_text("hello"),
                 ConversationMessage::assistant(vec![ContentBlock::Text {
@@ -11528,6 +11665,7 @@ mod tests {
             .stream(chela_kernel::ApiRequest {
                 system_prompt: vec!["provider test".to_string()],
                 task_state: None,
+                ledger_block: None,
                 messages: vec![chela_kernel::ConversationMessage::user_text("hello")],
             })
             .expect_err("a stalled error body must fail");

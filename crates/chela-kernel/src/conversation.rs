@@ -39,6 +39,10 @@ pub struct ApiRequest {
     pub system_prompt: Vec<String>,
     /// chela#862: per-iteration state travels after cached history, not in system_prompt.
     pub task_state: Option<String>,
+    /// chela#174: the per-turn ledger digest block, carried beside `task_state` so the
+    /// per-request providers can append it to the request tail while the `agent/` subprocess
+    /// spawn-time system prompt (which reads `task_state` only) never receives it.
+    pub ledger_block: Option<String>,
     pub messages: Vec<ConversationMessage>,
 }
 
@@ -839,6 +843,7 @@ mod box_dyn_api_client_forwarding_tests {
                 ApiRequest {
                     system_prompt: Vec::new(),
                     task_state: None,
+                    ledger_block: None,
                     messages: Vec::new(),
                 },
                 &mut Collect(&mut live),
@@ -3550,18 +3555,16 @@ where
     }
 
     /// chela#888 P3a: the request tail block — goal block, then task-state block, joined by a
-    /// blank line; chela#43 P6-c appends the cached ledger digest block when `On`. `None` when
-    /// all are absent (the request is then unchanged).
+    /// blank line; `None` when both are absent (the request is then unchanged). chela#174: the
+    /// cached ledger digest block is carried separately in [`ApiRequest::ledger_block`], never
+    /// here — the `agent/` subprocess's spawn-time system prompt is frozen and reads
+    /// `task_state` only, so the per-turn ledger block must not ride inside it.
     fn request_tail(&self) -> Option<String> {
         let goal = self.goal.as_deref().map(render_goal);
         let task = self.task_state.as_ref().map(render_task_state);
-        let base = match (goal, task) {
+        match (goal, task) {
             (Some(g), Some(t)) => Some(format!("{g}\n\n{t}")),
             (g, t) => g.or(t),
-        };
-        match (base, self.ledger_block.as_deref()) {
-            (Some(base), Some(block)) => Some(format!("{base}\n\n{block}")),
-            (base, block) => base.or_else(|| block.map(str::to_owned)),
         }
     }
 
@@ -5442,6 +5445,9 @@ where
 
     /// chela#43 P6-c: refresh the cached request-tail ledger block — once per user turn and
     /// once per compaction, never per loop iteration. `Off` and `Shadow` keep it `None`.
+    /// chela#174: a failed probe is reported — stderr once per session, the observer every
+    /// time (`ledger_digest_failed`) — while the model-visible text stays the fixed
+    /// `ledger digest unavailable: <kind>` line (the detail never enters the prompt).
     fn refresh_ledger_block(&mut self) {
         if self.ledger_digest_mode != crate::config::LedgerDigestMode::On {
             self.ledger_block = None;
@@ -5449,7 +5455,18 @@ where
         }
         let block = match self.probe_ledger_digest() {
             Ok(digest) => Self::ledger_prompt_block(Ok(&digest.render())),
-            Err((kind, _)) => Self::ledger_prompt_block(Err(kind)),
+            Err((kind, detail)) => {
+                let why: String = format!("{kind}: {detail}").chars().take(200).collect();
+                if !std::mem::replace(&mut self.ledger_digest_warned, true) {
+                    // `eprintln!` panics when stderr is closed; a digest must never fail a turn.
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[chela] WARNING: ledger digest unavailable: {why}"
+                    );
+                }
+                self.observer.on_kernel_note("ledger_digest_failed", &why);
+                Self::ledger_prompt_block(Err(kind))
+            }
         };
         self.ledger_block = Some(block);
     }
@@ -6666,6 +6683,7 @@ where
             let request = ApiRequest {
                 system_prompt: self.system_prompt.clone(),
                 task_state: self.request_tail(),
+                ledger_block: self.ledger_block.clone(),
                 messages: self.session.messages.clone(),
             };
             self.api_client
@@ -13700,6 +13718,7 @@ mod tests {
         use chela_context::SessionStore;
 
         type Notices = Rc<RefCell<Vec<(String, Option<String>)>>>;
+        type Notes = Rc<RefCell<Vec<(String, String)>>>;
         type Requests = Rc<RefCell<Vec<ApiRequest>>>;
 
         struct Fixed;
@@ -13709,12 +13728,17 @@ mod tests {
             }
         }
 
-        struct Rec(Notices);
+        struct Rec(Notices, Notes);
         impl TurnObserver for Rec {
             fn on_compact_notice(&mut self, code: &str, reason: Option<&str>, _trigger: &str) {
                 self.0
                     .borrow_mut()
                     .push((code.to_string(), reason.map(str::to_string)));
+            }
+            fn on_kernel_note(&mut self, code: &str, message: &str) {
+                self.1
+                    .borrow_mut()
+                    .push((code.to_string(), message.to_string()));
             }
         }
 
@@ -13734,6 +13758,7 @@ mod tests {
             _env: std::sync::MutexGuard<'static, ()>,
             dir: tempfile::TempDir,
             notices: Notices,
+            notes: Notes,
             requests: Requests,
             runtime: ConversationRuntime<SummaryApi, StaticToolExecutor>,
         }
@@ -13781,6 +13806,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = SessionStore::open_or_create(&db_path(&dir), "m", "/tmp/shadow").unwrap();
             let notices = Notices::default();
+            let notes = Notes::default();
             let requests = Requests::default();
             let mut session = Session::new();
             for n in 0..20 {
@@ -13797,7 +13823,7 @@ mod tests {
                 vec!["system".to_string()],
             )
             .with_context_window(1_000)
-            .with_observer(Box::new(Rec(notices.clone())))
+            .with_observer(Box::new(Rec(notices.clone(), notes.clone())))
             .with_ledger_digest(mode);
             if with_store {
                 runtime = runtime.with_session_store(store);
@@ -13814,6 +13840,7 @@ mod tests {
                 _env: env,
                 dir,
                 notices,
+                notes,
                 requests,
                 runtime,
             }
@@ -13831,6 +13858,9 @@ mod tests {
             fn codes(&self) -> Vec<String> {
                 self.notices.borrow().iter().map(|n| n.0.clone()).collect()
             }
+            fn notes(&self) -> Vec<(String, String)> {
+                self.notes.borrow().clone()
+            }
             fn messages_dump(&self) -> Vec<(i64, String)> {
                 let db = rusqlite::Connection::open(db_path(&self.dir)).unwrap();
                 let mut st = db
@@ -13846,6 +13876,7 @@ mod tests {
             let env = crate::test_env_lock();
             let dir = tempfile::tempdir().unwrap();
             let notices = Notices::default();
+            let notes = Notes::default();
             let requests = Requests::default();
             let mut runtime = ConversationRuntime::new(
                 Session::new(),
@@ -13854,7 +13885,7 @@ mod tests {
                 PermissionPolicy::allow_all(),
                 vec!["system".to_string()],
             )
-            .with_observer(Box::new(Rec(notices.clone())))
+            .with_observer(Box::new(Rec(notices.clone(), notes.clone())))
             .with_ledger_digest(mode);
             if with_store {
                 let store =
@@ -13865,6 +13896,7 @@ mod tests {
                 _env: env,
                 dir,
                 notices,
+                notes,
                 requests,
                 runtime,
             }
@@ -13888,15 +13920,16 @@ mod tests {
         }
 
         impl Fx {
-            /// The request tail of the last model request.
+            /// The request tail of the last model request: `task_state` then the
+            /// cached ledger block, joined as the providers emit it.
             fn last_tail(&self) -> String {
-                self.requests
-                    .borrow()
-                    .last()
-                    .expect("a request")
-                    .task_state
-                    .clone()
-                    .expect("a task-state tail")
+                let request = self.requests.borrow().last().expect("a request").clone();
+                match (&request.task_state, &request.ledger_block) {
+                    (Some(task), Some(block)) => format!("{task}\n\n{block}"),
+                    (Some(task), None) => task.clone(),
+                    (None, Some(block)) => block.clone(),
+                    (None, None) => panic!("expected a request tail"),
+                }
             }
         }
 
@@ -14045,20 +14078,17 @@ mod tests {
             for (i, (s, o)) in off_req.iter().zip(on_req).enumerate() {
                 assert_eq!(s.system_prompt, o.system_prompt, "system prompt at {i}");
                 assert_eq!(s.messages, o.messages, "messages at {i}");
-                match (&s.task_state, &o.task_state) {
-                    (None, Some(block)) => {
-                        assert!(block.starts_with("[chela ledger digest nonce="), "{block}");
-                        blocks += 1;
-                    }
-                    (Some(base), Some(tail)) => {
-                        assert!(
-                            tail.starts_with(&format!("{base}\n\n[chela ledger digest nonce=")),
-                            "at {i}: {tail:?}"
-                        );
-                        blocks += 1;
-                    }
-                    (None, None) => {}
-                    (a, b) => panic!("unexpected tail change at {i}: {a:?} -> {b:?}"),
+                assert_eq!(
+                    s.ledger_block, None,
+                    "off never carries a ledger block at {i}"
+                );
+                assert_eq!(s.task_state, o.task_state, "task state unchanged at {i}");
+                if let Some(block) = &o.ledger_block {
+                    assert!(
+                        block.starts_with("[chela ledger digest nonce="),
+                        "at {i}: {block}"
+                    );
+                    blocks += 1;
                 }
             }
             assert!(
@@ -14078,15 +14108,22 @@ mod tests {
                 let mut f = fx_turn(mode, true);
                 seed_blocked(&f.dir, "waiting");
                 f.runtime.run_turn("hi").unwrap();
-                let tail = f.requests.borrow().last().cloned().unwrap().task_state;
+                let request = f.requests.borrow().last().cloned().unwrap();
+                assert_eq!(
+                    request.task_state, None,
+                    "the ledger block never rides in task_state ({mode:?})"
+                );
                 if mode == LedgerDigestMode::On {
                     assert!(
-                        tail.as_deref()
-                            .is_some_and(|t| t.starts_with("[chela ledger digest nonce=")),
-                        "{tail:?}"
+                        request
+                            .ledger_block
+                            .as_deref()
+                            .is_some_and(|b| b.starts_with("[chela ledger digest nonce=")),
+                        "{:?}",
+                        request.ledger_block
                     );
                 } else {
-                    assert_eq!(tail, None, "{mode:?}");
+                    assert_eq!(request.ledger_block, None, "{mode:?}");
                 }
             }
         }
@@ -14178,6 +14215,8 @@ mod tests {
                 "{inner}"
             );
             assert!(!inner.contains("ledger: no tasks"), "{inner}");
+            // chela#174: the detail is for the warning/observer, never the prompt.
+            assert!(!inner.contains("no session store"), "{inner}");
             drop(f);
 
             let mut f = fx_turn(LedgerDigestMode::On, true);
@@ -14211,13 +14250,17 @@ mod tests {
             let (inner, _) = parse_block(&tail);
             assert!(inner.len() <= 4096, "inner is {} bytes", inner.len());
             assert!(
-                inner.ends_with("(truncated)"),
+                inner.ends_with("(truncated: prompt cap)"),
                 "{:?}",
                 &inner[inner.len().saturating_sub(80)..]
             );
-            let body = inner.strip_suffix("(truncated)").unwrap();
+            let body = inner.strip_suffix("(truncated: prompt cap)").unwrap();
             assert!(body.ends_with('\n'), "cut must be at a line boundary");
             assert!(inner.starts_with("Facts from the task ledger"), "{inner}");
+            assert!(
+                !inner.contains("(truncated: digest cap)"),
+                "the prompt cap is distinct from the digest cap: {inner}"
+            );
         }
 
         /// P6c-bounded: a multi-iteration turn probes the ledger once; both requests see the
@@ -14267,13 +14310,14 @@ mod tests {
             assert_eq!(runtime.ledger_probe_calls, 1, "one probe per user turn");
             let reqs = requests.borrow();
             assert_eq!(reqs.len(), 2, "two loop iterations");
-            let first = reqs[0].task_state.clone().expect("first tail");
+            let first = reqs[0].ledger_block.clone().expect("first ledger block");
             assert_eq!(
                 Some(&first),
-                reqs[1].task_state.as_ref(),
+                reqs[1].ledger_block.as_ref(),
                 "cached block reused"
             );
             assert!(first.contains("blocked #1: stuck"), "{first}");
+            assert_eq!(reqs[0].task_state, reqs[1].task_state, "no task state here");
         }
 
         /// P6c-bounded: compaction probes the ledger once for shadow and for on.
@@ -14442,6 +14486,158 @@ mod tests {
             seed_blocked(&f.dir, "stuck");
             f.compact();
             assert_eq!(f.codes(), ["ledger_digest_shadow"]);
+        }
+
+        /// Seed one blocked task in queue `q` in this process's cwd on an arbitrary
+        /// database path (used for the non-WAL fixture).
+        fn seed_blocked_at(path: &std::path::Path, reason: &str) {
+            let mut db = rusqlite::Connection::open(path).unwrap();
+            let clock = Fixed;
+            let t = NewTask {
+                cwd: my_cwd(),
+                queue: "q".into(),
+                dedupe_key: None,
+                batch_id: None,
+                spec_json: "{}".into(),
+                max_attempts: 3,
+            };
+            let mut ledger = Ledger::new(&mut db, &clock);
+            ledger.submit(&t, "test").unwrap();
+            let l = ledger
+                .lease_next(&t.cwd, "q", "w", 60_000)
+                .unwrap()
+                .unwrap();
+            ledger.block(&l.lease, reason).unwrap();
+        }
+
+        /// Runs `f` with fd 2 pointed at a temp file and returns what was written
+        /// there (`writeln!(io::stderr(), ...)` lands there directly).
+        #[cfg(unix)]
+        fn capture_stderr(f: impl FnOnce()) -> String {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            struct Restore(libc::c_int);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    // SAFETY: dup2/close on this process's own descriptors.
+                    unsafe {
+                        libc::dup2(self.0, 2);
+                        libc::close(self.0);
+                    }
+                }
+            }
+            let _guard = LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let file = tempfile::NamedTempFile::new().expect("capture file");
+            let fd = std::os::fd::AsRawFd::as_raw_fd(file.as_file());
+            // SAFETY: dup/dup2 on this process's own descriptors; the guard restores fd 2.
+            let saved = unsafe { libc::dup(2) };
+            assert!(saved >= 0);
+            {
+                let _restore = Restore(saved);
+                unsafe { libc::dup2(fd, 2) };
+                f();
+            }
+            std::fs::read_to_string(file.path()).unwrap_or_default()
+        }
+
+        /// chela#174 T3: a failed turn-start probe emits a `ledger_digest_failed`
+        /// kernel note every turn, a stderr warning once per session, and the
+        /// prompt carries only the fixed kind line (never the detail).
+        #[cfg(unix)]
+        #[test]
+        fn on_error_emits_kernel_note_and_warns_once() {
+            let mut f = fx_turn(LedgerDigestMode::On, false);
+            let stderr = capture_stderr(|| {
+                f.runtime.run_turn("one").unwrap();
+                f.runtime.run_turn("two").unwrap();
+            });
+            let notes = f.notes();
+            assert_eq!(notes.len(), 2, "{notes:?}");
+            for (code, message) in &notes {
+                assert_eq!(code, "ledger_digest_failed");
+                assert!(
+                    message.starts_with("no_session_store: no session store"),
+                    "{message}"
+                );
+            }
+            let warned: Vec<&str> = stderr
+                .lines()
+                .filter(|line| line.contains("[chela] WARNING: ledger digest unavailable:"))
+                .collect();
+            assert_eq!(warned.len(), 1, "{stderr:?}");
+            assert_eq!(
+                warned[0],
+                "[chela] WARNING: ledger digest unavailable: no_session_store: no session store"
+            );
+            assert!(f.runtime.ledger_digest_warned);
+            let request = f.requests.borrow().last().cloned().unwrap();
+            let block = request.ledger_block.expect("ledger block");
+            assert!(
+                block.contains("ledger digest unavailable: no_session_store"),
+                "{block}"
+            );
+            assert!(!block.contains("no session store"), "{block}");
+        }
+
+        /// chela#174 T4: a locked read-only probe (non-WAL database with an
+        /// exclusive writer) fails open: the request still goes out, the tail
+        /// says `ledger digest unavailable: locked`, and the note is emitted.
+        #[cfg(unix)]
+        #[test]
+        fn locked_ledger_fails_open() {
+            let mut f = fx_turn(LedgerDigestMode::On, true);
+            // Retarget the store's path at a rollback-journal database whose
+            // exclusive writer blocks the probe's read-only connection. The store
+            // keeps its own open handle and WAL for its saves.
+            let tx = f.dir.path().join("tx");
+            std::fs::create_dir(&tx).unwrap();
+            let store_path = db_path(&f.dir);
+            let moved = f.dir.path().join("store-old.db");
+            std::fs::rename(&store_path, &moved).unwrap();
+            let locked_path = tx.join("locked.db");
+            {
+                let db = rusqlite::Connection::open(&locked_path).unwrap();
+                chela_context::store::ensure_schema(&db).unwrap();
+                db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+            }
+            seed_blocked_at(&locked_path, "stuck");
+            std::os::unix::fs::symlink(&locked_path, &store_path).unwrap();
+            let locker = rusqlite::Connection::open(&locked_path).unwrap();
+            locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+            let stderr = capture_stderr(|| {
+                f.runtime.run_turn("hi").unwrap();
+            });
+            locker.execute_batch("ROLLBACK").unwrap();
+            assert_eq!(f.requests.borrow().len(), 1, "the request still goes out");
+            let tail = f.last_tail();
+            let (inner, _) = parse_block(&tail);
+            assert!(
+                inner.contains("\nledger digest unavailable: locked"),
+                "{inner}"
+            );
+            assert!(!inner.contains("stuck"), "{inner}");
+            let notes = f.notes();
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert_eq!(notes[0].0, "ledger_digest_failed");
+            assert!(notes[0].1.starts_with("locked: "), "{:?}", notes[0].1);
+            assert!(
+                stderr.contains("[chela] WARNING: ledger digest unavailable: locked: "),
+                "{stderr:?}"
+            );
+        }
+
+        /// chela#174 T5: the digest's own cap and the prompt cap carry distinct
+        /// markers inside the framed block.
+        #[test]
+        fn digest_and_prompt_cap_markers_are_distinct() {
+            let mut f = fx_turn(LedgerDigestMode::On, true);
+            seed_blocked(&f.dir, &"r".repeat(250));
+            f.runtime.run_turn("status").unwrap();
+            let tail = f.last_tail();
+            let (inner, _) = parse_block(&tail);
+            assert!(inner.contains("(truncated: digest cap)"), "{inner}");
+            assert!(!inner.contains("(truncated: prompt cap)"), "{inner}");
         }
     }
 
