@@ -1792,6 +1792,7 @@ mod tests {
         ApiRequest {
             system_prompt: Vec::new(),
             task_state: None,
+            ledger_block: None,
             messages: Vec::new(),
         }
     }
@@ -4446,6 +4447,7 @@ mod tests {
         let result = fb.stream(ApiRequest {
             system_prompt: Vec::new(),
             task_state: None,
+            ledger_block: None,
             messages: Vec::new(),
         });
         assert!(result.is_err(), "fixture: the active client must fail");

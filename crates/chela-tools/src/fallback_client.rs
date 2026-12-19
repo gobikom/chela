@@ -509,6 +509,7 @@ mod tests {
         ApiRequest {
             system_prompt: Vec::new(),
             task_state: None,
+            ledger_block: None,
             messages: Vec::new(),
         }
     }
