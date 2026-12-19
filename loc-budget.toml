@@ -2068,7 +2068,8 @@ chela-tui = 4500
 # 21760 -> 21967 (chela#43 P4-c3, Refs #43, loc_bump): exact +207, main.rs foreign_supervisor_ceiling and usage lines, supervisor_cli.rs WorkerChoice and worker/claude-bin flags with parse checks, run_exec_claude arm, confinement_required and require_confinement_asked. Measured via scripts/loc-gate.sh. No cap lowered.
 # 21967 -> 21975 (chela#43 P4-c3 fix round 1, Refs #43, loc_bump): exact +8, supervisor_cli.rs run_capped also covers config task_budget_usd and budget_max_output_tokens with startup-only wording, main.rs foreign ceiling doc and USAGE line. Measured via scripts/loc-gate.sh. No cap lowered.
 # 21975 -> 21964 (chela#43 P4-c3 fix round 2, Refs #43, loc_bump): exact -11, supervisor_cli.rs drops the duplicate require_confinement_asked parser and calls chela_tools::sandbox::confinement_required_by_env. Measured via scripts/loc-gate.sh. No cap lowered.
-chela = 21964
+# 21964 -> 22018 (#219, Refs #43): exact +54 for supervisor legacy-root exclusion and rootless ledger-worker startup.
+chela = 22018
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2452,8 +2453,9 @@ chela = 21964
 # 107584 -> 107700 (chela#43 P5-c1 fix round 2, loc_bump): exact +116, the chela-context (+5), chela-kernel (+38) and chela (+73) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 107700 -> 107776 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +76, the chela-kernel (+29) and chela (+47) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 [total]
+# #219 (Refs #43): exact +54 for supervisor legacy-root exclusion and rootless ledger-worker startup.
+max = 110628
 # sync main 205a595 merged with origin/main 205a5951: total 110569 to 110574, this PR adds 5 over its base 110510. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 110574
 # 110510 -> 110515 (chela#180, Refs #43): exact +5 in chela-kernel, measured via scripts/loc-gate.sh.
 # 110545 -> 110569 (chela#203 round 1, Refs #43): +24 in chela-kernel, measured via scripts/loc-gate.sh.
 

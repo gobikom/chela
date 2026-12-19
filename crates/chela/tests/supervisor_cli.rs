@@ -83,9 +83,8 @@ fn supervisor_run_exits_130_on_sigterm() {
         .stderr(Stdio::from(log))
         .spawn()
         .expect("spawn chela supervisor run");
-    // Wait until the supervisor has passed `prepare_process_signals` and created the shared
-    // task-state root (a post-mask startup step), instead of racing binary startup under load.
-    let ready = sandbox.0.join(".task-state");
+    // The session DB is opened after the supervisor has installed its signal mask.
+    let ready = sandbox.0.join("chela-home/sessions.db");
     let deadline = Instant::now() + Duration::from_secs(15);
     while !ready.exists() {
         if let Some(status) = child.try_wait().expect("try_wait") {
@@ -147,6 +146,99 @@ fn supervisor_once_empty_queue_exits_0() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert_no_legacy_roots(&sandbox, &out);
+}
+
+fn assert_no_legacy_roots(sandbox: &Sandbox, out: &Output) {
+    for rel in [
+        ".task-state",
+        "home/.task-state",
+        "home/.task-state/ping-reply",
+    ] {
+        assert!(
+            !sandbox.0.join(rel).exists(),
+            "unexpected legacy path: {rel}"
+        );
+    }
+    assert!(!stderr_text(out).contains("ping-reply mailbox is off"));
+}
+
+#[test]
+fn f219_exec_claude_empty_queue_does_not_create_legacy_roots() {
+    let sb = Sandbox::new("f219-foreign");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    let out = sb.run(&[
+        "supervisor",
+        "run",
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        bin.to_str().unwrap(),
+        "--once",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_text(&out));
+    assert_no_legacy_roots(&sb, &out);
+    assert!(!sb.0.join("spawned").exists());
+}
+
+#[test]
+fn f219_one_shot_legacy_root_parity_and_ledger_worker_startup() {
+    use chela_kernel::capability::{ROOT_IDS_ENV, SUBAGENT_ENV};
+    // A missing prompt file stops startup *after* confinement but before any model call.
+    let args = [
+        "-p",
+        "test",
+        "--model",
+        "claude-sonnet-4-6",
+        "--system-prompt-file",
+        "absent.md",
+        "--output-format",
+        "stream-json",
+    ];
+    let stdout = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
+    let auth = ("ANTHROPIC_API_KEY", "synthetic-offline-fixture");
+    let ordinary = Sandbox::new("f219-plain");
+    let out = ordinary.run_env(&args, &[auth]);
+    assert!(
+        stdout(&out).contains("--system-prompt-file absent.md"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(ordinary.0.join(".task-state").is_dir());
+    assert!(ordinary.0.join("home/.task-state/ping-reply").is_dir());
+
+    let worker = Sandbox::new("f219-ledger-worker");
+    let out = worker.run_env(
+        &args,
+        &[
+            auth,
+            (SUBAGENT_ENV, "1"),
+            (ROOT_IDS_ENV, ""),
+            ("CHELA_PARENT_CALL_ID", "ledger-1-test"),
+        ],
+    );
+    assert!(
+        stdout(&out).contains("--system-prompt-file absent.md"),
+        "{}",
+        stdout(&out)
+    );
+    assert_no_legacy_roots(&worker, &out);
+
+    let out = worker.run_env(
+        &args,
+        &[
+            auth,
+            (SUBAGENT_ENV, "1"),
+            (ROOT_IDS_ENV, ""),
+            ("CHELA_PARENT_CALL_ID", "toolu-1"),
+        ],
+    );
+    assert!(
+        stdout(&out).contains("subagent started without CHELA_SUBAGENT_TASK_STATE_ROOT"),
+        "{}",
+        stdout(&out)
+    );
+    assert_no_legacy_roots(&worker, &out);
 }
 
 // ---- chela#43 P4-c3 / #196: --worker exec-claude wiring ----

@@ -4217,6 +4217,7 @@ fn subagent_ceiling(
     allowed: &BTreeSet<String>,
     policy: PolicyChoice,
     confinement: &chela_tools::file_ops::ConfinementContext,
+    legacy: LegacyRoots,
     gh: &SandboxGh,
     tmux: &SandboxTmux,
     approval_tools: BTreeSet<String>,
@@ -4226,15 +4227,22 @@ fn subagent_ceiling(
     budget: Option<&std::sync::Arc<chela_context::paid_budget::TaskGuard>>,
 ) -> Result<chela_kernel::capability::Ceiling, String> {
     use chela_kernel::capability::PolicyLevel;
-    let Some((task_state_root, roots)) = (confinement.trusted_paths.split_first())
-        .filter(|(_, rest)| rest.len() == options.trusted_paths.len())
-    else {
+    let (task_state_root, roots) = match legacy {
+        LegacyRoots::Include => {
+            let Some((root, rest)) = confinement.trusted_paths.split_first() else {
+                return Err("confinement holds no default task-state root".into());
+            };
+            (Some(root.clone()), rest)
+        }
+        LegacyRoots::Exclude => (None, confinement.trusted_paths.as_slice()),
+    };
+    if roots.len() != options.trusted_paths.len() {
         return Err(format!(
-            "confinement holds {} roots, expected the default root plus {} trusted paths",
-            confinement.trusted_paths.len(),
+            "confinement holds {} operator roots, expected {} trusted paths",
+            roots.len(),
             options.trusted_paths.len()
         ));
-    };
+    }
     let caps = chela_kernel::capability::Capabilities {
         tools: allowed.clone(),
         policy: [PolicyLevel::AllowAll, PolicyLevel::Headless]
@@ -4242,9 +4250,11 @@ fn subagent_ceiling(
         policy_explicit: options.policy.is_some(),
         profile: options.profile.clone(),
         trusted_paths: roots.to_vec(),
-        task_state_root: Some(task_state_root.clone()),
+        task_state_root,
         // chela#131 v3: the child inherits this exact mailbox root (render-owned env).
-        ping_reply_root: confinement.mailbox_root().map(std::path::Path::to_path_buf),
+        ping_reply_root: (legacy == LegacyRoots::Include)
+            .then(|| confinement.mailbox_root().map(std::path::Path::to_path_buf))
+            .flatten(),
         sandbox: (options.sandbox_preset.or(config.sandbox_preset()))
             .map(|s| s.as_str().to_owned()),
         gh_flags: gh.flags(),
@@ -4294,6 +4304,7 @@ fn build_subagent_context(
     allowed: &BTreeSet<String>,
     policy: PolicyChoice,
     confinement: &chela_tools::file_ops::ConfinementContext,
+    legacy: LegacyRoots,
     gh: &SandboxGh,
     tmux: &SandboxTmux,
     approval_tools: BTreeSet<String>,
@@ -4316,6 +4327,7 @@ fn build_subagent_context(
         allowed,
         policy,
         confinement,
+        legacy,
         gh,
         tmux,
         approval_tools,
@@ -4411,6 +4423,12 @@ fn resolve_sandbox(
     Ok(ResolvedSandbox { gh, tmux })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyRoots {
+    Include,
+    Exclude,
+}
+
 struct ResolvedConfinement {
     confinement: chela_tools::file_ops::ConfinementContext,
     subagent: bool,
@@ -4420,22 +4438,28 @@ struct ResolvedConfinement {
 fn resolve_startup_confinement(
     options: &CommonOptions,
     config: &chela_kernel::ChelaConfig,
+    legacy: LegacyRoots,
 ) -> Result<ResolvedConfinement, String> {
-    let (task_state_root, warning) = chela_tools::file_ops::default_task_state_root(options.hermetic.as_deref());
-    if let Some(warning) = warning { eprintln!("{warning}"); }
+    let task_state_root = if legacy == LegacyRoots::Include {
+        let (root, warning) = chela_tools::file_ops::default_task_state_root(options.hermetic.as_deref());
+        if let Some(warning) = warning { eprintln!("{warning}"); }
+        Some(root)
+    } else { None };
     use chela_kernel::capability as cap;
     let rendered = std::env::var_os(cap::SUBAGENT_ENV).map(|_| { let var = std::env::var_os; (var(cap::TASK_STATE_ROOT_ENV), var(cap::ROOT_IDS_ENV)) });
     let subagent = rendered.is_some();
-    let created = match rendered { None => std::fs::create_dir_all(&task_state_root), Some(_) => Ok(()) };
-    if let Err(error) = created { return Err(format!("cannot create default trusted root {}: {error}", task_state_root.display())); }
-    let confinement = startup_confinement(&task_state_root, &options.trusted_paths, rendered)?;
+    if let (Some(root), None) = (&task_state_root, &rendered) {
+        std::fs::create_dir_all(root).map_err(|error| format!("cannot create default trusted root {}: {error}", root.display()))?;
+    }
+    let confinement = startup_confinement(task_state_root.as_deref(), &options.trusted_paths, rendered)?;
     use chela_tools::file_ops::ConfinementContext;
-    let mailbox = startup_mailbox_root(subagent, options.hermetic.is_some(), confinement.task_state_root());
-    if let Err(cause) = &mailbox { eprintln!("{}", mailbox_off_warning(cause)); }
+    let mailbox = (legacy == LegacyRoots::Include).then(|| startup_mailbox_root(subagent, options.hermetic.is_some(), confinement.task_state_root()));
+    if let Some(Err(cause)) = &mailbox { eprintln!("{}", mailbox_off_warning(cause)); }
+    let (mailbox_root, mailbox_off) = match mailbox { Some(Ok(root)) => (Some(root), None), Some(Err(cause)) => (None, Some(cause)), None => (None, None) };
     let confinement = ConfinementContext {
         paid_budget_dir: config.paid_budget_host_home().map(|home| home.join(".chela")),
-        mailbox_root: mailbox.as_ref().ok().cloned(),
-        mailbox_off: mailbox.as_ref().err().cloned(),
+        mailbox_root,
+        mailbox_off,
         ..confinement
     };
     Ok(ResolvedConfinement { confinement, subagent })
@@ -4512,7 +4536,8 @@ fn supervisor_subagent_context(
     let config = chela_kernel::ChelaConfig::load().map_err(|error| format!("config: {error}"))?;
     let policy_choice = resolve_startup_policy(options.policy).policy_choice;
     let ResolvedSandbox { gh: sandbox_gh, tmux: sandbox_tmux } = resolve_sandbox(&options, &config).map_err(|(code, error)| format!("{code}: {error}"))?;
-    let ResolvedConfinement { confinement, .. } = resolve_startup_confinement(&options, &config)?;
+    let legacy = LegacyRoots::Exclude;
+    let ResolvedConfinement { confinement, .. } = resolve_startup_confinement(&options, &config, legacy)?;
     let (model, is_agent_model) = resolve_model_and_mode(&options, &config);
     let ResolvedTools { agent_registry, allowed, .. } = resolve_tools(&options, cwd, is_agent_model);
     let approval_tiers = approval_tiers_for(options.approval_parent_tools.as_ref(), options.approval_channel, config.tool_tiers());
@@ -4525,7 +4550,7 @@ fn supervisor_subagent_context(
     let (max, queue) = chela_tools::subagent::background_limits(std::env::var_os("CHELA_AGENT_MAX_BACKGROUND").as_deref(), std::env::var_os("CHELA_AGENT_BACKGROUND_QUEUE").as_deref());
     let background = Arc::new(chela_tools::subagent::Background::with_limits(max, queue));
     let (parent_agent_id, _) = chela_kernel::agent_config();
-    let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, &sandbox_gh, &sandbox_tmux, approval_tools, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None)?;
+    let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, legacy, &sandbox_gh, &sandbox_tmux, approval_tools, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None)?;
     Ok((ctx, store))
 }
 
@@ -4649,14 +4674,16 @@ fn mailbox_off_warning(cause: &str) -> String {
 /// The file-tool confinement over the default task-state root (first) and `trusted`. Without
 /// the marker (`rendered` is `None`): every root resolved once here, unchanged CLI behaviour.
 fn startup_confinement(
-    default_root: &std::path::Path,
+    default_root: Option<&std::path::Path>,
     trusted: &[String],
     rendered: Option<(Option<std::ffi::OsString>, Option<std::ffi::OsString>)>,
 ) -> Result<chela_tools::file_ops::ConfinementContext, String> {
     match rendered {
         Some((root, ids)) => subagent_confinement(default_root, trusted, root, ids),
         None => {
-            let roots = std::iter::once(default_root.to_path_buf())
+            let roots = default_root
+                .into_iter()
+                .map(std::path::Path::to_path_buf)
                 .chain(trusted.iter().map(std::path::PathBuf::from));
             chela_tools::file_ops::ConfinementContext::with_trusted(roots.collect())
                 .map_err(|e| e.to_string())
@@ -4674,32 +4701,25 @@ fn startup_confinement(
 /// [`TASK_STATE_ROOT_ENV`]: chela_kernel::capability::TASK_STATE_ROOT_ENV
 /// [`ROOT_IDS_ENV`]: chela_kernel::capability::ROOT_IDS_ENV
 fn subagent_confinement(
-    computed: &std::path::Path,
+    computed: Option<&std::path::Path>,
     trusted: &[String],
     rendered: Option<std::ffi::OsString>,
     rendered_ids: Option<std::ffi::OsString>,
 ) -> Result<chela_tools::file_ops::ConfinementContext, String> {
     use chela_kernel::capability::{root_id, ROOT_IDS_ENV, TASK_STATE_ROOT_ENV};
-    let rendered = std::path::PathBuf::from(rendered.ok_or_else(|| {
-        format!("subagent started without {TASK_STATE_ROOT_ENV}: launch it through the agent tool")
-    })?);
-    let own = std::fs::canonicalize(computed).map_err(|e| {
-        let kind = e.kind();
-        format!("subagent default trusted root {computed:?} does not resolve ({kind}): {e}")
-    })?;
-    if own != rendered {
-        let why = match std::fs::canonicalize(&rendered) {
-            Ok(c) if c == rendered => "HOME or CHELA_HOME differ from the parent's".to_owned(),
-            Ok(_) => "the root moved or became a symlink since the parent checked it".to_owned(),
-            Err(e) => format!("the parent's root does not resolve ({})", e.kind()),
-        };
-        return Err(format!(
-            "subagent default trusted root {computed:?} resolves to {own:?}, not the parent's \
-             {rendered:?}: {why}"
-        ));
-    }
+    let rendered = if let Some(computed) = computed {
+        Some(verified_task_state_root(computed, rendered)?)
+    } else {
+        if rendered.is_some() {
+            return Err(format!(
+                "unexpected {TASK_STATE_ROOT_ENV} in legacy-root exclusion mode"
+            ));
+        }
+        None
+    };
     subagent_roots_canonical(true, trusted)?;
-    let roots: Vec<std::path::PathBuf> = std::iter::once(rendered)
+    let roots: Vec<std::path::PathBuf> = rendered
+        .into_iter()
         .chain(trusted.iter().map(std::path::PathBuf::from))
         .collect();
     let rendered_ids = rendered_ids.ok_or_else(|| {
@@ -4731,6 +4751,32 @@ fn subagent_confinement(
         }
     }
     chela_tools::file_ops::ConfinementContext::from_verified(roots).map_err(|e| e.to_string())
+}
+
+fn verified_task_state_root(
+    computed: &std::path::Path,
+    rendered: Option<std::ffi::OsString>,
+) -> Result<std::path::PathBuf, String> {
+    use chela_kernel::capability::TASK_STATE_ROOT_ENV;
+    let rendered = std::path::PathBuf::from(rendered.ok_or_else(|| {
+        format!("subagent started without {TASK_STATE_ROOT_ENV}: launch it through the agent tool")
+    })?);
+    let own = std::fs::canonicalize(computed).map_err(|e| {
+        let kind = e.kind();
+        format!("subagent default trusted root {computed:?} does not resolve ({kind}): {e}")
+    })?;
+    if own != rendered {
+        let why = match std::fs::canonicalize(&rendered) {
+            Ok(c) if c == rendered => "HOME or CHELA_HOME differ from the parent's".to_owned(),
+            Ok(_) => "the root moved or became a symlink since the parent checked it".to_owned(),
+            Err(e) => format!("the parent's root does not resolve ({})", e.kind()),
+        };
+        return Err(format!(
+            "subagent default trusted root {computed:?} resolves to {own:?}, not the parent's \
+             {rendered:?}: {why}"
+        ));
+    }
+    Ok(rendered)
 }
 
 /// chela#750: a child gets the parent's resolved policy (an auto-detected allow-all passes none).
@@ -5890,10 +5936,18 @@ fn build_runtime_with_emitter(
     }
 
     // chela#301 / chela#131 v3: shared startup confinement + mailbox resolution.
+    // A ledger worker is a rendered Chela child, not an ordinary one-shot session.
+    let legacy = if std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some()
+        && parent_call_id().is_some_and(|id| id.starts_with("ledger-"))
+    {
+        LegacyRoots::Exclude
+    } else {
+        LegacyRoots::Include
+    };
     let ResolvedConfinement {
         confinement,
         subagent,
-    } = resolve_startup_confinement(&options, &config)
+    } = resolve_startup_confinement(&options, &config, legacy)
         .map_err(|error| fail(&emitter, ExitCode::Internal, "trusted_path", &error))?;
     // chela#131 v3 (C3): the delegation callback writes its reply file under this stored
     // mailbox root, the one the tools use (or names the same cause). Set once per process,
@@ -6716,6 +6770,7 @@ fn build_runtime_with_emitter(
                 &allowed,
                 policy_choice,
                 &confinement,
+                legacy,
                 &sandbox_gh,
                 &sandbox_tmux,
                 approval_tools,
@@ -11540,6 +11595,28 @@ fn wake_gate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn f219_supervisor_render_scrubs_legacy_roots() {
+        use chela_kernel::capability::{Request, PING_REPLY_ROOT_ENV, TASK_STATE_ROOT_ENV};
+        let _lock = test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("HOME", dir.path());
+        let _chela_home = EnvVarGuard::set("CHELA_HOME", &dir.path().join(".chela"));
+        let redactor = chela_context::redactor::SecretRedactor::new(&Default::default());
+        let (ctx, _) = super::supervisor_subagent_context(dir.path(), &redactor).unwrap();
+        let rendered = ctx.ceiling.admit(&Request::default()).unwrap().render();
+        for key in [TASK_STATE_ROOT_ENV, PING_REPLY_ROOT_ENV] {
+            assert!(
+                !rendered.env_set().iter().any(|(k, _)| k == key),
+                "{key} was exported"
+            );
+            assert!(
+                rendered.env_remove().iter().any(|k| k == key),
+                "{key} was not scrubbed"
+            );
+        }
+    }
+
     /// chela#43 P4-w T10 / b10: the extracted `build_subagent_context` builds the same
     /// `Ceiling` caps as the direct `subagent_ceiling` call for the same inputs.
     #[test]
@@ -11574,6 +11651,7 @@ mod tests {
             &allowed,
             PolicyChoice::AllowAll,
             &confinement,
+            crate::LegacyRoots::Include,
             &gh,
             &tmux,
             approval.clone(),
@@ -11589,6 +11667,7 @@ mod tests {
             &allowed,
             PolicyChoice::AllowAll,
             &confinement,
+            crate::LegacyRoots::Include,
             &gh,
             &tmux,
             approval,
@@ -23317,6 +23396,7 @@ mod p3b1b_ceiling_tests {
             tools,
             PolicyChoice::AllowAll,
             &roots,
+            crate::LegacyRoots::Include,
             &gh,
             &tmux,
             set(&[]),
@@ -23443,6 +23523,7 @@ mod p3b1b_ceiling_tests {
                 &allowed,
                 policy,
                 &roots,
+                crate::LegacyRoots::Include,
                 &gh[row[5]],
                 &tmux,
                 approval.clone(),
@@ -23562,6 +23643,7 @@ mod p3b1b_ceiling_tests {
                 &tools,
                 PolicyChoice::Headless,
                 &roots,
+                crate::LegacyRoots::Include,
                 &gh,
                 &tmux,
                 approval.clone(),
@@ -23593,6 +23675,7 @@ mod p3b1b_ceiling_tests {
             &set(&["bash"]),
             PolicyChoice::AllowAll,
             &roots,
+            crate::LegacyRoots::Include,
             &gh,
             &tmux,
             set(&[]),
@@ -23625,6 +23708,7 @@ mod p3b1b_ceiling_tests {
             &set(&["bash"]),
             PolicyChoice::AllowAll,
             &roots,
+            crate::LegacyRoots::Include,
             &gh,
             &tmux,
             set(&[]),
@@ -23857,7 +23941,7 @@ mod p3b1b_ceiling_tests {
         let spelled = |p: &Path| format!("{}/.", p.display());
         let trusted = [spelled(&real)];
         let got = subagent_confinement(
-            &ts,
+            Some(&ts),
             &trusted,
             Some(spelled(&ts).into()),
             Some(ids(&[&ts, &real])),
@@ -23883,7 +23967,7 @@ mod p3b1b_ceiling_tests {
         let (_tmp, ts, real) = root_dirs();
         let check = |computed: &Path, rendered: Option<&Path>| {
             let rendered = rendered.map(|r| r.as_os_str().to_owned());
-            subagent_confinement(computed, &[], rendered, Some(ids(&[&ts]))).map(|_| ())
+            subagent_confinement(Some(computed), &[], rendered, Some(ids(&[&ts]))).map(|_| ())
         };
         assert_eq!(check(&ts, Some(&ts)), Ok(()));
         let absent = check(&ts, None).unwrap_err();
@@ -23915,7 +23999,7 @@ mod p3b1b_ceiling_tests {
             let trusted = [real.display().to_string()];
             let check = |rendered_ids: Option<std::ffi::OsString>| {
                 let ts_os = Some(ts.clone().into());
-                subagent_confinement(&ts, &trusted, ts_os, rendered_ids).map(|_| ())
+                subagent_confinement(Some(&ts), &trusted, ts_os, rendered_ids).map(|_| ())
             };
             let held = ids(&[&ts, &real]);
             assert_eq!(check(Some(held.clone())), Ok(()));
@@ -23941,9 +24025,9 @@ mod p3b1b_ceiling_tests {
             link.display().to_string(),
             format!("{}/../real", ts.display()),
         ];
-        let got = startup_confinement(&ts, &typed, None).unwrap();
+        let got = startup_confinement(Some(&ts), &typed, None).unwrap();
         assert_eq!(got.trusted_paths, [ts.clone(), real.clone(), real.clone()]);
-        assert!(startup_confinement(&ts, &typed, Some((None, None))).is_err());
+        assert!(startup_confinement(Some(&ts), &typed, Some((None, None))).is_err());
     }
 
     /// The lines of `src` outside `#[cfg(test)]` items, by rustfmt's layout (`cargo fmt
@@ -24068,6 +24152,7 @@ mod p3b1b_ceiling_tests {
             &set(&["bash"]),
             PolicyChoice::AllowAll,
             &roots,
+            crate::LegacyRoots::Include,
             &gh,
             &tmux,
             set(&[]),
@@ -24138,6 +24223,7 @@ mod p3b1b_ceiling_tests {
             &set(&["bash", "read_file"]),
             PolicyChoice::AllowAll,
             &roots,
+            crate::LegacyRoots::Include,
             &gh,
             &tmux,
             set(&[]),
