@@ -25,9 +25,11 @@
 //! Reasons may later carry agent-influenced text, so every reason — and every
 //! [`Verdict::by`] (gate id, approver id or `"default"`) — is sanitized to one
 //! printable line (control characters, bidi controls, line/paragraph separators,
-//! BOM, every Unicode `Cf` format character, the listed invisible fillers and
-//! variation selectors become spaces) and capped at [`REASON_MAX_BYTES`] bytes on a
-//! character boundary. (The approver allowlist is matched against the raw gate id.)
+//! BOM, every Unicode `Cf` format character, the remaining
+//! `Default_Ignorable_Code_Point` characters and the listed invisible fillers become
+//! spaces; variation selectors are removed) and capped at [`REASON_MAX_BYTES`] bytes
+//! on a character boundary. The approver allowlist matches gate ids before display
+//! sanitization, not their audit spelling.
 
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -93,11 +95,7 @@ pub struct GateError(pub String);
 /// A policy gate. Implementations must be `Send + Sync`, pure and non-blocking.
 pub trait Gate: Send + Sync {
     /// Stable token used in audit rows and in error/panic verdicts. Must be unique and
-    /// printable; [`Composed::new`] keeps the first gate with an id and renames a later
-    /// duplicate to `<id>#<index>` (`index` is its position in the list), else to
-    /// `<id>#<index>.<n>` for the first `n >= 1` whose name is not another gate's real id.
-    /// A real id equal to the `gate#<index>` fallback a panicking `id()` reports is
-    /// renamed the same way, so names stay unambiguous and deterministic.
+    /// printable; [`Composed::new`] disambiguates ids after sanitization.
     fn id(&self) -> &str;
 
     /// The decision for `ctx`. Returning `Err` or panicking is fail-closed (a `Deny`).
@@ -112,25 +110,57 @@ pub struct Verdict {
     pub by: String,
 }
 
-/// A gate whose id is overridden to disambiguate a duplicate in [`Composed::new`].
-struct RenamedGate {
+/// A gate with separate display and authorization ids. The latter is overridden only
+/// when the raw id would have been renamed without display sanitization.
+struct ResolvedGate {
     inner: Box<dyn Gate>,
-    id: String,
+    audit_id: String,
+    approver_id_override: Option<String>,
 }
 
-impl Gate for RenamedGate {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn decide(&self, ctx: &GateCtx<'_>) -> Result<GateDecision, GateError> {
-        self.inner.decide(ctx)
-    }
+/// Resolve ids in order, reserving all real ids and the fallback names of missing ids.
+fn unique_ids(ids: &[Option<String>], cap: usize) -> Vec<String> {
+    let real_ids: HashSet<&str> = ids.iter().filter_map(Option::as_deref).collect();
+    let fallbacks: HashSet<String> = ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| id.is_none())
+        .map(|(index, _)| format!("gate#{index}"))
+        .collect();
+    let mut used = HashSet::new();
+    ids.iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let Some(id) = id else {
+                return format!("gate#{index}");
+            };
+            if !fallbacks.contains(id) && used.insert(id.clone()) {
+                return id.clone();
+            }
+            let mut n = 0usize;
+            loop {
+                let suffix = if n == 0 {
+                    format!("#{index}")
+                } else {
+                    format!("#{index}.{n}")
+                };
+                let end = id.floor_char_boundary(cap - suffix.len());
+                let renamed = format!("{}{suffix}", &id[..end]);
+                if !real_ids.contains(renamed.as_str())
+                    && !fallbacks.contains(&renamed)
+                    && used.insert(renamed.clone())
+                {
+                    return renamed;
+                }
+                n += 1;
+            }
+        })
+        .collect()
 }
 
 /// A composed gate set evaluated most-restrictive-first.
 pub struct Composed {
-    gates: Vec<Box<dyn Gate>>,
+    gates: Vec<ResolvedGate>,
     irreversible_approvers: HashSet<String>,
 }
 
@@ -138,65 +168,37 @@ impl Composed {
     /// A set of gates. No gate is an irreversible approver until named through
     /// [`Self::with_irreversible_approvers`].
     ///
-    /// Gate ids must be unique and printable. When two gates share an id the first keeps
-    /// it and each later duplicate is renamed to `<id>#<index>` (`index` is its position
-    /// in `gates`), else to `<id>#<index>.<n>` for the first `n >= 1` not already used. A
-    /// rename never takes another gate's real id nor the `gate#<index>` fallback name a
-    /// gate with a panicking `id()` reports, so `by` and approver matching stay
-    /// unambiguous and deterministic.
+    /// Audit ids are unique after sanitization and capping. A blank id or panicking
+    /// `id()` reserves `gate#<index>`. The first non-reserved id keeps its spelling;
+    /// later duplicates take `<id>#<index>`, then `<id>#<index>.<n>` if needed, with
+    /// the base truncated to leave room for the suffix. Approver matching retains
+    /// the separate raw-id namespace (including its duplicate renames).
     #[must_use]
     pub fn new(gates: Vec<Box<dyn Gate>>) -> Self {
-        // Resolve every gate's real id first (each inside `catch_unwind`), so renames are
-        // chosen against all real ids and the reserved `gate#<index>` fallback names.
-        let mut resolved: Vec<(usize, Option<String>, Box<dyn Gate>)> =
-            Vec::with_capacity(gates.len());
-        for (index, gate) in gates.into_iter().enumerate() {
-            let id = catch_unwind(AssertUnwindSafe(|| gate.id().to_string())).ok();
-            resolved.push((index, id, gate));
-        }
-        let mut real_ids: HashSet<String> = HashSet::new();
-        let mut fallbacks: HashSet<String> = HashSet::new();
-        for (index, id, _) in &resolved {
-            match id {
-                Some(id) => {
-                    real_ids.insert(id.clone());
-                }
-                // A panicking `id()` is reported as `gate#<index>` at decide time; leave
-                // the gate unwrapped so that same fallback applies, and reserve the name.
-                None => {
-                    fallbacks.insert(format!("gate#{index}"));
-                }
-            }
-        }
-        let mut used: HashSet<String> = HashSet::new();
-        let mut unique: Vec<Box<dyn Gate>> = Vec::with_capacity(resolved.len());
-        for (index, id, gate) in resolved {
-            let Some(id) = id else {
-                unique.push(gate);
-                continue;
-            };
-            if !fallbacks.contains(&id) && used.insert(id.clone()) {
-                unique.push(gate);
-                continue;
-            }
-            // Only another gate's real id can collide: a `<id>#<index>` candidate cannot
-            // equal a reserved `gate#<index>` fallback or an earlier rename (those names
-            // carry their own gate's index).
-            let base = format!("{id}#{index}");
-            let mut renamed = base.clone();
-            let mut n = 0u32;
-            while real_ids.contains(&renamed) {
-                n = n.saturating_add(1);
-                renamed = format!("{base}.{n}");
-            }
-            used.insert(renamed.clone());
-            unique.push(Box::new(RenamedGate {
-                inner: gate,
-                id: renamed,
-            }));
-        }
+        let raw: Vec<_> = gates
+            .iter()
+            .map(|gate| catch_unwind(AssertUnwindSafe(|| gate.id().to_string())).ok())
+            .collect();
+        let audit: Vec<_> = raw
+            .iter()
+            .map(|id| {
+                let id = sanitize_reason(id.as_deref()?);
+                (!id.trim().is_empty()).then_some(id)
+            })
+            .collect();
+        let approvers = unique_ids(&raw, usize::MAX);
+        let gates = gates
+            .into_iter()
+            .zip(unique_ids(&audit, REASON_MAX_BYTES))
+            .zip(raw.into_iter().zip(approvers))
+            .map(|((inner, audit_id), (raw, approver_id))| ResolvedGate {
+                inner,
+                audit_id,
+                approver_id_override: raw.filter(|id| *id != approver_id).map(|_| approver_id),
+            })
+            .collect();
         Self {
-            gates: unique,
+            gates,
             irreversible_approvers: HashSet::new(),
         }
     }
@@ -220,37 +222,33 @@ impl Composed {
         if self.gates.is_empty() {
             return default_verdict(ctx.point);
         }
-        let mut outcomes: Vec<(String, GateDecision)> = Vec::with_capacity(self.gates.len());
+        let mut outcomes = Vec::with_capacity(self.gates.len());
         for (index, gate) in self.gates.iter().enumerate() {
-            let fallback = format!("gate#{index}");
-            // `id()` runs inside the same `catch_unwind` as `decide`; the id is kept
-            // when `decide` panics so the verdict still names the gate.
-            let mut id: Option<String> = None;
+            // Keep the authorization id lookup and gate decision in the same panic boundary.
+            let mut approver_id = None;
             let decided = catch_unwind(AssertUnwindSafe(|| {
-                id = Some(gate.id().to_string());
-                gate.decide(ctx)
+                approver_id = Some(
+                    gate.approver_id_override
+                        .as_deref()
+                        .unwrap_or_else(|| gate.inner.id()),
+                );
+                gate.inner.decide(ctx)
             }));
-            let (id, decision) = match decided {
-                Ok(Ok(decision)) => (
-                    id.unwrap_or_else(|| fallback.clone()),
-                    sanitize_decision(decision),
-                ),
-                Ok(Err(_)) => {
-                    let id = id.unwrap_or_else(|| fallback.clone());
-                    let decision = GateDecision::Deny(sanitize_reason(&format!("gate_error:{id}")));
-                    (id, decision)
-                }
-                Err(_) => {
-                    let id = id.unwrap_or_else(|| fallback.clone());
-                    let decision = GateDecision::Deny(sanitize_reason(&format!("gate_panic:{id}")));
-                    (id, decision)
-                }
+            let by = if approver_id.is_none() {
+                format!("gate#{index}")
+            } else {
+                gate.audit_id.clone()
             };
-            outcomes.push((id, decision));
+            let decision = match decided {
+                Ok(Ok(decision)) => sanitize_decision(decision),
+                Ok(Err(_)) => GateDecision::Deny(sanitize_reason(&format!("gate_error:{by}"))),
+                Err(_) => GateDecision::Deny(sanitize_reason(&format!("gate_panic:{by}"))),
+            };
+            outcomes.push((by, decision, approver_id));
         }
         // Most severe wins; ties go to the first gate in order.
         let mut best: Option<usize> = None;
-        for (index, (_, decision)) in outcomes.iter().enumerate() {
+        for (index, (_, decision, _)) in outcomes.iter().enumerate() {
             let replace = match best {
                 Some(current) => decision.severity() > outcomes[current].1.severity(),
                 None => true,
@@ -262,25 +260,22 @@ impl Composed {
         let Some(best) = best else {
             return default_verdict(ctx.point);
         };
-        let (by, decision) = &outcomes[best];
+        let (by, decision, _) = &outcomes[best];
         if ctx.point == GatePoint::Irreversible && decision.is_allow() {
-            let approver = outcomes
-                .iter()
-                .find(|(id, outcome)| {
-                    outcome.is_allow() && self.irreversible_approvers.contains(id)
-                })
-                .map(|(id, _)| id);
+            let approver = outcomes.iter().find(|(_, outcome, id)| {
+                outcome.is_allow() && id.is_some_and(|id| self.irreversible_approvers.contains(id))
+            });
             return match approver {
-                Some(id) => Verdict {
+                Some((by, _, _)) => Verdict {
                     decision: GateDecision::Allow,
-                    by: sanitize_reason(id),
+                    by: by.clone(),
                 },
                 None => default_verdict(GatePoint::Irreversible),
             };
         }
         Verdict {
             decision: decision.clone(),
-            by: sanitize_reason(by),
+            by: by.clone(),
         }
     }
 }
@@ -332,27 +327,26 @@ pub fn sanitize_reason(reason: &str) -> String {
     out
 }
 
-/// Whether `ch` is a variation selector (U+FE00..=U+FE0F, U+E0100..=U+E01EF): removed by
-/// [`sanitize_reason`] instead of becoming a space, so an emoji sequence (`❤️`, `1️⃣`)
-/// keeps its base and combining marks without an inserted gap.
+/// Variation selectors are removed rather than spaced, preserving the base and other
+/// combining marks without inserting a gap in Mongolian text or emoji sequences.
 fn is_variation_selector(ch: char) -> bool {
-    matches!(ch, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+    matches!(ch, '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
 /// Whether `ch` is invisible formatting that becomes a space: every Unicode `Cf`
 /// (format) character and the remaining `Default_Ignorable_Code_Point` characters
 /// (bidi controls, line/paragraph separators, BOM, soft hyphen, zero-width
-/// space/joiners, word joiners, Arabic/Syriac marks, Khmer inherent vowels, Mongolian
-/// free variation selectors, Egyptian hieroglyph format controls, interlinear
+/// space/joiners, word joiners, Arabic/Syriac marks, Khmer inherent vowels, Egyptian
+/// hieroglyph format controls, interlinear
 /// annotation, shorthand and musical format controls, language tag and tag characters,
 /// the listed invisible fillers and the unassigned default-ignorable reserves), plus
 /// the Braille pattern blank U+2800. Variation selectors are handled separately
 /// ([`is_variation_selector`]). An explicit table: no unicode-category dependency is
 /// added.
 ///
-/// Table data: Unicode 17.0 (`General_Category=Cf` and
-/// `Default_Ignorable_Code_Point`, checked against ICU 78.3). A character a later
-/// Unicode version adds must be added here.
+/// Table data: Unicode 17.0 (UCD `General_Category=Cf` and DerivedCoreProperties
+/// `Default_Ignorable_Code_Point`). A character a later Unicode version adds must
+/// be added here.
 fn is_invisible_format(ch: char) -> bool {
     matches!(
         ch,
@@ -383,8 +377,6 @@ fn is_invisible_format(ch: char) -> bool {
             | '\u{034F}'
             | '\u{115F}'..='\u{1160}'
             | '\u{17B4}'..='\u{17B5}'
-            | '\u{180B}'..='\u{180D}'
-            | '\u{180F}'
             | '\u{2065}'
             | '\u{3164}'
             | '\u{FFA0}'
@@ -1061,6 +1053,121 @@ mod tests {
             .any(|c| c.is_control() || c.is_whitespace() && c != ' ' || is_invisible_format(c)));
     }
 
+    // ---- chela#211 follow-ups ----
+
+    #[test]
+    fn f211_sanitized_ids_are_deduplicated() {
+        let composed = Composed::new(gates(vec![
+            StubGate::new("du\u{FE0F}p", Answer::Allow),
+            StubGate::new("dup", Answer::Deny("second")),
+            StubGate::new("du\u{FE0F}p#1", Answer::Allow),
+        ]));
+        assert_eq!(composed.decide(&ctx(GatePoint::Dispatch)).by, "dup#1.1");
+
+        let prefix = "é".repeat(REASON_MAX_BYTES / 2);
+        let first = Box::leak(format!("{prefix}a").into_boxed_str());
+        let second = Box::leak(format!("{prefix}b").into_boxed_str());
+        let composed = Composed::new(gates(vec![
+            StubGate::new(first, Answer::Allow),
+            StubGate::new(second, Answer::Deny("second")),
+        ]));
+        let by = composed.decide(&ctx(GatePoint::Dispatch)).by;
+        assert_eq!(by, format!("{}#1", &prefix[..REASON_MAX_BYTES - 2]));
+    }
+
+    #[test]
+    fn f211_blank_sanitized_ids_use_reserved_fallbacks() {
+        for id in ["", "\u{FE0F}", "\t\u{200B}\u{00A0}"] {
+            let composed = Composed::new(gates(vec![
+                StubGate::new("gate#1", Answer::Allow),
+                StubGate::new(id, Answer::Deny("blank")),
+            ]));
+            assert_eq!(composed.decide(&ctx(GatePoint::Dispatch)).by, "gate#1");
+            let composed = Composed::new(gates(vec![
+                StubGate::new("gate#1", Answer::Deny("real")),
+                StubGate::new(id, Answer::Allow),
+            ]));
+            assert_eq!(composed.decide(&ctx(GatePoint::Dispatch)).by, "gate#1#0");
+        }
+    }
+
+    #[test]
+    fn f211_audit_id_does_not_authorize_an_approver() {
+        for (raw, audit) in [("ap\u{FE0F}prove", "approve"), ("\n", "gate#0")] {
+            let composed = Composed::new(gates(vec![StubGate::new(raw, Answer::Allow)]))
+                .with_irreversible_approvers(&[audit]);
+            assert_eq!(
+                composed.decide(&ctx(GatePoint::Irreversible)),
+                default_verdict(GatePoint::Irreversible)
+            );
+        }
+    }
+
+    #[test]
+    fn f211_sanitizer_table_edges() {
+        let spaced = [
+            (0x00AD, 0x00AD),
+            (0x034F, 0x034F),
+            (0x0600, 0x0605),
+            (0x061C, 0x061C),
+            (0x06DD, 0x06DD),
+            (0x070F, 0x070F),
+            (0x0890, 0x0891),
+            (0x08E2, 0x08E2),
+            (0x115F, 0x1160),
+            (0x17B4, 0x17B5),
+            (0x180E, 0x180E),
+            (0x200B, 0x200F),
+            (0x2028, 0x2029),
+            (0x202A, 0x202E),
+            (0x2060, 0x2064),
+            (0x2065, 0x2065),
+            (0x2066, 0x206F),
+            (0x2800, 0x2800),
+            (0x3164, 0x3164),
+            (0xFEFF, 0xFEFF),
+            (0xFFA0, 0xFFA0),
+            (0xFFF0, 0xFFF8),
+            (0xFFF9, 0xFFFB),
+            (0x110BD, 0x110BD),
+            (0x110CD, 0x110CD),
+            (0x13430, 0x1343F),
+            (0x1BCA0, 0x1BCA3),
+            (0x1D173, 0x1D17A),
+            (0xE0000, 0xE007F),
+            (0xE0080, 0xE00FF),
+            (0xE01F0, 0xE0FFF),
+        ];
+        let removed = [
+            (0x180B, 0x180D),
+            (0x180F, 0x180F),
+            (0xFE00, 0xFE0F),
+            (0xE0100, 0xE01EF),
+        ];
+        for &(first, last) in spaced.iter().chain(&removed) {
+            for point in [first - 1, first, last, last + 1] {
+                let ch = char::from_u32(point).unwrap();
+                let input = format!("a{ch}b");
+                let output = sanitize_reason(&input);
+                let in_ranges = |ranges: &[(u32, u32)]| {
+                    ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&point))
+                };
+                let expected = if in_ranges(&removed) {
+                    assert!(
+                        !is_invisible_format(ch),
+                        "selector in space table: U+{point:04X}"
+                    );
+                    "ab"
+                } else if in_ranges(&spaced) {
+                    "a b"
+                } else {
+                    &input
+                };
+                assert_eq!(output, expected, "U+{point:04X}");
+            }
+        }
+    }
+
     // ---- chela#205 follow-ups ----
 
     /// #205 (Low): `sanitize_reason` removes variation selectors instead of turning them
@@ -1072,6 +1179,10 @@ mod tests {
         assert_eq!(sanitize_reason("☺️ ok"), "☺ ok");
         assert_eq!(sanitize_reason("1️⃣ ok"), "1⃣ ok");
         for (ch, what) in [
+            ('\u{180B}', "Mongolian free variation selector one"),
+            ('\u{180C}', "Mongolian free variation selector two"),
+            ('\u{180D}', "Mongolian free variation selector three"),
+            ('\u{180F}', "Mongolian free variation selector four"),
             ('\u{FE00}', "variation selector-1"),
             ('\u{FE0D}', "variation selector-14"),
             ('\u{FE0E}', "variation selector-15"),
@@ -1091,7 +1202,7 @@ mod tests {
     }
 
     /// #205 (Low): the `Default_Ignorable_Code_Point` characters the previous table missed
-    /// — Khmer inherent vowels, Mongolian free variation selectors, U+2065, the unassigned
+    /// — Khmer inherent vowels, U+2065, the unassigned
     /// default-ignorable reserves and the Braille pattern blank — become spaces; normal
     /// text, Thai and emoji are kept.
     #[test]
@@ -1099,10 +1210,6 @@ mod tests {
         let missed: &[(char, &str)] = &[
             ('\u{17B4}', "Khmer vowel inherent Aq"),
             ('\u{17B5}', "Khmer vowel inherent Aa"),
-            ('\u{180B}', "Mongolian free variation selector one"),
-            ('\u{180C}', "Mongolian free variation selector two"),
-            ('\u{180D}', "Mongolian free variation selector three"),
-            ('\u{180F}', "Mongolian free variation selector four"),
             ('\u{2065}', "reserved default-ignorable after word joiners"),
             ('\u{2800}', "Braille pattern blank"),
             ('\u{FFF0}', "unassigned default-ignorable (first)"),
