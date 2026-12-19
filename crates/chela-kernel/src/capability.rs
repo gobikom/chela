@@ -966,10 +966,19 @@ enum GrantedBudget {
     Carved(Carve),
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_UNBOUNDED_TOOLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Every granted tool set is bounded: [`Granted::render`] always emits `--tools <set>`, an
 /// empty set bounds the child to no tools, and `Granted` has no "all tools" state. So the
 /// `tools` dimension is absolute, never relative to the parent (GG review round 2).
 fn bounded_tool_set(_tools: &BTreeSet<String>) -> bool {
+    #[cfg(test)]
+    if TEST_UNBOUNDED_TOOLS.get() {
+        return false;
+    }
     true
 }
 
@@ -1073,6 +1082,16 @@ impl Granted {
         self
     }
 
+    fn tool_restriction(&self) -> bool {
+        self.policy == PolicyLevel::Headless
+            || self.profile.is_some()
+            || (self.attended && !self.approval_tools.is_empty())
+            || !self.gh_flags.is_empty()
+            || !self.tmux_flags.is_empty()
+            || !self.programs.is_empty()
+            || self.exe.is_err()
+    }
+
     /// The dimensions of this grant that need enforcement (chela#43 P4-a, X4). Full
     /// field-to-flag table (GG review round 2, Option A: four dimensions, every restriction
     /// maps to exactly one):
@@ -1089,30 +1108,23 @@ impl Granted {
     /// | `programs` / `exe` | `tools` | a non-empty approved-program list or an unresolved binary restricts what the child may run. |
     /// | `trusted_paths` | `paths` | non-empty, or narrowed by the request even to empty (`paths_narrowed`). |
     /// | `task_state_root` / `ping_reply_root` | `paths` | a confinement root is held. |
-    /// | `sandbox` | `paths` | `read-only` / `workspace-write` are filesystem isolation presets; `danger-full-access` and `None` restrict nothing. |
+    /// | `sandbox` | `paths` | Any preset except `danger-full-access` needs filesystem isolation; `None` adds no restriction. |
     /// | `subscription_auth` | none | auth selection, not a capability restriction. |
     /// | `mailbox` | none | a parent channel, not a restriction (`render` adds `msg_send` to the bounded tool set). |
     /// | (no field today) | `network` | `Granted` carries no network-restriction field, so this stays false until one exists. |
     #[must_use]
     pub fn needs(&self) -> Enforces {
-        let tool_restriction = self.policy == PolicyLevel::Headless
-            || self.profile.is_some()
-            || (self.attended && !self.approval_tools.is_empty())
-            || !self.gh_flags.is_empty()
-            || !self.tmux_flags.is_empty()
-            || !self.programs.is_empty()
-            || self.exe.is_err();
         Enforces {
             budget: !matches!(&self.budget, GrantedBudget::Uncapped),
-            tools: bounded_tool_set(&self.tools) || tool_restriction,
+            tools: bounded_tool_set(&self.tools) || self.tool_restriction(),
             paths: self.paths_narrowed
                 || !self.trusted_paths.is_empty()
                 || self.task_state_root.is_some()
                 || self.ping_reply_root.is_some()
-                || matches!(
-                    self.sandbox.as_deref(),
-                    Some("read-only" | "workspace-write")
-                ),
+                || self
+                    .sandbox
+                    .as_deref()
+                    .is_some_and(|s| s != "danger-full-access"),
             network: false,
         }
     }
@@ -4535,55 +4547,6 @@ mod tests {
             "an empty tool set is the tightest bound"
         );
 
-        // tools: Headless policy, profile, attended approval set, gh/tmux flags.
-        assert!(
-            admit(parent(), &req(json!({"policy": "headless"})))
-                .unwrap()
-                .needs()
-                .tools,
-            "Headless policy restricts tool invocation"
-        );
-        let mut p = parent();
-        p.profile = Some("plan".into());
-        assert!(
-            admit(p, &Request::default()).unwrap().needs().tools,
-            "profile restricts tools"
-        );
-        let mut p = parent();
-        p.attended = true;
-        p.approval_tools = set(&["bash"]);
-        assert!(
-            admit(p, &Request::default()).unwrap().needs().tools,
-            "attended non-empty approval set"
-        );
-        let mut p = parent();
-        p.gh_flags = vec!["--sandbox-gh".into()];
-        assert!(
-            admit(p, &Request::default()).unwrap().needs().tools,
-            "gh flags restrict tools"
-        );
-        let mut p = parent();
-        p.tmux_flags = vec!["--sandbox-tmux".into()];
-        assert!(
-            admit(p, &Request::default()).unwrap().needs().tools,
-            "tmux flags restrict tools"
-        );
-
-        // tools: programs / exe restricted.
-        let ceiling = Ceiling::new(parent(), norm)
-            .with_programs(&[std::path::PathBuf::from("/approved/program")])
-            .expect("absolute program");
-        assert!(
-            ceiling.admit(&Request::default()).unwrap().needs().tools,
-            "approved programs restrict tools"
-        );
-        let mut ceiling = Ceiling::new(parent(), norm);
-        ceiling.exe = Err(std::io::ErrorKind::NotFound);
-        assert!(
-            ceiling.admit(&Request::default()).unwrap().needs().tools,
-            "an unresolved exe restricts tools"
-        );
-
         // paths: any root held.
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().expect("canonical root");
@@ -4611,22 +4574,76 @@ mod tests {
                 .paths,
             "a request narrowing paths needs paths"
         );
+    }
 
-        // sandbox: read-only / workspace-write are filesystem isolation -> paths (not
-        // network); danger-full-access and None restrict nothing.
-        for preset in ["read-only", "workspace-write"] {
-            let mut p = parent();
-            p.sandbox = Some(preset.into());
-            let needs = admit(p, &Request::default()).unwrap().needs();
-            assert!(needs.paths, "{preset} sandbox needs paths");
-            assert!(!needs.network, "{preset} is filesystem isolation");
+    fn t1_plain_tool_grant() -> Granted {
+        let mut grant = admit(parent(), &Request::default()).unwrap();
+        grant.approval_tools.clear();
+        grant.exe = Ok(PathBuf::from("/test/chela"));
+        grant
+    }
+
+    #[test]
+    fn t1_tool_restriction_predicate() {
+        type RestrictionCase = (&'static str, fn(&mut Granted));
+        let rows: [RestrictionCase; 7] = [
+            ("Headless", |g| g.policy = PolicyLevel::Headless),
+            ("profile", |g| g.profile = Some("plan".into())),
+            ("attended approval", |g| {
+                g.attended = true;
+                g.approval_tools = set(&["bash"]);
+            }),
+            ("gh flags", |g| g.gh_flags = strs(&["--sandbox-gh"])),
+            ("tmux flags", |g| g.tmux_flags = strs(&["--sandbox-tmux"])),
+            ("programs", |g| {
+                g.programs = vec![PathBuf::from("/approved/program")]
+            }),
+            ("unresolved exe", |g| {
+                g.exe = Err(std::io::ErrorKind::NotFound)
+            }),
+        ];
+        let mut grant = t1_plain_tool_grant();
+        assert!(!grant.tool_restriction(), "no restriction");
+        grant.attended = true;
+        assert!(!grant.tool_restriction(), "attendance alone");
+        grant.attended = false;
+        grant.approval_tools = set(&["bash"]);
+        assert!(!grant.tool_restriction(), "unattended approval set");
+        for (name, restrict) in rows {
+            let mut grant = t1_plain_tool_grant();
+            restrict(&mut grant);
+            assert!(grant.tool_restriction(), "{name}");
         }
-        let mut p = parent();
-        p.sandbox = Some("danger-full-access".into());
-        let needs = admit(p, &Request::default()).unwrap().needs();
-        assert!(!needs.paths && !needs.network, "{needs:?}");
-        // network: no network-restriction field exists on Granted today, so it stays false.
-        assert!(!needs.network);
+    }
+
+    #[test]
+    fn t1_needs_enforces_restriction_with_unbounded_tools() {
+        let mut grant = t1_plain_tool_grant();
+        let old = TEST_UNBOUNDED_TOOLS.replace(true);
+        let unrestricted = grant.needs().tools;
+        grant.policy = PolicyLevel::Headless;
+        let restricted = grant.needs().tools;
+        TEST_UNBOUNDED_TOOLS.set(old);
+        assert!(!unrestricted, "unbounded without a restriction");
+        assert!(restricted, "unbounded with Headless still needs tools");
+    }
+
+    #[test]
+    fn t1_needs_paths_for_every_restrictive_sandbox_preset() {
+        let mut grant = admit(parent(), &Request::default()).unwrap();
+        for (preset, paths) in [
+            (None, false),
+            (Some("danger-full-access"), false),
+            (Some("read-only"), true),
+            (Some("workspace-write"), true),
+            (Some("future-preset"), true),
+        ] {
+            // Admission rejects unknown strings today; exercise the mapping itself.
+            grant.sandbox = preset.map(str::to_owned);
+            let needs = grant.needs();
+            assert_eq!(needs.paths, paths, "{preset:?}");
+            assert!(!needs.network, "{preset:?} is not network isolation");
+        }
     }
 
     /// T2: `check_enforceable` reports the first missing dimension in the fixed order

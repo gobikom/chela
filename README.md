@@ -900,11 +900,17 @@ compaction adds a `ledger_digest` field to the `PreCompact` and `PostCompact` st
 attempt from the task ledger of the session's canonical working directory; nothing is added to the
 model request or the session, so a hook can compare it with its own task state. `on` does everything
 `shadow` does and also appends the ledger digest to the model request as its own framed block in the
-request tail, after the goal and task state. It is recomputed at most once per user turn and once
+request tail, after the goal and task state. The block goes only into the per-request provider tails
+(Anthropic, OpenAI-compatible, Codex): the `agent/` subprocess's spawn-time system prompt excludes it
+(that prompt is frozen at spawn and carries task state only); the compaction hook JSON still carries
+its own `ledger_digest` field (in the hook stdin). It is
+recomputed at most once per user turn and once
 per compaction (never per loop iteration), is never written into `TaskState` or the session store,
 and its inner text is at most 4096 bytes: the fixed framing line (the facts are data, not
-instructions), then `now_ms=<epoch ms>`, then the sanitized digest text, cut at the last newline
-with `(truncated)` appended when longer. The block is fenced by
+instructions), then `now_ms=<epoch ms>`, then the sanitized digest text. The prompt block is cut at
+the last newline with `(truncated: prompt cap)` appended when longer; the digest text inside it
+carries its own, separate cap and ends in `(truncated: digest cap)` when the digest itself was cut.
+The block is fenced by
 `[chela ledger digest nonce=<N>]` … `[/chela ledger digest <N>]`, where `<N>` is the first 16 hex
 digits of the SHA-256 of the inner text, so a forged closer inside a queue name or reason cannot
 end the block. When the digest cannot be made, `on` renders the fixed line
@@ -924,8 +930,11 @@ digest cannot be made the field is `{"error": "<kind>"}` with a fixed kind (`no_
 `cannot_open`, `disk_full`, `io_failure`, `other`, `inconsistent`, `unreadable_field`, `clock`, `sql`, `io`,
 `store`, `ledger`),
 so an absent field means only that the mode is off. A failure never blocks compaction; it is
-reported as a `ledger_digest_shadow_failed` notice and once per session on stderr. A successful
-digest is reported as `ledger_digest_shadow` with its counts.
+reported as a `ledger_digest_shadow_failed` notice and once per session on stderr. In `on` mode,
+`ledger_digest_failed` is emitted once per failure kind. Failure diagnostics omit ledger-derived
+text; database-open detail is redacted with registered secrets before it is capped, and other
+SQLite failures report only the error code's description. A successful digest is reported as
+`ledger_digest_shadow` with its counts.
 
 The digest reads only the session's own canonical directory: a relative cwd or one that is not a
 directory is refused (`invalid_cwd`), and a non-UTF-8 directory is `cwd_unresolved`. Every
