@@ -741,6 +741,15 @@ pub(crate) enum RequireConfinement {
     Unrecognized(String),
 }
 
+/// chela#43 P4-c3 (#196 fix round 2): whether `CHELA_REQUIRE_CONFINEMENT` asks for
+/// confinement — the ONE canonical switch (`require_confinement`, ASCII-only trim, an
+/// unrecognized or non-UTF-8 value fails closed), shared by bash's unconfined-run gate
+/// and the supervisor's foreign-child gate so the two can never diverge.
+#[must_use]
+pub fn confinement_required_by_env() -> bool {
+    !matches!(require_confinement(), RequireConfinement::Off)
+}
+
 pub(crate) fn require_confinement() -> RequireConfinement {
     let Some(raw) = std::env::var_os("CHELA_REQUIRE_CONFINEMENT") else {
         return RequireConfinement::Off;

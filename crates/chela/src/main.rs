@@ -103,8 +103,9 @@ USAGE:
     chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
     chela tasks approve <id> [--actor NAME] [--all-cwd]  # approve a gate-blocked task (re-queues it)
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
-    chela supervisor run [--cwd DIR] [--queue NAME] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
+    chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude] [--claude-bin <abs path>] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
                           # fail-closed child ceiling: no MCP-discovered tools, no msg_send
+                          # exec-claude runs claude -p unconfined; chela gates dispatch and accept only (I6). Refuses to start if a budget or run cap (config or env) or confinement is configured.
     chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
     chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
@@ -4526,6 +4527,36 @@ fn supervisor_subagent_context(
     let (parent_agent_id, _) = chela_kernel::agent_config();
     let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, &sandbox_gh, &sandbox_tmux, approval_tools, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None)?;
     Ok((ctx, store))
+}
+
+/// chela#43 P4-c3 / #196: the dedicated ceiling for `chela supervisor run --worker
+/// exec-claude`. Never the in-process supervisor ceiling (that one can never pass
+/// `foreign_admissible`: budget, policy, tools, paths and mailbox are restricted by
+/// construction). An empty, AllowAll parent with no profile, paths, roots, sandbox, flags,
+/// approval or mailbox; `with_budget_uncapped` passes the `budget` check without a ledger,
+/// `with_unrestricted_tools` and `with_foreign_program` opt the foreign render in, and
+/// `with_run_cap` is set when any configured budget/run cap is present
+/// (`paid_budget_usd_per_period`, `task_budget_usd`, `budget_max_output_tokens`; `run-budget`
+/// refusal).
+#[rustfmt::skip] // compact: chela crate LOC budget
+pub(crate) fn foreign_supervisor_ceiling(
+    claude_bin: &Path,
+    run_capped: bool,
+) -> Result<chela_kernel::capability::Ceiling, String> {
+    use chela_kernel::capability::{Capabilities, Ceiling, ForeignKind, PolicyLevel};
+    let options = supervisor_default_options();
+    let caps = Capabilities {
+        tools: BTreeSet::new(), policy: PolicyLevel::AllowAll, policy_explicit: false, profile: None,
+        trusted_paths: Vec::new(), task_state_root: None, ping_reply_root: None, sandbox: None,
+        gh_flags: Vec::new(), tmux_flags: Vec::new(), approval_tools: BTreeSet::new(),
+        attended: false, subscription_auth: options.auth == Some(AuthChoice::Subscription), session_id: None,
+    };
+    let ceiling = Ceiling::new(caps, chela_tools::agent_defs::chela_tool_name)
+        .with_budget_uncapped()
+        .with_unrestricted_tools()
+        .with_foreign_program(ForeignKind::ClaudePrint, claude_bin)
+        .map_err(|error| format!("--claude-bin: {error}"))?;
+    Ok(if run_capped { ceiling.with_run_cap() } else { ceiling })
 }
 
 /// chela#43 P3-a2b-2 (I2-budget): the one wiring site of the paid-API task guard. The client
@@ -22492,6 +22523,135 @@ truncated-stream gap"
         let parsed = Cli::parse(&args(&["--interactive", "--proactive"]));
         assert!(matches!(&parsed, Ok(Cli::Interactive(o)) if !o.proactive_raise_limits));
     }
+
+    /// chela#43 P4-c3 / #196: the dedicated exec-claude ceiling admits the default request
+    /// with a clean env, and `run_capped` refuses `run-budget`.
+    #[test]
+    fn p4c3_foreign_supervisor_ceiling_admits_clean_and_run_cap_refuses() {
+        use chela_kernel::capability::Request;
+        let _lock = test_env_lock();
+        let _clean: Vec<EnvVarGuard> = [
+            "CHELA_RUN_BUDGET",
+            "CHELA_TASK_BUDGET_USD",
+            "CHELA_BUDGET_MAX_OUTPUT_TOKENS",
+            "CHELA_PAID_BUDGET_MODE",
+            "CHELA_PAID_BUDGET_PERIOD",
+            "CHELA_PAID_BUDGET_USD_PER_PERIOD",
+            "CHELA_PAID_BUDGET_WARN_PERCENT",
+        ]
+        .into_iter()
+        .map(EnvVarGuard::unset)
+        .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        let ceiling = super::foreign_supervisor_ceiling(&bin, false).expect("ceiling");
+        let grant = ceiling.admit(&Request::default()).expect("admit");
+        assert_eq!(grant.foreign_admissible(), Ok(()));
+        let capped = super::foreign_supervisor_ceiling(&bin, true).expect("capped ceiling");
+        let grant = capped.admit(&Request::default()).expect("admit capped");
+        assert_eq!(grant.foreign_admissible(), Err("run-budget"));
+        assert_eq!(grant.foreign_admissible_with(&|_| None), Err("run-budget"));
+        assert!(
+            super::foreign_supervisor_ceiling(std::path::Path::new("claude"), false).is_err(),
+            "relative --claude-bin is refused"
+        );
+    }
+
+    /// chela#43 P4-c3: a `--claude-bin` gone by dispatch time is a spawn error through
+    /// `ExecWorker` (the task is refused at dispatch, never a panic).
+    #[test]
+    fn p4c3_missing_claude_bin_after_ceiling_is_a_dispatch_refusal_no_panic() {
+        use crate::supervisor_cli::{run_with, SupervisorCliOptions, SupervisorExit};
+        use chela_context::ledger::{get, Ledger, NewTask, SystemClock, TaskStatus};
+        use chela_kernel::interrupt::CancellationToken;
+        use chela_kernel::supervisor::SupervisorConfig;
+        use chela_kernel::worker::InstantClock;
+        let _lock = test_env_lock();
+        let _clean: Vec<EnvVarGuard> = [
+            "CHELA_RUN_BUDGET",
+            "CHELA_TASK_BUDGET_USD",
+            "CHELA_BUDGET_MAX_OUTPUT_TOKENS",
+            "CHELA_PAID_BUDGET_MODE",
+            "CHELA_PAID_BUDGET_PERIOD",
+            "CHELA_PAID_BUDGET_USD_PER_PERIOD",
+            "CHELA_PAID_BUDGET_WARN_PERCENT",
+        ]
+        .into_iter()
+        .map(EnvVarGuard::unset)
+        .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let cwd = chela_context::ledger::canonical_cwd(&work)
+            .unwrap()
+            .as_str()
+            .to_owned();
+        let db = dir.path().join("sessions.db");
+        let store = chela_context::SessionStore::open_or_create(&db, "m", &cwd).expect("store");
+        let conn = store.ledger_writer().expect("ledger writer");
+        let mut writer = rusqlite::Connection::open(&db).unwrap();
+        let id = Ledger::new(&mut writer, &SystemClock)
+            .submit(
+                &NewTask {
+                    cwd: cwd.clone(),
+                    queue: "q".into(),
+                    dedupe_key: None,
+                    batch_id: None,
+                    spec_json: r#"{"prompt":"look"}"#.into(),
+                    max_attempts: 3,
+                },
+                "tester",
+            )
+            .expect("submit")
+            .id;
+        let bin = dir.path().join("claude-removed");
+        let ceiling = super::foreign_supervisor_ceiling(&bin, false).expect("ceiling");
+        let worker = chela_tools::worker_exec::ExecWorker::new(
+            chela_tools::exec_kind::ClaudeStream::new(bin),
+        );
+        let options = SupervisorCliOptions::parse(&["run".into(), "--once".into()]).expect("parse");
+        let cfg = SupervisorConfig {
+            cwd: cwd.clone(),
+            queue: "q".into(),
+            owner: "p4c3".into(),
+            lease_ttl_ms: 30_000,
+            heartbeat_every_ms: 5_000,
+        };
+        let cadence = InstantClock::new();
+        let token = CancellationToken::new();
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new());
+        let mut err: Vec<u8> = Vec::new();
+        let exit = run_with(
+            &options,
+            conn,
+            &ceiling,
+            worker,
+            cfg,
+            &cadence,
+            &token,
+            &cadence,
+            std::time::Duration::from_millis(200),
+            &redactor,
+            &mut err,
+        );
+        let text = String::from_utf8(err).unwrap();
+        assert_eq!(
+            exit,
+            SupervisorExit::Code(chela_transport::ExitCode::Clean),
+            "{text}"
+        );
+        let row = get(&writer, id).unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Failed, "{text}");
+        assert!(
+            row.reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("dispatch: ")),
+            "reason {:?}: {text}",
+            row.reason
+        );
+    }
 }
 
 /// chela#1202: a spawned child of an attended parent is never looser than the parent.
@@ -23410,6 +23570,113 @@ mod p3b1b_ceiling_tests {
             )
             .unwrap();
             assert_eq!(rendered(c, &dump_script(&base), None), want);
+        }
+    }
+
+    /// chela#43 P4-c3 fix round 1 (M2): the in-process subagent ceiling never carries the
+    /// foreign-only `budget_uncapped` / `run_capped` markers. With no guard its grant stays
+    /// `NotWired` (budget needs enforcement and the parent's pinned budget env passes
+    /// through, not removed) and a wired guard carves as before. `.with_budget_uncapped()`
+    /// on `subagent_ceiling` turns the `needs().budget` and `env_remove` assertions red;
+    /// `.with_run_cap()` turns the structural marker assertion red.
+    #[test]
+    fn p4c3_in_process_ceiling_never_carries_foreign_budget_markers() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        use chela_kernel::capability::{Request, TASK_BUDGET_ENV};
+        let tmp = tempfile::tempdir().unwrap();
+        let (gh, tmux, c) = (SandboxGh::default(), SandboxTmux::default(), config());
+        let roots = confinement(Path::new("/"), &[]);
+        let o = interactive(&[]);
+        let ceiling = subagent_ceiling(
+            &o,
+            &c,
+            &set(&["bash"]),
+            PolicyChoice::AllowAll,
+            &roots,
+            &gh,
+            &tmux,
+            set(&[]),
+            None,
+            None,
+        )
+        .unwrap();
+        let grant = ceiling.admit(&Request::default()).unwrap();
+        assert!(
+            grant.needs().budget,
+            "no guard wired: budget must stay NotWired, never Uncapped"
+        );
+        assert_eq!(
+            grant.foreign_admissible_with(&|_| None),
+            Err("budget"),
+            "the in-process ceiling's foreign gate must fail closed on budget, not reach tools"
+        );
+        let spawn = grant.render();
+        assert!(spawn.carve_micros().is_none(), "no guard wired: no carve");
+        assert!(
+            !spawn.env_remove().iter().any(|k| k == TASK_BUDGET_ENV),
+            "NotWired leaves the pinned budget env to pass through: {:?}",
+            spawn.env_remove()
+        );
+        let ledger = BudgetLedger::new(tmp.path().join("budget.db"), 1_000_000);
+        let guard: Option<Arc<TaskGuard>> = Some(Arc::new(TaskGuard::new(ledger, None, Some(100))));
+        let ceiling = subagent_ceiling(
+            &o,
+            &c,
+            &set(&["bash"]),
+            PolicyChoice::AllowAll,
+            &roots,
+            &gh,
+            &tmux,
+            set(&[]),
+            None,
+            guard.as_ref(),
+        )
+        .unwrap();
+        let grant = ceiling.admit(&Request::default()).unwrap();
+        assert!(
+            grant.needs().budget,
+            "a wired guard carves: budget needs enforcement"
+        );
+        let spawn = grant.render();
+        assert!(
+            spawn.carve_micros().is_some(),
+            "a wired guard carves the child's share"
+        );
+
+        // Structural guard: the foreign-only markers appear only inside
+        // `foreign_supervisor_ceiling`, never on the in-process ceiling. Comment lines are
+        // skipped, so prose mentioning a builder never affects the scan.
+        let src =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let prod = production_lines(&src);
+        let is_marker = |l: &&str| {
+            let t = l.trim_start();
+            !t.starts_with("//")
+                && (t.contains(".with_budget_uncapped(") || t.contains(".with_run_cap("))
+        };
+        let markers: Vec<&str> = prod.iter().copied().filter(is_marker).collect();
+        assert_eq!(
+            markers.len(),
+            2,
+            "one with_budget_uncapped + one with_run_cap: {markers:?}"
+        );
+        let start = prod
+            .iter()
+            .position(|l| l.contains("fn foreign_supervisor_ceiling("))
+            .expect("foreign_supervisor_ceiling");
+        let end = prod[start..]
+            .iter()
+            .position(|l| *l == "}")
+            .map(|i| start + i)
+            .expect("end of foreign_supervisor_ceiling");
+        for (i, line) in prod.iter().enumerate() {
+            if is_marker(line) {
+                assert!(
+                    (start..=end).contains(&i),
+                    "foreign-only budget marker outside foreign_supervisor_ceiling: {line}"
+                );
+            }
         }
     }
 
