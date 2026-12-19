@@ -20,6 +20,17 @@
 //! 3. A pending terminal write (`PendingWrite`) is retried as the same ledger call with the
 //!    same lease until it commits; `collect` is never called again for it.
 //!
+//! Gate points (P5-b): the composed gates are asked through `gate_point` and each verdict
+//! is evaluated once per point per active dispatch (a retried tick reuses the cached
+//! verdict) and recorded once by a holder-guarded append as a `gate_decision` event
+//! (`gate:<point>:<dispatch_id>`): a stale owner appends nothing and reports `Lost`.
+//! - Dispatch: after the holder-checked `start` and before `dispatch_started` and
+//!   `worker.dispatch`; `Deny` refuses the attempt, `NeedHuman` blocks it
+//!   (`awaiting_approval:gate:dispatch:<dispatch_id>`).
+//! - Accept: before a `Done` completion is written; `Deny` turns it into `failed`
+//!   (`gate_denied:<reason>`) keeping `result_json`, `NeedHuman` blocks it
+//!   (`awaiting_approval:gate:accept:<dispatch_id>`). Other results are not gated.
+//!
 //! Invariant L:
 //! - L.1 `ledger.heartbeat` is called only after `worker.heartbeat` returned
 //!   [`Liveness::Alive`] in the same tick.
@@ -599,28 +610,36 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         }
         // P5-b Dispatch point: after the holder-checked `start` succeeds and before the
         // `dispatch_started` fact and `worker.dispatch`. A ledger error keeps the
-        // Starting stage; the next tick retries with the cached verdict.
-        match self.gate_point(GatePoint::Dispatch)?.decision {
-            GateDecision::Allow => {}
-            GateDecision::Deny(reason) => {
-                return self.refuse_active(format!("gate_denied:{reason}"));
+        // Starting stage; the next tick retries with the cached verdict. The append is
+        // holder-guarded, so a lease lost between `start` and here drops the dispatch
+        // with no event and no worker call.
+        match self.gate_point(GatePoint::Dispatch) {
+            Ok(verdict) => match verdict.decision {
+                GateDecision::Allow => {}
+                GateDecision::Deny(reason) => {
+                    return self.refuse_active(format!("gate_denied:{reason}"));
+                }
+                GateDecision::NeedHuman(_) => {
+                    let dispatch_id = self
+                        .active
+                        .as_ref()
+                        .expect("active")
+                        .job
+                        .dispatch_id
+                        .as_str()
+                        .to_owned();
+                    let active = self.active.as_mut().expect("active");
+                    active.pending = Some(PendingWrite::Block {
+                        reason: format!("awaiting_approval:gate:dispatch:{dispatch_id}"),
+                        lost: false,
+                    });
+                    return self.commit_pending();
+                }
+            },
+            Err(SupervisorError::Ledger(e)) if ownership_loss(&e) => {
+                return self.drop_undispatched(task_id);
             }
-            GateDecision::NeedHuman(_) => {
-                let dispatch_id = self
-                    .active
-                    .as_ref()
-                    .expect("active")
-                    .job
-                    .dispatch_id
-                    .as_str()
-                    .to_owned();
-                let active = self.active.as_mut().expect("active");
-                active.pending = Some(PendingWrite::Block {
-                    reason: format!("awaiting_approval:gate:dispatch:{dispatch_id}"),
-                    lost: false,
-                });
-                return self.commit_pending();
-            }
+            Err(e) => return Err(e),
         }
         let (dispatch_id, attempt) = {
             let active = self.active.as_ref().expect("active");
@@ -903,7 +922,9 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         };
         // P5-b Accept point: only a `Done` completion is gated, before anything is
         // written. A transient failure to record the decision keeps the pending write
-        // and retries next tick with the cached verdict.
+        // and retries next tick with the cached verdict; a lost lease (the holder-guarded
+        // append refuses with `StaleLease`, or `AlreadyTerminal`) discards the pending
+        // write, cancels the worker and reports `Lost` with no `gate_decision` row.
         let gated = matches!(
             &pending,
             PendingWrite::Complete {
@@ -914,6 +935,9 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         let pending = if gated {
             match self.gate_point(GatePoint::Accept) {
                 Ok(verdict) => self.apply_accept_verdict(pending, verdict),
+                Err(SupervisorError::Ledger(e)) if ownership_loss(&e) => {
+                    return self.lose_active();
+                }
                 Err(e) => {
                     self.active.as_mut().expect("active").pending = Some(pending);
                     return Err(e);
@@ -1086,8 +1110,10 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     /// consumed once (its id recorded as `consumed_human_event`) in place of asking the
     /// gates. The verdict is cached before the append, so a transient append failure is
     /// retried next tick without asking the gates again or losing the consumed event id.
-    /// `Appended::Duplicate` is an idempotent retry; any other error is returned as
-    /// [`SupervisorError::Ledger`].
+    /// The append is holder-guarded (`Ledger::append_event_held`): a stale owner appends
+    /// no row and returns `SupervisorError::Ledger(StaleLease)` for the caller to drop the
+    /// active dispatch on (`lose_active`). `Appended::Duplicate` is an idempotent retry;
+    /// any other error is returned as [`SupervisorError::Ledger`].
     fn gate_point(&mut self, point: GatePoint) -> Result<Verdict, SupervisorError> {
         let (task_id, dispatch_id, action) = {
             let active = self.active.as_ref().expect("active");
@@ -1158,9 +1184,10 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         }
         let payload = payload.to_string();
         let key = format!("gate:{action}:{dispatch_id}");
+        let lease = self.active.as_ref().expect("active").lease.clone();
         self.ledger
-            .append_event(
-                task_id,
+            .append_event_held(
+                &lease,
                 EventKind::GateDecision,
                 &payload,
                 Some(dispatch_id.as_str()),
@@ -1994,21 +2021,12 @@ mod tests {
             (2, Some("other"))
         );
         assert_eq!(before.result_json, None);
-        // P5-b: the accept point still records its gate_decision row before the stale
-        // write is refused; every other row is unchanged.
-        let after = ledger::events(&db2, id).unwrap();
-        let without_gate = |events: &[ledger::EventRow]| {
-            events
-                .iter()
-                .filter(|e| e.kind.as_deref() != Some("gate_decision"))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(without_gate(&after), without_gate(&events_before));
+        // P5-b: the accept append is holder-guarded, so the stale owner writes no
+        // gate_decision row either; the whole event list is unchanged.
         assert_eq!(
-            after.len(),
-            events_before.len() + 1,
-            "only the accept gate_decision row is new"
+            ledger::events(&db2, id).unwrap(),
+            events_before,
+            "no event from the stale owner (no accept gate_decision row)"
         );
         assert!(sup.active.is_none());
     }
@@ -4136,7 +4154,8 @@ mod tests {
         assert_eq!(payloads[1]["by"], "acc-human");
     }
 
-    /// T6 / b6: a Failed (and Blocked) worker result is not gated at Accept.
+    /// T6 / b6: a Failed worker result is not gated at Accept (no accept decision row is
+    /// written; the task becomes `failed`).
     #[test]
     fn p5b_t6_failed_result_not_gated() {
         let dir = tempfile::tempdir().unwrap();
@@ -5883,6 +5902,213 @@ mod tests {
             assert!(
                 !payload.to_string().contains("SECRET"),
                 "{token}: no secret in ledger"
+            );
+        }
+    }
+
+    // ---- chela#182 follow-ups (P5-b) ----
+
+    /// #182 T3: a supervisor whose lease was lost (expired, reclaimed and re-leased by
+    /// another owner) before its Accept gate refuses to append a `gate_decision` row for
+    /// the stale attempt; the loss is reported `Lost` once and no completion is written.
+    #[test]
+    fn f182_t3_lost_lease_accept_appends_no_gate_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "f182-t3");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "late"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_gate(composed(vec![StubGate::all("allow-gate", Answer::Allow)]));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let db2 = open(&path);
+        assert_eq!(gate_rows(&db2, id).len(), 1, "the Dispatch decision row");
+
+        // The lease expires; another owner reclaims, re-leases (attempt 2) and starts.
+        clock.advance(TTL + 1);
+        let mut other = open(&path);
+        {
+            let mut l = Ledger::new(&mut other, &clock);
+            assert_eq!(
+                l.reclaim_expired(&cwd, "q", "other").unwrap().requeued,
+                [id]
+            );
+            let ls = l.lease_next(&cwd, "q", "other", TTL).unwrap().unwrap();
+            l.start(&ls.lease).unwrap();
+        }
+        let before = task_row(&db2, id);
+        let events_before = ledger::events(&db2, id).unwrap();
+
+        // The stale supervisor polls the exited attempt and reaches Accept: it must not
+        // append a gate_decision row for the stale attempt and must report Lost.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(id));
+        assert_eq!(cancels(&sup.worker), 1, "cancelled exactly once");
+        assert_eq!(
+            gate_rows(&db2, id).len(),
+            1,
+            "no accept gate_decision row from the stale owner"
+        );
+        assert_eq!(task_row(&db2, id), before, "other owner's row untouched");
+        assert_eq!(
+            ledger::events(&db2, id).unwrap(),
+            events_before,
+            "no event from the loss"
+        );
+        assert!(sup.active.is_none());
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+    }
+
+    /// #182 T4/T5: the retry-cache rule holds for `Deny` and `NeedHuman` verdicts too:
+    /// each gate is asked once per point and the cached verdict is reused after a
+    /// transient `gate_decision` append failure (one row per point, one Ask total).
+    #[test]
+    fn p5b_f182_t4_t5_retry_cache_for_deny_and_need_human() {
+        // (dispatch answer, accept answer). A Deny/NeedHuman at Dispatch ends the case
+        // there; Allow at Dispatch reaches Accept with Deny/NeedHuman.
+        let cases = [
+            (Answer::Deny("blocked"), Answer::Allow),
+            (Answer::NeedHuman("ask first"), Answer::Allow),
+            (Answer::Allow, Answer::Deny("bad result")),
+            (Answer::Allow, Answer::NeedHuman("review")),
+        ];
+        for (i, (dispatch_answer, accept_answer)) in cases.into_iter().enumerate() {
+            let tag = format!("f182-t4-{i}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_file(&dir, &tag);
+            let mut db = open(&path);
+            let clock = TestClock::new(1_000);
+            let cwd = cwd_for(&dir);
+            let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+            let ceiling = ceiling();
+            let cadence = FakeCadence::new(0);
+            let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+                &[],
+                result(WorkerStatus::Completed, "done", "ok"),
+            ));
+            let (gate, calls) =
+                StubGate::per_point("counted", dispatch_answer.clone(), accept_answer.clone())
+                    .counted();
+            let mut sup = Supervisor::new(
+                Ledger::new(&mut db, &clock),
+                &ceiling,
+                worker,
+                cfg(&cwd, "q"),
+                &cadence,
+            )
+            .unwrap()
+            .with_gate(composed(vec![gate]));
+            let db2 = open(&path);
+
+            // Dispatch point: the verdict is cached, the append fails; the retry must
+            // reuse the cached verdict (gate asked once) and write the row once.
+            fail_gate_decision(&db2);
+            let err = sup.tick().unwrap_err();
+            assert!(matches!(&err, SupervisorError::Ledger(_)), "{tag}: {err:?}");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "{tag}: Dispatch asked once"
+            );
+            assert_eq!(dispatches(&sup.worker), 0, "{tag}");
+            drop_test_trigger(&db2, "test_fail_gate_decision");
+            let tick = sup.tick().unwrap();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "{tag}: cached Dispatch verdict"
+            );
+            assert_eq!(gate_rows(&db2, id).len(), 1, "{tag}: one Dispatch row");
+            match &dispatch_answer {
+                Answer::Deny(r) => {
+                    assert_eq!(dispatches(&sup.worker), 0, "{tag}");
+                    assert_eq!(tick, TickOutcome::Refused(id), "{tag}");
+                    assert_eq!(task_row(&db2, id).status, TaskStatus::Failed, "{tag}");
+                    assert_eq!(
+                        task_row(&db2, id).reason.as_deref(),
+                        Some(format!("gate_denied:{r}").as_str()),
+                        "{tag}"
+                    );
+                    continue;
+                }
+                Answer::NeedHuman(r) => {
+                    assert_eq!(dispatches(&sup.worker), 0, "{tag}");
+                    assert_eq!(tick, TickOutcome::Blocked(id), "{tag}");
+                    assert_eq!(task_row(&db2, id).status, TaskStatus::Blocked, "{tag}");
+                    let reason = task_row(&db2, id).reason.unwrap_or_default();
+                    assert!(
+                        reason.starts_with("awaiting_approval:gate:dispatch:"),
+                        "{tag}: {reason}"
+                    );
+                    let payloads = gate_payloads(&db2, id);
+                    assert_eq!(payloads[0]["decision"], "need_human", "{tag}");
+                    assert_eq!(payloads[0]["reason"], *r, "{tag}");
+                    continue;
+                }
+                Answer::Allow => {}
+                Answer::Panic => unreachable!("no Panic in this table"),
+            }
+            assert_eq!(dispatches(&sup.worker), 1, "{tag}");
+            assert_eq!(tick, TickOutcome::Dispatched(id), "{tag}");
+
+            // Accept point: same story; the collected result is kept across the retry.
+            fail_gate_decision(&db2);
+            let err = sup.tick().unwrap_err();
+            assert!(matches!(&err, SupervisorError::Ledger(_)), "{tag}: {err:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "{tag}: Accept asked once");
+            assert_eq!(collects(&sup.worker), 1, "{tag}");
+            assert_eq!(task_row(&db2, id).status, TaskStatus::Running, "{tag}");
+            drop_test_trigger(&db2, "test_fail_gate_decision");
+            let tick = sup.tick().unwrap();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                2,
+                "{tag}: cached Accept verdict"
+            );
+            assert_eq!(collects(&sup.worker), 1, "{tag}: not re-collected");
+            match &accept_answer {
+                Answer::Deny(r) => {
+                    assert_eq!(tick, TickOutcome::Completed(id), "{tag}");
+                    assert_eq!(task_row(&db2, id).status, TaskStatus::Failed, "{tag}");
+                    assert_eq!(
+                        task_row(&db2, id).reason.as_deref(),
+                        Some(format!("gate_denied:{r}").as_str()),
+                        "{tag}"
+                    );
+                }
+                Answer::NeedHuman(r) => {
+                    assert_eq!(tick, TickOutcome::Blocked(id), "{tag}");
+                    assert_eq!(task_row(&db2, id).status, TaskStatus::Blocked, "{tag}");
+                    let reason = task_row(&db2, id).reason.unwrap_or_default();
+                    assert!(
+                        reason.starts_with("awaiting_approval:gate:accept:"),
+                        "{tag}: {reason}"
+                    );
+                    let payloads = gate_payloads(&db2, id);
+                    assert_eq!(payloads[1]["decision"], "need_human", "{tag}");
+                    assert_eq!(payloads[1]["reason"], *r, "{tag}");
+                }
+                Answer::Allow | Answer::Panic => unreachable!("{tag}: {tick:?}"),
+            }
+            assert_eq!(gate_rows(&db2, id).len(), 2, "{tag}: one row per point");
+            let ev = ledger::events(&db2, id).unwrap();
+            assert_eq!(
+                transitions(&ev).len() + dispatch_started(&ev).len() + gate_rows(&db2, id).len(),
+                ev.len(),
+                "{tag}: no duplicate rows"
             );
         }
     }

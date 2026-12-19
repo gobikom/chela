@@ -452,7 +452,8 @@
 # 18951 -> 18967 (chela#186, Refs #43, loc_bump): exact +16, supervisor.rs neutralize_gate_prefix helper used on the Lost path, human_verdict fast path before the full history read, module doc. Measured via scripts/loc-gate.sh. No cap lowered.
 # 19248 -> 19271 (chela#174, Refs #43, loc_bump): exact +23, conversation.rs ApiRequest ledger_block field and request_tail split, refresh_ledger_block probe-failure signal, prompt.rs cap marker and nonce doc. Measured via scripts/loc-gate.sh. No cap lowered.
 # 19248 -> 19258 (chela#43 P4-c2, Refs #43, loc_bump): exact +10, worker.rs Worker::admit default hook, supervisor.rs admit_active calls it. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 19281
+# 19258 -> 19336 (chela#182 P5-b follow-ups, Refs #43, loc_bump): exact +78, gate.rs two-pass duplicate-id rename reserved against all real ids and gate-hash-index fallbacks, full Unicode Cf plus fillers and variation selectors sanitizer; supervisor.rs holder-guarded gate append, ownership-loss drop at Dispatch and Accept, gate-point module docs. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 19359
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1212,7 +1213,8 @@ chela-providers = 12616
 # 11795 -> 11833 (chela#43 P5-c1, Refs #43, loc_bump): exact +38, ledger.rs PayloadEventRow and events_of_kind read helper (Ledger::events_for) with its test. Measured via scripts/loc-gate.sh. No cap lowered.
 # 11833 -> 11838 (chela#43 P5-c1 fix round 2, loc_bump): exact +5, ledger.rs Ledger::events read accessor. Measured via scripts/loc-gate.sh. No cap lowered.
 # 11838 -> 11840 (chela#43 P6-e1, Refs #43, loc_bump): exact +2, ledger.rs EventKind::Nudge and as_str arm. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-context = 11840
+# 11840 -> 11912 (chela#182 P5-b follow-ups, Refs #43, loc_bump): exact +72, ledger.rs holder-guarded append_event_held sharing the append_event validation and dedupe body via the private EventWrite struct. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-context = 11912
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2440,8 +2442,11 @@ chela = 21760
 # 107584 -> 107700 (chela#43 P5-c1 fix round 2, loc_bump): exact +116, the chela-context (+5), chela-kernel (+38) and chela (+73) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 107700 -> 107776 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +76, the chela-kernel (+29) and chela (+47) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 [total]
+# #204 merged with origin/main e27228a8: total 110043 to 110193, this PR adds 150 over its base 109991. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 110193
+# chela#182 P5-b follow-ups (Refs #43): total 109991 to 110141, the chela-context (+72) and chela-kernel (+78) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
+# chela#43 P4-c2 R1 (Refs #43, loc_bump): total 109734 to 109991, the chela-kernel (+10) and chela-tools (+247) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # #200 merged with origin/main 869f5168: total 109991 to 110043, this PR adds 52 over its base 109734. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 110043
 # 109734 -> 109786 (chela#174, Refs #43, loc_bump): exact +52, the chela-kernel (+23) and chela-tools (+29) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # chela#43 P4-c2 R1 (Refs #43, loc_bump): total 109734 to 109991, the chela-kernel (+10) and chela-tools (+247) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # #197 merged with origin/main 9fdc9f40: total 109734 to 109734, this PR adds 0 over its base 109546. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
