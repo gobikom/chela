@@ -16,12 +16,15 @@ use std::time::{Duration, Instant};
 use chela_context::ledger::{Ledger, SystemClock};
 use chela_context::redactor::SecretRedactor;
 use chela_context::SessionStore;
-use chela_kernel::capability::{Ceiling, Request};
+use chela_kernel::capability::{Ceiling, Enforces, Granted, Request};
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::supervisor::{
     NudgePolicy, Supervisor, SupervisorConfig, SupervisorError, TickOutcome,
 };
-use chela_kernel::worker::{CadenceClock, InstantClock, Worker};
+use chela_kernel::worker::{
+    CadenceClock, Collected, InstantClock, Job, Liveness, NudgeCtx, NudgeOutcome, Worker,
+    WorkerError,
+};
 use chela_tools::exec_kind::ClaudeStream;
 use chela_tools::worker_exec::ExecWorker;
 use chela_tools::worker_inproc::InProcessWorker;
@@ -59,13 +62,15 @@ impl SupervisorExit {
 }
 
 /// chela#43 P4-c3 (#196): which worker `chela supervisor run` drives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) enum WorkerChoice {
     /// The in-process `-p` subagent context — the default (P4-w, unchanged).
     #[default]
     InProcess,
     /// A foreign `claude -p` child (`ExecWorker<ClaudeStream>`) under the dedicated ceiling.
     ExecClaude,
+    /// An operator-defined entry to resolve before starting the supervisor.
+    Named(String),
 }
 
 /// The parsed `chela supervisor run` flags.
@@ -105,7 +110,7 @@ impl SupervisorCliOptions {
                 "--poll-ms" => { poll_ms = value.parse::<u64>().ok().filter(|n| (50..=60_000).contains(n)).ok_or("poll-ms must be an integer 50..=60000")?; }
                 "--nudge-after-secs" => { nudge_after_secs = Some(value.parse::<u64>().ok().filter(|n| (1..=86_400).contains(n)).ok_or("nudge-after-secs must be an integer 1..=86400")?); }
                 "--nudge-max" => { nudge_max = Some(value.parse::<u32>().ok().filter(|n| (1..=100).contains(n)).ok_or("nudge-max must be an integer 1..=100")?); }
-                "--worker" => { worker = match value.as_str() { "in-process" => WorkerChoice::InProcess, "exec-claude" => WorkerChoice::ExecClaude, _ => return Err("--worker must be in-process or exec-claude".to_string()) }; }
+                "--worker" => { worker = match value.as_str() { "in-process" => WorkerChoice::InProcess, "exec-claude" => WorkerChoice::ExecClaude, _ => WorkerChoice::Named(value.clone()) }; }
                 "--claude-bin" => {
                     let path = PathBuf::from(value);
                     if !path.is_absolute() { return Err("--claude-bin must be an absolute path".to_string()); }
@@ -248,9 +253,17 @@ fn terminate(stderr: &mut dyn Write, redactor: &SecretRedactor, code: ExitCode, 
 /// Operator entry: the default store, the config-resolved subagent context (the same
 /// ceiling the interactive/one-shot path computes), `InProcessWorker`, and the loop.
 #[rustfmt::skip] // compact: chela crate LOC budget
-pub(crate) fn run(options: SupervisorCliOptions) -> SupervisorExit {
-    // Must be the first statement: block the terminal signals before any other thread
-    // (heartbeat, signal collector) or child process exists, so they inherit the mask.
+pub(crate) fn run(mut options: SupervisorCliOptions) -> SupervisorExit {
+    // Resolve operator config before signal setup, cwd changes, or opening the ledger.
+    let default_model = if let WorkerChoice::Named(name) = &options.worker {
+        match chela_kernel::config::load_host_workers().map(|mut workers| workers.remove(name)) {
+            Ok(Some(worker)) => { options.claude_bin = Some(worker.bin); options.worker = WorkerChoice::ExecClaude; worker.model }
+            Ok(None) => { eprintln!("chela supervisor: unknown worker"); return SupervisorExit::Code(ExitCode::PolicyBlock); }
+            Err(error) => { eprintln!("chela supervisor: workers: {error}"); return SupervisorExit::Code(ExitCode::TaskFailed); }
+        }
+    } else { None };
+    // Block terminal signals before any thread (heartbeat, signal collector) or child
+    // process exists, so they inherit the mask.
     #[cfg(unix)]
     if let Err(message) = crate::interactive_signals::prepare_process_signals() { eprintln!("chela supervisor: {message}"); return SupervisorExit::Code(ExitCode::Internal); }
     let mut err = std::io::stderr();
@@ -261,7 +274,7 @@ pub(crate) fn run(options: SupervisorCliOptions) -> SupervisorExit {
     };
     // chela#43 P4-c3 (#196): `--worker exec-claude` takes the dedicated foreign path; the
     // default in-process arm below is unchanged (P4-w).
-    if options.worker == WorkerChoice::ExecClaude { return run_exec_claude(&options, &cwd, &redactor, &mut err); }
+    if options.worker == WorkerChoice::ExecClaude { return run_exec_claude(&options, &cwd, &redactor, &mut err, default_model); }
     let (ctx, store) = match crate::supervisor_subagent_context(std::path::Path::new(&cwd), &redactor) {
         Ok(pair) => pair,
         Err(error) => return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: {error}")),
@@ -301,6 +314,54 @@ fn confinement_required(config: &chela_kernel::ChelaConfig, subagent: bool) -> b
         || chela_tools::sandbox::confinement_required_by_env()
 }
 
+/// Supply a default only to dispatch; all grant and lifecycle decisions stay with ExecWorker.
+struct ClaudeWorker {
+    inner: ExecWorker<ClaudeStream>,
+    default_model: Option<String>,
+}
+
+impl Worker for ClaudeWorker {
+    type Handle = <ExecWorker<ClaudeStream> as Worker>::Handle;
+
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+    fn enforces(&self) -> Enforces {
+        self.inner.enforces()
+    }
+    fn admit(&self, grant: &Granted) -> Result<(), String> {
+        self.inner.admit(grant)
+    }
+    fn dispatch(&mut self, job: &Job, grant: Granted) -> Result<Self::Handle, WorkerError> {
+        if let Some(default) = &self.default_model {
+            // Deserialize with the worker's strict schema before rewriting; do not normalize
+            // malformed input or erase duplicate or unknown fields with a generic JSON map.
+            if let Ok(spec) =
+                serde_json::from_str::<chela_tools::exec_kind::ExecSpec>(&job.spec_json)
+            {
+                if spec.model.is_none() {
+                    let mut job = job.clone();
+                    job.spec_json = serde_json::json!({"caps": spec.caps, "prompt": spec.prompt, "model": default}).to_string();
+                    return self.inner.dispatch(&job, grant);
+                }
+            }
+        }
+        self.inner.dispatch(job, grant)
+    }
+    fn heartbeat(&mut self, handle: &Self::Handle) -> Liveness {
+        self.inner.heartbeat(handle)
+    }
+    fn cancel(&mut self, handle: &Self::Handle) -> Result<(), WorkerError> {
+        self.inner.cancel(handle)
+    }
+    fn collect(&mut self, handle: &Self::Handle) -> Collected {
+        self.inner.collect(handle)
+    }
+    fn nudge(&mut self, handle: &Self::Handle, ctx: &NudgeCtx) -> NudgeOutcome {
+        self.inner.nudge(handle, ctx)
+    }
+}
+
 /// chela#43 P4-c3 (#196): the `--worker exec-claude` arm. `claude -p` is gate-only and
 /// unconfined by design (I6), so it starts only when confinement is not required, no
 /// budget or run cap is configured (config, host policy or env), and the dedicated foreign
@@ -314,6 +375,7 @@ fn run_exec_claude(
     cwd: &str,
     redactor: &SecretRedactor,
     err: &mut dyn Write,
+    default_model: Option<String>,
 ) -> SupervisorExit {
     let refuse = |err: &mut dyn Write, what: &str| {
         terminate(
@@ -389,7 +451,10 @@ fn run_exec_claude(
             )
         }
     };
-    let worker = ExecWorker::new(ClaudeStream::new(bin));
+    let worker = ClaudeWorker {
+        inner: ExecWorker::new(ClaudeStream::new(bin)),
+        default_model,
+    };
     let cfg = SupervisorConfig {
         cwd: cwd.to_owned(),
         queue: options.queue.clone(),
@@ -1838,14 +1903,14 @@ mod tests {
         let exec = parse_line(&format!("run --worker exec-claude --claude-bin {bin}")).unwrap();
         assert_eq!(exec.worker, WorkerChoice::ExecClaude);
         assert_eq!(exec.claude_bin.as_deref(), Some(std::path::Path::new(&bin)));
+        assert_eq!(
+            parse_line("run --worker bogus").unwrap().worker,
+            WorkerChoice::Named("bogus".into())
+        );
         for (line, want) in [
             (
                 "run --worker exec-claude",
                 "--worker exec-claude requires --claude-bin",
-            ),
-            (
-                "run --worker bogus",
-                "--worker must be in-process or exec-claude",
             ),
             (
                 "run --worker exec-claude --claude-bin relative/claude",

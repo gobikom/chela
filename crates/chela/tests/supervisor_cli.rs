@@ -370,10 +370,7 @@ fn p4c3_t4_worker_bogus_exits_2() {
     let out = sb.run(&["supervisor", "run", "--worker", "bogus", "--once"]);
     let err = stderr_text(&out);
     assert_eq!(out.status.code(), Some(2), "stderr: {err}");
-    assert!(
-        err.contains("--worker must be in-process or exec-claude"),
-        "stderr: {err}"
-    );
+    assert!(err.contains("unknown worker"), "stderr: {err}");
 }
 
 /// T5: `--claude-bin` without `--worker exec-claude` is a usage error (exit 2).
@@ -663,6 +660,248 @@ fn p4c3_t10_exec_claude_completes_queued_task() {
         std::fs::read_to_string(sb.0.join("stdin.txt")).expect("stdin.txt"),
         "do the thing"
     );
+}
+
+fn workers_file(sb: &Sandbox, contents: &str) -> PathBuf {
+    let dir = sb.0.join("home/.chela");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("workers.toml");
+    std::fs::write(&path, contents).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    path
+}
+
+fn named_entry(bin: &Path) -> String {
+    format!(
+        "[[worker]]\nname = 'named'\nkind = 'exec-claude'\nbin = {}\n",
+        serde_json::json!(bin)
+    )
+}
+
+fn run_named(sb: &Sandbox) -> Output {
+    sb.run(&["supervisor", "run", "--worker", "named", "--once"])
+}
+
+fn workers_error(sb: &Sandbox, want: &str) {
+    let out = run_named(sb);
+    let err = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("chela supervisor: workers: invalid config at "),
+        "{err}"
+    );
+    assert!(err.contains(want), "{err}");
+    assert!(!err.contains("P4D_PRIVATE_VALUE"), "{err}");
+    assert!(sb.0.join("chela-home").read_dir().unwrap().next().is_none());
+    assert!(!sb.0.join(".task-state").exists());
+    assert!(!sb.0.join("spawned").exists());
+}
+
+#[test]
+fn p4d_t1_no_file_untouched() {
+    let sb = Sandbox::new("p4d-t1");
+    let clean = sb.run(&["supervisor", "run", "--once"]);
+    let path = workers_file(&sb, "intentionally invalid");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let ignored = sb.run(&["supervisor", "run", "--once"]);
+    assert!(clean.status.success(), "{}", stderr_text(&clean));
+    assert_eq!(
+        (clean.status, clean.stdout, clean.stderr),
+        (ignored.status, ignored.stdout, ignored.stderr)
+    );
+}
+
+#[test]
+fn p4d_t2_builtin_ignores_file() {
+    let sb = Sandbox::new("p4d-t2");
+    let bin = write_script(&sb, "claude", "exit 0\n");
+    workers_file(&sb, "invalid TOML");
+    let out = sb.run(&[
+        "supervisor",
+        "run",
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        bin.to_str().unwrap(),
+        "--once",
+    ]);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+}
+
+#[test]
+fn p4d_t3_named_worker_runs() {
+    let sb = Sandbox::new("p4d-t3");
+    let bin = write_script(&sb, "claude", concat!(
+        "D=\"$(dirname \"$0\")\"\nprintf '%s' \"$0\" > \"$D/argv0\"\ncat > \"$D/stdin\"\n",
+        "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}'\n",
+    ));
+    let alias = sb.0.join("alias");
+    std::os::unix::fs::symlink(&bin, &alias).unwrap();
+    workers_file(&sb, &named_entry(&alias));
+    std::fs::write(sb.0.join("chela-home/workers.toml"), "invalid TOML").unwrap();
+    let id = submit_task(&sb, r#"{"prompt":"stdin only"}"#);
+    let out = run_named(&sb);
+    assert!(out.status.success(), "{}", stderr_text(&out));
+    assert_eq!(
+        task_row(&sb, id).status,
+        chela_context::ledger::TaskStatus::Done
+    );
+    assert_eq!(read_file(&sb.0.join("stdin")), "stdin only");
+    assert_eq!(
+        read_file(&sb.0.join("argv0")),
+        bin.canonicalize().unwrap().to_str().unwrap()
+    );
+}
+
+#[test]
+fn p4d_t4_unknown_worker() {
+    let sb = Sandbox::new("p4d-t4");
+    for contents in [None, Some(""), Some("# no named workers\n")] {
+        if let Some(contents) = contents {
+            workers_file(&sb, contents);
+        }
+        let out = run_named(&sb);
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(stderr_text(&out), "chela supervisor: unknown worker\n");
+    }
+}
+
+#[test]
+fn p4d_t5_bin_flag_conflict() {
+    let sb = Sandbox::new("p4d-t5");
+    let bin = write_script(&sb, "claude", "exit 0\n");
+    workers_file(&sb, "invalid TOML");
+    let out = sb.run(&[
+        "supervisor",
+        "run",
+        "--worker",
+        "named",
+        "--claude-bin",
+        bin.to_str().unwrap(),
+        "--once",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr_text(&out).contains("--claude-bin requires --worker exec-claude"));
+}
+
+#[test]
+fn p4d_t6_schema_rejections() {
+    let sb = Sandbox::new("p4d-t6");
+    let bin = write_script(&sb, "claude", MARKER_SCRIPT);
+    let entry = named_entry(&bin);
+    for (contents, want) in [
+        (
+            format!("extra = 'P4D_PRIVATE_VALUE'\n{entry}"),
+            "unknown top-level key",
+        ),
+        (
+            format!("{entry}extra = 'P4D_PRIVATE_VALUE'\n"),
+            "unknown worker key",
+        ),
+        (
+            entry.replace("exec-claude", "codex-P4D_PRIVATE_VALUE"),
+            "unsupported kind",
+        ),
+        (format!("{entry}{entry}"), "duplicate worker name"),
+        (
+            entry.replace("'named'", "'exec-claude'"),
+            "reserved worker name",
+        ),
+        (
+            entry.replace("'named'", "'P4D_PRIVATE_VALUE'"),
+            "invalid worker name",
+        ),
+        (
+            format!("{entry}model = '--P4D_PRIVATE_VALUE'\n"),
+            "invalid worker model",
+        ),
+    ] {
+        workers_file(&sb, &contents);
+        workers_error(&sb, want);
+    }
+}
+
+#[test]
+fn p4d_t7_bin_validation() {
+    let sb = Sandbox::new("p4d-t7");
+    let no_exec = sb.0.join("no-exec");
+    std::fs::write(&no_exec, "not executable").unwrap();
+    for bin in [
+        PathBuf::from("P4D_PRIVATE_VALUE"),
+        sb.0.join("P4D_PRIVATE_VALUE"),
+        sb.0.clone(),
+        no_exec,
+    ] {
+        workers_file(&sb, &named_entry(&bin));
+        workers_error(&sb, "worker bin");
+    }
+}
+
+#[test]
+fn p4d_t8_file_trust() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let sb = Sandbox::new("p4d-t8");
+    let bin = write_script(&sb, "claude", MARKER_SCRIPT);
+    let path = workers_file(&sb, &named_entry(&bin));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o620)).unwrap();
+    workers_error(&sb, "must not be group- or world-writable");
+    std::fs::remove_file(&path).unwrap();
+    let target = sb.0.join("other-workers");
+    symlink(&target, &path).unwrap();
+    workers_error(&sb, "must be a regular file");
+    std::fs::write(target, named_entry(&bin)).unwrap();
+    workers_error(&sb, "must be a regular file");
+}
+
+#[test]
+fn p4d_t9_refusals_unchanged() {
+    let sb = Sandbox::new("p4d-t9");
+    let bin = write_script(&sb, "claude", MARKER_SCRIPT);
+    workers_file(&sb, &named_entry(&bin));
+    let id = submit_task(&sb, r#"{"prompt":"not launched"}"#);
+    for (config, want) in [
+        (
+            r#"{"budget_max_output_tokens":100}"#,
+            "unenforceable:foreign:run-budget",
+        ),
+        (r#"{"sandbox":{"preset":"read-only"}}"#, "confinement"),
+    ] {
+        std::fs::write(sb.0.join("chela-home/config.json"), config).unwrap();
+        assert_refused(&run_named(&sb), &sb, want);
+        assert_eq!(
+            task_row(&sb, id).status,
+            chela_context::ledger::TaskStatus::Queued
+        );
+    }
+}
+
+#[test]
+fn p4d_t10_model_default() {
+    let sb = Sandbox::new("p4d-t10");
+    let bin = write_script(&sb, "claude", concat!(
+        "D=\"$(dirname \"$0\")\"\nprintf '%s\\n' \"$@\" > \"$D/args\"\n",
+        "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}'\n",
+    ));
+    workers_file(
+        &sb,
+        &format!("{}model = 'operator-default'\n", named_entry(&bin)),
+    );
+    for (spec, want) in [
+        (r#"{"prompt":"a"}"#, "operator-default"),
+        (r#"{"prompt":"b","model":"explicit"}"#, "explicit"),
+        (r#"{"prompt":"c","model":null}"#, "operator-default"),
+    ] {
+        let id = submit_task(&sb, spec);
+        let out = run_named(&sb);
+        assert!(out.status.success(), "{}", stderr_text(&out));
+        assert_eq!(
+            task_row(&sb, id).status,
+            chela_context::ledger::TaskStatus::Done
+        );
+        assert!(read_file(&sb.0.join("args")).ends_with(&format!("--model\n{want}\n")));
+    }
 }
 
 /// T17 (fix round 2 Important): the `CHELA_REQUIRE_CONFINEMENT` gate uses the canonical
