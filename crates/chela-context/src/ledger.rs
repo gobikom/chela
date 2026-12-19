@@ -470,6 +470,7 @@ pub enum EventKind {
     DispatchStarted,
     GateDecision,
     BudgetObservation,
+    Nudge,
 }
 
 impl EventKind {
@@ -478,6 +479,7 @@ impl EventKind {
             Self::DispatchStarted => "dispatch_started",
             Self::GateDecision => "gate_decision",
             Self::BudgetObservation => "budget_observation",
+            Self::Nudge => "nudge",
         }
     }
 }

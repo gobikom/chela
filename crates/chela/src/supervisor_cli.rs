@@ -253,7 +253,7 @@ pub(crate) fn run(options: SupervisorCliOptions) -> SupervisorExit {
 
 /// The supervisor loop: ticks `Supervisor::tick` until a terminal outcome (`--once`), the
 /// `--max-tasks` count, the `--idle-exit-secs` idle timeout, or a terminal signal.
-/// - `Idle` sleeps `--poll-ms` (checking the token every <= 50 ms); `Dispatched`/`Waiting`/`Renewed` 50 ms;
+/// - `Idle` sleeps `--poll-ms` (checking the token every <= 50 ms); `Dispatched`/`Waiting`/`Renewed`/`Nudged` 50 ms;
 /// - `Completed`/`Refused`/`Blocked`/`Lost` log one line; `Completed` and `Refused` count toward `--max-tasks`;
 /// - a ledger error logs and backs off 100 ms doubling to 5 s; a worker error logs and continues;
 /// - on a cancelled token no new lease is taken; an active dispatch gets up to `grace`, then 130.
@@ -282,7 +282,7 @@ pub(crate) fn run_with<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
                 if options.idle_exit_secs.is_some_and(|secs| now.saturating_sub(since) >= secs.saturating_mul(1000)) { return exit_for(token, SupervisorExit::Code(ExitCode::Clean)); }
                 sleep_cancellable(token, poll);
             }
-            Ok(outcome @ (TickOutcome::Dispatched(_) | TickOutcome::Waiting | TickOutcome::Renewed)) => {
+            Ok(outcome @ (TickOutcome::Dispatched(_) | TickOutcome::Waiting | TickOutcome::Renewed | TickOutcome::Nudged(_))) => {
                 if matches!(outcome, TickOutcome::Dispatched(_)) { ever_dispatched = true; }
                 active = true; idle_since = None; backoff = BACKOFF_START_MS;
                 std::thread::sleep(ACTIVE_SLICE);
