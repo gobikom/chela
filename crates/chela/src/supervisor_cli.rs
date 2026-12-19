@@ -16,7 +16,9 @@ use chela_context::ledger::{Ledger, SystemClock};
 use chela_context::redactor::SecretRedactor;
 use chela_kernel::capability::Ceiling;
 use chela_kernel::interrupt::CancellationToken;
-use chela_kernel::supervisor::{Supervisor, SupervisorConfig, SupervisorError, TickOutcome};
+use chela_kernel::supervisor::{
+    NudgePolicy, Supervisor, SupervisorConfig, SupervisorError, TickOutcome,
+};
 use chela_kernel::worker::{CadenceClock, InstantClock, Worker};
 use chela_tools::worker_inproc::InProcessWorker;
 use chela_transport::ExitCode;
@@ -55,7 +57,7 @@ impl SupervisorExit {
 /// The parsed `chela supervisor run` flags.
 #[derive(Debug, PartialEq, Clone)]
 #[rustfmt::skip] // compact: chela crate LOC budget
-pub(crate) struct SupervisorCliOptions { cwd: Option<String>, queue: String, once: bool, max_tasks: Option<u32>, idle_exit_secs: Option<u64>, poll_ms: u64 }
+pub(crate) struct SupervisorCliOptions { cwd: Option<String>, queue: String, once: bool, max_tasks: Option<u32>, idle_exit_secs: Option<u64>, poll_ms: u64, nudge_after_secs: Option<u64>, nudge_max: Option<u32> }
 
 #[rustfmt::skip] // compact: chela crate LOC budget
 impl SupervisorCliOptions {
@@ -68,12 +70,13 @@ impl SupervisorCliOptions {
         }
         let (mut cwd, mut queue, mut once, mut poll_ms) = (None, DEFAULT_QUEUE.to_string(), false, DEFAULT_POLL_MS);
         let (mut max_tasks, mut idle_exit_secs) = (None, None);
+        let (mut nudge_after_secs, mut nudge_max) = (None, None);
         let mut seen: Vec<&str> = Vec::new();
         let mut rest = args[1..].iter();
         while let Some(arg) = rest.next() {
             let flag = arg.as_str();
             if !flag.starts_with('-') { return Err("unexpected argument".to_string()); }
-            let takes_value = matches!(flag, "--cwd" | "--queue" | "--max-tasks" | "--idle-exit-secs" | "--poll-ms");
+            let takes_value = matches!(flag, "--cwd" | "--queue" | "--max-tasks" | "--idle-exit-secs" | "--poll-ms" | "--nudge-after-secs" | "--nudge-max");
             if !takes_value && flag != "--once" { return Err("unknown supervisor flag".to_string()); }
             if seen.contains(&flag) { return Err(format!("duplicate flag {flag}")); }
             seen.push(flag);
@@ -85,10 +88,13 @@ impl SupervisorCliOptions {
                 "--max-tasks" => { max_tasks = Some(value.parse::<u32>().ok().filter(|n| (1..=10_000).contains(n)).ok_or("max-tasks must be an integer 1..=10000")?); }
                 "--idle-exit-secs" => { idle_exit_secs = Some(value.parse::<u64>().ok().filter(|n| (1..=86_400).contains(n)).ok_or("idle-exit-secs must be an integer 1..=86400")?); }
                 "--poll-ms" => { poll_ms = value.parse::<u64>().ok().filter(|n| (50..=60_000).contains(n)).ok_or("poll-ms must be an integer 50..=60000")?; }
+                "--nudge-after-secs" => { nudge_after_secs = Some(value.parse::<u64>().ok().filter(|n| (1..=86_400).contains(n)).ok_or("nudge-after-secs must be an integer 1..=86400")?); }
+                "--nudge-max" => { nudge_max = Some(value.parse::<u32>().ok().filter(|n| (1..=100).contains(n)).ok_or("nudge-max must be an integer 1..=100")?); }
                 _ => unreachable!(),
             }
         }
-        Ok(Self { cwd, queue, once, max_tasks, idle_exit_secs, poll_ms })
+        if nudge_after_secs.is_some() != nudge_max.is_some() { return Err("--nudge-after-secs and --nudge-max must be given together".to_string()); }
+        Ok(Self { cwd, queue, once, max_tasks, idle_exit_secs, poll_ms, nudge_after_secs, nudge_max })
     }
 }
 
@@ -253,7 +259,8 @@ pub(crate) fn run(options: SupervisorCliOptions) -> SupervisorExit {
 
 /// The supervisor loop: ticks `Supervisor::tick` until a terminal outcome (`--once`), the
 /// `--max-tasks` count, the `--idle-exit-secs` idle timeout, or a terminal signal.
-/// - `Idle` sleeps `--poll-ms` (checking the token every <= 50 ms); `Dispatched`/`Waiting`/`Renewed`/`Nudged` 50 ms;
+/// - `Idle` sleeps `--poll-ms` (checking the token every <= 50 ms); `Dispatched`/`Waiting`/`Renewed`/`Nudged { .. }` 50 ms;
+/// - a committed nudge is logged once after every tick via `Supervisor::take_last_nudge`, whatever the tick outcome;
 /// - `Completed`/`Refused`/`Blocked`/`Lost` log one line; `Completed` and `Refused` count toward `--max-tasks`;
 /// - a ledger error logs and backs off 100 ms doubling to 5 s; a worker error logs and continues;
 /// - on a cancelled token no new lease is taken; an active dispatch gets up to `grace`, then 130.
@@ -265,6 +272,13 @@ pub(crate) fn run_with<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
         Err(SupervisorError::Config(why)) => { say(stderr, redactor, &format!("chela supervisor: {why}")); return exit_for(token, SupervisorExit::Code(ExitCode::PolicyBlock)); }
         Err(error) => { say(stderr, redactor, &format!("chela supervisor: {error}")); return exit_for(token, SupervisorExit::Code(ExitCode::Internal)); }
     };
+    if let (Some(secs), Some(max)) = (options.nudge_after_secs, options.nudge_max) {
+        match NudgePolicy::new(secs.saturating_mul(1000), max) {
+            Ok(policy) => supervisor = supervisor.with_nudge(policy),
+            Err(SupervisorError::Config(why)) => { say(stderr, redactor, &format!("chela supervisor: {why}")); return exit_for(token, SupervisorExit::Code(ExitCode::PolicyBlock)); }
+            Err(error) => { say(stderr, redactor, &format!("chela supervisor: {error}")); return exit_for(token, SupervisorExit::Code(ExitCode::Internal)); }
+        }
+    }
     let poll = Duration::from_millis(options.poll_ms);
     let (mut active, mut ever_dispatched, mut counted, mut backoff) = (false, false, 0u32, BACKOFF_START_MS);
     let (mut idle_since, mut grace_deadline): (Option<u64>, Option<Instant>) = (None, None);
@@ -273,7 +287,11 @@ pub(crate) fn run_with<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
         // Re-check immediately before every tick: the residual window inside `tick()` can
         // still take one lease; the next iteration (active=true) sends it through grace.
         if let Some(exit) = cancelled_signal(token, active, &mut grace_deadline, grace, stderr, redactor) { return exit; }
-        match supervisor.tick() {
+        let tick = supervisor.tick();
+        if let Some((task_id, n, kind)) = supervisor.take_last_nudge() {
+            say(stderr, redactor, &format!("[chela] supervisor: task {task_id} nudged (n={n}, outcome={})", kind.token()));
+        }
+        match tick {
             Ok(TickOutcome::Idle) => {
                 active = false; backoff = BACKOFF_START_MS;
                 if options.once && !ever_dispatched { return exit_for(token, SupervisorExit::Code(ExitCode::Clean)); }
@@ -282,7 +300,7 @@ pub(crate) fn run_with<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
                 if options.idle_exit_secs.is_some_and(|secs| now.saturating_sub(since) >= secs.saturating_mul(1000)) { return exit_for(token, SupervisorExit::Code(ExitCode::Clean)); }
                 sleep_cancellable(token, poll);
             }
-            Ok(outcome @ (TickOutcome::Dispatched(_) | TickOutcome::Waiting | TickOutcome::Renewed | TickOutcome::Nudged(_))) => {
+            Ok(outcome @ (TickOutcome::Dispatched(_) | TickOutcome::Waiting | TickOutcome::Renewed | TickOutcome::Nudged { .. })) => {
                 if matches!(outcome, TickOutcome::Dispatched(_)) { ever_dispatched = true; }
                 active = true; idle_since = None; backoff = BACKOFF_START_MS;
                 std::thread::sleep(ACTIVE_SLICE);
@@ -326,15 +344,15 @@ pub(crate) fn run_with<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chela_context::ledger::{get, NewTask, SystemClock, TaskStatus};
+    use chela_context::ledger::{get, EventKind, NewTask, SystemClock, TaskStatus};
     use chela_context::store::ensure_schema;
     use chela_context::worker_result::{CostSummary, WORKER_RESULT_SCHEMA};
     use chela_context::WorkerStatus;
     use chela_kernel::capability::{Capabilities, Ceiling, Enforces, Granted, PolicyLevel};
     use chela_kernel::supervisor::SupervisorConfig;
     use chela_kernel::worker::{
-        CadenceClock, Collected, FakeCadence, FakeDispatch, FakeWorker, Job, Liveness, Worker,
-        WorkerError, WorkerResult,
+        CadenceClock, Collected, FakeCadence, FakeDispatch, FakeWorker, Job, Liveness,
+        NudgeOutcome, Worker, WorkerError, WorkerResult,
     };
     use rusqlite::Connection;
     use std::collections::BTreeSet;
@@ -711,6 +729,8 @@ mod tests {
                 max_tasks: None,
                 idle_exit_secs: None,
                 poll_ms: 500,
+                nudge_after_secs: None,
+                nudge_max: None,
             }
         );
         let o = parse_line(
@@ -726,6 +746,8 @@ mod tests {
                 max_tasks: Some(10),
                 idle_exit_secs: Some(30),
                 poll_ms: 250,
+                nudge_after_secs: None,
+                nudge_max: None,
             }
         );
         assert_eq!(parse_line("run --queue q1").unwrap().queue, "q1");
@@ -1322,5 +1344,295 @@ mod tests {
             elapsed >= Duration::from_millis(100),
             "slept between errors: {elapsed:?}"
         );
+    }
+
+    // ---- P6-e2a T5: nudge flag parsing ----
+
+    #[test]
+    fn p6e2a_t5_nudge_flags_parse_pair_and_ranges() {
+        let o = parse_line("run --nudge-after-secs 30 --nudge-max 2").unwrap();
+        assert_eq!((o.nudge_after_secs, o.nudge_max), (Some(30), Some(2)));
+        assert_eq!(
+            parse_line("run --nudge-after-secs 1 --nudge-max 1")
+                .unwrap()
+                .nudge_max,
+            Some(1)
+        );
+        assert_eq!(
+            parse_line("run --nudge-after-secs 86400 --nudge-max 100")
+                .unwrap()
+                .nudge_after_secs,
+            Some(86_400)
+        );
+        for line in [
+            "run --nudge-after-secs 30",
+            "run --nudge-max 2",
+            "run --nudge-after-secs 0 --nudge-max 1",
+            "run --nudge-after-secs 86401 --nudge-max 1",
+            "run --nudge-after-secs x --nudge-max 1",
+            "run --nudge-after-secs 1 --nudge-max 0",
+            "run --nudge-after-secs 1 --nudge-max 101",
+            "run --nudge-after-secs 1 --nudge-max x",
+            "run --nudge-after-secs 1 --nudge-max 1 --nudge-max 2",
+            "run --nudge-after-secs 1 --nudge-after-secs 2 --nudge-max 1",
+        ] {
+            assert!(parse_line(line).is_err(), "{line}");
+        }
+        for line in ["run --nudge-after-secs 30", "run --nudge-max 2"] {
+            assert!(
+                parse_line(line)
+                    .unwrap_err()
+                    .contains("must be given together"),
+                "{line}"
+            );
+        }
+        assert!(
+            parse_line("run --nudge-after-secs 1 --nudge-max 1 --nudge-max 2")
+                .unwrap_err()
+                .contains("duplicate flag --nudge-max")
+        );
+        assert!(
+            parse_line("run --nudge-after-secs 1 --nudge-after-secs 2 --nudge-max 1")
+                .unwrap_err()
+                .contains("duplicate flag --nudge-after-secs")
+        );
+        // A bad supervisor flag is a usage error (exit 2): main maps the parse error to
+        // `ExitCode::PolicyBlock` (2); the pair check returns the same `Err(String)`.
+        assert_eq!(ExitCode::PolicyBlock.code(), 2);
+    }
+
+    /// A cadence that advances 300 ms per read: a 1 s stall fires without hitting the
+    /// 5 s heartbeat renewal, so nudges are not pre-empted by `Renewed`.
+    struct StepMs(AtomicU64);
+
+    impl CadenceClock for StepMs {
+        fn now_ms(&self) -> u64 {
+            self.0.fetch_add(300, Ordering::SeqCst)
+        }
+    }
+
+    fn nudge_payloads(db: &Connection, id: i64) -> Vec<serde_json::Value> {
+        chela_context::ledger::events_of_kind(db, id, EventKind::Nudge)
+            .expect("nudge events")
+            .into_iter()
+            .map(|r| serde_json::from_str(&r.payload_json).expect("nudge payload json"))
+            .collect()
+    }
+
+    fn run_nudge_script(
+        tag: &str,
+        flags: &str,
+        worker: FakeWorker,
+    ) -> (SupervisorExit, String, i64, PathBuf, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir, tag);
+        let cwd = cwd_for(&dir);
+        let id = {
+            let mut conn = open(&path);
+            submit(&mut conn, &cwd, "q", "{}", 3)
+        };
+        let ceiling = ceiling();
+        let conn = Connection::open(&path).unwrap();
+        let cadence = StepMs(AtomicU64::new(0));
+        let token = CancellationToken::new();
+        let idle_clock = StepClock(AtomicU64::new(0));
+        let mut err: Vec<u8> = Vec::new();
+        let options = parse_line(&format!("run --once {flags}")).unwrap();
+        let exit = run_with(
+            &options,
+            conn,
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+            &token,
+            &idle_clock,
+            GRACE,
+            &no_secrets(),
+            &mut err,
+        );
+        (exit, String::from_utf8(err).unwrap(), id, path, dir)
+    }
+
+    fn stalled(n: usize) -> Vec<Liveness> {
+        vec![Liveness::Alive { progressed: false }; n]
+    }
+
+    // ---- P6-e2a T6 ----
+
+    #[test]
+    fn p6e2a_t6_nudge_flags_record_and_log_m_unsupported_nudges() {
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(&stalled(8), completed()));
+        let (exit, text, id, path, _dir) =
+            run_nudge_script("p6e2a-t6", "--nudge-after-secs 1 --nudge-max 2", worker);
+        assert_eq!(exit, SupervisorExit::Code(ExitCode::Clean), "{text}");
+        let db = Connection::open(&path).unwrap();
+        let events = nudge_payloads(&db, id);
+        assert_eq!(events.len(), 2, "ledger has M nudge events: {text}");
+        for (i, payload) in events.iter().enumerate() {
+            let n = u64::try_from(i + 1).unwrap();
+            assert_eq!(payload["n"], serde_json::json!(n), "{payload}");
+            assert_eq!(
+                payload["outcome"],
+                serde_json::json!("unsupported"),
+                "{payload}"
+            );
+        }
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains(" nudged ")).collect();
+        assert_eq!(lines.len(), 2, "stderr has M nudge lines: {text}");
+        for (k, line) in lines.iter().enumerate() {
+            let want = format!(
+                "[chela] supervisor: task {id} nudged (n={}, outcome=unsupported)",
+                k + 1
+            );
+            assert_eq!(*line, want, "{text}");
+        }
+        assert!(text.contains(&format!("task {id} completed")), "{text}");
+    }
+
+    // ---- P6-e2a T7 ----
+
+    #[test]
+    fn p6e2a_t7_no_flags_no_nudge_events_or_lines_and_stderr_matches_main() {
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(&stalled(8), completed()));
+        let (exit, text, id, path, _dir) = run_nudge_script("p6e2a-t7", "", worker);
+        assert_eq!(exit, SupervisorExit::Code(ExitCode::Clean), "{text}");
+        let db = Connection::open(&path).unwrap();
+        assert!(
+            nudge_payloads(&db, id).is_empty(),
+            "no nudge events without flags"
+        );
+        assert!(
+            !text.contains("nudged"),
+            "no nudge line without flags: {text}"
+        );
+        // The same script on main (no nudge policy) prints only the completed line.
+        assert_eq!(text, format!("[chela] supervisor: task {id} completed\n"));
+    }
+
+    // ---- P6-e2a T8 ----
+
+    #[test]
+    fn p6e2a_t8_failed_nudge_logs_token_only_no_worker_text() {
+        let secret = "sk-ant-SECRET free text";
+        let worker = FakeWorker::new("fake")
+            .with_nudge_outcome(NudgeOutcome::Failed(secret.to_owned()))
+            .script(FakeDispatch::result(&stalled(4), completed()));
+        let (exit, text, id, path, _dir) =
+            run_nudge_script("p6e2a-t8", "--nudge-after-secs 1 --nudge-max 1", worker);
+        assert_eq!(exit, SupervisorExit::Code(ExitCode::Clean), "{text}");
+        assert!(
+            text.contains(&format!(
+                "[chela] supervisor: task {id} nudged (n=1, outcome=failed)"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("outcome=failed("), "token only: {text}");
+        assert!(!text.contains("SECRET"), "secret in stderr: {text}");
+        assert!(!text.contains("free text"), "worker text in stderr: {text}");
+        let db = Connection::open(&path).unwrap();
+        let events =
+            chela_context::ledger::events_of_kind(&db, id, EventKind::Nudge).expect("nudge events");
+        assert_eq!(events.len(), 1, "one nudge event");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&events[0].payload_json).unwrap()["outcome"],
+            serde_json::json!("failed")
+        );
+        assert!(!events[0].payload_json.contains("SECRET"));
+        assert!(!events[0].payload_json.contains("free text"));
+        let row: String = db
+            .query_row(
+                "SELECT payload_json FROM ledger_events WHERE task_id=?1 AND kind='nudge'",
+                [id],
+                |r| r.get(0),
+            )
+            .expect("nudge row payload");
+        assert!(
+            !row.contains("SECRET") && !row.contains("free text"),
+            "{row}"
+        );
+        drop(db);
+        let raw = std::fs::read(&path).expect("read db file");
+        let needle_secret = b"SECRET";
+        let needle_text = b"free text";
+        assert!(
+            !raw.windows(needle_secret.len()).any(|w| w == needle_secret),
+            "secret found in the DB file bytes"
+        );
+        assert!(
+            !raw.windows(needle_text.len()).any(|w| w == needle_text),
+            "worker text found in the DB file bytes"
+        );
+    }
+
+    // ---- P6-e2a T10: a nudge on a lease-renewal tick is logged once ----
+
+    /// A cadence that advances 1 s per read: four `progressed` probes keep the stall
+    /// window fresh until the fifth tick, where the 1 s nudge and the 5 s heartbeat
+    /// renewal fall due together.
+    struct StepSec(AtomicU64);
+
+    impl CadenceClock for StepSec {
+        fn now_ms(&self) -> u64 {
+            self.0.fetch_add(1_000, Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn p6e2a_t10_nudge_on_renewal_tick_logs_and_records_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir, "p6e2a-t10");
+        let cwd = cwd_for(&dir);
+        let id = {
+            let mut conn = open(&path);
+            submit(&mut conn, &cwd, "q", "{}", 3)
+        };
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[
+                Liveness::Alive { progressed: true },
+                Liveness::Alive { progressed: true },
+                Liveness::Alive { progressed: true },
+                Liveness::Alive { progressed: true },
+                Liveness::Alive { progressed: false },
+            ],
+            completed(),
+        ));
+        let conn = Connection::open(&path).unwrap();
+        let cadence = StepSec(AtomicU64::new(0));
+        let idle_clock = StepClock(AtomicU64::new(0));
+        let token = CancellationToken::new();
+        let mut err: Vec<u8> = Vec::new();
+        let exit = run_with(
+            &parse_line("run --once --nudge-after-secs 1 --nudge-max 1").unwrap(),
+            conn,
+            &ceiling(),
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+            &token,
+            &idle_clock,
+            GRACE,
+            &no_secrets(),
+            &mut err,
+        );
+        let text = String::from_utf8(err).unwrap();
+        assert_eq!(exit, SupervisorExit::Code(ExitCode::Clean), "{text}");
+        let db = Connection::open(&path).unwrap();
+        let events = nudge_payloads(&db, id);
+        assert_eq!(events.len(), 1, "one nudge ledger event: {text}");
+        assert_eq!(events[0]["n"], serde_json::json!(1));
+        assert_eq!(events[0]["outcome"], serde_json::json!("unsupported"));
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains(" nudged ")).collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "the renewal-tick nudge is logged once: {text}"
+        );
+        assert_eq!(
+            lines[0],
+            format!("[chela] supervisor: task {id} nudged (n=1, outcome=unsupported)"),
+            "{text}"
+        );
+        assert!(text.contains(&format!("task {id} completed")), "{text}");
     }
 }
