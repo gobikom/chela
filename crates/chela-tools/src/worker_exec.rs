@@ -10,7 +10,10 @@
 //! command. Each dispatch runs on its own named std thread (`chela-exec-<task_id>`) and yields
 //! exactly one [`Collected::Result`] with a token `exit_reason` and `cost.usd == None` whenever
 //! the child did not exit by itself. `heartbeat` reports real output growth so P6-e2 can tell a
-//! working child from a stalled one.
+//! working child from a stalled one. The stdout/stderr caps and progress are `fstat`s of the
+//! parent-held descriptors, so unlinking or replacing the log paths cannot dodge them; a child
+//! writing large files elsewhere inside its granted roots is for the sandbox/OS disk quota, not
+//! this cap.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -28,7 +31,7 @@ use chela_kernel::worker::{Collected, Job, Liveness, Worker, WorkerError};
 use chela_providers::process_group::TrackedGroup;
 
 use crate::budget::ProactiveBudget;
-use crate::exec_kind::{validate_model, ExecKind, ExecPaths, ExecSpec};
+use crate::exec_kind::{validate_model, ExecKind, ExecPaths, ExecSpec, RESULT_MAX};
 use crate::subagent::{self, Scratch, STALL};
 use crate::worker_inproc::{normalize_result, synthetic_result};
 
@@ -130,7 +133,9 @@ fn validate_spec(spec: &ExecSpec) -> Result<(), WorkerError> {
 const STDOUT_CAP: u64 = 8 * 1024 * 1024;
 const STDERR_CAP: u64 = 8 * 1024 * 1024;
 
-/// The sizes of the three child-written files. The child controls these paths, so a size is
+/// The sizes of the three child-written files. The child controls the paths, so the stdout and
+/// stderr sizes are `fstat`s of the parent-held descriptors (never a `stat` of the path, which
+/// the child can unlink, rename or replace); the result file has no held descriptor, so it is
 /// read with `symlink_metadata` and only a regular file counts: a symlink or special file is 0.
 struct Watched {
     stdout: u64,
@@ -139,36 +144,45 @@ struct Watched {
 }
 
 impl Watched {
-    fn read(paths: &ExecPaths) -> Self {
-        let len = |path: &std::path::Path| {
-            std::fs::symlink_metadata(path)
-                .ok()
-                .filter(|meta| meta.file_type().is_file())
-                .map_or(0, |meta| meta.len())
-        };
+    fn read(paths: &ExecPaths, logs: &Logs) -> Self {
+        let held = |file: &std::fs::File| file.metadata().map_or(0, |meta| meta.len());
+        let result = std::fs::symlink_metadata(&paths.result_file)
+            .ok()
+            .filter(|meta| meta.file_type().is_file())
+            .map_or(0, |meta| meta.len());
         Self {
-            stdout: len(&paths.stdout_file),
-            stderr: len(&paths.stderr_file),
-            result: len(&paths.result_file),
+            stdout: held(&logs.stdout),
+            stderr: held(&logs.stderr),
+            result,
         }
     }
 
+    /// Total watched bytes; result bytes past [`RESULT_MAX`] are never progress.
     fn total(&self) -> u64 {
         self.stdout
             .saturating_add(self.stderr)
-            .saturating_add(self.result)
+            .saturating_add(self.result.min(RESULT_MAX as u64))
     }
 
-    /// The first log past its cap, named.
+    /// The first file past its cap, named.
     fn over_cap(&self) -> Option<&'static str> {
         if self.stdout > STDOUT_CAP {
             Some("stdout")
         } else if self.stderr > STDERR_CAP {
             Some("stderr")
+        } else if self.result > RESULT_MAX as u64 {
+            Some("result")
         } else {
             None
         }
     }
+}
+
+/// The parent's own handles on the child's stdout/stderr logs, opened before the spawn (the
+/// child gets a `try_clone`): their size is the truth whatever the child does to the paths.
+struct Logs {
+    stdout: std::fs::File,
+    stderr: std::fs::File,
 }
 
 /// How the wait ended: the child exited by itself, or the worker stopped it (its result is
@@ -278,11 +292,13 @@ fn with_note(mut summary: String, note: Option<String>) -> String {
 /// The wait loop of one spawned child: poll every [`subagent::POLL`]; stop on exit, cancel,
 /// an output cap or a stall. The stall timer resets only when the total watched bytes grow past
 /// their high-water mark, so a file that shrinks or oscillates is never progress.
+#[allow(clippy::too_many_arguments)] // one wait loop; its inputs are all distinct
 fn supervise(
     child: &mut std::process::Child,
     guard: &mut subagent::PanicKillGuard,
     job: &Job,
     paths: &ExecPaths,
+    logs: &Logs,
     cancel: &CancellationToken,
     progress: &AtomicU64,
     stall: Duration,
@@ -291,7 +307,7 @@ fn supervise(
     let mut last_progress = Instant::now();
     let mut high_water = 0u64;
     loop {
-        let watched = Watched::read(paths);
+        let watched = Watched::read(paths, logs);
         if let Some(which) = watched.over_cap() {
             let note = stop(child, pgid, guard);
             let summary = with_note(format!("{which} exceeded the output cap"), note);
@@ -337,6 +353,7 @@ struct Run<K: ExecKind> {
     kind: Arc<K>,
     job: Job,
     paths: ExecPaths,
+    logs: Logs,
     scratch: Scratch,
     prepared: PreparedSpawn,
     request: SpawnRequest,
@@ -356,6 +373,7 @@ fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
         kind,
         job,
         paths,
+        logs,
         scratch,
         prepared,
         request,
@@ -394,7 +412,7 @@ fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
     let mut guard = subagent::PanicKillGuard::new(pid);
     let ended = match TrackedGroup::new(pid) {
         Ok(_group) => supervise(
-            &mut child, &mut guard, &job, &paths, &cancel, &progress, stall,
+            &mut child, &mut guard, &job, &paths, &logs, &cancel, &progress, stall,
         ),
         Err(refused) => {
             let note = stop(&mut child, pid as i32, &mut guard);
@@ -458,6 +476,13 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
             .map_err(|e| WorkerError::Spawn(format!("cannot create stdout log: {e}")))?;
         let stderr = std::fs::File::create(&paths.stderr_file)
             .map_err(|e| WorkerError::Spawn(format!("cannot create stderr log: {e}")))?;
+        let clone = |file: &std::fs::File, what: &str| {
+            file.try_clone()
+                .map_err(|e| WorkerError::Spawn(format!("cannot duplicate {what} log: {e}")))
+        };
+        let child_stdout = clone(&stdout, "stdout")?;
+        let child_stderr = clone(&stderr, "stderr")?;
+        let logs = Logs { stdout, stderr };
         let invocation = self.kind.invocation(&spec, &paths, job);
         let args: Vec<OsString> = invocation
             .flags
@@ -472,8 +497,8 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
             // `SpawnRequest::cwd` unset too, so the child inherits the supervisor's cwd.
             cwd: None,
             stdin: Some(Stdio::null()),
-            stdout: Some(Stdio::from(stdout)),
-            stderr: Some(Stdio::from(stderr)),
+            stdout: Some(Stdio::from(child_stdout)),
+            stderr: Some(Stdio::from(child_stderr)),
             #[cfg(unix)]
             process_group: Some(0),
             die_with_parent: true,
@@ -487,6 +512,7 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
             kind: Arc::clone(&self.kind),
             job: job.clone(),
             paths,
+            logs,
             scratch,
             prepared,
             request,
@@ -881,14 +907,20 @@ mod tests {
             .expect("dispatch");
         let result = wait_result(&mut worker, &handle);
         assert_eq!(result.status, WorkerStatus::Error, "{result:?}");
-        assert_eq!(result.exit_reason, "undecodable_result", "{result:?}");
-        assert!(
-            result.summary.contains("exceeds 262144 bytes"),
-            "{result:?}"
-        );
-        // The fstat size check refuses it before any read; the read cap (`read_bounded`, tested
-        // in exec_kind) is the separate bound for a file that grows after the check.
-        assert!(!result.summary.contains("read stopped"), "{result:?}");
+        // Racy by design: the supervisor's poll usually catches the oversized file first
+        // (`output_cap`); a child that exits first reaches the decoder's own size check.
+        match result.exit_reason.as_str() {
+            "output_cap" => {}
+            "undecodable_result" => {
+                assert!(
+                    result.summary.contains("exceeds 262144 bytes"),
+                    "{result:?}"
+                );
+                assert!(!result.summary.contains("read stopped"), "{result:?}");
+            }
+            other => panic!("unexpected exit_reason {other}: {result:?}"),
+        }
+        assert_eq!(result.cost.usd, None, "{result:?}");
     }
 
     /// T7: a silent sleeper is killed at the stall limit -> `Error "timeout"`, unknown cost,
@@ -1363,14 +1395,13 @@ mod tests {
         let _ = wait_result(&mut worker, &handle);
     }
 
-    /// T25 (R1 M2): `Watched::read` counts only regular files: a directory, a symlink and a
-    /// missing file are 0.
+    /// T25 (R1 M2, R2): the result size counts only a regular file (a symlink is 0); stdout
+    /// and stderr sizes come from the held descriptors even when a directory sits at their path.
     #[test]
     fn p4b_t25_watched_counts_only_regular_files() {
         let f = Fixture::new("p4b-t25", "exit 0");
         let dir = f.dir.join("watched");
-        std::fs::create_dir_all(dir.join("stdout.log")).expect("dir as stdout");
-        std::fs::write(dir.join("stderr.log"), "12345").expect("stderr");
+        std::fs::create_dir_all(dir.join("stdout.log")).expect("dir at the stdout path");
         std::fs::write(dir.join("real"), "xxxxxxxxxx").expect("target");
         std::os::unix::fs::symlink(dir.join("real"), dir.join("result.json")).expect("link");
         let paths = ExecPaths {
@@ -1379,8 +1410,66 @@ mod tests {
             stdout_file: dir.join("stdout.log"),
             stderr_file: dir.join("stderr.log"),
         };
-        let watched = Watched::read(&paths);
+        let held = |name: &str, body: &str| {
+            let file = std::fs::File::create(dir.join(name)).expect("held file");
+            std::fs::write(dir.join(name), body).expect("body");
+            file
+        };
+        let logs = Logs {
+            stdout: held("held-out", ""),
+            stderr: held("held-err", "12345"),
+        };
+        let watched = Watched::read(&paths, &logs);
         assert_eq!((watched.stdout, watched.stderr, watched.result), (0, 5, 0));
         assert_eq!(watched.total(), 5);
+    }
+
+    /// T26 (R2 I1): a child that unlinks, renames or symlinks over its own `stdout.log`, then
+    /// writes past the cap, is still `Error "output_cap"`: the cap reads the held descriptor.
+    #[test]
+    fn p4b_t26_cap_survives_the_child_unlinking_or_replacing_the_log() {
+        let over = STDOUT_CAP + 1024;
+        for (tag, dodge) in [
+            ("p4b-t26-rm", "rm -f \"$S/stdout.log\""),
+            (
+                "p4b-t26-mv",
+                "mv \"$S/stdout.log\" \"$S/moved.log\"; : > \"$S/stdout.log\"",
+            ),
+            (
+                "p4b-t26-ln",
+                "rm -f \"$S/stdout.log\"; ln -s /dev/null \"$S/stdout.log\"",
+            ),
+        ] {
+            let f = Fixture::new(
+                tag,
+                &format!(
+                    "{BIND}echo $$ > \"$D/pid\"\nS=\"$(dirname \"$R\")\"\n{dodge}\nhead -c {over} /dev/zero\nexec sleep 30\n"
+                ),
+            );
+            let result = run_to_result(&f, 26, None);
+            assert_eq!(result.status, WorkerStatus::Error, "{tag}: {result:?}");
+            assert_eq!(result.exit_reason, "output_cap", "{tag}: {result:?}");
+            assert_eq!(result.cost.usd, None, "{tag}: {result:?}");
+            assert_reaped(&f);
+        }
+    }
+
+    /// T27 (R2 I2): a result file that grows past `RESULT_MAX` is terminal `output_cap` well
+    /// before the stall limit, and its bytes past the cap are never progress.
+    #[test]
+    fn p4b_t27_result_file_past_its_cap_is_output_cap() {
+        let f = Fixture::new(
+            "p4b-t27",
+            &format!(
+                "{BIND}echo $$ > \"$D/pid\"\nwhile :; do head -c 65536 /dev/zero >> \"$R\"; sleep 0.05; done\n"
+            ),
+        );
+        let started = Instant::now();
+        let result = run_to_result(&f, 27, Some(Duration::from_secs(30)));
+        assert_eq!(result.status, WorkerStatus::Error, "{result:?}");
+        assert_eq!(result.exit_reason, "output_cap", "{result:?}");
+        assert_eq!(result.cost.usd, None, "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(15), "not the stall");
+        assert_reaped(&f);
     }
 }
