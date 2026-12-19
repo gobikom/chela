@@ -7145,4 +7145,143 @@ mod tests {
             assert_eq!(r.unwrap_err().kind().as_str(), "unreadable_field");
         }
     }
+
+    // ---- chela#205: holder-guarded `append_event_held` at the ledger level ----
+
+    /// A fresh task leased and started at the clock's time, with its lease.
+    fn held(db: &mut Connection, clock: &FakeClock) -> Lease {
+        add(db, "{}", 3);
+        let l = take(db, clock).lease;
+        lg(db, clock).start(&l).unwrap();
+        l
+    }
+
+    /// Append a `gate_decision` through `append_event_held`.
+    fn held_ev(
+        db: &mut Connection,
+        clock: &FakeClock,
+        lease: &Lease,
+        key: &str,
+    ) -> Result<Appended, LedgerError> {
+        lg(db, clock).append_event_held(lease, EventKind::GateDecision, "{}", None, key, "sup")
+    }
+
+    /// #205 (Medium): the token conjunct of the holder check: a lease with the right task,
+    /// attempt and expiry but another token is `StaleLease` and writes nothing, while the
+    /// real holder appends. (Removing the token comparison lets the forged append through.)
+    #[test]
+    fn append_event_held_token_mismatch_is_stale_lease() {
+        let mut db = open("ev-held-token");
+        let clock = FakeClock::new(1_000);
+        let lease = held(&mut db, &clock);
+        let before = events(&db, lease.task_id).unwrap();
+        let mut forged = lease.clone();
+        forged.token.push('0');
+        assert_ne!(forged.token, lease.token);
+        is(held_ev(&mut db, &clock, &forged, "k"), "StaleLease");
+        assert_eq!(
+            events(&db, lease.task_id).unwrap(),
+            before,
+            "nothing written"
+        );
+        assert!(matches!(
+            held_ev(&mut db, &clock, &lease, "k"),
+            Ok(Appended::Appended { .. })
+        ));
+    }
+
+    /// #205 (Medium): the attempt conjunct of the holder check: a lease with the right
+    /// token and expiry but another attempt is `StaleLease` and writes nothing. (Removing
+    /// the attempt comparison lets a forged attempt append.)
+    #[test]
+    fn append_event_held_attempt_mismatch_is_stale_lease() {
+        let mut db = open("ev-held-attempt");
+        let clock = FakeClock::new(1_000);
+        let lease = held(&mut db, &clock);
+        let before = events(&db, lease.task_id).unwrap();
+        for attempt in [lease.attempt + 1, lease.attempt - 1] {
+            let mut forged = lease.clone();
+            forged.attempt = attempt;
+            is(held_ev(&mut db, &clock, &forged, "k"), "StaleLease");
+            assert_eq!(
+                events(&db, lease.task_id).unwrap(),
+                before,
+                "attempt {attempt}"
+            );
+        }
+        assert!(matches!(
+            held_ev(&mut db, &clock, &lease, "k"),
+            Ok(Appended::Appended { .. })
+        ));
+    }
+
+    /// #205 (Medium): the expiry conjunct of the holder check: at the ledger clock the
+    /// lease is expired at `lease_expires_ms == now` (refused) and still held one ms
+    /// before (accepted). (Changing `expires > now` to `>=`, or dropping the expiry
+    /// comparison, turns the boundary case into an append.)
+    #[test]
+    fn append_event_held_expiry_boundary_is_stale_lease() {
+        let mut db = open("ev-held-expiry");
+        let clock = FakeClock::new(1_000);
+        let lease = held(&mut db, &clock);
+        assert_eq!(lease.expires_ms, 2_000);
+        let before = events(&db, lease.task_id).unwrap();
+        for now in [lease.expires_ms, lease.expires_ms + 1] {
+            clock.set(now);
+            is(held_ev(&mut db, &clock, &lease, "k"), "StaleLease");
+            assert_eq!(events(&db, lease.task_id).unwrap(), before, "now={now}");
+        }
+        clock.set(lease.expires_ms - 1);
+        assert!(
+            matches!(
+                held_ev(&mut db, &clock, &lease, "k"),
+                Ok(Appended::Appended { .. })
+            ),
+            "one ms before expiry the holder still appends"
+        );
+        assert_eq!(events(&db, lease.task_id).unwrap().len(), before.len() + 1);
+    }
+
+    /// #205 (Medium): a lease naming an unknown task is `NotFound`; once the task is
+    /// terminal the holder-guarded append is `AlreadyTerminal` even with the matching
+    /// token. Nothing is written in either case.
+    #[test]
+    fn append_event_held_not_found_and_terminal() {
+        let mut db = open("ev-held-missing");
+        let clock = FakeClock::new(1_000);
+        let lease = held(&mut db, &clock);
+        let mut ghost = lease.clone();
+        ghost.task_id = 999_999;
+        let rows = all_events(&db);
+        is(held_ev(&mut db, &clock, &ghost, "k"), "NotFound");
+        assert_eq!(all_events(&db), rows);
+        lg(&mut db, &clock).complete(&lease, done()).unwrap();
+        let rows = all_events(&db);
+        is(held_ev(&mut db, &clock, &lease, "k"), "AlreadyTerminal");
+        assert_eq!(all_events(&db), rows);
+    }
+
+    /// #205 (Medium): dedupe under the guard: the holder's retry of an already-written
+    /// key is `Duplicate` (no new row); a stale lease with the same key (another token or
+    /// expired) is `StaleLease`, never `Duplicate` — the holder check runs before the
+    /// dedupe lookup.
+    #[test]
+    fn append_event_held_duplicate_only_for_the_holder() {
+        let mut db = open("ev-held-dup");
+        let clock = FakeClock::new(1_000);
+        let lease = held(&mut db, &clock);
+        let Ok(Appended::Appended { id: first }) = held_ev(&mut db, &clock, &lease, "k") else {
+            panic!("first append");
+        };
+        let rows = all_events(&db);
+        let again = held_ev(&mut db, &clock, &lease, "k").unwrap();
+        assert_eq!(again, Appended::Duplicate { id: first });
+        assert_eq!(all_events(&db), rows, "duplicate writes nothing");
+        let mut forged = lease.clone();
+        forged.token.push('0');
+        is(held_ev(&mut db, &clock, &forged, "k"), "StaleLease");
+        clock.set(lease.expires_ms);
+        is(held_ev(&mut db, &clock, &lease, "k"), "StaleLease");
+        assert_eq!(all_events(&db), rows);
+    }
 }
