@@ -277,8 +277,9 @@ fn sanitize_decision(decision: GateDecision) -> GateDecision {
 
 /// One printable line of at most [`REASON_MAX_BYTES`] bytes: control characters,
 /// bidi controls, line/paragraph separators, BOM and invisible format characters become
-/// spaces, and the cap never splits a UTF-8 character.
-fn sanitize_reason(reason: &str) -> String {
+/// spaces, and the cap never splits a UTF-8 character. Public so the human approval CLI
+/// sanitizes its actor and reason with the same rule.
+pub fn sanitize_reason(reason: &str) -> String {
     let mut out = String::new();
     for ch in reason.chars() {
         let ch = if ch.is_control() || is_invisible_format(ch) {

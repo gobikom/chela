@@ -705,6 +705,18 @@ ledger prints `no task ledger in <path>`: exit 0 for `list` (`[]` with `--json`)
 Any other failure (unreadable cwd, half-present ledger, a read or write error) exits non-zero
 with the failing step and its redacted cause on stderr.
 
+`chela tasks approve <id> [--actor NAME]` and `chela tasks deny <id> [--reason TEXT]
+[--actor NAME]` act on a task blocked at a gate point (`awaiting_approval:gate:dispatch:<id>`
+or `awaiting_approval:gate:accept:<id>`). They record one human `gate_decision` ledger event
+(idempotency key `gate:human:<point>:<blocked dispatch id>`, actor/reason sanitized and
+capped at 200 bytes, actor defaulting to `$USER` then `operator`) and re-queue the task. The
+supervisor consumes the verdict once at that point without asking the gates: an approval
+lets the dispatch proceed (at the Accept point it applies to the re-run's Done result after
+the block lost the earlier result); a denial fails the task with
+`gate_denied:human:<reason>`. Any other status or blocked reason is refused with no write,
+and irreversible-point approval is not supported yet (P5-c2). A repeated approve/deny is
+idempotent (`already re-queued`).
+
 ภาษาไทย — `chela tasks` อ่าน task ledger ใน `sessions.db` แบบอ่านอย่างเดียว (ไม่สร้าง ไม่เขียน
 ไม่ล็อก) `list` แสดงงานละบรรทัด ใหม่สุดก่อน (ค่าเริ่มต้น 50) `show` เพิ่ม spec ผลลัพธ์ และ event
 เห็นเฉพาะงานที่ส่งจากไดเรกทอรีนี้เว้นแต่ใส่ `--all-cwd` ไม่พิมพ์ lease token หรือ payload ของ event

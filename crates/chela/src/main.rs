@@ -100,6 +100,8 @@ USAGE:
     chela sessions show <id> [--all-cwd] [--full]
     chela tasks list [--status S] [--batch B] [--queue Q] [--limit N] [--all-cwd] [--json]
     chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
+    chela tasks approve <id> [--actor NAME]      # approve a gate-blocked task (re-queues it)
+    chela tasks deny <id> [--reason TEXT] [--actor NAME]  # deny a gate-blocked task (re-queues it)
     chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
     chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
