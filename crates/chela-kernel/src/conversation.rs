@@ -2929,6 +2929,7 @@ pub struct ConversationRuntime<C, T> {
     api_client: C,
     tool_executor: T,
     policy_engine: Box<dyn PolicyEngine>,
+    ledger_supervised: bool,
     /// chela#651 P1b: the human channel, shared with the `agent/` bridge. Empty
     /// (every mode but `--approval-channel`) it is `PolicyEngine::check` — never wait.
     approvals: std::sync::Arc<ApprovalChannel>,
@@ -3241,6 +3242,9 @@ where
             api_client,
             tool_executor,
             policy_engine: policy_engine.into(),
+            ledger_supervised: ledger_supervised(
+                std::env::var_os("CHELA_PARENT_CALL_ID").as_deref(),
+            ),
             approvals: std::sync::Arc::default(),
             hook_engine: None,
             compact_transcript_dir: None,
@@ -3875,13 +3879,31 @@ where
         ctx: Option<&PolicyContext>,
     ) -> (PolicyDecision, String) {
         let observer = &mut self.observer;
-        self.approvals.decide(
+        let (decision, input) = self.approvals.decide(
             self.policy_engine.as_ref(),
             tool_name,
             input,
             ctx,
             &mut |request| observer.on_approval_request(request),
-        )
+        );
+        // Classify the effective input after any edit and all approval answers.
+        if self.ledger_supervised
+            && chela_policy::is_command_tool(tool_name)
+            && matches!(decision, PolicyDecision::Allow)
+        {
+            if let Ok(parsed) = serde_json::from_str(&input) {
+                if let Some(action) = chela_policy::irreversible_action(tool_name, &parsed) {
+                    return (
+                        PolicyDecision::Deny {
+                            policy_id: "gate.irreversible".into(),
+                            reason: format!("irreversible_requires_human:{action}"),
+                        },
+                        input,
+                    );
+                }
+            }
+        }
+        (decision, input)
     }
 
     /// chela#750: runs of two or more consecutive batchable calls, keyed by the id of the
@@ -8363,6 +8385,10 @@ fn apply_task_phase(
         state.phase = target;
     }
     (format!("Task phase: {}", target.as_str()), false, true)
+}
+
+fn ledger_supervised(call_id: Option<&std::ffi::OsStr>) -> bool {
+    call_id.is_some_and(|id| id.as_encoded_bytes().starts_with(b"ledger-"))
 }
 
 /// chela#1432: the `policy_evaluated` input summary. The registered values are masked
@@ -21821,6 +21847,8 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
     mod approvals {
         use super::*;
         use crate::approval::{ApprovalAnswer, ApprovalGate, ApprovalRequest, DenyCause};
+        use crate::conversation::ToolUse;
+        use std::collections::BTreeMap;
         use std::collections::VecDeque;
         use std::rc::Rc;
         use std::sync::{Arc, Mutex};
@@ -21931,6 +21959,241 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
 
         fn bash(command: &str) -> String {
             serde_json::json!({ "command": command }).to_string()
+        }
+
+        const PUSH: &str = "git push origin feat";
+        const IRREVERSIBLE: &str = "gate.irreversible";
+        const CANARY: &str = "SyntheticRegisteredCanary51";
+
+        #[derive(Default)]
+        struct GateExec {
+            ran: Vec<String>,
+            batches: usize,
+        }
+        impl ToolExecutor for GateExec {
+            fn execute(&mut self, tool: &str, input: &str) -> Result<String, ToolError> {
+                self.ran.push(format!("{tool}:{input}"));
+                Ok("ran".into())
+            }
+            fn batches(&self, _: &str) -> bool {
+                true
+            }
+            fn execute_batch(&mut self, calls: &[ToolUse]) -> Vec<Result<String, ToolError>> {
+                self.batches += 1;
+                calls
+                    .iter()
+                    .map(|(_, tool, input)| self.execute(tool, input))
+                    .collect()
+            }
+            fn display_redactor(&self) -> Option<chela_context::redactor::SecretRedactor> {
+                Some(chela_context::redactor::SecretRedactor::new(
+                    &std::collections::HashMap::from([("TOKEN".into(), CANARY.into())]),
+                ))
+            }
+        }
+        impl SkillPreparer for GateExec {
+            fn prepare_skill(&self, _: &str) -> Result<SkillExecution, ToolError> {
+                let raw_content = format!("```bash run\n{PUSH}\n```\n");
+                Ok(SkillExecution {
+                    steps: crate::skill_engine::parse_skill(&raw_content),
+                    raw_content,
+                    args: BTreeMap::new(),
+                    has_bash_steps: true,
+                })
+            }
+        }
+
+        fn gate_runtime(
+            tools: Vec<(&'static str, &'static str, String)>,
+            ledger: bool,
+        ) -> ConversationRuntime<ToolsThenText, GateExec> {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                ToolsThenText { tools, calls: 0 },
+                GateExec::default(),
+                Box::new(chela_policy::GitSafetyPolicy) as Box<dyn PolicyEngine>,
+                vec![],
+            );
+            runtime.ledger_supervised = crate::conversation::ledger_supervised(
+                ledger.then_some(std::ffi::OsStr::new("ledger-1-d")),
+            );
+            runtime
+        }
+
+        fn assert_irreversible(d: PolicyDecision) {
+            assert!(
+                matches!(d, PolicyDecision::Deny { ref policy_id, ref reason }
+                if policy_id == IRREVERSIBLE && reason == "irreversible_requires_human:git_push"),
+                "{d:?}"
+            );
+        }
+
+        #[test]
+        fn p5c2a_t3_supervised_push_denied() {
+            let mut runtime = gate_runtime(vec![("one", "bash", bash(PUSH))], true);
+            let result = runtime.run_turn("go").unwrap();
+            assert!(runtime.tool_executor.ran.is_empty());
+            assert!(
+                matches!(&result.tool_results[0].blocks[0], ContentBlock::ToolResult { is_error: true, output, .. }
+                if output == "irreversible_requires_human:git_push")
+            );
+        }
+
+        #[test]
+        fn p5c2a_supervised_monitor_start_denied() {
+            let mut runtime = gate_runtime(vec![("one", "monitor_start", bash(PUSH))], true);
+            let result = runtime.run_turn("go").unwrap();
+            assert!(runtime.tool_executor.ran.is_empty());
+            assert!(
+                matches!(&result.tool_results[0].blocks[0], ContentBlock::ToolResult { is_error: true, output, .. }
+                if output == "irreversible_requires_human:git_push")
+            );
+            assert_irreversible(
+                runtime
+                    .decide_with_approval("monitor_start", bash(PUSH), None)
+                    .0,
+            );
+        }
+
+        #[test]
+        fn p5c2a_runtime_reads_parent_call_id() {
+            const KEY: &str = "CHELA_PARENT_CALL_ID";
+            struct Restore(Option<std::ffi::OsString>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    match &self.0 {
+                        Some(old) => std::env::set_var(KEY, old),
+                        None => std::env::remove_var(KEY),
+                    }
+                }
+            }
+            let _lock = crate::test_env_lock();
+            let _restore = Restore(std::env::var_os(KEY));
+            for id in ["ledger-1-d", "call-x"] {
+                std::env::set_var(KEY, id);
+                let mut runtime = ConversationRuntime::new(
+                    Session::new(),
+                    ToolsThenText {
+                        tools: vec![],
+                        calls: 0,
+                    },
+                    GateExec::default(),
+                    Box::new(chela_policy::GitSafetyPolicy) as Box<dyn PolicyEngine>,
+                    vec![],
+                );
+                let decision = runtime.decide_with_approval("bash", bash(PUSH), None).0;
+                if id.starts_with("ledger-") {
+                    assert_irreversible(decision);
+                } else {
+                    assert!(matches!(decision, PolicyDecision::Allow));
+                }
+            }
+        }
+
+        #[test]
+        fn p5c2a_t4_unsupervised_unchanged() {
+            for call_id in [None, Some("call-x"), Some("ledgerX")] {
+                let mut runtime = gate_runtime(vec![("one", "bash", bash(PUSH))], false);
+                runtime.ledger_supervised =
+                    crate::conversation::ledger_supervised(call_id.map(std::ffi::OsStr::new));
+                runtime.run_turn("go").unwrap();
+                assert_eq!(
+                    runtime.tool_executor.ran,
+                    [format!("bash:{}", bash(PUSH))],
+                    "{call_id:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn p5c2a_t5_session_allow_does_not_preempt() {
+            let gate = Gate::answering(vec![ApprovalAnswer::AllowSession]);
+            let mut runtime = gate_runtime(vec![], true)
+                .with_policy_engine(engine())
+                .with_approval_gate(Box::new(gate.clone()));
+            assert_irreversible(runtime.decide_with_approval("bash", bash(PUSH), None).0);
+            assert_irreversible(runtime.decide_with_approval("bash", bash(PUSH), None).0);
+            assert_eq!(
+                gate.asked().len(),
+                1,
+                "second call used the session pre-answer"
+            );
+        }
+
+        #[test]
+        fn p5c2a_t6_batch_path_gated() {
+            let mut runtime = gate_runtime(
+                vec![
+                    ("a", "read_file", "{}".into()),
+                    ("b", "bash", bash(PUSH)),
+                    ("c", "read_file", "{}".into()),
+                ],
+                true,
+            );
+            runtime.run_turn("go").unwrap();
+            assert_eq!(runtime.tool_executor.batches, 1);
+            assert_eq!(runtime.tool_executor.ran, ["read_file:{}", "read_file:{}"]);
+        }
+
+        #[test]
+        fn p5c2a_t7_skill_bash_gated() {
+            let mut runtime =
+                gate_runtime(vec![("one", "skill", r#"{"skill":"demo"}"#.into())], true);
+            let result = runtime.run_turn("go").unwrap();
+            assert!(runtime.tool_executor.ran.is_empty());
+            assert!(
+                matches!(&result.tool_results[0].blocks[0], ContentBlock::ToolResult { is_error: true, output, .. }
+                if output.contains("irreversible_requires_human:git_push"))
+            );
+        }
+
+        #[test]
+        fn p5c2a_t8_chain_deny_first() {
+            let mut runtime = gate_runtime(vec![], true);
+            let (d, _) = runtime.decide_with_approval("bash", bash("git push origin main"), None);
+            assert!(
+                matches!(d, PolicyDecision::Deny { ref policy_id, .. } if policy_id == "git-safety.push-main"),
+                "{d:?}"
+            );
+        }
+
+        #[test]
+        fn p5c2a_t9_observer_redacted() {
+            #[derive(Default)]
+            struct Events(RefCell<Vec<(String, String, String)>>);
+            impl TurnObserver for Rc<Events> {
+                fn on_policy_evaluated(
+                    &mut self,
+                    tool: &str,
+                    verdict: &str,
+                    id: &str,
+                    _: Option<&str>,
+                    summary: Option<&str>,
+                ) {
+                    if tool == "bash" {
+                        self.0.borrow_mut().push((
+                            verdict.into(),
+                            id.into(),
+                            summary.unwrap_or_default().into(),
+                        ));
+                    }
+                }
+            }
+            let events = Rc::new(Events::default());
+            let mut runtime = gate_runtime(
+                vec![("one", "bash", bash(&format!("{PUSH} {CANARY}")))],
+                true,
+            )
+            .with_observer(Box::new(events.clone()));
+            runtime.run_turn("go").unwrap();
+            let events = events.0.borrow();
+            assert_eq!(events.len(), 1);
+            let (verdict, id, summary) = &events[0];
+            assert_eq!((verdict.as_str(), id.as_str()), ("deny", IRREVERSIBLE));
+            assert!(
+                !summary.contains(CANARY) && summary.contains("REDACTED"),
+                "{summary}"
+            );
         }
 
         struct Run {

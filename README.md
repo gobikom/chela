@@ -773,7 +773,23 @@ child reads mail at its next turn boundary, never mid tool call; mail is a notif
 authority. A child that never reaches a turn boundary is not interrupted. In-process workers have
 no delivery yet and record `unsupported`.
 The supervisor child ceiling is deliberately narrower than the interactive one (fail-closed):
-MCP-discovered tool names and `msg_send` are not included. No policy gate is wired in this phase.
+MCP-discovered tool names and `msg_send` are not included.
+
+### Irreversible actions in supervised children
+
+Ledger-supervised Chela children deny model-requested command tool calls (`bash` and
+`monitor_start`) classified as irreversible, even if normal policy or session approval allows
+them. This covers `git push`, `gh pr merge`, `gh release create/delete/edit/upload`, `gh repo delete`,
+and `gh api` with a write method (POST, PUT, PATCH, DELETE) or field/input flags. The model receives
+`gate.irreversible` and can continue.
+
+This is a best-effort token scan, not a shell security boundary. It recognizes command separators
+(including grouping, command substitution, pipes, backgrounding, and redirection), trims quotes
+at token edges, and skips `gh` repository and hostname options before the action. Over-matching
+is intentional: `git commit -m "fix push logic"` and `git push --dry-run` can both be denied.
+The scan does not resolve variables, quotes or escapes within a token, line continuations, aliases,
+or indirect invocations such as scripts. Ordinary sessions, non-command tools, and foreign workers
+(`exec-claude`) are not covered. Supervisor approval for these actions comes in P5-c2b.
 
 One worker is selected for the whole run. The default (`in-process`) needs no worker file.
 Use `--worker exec-claude --claude-bin /absolute/path/to/claude` for the built-in foreign worker,
