@@ -2,9 +2,10 @@
 //! the fail-closed wrapper at the dispatch, accept-result and irreversible-action
 //! points (PRD row 5, decisions 5 and 7 of `epic43-finish-plan.md`).
 //!
-//! Callers: the Supervisor consults gates at its Dispatch and Accept points through
-//! [`Composed`] (P5-b); the irreversible tool path asks [`GatePoint::Irreversible`]
-//! (P5-c1). The in-process `agent` spawn is not wired yet (P5-d pending).
+//! Callers: the Supervisor consults the gates at its Dispatch and Accept points
+//! through [`Composed`] (P5-b). No production caller asks for
+//! [`GatePoint::Irreversible`] yet, and the in-process `agent` spawn is not wired
+//! (P5-d pending).
 //!
 //! **Contract for implementors:** [`Gate::decide`] is synchronous, pure and
 //! non-blocking. It runs inline on the dispatch/accept path; a gate that blocks
@@ -92,8 +93,11 @@ pub struct GateError(pub String);
 /// A policy gate. Implementations must be `Send + Sync`, pure and non-blocking.
 pub trait Gate: Send + Sync {
     /// Stable token used in audit rows and in error/panic verdicts. Must be unique and
-    /// printable; [`Composed::new`] keeps the first gate of a duplicate id and renames
-    /// later ones to `<id>#<index>`.
+    /// printable; [`Composed::new`] keeps the first gate with an id and renames a later
+    /// duplicate to `<id>#<index>` (`index` is its position in the list), else to
+    /// `<id>#<index>.<n>` for the first `n >= 1` whose name is not another gate's real id.
+    /// A real id equal to the `gate#<index>` fallback a panicking `id()` reports is
+    /// renamed the same way, so names stay unambiguous and deterministic.
     fn id(&self) -> &str;
 
     /// The decision for `ctx`. Returning `Err` or panicking is fail-closed (a `Deny`).
@@ -175,13 +179,13 @@ impl Composed {
                 unique.push(gate);
                 continue;
             }
+            // Only another gate's real id can collide: a `<id>#<index>` candidate cannot
+            // equal a reserved `gate#<index>` fallback or an earlier rename (those names
+            // carry their own gate's index).
             let base = format!("{id}#{index}");
             let mut renamed = base.clone();
             let mut n = 0u32;
-            while real_ids.contains(&renamed)
-                || fallbacks.contains(&renamed)
-                || used.contains(&renamed)
-            {
+            while real_ids.contains(&renamed) {
                 n = n.saturating_add(1);
                 renamed = format!("{base}.{n}");
             }
@@ -304,13 +308,17 @@ fn sanitize_decision(decision: GateDecision) -> GateDecision {
     }
 }
 
-/// One printable line of at most [`REASON_MAX_BYTES`] bytes: control characters,
-/// bidi controls, line/paragraph separators, BOM and invisible format characters become
-/// spaces, and the cap never splits a UTF-8 character. Public so the human approval CLI
-/// sanitizes its actor and reason with the same rule.
+/// One printable line of at most [`REASON_MAX_BYTES`] bytes: control characters, bidi
+/// controls, line/paragraph separators, BOM and invisible format characters become
+/// spaces, variation selectors are removed (so emoji sequences such as `❤️` keep their
+/// base without gaining a space), and the cap never splits a UTF-8 character. Public so
+/// the human approval CLI sanitizes its actor and reason with the same rule.
 pub fn sanitize_reason(reason: &str) -> String {
     let mut out = String::new();
     for ch in reason.chars() {
+        if is_variation_selector(ch) {
+            continue;
+        }
         let ch = if ch.is_control() || is_invisible_format(ch) {
             ' '
         } else {
@@ -324,17 +332,31 @@ pub fn sanitize_reason(reason: &str) -> String {
     out
 }
 
-/// Whether `ch` is invisible formatting: every Unicode `Cf` (format) character —
-/// bidi controls, line/paragraph separators, BOM, soft hyphen, zero-width
-/// space/joiners, word joiners, Arabic/Syriac marks, Egyptian hieroglyph format
-/// controls, interlinear annotation, shorthand and musical format controls, language
-/// tag and tag characters — plus the listed invisible fillers (U+034F, U+115F,
-/// U+1160, U+3164, U+FFA0, U+180E) and variation selectors. An explicit table: no
-/// unicode-category dependency is added.
+/// Whether `ch` is a variation selector (U+FE00..=U+FE0F, U+E0100..=U+E01EF): removed by
+/// [`sanitize_reason`] instead of becoming a space, so an emoji sequence (`❤️`, `1️⃣`)
+/// keeps its base and combining marks without an inserted gap.
+fn is_variation_selector(ch: char) -> bool {
+    matches!(ch, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// Whether `ch` is invisible formatting that becomes a space: every Unicode `Cf`
+/// (format) character and the remaining `Default_Ignorable_Code_Point` characters
+/// (bidi controls, line/paragraph separators, BOM, soft hyphen, zero-width
+/// space/joiners, word joiners, Arabic/Syriac marks, Khmer inherent vowels, Mongolian
+/// free variation selectors, Egyptian hieroglyph format controls, interlinear
+/// annotation, shorthand and musical format controls, language tag and tag characters,
+/// the listed invisible fillers and the unassigned default-ignorable reserves), plus
+/// the Braille pattern blank U+2800. Variation selectors are handled separately
+/// ([`is_variation_selector`]). An explicit table: no unicode-category dependency is
+/// added.
+///
+/// Table data: Unicode 17.0 (`General_Category=Cf` and
+/// `Default_Ignorable_Code_Point`, checked against ICU 78.3). A character a later
+/// Unicode version adds must be added here.
 fn is_invisible_format(ch: char) -> bool {
     matches!(
         ch,
-        // Unicode general category Cf.
+        // Unicode general category Cf (Unicode 17.0).
         '\u{00AD}'
             | '\u{0600}'..='\u{0605}'
             | '\u{061C}'
@@ -354,17 +376,24 @@ fn is_invisible_format(ch: char) -> bool {
             | '\u{13430}'..='\u{1343F}'
             | '\u{1BCA0}'..='\u{1BCA3}'
             | '\u{1D173}'..='\u{1D17A}'
-            // Tag block (U+E0001 language tag, U+E0020..U+E007F tag characters; U+E0000
-            // kept for compatibility with the previous table).
+            // Tag block (U+E0001 language tag, U+E0020..=U+E007F tag characters; the
+            // unassigned U+E0000 is kept for compatibility with the previous table).
             | '\u{E0000}'..='\u{E007F}'
-            // Separators and the listed invisible fillers / variation selectors.
-            | '\u{2028}'..='\u{2029}'
+            // Default_Ignorable_Code_Point characters outside Cf (Unicode 17.0).
             | '\u{034F}'
             | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180D}'
+            | '\u{180F}'
+            | '\u{2065}'
             | '\u{3164}'
             | '\u{FFA0}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{E0080}'..='\u{E00FF}'
+            | '\u{E01F0}'..='\u{E0FFF}'
+            // Separators and the Braille pattern blank.
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2800}'
     )
 }
 
@@ -963,8 +992,8 @@ mod tests {
     }
 
     /// #182 T2: `sanitize_reason` drops every Unicode `Cf` format character and the
-    /// listed invisible fillers/variation selectors, while keeping normal text, Thai and
-    /// emoji.
+    /// listed invisible fillers (variation selectors are removed — see f205_t1), while
+    /// keeping normal text, Thai and emoji.
     #[test]
     fn f182_t2_sanitize_cf_fillers_and_variation_selectors() {
         let listed: &[(char, &str)] = &[
@@ -980,10 +1009,7 @@ mod tests {
             ('\u{206D}', "activate arabic form shaping"),
             ('\u{206E}', "national digit shapes"),
             ('\u{206F}', "nominal digit shapes"),
-            ('\u{FE00}', "variation selector-1"),
-            ('\u{FE0F}', "variation selector-16"),
-            ('\u{E0100}', "variation selector-17"),
-            ('\u{E01EF}', "variation selector-256"),
+            // Variation selectors are removed, not spaced: see f205_t1.
             // General-category Cf samples outside the old table.
             ('\u{0600}', "Arabic number sign"),
             ('\u{0605}', "Arabic number mark above"),
@@ -1033,5 +1059,95 @@ mod tests {
         assert!(!out
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() && c != ' ' || is_invisible_format(c)));
+    }
+
+    // ---- chela#205 follow-ups ----
+
+    /// #205 (Low): `sanitize_reason` removes variation selectors instead of turning them
+    /// into spaces, so emoji sequences (`❤️`, `☺️`, `1️⃣`) keep their base and combining
+    /// marks without a gap; every variation selector (BMP and supplementary) is removed.
+    #[test]
+    fn f205_t1_variation_selectors_are_removed_not_spaces() {
+        assert_eq!(sanitize_reason("i ❤️ you"), "i ❤ you");
+        assert_eq!(sanitize_reason("☺️ ok"), "☺ ok");
+        assert_eq!(sanitize_reason("1️⃣ ok"), "1⃣ ok");
+        for (ch, what) in [
+            ('\u{FE00}', "variation selector-1"),
+            ('\u{FE0D}', "variation selector-14"),
+            ('\u{FE0E}', "variation selector-15"),
+            ('\u{FE0F}', "variation selector-16 (VS16)"),
+            ('\u{E0100}', "variation selector-17"),
+            ('\u{E01EF}', "variation selector-256"),
+        ] {
+            let out = sanitize_reason(&format!("a{ch}b"));
+            assert_eq!(
+                out, "ab",
+                "U+{:04X} ({what}) must be removed, got {out:?}",
+                ch as u32
+            );
+        }
+        // A reason made only of variation selectors is empty, not spaces.
+        assert_eq!(sanitize_reason("\u{FE0F}\u{FE0F}"), "");
+    }
+
+    /// #205 (Low): the `Default_Ignorable_Code_Point` characters the previous table missed
+    /// — Khmer inherent vowels, Mongolian free variation selectors, U+2065, the unassigned
+    /// default-ignorable reserves and the Braille pattern blank — become spaces; normal
+    /// text, Thai and emoji are kept.
+    #[test]
+    fn f205_t2_missed_invisibles_become_spaces() {
+        let missed: &[(char, &str)] = &[
+            ('\u{17B4}', "Khmer vowel inherent Aq"),
+            ('\u{17B5}', "Khmer vowel inherent Aa"),
+            ('\u{180B}', "Mongolian free variation selector one"),
+            ('\u{180C}', "Mongolian free variation selector two"),
+            ('\u{180D}', "Mongolian free variation selector three"),
+            ('\u{180F}', "Mongolian free variation selector four"),
+            ('\u{2065}', "reserved default-ignorable after word joiners"),
+            ('\u{2800}', "Braille pattern blank"),
+            ('\u{FFF0}', "unassigned default-ignorable (first)"),
+            ('\u{FFF8}', "unassigned default-ignorable (last)"),
+            (
+                '\u{E0080}',
+                "unassigned default-ignorable before the variation selectors",
+            ),
+            (
+                '\u{E00FF}',
+                "unassigned default-ignorable at the variation selectors boundary",
+            ),
+            (
+                '\u{E01F0}',
+                "unassigned default-ignorable after the variation selectors",
+            ),
+            ('\u{E0FFF}', "unassigned default-ignorable at the block end"),
+        ];
+        for (ch, what) in missed {
+            let input = format!("a{ch}b");
+            let out = sanitize_reason(&input);
+            assert_eq!(
+                out, "a b",
+                "U+{:04X} ({what}) must become a space, got {out:?}",
+                *ch as u32
+            );
+        }
+        for kept in [
+            "plain ASCII text 123",
+            "สวัสดีครับ ภาษาไทย",
+            "emoji 😀👍🏽 ok",
+            "a-b_c (x) = y",
+        ] {
+            assert_eq!(sanitize_reason(kept), kept, "{kept}");
+        }
+        // A run of every missed character is spaces only.
+        let mut all = String::new();
+        for (ch, _) in missed {
+            all.push(*ch);
+        }
+        let out = sanitize_reason(&format!("a{all}b"));
+        assert!(
+            out.chars().all(|c| c == 'a' || c == 'b' || c == ' '),
+            "{:?}",
+            out.chars().collect::<Vec<_>>()
+        );
     }
 }
