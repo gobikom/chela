@@ -5413,11 +5413,12 @@ where
 
     /// chela#43 P6-c: probe the ledger once for this session's canonical cwd. The error is
     /// `(kind, detail)`: `kind` is a fixed token (`no_session_store`, `cwd_unresolved`, or a
-    /// `LedgerErrorKind::as_str()` value), `detail` a human reason kept for stderr/notices.
+    /// `LedgerErrorKind::as_str()` value), `detail` is restricted to operator diagnostics.
     fn probe_ledger_digest(
         &mut self,
     ) -> Result<chela_context::ledger::LedgerDigest, (&'static str, String)> {
-        use chela_context::ledger::SystemClock;
+        use chela_context::ledger::{LedgerError, SystemClock};
+        use chela_context::StoreError;
         #[cfg(test)]
         {
             self.ledger_probe_calls += 1;
@@ -5427,16 +5428,39 @@ where
         };
         // `canonical_cwd` is UTF-8 or an error: a non-UTF-8 directory is never mapped onto
         // another directory's rows (chela#127).
-        let dir = std::env::current_dir()
-            .map_err(|e| ("cwd_unresolved", format!("cwd unresolved: {e}")))?;
+        let dir =
+            std::env::current_dir().map_err(|_| ("cwd_unresolved", "cwd unresolved".into()))?;
         let dir = chela_context::ledger::canonical_cwd(&dir)
-            .map_err(|e| ("cwd_unresolved", format!("cwd unresolved: {e}")))?;
-        let probe = store
-            .ledger_probe()
-            .map_err(|e| (e.kind().as_str(), e.to_string()))?;
-        probe
-            .digest(&dir, &SystemClock)
-            .map_err(|e| (e.kind().as_str(), e.to_string()))
+            .map_err(|_| ("cwd_unresolved", "cwd unresolved".into()))?;
+        let probe = store.ledger_probe().map_err(|e| {
+            let detail = match &e {
+                // Opening the operator's path has not read any ledger rows.
+                StoreError::Open { sql, .. } => sql.to_string(),
+                StoreError::Sql(sql) => sql.sqlite_error().map_or_else(
+                    || "ledger database is unavailable".into(),
+                    ToString::to_string,
+                ),
+                _ => "ledger database is unavailable".into(),
+            };
+            (e.kind().as_str(), detail)
+        })?;
+        probe.digest(&dir, &SystemClock).map_err(|e| {
+            // Ledger errors can carry row text already sanitized or truncated before the
+            // display redactor sees it. Never format their payloads. For SQLite query errors,
+            // keep only the error code, not messages that can incorporate database text.
+            let detail = match &e {
+                LedgerError::UnreadableStatus { .. } | LedgerError::UnreadableField { .. } => {
+                    "ledger task data is unreadable".into()
+                }
+                LedgerError::Inconsistent { .. } => "ledger data is inconsistent".into(),
+                LedgerError::Store(StoreError::Sql(sql)) => sql.sqlite_error().map_or_else(
+                    || "ledger digest could not be read".into(),
+                    ToString::to_string,
+                ),
+                _ => "ledger digest could not be read".into(),
+            };
+            (e.kind().as_str(), detail)
+        })
     }
 
     /// chela#43 P6-c: render the framed request-tail block for a probe result, or for an error
@@ -14542,49 +14566,32 @@ mod tests {
             assert_eq!(f.codes(), ["ledger_digest_shadow_failed"; 2]);
         }
 
-        /// chela#203: the shadow digest warning goes through the same redactor before the
-        /// 200-char cap, and the `ledger_digest_shadow_failed` notice carries the redacted
-        /// text too.
+        /// Shadow uses the same fixed diagnostic as turn start; hooks still get only the kind.
         #[test]
-        fn shadow_warning_redacts_a_registered_secret_in_the_detail() {
-            const VALUE: &str = "QaSyntheticBlueCedar7174";
-            let redactor = chela_context::redactor::SecretRedactor::new(
-                &std::collections::HashMap::from([("TOKEN_A".to_string(), VALUE.to_string())]),
-            );
-            let mut f = fx_with_exec(
-                LedgerDigestMode::Shadow,
-                true,
-                true,
-                StaticToolExecutor::new().with_redactor(redactor),
-            );
+        fn shadow_warning_and_notice_omit_ledger_status() {
+            let mut f = fx(LedgerDigestMode::Shadow, true, true);
             seed_blocked(&f.dir, "stuck");
             {
                 let db = rusqlite::Connection::open(db_path(&f.dir)).unwrap();
                 db.execute_batch("PRAGMA ignore_check_constraints=ON")
                     .unwrap();
-                db.execute("UPDATE ledger_tasks SET status=?1", [VALUE])
+                db.execute("UPDATE ledger_tasks SET status=?1", ["worker-written"])
                     .unwrap();
             }
             f.compact();
-            let lines = f.runtime.ledger_stderr.clone();
-            assert_eq!(lines.len(), 1, "{lines:?}");
-            assert!(
-                lines[0].contains(
-                    "[chela] WARNING: ledger digest (shadow) unavailable: unreadable_field: ledger: task 1: unreadable status"
-                ),
-                "{lines:?}"
-            );
-            assert!(lines[0].contains("[REDACTED:TOKEN_A]"), "{lines:?}");
-            assert!(
-                !lines[0].contains(VALUE),
-                "the secret reached stderr: {lines:?}"
+            let why = "unreadable_field: ledger task data is unreadable";
+            assert_eq!(
+                f.runtime.ledger_stderr,
+                [format!(
+                    "[chela] WARNING: ledger digest (shadow) unavailable: {why}"
+                )]
             );
             assert_eq!(f.codes(), ["ledger_digest_shadow_failed"]);
-            let reason = f.notices.borrow()[0].1.clone().unwrap();
-            assert!(reason.contains("[REDACTED:TOKEN_A]"), "{reason}");
-            assert!(!reason.contains(VALUE), "{reason}");
-            let d = field(&f);
-            assert_eq!(d["error"], "unreadable_field", "{d}");
+            assert_eq!(f.notices.borrow()[0].1.as_deref(), Some(why));
+            assert_eq!(
+                field(&f),
+                serde_json::json!({ "error": "unreadable_field" })
+            );
         }
 
         #[test]
@@ -14701,14 +14708,19 @@ mod tests {
             );
         }
 
-        /// chela#203: a registered secret that lands in the probe's error detail (here an
-        /// unknown status stored in the ledger) is masked on the stderr warning and on the
-        /// observer note, and the prompt still carries only the fixed kind line.
         #[test]
-        fn warning_and_note_redact_a_registered_secret_in_the_detail() {
-            const VALUE: &str = "QaSyntheticBlueCedar7174";
+        fn warning_and_note_omit_long_ledger_status() {
+            assert_unreadable_status_detail_is_omitted(&"QaSyntheticBlueCedar7174".repeat(5));
+        }
+
+        #[test]
+        fn warning_and_note_omit_status_changed_by_sanitization() {
+            assert_unreadable_status_detail_is_omitted("QaSynthetic`Blue~  Cedar7174");
+        }
+
+        fn assert_unreadable_status_detail_is_omitted(value: &str) {
             let redactor = chela_context::redactor::SecretRedactor::new(
-                &std::collections::HashMap::from([("TOKEN_A".to_string(), VALUE.to_string())]),
+                &std::collections::HashMap::from([("TOKEN_A".to_string(), value.to_string())]),
             );
             let mut f = fx_turn_with_exec(
                 LedgerDigestMode::On,
@@ -14720,35 +14732,18 @@ mod tests {
                 let db = rusqlite::Connection::open(db_path(&f.dir)).unwrap();
                 db.execute_batch("PRAGMA ignore_check_constraints=ON")
                     .unwrap();
-                db.execute("UPDATE ledger_tasks SET status=?1", [VALUE])
+                db.execute("UPDATE ledger_tasks SET status=?1", [value])
                     .unwrap();
             }
             f.runtime.run_turn("status").unwrap();
-            let lines = f.runtime.ledger_stderr.clone();
-            assert_eq!(lines.len(), 1, "{lines:?}");
-            assert!(
-                lines[0].contains("unreadable_field: ledger: task 1: unreadable status"),
-                "{lines:?}"
+            let why = "unreadable_field: ledger task data is unreadable";
+            assert_eq!(
+                f.runtime.ledger_stderr,
+                [format!("[chela] WARNING: ledger digest unavailable: {why}")]
             );
-            assert!(lines[0].contains("[REDACTED:TOKEN_A]"), "{lines:?}");
-            assert!(
-                !lines[0].contains(VALUE),
-                "the secret reached stderr: {lines:?}"
-            );
-            let notes = f.notes();
-            assert_eq!(notes.len(), 1, "{notes:?}");
-            assert_eq!(notes[0].0, "ledger_digest_failed");
-            assert!(notes[0].1.contains("[REDACTED:TOKEN_A]"), "{notes:?}");
-            assert!(
-                !notes[0].1.contains(VALUE),
-                "the secret reached the note: {notes:?}"
-            );
+            assert_eq!(f.notes(), [("ledger_digest_failed".into(), why.into())]);
             let (inner, _) = parse_block(&f.last_tail());
-            assert!(
-                inner.contains("\nledger digest unavailable: unreadable_field"),
-                "{inner}"
-            );
-            assert!(!inner.contains(VALUE), "{inner}");
+            assert!(inner.ends_with("\nledger digest unavailable: unreadable_field"));
         }
 
         /// chela#203: `detail` is redacted BEFORE the 200-char cap, so a secret straddling

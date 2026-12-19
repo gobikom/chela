@@ -919,8 +919,11 @@ digest cannot be made the field is `{"error": "<kind>"}` with a fixed kind (`no_
 `cannot_open`, `disk_full`, `io_failure`, `other`, `inconsistent`, `unreadable_field`, `clock`, `sql`, `io`,
 `store`, `ledger`),
 so an absent field means only that the mode is off. A failure never blocks compaction; it is
-reported as a `ledger_digest_shadow_failed` notice and once per session on stderr (redacted with the
-registered secrets). A successful digest is reported as `ledger_digest_shadow` with its counts.
+reported as a `ledger_digest_shadow_failed` notice and once per session on stderr. In `on` mode,
+`ledger_digest_failed` is emitted once per failure kind. Failure diagnostics omit ledger-derived
+text; database-open detail is redacted with registered secrets before it is capped, and other
+SQLite failures report only the error code's description. A successful digest is reported as
+`ledger_digest_shadow` with its counts.
 
 The digest reads only the session's own canonical directory: a relative cwd or one that is not a
 directory is refused (`invalid_cwd`), and a non-UTF-8 directory is `cwd_unresolved`. Every
