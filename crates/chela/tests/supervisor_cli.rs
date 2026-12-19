@@ -18,7 +18,7 @@ impl Sandbox {
         for sub in ["home", "chela-home", "tmp", "cwd"] {
             std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
         }
-        Self(root)
+        Self(root.canonicalize().expect("canonical sandbox dir"))
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
@@ -208,13 +208,20 @@ fn f219_one_shot_legacy_root_parity_and_ledger_worker_startup() {
     assert!(ordinary.0.join("home/.task-state/ping-reply").is_dir());
 
     let worker = Sandbox::new("f219-ledger-worker");
+    let call_id = chela_kernel::Job {
+        task_id: 1,
+        attempt: 1,
+        dispatch_id: chela_kernel::DispatchId::mint(),
+        spec_json: "{}".into(),
+    }
+    .call_id();
     let out = worker.run_env(
         &args,
         &[
             auth,
             (SUBAGENT_ENV, "1"),
             (ROOT_IDS_ENV, ""),
-            ("CHELA_PARENT_CALL_ID", "ledger-1-test"),
+            ("CHELA_PARENT_CALL_ID", &call_id),
         ],
     );
     assert!(

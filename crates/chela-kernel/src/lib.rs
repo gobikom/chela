@@ -75,7 +75,7 @@ pub use supervisor::{
 };
 pub use worker::{
     CadenceClock, Collected, DispatchId, InstantClock, Job, Liveness, NudgeCtx, NudgeOutcome,
-    Worker, WorkerError,
+    Worker, WorkerError, LEDGER_CALL_ID_PREFIX,
 };
 
 // Re-exported so `chela-tools` / `chela-providers` can depend on the kernel

@@ -4453,7 +4453,7 @@ fn resolve_startup_confinement(
     }
     let confinement = startup_confinement(task_state_root.as_deref(), &options.trusted_paths, rendered)?;
     use chela_tools::file_ops::ConfinementContext;
-    let mailbox = (legacy == LegacyRoots::Include).then(|| startup_mailbox_root(subagent, options.hermetic.is_some(), confinement.task_state_root()));
+    let mailbox = task_state_root.as_ref().map(|_| startup_mailbox_root(subagent, options.hermetic.is_some(), confinement.trusted_paths.first().map(std::path::PathBuf::as_path)));
     if let Some(Err(cause)) = &mailbox { eprintln!("{}", mailbox_off_warning(cause)); }
     let (mailbox_root, mailbox_off) = match mailbox { Some(Ok(root)) => (Some(root), None), Some(Err(cause)) => (None, Some(cause)), None => (None, None) };
     let confinement = ConfinementContext {
@@ -5938,7 +5938,7 @@ fn build_runtime_with_emitter(
     // chela#301 / chela#131 v3: shared startup confinement + mailbox resolution.
     // A ledger worker is a rendered Chela child, not an ordinary one-shot session.
     let legacy = if std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some()
-        && parent_call_id().is_some_and(|id| id.starts_with("ledger-"))
+        && parent_call_id().is_some_and(|id| id.starts_with(chela_kernel::LEDGER_CALL_ID_PREFIX))
     {
         LegacyRoots::Exclude
     } else {
@@ -11615,6 +11615,93 @@ mod tests {
                 "{key} was not scrubbed"
             );
         }
+    }
+
+    #[test]
+    fn f219_exclusion_refuses_an_unexpected_legacy_root() {
+        let error =
+            super::subagent_confinement(None, &[], Some("unexpected".into()), Some("".into()))
+                .expect_err("unexpected root must be refused");
+        assert!(
+            error.contains(
+                "unexpected CHELA_SUBAGENT_TASK_STATE_ROOT in legacy-root exclusion mode"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn f219_exclusion_ceiling_narrows_operator_roots() {
+        use super::{startup_confinement, subagent_ceiling, LegacyRoots, SandboxGh, SandboxTmux};
+        use chela_kernel::capability::{
+            root_id, Request, PING_REPLY_ROOT_ENV, TASK_STATE_ROOT_ENV,
+        };
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let roots = dirs.map(|dir| {
+            (
+                dir.path()
+                    .canonicalize()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                dir,
+            )
+        });
+        let mut options = super::supervisor_default_options();
+        options.trusted_paths = vec![roots[0].0.clone(), roots[1].0.clone()];
+        let confinement = startup_confinement(None, &options.trusted_paths, None).unwrap();
+        let ceiling = subagent_ceiling(
+            &options,
+            &chela_kernel::ChelaConfig::defaults_in("/tmp/chela-config-test"),
+            &Default::default(),
+            PolicyChoice::AllowAll,
+            &confinement,
+            LegacyRoots::Exclude,
+            &SandboxGh::default(),
+            &SandboxTmux::default(),
+            Default::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        let paths = |argv: &[String]| {
+            argv.windows(2)
+                .filter(|pair| pair[0] == "--trusted-path")
+                .map(|pair| pair[1].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            paths(ceiling.admit(&Request::default()).unwrap().render().argv()),
+            options.trusted_paths
+        );
+        let request = |root: &str| Request {
+            trusted_paths: Some(vec![root.to_owned()]),
+            ..Request::default()
+        };
+        assert!(ceiling.admit(&request(&roots[2].0)).is_err());
+        let rendered = ceiling.admit(&request(&roots[1].0)).unwrap().render();
+        let granted_paths = paths(rendered.argv());
+        assert_eq!(granted_paths, [roots[1].0.clone()]);
+        assert!(!rendered
+            .env_set()
+            .iter()
+            .any(|(key, _)| key == TASK_STATE_ROOT_ENV || key == PING_REPLY_ROOT_ENV));
+        let id = root_id(std::path::Path::new(&granted_paths[0])).unwrap();
+        let verified =
+            super::subagent_confinement(None, &granted_paths, None, Some(id.into())).unwrap();
+        let other_id = root_id(std::path::Path::new(&roots[0].0)).unwrap();
+        assert!(
+            super::subagent_confinement(None, &granted_paths, None, Some(other_id.into())).is_err()
+        );
+        assert_eq!(
+            verified.trusted_paths,
+            [std::path::PathBuf::from(&roots[1].0)]
+        );
     }
 
     /// chela#43 P4-w T10 / b10: the extracted `build_subagent_context` builds the same
