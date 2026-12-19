@@ -492,6 +492,18 @@ pub enum Appended {
     Duplicate { id: i64 },
 }
 
+/// The arguments of the shared event-insert body: `lease: Some` is the holder-guarded
+/// variant ([`Ledger::append_event_held`]).
+struct EventWrite<'a> {
+    task_id: i64,
+    lease: Option<&'a Lease>,
+    kind: EventKind,
+    payload_json: &'a str,
+    dispatch_id: Option<&'a str>,
+    idempotency_key: &'a str,
+    actor: &'a str,
+}
+
 /// Filters for `list`; every `Some` narrows in SQL, before `limit`.
 #[derive(Debug, Clone)]
 pub struct ListFilter {
@@ -942,6 +954,53 @@ impl<'a> Ledger<'a> {
         idempotency_key: &str,
         actor: &str,
     ) -> Result<Appended, LedgerError> {
+        self.append_event_inner(EventWrite {
+            task_id,
+            lease: None,
+            kind,
+            payload_json,
+            dispatch_id,
+            idempotency_key,
+            actor,
+        })
+    }
+
+    /// [`Ledger::append_event`] for a lease holder: the same validations and dedupe rules,
+    /// but the event is written only while `lease` still holds the task — its token and
+    /// attempt on the row and the lease unexpired at the ledger clock — checked in the
+    /// same transaction. A missing task is `NotFound`, a terminal one `AlreadyTerminal`,
+    /// any other mismatch `StaleLease`: nothing is written and a stale owner never gets
+    /// `Duplicate`.
+    pub fn append_event_held(
+        &mut self,
+        lease: &Lease,
+        kind: EventKind,
+        payload_json: &str,
+        dispatch_id: Option<&str>,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<Appended, LedgerError> {
+        self.append_event_inner(EventWrite {
+            task_id: lease.task_id,
+            lease: Some(lease),
+            kind,
+            payload_json,
+            dispatch_id,
+            idempotency_key,
+            actor,
+        })
+    }
+
+    fn append_event_inner(&mut self, w: EventWrite<'_>) -> Result<Appended, LedgerError> {
+        let EventWrite {
+            task_id,
+            lease,
+            kind,
+            payload_json,
+            dispatch_id,
+            idempotency_key,
+            actor,
+        } = w;
         need(actor, "actor")?;
         need(idempotency_key, "idempotency_key")?;
         if dispatch_id == Some("") {
@@ -958,6 +1017,22 @@ impl<'a> Ledger<'a> {
         }
         let tx = crate::store::write_transaction(self.db)?;
         let now = self.clock.now_ms()?;
+        // A holder-guarded append refuses before the dedupe lookup: a stale owner writes
+        // nothing, not even a `Duplicate` for a row written before the loss.
+        if let Some(l) = lease {
+            match snapshot(&tx, task_id)? {
+                None => return Err(LedgerError::NotFound),
+                Some(c) if c.status.is_terminal() => return Err(LedgerError::AlreadyTerminal),
+                Some(c) => {
+                    let held = c.token.as_deref() == Some(l.token.as_str())
+                        && c.attempt == l.attempt
+                        && c.expires.is_some_and(|e| e > now);
+                    if !held {
+                        return Err(LedgerError::StaleLease);
+                    }
+                }
+            }
+        }
         let prior: Option<(i64, Option<String>)> = tx
             .query_row(
                 "SELECT id, kind FROM ledger_events WHERE task_id=?1 AND idempotency_key=?2",
