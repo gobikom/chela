@@ -181,31 +181,19 @@ fn usage_u32(usage: Option<&serde_json::Value>, key: &str) -> Option<u32> {
 /// lossy UTF-8, line-delimited JSON, the **last** object with `type == "result"` wins (B6–B12).
 /// Never reports USD 0 for an unknown cost and never returns worker text in a token.
 fn decode_claude_stream(exit: Option<i32>, stdout: &Path) -> Result<WorkerResult, String> {
-    let unreadable = |e: &dyn std::fmt::Display| {
-        format!(
-            "cannot read stdout log {} (exit {exit:?}): {e}",
-            stdout.display()
-        )
-    };
-    let file = open_result_file(stdout).map_err(|e| unreadable(&e))?;
-    let meta = file.metadata().map_err(|e| unreadable(&e))?;
+    let unreadable =
+        |e: std::io::Error| format!("cannot read stdout log (exit {exit:?}): {:?}", e.kind());
+    let file = open_result_file(stdout).map_err(unreadable)?;
+    let meta = file.metadata().map_err(unreadable)?;
     if !meta.file_type().is_file() {
-        return Err(format!(
-            "stdout log {} is not a regular file (exit {exit:?})",
-            stdout.display()
-        ));
+        return Err(format!("stdout log is not a regular file (exit {exit:?})"));
     }
-    let over_cap = || {
-        format!(
-            "stdout log {} exceeds {STDOUT_MAX} bytes (exit {exit:?})",
-            stdout.display()
-        )
-    };
+    let over_cap = || format!("stdout log exceeds {STDOUT_MAX} bytes (exit {exit:?})");
     if meta.len() > STDOUT_MAX as u64 {
         return Err(over_cap());
     }
     let buf = read_bounded(file, STDOUT_MAX)
-        .map_err(|e| unreadable(&e))?
+        .map_err(unreadable)?
         .ok_or_else(over_cap)?;
     let text = String::from_utf8_lossy(&buf);
     let mut result: Option<serde_json::Value> = None;
@@ -221,8 +209,7 @@ fn decode_claude_stream(exit: Option<i32>, stdout: &Path) -> Result<WorkerResult
                 // fall back to an earlier result event.
                 if looks_like_result_line(line) {
                     return Err(format!(
-                        "stdout log {} has a malformed result event (exit {exit:?}): {error}",
-                        stdout.display()
+                        "stdout log has a malformed result event (exit {exit:?}): {error}"
                     ));
                 }
                 // chela#201: the literal-text guard above is evadable by an escaped key
@@ -232,8 +219,7 @@ fn decode_claude_stream(exit: Option<i32>, stdout: &Path) -> Result<WorkerResult
                 // the earlier (possibly decoy) result event.
                 if result.is_some() {
                     return Err(format!(
-                        "stdout log {} has an undecodable line after a result event (exit {exit:?}): {error}",
-                        stdout.display()
+                        "stdout log has an undecodable line after a result event (exit {exit:?}): {error}"
                     ));
                 }
                 continue; // non-JSON noise lines before any result are skipped
@@ -244,10 +230,7 @@ fn decode_claude_stream(exit: Option<i32>, stdout: &Path) -> Result<WorkerResult
         }
     }
     let Some(result) = result else {
-        return Err(format!(
-            "stdout log {} has no result event (exit {exit:?})",
-            stdout.display()
-        ));
+        return Err(format!("stdout log has no result event (exit {exit:?})"));
     };
     let subtype = result
         .get("subtype")
@@ -356,12 +339,12 @@ impl ExecKind for ChelaPrint {
         if let Some(model) = &spec.model {
             flags.push(("--model", OsString::from(model)));
         }
+        let call_id = job.call_id();
         let mut env = vec![
             ("CHELA_EVENT_LOG".to_owned(), OsString::from("1")),
-            (
-                "CHELA_PARENT_CALL_ID".to_owned(),
-                OsString::from(job.call_id()),
-            ),
+            ("CHELA_PARENT_CALL_ID".to_owned(), OsString::from(&call_id)),
+            ("CHELA_AGENT_ID".to_owned(), OsString::from(&call_id)),
+            ("CHELA_SESSION_NAME".to_owned(), OsString::from(call_id)),
         ];
         if self.session_id_file() {
             env.push((
@@ -373,49 +356,35 @@ impl ExecKind for ChelaPrint {
     }
 
     fn decode(&self, exit: Option<i32>, paths: &ExecPaths) -> Result<WorkerResult, String> {
-        let unreadable = |e: &dyn std::fmt::Display| {
-            format!(
-                "cannot read result file {} (exit {exit:?}): {e}",
-                paths.result_file.display()
-            )
-        };
-        let file = open_result_file(&paths.result_file).map_err(|e| unreadable(&e))?;
+        let unreadable =
+            |e: std::io::Error| format!("cannot read result file (exit {exit:?}): {:?}", e.kind());
+        let file = open_result_file(&paths.result_file).map_err(unreadable)?;
         // fstat the opened fd: a FIFO, device or directory is never a result, whatever the path
         // looked like when it was checked.
-        let meta = file.metadata().map_err(|e| unreadable(&e))?;
+        let meta = file.metadata().map_err(unreadable)?;
         if !meta.file_type().is_file() {
-            return Err(format!(
-                "result file {} is not a regular file (exit {exit:?})",
-                paths.result_file.display()
-            ));
+            return Err(format!("result file is not a regular file (exit {exit:?})"));
         }
+        let over_cap = || format!("result file exceeds {RESULT_MAX} bytes (exit {exit:?})");
         if meta.len() > RESULT_MAX as u64 {
-            return Err(oversized(exit, paths));
+            return Err(over_cap());
         }
         let buf = read_bounded(file, RESULT_MAX)
-            .map_err(|e| unreadable(&e))?
-            .ok_or_else(|| {
-                format!(
-                    "result file {} exceeds {RESULT_MAX} bytes (read stopped at the cap, exit {exit:?})",
-                    paths.result_file.display()
-                )
-            })?;
-        let text = String::from_utf8(buf).map_err(|e| {
-            format!(
-                "result file {} is not UTF-8 (exit {exit:?}): {e}",
-                paths.result_file.display()
-            )
-        })?;
+            .map_err(unreadable)?
+            .ok_or_else(over_cap)?;
+        let text = String::from_utf8(buf)
+            .map_err(|e| format!("result file is not UTF-8 (exit {exit:?}): {e}"))?;
         let result: WorkerResult = serde_json::from_str(&text).map_err(|e| {
             format!(
-                "result file {} is not a WorkerResult (exit {exit:?}): {e}",
-                paths.result_file.display()
+                "result file is not a WorkerResult (exit {exit:?}): {:?} at line {} column {}",
+                e.classify(),
+                e.line(),
+                e.column()
             )
         })?;
         if result.schema != WORKER_RESULT_SCHEMA {
             return Err(format!(
-                "result file {} has schema {} (expected {WORKER_RESULT_SCHEMA})",
-                paths.result_file.display(),
+                "result file has schema {} (expected {WORKER_RESULT_SCHEMA})",
                 result.schema
             ));
         }
@@ -464,13 +433,6 @@ pub fn validate_model(model: &str) -> Result<(), String> {
         return Err("model may only contain A-Z a-z 0-9 . _ : / -".to_owned());
     }
     Ok(())
-}
-
-fn oversized(exit: Option<i32>, paths: &ExecPaths) -> String {
-    format!(
-        "result file {} exceeds {RESULT_MAX} bytes (exit {exit:?})",
-        paths.result_file.display()
-    )
 }
 
 #[cfg(test)]
