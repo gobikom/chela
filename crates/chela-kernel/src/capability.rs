@@ -146,15 +146,23 @@ const PINNED_CHILD_ENV: [&str; 12] = [
     "CHELA_PAID_BUDGET_WARN_PERCENT",
 ];
 
-/// The budget keys of [`PINNED_CHILD_ENV`]: every pinned key naming a budget (`BUDGET`) —
-/// the run, task and paid-API caps pinned for chela children, derived from the list so it
-/// cannot drift. A parent whose own env carries any of them runs under a cap a foreign child
-/// does not enforce, so [`Granted::foreign_admissible`] refuses with `run-budget`
-/// (chela#43 P4-c1 review round 1 M2).
+/// The budget keys of [`PINNED_CHILD_ENV`]: the run, task and paid-API caps pinned for
+/// chela children (chela#43 P4-c1 review round 1 M2; explicit const per #196 Low — a
+/// `contains("BUDGET")` filter would silently omit a future budget key named otherwise).
+/// A parent whose own env carries any of them runs under a cap a foreign child does not
+/// enforce, so [`Granted::foreign_admissible`] refuses with `run-budget`.
+const PINNED_BUDGET_ENV: [&str; 7] = [
+    "CHELA_RUN_BUDGET",
+    "CHELA_TASK_BUDGET_USD",
+    "CHELA_BUDGET_MAX_OUTPUT_TOKENS",
+    "CHELA_PAID_BUDGET_MODE",
+    "CHELA_PAID_BUDGET_PERIOD",
+    "CHELA_PAID_BUDGET_USD_PER_PERIOD",
+    "CHELA_PAID_BUDGET_WARN_PERCENT",
+];
+
 fn pinned_budget_env() -> impl Iterator<Item = &'static str> {
-    PINNED_CHILD_ENV
-        .into_iter()
-        .filter(|key| key.contains("BUDGET"))
+    PINNED_BUDGET_ENV.into_iter()
 }
 
 /// `agent` or `msg_send` under any spelling (case, `-` for `_`): never held by a child.
@@ -513,6 +521,16 @@ pub struct Ceiling {
     /// `AllowAll`. Default false, so every foreign render is refused (`tools`) until the
     /// parent opts in with [`Self::with_unrestricted_tools`].
     tools_unrestricted: bool,
+    /// Parent-construction marker (chela#43 P4-c3): the parent runs under a paid-budget cap
+    /// the kernel cannot delegate to a foreign child, so [`Granted::foreign_admissible`]
+    /// refuses `run-budget`. Set only by [`Self::with_run_cap`].
+    run_capped: bool,
+    /// No budget guard is wired, but the child is uncapped rather than "not wired":
+    /// [`Self::carve_budget`] returns `Uncapped` instead of `NotWired`, so the dedicated
+    /// foreign ceiling passes the `budget` check without a ledger. Set only by
+    /// [`Self::with_budget_uncapped`]; a [`Self::with_budget`] guard, when also present,
+    /// still decides the carve normally.
+    budget_uncapped: bool,
 }
 
 impl Ceiling {
@@ -541,6 +559,8 @@ impl Ceiling {
             dropped,
             budget: None,
             tools_unrestricted: false,
+            run_capped: false,
+            budget_uncapped: false,
         }
     }
 
@@ -620,6 +640,26 @@ impl Ceiling {
     #[must_use]
     pub fn with_unrestricted_tools(mut self) -> Self {
         self.tools_unrestricted = true;
+        self
+    }
+
+    /// Mark the ceiling as running under a paid-budget cap the kernel cannot delegate to a
+    /// foreign child (chela#43 P4-c3, #196): every foreign admission is refused
+    /// `run-budget` (after `budget`, before `policy`). Parent-construction only; copied
+    /// into the [`Granted`] at admit.
+    #[must_use]
+    pub fn with_run_cap(mut self) -> Self {
+        self.run_capped = true;
+        self
+    }
+
+    /// No budget ledger is wired, but an admitted child is uncapped rather than "not
+    /// wired" (chela#43 P4-c3): [`Self::carve_budget`] returns `Uncapped` so the dedicated
+    /// foreign ceiling passes the `budget` check without a guard. A [`Self::with_budget`]
+    /// guard, when also present, still wins and carves normally.
+    #[must_use]
+    pub fn with_budget_uncapped(mut self) -> Self {
+        self.budget_uncapped = true;
         self
     }
 
@@ -766,6 +806,7 @@ impl Ceiling {
             programs: self.programs.clone(),
             foreign_programs: self.foreign_programs.clone(),
             ceiling_tools_unrestricted: self.tools_unrestricted,
+            run_capped: self.run_capped,
             exe: self.exe.clone(),
             budget,
         })
@@ -773,14 +814,20 @@ impl Ceiling {
 
     /// The child's default carve (D-a): `floor(remaining * share)`, at least 1 micro while
     /// `remaining > 0`, and `BudgetExhausted` at 0. No budget ceiling wired: `NotWired` (the
-    /// pinned key passes the parent's value through). A wired budget whose ledger has no task
-    /// cap: `Uncapped` (the key is removed). The guard's check under its lock admits the sum
+    /// pinned key passes the parent's value through), or `Uncapped` when the ceiling was
+    /// built with [`Ceiling::with_budget_uncapped`]. A wired budget whose ledger has no task
+    /// cap: `Uncapped` (the key is removed). A guard, when wired, always wins over the
+    /// `with_budget_uncapped` marker. The guard's check under its lock admits the sum
     /// within the cap; a concurrent take can only turn this into `BudgetExhausted`, never
     /// past the cap. A guard error other than `TaskExhausted` is `CeilingViolation::Budget`,
     /// never `BudgetExhausted` (chela#139 fix round 1, A1).
     fn carve_budget(&self) -> Result<GrantedBudget, CeilingViolation> {
         let Some((guard, share)) = &self.budget else {
-            return Ok(GrantedBudget::NotWired);
+            return Ok(if self.budget_uncapped {
+                GrantedBudget::Uncapped
+            } else {
+                GrantedBudget::NotWired
+            });
         };
         let Some(remaining) = guard.remaining() else {
             return Ok(GrantedBudget::Uncapped);
@@ -991,6 +1038,9 @@ pub struct Granted {
     foreign_programs: Vec<(ForeignKind, PathBuf)>,
     /// The ceiling's [`Ceiling::with_unrestricted_tools`] opt-in at admit (P4-c1 R1 M1).
     ceiling_tools_unrestricted: bool,
+    /// The ceiling's [`Ceiling::with_run_cap`] marker at admit (chela#43 P4-c3, #196):
+    /// [`Self::foreign_admissible_with`] refuses `run-budget`.
+    run_capped: bool,
     exe: Result<PathBuf, std::io::ErrorKind>,
     /// The task-budget outcome for this child (I2-budget, D-a; chela#139 fix round 1, A1).
     /// A carve is charged by `spawn_with` on its final `Ok` and refunded by drop on every
@@ -1070,9 +1120,9 @@ impl Granted {
     /// gate-only and enforces nothing, so only a fully unrestricted grant may run one. Checks
     /// in fixed order and names the first failing dimension (static token only):
     /// `budget`, `run-budget` (a budget key pinned for chela children is set in the parent
-    /// env), `policy`, `profile`, `tools` (the request narrowed tools or the ceiling did not
-    /// opt into unrestricted tools), `paths`, `sandbox`, `sandbox-flags`, `approval`,
-    /// `mailbox`, `exe`.
+    /// env, or the ceiling carries [`Ceiling::with_run_cap`]), `policy`, `profile`, `tools`
+    /// (the request narrowed tools or the ceiling did not opt into unrestricted tools),
+    /// `paths`, `sandbox`, `sandbox-flags`, `approval`, `mailbox`, `exe`.
     pub fn foreign_admissible(&self) -> Result<(), &'static str> {
         self.foreign_admissible_with(&|key| std::env::var_os(key))
     }
@@ -1088,6 +1138,9 @@ impl Granted {
             return Err("budget");
         }
         if pinned_budget_env().any(|key| env(key).is_some()) {
+            return Err("run-budget");
+        }
+        if self.run_capped {
             return Err("run-budget");
         }
         if self.policy != PolicyLevel::AllowAll {
@@ -1605,7 +1658,7 @@ impl PreparedSpawn {
             std::os::unix::process::CommandExt::process_group(&mut cmd, group);
         }
         if req.die_with_parent {
-            die_with_parent(&mut cmd)?;
+            die_with_parent(&mut cmd, foreign)?;
         }
         if let Some(dir) = cwd {
             cmd.current_dir(&dir);
@@ -1686,9 +1739,17 @@ impl PreparedSpawn {
     }
 }
 
+/// The macOS parent-death watch env a child gets: the current pid for a chela child,
+/// `None` for a foreign child (chela#43 P4-c3, #196 M2 — a foreign launch carries no chela
+/// capability env). Pure so the choice is testable on every platform.
+#[cfg(any(target_os = "macos", test))]
+fn parent_watch_env(foreign: bool) -> Option<(&'static str, String)> {
+    (!foreign).then(|| (PARENT_PID_ENV, std::process::id().to_string()))
+}
+
 /// Linux: `PR_SET_PDEATHSIG` SIGKILL in the child, fail closed (was chela-tools' own).
 #[cfg(target_os = "linux")]
-fn die_with_parent(cmd: &mut Command) -> Result<(), SpawnError> {
+fn die_with_parent(cmd: &mut Command, _foreign: bool) -> Result<(), SpawnError> {
     // SAFETY: getpid has no preconditions.
     pdeathsig(cmd, unsafe { libc::getpid() });
     Ok(())
@@ -1714,16 +1775,19 @@ fn pdeathsig(cmd: &mut Command, parent: libc::pid_t) {
 }
 
 /// macOS has no `PR_SET_PDEATHSIG`: the child watches this pid itself (chela-tools
-/// `watch_parent_from_env`, chela#1008). Only the kernel sets the key.
+/// `watch_parent_from_env`, chela#1008). Only the kernel sets the key, and a foreign child
+/// gets none (chela#43 P4-c3, #196 M2: it never sees a chela capability env).
 #[cfg(target_os = "macos")]
-fn die_with_parent(cmd: &mut Command) -> Result<(), SpawnError> {
-    cmd.env(PARENT_PID_ENV, std::process::id().to_string());
+fn die_with_parent(cmd: &mut Command, foreign: bool) -> Result<(), SpawnError> {
+    if let Some((key, value)) = parent_watch_env(foreign) {
+        cmd.env(key, value);
+    }
     Ok(())
 }
 
 /// No parent-death mechanism here: refuse rather than start a child that could outlive us.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn die_with_parent(_cmd: &mut Command) -> Result<(), SpawnError> {
+fn die_with_parent(_cmd: &mut Command, _foreign: bool) -> Result<(), SpawnError> {
     let kind = std::io::ErrorKind::Unsupported;
     let msg = "no way to stop a child outliving its parent on this OS";
     Err(SpawnError::Io(std::io::Error::new(kind, msg)))
@@ -5412,5 +5476,155 @@ mod tests {
         let g2 = restricted.admit(&Request::default()).unwrap();
         assert_eq!(g2.foreign_admissible_with(&env), Err("run-budget"));
         assert_eq!(g2.foreign_admissible_with(&|_| None), Err("policy"));
+    }
+
+    // ---- chela#43 P4-c3 / #196: run-cap marker, explicit budget keys, parent-watch env ----
+
+    /// P4-c3 T11: `with_run_cap` marks the ceiling and the grant, and the foreign admission
+    /// refuses `run-budget` after `budget` and before `policy`/`tools`.
+    #[test]
+    fn p4c3_t11_run_cap_refused_after_budget_before_policy() {
+        let program = Path::new("/nonexistent/p4c3-foreign");
+        let guard = budget_guard(None);
+        let (ceiling, _) = Ceiling::new(parent(), norm).with_budget(guard, 0.5);
+        let capped = ceiling
+            .with_unrestricted_tools()
+            .with_foreign_program(ForeignKind::ClaudePrint, program)
+            .unwrap()
+            .with_run_cap();
+        let g = capped.admit(&Request::default()).unwrap();
+        assert_eq!(g.foreign_admissible_with(&|_| None), Err("run-budget"));
+        // `run-budget` precedes `policy` and `tools`: a Headless, non-opted-in ceiling
+        // reports `run-budget` while the marker is set.
+        let mut p = parent();
+        p.policy = PolicyLevel::Headless;
+        let guard = budget_guard(None);
+        let (restricted, _) = Ceiling::new(p, norm).with_budget(guard, 0.5);
+        let restricted = restricted
+            .with_run_cap()
+            .with_foreign_program(ForeignKind::ClaudePrint, program)
+            .unwrap();
+        let g2 = restricted.admit(&Request::default()).unwrap();
+        assert_eq!(g2.foreign_admissible_with(&|_| None), Err("run-budget"));
+        // A budget env key and the marker are the same closed token.
+        assert_eq!(
+            g2.foreign_admissible_with(&|k| {
+                (k == "CHELA_RUN_BUDGET").then(|| std::ffi::OsString::from("1"))
+            }),
+            Err("run-budget")
+        );
+        // `budget` comes first: a carved grant with the marker is still `budget`.
+        let guard = budget_guard(Some(10));
+        let carved = budget_ceiling(&guard, 0.5)
+            .with_run_cap()
+            .admit(&Request::default())
+            .unwrap();
+        assert_eq!(carved.foreign_admissible_with(&|_| None), Err("budget"));
+        // Without the marker the same ceiling is admissible.
+        let guard = budget_guard(None);
+        let (plain, _) = Ceiling::new(parent(), norm).with_budget(guard, 0.5);
+        let plain = plain
+            .with_unrestricted_tools()
+            .with_foreign_program(ForeignKind::ClaudePrint, program)
+            .unwrap();
+        assert_eq!(
+            plain
+                .admit(&Request::default())
+                .unwrap()
+                .foreign_admissible_with(&|_| None),
+            Ok(())
+        );
+    }
+
+    /// P4-c3 T11b: `with_budget_uncapped` makes a guard-less ceiling admit `Uncapped`; a
+    /// ceiling without it stays `NotWired`, and a `with_budget` guard always wins.
+    #[test]
+    fn p4c3_t11b_budget_uncapped_builder_and_guard_precedence() {
+        let program = Path::new("/nonexistent/p4c3-foreign");
+        let plain = Ceiling::new(parent(), norm)
+            .with_unrestricted_tools()
+            .with_foreign_program(ForeignKind::ClaudePrint, program)
+            .unwrap();
+        let g = plain.admit(&Request::default()).unwrap();
+        assert!(matches!(&g.budget, GrantedBudget::NotWired));
+        assert_eq!(g.foreign_admissible_with(&|_| None), Err("budget"));
+        assert!(g.needs().budget, "NotWired needs budget enforcement");
+        drop(g);
+        let uncapped = Ceiling::new(parent(), norm)
+            .with_budget_uncapped()
+            .with_unrestricted_tools()
+            .with_foreign_program(ForeignKind::ClaudePrint, program)
+            .unwrap();
+        let g = uncapped.admit(&Request::default()).unwrap();
+        assert!(matches!(&g.budget, GrantedBudget::Uncapped));
+        assert_eq!(g.foreign_admissible_with(&|_| None), Ok(()));
+        assert!(!g.needs().budget);
+        drop(g);
+        let guard = budget_guard(Some(10));
+        let (capped, _) = Ceiling::new(parent(), norm)
+            .with_budget_uncapped()
+            .with_budget(guard, 0.5);
+        let capped = capped
+            .with_unrestricted_tools()
+            .with_foreign_program(ForeignKind::ClaudePrint, program)
+            .unwrap();
+        let g = capped.admit(&Request::default()).unwrap();
+        assert!(
+            matches!(&g.budget, GrantedBudget::Carved(_)),
+            "with_budget wins over with_budget_uncapped"
+        );
+        assert_eq!(g.foreign_admissible_with(&|_| None), Err("budget"));
+    }
+
+    /// P4-c3 T12 (#196 M2): the macOS parent-death watch env is set for a chela child and
+    /// omitted for a foreign one.
+    #[test]
+    fn p4c3_t12_parent_watch_env_only_for_non_foreign_children() {
+        let pid = std::process::id().to_string();
+        assert_eq!(
+            parent_watch_env(true),
+            None,
+            "a foreign child gets no CHELA_SUBAGENT_PARENT_PID"
+        );
+        assert_eq!(
+            parent_watch_env(false),
+            Some((PARENT_PID_ENV, pid)),
+            "a chela child keeps the parent-death watch key"
+        );
+    }
+
+    /// P4-c3 T13 (#196 Low): the pinned budget keys are an explicit const — the seven
+    /// literal keys, every one a `PINNED_CHILD_ENV` key, and every `PINNED_CHILD_ENV` key
+    /// naming a budget is listed (no silent omission through a name filter).
+    #[test]
+    fn p4c3_t13_pinned_budget_env_const_lists_every_pinned_budget_key() {
+        assert_eq!(
+            PINNED_BUDGET_ENV,
+            [
+                "CHELA_RUN_BUDGET",
+                "CHELA_TASK_BUDGET_USD",
+                "CHELA_BUDGET_MAX_OUTPUT_TOKENS",
+                "CHELA_PAID_BUDGET_MODE",
+                "CHELA_PAID_BUDGET_PERIOD",
+                "CHELA_PAID_BUDGET_USD_PER_PERIOD",
+                "CHELA_PAID_BUDGET_WARN_PERCENT",
+            ]
+        );
+        for key in PINNED_BUDGET_ENV {
+            assert!(PINNED_CHILD_ENV.contains(&key), "{key} is not pinned");
+        }
+        let derived: Vec<&str> = PINNED_CHILD_ENV
+            .iter()
+            .copied()
+            .filter(|key| key.contains("BUDGET"))
+            .collect();
+        assert_eq!(
+            derived, PINNED_BUDGET_ENV,
+            "every pinned budget-named key must be in PINNED_BUDGET_ENV"
+        );
+        assert_eq!(
+            pinned_budget_env().collect::<Vec<_>>(),
+            PINNED_BUDGET_ENV.to_vec()
+        );
     }
 }
