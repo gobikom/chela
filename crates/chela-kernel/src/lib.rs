@@ -70,7 +70,9 @@ pub use prompt::{
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
 pub use skills::{SkillDef, SkillRegistry};
-pub use supervisor::{NudgePolicy, Supervisor, SupervisorConfig, SupervisorError, TickOutcome};
+pub use supervisor::{
+    NudgeKind, NudgePolicy, Supervisor, SupervisorConfig, SupervisorError, TickOutcome,
+};
 pub use worker::{
     CadenceClock, Collected, DispatchId, InstantClock, Job, Liveness, NudgeCtx, NudgeOutcome,
     Worker, WorkerError,
