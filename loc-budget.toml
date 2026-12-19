@@ -450,7 +450,8 @@
 # 18951 -> 18953 (chela#43 P6-e2b, Refs #43, loc_bump): exact +2, capability.rs ALLOWED_CHILD_ENV CHELA_SESSION_ID_FILE entry and doc comment. Measured via scripts/loc-gate.sh. No cap lowered.
 # 19181 -> 19230 (chela#43 P4-c1 fix round 1, Refs #43, loc_bump): exact +49, capability.rs narrow_tools sets tools_narrowed, Ceiling tools_unrestricted + with_unrestricted_tools, Granted ceiling_tools_unrestricted, pinned_budget_env derived from PINNED_CHILD_ENV + foreign_admissible_with injected env check (run-budget) after budget, tools check requires the ceiling opt-in, PARENT_PID_ENV removed explicitly on the foreign branch, T16-T18 tests. Measured via scripts/loc-gate.sh. No cap lowered.
 # 18951 -> 18967 (chela#186, Refs #43, loc_bump): exact +16, supervisor.rs neutralize_gate_prefix helper used on the Lost path, human_verdict fast path before the full history read, module doc. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 19248
+# 19248 -> 19326 (chela#182 P5-b follow-ups, Refs #43, loc_bump): exact +78, gate.rs two-pass duplicate-id rename reserved against all real ids and gate-hash-index fallbacks, full Unicode Cf plus fillers and variation selectors sanitizer; supervisor.rs holder-guarded gate append, ownership-loss drop at Dispatch and Accept, gate-point module docs. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 19326
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1207,7 +1208,8 @@ chela-providers = 12616
 # 11795 -> 11833 (chela#43 P5-c1, Refs #43, loc_bump): exact +38, ledger.rs PayloadEventRow and events_of_kind read helper (Ledger::events_for) with its test. Measured via scripts/loc-gate.sh. No cap lowered.
 # 11833 -> 11838 (chela#43 P5-c1 fix round 2, loc_bump): exact +5, ledger.rs Ledger::events read accessor. Measured via scripts/loc-gate.sh. No cap lowered.
 # 11838 -> 11840 (chela#43 P6-e1, Refs #43, loc_bump): exact +2, ledger.rs EventKind::Nudge and as_str arm. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-context = 11840
+# 11840 -> 11912 (chela#182 P5-b follow-ups, Refs #43, loc_bump): exact +72, ledger.rs holder-guarded append_event_held sharing the append_event validation and dedupe body via the private EventWrite struct. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-context = 11912
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2435,8 +2437,9 @@ chela = 21760
 # 107584 -> 107700 (chela#43 P5-c1 fix round 2, loc_bump): exact +116, the chela-context (+5), chela-kernel (+38) and chela (+73) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 107700 -> 107776 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +76, the chela-kernel (+29) and chela (+47) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 [total]
+# chela#182 P5-b follow-ups (Refs #43): total 109734 to 109884, the chela-context (+72) and chela-kernel (+78) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
+max = 109884
 # #197 merged with origin/main 9fdc9f40: total 109734 to 109734, this PR adds 0 over its base 109546. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 109734
 # #192 merged with origin/main 0c53c7af: total 109546 to 109734, this PR adds 188 over its base 109267. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # #192 merged with origin/main e43fce7b: total 109267 to 109455, this PR adds 188 over its base 109251. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # #192 merged with origin/main ccd22313: total 109251 to 109439, this PR adds 188 over its base 109251. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

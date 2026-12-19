@@ -2,8 +2,9 @@
 //! the fail-closed wrapper at the dispatch, accept-result and irreversible-action
 //! points (PRD row 5, decisions 5 and 7 of `epic43-finish-plan.md`).
 //!
-//! Inert by design: nothing calls a gate yet. P5-b wires the Supervisor, P5-c the
-//! irreversible tool path, P5-d the in-process `agent` spawn.
+//! Callers: the Supervisor consults gates at its Dispatch and Accept points through
+//! [`Composed`] (P5-b); the irreversible tool path asks [`GatePoint::Irreversible`]
+//! (P5-c1). The in-process `agent` spawn is not wired yet (P5-d pending).
 //!
 //! **Contract for implementors:** [`Gate::decide`] is synchronous, pure and
 //! non-blocking. It runs inline on the dispatch/accept path; a gate that blocks
@@ -23,10 +24,9 @@
 //! Reasons may later carry agent-influenced text, so every reason — and every
 //! [`Verdict::by`] (gate id, approver id or `"default"`) — is sanitized to one
 //! printable line (control characters, bidi controls, line/paragraph separators,
-//! BOM and invisible format characters — soft hyphen, zero-width space/joiners,
-//! word joiners, interlinear annotation and tag characters — become spaces) and
-//! capped at [`REASON_MAX_BYTES`] bytes on a character boundary. (The approver
-//! allowlist is matched against the raw gate id.)
+//! BOM, every Unicode `Cf` format character, the listed invisible fillers and
+//! variation selectors become spaces) and capped at [`REASON_MAX_BYTES`] bytes on a
+//! character boundary. (The approver allowlist is matched against the raw gate id.)
 
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -136,31 +136,60 @@ impl Composed {
     ///
     /// Gate ids must be unique and printable. When two gates share an id the first keeps
     /// it and each later duplicate is renamed to `<id>#<index>` (`index` is its position
-    /// in `gates`), so `by` and approver matching stay unambiguous.
+    /// in `gates`), else to `<id>#<index>.<n>` for the first `n >= 1` not already used. A
+    /// rename never takes another gate's real id nor the `gate#<index>` fallback name a
+    /// gate with a panicking `id()` reports, so `by` and approver matching stay
+    /// unambiguous and deterministic.
     #[must_use]
     pub fn new(gates: Vec<Box<dyn Gate>>) -> Self {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut unique: Vec<Box<dyn Gate>> = Vec::with_capacity(gates.len());
+        // Resolve every gate's real id first (each inside `catch_unwind`), so renames are
+        // chosen against all real ids and the reserved `gate#<index>` fallback names.
+        let mut resolved: Vec<(usize, Option<String>, Box<dyn Gate>)> =
+            Vec::with_capacity(gates.len());
         for (index, gate) in gates.into_iter().enumerate() {
-            let id = match catch_unwind(AssertUnwindSafe(|| gate.id().to_string())) {
-                Ok(id) => id,
-                // A panicking `id()` is reported as `gate#<index>` at decide time; leave
-                // the gate unwrapped so that same fallback applies.
-                Err(_) => {
-                    unique.push(gate);
-                    continue;
+            let id = catch_unwind(AssertUnwindSafe(|| gate.id().to_string())).ok();
+            resolved.push((index, id, gate));
+        }
+        let mut real_ids: HashSet<String> = HashSet::new();
+        let mut fallbacks: HashSet<String> = HashSet::new();
+        for (index, id, _) in &resolved {
+            match id {
+                Some(id) => {
+                    real_ids.insert(id.clone());
                 }
-            };
-            if seen.insert(id.clone()) {
-                unique.push(gate);
-            } else {
-                let renamed = format!("{id}#{index}");
-                seen.insert(renamed.clone());
-                unique.push(Box::new(RenamedGate {
-                    inner: gate,
-                    id: renamed,
-                }));
+                // A panicking `id()` is reported as `gate#<index>` at decide time; leave
+                // the gate unwrapped so that same fallback applies, and reserve the name.
+                None => {
+                    fallbacks.insert(format!("gate#{index}"));
+                }
             }
+        }
+        let mut used: HashSet<String> = HashSet::new();
+        let mut unique: Vec<Box<dyn Gate>> = Vec::with_capacity(resolved.len());
+        for (index, id, gate) in resolved {
+            let Some(id) = id else {
+                unique.push(gate);
+                continue;
+            };
+            if !fallbacks.contains(&id) && used.insert(id.clone()) {
+                unique.push(gate);
+                continue;
+            }
+            let base = format!("{id}#{index}");
+            let mut renamed = base.clone();
+            let mut n = 0u32;
+            while real_ids.contains(&renamed)
+                || fallbacks.contains(&renamed)
+                || used.contains(&renamed)
+            {
+                n = n.saturating_add(1);
+                renamed = format!("{base}.{n}");
+            }
+            used.insert(renamed.clone());
+            unique.push(Box::new(RenamedGate {
+                inner: gate,
+                id: renamed,
+            }));
         }
         Self {
             gates: unique,
@@ -295,25 +324,47 @@ pub fn sanitize_reason(reason: &str) -> String {
     out
 }
 
-/// Whether `ch` is invisible formatting: a bidirectional control, a line/paragraph
-/// separator, a BOM, a soft hyphen, a zero-width space/joiner, a word joiner, an
-/// interlinear annotation character or a tag character.
+/// Whether `ch` is invisible formatting: every Unicode `Cf` (format) character —
+/// bidi controls, line/paragraph separators, BOM, soft hyphen, zero-width
+/// space/joiners, word joiners, Arabic/Syriac marks, Egyptian hieroglyph format
+/// controls, interlinear annotation, shorthand and musical format controls, language
+/// tag and tag characters — plus the listed invisible fillers (U+034F, U+115F,
+/// U+1160, U+3164, U+FFA0, U+180E) and variation selectors. An explicit table: no
+/// unicode-category dependency is added.
 fn is_invisible_format(ch: char) -> bool {
     matches!(
         ch,
-        '\u{2028}'
-            | '\u{2029}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
+        // Unicode general category Cf.
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
             | '\u{061C}'
-            | '\u{FEFF}'
-            | '\u{00AD}'
-            | '\u{200B}'..='\u{200D}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            // Tag block (U+E0001 language tag, U+E0020..U+E007F tag characters; U+E0000
+            // kept for compatibility with the previous table).
             | '\u{E0000}'..='\u{E007F}'
+            // Separators and the listed invisible fillers / variation selectors.
+            | '\u{2028}'..='\u{2029}'
+            | '\u{034F}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{3164}'
+            | '\u{FFA0}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
@@ -851,5 +902,136 @@ mod tests {
         assert_eq!(first.load(Ordering::SeqCst), 1);
         assert_eq!(second.load(Ordering::SeqCst), 1);
         assert_eq!(third.load(Ordering::SeqCst), 1);
+    }
+
+    // ---- chela#182 follow-ups ----
+
+    /// #182 T1: a duplicate id is renamed to a name unique across every gate's real id,
+    /// earlier renames and the reserved `gate#<index>` fallback names, deterministically.
+    #[test]
+    fn f182_t1_dup_ids_unique_across_real_renames_and_fallbacks() {
+        // `a`, `a`, `a#1`: the duplicate `a` at index 1 must not steal the real id `a#1`
+        // of the gate at index 2; the rename loops to `a#1.1`.
+        let composed = Composed::new(gates(vec![
+            StubGate::new("a", Answer::Allow),
+            StubGate::new("a", Answer::Allow),
+            StubGate::new("a#1", Answer::Deny("third")),
+        ]));
+        let verdict = composed.decide(&ctx(GatePoint::Dispatch));
+        assert_eq!(verdict.decision, GateDecision::Deny("third".to_string()));
+        assert_eq!(verdict.by, "a#1", "the real id a#1 must be kept");
+        // The duplicate renamed a#1.1 is reported when it wins.
+        let composed = Composed::new(gates(vec![
+            StubGate::new("a", Answer::Allow),
+            StubGate::new("a", Answer::Deny("second")),
+            StubGate::new("a#1", Answer::Allow),
+        ]));
+        assert_eq!(composed.decide(&ctx(GatePoint::Dispatch)).by, "a#1.1");
+
+        // `{id}#{index}` already equals a real id (`a#2`): the rename loops again.
+        let composed = Composed::new(gates(vec![
+            StubGate::new("a#2", Answer::Allow),
+            StubGate::new("a", Answer::Allow),
+            StubGate::new("a", Answer::Deny("later")),
+        ]));
+        assert_eq!(composed.decide(&ctx(GatePoint::Dispatch)).by, "a#2.1");
+
+        // Fallback-name collision: a panicking id at index 1 reports `gate#1`, so a real
+        // gate whose id is `gate#1` must be renamed too.
+        let composed = Composed::new(vec![
+            Box::new(StubGate::new("gate#1", Answer::Deny("real"))) as Box<dyn Gate>,
+            Box::new(PanicIdGate {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }) as Box<dyn Gate>,
+        ]);
+        let verdict = composed.decide(&ctx(GatePoint::Dispatch));
+        assert_eq!(verdict.decision, GateDecision::Deny("real".to_string()));
+        assert_eq!(
+            verdict.by, "gate#1#0",
+            "real gate dodges the reserved fallback"
+        );
+
+        // Deterministic order: the same gates always yield the same ids.
+        for _ in 0..3 {
+            let composed = Composed::new(gates(vec![
+                StubGate::new("a", Answer::Allow),
+                StubGate::new("a", Answer::Deny("second")),
+                StubGate::new("a#1", Answer::Allow),
+            ]));
+            assert_eq!(composed.decide(&ctx(GatePoint::Dispatch)).by, "a#1.1");
+        }
+    }
+
+    /// #182 T2: `sanitize_reason` drops every Unicode `Cf` format character and the
+    /// listed invisible fillers/variation selectors, while keeping normal text, Thai and
+    /// emoji.
+    #[test]
+    fn f182_t2_sanitize_cf_fillers_and_variation_selectors() {
+        let listed: &[(char, &str)] = &[
+            ('\u{034F}', "combining grapheme joiner"),
+            ('\u{115F}', "Hangul choseong filler"),
+            ('\u{1160}', "Hangul jungseong filler"),
+            ('\u{3164}', "Hangul filler"),
+            ('\u{FFA0}', "halfwidth Hangul filler"),
+            ('\u{180E}', "Mongolian vowel separator"),
+            ('\u{206A}', "inhibit symmetric swapping"),
+            ('\u{206B}', "activate symmetric swapping"),
+            ('\u{206C}', "inhibit arabic form shaping"),
+            ('\u{206D}', "activate arabic form shaping"),
+            ('\u{206E}', "national digit shapes"),
+            ('\u{206F}', "nominal digit shapes"),
+            ('\u{FE00}', "variation selector-1"),
+            ('\u{FE0F}', "variation selector-16"),
+            ('\u{E0100}', "variation selector-17"),
+            ('\u{E01EF}', "variation selector-256"),
+            // General-category Cf samples outside the old table.
+            ('\u{0600}', "Arabic number sign"),
+            ('\u{0605}', "Arabic number mark above"),
+            ('\u{06DD}', "Arabic end of ayah"),
+            ('\u{070F}', "Syriac abbreviation mark"),
+            ('\u{0890}', "Arabic pound mark above"),
+            ('\u{0891}', "Arabic piastre mark above"),
+            ('\u{08E2}', "Arabic disputed end of ayah"),
+            ('\u{110BD}', "Kaithi number sign"),
+            ('\u{110CD}', "Kaithi number sign above"),
+            ('\u{13430}', "Egyptian hieroglyph vertical joiner"),
+            ('\u{1343F}', "Egyptian hieroglyph end segement"),
+            ('\u{1BCA0}', "Shorthand format letter overlap"),
+            ('\u{1BCA3}', "Shorthand format continuing overlap"),
+            ('\u{1D173}', "musical symbol begin beam"),
+            ('\u{1D17A}', "musical symbol end phrase"),
+        ];
+        for (ch, what) in listed {
+            let input = format!("a{ch}b");
+            let out = sanitize_reason(&input);
+            assert_eq!(
+                out, "a b",
+                "U+{:04X} ({what}) must become a space, got {out:?}",
+                *ch as u32
+            );
+        }
+        // Kept: ordinary text, Thai (with combining marks) and emoji.
+        for kept in [
+            "plain ASCII text 123",
+            "สวัสดีครับ ภาษาไทย",
+            "emoji 😀👍🏽 ok",
+            "a-b_c (x) = y",
+        ] {
+            assert_eq!(sanitize_reason(kept), kept, "{kept}");
+        }
+        // A run of every listed char plus the old table becomes spaces (plus cap).
+        let mut all = String::new();
+        for (ch, _) in listed {
+            all.push(*ch);
+        }
+        let out = sanitize_reason(&format!("a{all}b"));
+        assert!(
+            out.chars().all(|c| c == 'a' || c == 'b' || c == ' '),
+            "{:?}",
+            out.chars().collect::<Vec<_>>()
+        );
+        assert!(!out
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() && c != ' ' || is_invisible_format(c)));
     }
 }
