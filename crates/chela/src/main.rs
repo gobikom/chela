@@ -64,6 +64,7 @@ mod mcp_cli;
 mod msg;
 mod outcome;
 mod sessions;
+mod supervisor_cli;
 mod tasks_cli;
 use outcome::{Reply, Terminal};
 #[cfg(unix)]
@@ -100,6 +101,7 @@ USAGE:
     chela sessions show <id> [--all-cwd] [--full]
     chela tasks list [--status S] [--batch B] [--queue Q] [--limit N] [--all-cwd] [--json]
     chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
+    chela supervisor run [--cwd DIR] [--queue NAME] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS]
     chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
     chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
@@ -449,6 +451,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::Sessions(options)) => exit(sessions::run(options)),
         Ok(Cli::Tasks(options)) => exit(tasks_cli::run(options)),
+        Ok(Cli::Supervisor(options)) => supervisor_cli::run(options).process_exit(),
         Ok(Cli::Msg(options)) => exit(msg::run(options)),
         Ok(Cli::Store(cmd)) => exit(run_store(cmd)),
         #[cfg(unix)]
@@ -555,10 +558,9 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                     Some(&message),
                     || (),
                 ))
-            } else if args
-                .first()
-                .is_some_and(|arg| matches!(arg.as_str(), "sessions" | "tasks" | "msg"))
-            {
+            } else if args.first().is_some_and(|arg| {
+                matches!(arg.as_str(), "sessions" | "tasks" | "msg" | "supervisor")
+            }) {
                 // chela#996 (and chela#1388 tasks): every sessions error, including one that also names a
                 // one-shot flag, is rejected here. Building an emitter would create
                 // logs/ under CHELA_EVENT_LOG=1.
@@ -951,6 +953,8 @@ enum Cli {
     Sessions(sessions::SessionsOptions),
     /// chela#1388 P1-b: read-only task ledger view. Never opens a write connection.
     Tasks(tasks_cli::TasksOptions),
+    /// chela#43 P4-w: `chela supervisor run` drives `Supervisor::tick` with `InProcessWorker`.
+    Supervisor(supervisor_cli::SupervisorCliOptions),
     /// chela#43 P2-c1: operator mailbox; list/show read-only, send/cancel via the mailbox API.
     Msg(msg::MsgOptions),
     Store(StoreSubcommand),
@@ -1109,6 +1113,11 @@ impl Cli {
         }
         if args[0] == "tasks" {
             return Ok(Self::Tasks(tasks_cli::TasksOptions::parse(&args[1..])?));
+        }
+        if args[0] == "supervisor" {
+            return Ok(Self::Supervisor(
+                supervisor_cli::SupervisorCliOptions::parse(&args[1..])?,
+            ));
         }
         if args[0] == "msg" {
             return Ok(Self::Msg(msg::MsgOptions::parse(&args[1..])?));
@@ -4235,6 +4244,282 @@ fn subagent_ceiling(
     Ok(ceiling)
 }
 
+/// chela#43 P4-w: the one `SubagentContext` builder the existing `with_subagents` site and
+/// `chela supervisor run` share: it builds the ceiling (`subagent_ceiling`), runs the
+/// startup `admit(&Request::default())` probe and assembles the context. Err is the
+/// refusal (the existing site prints its hint) or `cannot resolve own path: <error>`.
+#[allow(clippy::too_many_arguments)]
+fn build_subagent_context(
+    options: &CommonOptions,
+    config: &chela_kernel::ChelaConfig,
+    allowed: &BTreeSet<String>,
+    policy: PolicyChoice,
+    confinement: &chela_tools::file_ops::ConfinementContext,
+    gh: &SandboxGh,
+    tmux: &SandboxTmux,
+    approval_tools: BTreeSet<String>,
+    session: Option<&SessionStore>,
+    subagent_budget: Option<&std::sync::Arc<chela_context::paid_budget::TaskGuard>>,
+    chela_bin: Result<std::path::PathBuf, std::io::Error>,
+    parent_model: String,
+    parent_agent_id: String,
+    registry: chela_tools::agent_defs::AgentRegistry,
+    emitter: &StreamEmitter,
+    wake_hub: Option<&Arc<chela_kernel::wake::WakeHub>>,
+    secret_redactor: &chela_context::redactor::SecretRedactor,
+    unattended: Option<&proposals::Unattended>,
+    background: Arc<chela_tools::subagent::Background>,
+    budget: Option<Arc<chela_tools::budget::ProactiveBudget>>,
+) -> Result<chela_tools::subagent::SubagentContext, String> {
+    let ceiling = subagent_ceiling(
+        options,
+        config,
+        allowed,
+        policy,
+        confinement,
+        gh,
+        tmux,
+        approval_tools,
+        session,
+        subagent_budget,
+    )?;
+    // Probe once: a field that cannot be granted refuses every spawn, so the agent tool
+    // is not wired at all (its calls answer "not available") and the reason is printed.
+    // chela#149 A2: a task budget refusal is per spawn (a later task resets the cap), so
+    // it is reported with its own remedy and never disables the agent tool.
+    use chela_kernel::capability::CeilingViolation as V;
+    let ceiling = match ceiling.admit(&chela_kernel::capability::Request::default()) {
+        Ok(_) => ceiling,
+        Err(v @ (V::BudgetExhausted | V::Budget(_))) => {
+            eprintln!("[agents] note: {v} at startup (raise task_budget_usd or end the task); the agent tool stays available");
+            ceiling
+        }
+        Err(v) => return Err(v.to_string()),
+    };
+    let chela_bin = chela_bin.map_err(|error| format!("cannot resolve own path: {error}"))?;
+    Ok(chela_tools::subagent::SubagentContext {
+        chela_bin,
+        parent_model,
+        parent_agent_id,
+        ceiling,
+        registry,
+        stall: chela_tools::subagent::STALL,
+        caller_timeout_floor: chela_tools::subagent::caller_timeout_floor(
+            std::env::var_os("CHELA_AGENT_MIN_TIMEOUT_SECS").as_deref(),
+        ),
+        logs_dir: None,
+        cancel: None,
+        on_note: Some(subagent_event_sink(
+            emitter.clone(),
+            wake_hub.cloned(),
+            secret_redactor.clone(),
+        )),
+        attendance: unattended.map(proposals::Unattended::spawn_attendance),
+        background,
+        budget,
+    })
+}
+
+/// chela#43 P4-w: the `chela supervisor run` context, built from the config-resolved
+/// defaults of a plain `chela -p` (no flags): the same model, policy (credential
+/// auto-detect) and confinement/sandbox resolution, through [`build_subagent_context`].
+/// Returns the context and the `SessionStore::default_path()` store whose ledger the
+/// supervisor drives.
+fn supervisor_subagent_context(
+    cwd: &std::path::Path,
+) -> Result<(chela_tools::subagent::SubagentContext, SessionStore), String> {
+    let options = supervisor_default_options();
+    let config = chela_kernel::ChelaConfig::load().map_err(|error| format!("config: {error}"))?;
+    let credential_paths = known_credential_paths();
+    let has_credentials = credential_paths
+        .iter()
+        .any(|path| path_might_hold_credentials(path))
+        || std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_some_and(|v| !v.is_empty());
+    let policy_choice = resolve_policy_choice(options.policy, has_credentials);
+    let sandbox_gh = options
+        .sandbox_gh
+        .clone()
+        .resolve(config.sandbox_gh())
+        .map_err(|error| format!("sandbox_gh: {error}"))?;
+    let mut sandbox_tmux = options
+        .sandbox_tmux
+        .clone()
+        .resolve(config.sandbox_tmux())
+        .map_err(|error| format!("sandbox_tmux: {error}"))?;
+    sandbox_tmux
+        .validate()
+        .map_err(|error| format!("sandbox_tmux: {error}"))?;
+    let tmux_confined = matches!(
+        options.sandbox_preset.or(config.sandbox_preset()),
+        Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite)
+    );
+    if let (Some(path), true) = (&sandbox_tmux.socket, tmux_confined) {
+        let canonical = chela_tools::sandbox::validate_tmux_socket(
+            path,
+            std::env::var("TMUX").ok().as_deref(),
+            cwd,
+        )
+        .map_err(|error| format!("sandbox_tmux: {error}"))?;
+        sandbox_tmux.socket = Some(canonical);
+    }
+    let (task_state_root, warning) =
+        chela_tools::file_ops::default_task_state_root(options.hermetic.as_deref());
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    use chela_kernel::capability as cap;
+    let rendered = std::env::var_os(cap::SUBAGENT_ENV).map(|_| {
+        let var = std::env::var_os;
+        (var(cap::TASK_STATE_ROOT_ENV), var(cap::ROOT_IDS_ENV))
+    });
+    let subagent = rendered.is_some();
+    if rendered.is_none() {
+        std::fs::create_dir_all(&task_state_root).map_err(|error| {
+            format!(
+                "cannot create default trusted root {}: {error}",
+                task_state_root.display()
+            )
+        })?;
+    }
+    let confinement = startup_confinement(&task_state_root, &options.trusted_paths, rendered)?;
+    let mailbox = startup_mailbox_root(
+        subagent,
+        options.hermetic.is_some(),
+        confinement.task_state_root(),
+    );
+    if let Err(cause) = &mailbox {
+        eprintln!("{}", mailbox_off_warning(cause));
+    }
+    let confinement = chela_tools::file_ops::ConfinementContext {
+        paid_budget_dir: config
+            .paid_budget_host_home()
+            .map(|home| home.join(".chela")),
+        mailbox_root: mailbox.as_ref().ok().cloned(),
+        mailbox_off: mailbox.as_ref().err().cloned(),
+        ..confinement
+    };
+    let model = {
+        let raw = options.model.clone().unwrap_or_else(|| {
+            options
+                .registry
+                .as_ref()
+                .map_or_else(|| config.model().to_string(), |r| r.resolve(config.model()))
+        });
+        raw.strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
+            .map(ToOwned::to_owned)
+            .unwrap_or(raw)
+    };
+    let is_agent_model = model.starts_with(chela_providers::AGENT_MODEL_PREFIX);
+    let skill_registry = SkillRegistry::discover(cwd);
+    let skill_spec = if is_agent_model {
+        None
+    } else {
+        chela_tools::skill_tool_spec(
+            Some(&skill_registry),
+            chela_kernel::builtin_skills::has_builtins(),
+        )
+    };
+    let grok_loaded = if is_agent_model {
+        Ok(None)
+    } else {
+        chela_providers::codex_auth_store::load_in(
+            chela_providers::codex_auth_store::AuthStore::Grok,
+            "default",
+        )
+    };
+    let (x_search_spec, x_search_note) =
+        chela_tools::x_search::x_search_enabled(is_agent_model, false, grok_loaded);
+    if let Some(line) = x_search_note {
+        eprintln!("{line}");
+    }
+    let agent_registry = chela_tools::agent_defs::AgentRegistry::discover(
+        cwd,
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .as_deref(),
+    );
+    let agent_spec = if is_agent_model {
+        None
+    } else {
+        chela_tools::agent_tool_spec(&agent_registry)
+    };
+    let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
+        .iter()
+        .map(|spec| spec.name.clone())
+        .collect();
+    if skill_spec.is_some() {
+        allowed.insert("skill".to_string());
+    }
+    if x_search_spec.is_some() {
+        allowed.insert("x_search".to_string());
+    }
+    if agent_spec.is_some() {
+        allowed.insert(chela_tools::agent_defs::AGENT_TOOL.to_string());
+    }
+    let approval_tiers = approval_tiers_for(None, false, config.tool_tiers());
+    let chain = policy_base_chain(
+        None,
+        chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
+        match policy_choice {
+            PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
+            PolicyChoice::Headless => Box::new(HeadlessPolicy),
+        },
+        approval_tiers,
+    );
+    let approval_tools = spawn_approval_tools(&allowed, &chain);
+    let store = SessionStore::open_or_create(
+        &SessionStore::default_path(),
+        &model,
+        &cwd.to_string_lossy(),
+    )
+    .map_err(|error| format!("session store: {error}"))?;
+    let paid_budget = config
+        .paid_budget_ledger()
+        .map_err(|error| format!("paid budget: {error}"))?;
+    let subagent_budget = paid_budget.map(|ledger| {
+        Arc::new(chela_context::paid_budget::TaskGuard::new(
+            ledger,
+            None,
+            config.paid_budget().task_cap_micros,
+        ))
+    });
+    let EmitterConfig { emitter, .. } = build_emitter(OutputFormat::Text);
+    let secret_redactor = chela_kernel::secrets::load_secrets(None).map_or_else(
+        |_| chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new()),
+        |loaded| loaded.redactor,
+    );
+    let (max, queue) = chela_tools::subagent::background_limits(
+        std::env::var_os("CHELA_AGENT_MAX_BACKGROUND").as_deref(),
+        std::env::var_os("CHELA_AGENT_BACKGROUND_QUEUE").as_deref(),
+    );
+    let background = Arc::new(chela_tools::subagent::Background::with_limits(max, queue));
+    let (parent_agent_id, _) = chela_kernel::agent_config();
+    let ctx = build_subagent_context(
+        &options,
+        &config,
+        &allowed,
+        policy_choice,
+        &confinement,
+        &sandbox_gh,
+        &sandbox_tmux,
+        approval_tools,
+        Some(&store),
+        subagent_budget.as_ref(),
+        std::env::current_exe(),
+        model,
+        parent_agent_id,
+        agent_registry,
+        &emitter,
+        None,
+        &secret_redactor,
+        None,
+        background,
+        None,
+    )?;
+    Ok((ctx, store))
+}
+
 /// chela#43 P3-a2b-2 (I2-budget): the one wiring site of the paid-API task guard. The client
 /// gets it, and the returned `Arc` (the same allocation, `Arc::ptr_eq`) is the one the
 /// subagent ceiling carves from, so the parent's paid calls and every child's carve draw on
@@ -6545,7 +6830,7 @@ fn build_runtime_with_emitter(
                     PolicyChoice::Headless => Box::new(HeadlessPolicy),
                 }),
             );
-            let ceiling = subagent_ceiling(
+            match build_subagent_context(
                 &options,
                 &config,
                 &allowed,
@@ -6556,60 +6841,32 @@ fn build_runtime_with_emitter(
                 approval_tools,
                 session_store.as_ref(),
                 subagent_budget.as_ref(),
-            );
-            // Probe once: a field that cannot be granted refuses every spawn, so the agent tool
-            // is not wired at all (its calls answer "not available") and the reason is printed.
-            // chela#149 A2: a task budget refusal is per spawn (a later task resets the cap), so
-            // it is reported with its own remedy and never disables the agent tool.
-            let probed = ceiling.and_then(|c| {
-                use chela_kernel::capability::CeilingViolation as V;
-                match c.admit(&chela_kernel::capability::Request::default()) {
-                    Ok(_) => Ok(c),
-                    Err(v @ (V::BudgetExhausted | V::Budget(_))) => {
-                        eprintln!("[agents] note: {v} at startup (raise task_budget_usd or end the task); the agent tool stays available");
-                        Ok(c)
-                    }
-                    Err(v) => Err(v.to_string()),
-                }
-            });
-            match probed.map(|c| (c, std::env::current_exe())) {
+                std::env::current_exe(),
+                model_for_pricing.clone(),
+                agent_id.clone(),
+                agent_registry,
+                &emitter,
+                wake_hub.as_ref(),
+                &secret_redactor,
+                unattended.as_ref(),
+                Arc::clone(background),
+                budget.clone(),
+            ) {
+                Ok(ctx) => executor.with_subagents(ctx),
                 Err(why) => {
-                    // chela#132: a shape error is an internal invariant, not a config hint.
-                    let hint = if why.starts_with("confinement holds ") {
-                        "(internal invariant: the ceiling was built from a mismatched root list)"
+                    if let Some(error) = why.strip_prefix("cannot resolve own path: ") {
+                        eprintln!(
+                            "[agents] agent tool unavailable: cannot resolve own path: {error}"
+                        );
                     } else {
-                        "(fix the trusted paths, profile or sandbox and restart chela)"
-                    };
-                    eprintln!("[agents] WARNING: agent tool unavailable, every spawn would be refused: {why} {hint}");
-                    executor
-                }
-                Ok((ceiling, Ok(chela_bin))) => {
-                    executor.with_subagents(chela_tools::subagent::SubagentContext {
-                        chela_bin,
-                        parent_model: model_for_pricing.clone(),
-                        parent_agent_id: agent_id.clone(),
-                        ceiling,
-                        registry: agent_registry,
-                        stall: chela_tools::subagent::STALL,
-                        caller_timeout_floor: chela_tools::subagent::caller_timeout_floor(
-                            std::env::var_os("CHELA_AGENT_MIN_TIMEOUT_SECS").as_deref(),
-                        ),
-                        logs_dir: None,
-                        cancel: None,
-                        on_note: Some(subagent_event_sink(
-                            emitter.clone(),
-                            wake_hub.clone(),
-                            secret_redactor.clone(),
-                        )),
-                        attendance: unattended
-                            .as_ref()
-                            .map(proposals::Unattended::spawn_attendance),
-                        background: Arc::clone(background),
-                        budget: budget.clone(),
-                    })
-                }
-                Ok((_, Err(error))) => {
-                    eprintln!("[agents] agent tool unavailable: cannot resolve own path: {error}");
+                        // chela#132: a shape error is an internal invariant, not a config hint.
+                        let hint = if why.starts_with("confinement holds ") {
+                            "(internal invariant: the ceiling was built from a mismatched root list)"
+                        } else {
+                            "(fix the trusted paths, profile or sandbox and restart chela)"
+                        };
+                        eprintln!("[agents] WARNING: agent tool unavailable, every spawn would be refused: {why} {hint}");
+                    }
                     executor
                 }
             }
@@ -7233,6 +7490,48 @@ fn instruction_scope(hermetic: bool, no_user: bool) -> chela_kernel::Instruction
         (true, _) => InstructionScope::Hermetic,
         (false, true) => InstructionScope::Project,
         (false, false) => InstructionScope::Full,
+    }
+}
+
+/// chela#43 P4-w: the config-resolved defaults `chela supervisor run` builds, equal to
+/// `chela -p` with no flags (no parsing, no registry lookup).
+fn supervisor_default_options() -> CommonOptions {
+    CommonOptions {
+        model: None,
+        model_registry_path: None,
+        registry: None,
+        cwd: None,
+        policy: None,
+        auth: None,
+        output_format: OutputFormat::Text,
+        verbose: false,
+        trusted_paths: Vec::new(),
+        sandbox_preset: None,
+        sandbox_gh: SandboxGh::default(),
+        sandbox_tmux: SandboxTmux::default(),
+        fallback_models: Vec::new(),
+        resume: false,
+        continue_session: false,
+        sessions: false,
+        persist: false,
+        profile: None,
+        mcp_allowlist: None,
+        recall_server: None,
+        tools: None,
+        system_prompt_file: None,
+        hermetic: None,
+        no_user_instructions: false,
+        input_format: None,
+        session_dir: None,
+        detach: false,
+        approval_channel: false,
+        intent_nudge: false,
+        approval_parent_tools: None,
+        proactive: false,
+        proactive_limits: chela_tools::budget::Limits::default(),
+        proactive_raise_limits: false,
+        unattended_idle_min: None,
+        include_partial_messages: false,
     }
 }
 
@@ -11351,6 +11650,92 @@ fn wake_gate(
 
 #[cfg(test)]
 mod tests {
+    /// chela#43 P4-w T10 / b10: the extracted `build_subagent_context` builds the same
+    /// `Ceiling` caps as the direct `subagent_ceiling` call for the same inputs.
+    #[test]
+    fn build_subagent_context_parity_with_subagent_ceiling() {
+        use super::{
+            build_emitter, build_subagent_context, subagent_ceiling, EmitterConfig, OutputFormat,
+            SandboxGh, SandboxTmux,
+        };
+        use chela_kernel::capability::{Ceiling, Request};
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let ts = base.join("ts");
+        std::fs::create_dir_all(&ts).unwrap();
+        let allowed: BTreeSet<String> = ["bash", "read_file"]
+            .iter()
+            .map(|t| (*t).to_owned())
+            .collect();
+        let o = match Cli::parse(&args(&["--interactive"])) {
+            Ok(Cli::Interactive(o)) => o,
+            other => panic!("interactive options: {other:?}"),
+        };
+        let config = chela_kernel::ChelaConfig::defaults_in("/tmp/chela-config-test");
+        let confinement =
+            chela_tools::file_ops::ConfinementContext::with_trusted(vec![ts]).unwrap();
+        let (gh, tmux) = (SandboxGh::default(), SandboxTmux::default());
+        let approval: BTreeSet<String> = BTreeSet::new();
+        let direct = subagent_ceiling(
+            &o,
+            &config,
+            &allowed,
+            PolicyChoice::AllowAll,
+            &confinement,
+            &gh,
+            &tmux,
+            approval.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+        let EmitterConfig { emitter, .. } = build_emitter(OutputFormat::Text);
+        let (parent_agent_id, _) = chela_kernel::agent_config();
+        let ctx = build_subagent_context(
+            &o,
+            &config,
+            &allowed,
+            PolicyChoice::AllowAll,
+            &confinement,
+            &gh,
+            &tmux,
+            approval,
+            None,
+            None,
+            std::env::current_exe(),
+            "model-parity".to_string(),
+            parent_agent_id,
+            chela_tools::agent_defs::AgentRegistry::discover(&base, None),
+            &emitter,
+            None,
+            &chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new()),
+            None,
+            Arc::new(chela_tools::subagent::Background::with_limits(1, 1)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ctx.parent_model, "model-parity");
+        assert_eq!(ctx.ceiling.tools(), direct.tools());
+        assert_eq!(ctx.ceiling.dropped_tools(), direct.dropped_tools());
+        assert_eq!(ctx.ceiling.approval_tools(), direct.approval_tools());
+        assert_eq!(
+            ctx.ceiling.budget_guard().is_some(),
+            direct.budget_guard().is_some()
+        );
+        let probe = |c: &Ceiling| {
+            let g = c.admit(&Request::default()).unwrap();
+            (g.tools().clone(), g.needs())
+        };
+        assert_eq!(probe(&ctx.ceiling), probe(&direct));
+        let req = Request::from_json(&serde_json::json!({"tools": ["bash"]})).unwrap();
+        let want = direct.admit(&req).unwrap();
+        let got = ctx.ceiling.admit(&req).unwrap();
+        assert_eq!(got.tools(), want.tools());
+        assert_eq!(got.needs(), want.needs());
+    }
+
     #[test]
     fn hermetic_forces_the_ledger_digest_off() {
         use chela_kernel::config::LedgerDigestMode::{Off, On, Shadow};
@@ -23166,16 +23551,28 @@ mod p3b1b_ceiling_tests {
         let body = SRC.split("fn build_runtime_with_emitter(").nth(1).unwrap();
         let body = body.split("\n}\n").next().unwrap();
         let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s}"));
-        let ceiling = at("subagent_ceiling(");
+        // chela#43 P4-w: the ceiling is built in `build_subagent_context`; its call site in
+        // `build_runtime_with_emitter` is still after the final session store.
+        let ceiling = at("build_subagent_context(");
         assert!(at("select_session_store(") < ceiling);
         assert!(body.rfind("open_fresh_session_store(").unwrap() < ceiling);
         assert!(ceiling < at("ConversationRuntime::new("));
-        let call = body[ceiling..].split(");").next().unwrap();
+        let call = &body[ceiling..(ceiling + 600).min(body.len())];
         assert!(call.contains("session_store.as_ref()"), "{call}");
         assert!(
             !body[ceiling..].contains("session_store ="),
             "re-opened after"
         );
+        let helper = SRC
+            .split("fn build_subagent_context(")
+            .nth(1)
+            .unwrap()
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        let ceiling = helper.find("subagent_ceiling(").expect("subagent_ceiling(");
+        let call = &helper[ceiling..(ceiling + 400).min(helper.len())];
+        assert!(call.contains("session,"), "{call}");
         // A re-opened store (the load-failure path) is a new session: the child gets its id.
         let tmp = tempfile::tempdir().unwrap();
         let (db, cwd) = (tmp.path().join("s.db"), tmp.path().display().to_string());
