@@ -144,6 +144,17 @@ const PINNED_CHILD_ENV: [&str; 12] = [
     "CHELA_PAID_BUDGET_WARN_PERCENT",
 ];
 
+/// The budget keys of [`PINNED_CHILD_ENV`]: every pinned key naming a budget (`BUDGET`) —
+/// the run, task and paid-API caps pinned for chela children, derived from the list so it
+/// cannot drift. A parent whose own env carries any of them runs under a cap a foreign child
+/// does not enforce, so [`Granted::foreign_admissible`] refuses with `run-budget`
+/// (chela#43 P4-c1 review round 1 M2).
+fn pinned_budget_env() -> impl Iterator<Item = &'static str> {
+    PINNED_CHILD_ENV
+        .into_iter()
+        .filter(|key| key.contains("BUDGET"))
+}
+
 /// `agent` or `msg_send` under any spelling (case, `-` for `_`): never held by a child.
 fn reserved_tool(name: &str) -> Option<&'static str> {
     let key = name.to_ascii_lowercase().replace('-', "_");
@@ -495,6 +506,11 @@ pub struct Ceiling {
     exe: Result<PathBuf, std::io::ErrorKind>,
     dropped: Vec<String>,
     budget: Option<(Arc<TaskGuard>, f64)>,
+    /// Parent-construction opt-in for foreign renders (chela#43 P4-c1 review round 1 M1):
+    /// true only when the parent itself runs with no `--tools` bound, no profile and
+    /// `AllowAll`. Default false, so every foreign render is refused (`tools`) until the
+    /// parent opts in with [`Self::with_unrestricted_tools`].
+    tools_unrestricted: bool,
 }
 
 impl Ceiling {
@@ -522,6 +538,7 @@ impl Ceiling {
             exe: exe.map_err(|e| e.kind()),
             dropped,
             budget: None,
+            tools_unrestricted: false,
         }
     }
 
@@ -592,6 +609,16 @@ impl Ceiling {
         let resolved = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
         self.foreign_programs.push((kind, resolved));
         Ok(self)
+    }
+
+    /// Declare that the parent itself runs with no `--tools` bound, no profile and `AllowAll`
+    /// (chela#43 P4-c1 review round 1 M1; P4-c2 wires it). Call it only then: without this
+    /// opt-in every foreign render is refused as `tools` (fail closed), and a request that
+    /// narrows tools is refused as `tools` whatever this says.
+    #[must_use]
+    pub fn with_unrestricted_tools(mut self) -> Self {
+        self.tools_unrestricted = true;
+        self
     }
 
     /// Carve each admitted child's task budget from `guard` (I2-budget, D-a). `share` is the
@@ -736,6 +763,7 @@ impl Ceiling {
                 .map(|parent_session_id| ParentChannel { parent_session_id }),
             programs: self.programs.clone(),
             foreign_programs: self.foreign_programs.clone(),
+            ceiling_tools_unrestricted: self.tools_unrestricted,
             exe: self.exe.clone(),
             budget,
         })
@@ -959,6 +987,8 @@ pub struct Granted {
     programs: Vec<PathBuf>,
     /// The foreign program registry copied from the ceiling at admit (chela#43 P4-c1).
     foreign_programs: Vec<(ForeignKind, PathBuf)>,
+    /// The ceiling's [`Ceiling::with_unrestricted_tools`] opt-in at admit (P4-c1 R1 M1).
+    ceiling_tools_unrestricted: bool,
     exe: Result<PathBuf, std::io::ErrorKind>,
     /// The task-budget outcome for this child (I2-budget, D-a; chela#139 fix round 1, A1).
     /// A carve is charged by `spawn_with` on its final `Ok` and refunded by drop on every
@@ -980,9 +1010,13 @@ impl Granted {
     /// Keep only the granted tools also in `keep` (a definition's list): shrink only, a name not
     /// already granted is ignored. Consumes `self`, so narrowing never duplicates a grant, and
     /// the admitted task-budget outcome (a carve, or the key decision) moves with the grant.
+    ///
+    /// Any narrowing call marks the grant tools-restricted (`tools_narrowed`), even when it
+    /// removes nothing, so such a grant can never render a foreign child (P4-c1 R1 I1).
     #[must_use]
     pub fn narrow_tools(mut self, keep: &BTreeSet<String>) -> Self {
         self.tools.retain(|t| keep.contains(t));
+        self.tools_narrowed = true;
         self
     }
 
@@ -1033,11 +1067,26 @@ impl Granted {
     /// The foreign admissibility rule (chela#43 P4-c1, X4 decision 2): a foreign child is
     /// gate-only and enforces nothing, so only a fully unrestricted grant may run one. Checks
     /// in fixed order and names the first failing dimension (static token only):
-    /// `budget`, `policy`, `profile`, `tools`, `paths`, `sandbox`, `sandbox-flags`,
-    /// `approval`, `mailbox`, `exe`.
+    /// `budget`, `run-budget` (a budget key pinned for chela children is set in the parent
+    /// env), `policy`, `profile`, `tools` (the request narrowed tools or the ceiling did not
+    /// opt into unrestricted tools), `paths`, `sandbox`, `sandbox-flags`, `approval`,
+    /// `mailbox`, `exe`.
     pub fn foreign_admissible(&self) -> Result<(), &'static str> {
+        self.foreign_admissible_with(&|key| std::env::var_os(key))
+    }
+
+    /// [`Self::foreign_admissible`] with the parent-env lookup injected: `env(key)` returns
+    /// the parent's value for a budget key or `None` (tests use this closure and never
+    /// mutate the process env; chela#43 P4-c1 review round 1 M2).
+    pub fn foreign_admissible_with(
+        &self,
+        env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<(), &'static str> {
         if !matches!(self.budget, GrantedBudget::Uncapped) {
             return Err("budget");
+        }
+        if pinned_budget_env().any(|key| env(key).is_some()) {
+            return Err("run-budget");
         }
         if self.policy != PolicyLevel::AllowAll {
             return Err("policy");
@@ -1045,7 +1094,7 @@ impl Granted {
         if self.profile.is_some() {
             return Err("profile");
         }
-        if self.tools_narrowed {
+        if self.tools_narrowed || !self.ceiling_tools_unrestricted {
             return Err("tools");
         }
         if self.paths_narrowed
@@ -1524,6 +1573,8 @@ impl PreparedSpawn {
             // Never pin or set a chela capability env for a foreign child: the scrub above
             // already removes the rendered ones, and the render-owned keys are removed too
             // so an inherited parent value cannot reach it. No `ROOT_IDS_ENV` is taken.
+            // `PARENT_PID_ENV` (a macOS parent-death watch key) is listed explicitly as
+            // well as in DENIED_CHILD_ENV (P4-c1 review round 1 Low).
             for key in [
                 SUBAGENT_ENV,
                 TASK_BUDGET_ENV,
@@ -1531,6 +1582,7 @@ impl PreparedSpawn {
                 TASK_STATE_ROOT_ENV,
                 PING_REPLY_ROOT_ENV,
                 ROOT_IDS_ENV,
+                PARENT_PID_ENV,
             ] {
                 cmd.env_remove(key);
             }
@@ -4528,12 +4580,14 @@ mod tests {
 
     // ---- chela#43 P4-c1: kernel foreign-program grant + render (F1-F15) ----
 
-    /// An unrestricted (Uncapped) foreign ceiling: the test parent with a no-cap budget guard
-    /// and `program` registered for `ClaudePrint`.
+    /// An unrestricted (Uncapped) foreign ceiling: the test parent with a no-cap budget guard,
+    /// the `with_unrestricted_tools` opt-in (P4-c1 R1 M1) and `program` registered for
+    /// `ClaudePrint`.
     fn foreign_ceiling(p: Capabilities, program: &Path) -> Ceiling {
         let guard = budget_guard(None);
         let (ceiling, _) = Ceiling::new(p, norm).with_budget(guard, 0.5);
         ceiling
+            .with_unrestricted_tools()
             .with_foreign_program(ForeignKind::ClaudePrint, program)
             .expect("foreign program")
     }
@@ -4553,6 +4607,7 @@ mod tests {
     /// `NoProgram` after the admissibility and model checks.
     #[test]
     fn p4c1_t1_unrestricted_grant_renders_foreign_template() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
         let program = base.join("claude");
@@ -4614,16 +4669,25 @@ mod tests {
             .unwrap()
             .render_foreign(ForeignKind::ClaudePrint, None);
         assert!(ok.is_ok(), "{ok:?}");
-        // Unrestricted but no foreign program registered: NoProgram.
+        // The default ceiling (no unrestricted-tools opt-in) refuses as `tools` (P4-c1 R1 M1);
+        // with the opt-in but no foreign program registered: NoProgram.
         let plain = budget_ceiling(&budget_guard(None), 0.5);
         assert_eq!(
             plain
                 .admit(&Request::default())
                 .unwrap()
-                .foreign_admissible(),
+                .foreign_admissible_with(&|_| None),
+            Err("tools")
+        );
+        let opted = budget_ceiling(&budget_guard(None), 0.5).with_unrestricted_tools();
+        assert_eq!(
+            opted
+                .admit(&Request::default())
+                .unwrap()
+                .foreign_admissible_with(&|_| None),
             Ok(())
         );
-        let err = plain
+        let err = opted
             .admit(&Request::default())
             .unwrap()
             .render_foreign(ForeignKind::ClaudePrint, None)
@@ -4636,10 +4700,12 @@ mod tests {
     /// capability dimension (chela#43 P4-c1 binding order).
     #[test]
     fn p4c1_t1b_foreign_restricted_exe_last() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
         let guard = budget_guard(None);
         let (mut ceiling, _) = Ceiling::new(parent(), norm).with_budget(guard, 0.5);
         ceiling.exe = Err(std::io::ErrorKind::NotFound);
         ceiling = ceiling
+            .with_unrestricted_tools()
             .with_foreign_program(
                 ForeignKind::ClaudePrint,
                 Path::new("/nonexistent/p4c1-foreign"),
@@ -4658,6 +4724,7 @@ mod tests {
         let guard = budget_guard(None);
         let (mut restricted, _) = Ceiling::new(p, norm).with_budget(guard, 0.5);
         restricted.exe = Err(std::io::ErrorKind::NotFound);
+        restricted = restricted.with_unrestricted_tools();
         let err = restricted
             .admit(&Request::default())
             .unwrap()
@@ -4669,6 +4736,7 @@ mod tests {
     /// F2 (B2): Carved and NotWired budgets are `budget`; checked first.
     #[test]
     fn p4c1_t2_foreign_restricted_budget() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
         let guard = budget_guard(Some(10));
         let carved = budget_ceiling(&guard, 0.5);
         let err = carved
@@ -4703,6 +4771,7 @@ mod tests {
     /// F3 (B3): a Headless policy is `policy`.
     #[test]
     fn p4c1_t3_foreign_restricted_policy() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
         let mut p = parent();
         p.policy = PolicyLevel::Headless;
         p.policy_explicit = false;
@@ -4714,6 +4783,7 @@ mod tests {
     /// F4 (B4): a held profile is `profile`.
     #[test]
     fn p4c1_t4_foreign_restricted_profile() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
         let mut p = parent();
         p.profile = Some("plan".into());
         let err = render_foreign_err(p, &Request::default(), None);
@@ -4724,6 +4794,7 @@ mod tests {
     /// F5 (B5): a request that narrows tools — even to the parent's own set — is `tools`.
     #[test]
     fn p4c1_t5_foreign_restricted_tools_narrowed() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
         let err = render_foreign_err(parent(), &req(json!({"tools": ["read_file"]})), None);
         assert_eq!(err, ForeignRefusal::Restricted("tools"));
         assert_eq!(err.to_string(), "foreign:restricted:tools");
@@ -4739,6 +4810,7 @@ mod tests {
     /// narrowing them even to empty are `paths`.
     #[test]
     fn p4c1_t6_foreign_restricted_paths() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
         let err = render_foreign_err(parent(), &req(json!({"trusted_paths": []})), None);
         assert_eq!(err, ForeignRefusal::Restricted("paths"));
         assert_eq!(err.to_string(), "foreign:restricted:paths");
@@ -4767,6 +4839,7 @@ mod tests {
     /// F7 (B7): read-only / workspace-write sandbox presets are `sandbox`.
     #[test]
     fn p4c1_t7_foreign_restricted_sandbox() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
         for preset in ["read-only", "workspace-write"] {
             let mut p = parent();
             p.sandbox = Some(preset.into());
@@ -4779,6 +4852,7 @@ mod tests {
     /// F8 (B8): non-empty gh or tmux flags are `sandbox-flags`.
     #[test]
     fn p4c1_t8_foreign_restricted_sandbox_flags() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
         let mut p = parent();
         p.gh_flags = strs(&["--allow-gh"]);
         assert_eq!(
@@ -4796,6 +4870,7 @@ mod tests {
     /// empty set restricts nothing.
     #[test]
     fn p4c1_t9_foreign_restricted_approval() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
         let mut p = parent();
         p.attended = true; // approval_tools = {"bash"}
         let err = render_foreign_err(p, &Request::default(), None);
@@ -4814,6 +4889,7 @@ mod tests {
     /// F10 (B10): a parent session (mailbox) is `mailbox`.
     #[test]
     fn p4c1_t10_foreign_restricted_mailbox() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
         let mut p = parent();
         p.session_id = Some("S".into());
         let err = render_foreign_err(p, &Request::default(), None);
@@ -4834,6 +4910,7 @@ mod tests {
     /// admissibility before the model.
     #[test]
     fn p4c1_t11_foreign_model_validation() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
         let ceiling = foreign_ceiling(parent(), Path::new("/nonexistent/p4c1-foreign"));
         let long = "a".repeat(65);
         let max = "a".repeat(64);
@@ -4872,7 +4949,7 @@ mod tests {
             );
         }
         // Model is checked before program lookup (no program registered still gives Model).
-        let plain = budget_ceiling(&budget_guard(None), 0.5);
+        let plain = budget_ceiling(&budget_guard(None), 0.5).with_unrestricted_tools();
         assert_eq!(
             plain
                 .admit(&Request::default())
@@ -4904,6 +4981,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn p4c1_t12_foreign_and_chela_registries_are_separate() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
         let claude = base.join("claude.sh");
@@ -4912,6 +4990,7 @@ mod tests {
         let guard = budget_guard(None);
         let (ceiling, _) = Ceiling::new(parent(), norm).with_budget(guard, 0.5);
         let ceiling = ceiling
+            .with_unrestricted_tools()
             .with_programs(std::slice::from_ref(&chela))
             .unwrap()
             .with_foreign_program(ForeignKind::ClaudePrint, &claude)
@@ -4997,6 +5076,14 @@ mod tests {
         );
         let prompt = base.join("prompt.txt");
         std::fs::write(&prompt, "hello from stdin\n").unwrap();
+        // Render before mutating the env: `render_foreign` checks the parent env for budget
+        // keys (`run-budget`), so the guard must be set only around `spawn_with`.
+        let prepared = ceiling
+            .admit(&Request::default())
+            .unwrap()
+            .render_foreign(ForeignKind::ClaudePrint, Some("claude-x"))
+            .unwrap();
+        let pid = std::process::id().to_string();
         let env_guard = EnvGuard::set(&[
             (SUBAGENT_ENV, "1"),
             (TASK_BUDGET_ENV, "1.5"),
@@ -5004,6 +5091,7 @@ mod tests {
             (TASK_STATE_ROOT_ENV, "/tmp/ts"),
             (PING_REPLY_ROOT_ENV, "/tmp/ping"),
             (ROOT_IDS_ENV, "1:2"),
+            (PARENT_PID_ENV, pid.as_str()),
             ("CHELA_TRUSTED_PATHS", "/tmp/t"),
             ("CHELA_ALLOW_PRIVATE_FETCH", "1"),
             ("CHELA_VERIFY_COMMANDS", "1"),
@@ -5012,11 +5100,7 @@ mod tests {
         ]);
         let mut req = SpawnRequest::new(&program);
         req.stdin = Some(Stdio::from(std::fs::File::open(&prompt).unwrap()));
-        let mut child = ceiling
-            .admit(&Request::default())
-            .unwrap()
-            .render_foreign(ForeignKind::ClaudePrint, Some("claude-x"))
-            .unwrap()
+        let mut child = prepared
             .spawn_with(req, |s| live_retry(s, || false, || {}))
             .expect("foreign spawn");
         let status = child.wait().unwrap();
@@ -5051,6 +5135,7 @@ mod tests {
             TASK_STATE_ROOT_ENV,
             PING_REPLY_ROOT_ENV,
             ROOT_IDS_ENV,
+            PARENT_PID_ENV,
             "CHELA_TRUSTED_PATHS",
             "CHELA_ALLOW_PRIVATE_FETCH",
             "CHELA_VERIFY_COMMANDS",
@@ -5075,6 +5160,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn p4c1_t14_foreign_program_relative_rejected_and_resolved_once() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
         let err = Ceiling::new(parent(), norm)
             .with_foreign_program(ForeignKind::ClaudePrint, Path::new("claude"))
             .unwrap_err();
@@ -5094,6 +5180,7 @@ mod tests {
         let guard = budget_guard(None);
         let (c, _) = Ceiling::new(parent(), norm).with_budget(guard, 0.5);
         let c = c
+            .with_unrestricted_tools()
             .with_foreign_program(ForeignKind::ClaudePrint, &link)
             .unwrap();
         let p = c
@@ -5105,6 +5192,7 @@ mod tests {
         let guard = budget_guard(None);
         let (c, _) = Ceiling::new(parent(), norm).with_budget(guard, 0.5);
         let c = c
+            .with_unrestricted_tools()
             .with_foreign_program(ForeignKind::ClaudePrint, &missing)
             .unwrap();
         let p = c
@@ -5189,5 +5277,122 @@ mod tests {
             &[(SUBAGENT_ENV.to_owned(), "1".to_owned())]
         );
         assert_eq!(rendered.foreign, None);
+    }
+
+    // ---- chela#43 P4-c1 review round 1 (I1, M1, M2) ----
+
+    /// R1 I1: any `narrow_tools` call marks the grant tools-restricted, even when it removes
+    /// nothing, so the grant can never render a foreign child (`tools`); red on the round-1
+    /// head (where `narrow_tools` left `tools_narrowed` false).
+    #[test]
+    fn p4c1_t16_narrow_tools_call_refuses_foreign() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
+        let ceiling = foreign_ceiling(parent(), Path::new("/nonexistent/p4c1-foreign"));
+        let g = ceiling.admit(&Request::default()).unwrap();
+        assert_eq!(g.foreign_admissible_with(&|_| None), Ok(()));
+        // The keep set equals the granted set: nothing is removed, yet the call narrows.
+        let narrowed = g.narrow_tools(&set(&["bash", "read_file"]));
+        assert_eq!(narrowed.foreign_admissible_with(&|_| None), Err("tools"));
+        assert_eq!(
+            narrowed
+                .render_foreign(ForeignKind::ClaudePrint, None)
+                .unwrap_err(),
+            ForeignRefusal::Restricted("tools")
+        );
+    }
+
+    /// R1 M1: by default the ceiling has not opted into unrestricted tools, so a foreign
+    /// render is refused as `tools` (fail closed); `with_unrestricted_tools` opts in, and a
+    /// request that narrows tools is still refused as `tools`.
+    #[test]
+    fn p4c1_t17_foreign_requires_unrestricted_tools_opt_in() {
+        let _lock = crate::test_env_lock(); // render_foreign reads the parent env (run-budget)
+        let program = Path::new("/nonexistent/p4c1-foreign");
+        let guard = budget_guard(None);
+        let (default, _) = Ceiling::new(parent(), norm).with_budget(guard, 0.5);
+        let default = default
+            .with_foreign_program(ForeignKind::ClaudePrint, program)
+            .unwrap();
+        let g = default.admit(&Request::default()).unwrap();
+        assert_eq!(g.foreign_admissible_with(&|_| None), Err("tools"));
+        assert_eq!(
+            g.render_foreign(ForeignKind::ClaudePrint, None)
+                .unwrap_err(),
+            ForeignRefusal::Restricted("tools")
+        );
+        let guard = budget_guard(None);
+        let (opted, _) = Ceiling::new(parent(), norm).with_budget(guard, 0.5);
+        let opted = opted
+            .with_unrestricted_tools()
+            .with_foreign_program(ForeignKind::ClaudePrint, program)
+            .unwrap();
+        assert_eq!(
+            opted
+                .admit(&Request::default())
+                .unwrap()
+                .foreign_admissible_with(&|_| None),
+            Ok(())
+        );
+        let narrowed = opted
+            .admit(&req(json!({"tools": ["bash", "read_file"]})))
+            .unwrap();
+        assert_eq!(narrowed.foreign_admissible_with(&|_| None), Err("tools"));
+    }
+
+    /// R1 M2: a parent env carrying any budget key pinned for chela children refuses a
+    /// foreign render as `run-budget`, after `budget` and before every other dimension; the
+    /// env lookup is injected so the test never mutates the process env. The key list is
+    /// derived from `PINNED_CHILD_ENV` (every pinned key naming a budget), with one table
+    /// case per key.
+    #[test]
+    fn p4c1_t18_foreign_run_budget_env_refused() {
+        let program = Path::new("/nonexistent/p4c1-foreign");
+        // The derived budget key list is exactly the seven pinned budget keys (a drift of
+        // either the list or the derivation fails here).
+        let keys: Vec<&str> = pinned_budget_env().collect();
+        assert_eq!(
+            keys,
+            [
+                "CHELA_RUN_BUDGET",
+                "CHELA_TASK_BUDGET_USD",
+                "CHELA_BUDGET_MAX_OUTPUT_TOKENS",
+                "CHELA_PAID_BUDGET_MODE",
+                "CHELA_PAID_BUDGET_PERIOD",
+                "CHELA_PAID_BUDGET_USD_PER_PERIOD",
+                "CHELA_PAID_BUDGET_WARN_PERCENT",
+            ]
+        );
+        let ceiling = foreign_ceiling(parent(), program);
+        let g = ceiling.admit(&Request::default()).unwrap();
+        // One injected-env case per budget key.
+        for key in &keys {
+            let env = |k: &str| (k == *key).then(|| std::ffi::OsString::from("1"));
+            assert_eq!(g.foreign_admissible_with(&env), Err("run-budget"), "{key}");
+        }
+        assert_eq!(g.foreign_admissible_with(&|_| None), Ok(()));
+        // Non-budget pinned keys do not trigger it (e.g. HOME, CHELA_HOME).
+        for key in ["HOME", "CHELA_HOME", "CHELA_REQUIRE_CONFINEMENT"] {
+            let env = |k: &str| (k == key).then(|| std::ffi::OsString::from("/tmp"));
+            assert_eq!(g.foreign_admissible_with(&env), Ok(()), "{key}");
+        }
+        // `budget` comes first: a carved grant is `budget` whatever the env holds.
+        let guard = budget_guard(Some(10));
+        let carved = budget_ceiling(&guard, 0.5)
+            .admit(&Request::default())
+            .unwrap();
+        let env = |k: &str| (k == "CHELA_RUN_BUDGET").then(|| std::ffi::OsString::from("1"));
+        assert_eq!(carved.foreign_admissible_with(&env), Err("budget"));
+        // `run-budget` precedes policy and tools: a Headless, non-opted-in ceiling still
+        // reports `run-budget` while the env key is set.
+        let mut p = parent();
+        p.policy = PolicyLevel::Headless;
+        let guard = budget_guard(None);
+        let (restricted, _) = Ceiling::new(p, norm).with_budget(guard, 0.5);
+        let restricted = restricted
+            .with_foreign_program(ForeignKind::ClaudePrint, program)
+            .unwrap();
+        let g2 = restricted.admit(&Request::default()).unwrap();
+        assert_eq!(g2.foreign_admissible_with(&env), Err("run-budget"));
+        assert_eq!(g2.foreign_admissible_with(&|_| None), Err("policy"));
     }
 }
