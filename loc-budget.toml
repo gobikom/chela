@@ -459,8 +459,8 @@
 # chela#211: resolve sanitized audit ids and retain raw approver matching, measured 19449 to 19442.
 # 19449 -> 19454 (chela#180, Refs #43): exact +5 for the tool predicate extraction and fail-closed sandbox mapping, measured via scripts/loc-gate.sh.
 # 19484 -> 19508 (chela#203 round 1, Refs #43): +24 for fail-closed ledger digest diagnostics, measured via scripts/loc-gate.sh.
-# 19513 -> 19615 (P4-e, Refs #43): carve view and supervisor budget observation writes/retries.
-chela-kernel = 19608
+# 19506 -> 19642 (P4-e, Refs #43): carve view and bounded, terminal-first budget observation retries.
+chela-kernel = 19642
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -2455,9 +2455,8 @@ chela = 21964
 # 107584 -> 107700 (chela#43 P5-c1 fix round 2, loc_bump): exact +116, the chela-context (+5), chela-kernel (+38) and chela (+73) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 # 107700 -> 107776 (chela#43 P5-c1 fix round 3, PR #185, loc_bump): exact +76, the chela-kernel (+29) and chela (+47) rows above. Measured via scripts/loc-gate.sh. No cap lowered.
 [total]
-# sync main 9b846b5 merged with origin/main 9b846b5d: total 110567 to 110677, this PR adds 110 over its base 110574. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 110677
-# 110574 -> 110684 (P4-e, Refs #43): +8 chela-context and +102 chela-kernel, measured by loc-gate.
+# 110567 -> 110711 (P4-e, Refs #43): +8 chela-context and +136 chela-kernel, measured by loc-gate.
+max = 110711
 # sync main 22f4a39 merged with origin/main 22f4a39d: total 110574 to 110567, this PR adds -7 over its base 110569. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # sync main 205a595 merged with origin/main 205a5951: total 110569 to 110562, this PR adds -7 over its base 110510. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # #202 merged merged with origin/main 30f725aa: total 110465 to 110495, this PR adds 30 over its base 110193. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

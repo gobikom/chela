@@ -53,7 +53,8 @@ use crate::worker::{
 };
 use chela_context::ledger::{EventKind, Lease, Ledger, LedgerError, Outcome, TaskStatus};
 use chela_context::WorkerStatus;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::io::Write;
 
 /// The ledger's `result_json` cap (256 KiB, `chela-context`'s `MAX_RESULT_BYTES`).
 const RESULT_JSON_MAX: usize = 256 * 1024;
@@ -279,6 +280,8 @@ struct Active<H> {
     lease: Lease,
     stage: Stage<H>,
     pending: Option<PendingWrite>,
+    // An end observation becomes eligible for appending only after the terminal commit.
+    end_observation: Option<BudgetObservation>,
     carve: Option<CarveView>,
     /// The Dispatch verdict, evaluated once per active dispatch (P5-b).
     gate_dispatch: Option<GateCache>,
@@ -309,8 +312,12 @@ pub struct Supervisor<'a, W: Worker> {
     last_nudge: Option<(i64, u32, NudgeKind)>,
     active: Option<Active<W::Handle>>,
     // Observation retries may outlive the active dispatch and its terminal write.
-    pending_obs: Vec<BudgetObservation>,
+    pending_obs: VecDeque<BudgetObservation>,
+    #[cfg(test)]
+    observation_stderr: Option<Box<dyn Write>>,
 }
+
+const MAX_PENDING_OBSERVATIONS: usize = 64;
 
 /// Whether a ledger error is an ownership loss (the lease is stale or the task is already
 /// terminal) rather than a transient failure to retry.
@@ -445,7 +452,9 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             nudge: None,
             last_nudge: None,
             active: None,
-            pending_obs: Vec::new(),
+            pending_obs: VecDeque::new(),
+            #[cfg(test)]
+            observation_stderr: None,
         })
     }
 
@@ -493,16 +502,18 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     /// step. [`SupervisorError::Worker`] when cancelling a worker after an ownership loss
     /// failed; the active dispatch was dropped and its result discarded.
     pub fn tick(&mut self) -> Result<TickOutcome, SupervisorError> {
-        if self.active.is_none() {
-            self.flush_budget_observations();
+        let outcome = if self.active.is_none() {
             // Sweep our own (cwd, queue) before leasing: the first tick and every idle tick.
             self.ledger
                 .reclaim_expired(&self.cfg.cwd, &self.cfg.queue, &self.cfg.owner)
                 .map_err(SupervisorError::Ledger)?;
-            self.lease_and_dispatch()
+            self.lease_and_dispatch()?
         } else {
-            self.step_active()
-        }
+            self.step_active()?
+        };
+        // At most one best-effort append, after the lease/worker/terminal work.
+        self.flush_one_budget_observation();
+        Ok(outcome)
     }
 
     /// Sweep, lease, parse, admit, and hand over to [`Self::step_active`].
@@ -532,6 +543,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             lease: leased.lease,
             stage: Stage::Starting { grant: None },
             pending: None,
+            end_observation: None,
             carve: None,
             gate_dispatch: None,
             gate_accept: None,
@@ -588,7 +600,6 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     /// Advance the active dispatch one step: commit a pending write, or continue from the
     /// current stage.
     fn step_active(&mut self) -> Result<TickOutcome, SupervisorError> {
-        self.flush_budget_observations();
         let Some(active) = self.active.as_ref() else {
             return Ok(TickOutcome::Idle);
         };
@@ -698,24 +709,26 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                     last_progress_ms: now,
                     nudges_sent: 0,
                 };
-                self.record_budget_observation("charge", None, false);
+                if let Some(obs) = Self::budget_observation(active, "charge", None, false) {
+                    self.queue_budget_observation(obs);
+                }
                 Ok(TickOutcome::Dispatched(task_id))
             }
             Err(e) => self.refuse_active(format!("dispatch: {e}")),
         }
     }
 
-    fn record_budget_observation(
-        &mut self,
+    fn budget_observation(
+        active: &Active<W::Handle>,
         phase: &'static str,
         cost: Option<&chela_context::worker_result::CostSummary>,
         lost: bool,
-    ) {
-        let active = self.active.as_ref().expect("active");
-        let Some(carve) = active.carve else { return };
+    ) -> Option<BudgetObservation> {
+        let carve = active.carve?;
         let dispatch_id = active.job.dispatch_id.clone();
         let actual = cost
             .and_then(|c| c.usd)
+            .filter(|usd| usd.is_finite())
             .map(chela_context::paid_budget::reported_actual_micros);
         let partial = cost.is_some_and(|c| c.unpriced_calls > 0 || c.usage_missing_calls > 0);
         let mut payload = serde_json::json!({
@@ -731,43 +744,60 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         if lost {
             payload["reason"] = serde_json::json!("lost");
         }
-        self.pending_obs.push(BudgetObservation {
+        Some(BudgetObservation {
             task_id: active.job.task_id,
             key: format!("budget:{phase}:{dispatch_id}"),
             dispatch_id,
             payload: payload.to_string(),
-        });
-        self.flush_budget_observations();
+        })
     }
 
-    fn flush_budget_observations(&mut self) {
+    fn queue_budget_observation(&mut self, obs: BudgetObservation) {
+        if self.pending_obs.len() == MAX_PENDING_OBSERVATIONS {
+            self.pending_obs.pop_front();
+            self.warn_budget_observation();
+        }
+        self.pending_obs.push_back(obs);
+    }
+
+    fn warn_budget_observation(&mut self) {
+        const WARNING: &str = "chela: [supervisor] budget observation not recorded";
+        #[cfg(test)]
+        if let Some(sink) = self.observation_stderr.as_mut() {
+            let _ = writeln!(sink, "{WARNING}");
+            return;
+        }
+        let _ = writeln!(std::io::stderr(), "{WARNING}");
+    }
+
+    fn flush_one_budget_observation(&mut self) {
         use chela_context::ledger::LedgerErrorKind;
         use chela_context::store::StoreErrorKind;
-        self.pending_obs.retain(|obs| {
-            match self.ledger.append_event(
-                obs.task_id,
-                EventKind::BudgetObservation,
-                &obs.payload,
-                Some(obs.dispatch_id.as_str()),
-                &obs.key,
-                &self.cfg.owner,
-            ) {
-                // Appended and Duplicate both represent a durable row.
-                Ok(_) => false,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        LedgerErrorKind::Store(StoreErrorKind::Locked | StoreErrorKind::IoFailure)
-                    ) =>
-                {
-                    true
-                }
-                Err(_) => {
-                    eprintln!("chela: [supervisor] budget observation not recorded");
-                    false
-                }
+        let Some(obs) = self.pending_obs.front() else {
+            return;
+        };
+        match self.ledger.append_event(
+            obs.task_id,
+            EventKind::BudgetObservation,
+            &obs.payload,
+            Some(obs.dispatch_id.as_str()),
+            &obs.key,
+            &self.cfg.owner,
+        ) {
+            // Appended and Duplicate both represent a durable row.
+            Ok(_) => {
+                self.pending_obs.pop_front();
             }
-        });
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    LedgerErrorKind::Store(StoreErrorKind::Locked | StoreErrorKind::IoFailure)
+                ) => {}
+            Err(_) => {
+                self.pending_obs.pop_front();
+                self.warn_budget_observation();
+            }
+        }
     }
 
     /// Probe the running worker (`Alive`: renew the lease if the cadence says due;
@@ -971,34 +1001,41 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             );
             return Ok(None);
         }
-        let pending = match collected {
+        let already_taken = matches!(&collected, Collected::AlreadyTaken);
+        let (pending, end_observation) = match collected {
             Collected::NotReady => return Ok(Some(TickOutcome::Waiting)),
             Collected::Result(result) => {
-                self.record_budget_observation("end", Some(&result.cost), false);
-                pending_from_result(result)
+                let observation =
+                    Self::budget_observation(active, "end", Some(&result.cost), false);
+                (pending_from_result(result), observation)
             }
-            Collected::Lost { reason } => {
-                self.record_budget_observation("end", None, true);
+            Collected::Lost { reason } => (
                 PendingWrite::Block {
                     reason: neutralize_gate_prefix(non_empty(&reason, "no_result")),
                     lost: true,
-                }
-            }
-            Collected::AlreadyTaken => {
-                self.record_budget_observation("end", None, true);
-                eprintln!(
-                    "[chela] supervisor: dispatch {} answered AlreadyTaken; treating it as lost",
-                    from.dispatch_id
-                );
+                },
+                Self::budget_observation(active, "end", None, true),
+            ),
+            Collected::AlreadyTaken => (
                 PendingWrite::Block {
                     reason: "already taken".to_owned(),
                     lost: true,
-                }
-            }
+                },
+                Self::budget_observation(active, "end", None, true),
+            ),
         };
         let active = self.active.as_mut().expect("active");
         active.pending = Some(pending);
-        self.commit_pending().map(Some)
+        active.end_observation = end_observation;
+        let outcome = self.commit_pending();
+        if already_taken {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[chela] supervisor: dispatch {} answered AlreadyTaken; treating it as lost",
+                from.dispatch_id
+            );
+        }
+        outcome.map(Some)
     }
 
     /// Commit the active dispatch's pending terminal write with its own lease. A transient
@@ -1043,7 +1080,10 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         };
         match written {
             Ok(()) => {
-                self.active = None;
+                let active = self.active.take().expect("active");
+                if let Some(obs) = active.end_observation {
+                    self.queue_budget_observation(obs);
+                }
                 Ok(match pending {
                     PendingWrite::Complete { refused: true, .. } => TickOutcome::Refused(task_id),
                     PendingWrite::Complete { refused: false, .. } => {
@@ -4095,9 +4135,9 @@ mod tests {
             assert_eq!(observation_rows(db, id).len(), 1);
             let retry = sup
                 .pending_obs
-                .pop()
+                .pop_front()
                 .expect("end append is queued for retry");
-            sup.pending_obs.push(BudgetObservation {
+            sup.pending_obs.push_back(BudgetObservation {
                 task_id: retry.task_id,
                 dispatch_id: retry.dispatch_id.clone(),
                 key: retry.key.clone(),
@@ -4111,7 +4151,7 @@ mod tests {
 
             // Replay the saved end write as if its previous success was not acknowledged.
             // The ledger dedupes it; the supervisor must also stop retrying it.
-            sup.pending_obs.push(retry);
+            sup.pending_obs.push_back(retry);
             assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
             assert_eq!(observation_rows(db, id).len(), 2);
             assert!(
@@ -4148,10 +4188,179 @@ mod tests {
             assert!(observation_rows(db, id).is_empty());
             drop_test_trigger(db, "test_fail_observation");
             assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+            assert_eq!(observation_rows(db, id).len(), 1);
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
             let rows = observation_rows(db, id);
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0]["phase"], "charge");
+            assert_eq!(rows[1]["phase"], "end");
             assert_eq!(dispatches(&sup.worker), 1);
+        });
+    }
+
+    #[test]
+    fn p4e_r1_nonfinite_cost_is_unknown() {
+        for usd in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            observation_fixture(true, priced_result(Some(usd), 0, 1), |sup, db, id, _| {
+                assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+                assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+                let end = &observation_rows(db, id)[1];
+                assert_eq!(end["unknown"], true, "cost {usd}");
+                assert_eq!(end["partial"], true);
+                assert!(end["reported_actual_micros"].is_null());
+                assert!(end["overrun_micros"].is_null());
+            });
+        }
+    }
+
+    #[test]
+    fn p4e_r1_already_taken_has_end_observation() {
+        observation_fixture(true, priced_result(None, 0, 0), |sup, db, id, _| {
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            let job = sup.active.as_ref().unwrap().job.clone();
+            assert_eq!(
+                sup.accept(&job, Collected::AlreadyTaken).unwrap(),
+                Some(TickOutcome::Lost(id))
+            );
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+            let rows = observation_rows(db, id);
+            assert_eq!(rows.len(), 2);
+            let end = &rows[1];
+            assert_eq!(end["phase"], "end");
+            assert_eq!(end["reason"], "lost");
+            assert_eq!(end["unknown"], true);
+            assert!(end["reported_actual_micros"].is_null());
+            assert!(end["overrun_micros"].is_null());
+        });
+    }
+
+    #[test]
+    fn p4e_r1_end_waits_for_successful_terminal_retry() {
+        observation_fixture(true, priced_result(Some(0.0), 0, 0), |sup, db, id, _| {
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            db.execute_batch(
+                "CREATE TRIGGER test_fail_complete BEFORE UPDATE OF status ON ledger_tasks \
+                              WHEN NEW.status = 'done' BEGIN SELECT RAISE(ABORT, 'test'); END;",
+            )
+            .unwrap();
+            assert!(sup.tick().is_err());
+            assert_eq!(task_row(db, id).status, TaskStatus::Running);
+            assert_eq!(observation_rows(db, id).len(), 1);
+            assert_eq!(collects(&sup.worker), 1);
+            drop_test_trigger(db, "test_fail_complete");
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+            assert_eq!(observation_rows(db, id).len(), 2);
+            assert_eq!(terminal_events(&ledger::events(db, id).unwrap()), 1);
+            assert_eq!(collects(&sup.worker), 1);
+        });
+    }
+
+    #[derive(Clone, Default)]
+    struct ObservationDiagnostic {
+        bytes: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        broken: bool,
+    }
+
+    impl Write for ObservationDiagnostic {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes.borrow_mut().extend_from_slice(bytes);
+            if self.broken {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn p4e_r1_failed_end_and_diagnostic_do_not_strand_task() {
+        observation_fixture(true, priced_result(None, 0, 0), |sup, db, id, _| {
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            let sink = ObservationDiagnostic {
+                broken: true,
+                ..Default::default()
+            };
+            sup.observation_stderr = Some(Box::new(sink.clone()));
+            db.execute_batch("CREATE TRIGGER test_reject_end BEFORE INSERT ON ledger_events \
+                WHEN NEW.kind='budget_observation' AND json_extract(NEW.payload_json, '$.phase')='end' \
+                BEGIN SELECT RAISE(ABORT, 'private diagnostic data'); END;").unwrap();
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+            assert_eq!(task_row(db, id).status, TaskStatus::Done);
+            assert_eq!(terminal_events(&ledger::events(db, id).unwrap()), 1);
+            assert_eq!(collects(&sup.worker), 1);
+            assert_eq!(observation_rows(db, id).len(), 1);
+            assert!(sup.pending_obs.is_empty());
+            assert!(
+                !sink.bytes.borrow().is_empty(),
+                "broken sink was not exercised"
+            );
+        });
+    }
+
+    fn queue_test_observations(sup: &mut Supervisor<'_, FakeWorker>, count: usize) {
+        for n in 0..count {
+            let active = sup.active.as_ref().unwrap();
+            let mut obs =
+                Supervisor::<FakeWorker>::budget_observation(active, "charge", None, false)
+                    .unwrap();
+            obs.key = format!("test-budget:{n}");
+            sup.queue_budget_observation(obs);
+        }
+    }
+
+    #[test]
+    fn p4e_r1_busy_head_does_not_delay_primary_work_or_drain_tail() {
+        let mut script = priced_result(None, 0, 0);
+        script.liveness.push(Liveness::Alive { progressed: false });
+        observation_fixture(true, script, |sup, db, id, _| {
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            queue_test_observations(sup, 3);
+            // The first retry sees writer contention; the tail would succeed if attempted.
+            // Inject it at the observation write so the lease/terminal writes can succeed.
+            db.execute_batch("CREATE TRIGGER test_busy_head BEFORE INSERT ON ledger_events \
+                WHEN NEW.idempotency_key='test-budget:0' BEGIN SELECT test_observation_busy(); END;").unwrap();
+            // Make renewal due without relying on wall-clock sleeps.
+            sup.cfg.heartbeat_every_ms = 0;
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Renewed);
+            assert_eq!(observation_rows(db, id).len(), 1);
+            assert_eq!(sup.pending_obs.len(), 3);
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+            assert_eq!(task_row(db, id).status, TaskStatus::Done);
+            assert_eq!(observation_rows(db, id).len(), 1);
+            assert_eq!(sup.pending_obs.len(), 4);
+            drop_test_trigger(db, "test_busy_head");
+            for remaining in (0..4).rev() {
+                assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+                assert_eq!(sup.pending_obs.len(), remaining);
+                assert_eq!(observation_rows(db, id).len(), 5 - remaining);
+            }
+            let rows = observation_rows(db, id);
+            assert_eq!(rows[4]["phase"], "end");
+            assert_eq!(collects(&sup.worker), 1);
+        });
+    }
+
+    #[test]
+    fn p4e_r1_queue_drops_only_oldest_with_one_fixed_warning() {
+        observation_fixture(true, priced_result(None, 0, 0), |sup, _, id, _| {
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            let sink = ObservationDiagnostic::default();
+            sup.observation_stderr = Some(Box::new(sink.clone()));
+            queue_test_observations(sup, 65);
+            let keys: Vec<_> = sup.pending_obs.iter().map(|obs| obs.key.clone()).collect();
+            assert_eq!(
+                keys,
+                (1..=64)
+                    .map(|n| format!("test-budget:{n}"))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                sink.bytes.borrow().as_slice(),
+                b"chela: [supervisor] budget observation not recorded\n"
+            );
         });
     }
 
