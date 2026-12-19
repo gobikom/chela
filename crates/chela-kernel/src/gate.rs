@@ -22,9 +22,11 @@
 //!
 //! Reasons may later carry agent-influenced text, so every reason — and every
 //! [`Verdict::by`] (gate id, approver id or `"default"`) — is sanitized to one
-//! printable line (control characters, bidi controls, line/paragraph separators
-//! and BOM become spaces) and capped at [`REASON_MAX_BYTES`] bytes on a character
-//! boundary. (The approver allowlist is matched against the raw gate id.)
+//! printable line (control characters, bidi controls, line/paragraph separators,
+//! BOM and invisible format characters — soft hyphen, zero-width space/joiners,
+//! word joiners, interlinear annotation and tag characters — become spaces) and
+//! capped at [`REASON_MAX_BYTES`] bytes on a character boundary. (The approver
+//! allowlist is matched against the raw gate id.)
 
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -89,7 +91,9 @@ pub struct GateError(pub String);
 
 /// A policy gate. Implementations must be `Send + Sync`, pure and non-blocking.
 pub trait Gate: Send + Sync {
-    /// Stable token used in audit rows and in error/panic verdicts.
+    /// Stable token used in audit rows and in error/panic verdicts. Must be unique and
+    /// printable; [`Composed::new`] keeps the first gate of a duplicate id and renames
+    /// later ones to `<id>#<index>`.
     fn id(&self) -> &str;
 
     /// The decision for `ctx`. Returning `Err` or panicking is fail-closed (a `Deny`).
@@ -104,6 +108,22 @@ pub struct Verdict {
     pub by: String,
 }
 
+/// A gate whose id is overridden to disambiguate a duplicate in [`Composed::new`].
+struct RenamedGate {
+    inner: Box<dyn Gate>,
+    id: String,
+}
+
+impl Gate for RenamedGate {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn decide(&self, ctx: &GateCtx<'_>) -> Result<GateDecision, GateError> {
+        self.inner.decide(ctx)
+    }
+}
+
 /// A composed gate set evaluated most-restrictive-first.
 pub struct Composed {
     gates: Vec<Box<dyn Gate>>,
@@ -113,10 +133,37 @@ pub struct Composed {
 impl Composed {
     /// A set of gates. No gate is an irreversible approver until named through
     /// [`Self::with_irreversible_approvers`].
+    ///
+    /// Gate ids must be unique and printable. When two gates share an id the first keeps
+    /// it and each later duplicate is renamed to `<id>#<index>` (`index` is its position
+    /// in `gates`), so `by` and approver matching stay unambiguous.
     #[must_use]
     pub fn new(gates: Vec<Box<dyn Gate>>) -> Self {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut unique: Vec<Box<dyn Gate>> = Vec::with_capacity(gates.len());
+        for (index, gate) in gates.into_iter().enumerate() {
+            let id = match catch_unwind(AssertUnwindSafe(|| gate.id().to_string())) {
+                Ok(id) => id,
+                // A panicking `id()` is reported as `gate#<index>` at decide time; leave
+                // the gate unwrapped so that same fallback applies.
+                Err(_) => {
+                    unique.push(gate);
+                    continue;
+                }
+            };
+            if seen.insert(id.clone()) {
+                unique.push(gate);
+            } else {
+                let renamed = format!("{id}#{index}");
+                seen.insert(renamed.clone());
+                unique.push(Box::new(RenamedGate {
+                    inner: gate,
+                    id: renamed,
+                }));
+            }
+        }
         Self {
-            gates,
+            gates: unique,
             irreversible_approvers: HashSet::new(),
         }
     }
@@ -229,12 +276,12 @@ fn sanitize_decision(decision: GateDecision) -> GateDecision {
 }
 
 /// One printable line of at most [`REASON_MAX_BYTES`] bytes: control characters,
-/// bidi controls, line/paragraph separators and BOM become spaces, and the cap
-/// never splits a UTF-8 character.
+/// bidi controls, line/paragraph separators, BOM and invisible format characters become
+/// spaces, and the cap never splits a UTF-8 character.
 fn sanitize_reason(reason: &str) -> String {
     let mut out = String::new();
     for ch in reason.chars() {
-        let ch = if ch.is_control() || is_bidi_or_line_separator(ch) {
+        let ch = if ch.is_control() || is_invisible_format(ch) {
             ' '
         } else {
             ch
@@ -247,8 +294,10 @@ fn sanitize_reason(reason: &str) -> String {
     out
 }
 
-/// Whether `ch` is a bidirectional control, a line/paragraph separator or a BOM.
-fn is_bidi_or_line_separator(ch: char) -> bool {
+/// Whether `ch` is invisible formatting: a bidirectional control, a line/paragraph
+/// separator, a BOM, a soft hyphen, a zero-width space/joiner, a word joiner, an
+/// interlinear annotation character or a tag character.
+fn is_invisible_format(ch: char) -> bool {
     matches!(
         ch,
         '\u{2028}'
@@ -259,6 +308,11 @@ fn is_bidi_or_line_separator(ch: char) -> bool {
             | '\u{2066}'..='\u{2069}'
             | '\u{061C}'
             | '\u{FEFF}'
+            | '\u{00AD}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
@@ -703,6 +757,80 @@ mod tests {
         let verdict = composed.decide(&ctx(GatePoint::Irreversible));
         assert_eq!(verdict.decision, GateDecision::Allow);
         assert_eq!(verdict.by, "approver id");
+    }
+
+    // P5-b T11 / b9: soft hyphen, zero-width characters, word joiners, interlinear
+    // annotation and tag characters are replaced with spaces.
+    #[test]
+    fn t16_sanitize_cf_and_tags() {
+        let dirty = format!(
+            "a{}b{}c{}d{}e{}f{}g{}h{}i{}j{}k{}l{}m{}n",
+            '\u{00AD}',
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{2060}',
+            '\u{2061}',
+            '\u{2064}',
+            '\u{FFF9}',
+            '\u{FFFA}',
+            '\u{FFFB}',
+            '\u{E0000}',
+            '\u{E0001}',
+            '\u{E007F}',
+        );
+        let composed = Composed::new(gates(vec![StubGate::new(
+            "cf",
+            Answer::Deny(Box::leak(dirty.into_boxed_str())),
+        )]));
+        let verdict = composed.decide(&ctx(GatePoint::Dispatch));
+        assert_eq!(
+            verdict.decision,
+            GateDecision::Deny("a b c d e f g h i j k l m n".to_string())
+        );
+    }
+
+    // P5-b T12 / b10: duplicate ids keep the first gate's id and rename later gates to
+    // `<id>#<index>`, so `by` and approver matching stay unambiguous.
+    #[test]
+    fn t17_duplicate_ids_renamed() {
+        let composed = Composed::new(gates(vec![
+            StubGate::new("dup", Answer::Allow),
+            StubGate::new("dup", Answer::Deny("second")),
+        ]));
+        let verdict = composed.decide(&ctx(GatePoint::Dispatch));
+        assert_eq!(verdict.decision, GateDecision::Deny("second".to_string()));
+        assert_eq!(verdict.by, "dup#1");
+
+        // A tie between duplicates reports the first, unrenamed id.
+        let composed = Composed::new(gates(vec![
+            StubGate::new("dup", Answer::Deny("one")),
+            StubGate::new("dup", Answer::Deny("two")),
+        ]));
+        let verdict = composed.decide(&ctx(GatePoint::Dispatch));
+        assert_eq!(verdict.decision, GateDecision::Deny("one".to_string()));
+        assert_eq!(verdict.by, "dup");
+
+        // The renamed id is what the irreversible approver allowlist matches.
+        let composed = Composed::new(gates(vec![
+            StubGate::new("approver", Answer::Allow),
+            StubGate::new("approver", Answer::Allow),
+        ]))
+        .with_irreversible_approvers(&["approver#1"]);
+        let verdict = composed.decide(&ctx(GatePoint::Irreversible));
+        assert_eq!(verdict.decision, GateDecision::Allow);
+        assert_eq!(verdict.by, "approver#1");
+
+        // A panicking id() keeps the decide-time `gate#<index>` fallback.
+        let composed = Composed::new(vec![Box::new(PanicIdGate {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }) as Box<dyn Gate>]);
+        let verdict = composed.decide(&ctx(GatePoint::Dispatch));
+        assert_eq!(
+            verdict.decision,
+            GateDecision::Deny("gate_panic:gate#0".to_string())
+        );
+        assert_eq!(verdict.by, "gate#0");
     }
 
     // T12
