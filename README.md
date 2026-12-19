@@ -754,7 +754,8 @@ task ledger (`sessions.db`) for `--cwd` (canonicalized and made the process cwd 
 before children, sandbox and ledger resolve) and `--queue` (default `default`; 1..=256 bytes),
 runs each through the same `SubagentContext`/ceiling the interactive path computes for subagents,
 and exits 0 on a normal exit, 130 on a terminal signal (SIGTERM/SIGINT; an active dispatch gets a
-30 s grace), 2 on a bad flag or config, 1 on a startup failure and 10 on an internal error.
+30 s grace), 2 on invalid arguments or supervisor loop configuration, 1 on startup failures
+(including invalid file or environment config), and 10 on an internal error.
 `--once` stops after the first outcome (or an empty queue), `--max-tasks N` (1..=10000), and
 `--idle-exit-secs S` (1..=86400) stop the loop; `--poll-ms MS` (50..=60000) is the idle poll.
 `--nudge-after-secs S` (1..=86400) and `--nudge-max N` (1..=100) must be given together: either
@@ -774,6 +775,16 @@ authority. A child that never reaches a turn boundary is not interrupted. In-pro
 no delivery yet and record `unsupported`.
 The supervisor child ceiling is deliberately narrower than the interactive one (fail-closed):
 MCP-discovered tool names and `msg_send` are not included. No policy gate is wired in this phase.
+
+### Foreign Claude worker
+
+`--worker exec-claude --claude-bin <absolute path>` runs `claude -p` unconfined with `AllowAll`,
+regardless of the startup policy. Chela gates dispatch and accept only. It refuses to start when
+a foreign budget/run cap or confinement applies. The in-process limits `max_iterations`,
+`max_output_tokens`, `provider_call_budget_secs`, `CHELA_MAX_ITERATIONS`, and
+`CHELA_MAX_OUTPUT_TOKENS` do not apply to this worker. Valid settings are reported by key only.
+
+Known limit: on macOS the foreign child has no parent-death mechanism; Linux uses `PDEATHSIG`.
 
 ## Operator mailbox
 

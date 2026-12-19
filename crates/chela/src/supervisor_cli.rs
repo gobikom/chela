@@ -254,14 +254,21 @@ pub(crate) fn run(options: SupervisorCliOptions) -> SupervisorExit {
     #[cfg(unix)]
     if let Err(message) = crate::interactive_signals::prepare_process_signals() { eprintln!("chela supervisor: {message}"); return SupervisorExit::Code(ExitCode::Internal); }
     let mut err = std::io::stderr();
-    let redactor = load_redactor(&mut err);
-    let cwd = match resolve_run_cwd(options.cwd.as_deref()) {
+    let foreign = options.worker == WorkerChoice::ExecClaude;
+    let mut redactor_note = Vec::new();
+    let redactor = load_redactor(&mut redactor_note);
+    let cwd = match if foreign {
+        resolve_run_cwd_with(options.cwd.as_deref(), std::env::current_dir, |dir| std::env::set_current_dir(dir), || Ok(false))
+    } else {
+        let _ = err.write_all(&redactor_note);
+        resolve_run_cwd(options.cwd.as_deref())
+    } {
         Ok(cwd) => cwd,
         Err(error) => return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: {error}")),
     };
     // chela#43 P4-c3 (#196): `--worker exec-claude` takes the dedicated foreign path; the
     // default in-process arm below is unchanged (P4-w).
-    if options.worker == WorkerChoice::ExecClaude { return run_exec_claude(&options, &cwd, &redactor, &mut err); }
+    if foreign { return run_exec_claude(&options, &cwd, chela_kernel::ChelaConfig::load(), &redactor, &redactor_note, &mut err); }
     let (ctx, store) = match crate::supervisor_subagent_context(std::path::Path::new(&cwd), &redactor) {
         Ok(pair) => pair,
         Err(error) => return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: {error}")),
@@ -291,14 +298,54 @@ pub(crate) fn run(options: SupervisorCliOptions) -> SupervisorExit {
 /// `chela_tools::sandbox` parser (`confinement_required_by_env`: ASCII-only trim, an
 /// unrecognized value fails closed, as bash does) — never re-implemented here. The foreign
 /// `claude` child is unconfined by design (I6), so such a run may not start it.
-fn confinement_required(config: &chela_kernel::ChelaConfig, subagent: bool) -> bool {
+fn confinement_key(config: &chela_kernel::ChelaConfig) -> Option<&'static str> {
     use chela_kernel::config::SandboxPreset;
-    subagent
-        || matches!(
-            config.sandbox_preset(),
-            Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite)
-        )
-        || chela_tools::sandbox::confinement_required_by_env()
+    if std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some() {
+        Some(chela_kernel::capability::SUBAGENT_ENV)
+    } else if matches!(
+        config.sandbox_preset(),
+        Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite)
+    ) {
+        Some("sandbox")
+    } else if chela_tools::sandbox::confinement_required_by_env() {
+        Some("CHELA_REQUIRE_CONFINEMENT")
+    } else {
+        None
+    }
+}
+
+fn ignored_loop_limits(config: &chela_kernel::ChelaConfig) -> Vec<&'static str> {
+    // The shared loader validates values first but does not retain file-key presence.
+    // This second read is diagnostic only; it cannot influence admission.
+    let file: Option<serde_json::Value> =
+        std::fs::read_to_string(config.home().join("config.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+    [
+        "max_iterations",
+        "max_output_tokens",
+        "provider_call_budget_secs",
+    ]
+    .into_iter()
+    .filter(|key| file.as_ref().is_some_and(|file| file.get(key).is_some()))
+    .chain(
+        ["CHELA_MAX_ITERATIONS", "CHELA_MAX_OUTPUT_TOKENS"]
+            .into_iter()
+            .filter(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty())),
+    )
+    .collect()
+}
+
+fn foreign_cap_key(config: &chela_kernel::ChelaConfig) -> Option<&'static str> {
+    if !matches!(config.paid_budget_ledger(), Ok(None)) {
+        Some("paid_budget_usd_per_period")
+    } else if config.paid_budget().task_cap_micros.is_some() {
+        Some("task_budget_usd")
+    } else if config.budget_max_output_tokens().is_some() {
+        Some("budget_max_output_tokens")
+    } else {
+        None
+    }
 }
 
 /// chela#43 P4-c3 (#196): the `--worker exec-claude` arm. `claude -p` is gate-only and
@@ -312,22 +359,25 @@ fn confinement_required(config: &chela_kernel::ChelaConfig, subagent: bool) -> b
 fn run_exec_claude(
     options: &SupervisorCliOptions,
     cwd: &str,
+    config: Result<chela_kernel::ChelaConfig, chela_kernel::config::ConfigError>,
     redactor: &SecretRedactor,
+    redactor_note: &[u8],
     err: &mut dyn Write,
 ) -> SupervisorExit {
-    let refuse = |err: &mut dyn Write, what: &str| {
+    let refuse = |err: &mut dyn Write, what: &str, key: Option<&'static str>| {
+        let suffix = key.map_or_else(String::new, |key| format!(" ({key})"));
         terminate(
             err,
             redactor,
             ExitCode::TaskFailed,
-            format!("chela supervisor: exec-claude refused: {what}"),
+            format!("chela supervisor: exec-claude refused: {what}{suffix}"),
         )
     };
     let Some(bin) = options.claude_bin.clone() else {
-        return refuse(err, "missing --claude-bin");
+        return refuse(err, "missing --claude-bin", None);
     };
     let defaults = crate::supervisor_default_options();
-    let config = match chela_kernel::ChelaConfig::load() {
+    let config = match config {
         Ok(config) => config,
         Err(error) => {
             return terminate(
@@ -338,33 +388,50 @@ fn run_exec_claude(
             )
         }
     };
-    let subagent = match crate::resolve_startup_confinement(&defaults, &config) {
-        Ok(resolved) => resolved.subagent,
-        Err(_) => return refuse(err, "confinement"),
-    };
-    if confinement_required(&config, subagent) {
-        return refuse(err, "confinement");
+    if let Some(key) = confinement_key(&config) {
+        return refuse(err, "confinement", Some(key));
     }
-    // A budget/run cap configured for the parent — `paid_budget_usd_per_period` (config or
-    // host policy; a ledger error with a cap set fails closed too), `task_budget_usd`, or
-    // `budget_max_output_tokens` — configures a cap the kernel cannot delegate to a foreign
-    // child. Checked at startup; the `PINNED_BUDGET_ENV` keys are also re-checked per
-    // dispatch by `Worker::admit`.
-    let run_capped = !matches!(config.paid_budget_ledger(), Ok(None))
-        || config.paid_budget().task_cap_micros.is_some()
-        || config.budget_max_output_tokens().is_some();
-    let ceiling = match crate::foreign_supervisor_ceiling(&bin, run_capped) {
+    let cap_key = foreign_cap_key(&config);
+    let ceiling = match crate::foreign_supervisor_ceiling(&bin, cap_key.is_some()) {
         Ok(ceiling) => ceiling,
-        Err(_) => return refuse(err, "claude-bin"),
+        Err(_) => return refuse(err, "claude-bin", None),
     };
     let grant = match ceiling.admit(&Request::default()) {
         Ok(grant) => grant,
-        Err(_) => return refuse(err, "capability_ceiling"),
+        Err(_) => return refuse(err, "capability_ceiling", None),
     };
     if let Err(what) = grant.foreign_admissible() {
-        return refuse(err, &format!("unenforceable:foreign:{what}"));
+        let key = if what == "run-budget" {
+            chela_kernel::capability::pinned_budget_env()
+                .find(|key| std::env::var_os(key).is_some())
+                .or(cap_key)
+        } else {
+            None
+        };
+        return refuse(err, &format!("unenforceable:foreign:{what}"), key);
     }
     drop(grant);
+    let _ = err.write_all(redactor_note);
+    if let Err(error) = chela_tools::install_session_root() {
+        say(
+            err,
+            redactor,
+            &format!(
+                "chela: the session root could not be pinned ({error}); read_file will refuse"
+            ),
+        );
+    }
+    let keys = ignored_loop_limits(&config);
+    if !keys.is_empty() {
+        say(
+            err,
+            redactor,
+            &format!(
+                "chela supervisor: exec-claude ignores in-process limits: {}",
+                keys.join(", ")
+            ),
+        );
+    }
     let (model, _) = crate::resolve_model_and_mode(&defaults, &config);
     let store = match SessionStore::open_or_create(&SessionStore::default_path(), &model, cwd) {
         Ok(store) => store,
@@ -460,9 +527,7 @@ pub(crate) fn run_with<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
     let (mut active, mut ever_dispatched, mut counted, mut backoff) = (false, false, 0u32, BACKOFF_START_MS);
     let (mut idle_since, mut grace_deadline): (Option<u64>, Option<Instant>) = (None, None);
     loop {
-        if let Some(exit) = cancelled_signal(token, active, &mut grace_deadline, grace, stderr, redactor) { return exit; }
-        // Re-check immediately before every tick: the residual window inside `tick()` can
-        // still take one lease; the next iteration (active=true) sends it through grace.
+        // A cancellation arriving in tick may still leave an active lease; give it grace.
         if let Some(exit) = cancelled_signal(token, active, &mut grace_deadline, grace, stderr, redactor) { return exit; }
         let tick = supervisor.tick();
         if let Some((task_id, n, kind)) = supervisor.take_last_nudge() {
@@ -502,6 +567,7 @@ pub(crate) fn run_with<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
                 say(stderr, redactor, &format!("[chela] supervisor: ledger error: {error}"));
                 let wait = Duration::from_millis(backoff);
                 if token.is_cancelled() {
+                    if !active { return SupervisorExit::Signal; }
                     // A cancelled token must not skip the backoff during the grace window.
                     let deadline = *grace_deadline.get_or_insert_with(|| Instant::now() + grace);
                     std::thread::sleep(wait.min(deadline.saturating_duration_since(Instant::now())));
@@ -1319,6 +1385,97 @@ mod tests {
     // ---- T9 ----
 
     #[test]
+    fn f184_foreign_paid_ledger_error_refuses_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = chela_kernel::ChelaConfig::defaults_in(dir.path());
+        config
+            .apply_file(&serde_json::json!({"paid_budget_usd_per_period": 1}), &path)
+            .unwrap();
+        assert!(
+            config.paid_budget_ledger().is_err(),
+            "no resolved host home"
+        );
+        let bin = dir.path().join("unused-claude");
+        let options = parse_line("run --once").unwrap();
+        let options = SupervisorCliOptions {
+            claude_bin: Some(bin),
+            worker: WorkerChoice::ExecClaude,
+            ..options
+        };
+        let mut stderr = Vec::new();
+        assert_eq!(
+            run_exec_claude(
+                &options,
+                dir.path().to_str().unwrap(),
+                Ok(config),
+                &no_secrets(),
+                b"deferred warning\n",
+                &mut stderr
+            ),
+            SupervisorExit::Code(ExitCode::TaskFailed)
+        );
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert!(
+            stderr.starts_with(
+                "chela supervisor: exec-claude refused: unenforceable:foreign:run-budget ("
+            ),
+            "{stderr}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    }
+
+    #[test]
+    fn f184_late_cancel_skips_idle_ledger_retry() {
+        struct CancelOnError<'a>(&'a CancellationToken, Option<Instant>);
+        impl Write for CancelOnError<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes
+                    .windows(b"ledger error".len())
+                    .any(|part| part == b"ledger error")
+                {
+                    self.0.cancel();
+                    self.1 = Some(Instant::now());
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir, "late-cancel");
+        let cwd = cwd_for(&dir);
+        let locker = open(&path);
+        locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        let token = CancellationToken::new();
+        let cadence = FakeCadence::new(0);
+        let clock = StepClock(AtomicU64::new(0));
+        let mut stderr = CancelOnError(&token, None);
+        let exit = run_with(
+            &parse_line("run --once").unwrap(),
+            conn,
+            &ceiling(),
+            FakeWorker::new("fake"),
+            cfg(&cwd, "q"),
+            &cadence,
+            &token,
+            &clock,
+            GRACE,
+            &no_secrets(),
+            &mut stderr,
+        );
+        assert_eq!(exit, SupervisorExit::Signal);
+        let elapsed = stderr.1.expect("cancelled on ledger error").elapsed();
+        assert!(
+            elapsed < Duration::from_millis(BACKOFF_START_MS),
+            "slept through idle retry: {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn p4w_t9_ledger_error_backoff() {
         assert_eq!(next_backoff(100), 200);
         assert_eq!(next_backoff(200), 400);
@@ -1408,6 +1565,7 @@ mod tests {
 
     // ---- T13 ----
 
+    #[cfg(unix)]
     #[test]
     fn p4w_cwd_canonicalized_and_applied_before_context() {
         let dir = tempfile::tempdir().unwrap();

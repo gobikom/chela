@@ -194,6 +194,100 @@ fn task_row(sandbox: &Sandbox, id: i64) -> chela_context::ledger::TaskRow {
 
 const MARKER_SCRIPT: &str = "D=\"$(dirname \"$0\")\"\necho ran > \"$D/spawned\"\n";
 
+#[test]
+fn f184_startup_mailbox_warning_masks_home() {
+    let sb = Sandbox::new("f184-redaction");
+    let token = format!("ghp_{}", "J".repeat(36));
+    let home = sb.0.join(&token);
+    std::os::unix::fs::symlink(sb.0.join("home"), &home).unwrap();
+    let out = sb
+        .cmd(&["supervisor", "run", "--once"])
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    let err = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("[mailbox] WARNING"), "{err}");
+    assert!(!err.contains(&token), "HOME credential was not masked");
+}
+
+#[test]
+fn f184_ignored_limits_warn_once_and_proceed() {
+    let sb = Sandbox::new("f184-ignored-limits");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    let args = [
+        "supervisor",
+        "run",
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        bin.to_str().unwrap(),
+        "--once",
+    ];
+    let config = sb.0.join("chela-home/config.json");
+    for (key, value) in [
+        ("max_iterations", 10_000),
+        ("max_output_tokens", 9173),
+        ("provider_call_budget_secs", 93),
+        ("CHELA_MAX_ITERATIONS", 8173),
+        ("CHELA_MAX_OUTPUT_TOKENS", 7173),
+    ] {
+        let mut cmd = sb.cmd(&args);
+        if key.starts_with("CHELA_") {
+            std::fs::write(&config, "{}").unwrap();
+            cmd.env(key, value.to_string());
+        } else {
+            std::fs::write(&config, format!("{{\"{key}\":{value}}}")).unwrap();
+        }
+        let out = cmd.output().unwrap();
+        let err = stderr_text(&out);
+        assert_eq!(out.status.code(), Some(0), "{key}: {err}");
+        assert_eq!(
+            err.lines().collect::<Vec<_>>(),
+            [format!(
+                "chela supervisor: exec-claude ignores in-process limits: {key}"
+            )]
+        );
+        assert!(!err.contains(&value.to_string()));
+    }
+    std::fs::write(&config, r#"{"max_iterations":10000}"#).unwrap();
+    let out = sb.run_env(&args, &[("CHELA_MAX_OUTPUT_TOKENS", "7173")]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stderr_text(&out).lines().collect::<Vec<_>>(), ["chela supervisor: exec-claude ignores in-process limits: max_iterations, CHELA_MAX_OUTPUT_TOKENS"]);
+    let out = sb.run_env(&args, &[("CHELA_MAX_ITERATIONS", "0")]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr_text(&out).contains("config:"));
+    assert!(!stderr_text(&out).contains("ignores in-process limits"));
+}
+
+#[test]
+fn f184_refusal_does_not_create_roots_or_emit_other_warnings() {
+    let sb = Sandbox::new("f184-refusal");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    std::fs::write(
+        sb.0.join("chela-home/config.json"),
+        r#"{"max_iterations":10000}"#,
+    )
+    .unwrap();
+    let out = sb.run_env(
+        &[
+            "supervisor",
+            "run",
+            "--worker",
+            "exec-claude",
+            "--claude-bin",
+            bin.to_str().unwrap(),
+            "--once",
+        ],
+        &[("CHELA_RUN_BUDGET", "65123")],
+    );
+    assert_refused(&out, &sb, "unenforceable:foreign:run-budget");
+    assert!(!sb.0.join(".task-state").exists());
+    assert!(!sb.0.join("home/.task-state").exists());
+    assert!(!sb.0.join("chela-home/sessions.db").exists());
+    assert_eq!(stderr_text(&out).lines().collect::<Vec<_>>(), ["chela supervisor: exec-claude refused: unenforceable:foreign:run-budget (CHELA_RUN_BUDGET)"]);
+}
+
 fn assert_refused(out: &Output, sandbox: &Sandbox, want: &str) {
     let err = stderr_text(out);
     assert_eq!(out.status.code(), Some(1), "exit code; stderr: {err}");
@@ -260,6 +354,12 @@ fn p4c3_t3_claude_bin_relative_or_missing_exits_2() {
         assert_eq!(out.status.code(), Some(2), "{bin}: {err}");
         assert!(err.contains("--claude-bin"), "{bin}: {err}");
         assert!(err.contains(why), "{bin}: {err}");
+        assert!(
+            err.starts_with("chela supervisor: exec-claude refused:"),
+            "{err}"
+        );
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(!sb.0.join(".task-state").exists());
         assert!(!err.contains(bin), "path value echoed for {bin}: {err}");
     }
 }
@@ -584,15 +684,22 @@ fn p4c3_t17_require_confinement_spellings_match_the_canonical_switch() {
         "\u{2028}0",
         "\u{feff}off",
         "bogus",
+        "",
+        " \t\n",
     ]
     .into_iter()
+    .map(std::ffi::OsStr::new)
+    .chain({
+        use std::os::unix::ffi::OsStrExt;
+        [std::ffi::OsStr::from_bytes(b"\xff")]
+    })
     .enumerate()
     {
         let sb = Sandbox::new(&format!("p4c3-t17-refuse-{i}"));
         let bin = write_script(&sb, "fake-claude", &body);
         let id = submit_task(&sb, r#"{"prompt":"do it"}"#);
-        let out = sb.run_env(
-            &[
+        let out = sb
+            .cmd(&[
                 "supervisor",
                 "run",
                 "--worker",
@@ -600,10 +707,11 @@ fn p4c3_t17_require_confinement_spellings_match_the_canonical_switch() {
                 "--claude-bin",
                 bin.to_str().unwrap(),
                 "--once",
-            ],
-            &[("CHELA_REQUIRE_CONFINEMENT", value)],
-        );
-        assert_refused(&out, &sb, "confinement");
+            ])
+            .env("CHELA_REQUIRE_CONFINEMENT", value)
+            .output()
+            .unwrap();
+        assert_refused(&out, &sb, "confinement (CHELA_REQUIRE_CONFINEMENT)");
         assert_eq!(
             task_row(&sb, id).status,
             chela_context::ledger::TaskStatus::Queued,
