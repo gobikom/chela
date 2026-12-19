@@ -9,6 +9,7 @@
 //! [`Drop`] cancels every slot and joins every thread so no child outlives the worker.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -42,6 +43,10 @@ struct Slot {
     cancel: CancellationToken,
     thread: Option<JoinHandle<InprocOutcome>>,
     taken: bool,
+    /// Advance count the child's event-log scanner publishes for `heartbeat`.
+    progress: Arc<AtomicU64>,
+    /// The advance count at the previous heartbeat (`None` before the first one).
+    last_seen: Option<u64>,
 }
 
 /// A handle to one dispatched job: the worker's own opaque id for it.
@@ -196,9 +201,13 @@ impl Worker for InProcessWorker {
         let call_id = job.call_id();
         let ctx = Arc::clone(&self.ctx);
         let per_call = cancel.clone();
+        let progress = Arc::new(AtomicU64::new(0));
+        let thread_progress = Arc::clone(&progress);
         let thread = std::thread::Builder::new()
             .name(format!("chela-worker-{}", job.task_id))
-            .spawn(move || ctx.run_granted(&call_id, agent, grant, per_call))
+            .spawn(move || {
+                ctx.run_granted(&call_id, agent, grant, per_call, Some(&thread_progress))
+            })
             .map_err(|e| WorkerError::Spawn(e.to_string()))?;
         let id = self.next;
         self.next += 1;
@@ -209,17 +218,25 @@ impl Worker for InProcessWorker {
                 cancel,
                 thread: Some(thread),
                 taken: false,
+                progress,
+                last_seen: None,
             },
         );
         Ok(InprocHandle(id))
     }
 
     fn heartbeat(&mut self, h: &InprocHandle) -> Liveness {
-        match self.slots.get(&h.0) {
+        match self.slots.get_mut(&h.0) {
             Some(slot)
                 if !slot.taken && !slot.thread.as_ref().is_some_and(JoinHandle::is_finished) =>
             {
-                Liveness::Alive { progressed: true }
+                let advances = slot.progress.load(Ordering::Relaxed);
+                let progressed = match slot.last_seen {
+                    None => true,
+                    Some(last) => advances > last,
+                };
+                slot.last_seen = Some(advances);
+                Liveness::Alive { progressed }
             }
             _ => Liveness::Exited,
         }
@@ -863,6 +880,8 @@ mod tests {
                 cancel: CancellationToken::new(),
                 thread: Some(thread),
                 taken: false,
+                progress: Arc::new(AtomicU64::new(0)),
+                last_seen: None,
             },
         );
         let r = wait_result(&mut worker, &InprocHandle(18));
@@ -917,6 +936,120 @@ mod tests {
             ),
             "exit_code"
         );
+    }
+
+    /// Poll `heartbeat` until it reports progress (the counter advanced since last seen).
+    fn wait_for_progress(worker: &mut InProcessWorker, handle: &InprocHandle) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while worker.heartbeat(handle) != (Liveness::Alive { progressed: true }) {
+            assert!(Instant::now() < deadline, "no progress observed");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// P6-e2a T1: a child that writes event-log `tool_call` lines makes `heartbeat` report
+    /// `progressed: true` after each new line (the first heartbeat is always true).
+    #[test]
+    fn p6e2a_t1_tool_event_makes_heartbeat_report_progress() {
+        let f = Fixture::new(
+            "p6e2a-t1",
+            &logging(
+                "echo $$ > \"$(dirname \"$0\")/pid\"\n\
+                 echo '{\"type\":\"tool_call\",\"name\":\"Read\"}' >> \"$L\"\n\
+                 while [ ! -f \"$(dirname \"$0\")/go\" ]; do sleep 0.02; done\n\
+                 echo '{\"type\":\"tool_result\"}' >> \"$L\"\n\
+                 while :; do sleep 0.05; done",
+            ),
+        );
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(1, &spec_for(CALL)));
+        // First heartbeat after dispatch: progressed is true before any line is scanned.
+        assert_eq!(
+            worker.heartbeat(&handle),
+            Liveness::Alive { progressed: true }
+        );
+        // The scanner observes the first tool_call line -> next heartbeat progresses.
+        wait_for_progress(&mut worker, &handle);
+        // The second line (tool_result) is only written once `go` exists.
+        std::fs::write(f.dir.join("go"), "1").expect("go");
+        wait_for_progress(&mut worker, &handle);
+        assert_eq!(worker.cancel(&handle), Ok(()));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Stopped, "{r:?}");
+        assert_reaped(&f);
+    }
+
+    /// P6-e2a T2: a child that only sleeps (no event-log lines) reports `progressed: false`
+    /// after the first heartbeat.
+    #[test]
+    fn p6e2a_t2_sleeping_child_is_not_progressing_after_first_heartbeat() {
+        let f = Fixture::new(
+            "p6e2a-t2",
+            &logging("echo $$ > \"$(dirname \"$0\")/pid\"\nsleep 30"),
+        );
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(2, &spec_for(CALL)));
+        assert_eq!(
+            worker.heartbeat(&handle),
+            Liveness::Alive { progressed: true }
+        );
+        wait_for_file(&f.dir.join("pid"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            worker.heartbeat(&handle),
+            Liveness::Alive { progressed: false }
+        );
+        assert_eq!(worker.cancel(&handle), Ok(()));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Stopped, "{r:?}");
+        assert_reaped(&f);
+    }
+
+    /// P6-e2a T3: heartbeat-only event lines (`{"type":"heartbeat"}`) never count as
+    /// progress, even after the scanner has read several of them.
+    #[test]
+    fn p6e2a_t3_heartbeat_only_events_do_not_count_as_progress() {
+        let f = Fixture::new(
+            "p6e2a-t3",
+            &logging(
+                "echo $$ > \"$(dirname \"$0\")/pid\"\n\
+                 while :; do echo '{\"type\":\"heartbeat\"}' >> \"$L\"; sleep 0.05; done",
+            ),
+        );
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(3, &spec_for(CALL)));
+        assert_eq!(
+            worker.heartbeat(&handle),
+            Liveness::Alive { progressed: true }
+        );
+        wait_for_file(&f.dir.join("pid"));
+        let logs = f.dir.join("logs");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut lines = 0usize;
+        while lines < 3 {
+            lines = std::fs::read_dir(&logs).ok().map_or(0, |dir| {
+                dir.filter_map(Result::ok)
+                    .map(|e| {
+                        std::fs::read_to_string(e.path())
+                            .unwrap_or_default()
+                            .lines()
+                            .count()
+                    })
+                    .sum()
+            });
+            assert!(Instant::now() < deadline, "heartbeat lines not written");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Give the scanner at least two scan periods (SCAN_EVERY polls each) to read them.
+        std::thread::sleep(Duration::from_millis(600));
+        for _ in 0..4 {
+            assert_eq!(
+                worker.heartbeat(&handle),
+                Liveness::Alive { progressed: false }
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(worker.cancel(&handle), Ok(()));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Stopped, "{r:?}");
+        assert_reaped(&f);
     }
 
     /// L4: the 64-byte token boundary and the character classes of `is_token`.

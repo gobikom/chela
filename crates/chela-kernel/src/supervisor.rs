@@ -114,6 +114,29 @@ impl NudgePolicy {
     }
 }
 
+/// The closed outcome of one stall-nudge attempt (P6-e2a): no worker-supplied text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NudgeKind {
+    /// The worker reported the nudge delivered.
+    Delivered,
+    /// The worker cannot accept nudges (the in-process worker today).
+    Unsupported,
+    /// Delivery failed; the worker's free text is never carried.
+    Failed,
+}
+
+impl NudgeKind {
+    /// The stable token recorded in the ledger and printed in the operator log.
+    #[must_use]
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Unsupported => "unsupported",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// What one [`Supervisor::tick`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TickOutcome {
@@ -126,7 +149,15 @@ pub enum TickOutcome {
     /// A stall nudge was attempted for this task id (P6-e) and no renewal happened this
     /// tick. If a renewal was also due in the same tick the outcome is
     /// [`TickOutcome::Renewed`] instead (the renewal is the safety-critical write).
-    Nudged(i64),
+    /// `n` is the one-based nudge number and `outcome` is its closed token kind.
+    Nudged {
+        /// The nudged task id.
+        task_id: i64,
+        /// The one-based nudge number for this dispatch.
+        n: u32,
+        /// The closed outcome token kind (no worker text).
+        outcome: NudgeKind,
+    },
     /// The active dispatch's terminal completion was committed (`ledger.complete` succeeded,
     /// whatever the outcome: `Done` or `Failed`).
     Completed(i64),
@@ -252,6 +283,9 @@ pub struct Supervisor<'a, W: Worker> {
     cadence: &'a dyn CadenceClock,
     gate: Composed,
     nudge: Option<NudgePolicy>,
+    /// The most recent committed nudge attempt `(task_id, n, outcome)`, drained by
+    /// [`Self::take_last_nudge`] (P6-e2a: a same-tick renewal returns `Renewed`).
+    last_nudge: Option<(i64, u32, NudgeKind)>,
     active: Option<Active<W::Handle>>,
 }
 
@@ -382,6 +416,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             cadence,
             gate: Composed::new(Vec::new()),
             nudge: None,
+            last_nudge: None,
             active: None,
         })
     }
@@ -412,6 +447,14 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     pub fn with_nudge(mut self, policy: NudgePolicy) -> Self {
         self.nudge = Some(policy);
         self
+    }
+
+    /// Return and clear the most recent committed nudge attempt `(task_id, n, outcome)`.
+    ///
+    /// A tick that both nudges and renews the lease returns [`TickOutcome::Renewed`], so the
+    /// caller drains this after every tick to log each recorded nudge exactly once (P6-e2a).
+    pub fn take_last_nudge(&mut self) -> Option<(i64, u32, NudgeKind)> {
+        self.last_nudge.take()
     }
 
     /// Advance the supervisor one step (see the module documentation for the order).
@@ -648,7 +691,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                 }
                 // (b) nudge if due: the worker made no progress for `after_ms` and has
                 // fewer than `max` nudges recorded for this dispatch.
-                let mut nudged = false;
+                let mut nudged: Option<(u32, NudgeKind)> = None;
                 let due = self.nudge.and_then(|policy| {
                     let active = self.active.as_ref().expect("active");
                     let Stage::Running {
@@ -687,12 +730,12 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                         };
                         self.worker.nudge(handle, &ctx)
                     };
-                    let outcome_token = match outcome {
-                        NudgeOutcome::Delivered => "delivered",
-                        NudgeOutcome::Unsupported => "unsupported",
+                    let (kind, outcome_token) = match outcome {
+                        NudgeOutcome::Delivered => (NudgeKind::Delivered, "delivered"),
+                        NudgeOutcome::Unsupported => (NudgeKind::Unsupported, "unsupported"),
                         // Worker free text is never persisted: the ledger records only the
                         // closed `failed` token, with no `reason` field.
-                        NudgeOutcome::Failed(_) => "failed",
+                        NudgeOutcome::Failed(_) => (NudgeKind::Failed, "failed"),
                     };
                     let (attempt, dispatch_id) = {
                         let active = self.active.as_ref().expect("active");
@@ -733,7 +776,8 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                                 *last_progress_ms = now;
                                 *nudges_sent = n;
                             }
-                            nudged = true;
+                            nudged = Some((n, kind));
+                            self.last_nudge = Some((task_id, n, kind));
                         }
                         Err(e) if ownership_loss(&e) => return self.lose_active(),
                         Err(e) => return Err(SupervisorError::Ledger(e)),
@@ -748,10 +792,13 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                 };
                 let every = self.cfg.heartbeat_every_ms.max(0) as u64;
                 if now.saturating_sub(last) < every {
-                    return Ok(if nudged {
-                        TickOutcome::Nudged(task_id)
-                    } else {
-                        TickOutcome::Waiting
+                    return Ok(match nudged {
+                        Some((n, outcome)) => TickOutcome::Nudged {
+                            task_id,
+                            n,
+                            outcome,
+                        },
+                        None => TickOutcome::Waiting,
                     });
                 }
                 let lease = self.active.as_ref().expect("active").lease.clone();
@@ -5160,7 +5207,14 @@ mod tests {
         .with_nudge(policy(100, 2));
         assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
         cadence.advance(100);
-        assert_eq!(sup.tick().unwrap(), TickOutcome::Nudged(id));
+        assert_eq!(
+            sup.tick().unwrap(),
+            TickOutcome::Nudged {
+                task_id: id,
+                n: 1,
+                outcome: NudgeKind::Unsupported
+            }
+        );
         let calls = nudge_calls(&sup.worker);
         assert_eq!(calls.len(), 1, "exactly one nudge call");
         let (_, task_id, dispatch_id, n, stalled_ms) = &calls[0];
@@ -5285,12 +5339,26 @@ mod tests {
         assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
 
         cadence.advance(100);
-        assert_eq!(sup.tick().unwrap(), TickOutcome::Nudged(id));
+        assert_eq!(
+            sup.tick().unwrap(),
+            TickOutcome::Nudged {
+                task_id: id,
+                n: 1,
+                outcome: NudgeKind::Unsupported
+            }
+        );
         cadence.advance(99);
         assert_eq!(sup.tick().unwrap(), TickOutcome::Waiting);
         assert_eq!(nudge_calls(&sup.worker).len(), 1, "window not reset early");
         cadence.advance(1);
-        assert_eq!(sup.tick().unwrap(), TickOutcome::Nudged(id));
+        assert_eq!(
+            sup.tick().unwrap(),
+            TickOutcome::Nudged {
+                task_id: id,
+                n: 2,
+                outcome: NudgeKind::Unsupported
+            }
+        );
         cadence.advance(100);
         assert_eq!(sup.tick().unwrap(), TickOutcome::Waiting);
 
@@ -5339,7 +5407,14 @@ mod tests {
             .with_nudge(policy(100, 1));
             assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
             cadence.advance(100);
-            assert_eq!(sup.tick().unwrap(), TickOutcome::Nudged(id));
+            assert_eq!(
+                sup.tick().unwrap(),
+                TickOutcome::Nudged {
+                    task_id: id,
+                    n: 1,
+                    outcome: NudgeKind::Delivered
+                }
+            );
             let rows = nudge_rows(&open(&path), id);
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].3["outcome"], serde_json::json!("delivered"));
@@ -5373,7 +5448,14 @@ mod tests {
             .with_nudge(policy(100, 1));
             assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
             cadence.advance(100);
-            assert_eq!(sup.tick().unwrap(), TickOutcome::Nudged(id));
+            assert_eq!(
+                sup.tick().unwrap(),
+                TickOutcome::Nudged {
+                    task_id: id,
+                    n: 1,
+                    outcome: NudgeKind::Failed
+                }
+            );
             let rows = nudge_rows(&open(&path), id);
             assert_eq!(rows.len(), 1);
             let payload = &rows[0].3;
@@ -5479,7 +5561,14 @@ mod tests {
         drop_test_trigger(&db2, "test_fail_nudge");
 
         // Next tick retries the same n=1; the key makes one event row total.
-        assert_eq!(sup.tick().unwrap(), TickOutcome::Nudged(id));
+        assert_eq!(
+            sup.tick().unwrap(),
+            TickOutcome::Nudged {
+                task_id: id,
+                n: 1,
+                outcome: NudgeKind::Unsupported
+            }
+        );
         let calls = nudge_calls(&sup.worker);
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].3, 1);
@@ -5569,5 +5658,79 @@ mod tests {
         }
         let p = NudgePolicy::new(100, 2).expect("positive values accepted");
         assert_eq!((p.after_ms, p.max), (100, 2));
+    }
+
+    /// P6-e2a T9: the `Nudged` payload (`task_id`, `n`, `outcome`) matches the `nudge`
+    /// ledger event for all three outcome kinds, and each kind's token is the closed one.
+    #[test]
+    fn p6e2a_t9_nudged_payload_matches_ledger_event() {
+        for (outcome, kind, token) in [
+            (
+                NudgeOutcome::Unsupported,
+                NudgeKind::Unsupported,
+                "unsupported",
+            ),
+            (NudgeOutcome::Delivered, NudgeKind::Delivered, "delivered"),
+            (
+                NudgeOutcome::Failed("sk-ant-SECRET free text".to_owned()),
+                NudgeKind::Failed,
+                "failed",
+            ),
+        ] {
+            assert_eq!(kind.token(), token, "token for {kind:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_file(&dir, &format!("p6e2a-t9-{token}"));
+            let mut db = open(&path);
+            let clock = TestClock::new(1_000);
+            let cwd = cwd_for(&dir);
+            let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+            let ceiling = ceiling();
+            let cadence = FakeCadence::new(0);
+            let worker =
+                FakeWorker::new("fake")
+                    .with_nudge_outcome(outcome)
+                    .script(FakeDispatch::result(
+                        &[STALLED],
+                        result(WorkerStatus::Completed, "done", "ok"),
+                    ));
+            let mut sup = Supervisor::new(
+                Ledger::new(&mut db, &clock),
+                &ceiling,
+                worker,
+                cfg(&cwd, "q"),
+                &cadence,
+            )
+            .unwrap()
+            .with_nudge(policy(100, 1));
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            cadence.advance(100);
+            let tick = sup.tick().unwrap();
+            let TickOutcome::Nudged {
+                task_id,
+                n,
+                outcome: tick_kind,
+            } = tick
+            else {
+                panic!("{token}: expected Nudged, got {tick:?}");
+            };
+            assert_eq!((task_id, n), (id, 1), "{token}: Nudged fields");
+            assert_eq!(tick_kind, kind, "{token}: Nudged outcome kind");
+            let rows = nudge_rows(&open(&path), id);
+            assert_eq!(rows.len(), 1, "{token}: one ledger nudge event");
+            let payload = &rows[0].3;
+            assert_eq!(payload["task_id"], serde_json::json!(task_id), "{token}");
+            assert_eq!(payload["n"], serde_json::json!(n), "{token}: n matches");
+            assert_eq!(
+                payload["outcome"],
+                serde_json::json!(tick_kind.token()),
+                "{token}: outcome token matches"
+            );
+            assert_eq!(payload["outcome"], serde_json::json!(token), "{token}");
+            assert!(payload.get("reason").is_none(), "{token}: no worker text");
+            assert!(
+                !payload.to_string().contains("SECRET"),
+                "{token}: no secret in ledger"
+            );
+        }
     }
 }

@@ -103,7 +103,7 @@ USAGE:
     chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
     chela tasks approve <id> [--actor NAME] [--all-cwd]  # approve a gate-blocked task (re-queues it)
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
-    chela supervisor run [--cwd DIR] [--queue NAME] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS]
+    chela supervisor run [--cwd DIR] [--queue NAME] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
                           # fail-closed child ceiling: no MCP-discovered tools, no msg_send
     chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
@@ -20002,6 +20002,57 @@ truncated-stream gap"
     #[test]
     fn empty_argv_is_a_usage_error_not_a_run() {
         assert!(Cli::parse(&[]).is_err());
+    }
+
+    /// P6-e2a T5: supervisor nudge flags parse as a pair; one alone, out of range, or a
+    /// duplicate is a usage error (exit 2 via the supervisor `PolicyBlock` branch).
+    #[test]
+    fn p6e2a_t5_supervisor_nudge_flags_usage_error() {
+        for bad in [
+            vec!["supervisor", "run", "--nudge-after-secs", "30"],
+            vec!["supervisor", "run", "--nudge-max", "2"],
+            vec![
+                "supervisor",
+                "run",
+                "--nudge-after-secs",
+                "0",
+                "--nudge-max",
+                "1",
+            ],
+            vec![
+                "supervisor",
+                "run",
+                "--nudge-after-secs",
+                "1",
+                "--nudge-max",
+                "101",
+            ],
+            vec![
+                "supervisor",
+                "run",
+                "--nudge-after-secs",
+                "1",
+                "--nudge-max",
+                "1",
+                "--nudge-max",
+                "2",
+            ],
+        ] {
+            let err = Cli::parse(&args(&bad)).expect_err("bad nudge flags");
+            assert!(err.contains("nudge"), "{bad:?}: {err}");
+        }
+        assert!(matches!(
+            Cli::parse(&args(&[
+                "supervisor",
+                "run",
+                "--nudge-after-secs",
+                "30",
+                "--nudge-max",
+                "2"
+            ])),
+            Ok(Cli::Supervisor(_))
+        ));
+        assert_eq!(ExitCode::PolicyBlock.code(), 2);
     }
 
     #[test]
