@@ -77,11 +77,17 @@ pub struct Job {
     pub spec_json: String,
 }
 
+/// Prefix shared by ledger dispatch call IDs and their consumers.
+pub const LEDGER_CALL_ID_PREFIX: &str = "ledger-";
+
 impl Job {
     /// The ledger call id for this dispatch: `ledger-<task_id>-<dispatch_id>`.
     #[must_use]
     pub fn call_id(&self) -> String {
-        format!("ledger-{}-{}", self.task_id, self.dispatch_id)
+        format!(
+            "{LEDGER_CALL_ID_PREFIX}{}-{}",
+            self.task_id, self.dispatch_id
+        )
     }
 }
 

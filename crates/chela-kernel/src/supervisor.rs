@@ -1605,7 +1605,7 @@ mod tests {
     /// The dispatch ids (in dispatch order) of the dispatches the worker saw for `task_id`,
     /// read from the recorded `Job::call_id` (`ledger-<task_id>-<dispatch_id>`).
     fn dispatch_ids(worker: &FakeWorker, task_id: i64) -> Vec<String> {
-        let prefix = format!("ledger-{task_id}-");
+        let prefix = format!("{}{task_id}-", crate::LEDGER_CALL_ID_PREFIX);
         worker
             .calls()
             .iter()

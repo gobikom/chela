@@ -1112,14 +1112,6 @@ impl ConfinementContext {
         })
     }
 
-    /// chela#131 fix (Amendment A1): the stored canonical default task-state root — the
-    /// first trusted root of the startup shape (main.rs `startup_confinement` records the
-    /// default task-state root first, then the operator's `--trusted-path`s; a subagent's
-    /// `from_verified` roots start with the same). Stored once, never resolved again.
-    pub fn task_state_root(&self) -> Option<&Path> {
-        self.trusted_paths.first().map(PathBuf::as_path)
-    }
-
     /// chela#131 v3: the stored ping-reply mailbox root (see the field). Never re-derived.
     pub fn mailbox_root(&self) -> Option<&Path> {
         self.mailbox_root.as_deref()
