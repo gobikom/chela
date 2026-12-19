@@ -2869,7 +2869,6 @@ max = 111168
 # 65026 -> 65032 (B13 fix round 1, chela#1020/#1000, loc_bump): exact +6, all in chela (see its row). Measured 65026 at base 1069121, 65032 at this head, via scripts/loc-gate.sh. No cap lowered.
 
 # PR 213 round 3: the combined tree adds 105 production lines over main.
-[total]
 # Exact merged production LOC measured by the LOC gate.
 
 [test_loc_baseline]
