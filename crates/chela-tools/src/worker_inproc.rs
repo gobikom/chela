@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 
 use chela_context::worker_result::{CostSummary, WorkerResult, WORKER_RESULT_SCHEMA};
 use chela_context::WorkerStatus;
-use chela_kernel::capability::Granted;
+use chela_kernel::capability::{Enforces, Granted};
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::worker::{Collected, Job, Liveness, Worker, WorkerError};
 use serde::Deserialize;
@@ -181,6 +181,10 @@ impl Worker for InProcessWorker {
 
     fn kind(&self) -> &'static str {
         "inproc"
+    }
+
+    fn enforces(&self) -> Enforces {
+        Enforces::ALL
     }
 
     fn dispatch(&mut self, job: &Job, grant: Granted) -> Result<InprocHandle, WorkerError> {
