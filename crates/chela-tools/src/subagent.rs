@@ -1696,7 +1696,7 @@ impl SubagentContext {
         approved: bool,
         spent: &mut Option<f64>,
     ) -> Result<String, ToolError> {
-        self.run_parsed_with(supported, call_id, input, approved, spent, None, None)
+        self.run_parsed_with(supported, call_id, input, approved, spent, None, None, None)
             .tool
     }
 
@@ -1719,6 +1719,7 @@ impl SubagentContext {
         spent: &mut Option<f64>,
         grant: Option<Granted>,
         per_call: Option<&CancellationToken>,
+        progress: Option<&AtomicU64>,
     ) -> RunOut {
         // The gate charged the spawn budget before this point: every refusal below, on
         // whichever path, keeps that charge and says so (chela#132).
@@ -1967,6 +1968,7 @@ impl SubagentContext {
             spawned_at,
             &panic_guard,
             per_call,
+            progress,
         );
         panic_guard.disarm();
         // After the wait: the child creates its log during startup, so a lookup right
@@ -2339,6 +2341,7 @@ impl SubagentContext {
         input: AgentInput,
         grant: Granted,
         cancel: CancellationToken,
+        progress: Option<&AtomicU64>,
     ) -> InprocOutcome {
         let began = Instant::now();
         let task_id = worker_task_id(&input.prompt);
@@ -2369,6 +2372,7 @@ impl SubagentContext {
                         &mut spent,
                         Some(grant),
                         Some(&cancel),
+                        progress,
                     )
                     .inproc
                 }
@@ -2411,6 +2415,7 @@ impl SubagentContext {
         spawned_at: SystemTime,
         guard: &PanicKillGuard,
         per_call: Option<&CancellationToken>,
+        progress_counter: Option<&AtomicU64>,
     ) -> Wait {
         let pid = child.id();
         let pgid = pid as i32;
@@ -2425,6 +2430,9 @@ impl SubagentContext {
                     chela_policy::process_registry::seam("subagent-reaped");
                     // R1: one last scan, so the finish line counts calls logged since the last.
                     if let Some((tools, last)) = progress.advance(&logs, pid) {
+                        if let Some(counter) = progress_counter {
+                            counter.fetch_add(1, Ordering::Relaxed);
+                        }
                         self.background.child_tools(call_id, tools, last);
                     }
                     return Wait::Exited(status);
@@ -2446,6 +2454,9 @@ impl SubagentContext {
                 .then(|| progress.advance(&logs, pid))
                 .flatten()
             {
+                if let Some(counter) = progress_counter {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
                 last_progress = Instant::now();
                 self.background.touch(call_id);
                 self.background.child_tools(call_id, tools, last);
@@ -3333,6 +3344,28 @@ pub(crate) mod tests {
                 .iter()
                 .filter(|l| l.contains("cannot start"))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// P6-e2a T4: the agent-tool path (`run_blocking` -> `run_parsed_with` with
+    /// `progress: None`) is unchanged: a child that logs tool events completes and returns
+    /// its summary, and no progress counter exists on that path.
+    #[test]
+    fn p6e2a_t4_progress_none_agent_tool_path_unchanged() {
+        let f = Fixture::new(
+            "p6e2a-t4",
+            &logging(&format!(
+                "echo '{{\"type\":\"tool_call\",\"name\":\"Read\"}}' >> \"$L\"\n{}",
+                writes("done")
+            )),
+        );
+        let out = f
+            .ctx()
+            .run_blocking("agent-tool", CALL)
+            .expect("agent-tool path runs");
+        assert!(
+            out.ends_with("done"),
+            "the agent-tool path result is unchanged: {out}"
         );
     }
 
@@ -8265,7 +8298,7 @@ pub(crate) mod tests {
             "the one admit carved the whole allowance"
         );
         let expected = allowed_for(def, grant.tools()).0;
-        let out = ctx.run_granted("ledger-i2", input, grant, CancellationToken::new());
+        let out = ctx.run_granted("ledger-i2", input, grant, CancellationToken::new(), None);
         let result = match out {
             InprocOutcome::Ran(result) => result,
             other => panic!("expected Ran(Completed), got {other:?}"),
@@ -8320,6 +8353,7 @@ pub(crate) mod tests {
                 input,
                 grant,
                 CancellationToken::new(),
+                None,
             );
             assert!(
                 matches!(out, InprocOutcome::Ran(_)),
@@ -8347,7 +8381,13 @@ pub(crate) mod tests {
         let input: AgentInput = serde_json::from_str(&write_call(false)).expect("input");
         let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
         let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
-        let out = ctx.run_granted("ledger-proposal", input, grant, CancellationToken::new());
+        let out = ctx.run_granted(
+            "ledger-proposal",
+            input,
+            grant,
+            CancellationToken::new(),
+            None,
+        );
         assert_eq!(out, InprocOutcome::Proposed(7));
         assert_eq!(probe.rows.lock().unwrap().len(), 1, "one proposal recorded");
         assert_eq!(
@@ -8369,7 +8409,7 @@ pub(crate) mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
         let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
-        let out = ctx.run_granted("ledger-refused", input, grant, cancel);
+        let out = ctx.run_granted("ledger-refused", input, grant, cancel, None);
         assert_eq!(out, InprocOutcome::Refused("interrupted".to_string()));
         assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
         assert!(!f.dir.join("argv").exists(), "no child spawned");
@@ -8394,7 +8434,7 @@ pub(crate) mod tests {
             wait_for_file(&pid_path);
             trigger.cancel();
         });
-        let out = ctx.run_granted("ledger-cancel", input, grant, cancel);
+        let out = ctx.run_granted("ledger-cancel", input, grant, cancel, None);
         waiter.join().expect("cancel trigger thread");
         match out {
             InprocOutcome::Ran(result) => {
@@ -8439,7 +8479,13 @@ pub(crate) mod tests {
             let input: AgentInput = serde_json::from_str(call).expect("input");
             let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
             let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
-            let out = ctx.run_granted("ledger-invalid", input, grant, CancellationToken::new());
+            let out = ctx.run_granted(
+                "ledger-invalid",
+                input,
+                grant,
+                CancellationToken::new(),
+                None,
+            );
             assert_eq!(out, InprocOutcome::Refused(expect.to_string()));
             assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
             assert!(!f.dir.join("argv").exists(), "{tag}: no child spawned");
@@ -8471,7 +8517,7 @@ pub(crate) mod tests {
         let input: AgentInput = serde_json::from_str(&call_for("bg", BG).2).expect("input");
         let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
         let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
-        let out = ctx.run_granted("ledger-bg", input, grant, CancellationToken::new());
+        let out = ctx.run_granted("ledger-bg", input, grant, CancellationToken::new(), None);
         assert_eq!(
             out,
             InprocOutcome::Refused(
@@ -8518,7 +8564,7 @@ pub(crate) mod tests {
             c.approval_tools = ["bash".to_string()].into();
         });
         let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
-        let out = ctx.run_granted("ledger-m3", input, grant, CancellationToken::new());
+        let out = ctx.run_granted("ledger-m3", input, grant, CancellationToken::new(), None);
         assert_eq!(out, InprocOutcome::Proposed(7));
         assert_eq!(probe.rows.lock().unwrap().len(), 1, "one proposal recorded");
         assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
@@ -8539,7 +8585,13 @@ pub(crate) mod tests {
                 ..Request::default()
             })
             .expect("read-only grant");
-        let out2 = ctx2.run_granted("ledger-m3-read", input2, grant2, CancellationToken::new());
+        let out2 = ctx2.run_granted(
+            "ledger-m3-read",
+            input2,
+            grant2,
+            CancellationToken::new(),
+            None,
+        );
         assert!(
             matches!(out2, InprocOutcome::Ran(_)),
             "a read-only grant is not write-capable: {out2:?}"
@@ -8563,7 +8615,13 @@ pub(crate) mod tests {
         let ctx = f.ctx();
         let input: AgentInput = serde_json::from_str(CALL).expect("input");
         let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
-        let out = ctx.run_granted("ledger-long-reason", input, grant, CancellationToken::new());
+        let out = ctx.run_granted(
+            "ledger-long-reason",
+            input,
+            grant,
+            CancellationToken::new(),
+            None,
+        );
         let result = match out {
             InprocOutcome::Ran(result) => result,
             other => panic!("expected Ran(Completed), got {other:?}"),
@@ -8595,13 +8653,19 @@ pub(crate) mod tests {
         let trigger = cancel_c.clone();
         let pid_path = cancelled_f.dir.join("pid");
         let sibling = std::thread::spawn(move || {
-            ctx_s.run_granted("ledger-sibling", input_s, grant_s, CancellationToken::new())
+            ctx_s.run_granted(
+                "ledger-sibling",
+                input_s,
+                grant_s,
+                CancellationToken::new(),
+                None,
+            )
         });
         let waiter = std::thread::spawn(move || {
             wait_for_file(&pid_path);
             trigger.cancel();
         });
-        let out_c = ctx_c.run_granted("ledger-cancelled", input_c, grant_c, cancel_c);
+        let out_c = ctx_c.run_granted("ledger-cancelled", input_c, grant_c, cancel_c, None);
         waiter.join().expect("cancel trigger thread");
         let out_s = sibling.join().expect("sibling thread");
         match out_c {
