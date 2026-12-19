@@ -25,13 +25,15 @@ use std::time::{Duration, Instant};
 
 use chela_context::worker_result::{CostSummary, WorkerResult};
 use chela_context::WorkerStatus;
-use chela_kernel::capability::{Enforces, Granted, PreparedSpawn, SpawnError, SpawnRequest};
+use chela_kernel::capability::{
+    check_enforceable, Enforces, Granted, PreparedSpawn, SpawnError, SpawnRequest,
+};
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::worker::{Collected, Job, Liveness, Worker, WorkerError};
 use chela_providers::process_group::TrackedGroup;
 
 use crate::budget::ProactiveBudget;
-use crate::exec_kind::{validate_model, ExecKind, ExecPaths, ExecSpec, RESULT_MAX};
+use crate::exec_kind::{validate_model, ExecKind, ExecPaths, ExecSpec, RESULT_MAX, STDOUT_MAX};
 use crate::subagent::{self, Scratch, STALL};
 use crate::worker_inproc::{normalize_result, synthetic_result};
 
@@ -130,7 +132,8 @@ fn validate_spec(spec: &ExecSpec) -> Result<(), WorkerError> {
 
 /// The most bytes the child's stdout (and, separately, its stderr) log may hold: past it the
 /// child is terminated and reaped as `output_cap`, so a chatty child can not fill the disk.
-const STDOUT_CAP: u64 = 8 * 1024 * 1024;
+/// One value shared with the `ClaudeStream` decoder's read cap ([`STDOUT_MAX`]).
+const STDOUT_CAP: u64 = STDOUT_MAX as u64;
 const STDERR_CAP: u64 = 8 * 1024 * 1024;
 
 /// The sizes of the three child-written files. The child controls the paths, so the stdout and
@@ -452,6 +455,20 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
         self.kind.enforces()
     }
 
+    /// P4-c2 (chela#43): the supervisor's admission hook. A foreign kind (gate-only, enforces
+    /// nothing) admits a grant only when [`Granted::foreign_admissible`] is `Ok` and names the
+    /// first restriction `unenforceable:foreign:<what>`; every other kind keeps the kernel's
+    /// default X4 check unchanged.
+    fn admit(&self, granted: &Granted) -> Result<(), String> {
+        match self.kind.foreign() {
+            Some(_) => granted
+                .foreign_admissible()
+                .map_err(|what| format!("unenforceable:foreign:{what}")),
+            None => check_enforceable(granted.needs(), self.enforces())
+                .map_err(|what| format!("unenforceable:{what}")),
+        }
+    }
+
     fn dispatch(&mut self, job: &Job, grant: Granted) -> Result<ExecHandle, WorkerError> {
         let spec: ExecSpec =
             serde_json::from_str(&job.spec_json).map_err(|e| WorkerError::Spec(e.to_string()))?;
@@ -484,26 +501,45 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
         let child_stderr = clone(&stderr, "stderr")?;
         let logs = Logs { stdout, stderr };
         let invocation = self.kind.invocation(&spec, &paths, job);
-        let args: Vec<OsString> = invocation
-            .flags
-            .into_iter()
-            .flat_map(|(flag, value)| [OsString::from(flag), value])
-            .collect();
+        let (args, env, stdin, prepared) = if let Some(kind) = self.kind.foreign() {
+            // A foreign kind (chela#43 P4-c2) passes no caller flag or env: a kind that
+            // produced one is a programming error, refused before any spawn. The prompt goes
+            // on stdin and the kernel renders its own argv template (+ optional validated
+            // model) through `render_foreign`.
+            if !invocation.flags.is_empty() || !invocation.env.is_empty() {
+                return Err(WorkerError::Spawn(
+                    "foreign kind produced caller flags".to_owned(),
+                ));
+            }
+            let prompt = std::fs::File::open(&paths.prompt_file).map_err(|e| {
+                WorkerError::Spawn(format!("cannot open prompt file for stdin: {e}"))
+            })?;
+            let prepared = grant
+                .render_foreign(kind, spec.model.as_deref())
+                .map_err(|e| WorkerError::Spawn(e.to_string()))?;
+            (Vec::new(), Vec::new(), Stdio::from(prompt), prepared)
+        } else {
+            let args: Vec<OsString> = invocation
+                .flags
+                .into_iter()
+                .flat_map(|(flag, value)| [OsString::from(flag), value])
+                .collect();
+            (args, invocation.env, Stdio::null(), grant.render())
+        };
         let request = SpawnRequest {
             program: self.kind.program().to_path_buf(),
             args,
-            env: invocation.env,
+            env,
             // No granted cwd is exposed by `Granted`; the live InProcess launch leaves
             // `SpawnRequest::cwd` unset too, so the child inherits the supervisor's cwd.
             cwd: None,
-            stdin: Some(Stdio::null()),
+            stdin: Some(stdin),
             stdout: Some(Stdio::from(child_stdout)),
             stderr: Some(Stdio::from(child_stderr)),
             #[cfg(unix)]
             process_group: Some(0),
             die_with_parent: true,
         };
-        let prepared = grant.render();
         let cancel = CancellationToken::new();
         let per_call = cancel.clone();
         let progress = Arc::new(AtomicU64::new(0));
@@ -630,11 +666,18 @@ mod tests {
     #![cfg(unix)]
     use super::*;
     use crate::budget::Limits;
-    use crate::exec_kind::ChelaPrint;
+    use crate::exec_kind::{ChelaPrint, ClaudeStream, Invocation};
     use crate::subagent::tests::{assert_reaped, fixture_ceiling, wait_for_file, Fixture};
-    use chela_kernel::capability::{check_enforceable, Request};
-    use chela_kernel::worker::DispatchId;
+    use chela_context::ledger::{self, Ledger, NewTask, SystemClock, TaskStatus};
+    use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+    use chela_context::store::ensure_schema;
+    use chela_kernel::capability::{
+        check_enforceable, Capabilities, Ceiling, ForeignKind, PolicyLevel, Request,
+    };
+    use chela_kernel::supervisor::{Supervisor, SupervisorConfig, TickOutcome};
+    use chela_kernel::worker::{DispatchId, InstantClock};
     use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
 
     fn worker_for(f: &Fixture, stall: Option<Duration>) -> ExecWorker<ChelaPrint> {
         let worker = ExecWorker::new(ChelaPrint::new(f.dir.join("fake-chela")));
@@ -667,7 +710,7 @@ mod tests {
             .expect("grant")
     }
 
-    fn wait_result(worker: &mut ExecWorker<ChelaPrint>, handle: &ExecHandle) -> WorkerResult {
+    fn wait_result<K: ExecKind>(worker: &mut ExecWorker<K>, handle: &ExecHandle) -> WorkerResult {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let _ = worker.heartbeat(handle);
@@ -1471,5 +1514,649 @@ mod tests {
         assert_eq!(result.cost.usd, None, "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(15), "not the stall");
         assert_reaped(&f);
+    }
+
+    // ---- chela#43 P4-c2: claude exec kind + foreign worker admission (C3–C16) ----
+
+    /// Clears ambient env keys a foreign admission reads or a test asserts on, restoring them
+    /// on drop (hold [`crate::test_env_lock`] for as long as it lives).
+    struct EnvRestore(Vec<(&'static str, Option<OsString>)>);
+
+    impl EnvRestore {
+        fn clear(keys: &[&'static str]) -> Self {
+            Self(
+                keys.iter()
+                    .map(|k| {
+                        let old = std::env::var_os(k);
+                        std::env::remove_var(k);
+                        (*k, old)
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    /// The run-budget keys (`Granted::foreign_admissible` refuses when any is set) plus the
+    /// chela operational env keys a foreign child must not receive.
+    const FOREIGN_ENV_KEYS: &[&str] = &[
+        "CHELA_RUN_BUDGET",
+        "CHELA_TASK_BUDGET_USD",
+        "CHELA_BUDGET_MAX_OUTPUT_TOKENS",
+        "CHELA_PAID_BUDGET_MODE",
+        "CHELA_PAID_BUDGET_PERIOD",
+        "CHELA_PAID_BUDGET_USD_PER_PERIOD",
+        "CHELA_PAID_BUDGET_WARN_PERCENT",
+        "CHELA_SUBAGENT",
+        "CHELA_EVENT_LOG",
+        "CHELA_PARENT_CALL_ID",
+    ];
+
+    fn clear_foreign_env() -> EnvRestore {
+        EnvRestore::clear(FOREIGN_ENV_KEYS)
+    }
+
+    fn foreign_caps() -> Capabilities {
+        Capabilities {
+            tools: ["read_file", "bash"].map(String::from).into(),
+            policy: PolicyLevel::AllowAll,
+            policy_explicit: true,
+            profile: None,
+            trusted_paths: Vec::new(),
+            task_state_root: None,
+            ping_reply_root: None,
+            sandbox: None,
+            gh_flags: Vec::new(),
+            tmux_flags: Vec::new(),
+            approval_tools: Default::default(),
+            attended: false,
+            subscription_auth: false,
+            session_id: None,
+        }
+    }
+
+    fn uncapped_guard() -> Arc<TaskGuard> {
+        let ledger = BudgetLedger::new(
+            PathBuf::from("/nonexistent/chela-p4c2-budget.db"),
+            1_000_000,
+        );
+        Arc::new(TaskGuard::new(ledger, None, None))
+    }
+
+    fn capped_guard() -> Arc<TaskGuard> {
+        let ledger = BudgetLedger::new(
+            PathBuf::from("/nonexistent/chela-p4c2-budget.db"),
+            1_000_000,
+        );
+        Arc::new(TaskGuard::new(ledger, None, Some(1_000_000)))
+    }
+
+    /// A foreign ceiling for `program` (chela#43 P4-c2): `unrestricted` adds the
+    /// `Ceiling::with_unrestricted_tools` opt-in; `carved` wires a guard with a task cap (the
+    /// admit is `Carved`, not `Uncapped`).
+    fn foreign_ceiling(program: &Path, unrestricted: bool, carved: bool) -> Ceiling {
+        let guard = if carved {
+            capped_guard()
+        } else {
+            uncapped_guard()
+        };
+        let (ceiling, _) = Ceiling::new(foreign_caps(), |s| s.to_owned()).with_budget(guard, 0.5);
+        let ceiling = ceiling
+            .with_foreign_program(ForeignKind::ClaudePrint, program)
+            .expect("register foreign program");
+        if unrestricted {
+            ceiling.with_unrestricted_tools()
+        } else {
+            ceiling
+        }
+    }
+
+    fn foreign_worker(f: &Fixture) -> ExecWorker<ClaudeStream> {
+        ExecWorker::new(ClaudeStream::new(f.dir.join("fake-chela")))
+    }
+
+    /// The `result` event a fake `claude -p` prints for a successful run.
+    const SUCCESS_FULL: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"hello there","total_cost_usd":0.25,"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":3,"cache_read_input_tokens":2},"session_id":"sess_abc-1"}"#;
+
+    /// A real `claude -p` stdout log line set: one successful result only.
+    const SUCCESS_OK: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"session_id":"sess-1"}"#;
+
+    fn decode_claude(tag: &str, stdout: &str, exit: Option<i32>) -> Result<WorkerResult, String> {
+        let dir = std::env::temp_dir().join(format!("chela-p4c2-dec-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let paths = ExecPaths {
+            prompt_file: dir.join("prompt.md"),
+            result_file: dir.join("result.json"),
+            stdout_file: dir.join("stdout.log"),
+            stderr_file: dir.join("stderr.log"),
+        };
+        std::fs::write(&paths.stdout_file, stdout).expect("write stdout");
+        let out = ClaudeStream::new(dir.join("claude")).decode(exit, &paths);
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    /// C3: an admissible grant is admitted by the foreign worker (`admit` = Ok), and the
+    /// worker reports `exec-claude` / `Enforces::NONE`.
+    #[test]
+    fn p4c2_c3_foreign_worker_admits_an_admissible_grant() {
+        let _lock = crate::test_env_lock();
+        let _env = clear_foreign_env();
+        let f = Fixture::new("p4c2-c3", "exit 0");
+        let program = f.dir.join("fake-chela");
+        let ceiling = foreign_ceiling(&program, true, false);
+        let grant = ceiling.admit(&Request::default()).expect("admit");
+        let worker = foreign_worker(&f);
+        assert_eq!(worker.kind(), "exec-claude");
+        assert_eq!(worker.enforces(), Enforces::NONE);
+        assert_eq!(grant.foreign_admissible(), Ok(()));
+        assert_eq!(Worker::admit(&worker, &grant), Ok(()));
+    }
+
+    /// C4: a foreign worker refuses an inadmissible grant through `Worker::admit` with
+    /// `unenforceable:foreign:<what>` — `tools` without the ceiling's unrestricted-tools
+    /// opt-in, `budget` for a carved grant — and the supervisor refuses it before dispatch
+    /// with that reason (the task row is failed, no `dispatch_started` row).
+    #[test]
+    fn p4c2_c4_foreign_worker_refuses_inadmissible_grants() {
+        let _lock = crate::test_env_lock();
+        let _env = clear_foreign_env();
+        let f = Fixture::new("p4c2-c4", "exit 0");
+        let program = f.dir.join("fake-chela");
+        let no_optin = foreign_ceiling(&program, false, false);
+        let grant = no_optin.admit(&Request::default()).expect("admit");
+        let worker = foreign_worker(&f);
+        assert_eq!(grant.foreign_admissible(), Err("tools"));
+        assert_eq!(
+            Worker::admit(&worker, &grant),
+            Err("unenforceable:foreign:tools".to_owned())
+        );
+        drop(grant);
+        let carved = foreign_ceiling(&program, true, true);
+        let grant = carved.admit(&Request::default()).expect("admit carved");
+        assert_eq!(grant.foreign_admissible(), Err("budget"));
+        assert_eq!(
+            Worker::admit(&worker, &grant),
+            Err("unenforceable:foreign:budget".to_owned())
+        );
+        drop(grant);
+
+        // Through the supervisor: refused before dispatch with that exact reason.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c4.db");
+        let mut db = rusqlite::Connection::open(&path).expect("open ledger");
+        ensure_schema(&db).expect("schema");
+        let cwd_dir = dir.path().join("work");
+        std::fs::create_dir_all(&cwd_dir).expect("work");
+        let cwd = chela_context::ledger::canonical_cwd(&cwd_dir)
+            .expect("cwd")
+            .as_str()
+            .to_owned();
+        let id = Ledger::new(&mut db, &SystemClock)
+            .submit(
+                &NewTask {
+                    cwd: cwd.clone(),
+                    queue: "q".to_owned(),
+                    dedupe_key: None,
+                    batch_id: None,
+                    spec_json: r#"{"prompt":"look"}"#.to_owned(),
+                    max_attempts: 3,
+                },
+                "tester",
+            )
+            .expect("submit")
+            .id;
+        let cfg = SupervisorConfig {
+            cwd,
+            queue: "q".to_owned(),
+            owner: "p4c2".to_owned(),
+            lease_ttl_ms: 120_000,
+            heartbeat_every_ms: 30_000,
+        };
+        let cadence = InstantClock::new();
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &SystemClock),
+            &no_optin,
+            foreign_worker(&f),
+            cfg,
+            &cadence,
+        )
+        .expect("supervisor");
+        let outcome = sup.tick().expect("tick");
+        assert!(
+            matches!(outcome, TickOutcome::Refused(_)),
+            "expected refused, got {outcome:?}"
+        );
+        let db2 = rusqlite::Connection::open(&path).expect("open ledger 2");
+        let row = ledger::get(&db2, id).expect("get").expect("row exists");
+        assert_eq!(row.status, TaskStatus::Failed);
+        assert_eq!(row.reason.as_deref(), Some("unenforceable:foreign:tools"));
+    }
+
+    /// C5: a foreign spawn's argv is the kernel template (+ `--model m`), the prompt arrives
+    /// on stdin, and the child env carries no chela caller env (`CHELA_EVENT_LOG`,
+    /// `CHELA_PARENT_CALL_ID`) nor `CHELA_SUBAGENT` / `CHELA_TASK_BUDGET_USD`.
+    #[test]
+    fn p4c2_c5_foreign_spawn_argv_stdin_and_env() {
+        let _lock = crate::test_env_lock();
+        let _env = clear_foreign_env();
+        for (tag, model) in [("plain", None), ("model", Some("m"))] {
+            let script = format!(
+                "D=\"$(dirname \"$0\")\"\ncat > \"$D/stdin.txt\"\nenv > \"$D/env\"\nprintf '%s\\n' '{SUCCESS_OK}'\n"
+            );
+            let f = Fixture::new(&format!("p4c2-c5-{tag}"), &script);
+            let program = f.dir.join("fake-chela");
+            let ceiling = foreign_ceiling(&program, true, false);
+            let grant = ceiling.admit(&Request::default()).expect("admit");
+            let mut worker = foreign_worker(&f);
+            let handle = worker
+                .dispatch(&job(5, &spec("look at this", model)), grant)
+                .expect("dispatch");
+            let result = wait_result(&mut worker, &handle);
+            assert_eq!(result.status, WorkerStatus::Completed, "{tag}: {result:?}");
+            assert_eq!(result.exit_reason, "done", "{tag}: {result:?}");
+            assert_eq!(result.summary, "ok", "{tag}: {result:?}");
+            assert_eq!(result.session_id.as_deref(), Some("sess-1"), "{tag}");
+            let argv0 = std::fs::read_to_string(f.dir.join("argv0")).expect("argv0");
+            let argv: Vec<String> = argv0.split_terminator('\0').map(str::to_owned).collect();
+            let mut want = vec!["-p", "--output-format", "stream-json", "--verbose"];
+            if let Some(m) = model {
+                want.extend(["--model", m]);
+            }
+            assert_eq!(argv, want, "{tag}: template argv only");
+            assert!(!argv.iter().any(|a| a == "--tools"), "{tag}: {argv:?}");
+            assert_eq!(
+                std::fs::read_to_string(f.dir.join("stdin.txt")).expect("stdin"),
+                "look at this",
+                "{tag}: prompt on stdin"
+            );
+            let env: HashMap<String, String> = std::fs::read_to_string(f.dir.join("env"))
+                .expect("env")
+                .lines()
+                .filter_map(|l| l.split_once('='))
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            for key in [
+                "CHELA_SUBAGENT",
+                "CHELA_TASK_BUDGET_USD",
+                "CHELA_EVENT_LOG",
+                "CHELA_PARENT_CALL_ID",
+            ] {
+                assert!(!env.contains_key(key), "{tag}: {key} leaked: {env:?}");
+            }
+        }
+    }
+
+    /// A foreign kind whose `invocation` wrongly produces caller data (B15 programming guard).
+    struct FlagForeignKind {
+        bin: PathBuf,
+    }
+
+    impl ExecKind for FlagForeignKind {
+        fn name(&self) -> &'static str {
+            "exec-flag-foreign"
+        }
+
+        fn program(&self) -> &Path {
+            &self.bin
+        }
+
+        fn enforces(&self) -> Enforces {
+            Enforces::NONE
+        }
+
+        fn foreign(&self) -> Option<ForeignKind> {
+            Some(ForeignKind::ClaudePrint)
+        }
+
+        fn invocation(&self, _spec: &ExecSpec, _paths: &ExecPaths, _job: &Job) -> Invocation {
+            Invocation {
+                flags: vec![("--model", OsString::from("m"))],
+                env: vec![("CHELA_EVENT_LOG".to_owned(), OsString::from("1"))],
+            }
+        }
+
+        fn decode(&self, _exit: Option<i32>, _paths: &ExecPaths) -> Result<WorkerResult, String> {
+            Err("not decoded".to_owned())
+        }
+    }
+
+    /// B15: a foreign kind that produced any caller flag or env is a dispatch error before
+    /// any spawn (a foreign launch passes none).
+    #[test]
+    fn p4c2_c5b_foreign_kind_with_caller_flags_is_a_dispatch_error() {
+        let _lock = crate::test_env_lock();
+        let _env = clear_foreign_env();
+        let f = Fixture::new("p4c2-c5b", "exit 0");
+        let program = f.dir.join("fake-chela");
+        let ceiling = foreign_ceiling(&program, true, false);
+        let grant = ceiling.admit(&Request::default()).expect("admit");
+        let mut worker = ExecWorker::new(FlagForeignKind { bin: program });
+        let err = worker
+            .dispatch(&job(5, &spec("look", None)), grant)
+            .expect_err("dispatch must refuse caller flags on a foreign kind");
+        assert!(
+            matches!(&err, WorkerError::Spawn(m) if m.contains("foreign kind produced caller flags")),
+            "{err:?}"
+        );
+        assert!(!f.dir.join("argv0").exists(), "no child spawned");
+    }
+
+    /// C6: a model that passes the chela `validate_model` (allows `/`, up to 128 bytes) but
+    /// fails the kernel `validate_foreign_model` is a dispatch error `foreign:model`, no
+    /// child spawned.
+    #[test]
+    fn p4c2_c6_bad_foreign_model_is_dispatch_error_no_spawn() {
+        let _lock = crate::test_env_lock();
+        let _env = clear_foreign_env();
+        let long = "m".repeat(65);
+        for (tag, bad) in [("slash", "a/b"), ("long", long.as_str())] {
+            let f = Fixture::new(&format!("p4c2-c6-{tag}"), "exit 0");
+            let program = f.dir.join("fake-chela");
+            let ceiling = foreign_ceiling(&program, true, false);
+            let grant = ceiling.admit(&Request::default()).expect("admit");
+            let mut worker = foreign_worker(&f);
+            let err = worker
+                .dispatch(&job(6, &spec("look", Some(bad))), grant)
+                .expect_err("bad foreign model refused");
+            assert!(err.to_string().contains("foreign:model"), "{tag}: {err:?}");
+            assert!(!f.dir.join("argv0").exists(), "{tag}: no child spawned");
+        }
+    }
+
+    /// C7: a success `result` event maps to Completed/done, the result summary, the cost
+    /// tokens/USD and the session id.
+    #[test]
+    fn p4c2_c7_decoder_success_maps_result_fields() {
+        let r = decode_claude("c7", &format!("{SUCCESS_FULL}\n"), Some(0)).expect("decoded");
+        assert_eq!(r.schema, chela_context::worker_result::WORKER_RESULT_SCHEMA);
+        assert_eq!(r.status, WorkerStatus::Completed, "{r:?}");
+        assert_eq!(r.exit_reason, "done");
+        assert_eq!(r.exit_code, 0);
+        assert_eq!(r.summary, "hello there");
+        assert_eq!(r.session_id.as_deref(), Some("sess_abc-1"));
+        assert_eq!(
+            (
+                r.cost.input_tokens,
+                r.cost.output_tokens,
+                r.cost.cache_creation_tokens,
+                r.cost.cache_read_tokens
+            ),
+            (10, 5, 3, 2)
+        );
+        assert_eq!(r.cost.usd, Some(0.25));
+        assert_eq!(r.cost.unpriced_calls, 0);
+        assert_eq!(r.cost.usage_missing_calls, 0);
+        assert!(r.artifacts.is_empty() && r.decisions.is_empty() && r.pending.is_empty());
+        assert!(r.git.is_none() && !r.truncated && !r.persisted);
+    }
+
+    /// C8: an error result maps to `Error` with the closed `claude:<token>` exit reason that
+    /// never carries the worker's result/errors text; the token is lowercased, filtered to
+    /// `[a-z0-9_]`, at most 32 bytes and `unknown` when empty.
+    #[test]
+    fn p4c2_c8_decoder_error_result_carries_token_not_text() {
+        let line = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"SECRET worker text","errors":["SECRET"],"total_cost_usd":0.01}"#;
+        let r = decode_claude("c8", &format!("{line}\n"), Some(0)).expect("decoded");
+        assert_eq!(r.status, WorkerStatus::Error, "{r:?}");
+        assert_eq!(r.exit_reason, "claude:error_during_execution");
+        assert!(!r.exit_reason.contains("SECRET"), "{r:?}");
+        assert_eq!(
+            r.summary, "SECRET worker text",
+            "summary is body, not token"
+        );
+        let long = "A".repeat(40);
+        let want_long = format!("claude:{}", "a".repeat(32));
+        for (subtype, want) in [
+            ("Weird!! Subtype_2", "claude:weirdsubtype_2".to_owned()),
+            ("", "claude:unknown".to_owned()),
+            ("!!!", "claude:unknown".to_owned()),
+            (long.as_str(), want_long),
+        ] {
+            let line = serde_json::json!({
+                "type": "result",
+                "subtype": subtype,
+                "is_error": false,
+                "result": "x",
+            })
+            .to_string();
+            let r = decode_claude("c8b", &format!("{line}\n"), Some(1)).expect("decoded");
+            assert_eq!(r.status, WorkerStatus::Error, "{subtype:?}: {r:?}");
+            assert_eq!(r.exit_reason, want, "{subtype:?}");
+        }
+        // `is_error: true` with subtype `success` is still an error (token `success`).
+        let line = r#"{"type":"result","subtype":"success","is_error":true,"result":"x"}"#;
+        let r = decode_claude("c8c", &format!("{line}\n"), Some(0)).expect("decoded");
+        assert_eq!(r.status, WorkerStatus::Error, "{r:?}");
+        assert_eq!(r.exit_reason, "claude:success");
+    }
+
+    /// C9: a stdout log with no `result` event is undecodable — the decoder error names it
+    /// and a worker run becomes `undecodable_result`.
+    #[test]
+    fn p4c2_c9_decoder_without_result_event_is_undecodable() {
+        let _lock = crate::test_env_lock();
+        let _env = clear_foreign_env();
+        let err = decode_claude(
+            "c9",
+            "{\"type\":\"system\",\"subtype\":\"init\"}\n\nnot json\n",
+            Some(0),
+        )
+        .expect_err("no result event");
+        assert!(err.contains("no result event"), "{err}");
+        let f = Fixture::new(
+            "p4c2-c9-worker",
+            "printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\"}'\n",
+        );
+        let program = f.dir.join("fake-chela");
+        let ceiling = foreign_ceiling(&program, true, false);
+        let grant = ceiling.admit(&Request::default()).expect("admit");
+        let mut worker = foreign_worker(&f);
+        let handle = worker
+            .dispatch(&job(9, &spec("look", None)), grant)
+            .expect("dispatch");
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Error, "{r:?}");
+        assert_eq!(r.exit_reason, "undecodable_result", "{r:?}");
+    }
+
+    /// C10: when several `result` events appear, the last one wins (both for a later success
+    /// and for a later error).
+    #[test]
+    fn p4c2_c10_last_result_event_wins() {
+        let first = r#"{"type":"result","subtype":"success","result":"first","total_cost_usd":0.01,"session_id":"sess-first"}"#;
+        let second = r#"{"type":"result","subtype":"success","result":"second","total_cost_usd":0.02,"session_id":"sess-second"}"#;
+        let r = decode_claude("c10", &format!("{first}\n{second}\n"), Some(0)).expect("decoded");
+        assert_eq!(r.status, WorkerStatus::Completed, "{r:?}");
+        assert_eq!(r.summary, "second", "{r:?}");
+        assert_eq!(r.cost.usd, Some(0.02), "{r:?}");
+        assert_eq!(r.session_id.as_deref(), Some("sess-second"));
+        let err_line = r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":"late failure"}"#;
+        let r = decode_claude("c10b", &format!("{first}\n{err_line}\n"), Some(0)).expect("decoded");
+        assert_eq!(r.status, WorkerStatus::Error, "{r:?}");
+        assert_eq!(r.exit_reason, "claude:error_max_turns");
+        assert_eq!(r.summary, "late failure");
+    }
+
+    /// C11: non-JSON, blank and non-`result` JSON lines are skipped; the `result` event still
+    /// decodes.
+    #[test]
+    fn p4c2_c11_non_json_and_non_result_lines_are_skipped() {
+        let stdout = [
+            "starting claude...",
+            "",
+            "{ not json at all",
+            "123",
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"assistant","message":{"content":[]}}"#,
+            SUCCESS_FULL,
+            r#"{"type":"message_stop"}"#,
+        ]
+        .join("\n");
+        let r = decode_claude("c11", &stdout, Some(0)).expect("decoded despite noise");
+        assert_eq!(r.status, WorkerStatus::Completed, "{r:?}");
+        assert_eq!(r.summary, "hello there");
+        assert_eq!(r.cost.usd, Some(0.25));
+    }
+
+    /// C12: a missing, null, negative or non-number `total_cost_usd` is unknown (`usd: None`,
+    /// `unpriced_calls: 1`), never `Some(0.0)`; a reported 0 is a known 0.
+    #[test]
+    fn p4c2_c12_missing_or_invalid_cost_is_unknown_never_zero() {
+        let make = |cost: Option<serde_json::Value>| {
+            let mut v = serde_json::json!({
+                "type": "result", "subtype": "success", "result": "x",
+                "usage": {"input_tokens": 1, "output_tokens": 2, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+            });
+            if let Some(c) = cost {
+                v["total_cost_usd"] = c;
+            }
+            v.to_string()
+        };
+        for (tag, cost) in [
+            ("missing", None),
+            ("null", Some(serde_json::json!(null))),
+            ("negative", Some(serde_json::json!(-1.0))),
+            ("string", Some(serde_json::json!("0.5"))),
+        ] {
+            let r = decode_claude("c12", &format!("{}\n", make(cost)), Some(0)).expect("decoded");
+            assert_eq!(r.cost.usd, None, "{tag}: {r:?}");
+            assert_eq!(r.cost.unpriced_calls, 1, "{tag}: {r:?}");
+            assert_ne!(r.cost.usd, Some(0.0), "{tag}: never a synthesized zero");
+        }
+        for (tag, cost, want) in [
+            ("zero", serde_json::json!(0.0), 0.0),
+            ("one", serde_json::json!(1.5), 1.5),
+        ] {
+            let r = decode_claude("c12b", &format!("{}\n", make(Some(cost))), Some(0))
+                .expect("decoded");
+            assert_eq!(r.cost.usd, Some(want), "{tag}: {r:?}");
+            assert_eq!(r.cost.unpriced_calls, 0, "{tag}: {r:?}");
+        }
+    }
+
+    /// C13: a missing `usage` block, or any of the four token keys missing / not a u32
+    /// integer, sets `usage_missing_calls: 1` and leaves the unknown counts 0.
+    #[test]
+    fn p4c2_c13_missing_or_partial_usage_marks_usage_missing() {
+        let no_usage = r#"{"type":"result","subtype":"success","result":"x","total_cost_usd":0.1}"#;
+        let r = decode_claude("c13", &format!("{no_usage}\n"), Some(0)).expect("decoded");
+        assert_eq!(r.cost.usage_missing_calls, 1, "{r:?}");
+        assert_eq!(
+            (
+                r.cost.input_tokens,
+                r.cost.output_tokens,
+                r.cost.cache_creation_tokens,
+                r.cost.cache_read_tokens
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(r.cost.unpriced_calls, 0, "usd was reported");
+        let partial =
+            r#"{"type":"result","subtype":"success","usage":{"input_tokens":7,"output_tokens":3}}"#;
+        let r = decode_claude("c13b", &format!("{partial}\n"), Some(0)).expect("decoded");
+        assert_eq!(r.cost.usage_missing_calls, 1, "{r:?}");
+        assert_eq!((r.cost.input_tokens, r.cost.output_tokens), (7, 3));
+        assert_eq!(
+            (r.cost.cache_creation_tokens, r.cost.cache_read_tokens),
+            (0, 0)
+        );
+        assert_eq!((r.cost.usd, r.cost.unpriced_calls), (None, 1));
+        for (tag, input) in [
+            ("overflow", serde_json::json!(4_294_967_296_u64)),
+            ("negative", serde_json::json!(-1)),
+            ("float", serde_json::json!(1.5)),
+            ("string", serde_json::json!("7")),
+        ] {
+            let line = serde_json::json!({
+                "type": "result", "subtype": "success", "result": "x",
+                "usage": {
+                    "input_tokens": input,
+                    "output_tokens": 2,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0
+                }
+            })
+            .to_string();
+            let r = decode_claude("c13c", &format!("{line}\n"), Some(0)).expect("decoded");
+            assert_eq!(r.cost.usage_missing_calls, 1, "{tag}: {r:?}");
+            assert_eq!(r.cost.input_tokens, 0, "{tag}: {r:?}");
+            assert_eq!(r.cost.output_tokens, 2, "{tag}: {r:?}");
+        }
+    }
+
+    /// C14: a non-zero child exit with a success result is never `Completed` (the existing
+    /// `exited_result` downgrade applies to a foreign kind too); the real exit code is kept.
+    #[test]
+    fn p4c2_c14_nonzero_exit_with_success_result_is_not_completed() {
+        let _lock = crate::test_env_lock();
+        let _env = clear_foreign_env();
+        let script = format!("printf '%s\\n' '{SUCCESS_OK}'\nexit 3\n");
+        let f = Fixture::new("p4c2-c14", &script);
+        let program = f.dir.join("fake-chela");
+        let ceiling = foreign_ceiling(&program, true, false);
+        let grant = ceiling.admit(&Request::default()).expect("admit");
+        let mut worker = foreign_worker(&f);
+        let handle = worker
+            .dispatch(&job(14, &spec("look", None)), grant)
+            .expect("dispatch");
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Error, "{r:?}");
+        assert_eq!(r.exit_code, 3, "{r:?}");
+        assert_eq!(r.exit_reason, "done", "{r:?}");
+        assert_eq!(r.cost.usd, Some(0.01), "{r:?}");
+    }
+
+    /// C15: a stdout log over the cap is refused as undecodable without a partial parse; one
+    /// exactly at the cap still decodes.
+    #[test]
+    fn p4c2_c15_stdout_over_cap_is_undecodable_no_partial_parse() {
+        let mut over = format!("{SUCCESS_FULL}\n");
+        let pad = STDOUT_MAX + 1 - over.len();
+        over.push_str(&"x".repeat(pad));
+        let err = decode_claude("c15", &over, Some(0)).expect_err("over cap must refuse");
+        assert!(err.contains("exceeds"), "{err}");
+        let mut exact = format!("{SUCCESS_FULL}\n");
+        let pad = STDOUT_MAX - exact.len();
+        exact.push_str(&"x".repeat(pad));
+        let r = decode_claude("c15b", &exact, Some(0)).expect("exactly at the cap is allowed");
+        assert_eq!(r.status, WorkerStatus::Completed, "{r:?}");
+        assert_eq!(r.summary, "hello there");
+    }
+
+    /// C16: `ChelaPrint` stays non-foreign (`foreign()` = None, `Enforces::ALL`) and its
+    /// worker keeps the kernel default X4 admission (never the foreign admissibility check).
+    #[test]
+    fn p4c2_c16_chelaprint_stays_non_foreign_and_uses_default_admit() {
+        let _lock = crate::test_env_lock();
+        let _env = clear_foreign_env();
+        let f = Fixture::new("p4c2-c16", "exit 0");
+        let chela = ChelaPrint::new(f.dir.join("fake-chela"));
+        assert_eq!(chela.foreign(), None, "ChelaPrint is not foreign");
+        assert_eq!(chela.enforces(), Enforces::ALL);
+        let claude = ClaudeStream::new(f.dir.join("fake-chela"));
+        assert_eq!(claude.foreign(), Some(ForeignKind::ClaudePrint));
+        assert_eq!(claude.enforces(), Enforces::NONE);
+        assert_eq!(claude.name(), "exec-claude");
+        let worker = worker_for(&f, None);
+        let grant = grant_for(&f);
+        assert_eq!(Worker::admit(&worker, &grant), Ok(()));
+        // The ChelaPrint worker keeps the plain X4 check even for a grant that would fail
+        // the foreign admissibility rule (no `foreign:` segment in its reason, and Ok for
+        // Enforces::ALL).
+        let no_optin = foreign_ceiling(&f.dir.join("fake-chela"), false, false);
+        let fg = no_optin.admit(&Request::default()).expect("admit");
+        assert_eq!(Worker::admit(&worker, &fg), Ok(()));
     }
 }

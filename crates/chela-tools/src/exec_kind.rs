@@ -9,13 +9,22 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use chela_context::worker_result::{WorkerResult, WORKER_RESULT_SCHEMA};
-use chela_kernel::capability::Enforces;
+use chela_context::worker_result::{
+    truncate_at_char_boundary, CostSummary, WorkerResult, SUMMARY_MAX, WORKER_RESULT_SCHEMA,
+};
+use chela_context::WorkerStatus;
+use chela_kernel::capability::{Enforces, ForeignKind};
 use chela_kernel::worker::Job;
 use serde::Deserialize;
 
 /// The most bytes a `--result` file may hold before it is refused as undecodable.
 pub const RESULT_MAX: usize = 256 * 1024;
+
+/// The most bytes a child's stdout log may hold (the worker's supervision cap and the
+/// `ClaudeStream` decoder's read cap; chela#43 P4-c2 moved it here so both share one
+/// value). Past it the child is terminated as `output_cap` and the decoder refuses
+/// (`stdout over cap`) without a partial parse.
+pub(crate) const STDOUT_MAX: usize = 8 * 1024 * 1024;
 
 /// The longest `model` value a spec may carry.
 pub const MODEL_MAX: usize = 128;
@@ -65,8 +74,201 @@ pub trait ExecKind: Send + Sync + 'static {
     fn enforces(&self) -> Enforces;
     /// The typed, capability-free flags and env for one dispatch.
     fn invocation(&self, spec: &ExecSpec, paths: &ExecPaths, job: &Job) -> Invocation;
+    /// The kernel foreign kind this worker runs gate-only (chela#43 P4-c2), or `None` for a
+    /// chela child (today's `Granted::render()` path). A foreign kind's grant is admitted
+    /// only when `Granted::foreign_admissible()` is `Ok`, rendered with
+    /// `Granted::render_foreign(kind, model)` (template argv + optional `--model`), prompted on
+    /// stdin and preceded by no caller flag or env.
+    fn foreign(&self) -> Option<ForeignKind> {
+        None
+    }
     /// Decode the child's result file (`Err` = undecodable; the message is capped by the caller).
     fn decode(&self, exit: Option<i32>, paths: &ExecPaths) -> Result<WorkerResult, String>;
+}
+
+/// `claude -p` (non-interactive stream-json): a foreign child rendered gate-only by the
+/// kernel's `Granted::render_foreign(ForeignKind::ClaudePrint)` (chela#43 P4-c2). The prompt
+/// goes on stdin and no caller flag/env is passed; `decode` reads the child's stdout log for
+/// the last `result` stream-json event. The child is unconfined by design (I6 gate-only).
+#[derive(Debug, Clone)]
+pub struct ClaudeStream {
+    bin: PathBuf,
+}
+
+impl ClaudeStream {
+    #[must_use]
+    pub fn new(bin: PathBuf) -> Self {
+        Self { bin }
+    }
+}
+
+impl ExecKind for ClaudeStream {
+    fn name(&self) -> &'static str {
+        "exec-claude"
+    }
+
+    fn program(&self) -> &Path {
+        &self.bin
+    }
+
+    fn enforces(&self) -> Enforces {
+        Enforces::NONE
+    }
+
+    fn foreign(&self) -> Option<ForeignKind> {
+        Some(ForeignKind::ClaudePrint)
+    }
+
+    fn invocation(&self, _spec: &ExecSpec, _paths: &ExecPaths, _job: &Job) -> Invocation {
+        Invocation::default()
+    }
+
+    fn decode(&self, exit: Option<i32>, paths: &ExecPaths) -> Result<WorkerResult, String> {
+        decode_claude_stream(exit, &paths.stdout_file)
+    }
+}
+
+/// The closed token for a `result` event's `subtype` (B8): lowercased bytes in `[a-z0-9_]`,
+/// at most 32, never empty. A subtype with nothing left of that shape becomes `unknown`;
+/// worker-supplied text can never reach `exit_reason`.
+fn subtype_token(subtype: &str) -> String {
+    let cleaned: String = subtype
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// The session id carried by a `result` event (B11): a string matching
+/// `[A-Za-z0-9_-]{1,128}`, else `None`.
+fn session_id_from(value: &serde_json::Value) -> Option<String> {
+    let s = value.as_str()?;
+    let ok = (1..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    ok.then(|| s.to_owned())
+}
+
+/// A usage token count from the `usage` object: a JSON integer in `0..=u32::MAX`, else `None`.
+fn usage_u32(usage: Option<&serde_json::Value>, key: &str) -> Option<u32> {
+    let n = usage?.get(key)?.as_u64()?;
+    u32::try_from(n).ok()
+}
+
+/// Decode a `claude --output-format stream-json` stdout log (chela#43 P4-c2): bounded read,
+/// lossy UTF-8, line-delimited JSON, the **last** object with `type == "result"` wins (B6–B12).
+/// Never reports USD 0 for an unknown cost and never returns worker text in a token.
+fn decode_claude_stream(exit: Option<i32>, stdout: &Path) -> Result<WorkerResult, String> {
+    let unreadable = |e: &dyn std::fmt::Display| {
+        format!(
+            "cannot read stdout log {} (exit {exit:?}): {e}",
+            stdout.display()
+        )
+    };
+    let file = open_result_file(stdout).map_err(|e| unreadable(&e))?;
+    let meta = file.metadata().map_err(|e| unreadable(&e))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "stdout log {} is not a regular file (exit {exit:?})",
+            stdout.display()
+        ));
+    }
+    let over_cap = || {
+        format!(
+            "stdout log {} exceeds {STDOUT_MAX} bytes (exit {exit:?})",
+            stdout.display()
+        )
+    };
+    if meta.len() > STDOUT_MAX as u64 {
+        return Err(over_cap());
+    }
+    let buf = read_bounded(file, STDOUT_MAX)
+        .map_err(|e| unreadable(&e))?
+        .ok_or_else(over_cap)?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut result: Option<serde_json::Value> = None;
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue; // non-JSON / blank noise lines are skipped
+        };
+        if value.get("type").and_then(serde_json::Value::as_str) == Some("result") {
+            result = Some(value); // last result wins
+        }
+    }
+    let Some(result) = result else {
+        return Err(format!(
+            "stdout log {} has no result event (exit {exit:?})",
+            stdout.display()
+        ));
+    };
+    let subtype = result
+        .get("subtype")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let is_error = result
+        .get("is_error")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let (status, exit_reason) = if subtype == "success" && !is_error {
+        (WorkerStatus::Completed, "done".to_owned())
+    } else {
+        (
+            WorkerStatus::Error,
+            format!("claude:{}", subtype_token(subtype)),
+        )
+    };
+    let summary = result
+        .get("result")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| truncate_at_char_boundary(s, SUMMARY_MAX).0.to_owned())
+        .unwrap_or_default();
+    let usd = result
+        .get("total_cost_usd")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let usage = result.get("usage");
+    let input_tokens = usage_u32(usage, "input_tokens");
+    let output_tokens = usage_u32(usage, "output_tokens");
+    let cache_creation_tokens = usage_u32(usage, "cache_creation_input_tokens");
+    let cache_read_tokens = usage_u32(usage, "cache_read_input_tokens");
+    let usage_missing = input_tokens.is_none()
+        || output_tokens.is_none()
+        || cache_creation_tokens.is_none()
+        || cache_read_tokens.is_none();
+    let cost = CostSummary {
+        input_tokens: input_tokens.unwrap_or(0),
+        output_tokens: output_tokens.unwrap_or(0),
+        cache_creation_tokens: cache_creation_tokens.unwrap_or(0),
+        cache_read_tokens: cache_read_tokens.unwrap_or(0),
+        usd,
+        unpriced_calls: u32::from(usd.is_none()),
+        usage_missing_calls: u32::from(usage_missing),
+    };
+    Ok(WorkerResult {
+        schema: WORKER_RESULT_SCHEMA,
+        task_id: String::new(), // the worker sets the ledger task id on collect
+        session_id: result.get("session_id").and_then(session_id_from),
+        status,
+        exit_reason,
+        exit_code: exit.unwrap_or(-1),
+        summary,
+        artifacts: Vec::new(),
+        decisions: Vec::new(),
+        pending: Vec::new(),
+        git: None,
+        chain_depth: 0,
+        context_pct_at_exit: 0,
+        cost,
+        duration_secs: 0.0,
+        truncated: false,
+        persisted: false,
+    })
 }
 
 /// `chela -p` (non-interactive one-shot): the prompt goes in a file, the result comes from

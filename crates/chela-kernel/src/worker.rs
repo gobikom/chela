@@ -12,7 +12,7 @@
 //! [`Worker::cancel`] returns `Result` so a failed stop signal is reported rather than
 //! swallowed. [`WorkerError`] reason text is for logs and carries no secrets.
 
-use crate::capability::{Enforces, Granted};
+use crate::capability::{check_enforceable, Enforces, Granted};
 use std::time::Instant;
 
 pub use chela_context::WorkerResult;
@@ -167,6 +167,17 @@ pub trait Worker: Send {
     /// spawn (chela#43 P4-a, X4). Required, never defaulted: a new transport must decide
     /// explicitly.
     fn enforces(&self) -> Enforces;
+
+    /// Admission before dispatch (chela#43 P4-c2). The supervisor asks this after the
+    /// ceiling admitted the request and before `ledger.start`, `dispatch_started` or
+    /// `dispatch`. Default: the X4 check — refuse the first dimension the grant needs and
+    /// this worker does not enforce (`unenforceable:<what>`), so non-foreign workers are
+    /// unchanged. A foreign-child worker (gate-only, enforces nothing) overrides it with
+    /// [`Granted::foreign_admissible`]; a refusal drops the grant and refunds its carve.
+    fn admit(&self, granted: &Granted) -> Result<(), String> {
+        check_enforceable(granted.needs(), self.enforces())
+            .map_err(|what| format!("unenforceable:{what}"))
+    }
 
     /// Start `job`, consuming `grant` so it cannot back a second dispatch.
     ///
