@@ -17,6 +17,9 @@ use serde::Deserialize;
 /// The most bytes a `--result` file may hold before it is refused as undecodable.
 pub const RESULT_MAX: usize = 256 * 1024;
 
+/// The longest `model` value a spec may carry.
+pub const MODEL_MAX: usize = 128;
+
 /// Typed, capability-free invocation data a kind contributes to one launch: only
 /// kernel-allowed caller flags and env keys, re-checked by `PreparedSpawn::spawn_with`.
 #[derive(Debug, Default)]
@@ -115,29 +118,33 @@ impl ExecKind for ChelaPrint {
     }
 
     fn decode(&self, exit: Option<i32>, paths: &ExecPaths) -> Result<WorkerResult, String> {
-        let file = std::fs::File::open(&paths.result_file).map_err(|e| {
+        let unreadable = |e: &dyn std::fmt::Display| {
             format!(
                 "cannot read result file {} (exit {exit:?}): {e}",
                 paths.result_file.display()
             )
-        })?;
-        if let Ok(meta) = file.metadata() {
-            if meta.len() > RESULT_MAX as u64 {
-                return Err(oversized(exit, paths));
-            }
+        };
+        let file = open_result_file(&paths.result_file).map_err(|e| unreadable(&e))?;
+        // fstat the opened fd: a FIFO, device or directory is never a result, whatever the path
+        // looked like when it was checked.
+        let meta = file.metadata().map_err(|e| unreadable(&e))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "result file {} is not a regular file (exit {exit:?})",
+                paths.result_file.display()
+            ));
         }
-        let mut buf = Vec::new();
-        file.take((RESULT_MAX + 1) as u64)
-            .read_to_end(&mut buf)
-            .map_err(|e| {
+        if meta.len() > RESULT_MAX as u64 {
+            return Err(oversized(exit, paths));
+        }
+        let buf = read_bounded(file, RESULT_MAX)
+            .map_err(|e| unreadable(&e))?
+            .ok_or_else(|| {
                 format!(
-                    "cannot read result file {} (exit {exit:?}): {e}",
+                    "result file {} exceeds {RESULT_MAX} bytes (read stopped at the cap, exit {exit:?})",
                     paths.result_file.display()
                 )
             })?;
-        if buf.len() > RESULT_MAX {
-            return Err(oversized(exit, paths));
-        }
         let text = String::from_utf8(buf).map_err(|e| {
             format!(
                 "result file {} is not UTF-8 (exit {exit:?}): {e}",
@@ -161,9 +168,118 @@ impl ExecKind for ChelaPrint {
     }
 }
 
+/// Read at most `cap` bytes from `reader`: `None` when it holds more (never reads past
+/// `cap + 1` bytes, so a file that grows or a special file can not fill memory).
+fn read_bounded(reader: impl Read, cap: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    reader.take(cap as u64 + 1).read_to_end(&mut buf)?;
+    Ok((buf.len() <= cap).then_some(buf))
+}
+
+/// Open the child-written result file without ever blocking or following a symlink: the child
+/// controls this path, so `O_NOFOLLOW` refuses a symlink and `O_NONBLOCK` makes opening a FIFO
+/// with no writer return at once (the caller then refuses it as not a regular file).
+fn open_result_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// Whether `model` is safe to pass as the `--model` value: 1 to [`MODEL_MAX`] characters of
+/// `[A-Za-z0-9._:/-]`, never starting with `-` (so it can not read as another flag).
+///
+/// # Errors
+/// The reason the value is refused.
+pub fn validate_model(model: &str) -> Result<(), String> {
+    if model.is_empty() || model.len() > MODEL_MAX {
+        return Err(format!("model must be 1 to {MODEL_MAX} characters"));
+    }
+    if model.starts_with('-') {
+        return Err("model must not start with '-'".to_owned());
+    }
+    if !model
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+    {
+        return Err("model may only contain A-Z a-z 0-9 . _ : / -".to_owned());
+    }
+    Ok(())
+}
+
 fn oversized(exit: Option<i32>, paths: &ExecPaths) -> String {
     format!(
         "result file {} exceeds {RESULT_MAX} bytes (exit {exit:?})",
         paths.result_file.display()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader that serves zeros and fails the test once it is asked for more than `limit`.
+    struct Capped {
+        served: usize,
+        limit: usize,
+    }
+
+    impl Read for Capped {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(
+                self.served <= self.limit,
+                "read past the cap: {}",
+                self.served
+            );
+            let n = buf.len().min(4096);
+            buf[..n].fill(b'a');
+            self.served += n;
+            Ok(n)
+        }
+    }
+
+    /// The read cap itself: an endless reader is refused after at most `cap + 1` bytes (plus one
+    /// read-sized step), and exactly `cap` bytes still fit.
+    #[test]
+    fn p4b_read_bounded_stops_at_the_cap() {
+        let endless = Capped {
+            served: 0,
+            limit: RESULT_MAX + 1 + 4096,
+        };
+        assert_eq!(read_bounded(endless, RESULT_MAX).expect("read"), None);
+        let exact = vec![b'a'; RESULT_MAX];
+        let got = read_bounded(&exact[..], RESULT_MAX).expect("read");
+        assert_eq!(got.map(|b| b.len()), Some(RESULT_MAX));
+    }
+
+    /// The `--model` value is a closed set: bad values are refused, ordinary ids pass.
+    #[test]
+    fn p4b_model_validation_is_a_closed_set() {
+        for good in [
+            "claude-sonnet-5-5",
+            "org/model:tag.v1_2",
+            "a",
+            &"m".repeat(MODEL_MAX),
+        ] {
+            assert_eq!(validate_model(good), Ok(()), "{good}");
+        }
+        let long = "m".repeat(MODEL_MAX + 1);
+        for bad in [
+            "",
+            "-m",
+            "--x",
+            "a b",
+            "a;b",
+            "$(x)",
+            "a\nb",
+            "é",
+            long.as_str(),
+        ] {
+            assert!(validate_model(bad).is_err(), "{bad:?}");
+        }
+    }
 }
