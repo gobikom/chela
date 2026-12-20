@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean Rust agent harness for OpenClaw pool agents, with bounded subagent admission and explicit review of unattended launches.
-**Status:** active — v1.56.0 (2026-12-20): epic #43 orchestrator mode. Acceptance remains partial: the #219 amendment list awaits approval, the Linux B2 trace is outstanding (#250), and follow-ups remain (#244, #246–#250).
+**Status:** active — v1.56.0 (2026-12-20): epic #43 orchestrator mode. PRD scope was amended (approved 2026-12-20, see #219). Full acceptance is not claimed: the Linux B2 trace is outstanding (#250), and follow-ups remain (#244, #246–#250, #253–#257).
 
 Merged since v1.55.0 (113 PRs, newest first; closure claims follow explicit local commit markers, and other issue numbers are references):
 
@@ -15,7 +15,7 @@ Merged since v1.55.0 (113 PRs, newest first; closure claims follow explicit loca
 - #229: fail-closed Git/GitHub CLI allowlist for supervised commands.
 - #213: redacted startup diagnostics, exec-claude preflight, and typed subagent errors (refs #184 #209).
 - #225: durable budget observations (closes #201).
-- #226: isolate supervisor runtime from legacy paths (merge records closure of #219; amendments pending).
+- #226: isolate supervisor runtime from legacy paths (merge records closure of #219; see the later amendment approval in #219).
 - #212: ExecWorker progress and group cleanup; ignore empty session-ID path (closes #189 #199).
 - #220: named exec-claude workers.
 - #221: irreversible-action gate for ledger-dispatched workers.
