@@ -889,8 +889,8 @@ chela-kernel = 19843
 # PR #212 round 3: 24256 to 24266 for the fixed end offset on the final drain.
 # PR #213 round 4: exact merged production count, seven below the prior cap.
 # chela#233: 133 production lines for supervised Git environment and shell startup.
-# PR #236 round one: 24392 to 24393 for protected bare repository config.
-chela-tools = 24393
+# PR #236 round two: 24393 to 24398 for the Git floor and SSH signing pin.
+chela-tools = 24398
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2489,8 +2489,8 @@ chela = 22193
 # PR #229 round three: total 111790 to 111811, all 21 lines in chela-policy.
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
 [total]
-# chela#233 and PR #236 round one: 137 production lines over base including three for bare discovery and metadata relocation.
-max = 111951
+# PR #236 round two adds five production lines for the Git floor and SSH signing pin.
+max = 111956
 # sync main 94ad9a2 merged with origin/main 94ad9a22: total 111365 to 111790, this PR adds 425 over its base 111115. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # sync main 9a240f9 merged with origin/main 9a240f99: total 111115 to 111503, this PR adds 388 over its base 111063. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # Production LOC counted by scripts/loc-gate.sh.

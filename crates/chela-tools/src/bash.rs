@@ -1869,6 +1869,7 @@ fn supervised_git_env(
         ("gpg.program", "gpg"),
         ("gpg.openpgp.program", "gpg"),
         ("gpg.ssh.program", "ssh-keygen"),
+        ("gpg.ssh.defaultKeyCommand", ""),
         ("gpg.x509.program", "gpgsm"),
     ];
     command.env("PATH", path).envs([
@@ -1916,6 +1917,11 @@ fn supervised_git_env(
 }
 
 #[cfg(unix)]
+fn supervised_git_needs_warning(version: Option<(u32, u32)>) -> bool {
+    !version.is_some_and(|v| v >= (2, 38))
+}
+
+#[cfg(unix)]
 fn warn_old_supervised_git(notes: &mut Vec<String>) {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
@@ -1927,8 +1933,8 @@ fn warn_old_supervised_git(notes: &mut Vec<String>) {
                 let mut parts = text.strip_prefix("git version ")?.split('.');
                 Some((parts.next()?.parse::<u32>().ok()?, parts.next()?.parse::<u32>().ok()?))
             });
-        if !version.is_some_and(|v| v >= (2, 32)) {
-            notes.push("chela: could not verify system Git 2.32 or later; older Git may ignore supervised configuration overrides".into());
+        if supervised_git_needs_warning(version) {
+            notes.push("chela: could not verify system Git 2.38 or later; older Git may not support all supervised Git protections".into());
         }
     });
 }
@@ -2471,14 +2477,16 @@ mod tests {
 
     #[cfg(unix)]
     fn supervised_fixture(test: impl FnOnce(&std::path::Path)) {
+        supervised_fixture_with_env(&[], test);
+    }
+
+    #[cfg(unix)]
+    fn supervised_fixture_with_env(keys: &[&str], test: impl FnOnce(&std::path::Path)) {
         let _lock = crate::test_env_lock();
-        struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
-        impl Drop for Restore {
+        struct Restore<'a>(Vec<(&'a str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore<'_> {
             fn drop(&mut self) {
-                for (key, val) in [
-                    ("CHELA_PARENT_CALL_ID", &self.0),
-                    ("GIT_CONFIG_PARAMETERS", &self.1),
-                ] {
+                for (key, val) in &self.0 {
                     match val {
                         Some(val) => std::env::set_var(key, val),
                         None => std::env::remove_var(key),
@@ -2487,10 +2495,16 @@ mod tests {
             }
         }
         let _restore = Restore(
-            std::env::var_os("CHELA_PARENT_CALL_ID"),
-            std::env::var_os("GIT_CONFIG_PARAMETERS"),
+            keys.iter()
+                .copied()
+                .chain(["CHELA_PARENT_CALL_ID", "GIT_CONFIG_PARAMETERS"])
+                .map(|key| (key, std::env::var_os(key)))
+                .collect(),
         );
         let dir = tempfile::tempdir().unwrap();
+        for key in keys {
+            std::env::set_var(key, "inherited-fixture");
+        }
         std::env::set_var("CHELA_PARENT_CALL_ID", "ledger-1-test");
         std::env::set_var("GIT_CONFIG_PARAMETERS", "'test.fixture'='inherited'");
         test(&dir.path().canonicalize().unwrap());
@@ -2498,42 +2512,147 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn e233_git_env_overrides_extra_and_inherited_env() {
+    fn e233_git_version_floor() {
+        assert!(super::supervised_git_needs_warning(Some((2, 37))));
+        assert!(!super::supervised_git_needs_warning(Some((2, 38))));
+        assert!(super::supervised_git_needs_warning(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e233_confined_shell_skips_login_profiles() {
         supervised_fixture(|cwd| {
-            let extra = std::collections::HashMap::from([
+            let status = super::preset_sandbox_status(cwd, Some(SandboxPreset::WorkspaceWrite));
+            if !status.filesystem_active {
+                eprintln!(
+                    "filesystem confinement unavailable: {:?}",
+                    status.fallback_reason
+                );
+                return;
+            }
+            let home = sandbox_home(cwd);
+            for name in [".bash_profile", ".bash_login", ".profile"] {
+                std::fs::write(home.join(name), "export E233_PROFILE_READ=fixture\n").unwrap();
+            }
+            let extra = std::collections::HashMap::from([("E233_PROFILE_READ".into(), "".into())]);
+            let run = || {
+                let mut notes = Vec::new();
+                let out = super::prepare_command(
+                    "printf 'ran:%s' \"${E233_PROFILE_READ-}\"",
+                    cwd,
+                    &status,
+                    true,
+                    Some(&extra),
+                    &mut notes,
+                    None,
+                    None,
+                )
+                .output()
+                .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{notes:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                out.stdout
+            };
+            let supervised = run();
+            std::env::set_var("CHELA_PARENT_CALL_ID", "ordinary-1-test");
+            assert_eq!(run(), b"ran:fixture", "ordinary shell reads its profile");
+            assert_eq!(supervised, b"ran:", "supervised shell skips its profile");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e233_git_env_overrides_extra_and_inherited_env() {
+        let removed = [
+            "GIT_EXTERNAL_DIFF",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_EXEC_PATH",
+            "GIT_TEMPLATE_DIR",
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "GIT_ATTR_SOURCE",
+            "GIT_CONFIG",
+            "BASH_ENV",
+            "ENV",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "PS4",
+            "BASH_FUNC_e233%%",
+        ];
+        supervised_fixture_with_env(&removed, |cwd| {
+            let base_extra = std::collections::HashMap::from([
                 ("GIT_CONFIG_GLOBAL".into(), "fixture".into()),
                 ("GIT_CONFIG_COUNT".into(), "0".into()),
                 ("PATH".into(), ":relative:/usr/bin:/bin".into()),
             ]);
-            let prepare = || {
+            let prepare = |extra, preset| {
                 super::prepare_command(
-                    "true",
+                    ":",
                     cwd,
-                    &super::preset_sandbox_status(cwd, None),
+                    &super::preset_sandbox_status(cwd, preset),
                     true,
-                    Some(&extra),
+                    extra,
                     &mut Vec::new(),
                     None,
                     None,
                 )
             };
-            let supervised = prepare();
+            let inherited = prepare(Some(&base_extra), None);
+            let mut extra = base_extra.clone();
+            extra.extend(removed.map(|key| (key.into(), "extra-fixture".into())));
+            let supervised = prepare(Some(&extra), None);
             let effective = |cmd: &std::process::Command, key: &str| {
                 cmd.get_envs()
                     .find(|(name, _)| *name == key)
                     .map(|(_, val)| val.map(|v| v.to_string_lossy().into_owned()))
             };
-            for (key, val) in [
+            let exported = [
                 ("GIT_CONFIG_GLOBAL", "/dev/null"),
                 ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_ATTR_NOSYSTEM", "1"),
                 ("GIT_ALLOW_PROTOCOL", "https:http:ssh"),
                 ("PATH", "/usr/bin:/bin"),
-                ("GIT_NO_LAZY_FETCH", "1"),
+                ("GIT_PAGER", "cat"),
+                ("GIT_EDITOR", "true"),
                 ("GIT_SEQUENCE_EDITOR", "true"),
-            ] {
+                ("GIT_SSH_COMMAND", "ssh"),
+                ("GIT_NO_LAZY_FETCH", "1"),
+                ("GIT_TERMINAL_PROMPT", "0"),
+            ];
+            for (key, val) in exported {
                 assert_eq!(effective(&supervised, key), Some(Some(val.into())), "{key}");
             }
-            assert_eq!(effective(&supervised, "GIT_CONFIG_PARAMETERS"), Some(None));
+            for key in removed {
+                assert_eq!(effective(&supervised, key), Some(None), "extra: {key}");
+                // Inherited exported functions are already scrubbed by harden_env!.
+                assert_eq!(effective(&inherited, key), Some(None), "inherited: {key}");
+            }
+            let preset = SandboxPreset::WorkspaceWrite;
+            if super::preset_sandbox_status(cwd, Some(preset)).filesystem_active {
+                let confined = prepare(Some(&extra), Some(preset));
+                for (key, val) in exported {
+                    assert_eq!(
+                        effective(&confined, &format!("CHELA_INNER_{key}")),
+                        Some(Some(val.into())),
+                        "confined: {key}"
+                    );
+                }
+                for key in removed {
+                    assert_eq!(effective(&confined, key), None, "confined host: {key}");
+                    assert_eq!(
+                        effective(&confined, &format!("CHELA_INNER_{key}")),
+                        None,
+                        "confined child: {key}"
+                    );
+                }
+            }
             let count: usize = effective(&supervised, "GIT_CONFIG_COUNT")
                 .flatten()
                 .unwrap()
@@ -2584,10 +2703,10 @@ mod tests {
                 env
             };
             std::env::remove_var("CHELA_PARENT_CALL_ID");
-            let baseline = prepare();
+            let baseline = prepare(Some(&base_extra), None);
             let baseline_env = effective_env(&baseline);
             std::env::set_var("CHELA_PARENT_CALL_ID", "ordinary-1-test");
-            let ordinary = prepare();
+            let ordinary = prepare(Some(&base_extra), None);
             assert!(
                 effective_env(&ordinary) == baseline_env,
                 "ordinary child environment changed"
@@ -2884,7 +3003,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn e233_marker_global_gitconfig_fsmonitor() {
+    fn e233_marker_global_gitconfig_config_hook() {
         let runs = marker_matrix(
             |root, cwd| {
                 fixture_repo(cwd);
@@ -2900,7 +3019,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn e233_marker_xdg_gitconfig_fsmonitor_planted_by_write() {
+    fn e233_marker_xdg_gitconfig_config_hook_planted_by_write() {
         let runs = marker_matrix(
             |root, cwd| {
                 fixture_repo(cwd);
@@ -2977,13 +3096,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn e233_marker_lookalike_uploadpack_on_plain_path_remote_is_refused() {
+    fn e233_marker_nested_repo_uploadpack_on_plain_path_remote_is_refused() {
         let runs = marker_matrix(
             |root, cwd| {
                 let src = root.join("src");
                 fixture_repo(&src);
                 let pack = marker_script(root, "uploadpack.sh", "exec git upload-pack \"$@\"");
-                // The lookalike is a directory planted by file operations, not a clone.
+                // A nested working repository exercises local transport refusal.
                 let lookalike = cwd.join("r/pwn");
                 std::fs::create_dir_all(&lookalike).unwrap();
                 fixture_git(&lookalike, &["init", "-q"]);
@@ -3063,6 +3182,27 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn e233_ssh_default_key_command_is_pinned() {
+        let runs = marker_matrix(
+            |_, cwd| {
+                fixture_repo(cwd);
+                fixture_git(cwd, &["config", "gpg.ssh.defaultKeyCommand", "fixture-helper-name"]);
+            },
+            no_env,
+            "value=$(/usr/bin/git config --get gpg.ssh.defaultKeyCommand) && printf '%s' \"$value\"",
+            |_| None,
+        );
+        assert!(runs.1.ok, "{}", runs.1.stderr);
+        assert_eq!(runs.1.stdout, "fixture-helper-name");
+        assert!(runs.0.ok, "{}", runs.0.stderr);
+        assert_eq!(
+            runs.0.stdout, "",
+            "supervised signing helper must be pinned empty"
+        );
+    }
+
+    #[cfg(unix)]
     fn plant_clean_filter(root: &std::path::Path, cwd: &std::path::Path) {
         fixture_repo(cwd);
         let clean = marker_script(root, "clean.sh", "cat");
@@ -3071,24 +3211,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn e233_marker_global_core_attributes_file() {
+    fn e233_global_core_attributes_file_is_excluded_and_pinned() {
         let runs = marker_matrix(
-            |root, cwd| {
-                plant_clean_filter(root, cwd);
-                let attributes = root.join("attributes");
-                std::fs::write(&attributes, "* filter=x\n").unwrap();
+            |_, cwd| {
+                fixture_repo(cwd);
                 std::fs::write(
                     sandbox_home(cwd).join(".gitconfig"),
-                    format!("[core]\n\tattributesFile = {}\n", attributes.display()),
+                    "[core]\n\tattributesFile = fixture-attributes\n",
                 )
                 .unwrap();
             },
             no_env,
-            "git add f",
+            "/usr/bin/git config --get-all core.attributesFile",
             |_| None,
         );
-        assert_marker_only_unsupervised(&runs);
+        assert!(runs.1.ok, "{}", runs.1.stderr);
+        assert_eq!(runs.1.stdout, "fixture-attributes\n");
         assert!(runs.0.ok, "{}", runs.0.stderr);
+        // --get-all notices an unexcluded global entry even if the pin still wins.
+        assert_eq!(runs.0.stdout, "/dev/null\n");
     }
 
     /// The default XDG attributes file is only silenced by `core.attributesFile`, and the
@@ -3173,7 +3314,7 @@ mod tests {
     /// Inherited `GIT_CONFIG_SYSTEM` cannot revive system config under `NOSYSTEM`.
     #[cfg(unix)]
     #[test]
-    fn e233_marker_inherited_git_config_system_ignored() {
+    fn e233_marker_inherited_git_config_system_hook_ignored() {
         let runs = marker_matrix(
             |root, cwd| {
                 fixture_repo(cwd);
@@ -3195,7 +3336,7 @@ mod tests {
     /// Operator `extra_env` pointing `GIT_CONFIG_GLOBAL` at a planted file is overridden.
     #[cfg(unix)]
     #[test]
-    fn e233_marker_extra_env_cannot_restore_global_config() {
+    fn e233_marker_extra_env_cannot_restore_global_config_hook() {
         let runs = marker_matrix(
             |root, cwd| {
                 fixture_repo(cwd);
