@@ -110,20 +110,42 @@ impl SupervisorCliOptions {
                 "--poll-ms" => { poll_ms = value.parse::<u64>().ok().filter(|n| (50..=60_000).contains(n)).ok_or("poll-ms must be an integer 50..=60000")?; }
                 "--nudge-after-secs" => { nudge_after_secs = Some(value.parse::<u64>().ok().filter(|n| (1..=86_400).contains(n)).ok_or("nudge-after-secs must be an integer 1..=86400")?); }
                 "--nudge-max" => { nudge_max = Some(value.parse::<u32>().ok().filter(|n| (1..=100).contains(n)).ok_or("nudge-max must be an integer 1..=100")?); }
-                "--worker" => { worker = match value.as_str() { "in-process" => WorkerChoice::InProcess, "exec-claude" => WorkerChoice::ExecClaude, _ => WorkerChoice::Named(value.clone()) }; }
-                "--claude-bin" => {
-                    let path = PathBuf::from(value);
-                    if !path.is_absolute() { return Err("--claude-bin must be an absolute path".to_string()); }
-                    match std::fs::metadata(&path) { Ok(meta) if meta.is_file() => {} _ => return Err("--claude-bin must be an existing file".to_string()) }
-                    claude_bin = Some(path);
-                }
+                "--worker" => worker = WorkerChoice::from_name(value),
+                "--claude-bin" => claude_bin = Some(PathBuf::from(value)),
                 _ => unreachable!(),
             }
         }
         if nudge_after_secs.is_some() != nudge_max.is_some() { return Err("--nudge-after-secs and --nudge-max must be given together".to_string()); }
-        if worker == WorkerChoice::ExecClaude && claude_bin.is_none() { return Err("--worker exec-claude requires --claude-bin".to_string()); }
-        if claude_bin.is_some() && worker != WorkerChoice::ExecClaude { return Err("--claude-bin requires --worker exec-claude".to_string()); }
+        if queue.starts_with(ORCHESTRATE_PREFIX) { return Err("chela supervisor: queue prefix orchestrate: is reserved for chela orchestrate".into()); }
+        worker.validate_bin(claude_bin.as_deref())?;
         Ok(Self { cwd, queue, worker, claude_bin, once, max_tasks, idle_exit_secs, poll_ms, nudge_after_secs, nudge_max })
+    }
+
+    pub(crate) fn for_batch(id: &str, worker: WorkerChoice, claude_bin: Option<PathBuf>) -> Self {
+        Self { cwd: None, queue: format!("{ORCHESTRATE_PREFIX}{id}"), worker, claude_bin, once: false, max_tasks: None, idle_exit_secs: None, poll_ms: DEFAULT_POLL_MS, nudge_after_secs: None, nudge_max: None }
+    }
+}
+
+pub(crate) const ORCHESTRATE_PREFIX: &str = "orchestrate:";
+
+#[rustfmt::skip]
+impl WorkerChoice {
+    pub(crate) fn from_name(name: &str) -> Self {
+        match name { "in-process" => Self::InProcess, "exec-claude" => Self::ExecClaude, _ => Self::Named(name.into()) }
+    }
+
+    pub(crate) fn validate_bin(&self, bin: Option<&std::path::Path>) -> Result<(), String> {
+        if let Some(path) = bin {
+            if !path.is_absolute() { return Err("--claude-bin must be an absolute path".into()); }
+            if !path.is_file() { return Err("--claude-bin must be an existing file".into()); }
+        }
+        if *self == Self::ExecClaude && bin.is_none() { return Err("--worker exec-claude requires --claude-bin".into()); }
+        if bin.is_some() && *self != Self::ExecClaude { return Err("--claude-bin requires --worker exec-claude".into()); }
+        Ok(())
+    }
+
+    fn label(&self) -> String {
+        match self { Self::InProcess => "in-process".into(), Self::ExecClaude => "exec-claude".into(), Self::Named(name) => format!("exec-claude:{name}") }
     }
 }
 
@@ -253,7 +275,32 @@ fn terminate(stderr: &mut dyn Write, redactor: &SecretRedactor, code: ExitCode, 
 /// Operator entry: the default store, the config-resolved subagent context (the same
 /// ceiling the interactive/one-shot path computes), `InProcessWorker`, and the loop.
 #[rustfmt::skip] // compact: chela crate LOC budget
-pub(crate) fn run(mut options: SupervisorCliOptions) -> SupervisorExit {
+pub(crate) fn run(options: SupervisorCliOptions) -> SupervisorExit {
+    run_hooked(options, &mut NoHooks)
+}
+
+pub(crate) trait LoopHooks {
+    fn before_loop(
+        &mut self,
+        _: &mut rusqlite::Connection,
+        _: &str,
+        _: &str,
+        _: &SecretRedactor,
+        _: &mut dyn Write,
+    ) -> Result<(), SupervisorExit> {
+        Ok(())
+    }
+    fn after_tick(&mut self, _: &TickOutcome, _: &mut dyn Write) -> Option<SupervisorExit> {
+        None
+    }
+}
+
+struct NoHooks;
+impl LoopHooks for NoHooks {}
+
+#[rustfmt::skip]
+pub(crate) fn run_hooked(mut options: SupervisorCliOptions, hooks: &mut dyn LoopHooks) -> SupervisorExit {
+    let label = options.worker.label();
     // Resolve operator config before signal setup, cwd changes, or opening the ledger.
     let default_model = if let WorkerChoice::Named(name) = &options.worker {
         match chela_kernel::config::load_host_workers().map(|mut workers| workers.remove(name)) {
@@ -281,15 +328,16 @@ pub(crate) fn run(mut options: SupervisorCliOptions) -> SupervisorExit {
     };
     // chela#43 P4-c3 (#196): `--worker exec-claude` takes the dedicated foreign path; the
     // default in-process arm below is unchanged (P4-w).
-    if foreign { return run_exec_claude(&options, &cwd, chela_kernel::ChelaConfig::load(), &redactor, &redactor_note, &mut err, default_model); }
+    if foreign { return run_exec_claude(&options, &cwd, chela_kernel::ChelaConfig::load(), &redactor, &redactor_note, &mut err, default_model, label, hooks); }
     let (ctx, store) = match crate::supervisor_subagent_context(std::path::Path::new(&cwd), &redactor) {
         Ok(pair) => pair,
         Err(error) => return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: {error}")),
     };
-    let conn = match store.ledger_writer() {
+    let mut conn = match store.ledger_writer() {
         Ok(conn) => conn,
         Err(error) => return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: cannot open the task ledger: {error}")),
     };
+    if let Err(exit) = hooks.before_loop(&mut conn, &cwd, &label, &redactor, &mut err) { return exit; }
     let ctx = Arc::new(ctx);
     let worker = InProcessWorker::new(Arc::clone(&ctx));
     let cfg = SupervisorConfig { cwd, queue: options.queue.clone(), owner: format!("chela-supervisor:{}:{}", hostname_or("host"), std::process::id()), lease_ttl_ms: LEASE_TTL_MS, heartbeat_every_ms: HEARTBEAT_EVERY_MS };
@@ -299,7 +347,7 @@ pub(crate) fn run(mut options: SupervisorCliOptions) -> SupervisorExit {
         Err(message) => return terminate(&mut err, &redactor, ExitCode::Internal, format!("chela supervisor: {message}")),
     };
     let cadence = InstantClock::new();
-    let exit = run_with(&options, conn, &ctx.ceiling, worker, cfg, &cadence, &token, &cadence, ACTIVE_GRACE, &redactor, &mut err);
+    let exit = run_loop(&options, conn, &ctx.ceiling, worker, cfg, &cadence, &token, &cadence, ACTIVE_GRACE, &redactor, &mut err, Some(label), hooks);
     if exit == SupervisorExit::Signal { if let Some(code) = signals.signal_exit() { return code; } }
     exit
 }
@@ -414,6 +462,7 @@ impl Worker for ClaudeWorker {
 /// the loop. Config and host policy are read once at startup (`paid_budget_usd_per_period`,
 /// `task_budget_usd`, `budget_max_output_tokens`); the `PINNED_BUDGET_ENV` keys are also
 /// re-checked per dispatch by `Worker::admit`.
+#[allow(clippy::too_many_arguments)]
 fn run_exec_claude(
     options: &SupervisorCliOptions,
     cwd: &str,
@@ -422,6 +471,8 @@ fn run_exec_claude(
     redactor_note: &[u8],
     err: &mut dyn Write,
     default_model: Option<String>,
+    label: String,
+    hooks: &mut dyn LoopHooks,
 ) -> SupervisorExit {
     let refuse = |err: &mut dyn Write, what: &str, key: Option<&'static str>| {
         let suffix = key.map_or_else(String::new, |key| format!(" ({key})"));
@@ -509,7 +560,7 @@ fn run_exec_claude(
             )
         }
     };
-    let conn = match store.ledger_writer() {
+    let mut conn = match store.ledger_writer() {
         Ok(conn) => conn,
         Err(error) => {
             return terminate(
@@ -520,6 +571,9 @@ fn run_exec_claude(
             )
         }
     };
+    if let Err(exit) = hooks.before_loop(&mut conn, cwd, &label, redactor, err) {
+        return exit;
+    }
     let worker = ClaudeWorker {
         inner: ExecWorker::new(ClaudeStream::new(bin)),
         default_model,
@@ -548,7 +602,7 @@ fn run_exec_claude(
         }
     };
     let cadence = InstantClock::new();
-    let exit = run_with(
+    let exit = run_loop(
         options,
         conn,
         &ceiling,
@@ -560,6 +614,8 @@ fn run_exec_claude(
         ACTIVE_GRACE,
         redactor,
         err,
+        Some(label),
+        hooks,
     );
     if exit == SupervisorExit::Signal {
         if let Some(code) = signals.signal_exit() {
@@ -576,14 +632,22 @@ fn run_exec_claude(
 /// - `Completed`/`Refused`/`Blocked`/`Lost` log one line; `Completed` and `Refused` count toward `--max-tasks`;
 /// - a ledger error logs and backs off 100 ms doubling to 5 s; a worker error logs and continues;
 /// - on a cancelled token no new lease is taken; an active dispatch gets up to `grace`, then 130.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+#[rustfmt::skip]
+pub(crate) fn run_with<W: Worker>(options: &SupervisorCliOptions, conn: rusqlite::Connection, ceiling: &Ceiling, worker: W, cfg: SupervisorConfig, cadence: &dyn CadenceClock, token: &CancellationToken, idle_clock: &dyn CadenceClock, grace: Duration, redactor: &SecretRedactor, stderr: &mut dyn Write) -> SupervisorExit {
+    run_loop(options, conn, ceiling, worker, cfg, cadence, token, idle_clock, grace, redactor, stderr, None, &mut NoHooks)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[rustfmt::skip] // compact: chela crate LOC budget
-pub(crate) fn run_with<W: Worker>(options: &SupervisorCliOptions, mut conn: rusqlite::Connection, ceiling: &Ceiling, worker: W, cfg: SupervisorConfig, cadence: &dyn CadenceClock, token: &CancellationToken, idle_clock: &dyn CadenceClock, grace: Duration, redactor: &SecretRedactor, stderr: &mut dyn Write) -> SupervisorExit {
+pub(crate) fn run_loop<W: Worker>(options: &SupervisorCliOptions, mut conn: rusqlite::Connection, ceiling: &Ceiling, worker: W, cfg: SupervisorConfig, cadence: &dyn CadenceClock, token: &CancellationToken, idle_clock: &dyn CadenceClock, grace: Duration, redactor: &SecretRedactor, stderr: &mut dyn Write, label: Option<String>, hooks: &mut dyn LoopHooks) -> SupervisorExit {
     let mut supervisor = match Supervisor::new(Ledger::new(&mut conn, &SystemClock), ceiling, worker, cfg, cadence) {
         Ok(supervisor) => supervisor,
         Err(SupervisorError::Config(why)) => { say(stderr, redactor, &format!("chela supervisor: {why}")); return exit_for(token, SupervisorExit::Code(ExitCode::PolicyBlock)); }
         Err(error) => { say(stderr, redactor, &format!("chela supervisor: {error}")); return exit_for(token, SupervisorExit::Code(ExitCode::Internal)); }
     };
+    if let Some(label) = label { supervisor = supervisor.with_worker_label(label); }
     if let (Some(secs), Some(max)) = (options.nudge_after_secs, options.nudge_max) {
         match NudgePolicy::new(secs.saturating_mul(1000), max) {
             Ok(policy) => supervisor = supervisor.with_nudge(policy),
@@ -608,6 +672,7 @@ pub(crate) fn run_with<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
                 let now = idle_clock.now_ms();
                 let since = *idle_since.get_or_insert(now);
                 if options.idle_exit_secs.is_some_and(|secs| now.saturating_sub(since) >= secs.saturating_mul(1000)) { return exit_for(token, SupervisorExit::Code(ExitCode::Clean)); }
+                if let Some(exit) = hooks.after_tick(&TickOutcome::Idle, stderr) { return exit_for(token, exit); }
                 sleep_cancellable(token, poll);
             }
             Ok(outcome @ (TickOutcome::Dispatched(_) | TickOutcome::Waiting | TickOutcome::Renewed | TickOutcome::Nudged { .. })) => {
@@ -625,6 +690,7 @@ pub(crate) fn run_with<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
                 };
                 active = false; idle_since = None; backoff = BACKOFF_START_MS;
                 say(stderr, redactor, &format!("[chela] supervisor: task {id} {label}"));
+                if let Some(exit) = hooks.after_tick(&terminal, stderr) { return exit_for(token, exit); }
                 if matches!(terminal, TickOutcome::Completed(_) | TickOutcome::Refused(_)) {
                     counted = counted.saturating_add(1);
                     if options.max_tasks.is_some_and(|max| counted >= max) { return exit_for(token, SupervisorExit::Code(ExitCode::Clean)); }
@@ -1485,6 +1551,8 @@ mod tests {
                 b"deferred warning\n",
                 &mut stderr,
                 None,
+                "exec-claude".into(),
+                &mut NoHooks,
             ),
             SupervisorExit::Code(ExitCode::TaskFailed)
         );
@@ -1671,9 +1739,9 @@ mod tests {
         );
         let src = include_str!("supervisor_cli.rs");
         let run = src
-            .split("pub(crate) fn run(")
+            .split("pub(crate) fn run_hooked(")
             .nth(1)
-            .expect("run")
+            .expect("run_hooked")
             .split("\n}\n")
             .next()
             .unwrap();

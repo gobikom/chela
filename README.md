@@ -746,6 +746,15 @@ verdict แรกชนะ verdict ที่ขัดแย้งถูกปฏ
 เช่น Dispatch block ที่มาทีหลังไม่ลบล้างการอนุมัติ Irreversible การอนุมัติ Accept ใช้ได้เฉพาะผลที่บันทึกไว้
 ของ dispatch ที่อนุมัติโดยไม่รัน worker ซ้ำ การปฏิเสธ block ล่าสุดทำให้งานล้มเหลวโดยไม่เปิด worker
 
+## Batch orchestration
+
+`chela orchestrate --batch FILE` validates and submits a JSON batch in the current directory,
+then drives the supervisor until the batch settles. `chela orchestrate --report BATCH_ID`
+renders the recorded report without running workers. Exit codes for `--batch`: 0 all done,
+1 failed/cancelled or stuck (or startup refusal), 2 invalid input, 7 waiting on a gate,
+10 internal error, and 130 interrupted. After an approval or denial, rerun the same file to resume.
+The `orchestrate:` queue prefix is reserved; concurrent drivers of the same batch are unsupported.
+
 ## Supervisor run
 
 ```bash

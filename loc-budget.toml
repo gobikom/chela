@@ -470,7 +470,7 @@
 # PR 235 round two adds 5 lines for printable ASCII approval and the classifier re-check.
 # P5-c2b-2b adds 168 lines for holder-guarded consumption and exact child grants.
 # PR 239 round two retains granted results for Accept and limits Bash grant input keys.
-chela-kernel = 20410
+chela-kernel = 20419
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -897,7 +897,7 @@ chela-kernel = 20410
 # PR 235 initial transport adds 13 lines; round one preserves typed blocks and bounds result files, adding 42.
 # PR 235 round two adds 9 lines to preserve stopped status for reporting children.
 # P5-c2b-2b adds 24 lines to carry grants through Chela worker launchers.
-chela-tools = 24532
+chela-tools = 24551
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2109,7 +2109,8 @@ chela-tui = 3950
 # PR #213 round 4: exact merged production count.
 # PR 235 adds 41 lines for the one-shot writer and task CLI; round one changes tests only.
 # P5-c2b-2b adds 15 lines for authenticated irreversible approvals.
-chela = 22350
+# loc_bump P7-a: chela 22350 to 23116, kernel 20410 to 20419, tools 24532 to 24551.
+chela = 23116
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2501,8 +2502,8 @@ chela = 22350
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 [total]
-# PR 239 fix round 3: total 112804 to 112885, measured by scripts/loc-gate.sh.
-max = 112885
+# loc_bump P7-a: total 112885 to 113679, measured by scripts/loc-gate.sh.
+max = 113679
 
 [production_budget_history]
 # PR 239 fix round 1: total 112662 to 112677, measured by scripts/loc-gate.sh.

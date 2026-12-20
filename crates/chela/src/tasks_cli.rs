@@ -316,13 +316,16 @@ fn existing_human_decision(
 }
 
 /// Find the supervisor's `need_human` row for the exact point and dispatch.
-fn gate_asked_human(
-    ledger: &Ledger<'_>,
-    task_id: i64,
-    point: &str,
-    dispatch_id: &str,
+pub(crate) fn gate_request(
+    db: &rusqlite::Connection,
+    task: &TaskRow,
 ) -> Result<Option<Value>, LedgerError> {
-    let rows = ledger.events_for(task_id, EventKind::GateDecision)?;
+    let (point, dispatch_id) = match parse_gate_block(task.reason.as_deref().unwrap_or("")) {
+        GateBlock::Point { point, dispatch_id } => (point, dispatch_id),
+        GateBlock::Irreversible(dispatch_id) => ("irreversible", dispatch_id),
+        GateBlock::Other => return Ok(None),
+    };
+    let rows = ledger::events_of_kind(db, task.id, EventKind::GateDecision)?;
     Ok(rows.iter().rev().find_map(|row| {
         let p: Value = serde_json::from_str(&row.payload_json).ok()?;
         (p["human"] != true
@@ -335,7 +338,7 @@ fn gate_asked_human(
 
 /// A grant is recorded before launch. Require a later dispatch-start fact as well;
 /// the ledger cannot prove that the child actually ran the command.
-fn irreversible_repeat(
+pub(crate) fn irreversible_repeat(
     events: &[ledger::EventRow],
     rows: &[ledger::PayloadEventRow],
     request: &Value,
@@ -379,7 +382,7 @@ fn irreversible_repeat(
     })
 }
 
-fn irreversible_approval_check<'a>(
+pub(crate) fn irreversible_approval_check<'a>(
     request: &'a Value,
     visible_command: Option<&str>,
 ) -> Result<(), &'a str> {
@@ -526,9 +529,8 @@ fn run_decision(
     let reason = reason_arg
         .map(|s| sanitize_reason(&redactor.one_line_safe(&sanitize_reason(s))))
         .unwrap_or_default();
-    let mut ledger = Ledger::new(&mut db, &SystemClock);
     let decision = if allow { "allow" } else { "deny" };
-    let asked = match gate_asked_human(&ledger, id, point, dispatch_id) {
+    let asked = match gate_request(&db, &row) {
         Ok(Some(asked)) => asked,
         Ok(None) => {
             say(
@@ -563,6 +565,7 @@ fn run_decision(
             return ExitCode::TaskFailed;
         }
     }
+    let mut ledger = Ledger::new(&mut db, &SystemClock);
     let existing = match existing_human_decision(&ledger, id, point, dispatch_id) {
         Ok(existing) => existing,
         Err(e) => {
@@ -854,23 +857,10 @@ fn show_text(
 ) -> Result<String, ledger::LedgerError> {
     let events = ledger::events(db, t.id)?;
     let irreversible = if t.status == TaskStatus::Blocked {
-        if let GateBlock::Irreversible(dispatch) =
-            parse_gate_block(t.reason.as_deref().unwrap_or(""))
-        {
+        if let Some(p) = gate_request(db, t)?.filter(|p| p["point"] == "irreversible") {
             let rows = ledger::events_of_kind(db, t.id, EventKind::GateDecision)?;
-            rows.iter()
-                .rev()
-                .filter_map(|row| serde_json::from_str::<Value>(&row.payload_json).ok())
-                .find(|p| {
-                    p["point"] == "irreversible"
-                        && p["decision"] == "need_human"
-                        && p["dispatch_id"] == dispatch
-                        && p["human"] != true
-                })
-                .map(|p| {
-                    let repeat = p["approvable"] == true && irreversible_repeat(&events, &rows, &p);
-                    (p, repeat)
-                })
+            let repeat = p["approvable"] == true && irreversible_repeat(&events, &rows, &p);
+            Some((p, repeat))
         } else {
             None
         }
@@ -958,6 +948,12 @@ fn show_text(
         ));
     }
     Ok(lines.join("\n"))
+}
+
+pub(crate) fn worker_label(payload: &Value, r: &SecretRedactor) -> String {
+    let mut label = r.one_line_safe(payload["worker"].as_str().unwrap_or("unknown"));
+    label.truncate(label.floor_char_boundary(64));
+    label
 }
 
 /// Never includes `lease_token`; `spec_json`/`result_json` only when `detail` (`show`).

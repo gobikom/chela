@@ -124,6 +124,15 @@ impl<K: ExecKind> ExecWorker<K> {
     }
 }
 
+/// Check the same static spec constraints as dispatch, without starting a worker.
+pub fn validate_spec_json(json: &str) -> Result<(), String> {
+    let spec: ExecSpec = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    validate_spec(&spec).map_err(|e| e.to_string())?;
+    chela_kernel::capability::Request::from_json(&spec.caps.unwrap_or_default())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Validate one parsed dispatch spec: a non-empty prompt of at most [`PROMPT_MAX`] bytes.
 fn validate_spec(spec: &ExecSpec) -> Result<(), WorkerError> {
     if spec.prompt.trim().is_empty() {

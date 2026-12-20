@@ -37,6 +37,18 @@ struct WorkerSpec {
     agent: AgentInput,
 }
 
+/// Check the supervised spec without resolving agent definitions or starting a child.
+pub fn validate_spec_json(json: &str) -> Result<(), String> {
+    let WorkerSpec { caps, agent } = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    crate::subagent::validate_input(&agent).map_err(|e| e.to_string())?;
+    if agent.run_in_background {
+        return Err("run_in_background is not supported by the supervisor".into());
+    }
+    chela_kernel::capability::Request::from_json(&caps.unwrap_or_default())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// One dispatched job's state: the job, its per-call cancel token, and the thread once run.
 struct Slot {
     job: Job,

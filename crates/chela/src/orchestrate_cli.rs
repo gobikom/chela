@@ -1,0 +1,1132 @@
+//! Cwd-scoped batch intake and a ledger-only read model over the supervisor.
+use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use chela_context::ledger::{
+    self, EventKind, Ledger, LedgerError, ListFilter, NewTask, SystemClock, TaskRow, TaskStatus,
+};
+use chela_context::redactor::SecretRedactor;
+use chela_context::worker_result::CostSummary;
+use chela_context::{open_read_only, SessionStore};
+use chela_kernel::gate::sanitize_reason;
+use chela_kernel::supervisor::TickOutcome;
+use chela_transport::ExitCode;
+use rusqlite::Connection;
+use serde::Deserialize;
+use serde_json::{json, value::RawValue, Value};
+
+use crate::supervisor_cli::{
+    self, LoopHooks, SupervisorCliOptions, SupervisorExit, WorkerChoice, ORCHESTRATE_PREFIX,
+};
+use crate::tasks_cli::{
+    gate_request, irreversible_approval_check, irreversible_repeat, worker_label,
+};
+
+const FILE_MAX: u64 = 1024 * 1024;
+const MAIL: &str = "mail: not joined (no dispatch-correlated mail in this release)";
+const FOREIGN_SCOPE: &str = "chela gates dispatch and result acceptance only; tool calls inside the Claude harness are not gated by chela";
+const NATIVE_SCOPE: &str = "chela gates dispatch, result acceptance, and the Git/GitHub CLI command lines it recognizes in bash/monitor_start (a command-text check; see README \"Irreversible actions\")";
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum OrchestrateOptions {
+    Batch {
+        path: PathBuf,
+        worker: WorkerChoice,
+        bin: Option<PathBuf>,
+        quiet: bool,
+    },
+    Report {
+        id: String,
+    },
+}
+
+impl OrchestrateOptions {
+    pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
+        let mut flags = HashMap::new();
+        let mut args = args.iter().map(String::as_str);
+        while let Some(flag) = args.next() {
+            let value = match flag {
+                "--quiet" => "",
+                "--batch" | "--report" | "--worker" | "--claude-bin" => args
+                    .next()
+                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                    .ok_or_else(|| format!("chela orchestrate: {flag} requires a value"))?,
+                _ => return Err("chela orchestrate: unknown argument".into()),
+            };
+            if flags.insert(flag, value).is_some() {
+                return Err(format!("chela orchestrate: duplicate flag {flag}"));
+            }
+        }
+        let parsed = match (flags.remove("--batch"), flags.remove("--report")) {
+            (Some(path), None) => {
+                let worker = flags
+                    .remove("--worker")
+                    .map_or(WorkerChoice::InProcess, WorkerChoice::from_name);
+                let bin = flags.remove("--claude-bin").map(PathBuf::from);
+                worker
+                    .validate_bin(bin.as_deref())
+                    .map_err(|e| format!("chela orchestrate: {e}"))?;
+                Self::Batch {
+                    path: path.into(),
+                    worker,
+                    bin,
+                    quiet: flags.remove("--quiet").is_some(),
+                }
+            }
+            (None, Some(id)) if valid_id(id) => Self::Report { id: id.into() },
+            _ => return Err("chela orchestrate: specify --batch FILE or --report BATCH_ID".into()),
+        };
+        if !flags.is_empty() {
+            return Err("chela orchestrate: flags do not match the selected mode".into());
+        }
+        Ok(parsed)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    batch_id: String,
+    max_attempts: Option<u32>,
+    tasks: Vec<BatchTask>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchTask {
+    key: String,
+    spec: Box<RawValue>,
+    max_attempts: Option<u32>,
+}
+
+fn valid_id(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn load_batch(path: &Path, worker: &WorkerChoice) -> Result<Batch, String> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(FILE_MAX + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > FILE_MAX {
+        return Err("file exceeds 1 MiB".into());
+    }
+    let batch: Batch = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if !valid_id(&batch.batch_id) {
+        return Err("batch_id must match [A-Za-z0-9._-]{1,64}".into());
+    }
+    if !(1..=500).contains(&batch.tasks.len()) {
+        return Err("batch must contain 1..=500 tasks".into());
+    }
+    let valid_attempts = |n: u32| (1..=100).contains(&n);
+    if !valid_attempts(batch.max_attempts.unwrap_or(3)) {
+        return Err("max_attempts must be 1..=100".into());
+    }
+    let validate = match worker {
+        WorkerChoice::InProcess => chela_tools::worker_inproc::validate_spec_json,
+        _ => chela_tools::worker_exec::validate_spec_json,
+    };
+    let mut keys = BTreeSet::new();
+    for task in &batch.tasks {
+        let error = |e: &str| format!("task {}: {e}", task.key);
+        if !valid_id(&task.key) {
+            return Err(error("key must match [A-Za-z0-9._-]{1,64}"));
+        }
+        if !keys.insert(&task.key) {
+            return Err(error("duplicate key"));
+        }
+        if !valid_attempts(task.max_attempts.unwrap_or(3)) {
+            return Err(error("max_attempts must be 1..=100"));
+        }
+        if task.spec.get().len() > 64 * 1024 {
+            return Err(error("spec exceeds 64 KiB"));
+        }
+        validate(task.spec.get()).map_err(|e| error(&e))?;
+    }
+    Ok(batch)
+}
+
+struct Scope<'a> {
+    cwd: &'a str,
+    id: &'a str,
+}
+
+impl Scope<'_> {
+    fn queue(&self) -> String {
+        format!("{ORCHESTRATE_PREFIX}{}", self.id)
+    }
+
+    #[rustfmt::skip] // Keep the selector adjacent to its scope parameters.
+    fn rows(&self, db: &Connection) -> Result<Vec<TaskRow>, String> {
+        let filter = ListFilter { cwd: Some(self.cwd.into()), queue: Some(self.queue()), limit: 1000, ..ListFilter::default() };
+        let mut rows = ledger::list(db, &filter).map_err(|e| e.to_string())?;
+        if rows.len() == 1000 {
+            return Err(format!("queue {} exceeds the complete read limit", self.queue()));
+        }
+        rows.sort_unstable_by_key(|row| row.id);
+        Ok(rows)
+    }
+
+    fn keys<'a>(&self, rows: &'a [TaskRow]) -> Option<BTreeSet<&'a str>> {
+        rows.iter()
+            .map(|row| {
+                (row.batch_id.as_deref() == Some(self.id))
+                    .then_some(row.dedupe_key.as_deref())
+                    .flatten()
+            })
+            .collect()
+    }
+
+    fn submit(&self, db: &mut Connection, batch: &Batch, label: &str) -> Result<(), String> {
+        let keys: BTreeSet<_> = batch.tasks.iter().map(|task| task.key.as_str()).collect();
+        let old = self.rows(db)?;
+        let old_keys = self.keys(&old).ok_or_else(|| {
+            format!(
+                "queue {} holds rows that are not in this batch file",
+                self.queue()
+            )
+        })?;
+        if !old.is_empty() && old_keys != keys {
+            let differences = |a: &BTreeSet<&str>, b: &BTreeSet<&str>| {
+                a.difference(b).copied().collect::<Vec<_>>().join(",")
+            };
+            return Err(format!(
+                "batch {} membership changed (added: {}; removed: {}); use a new batch_id",
+                self.id,
+                differences(&keys, &old_keys),
+                differences(&old_keys, &keys)
+            ));
+        }
+        for row in &old {
+            for event in payloads(db, row.id, EventKind::DispatchStarted)
+                .map_err(|e| e.to_string())?
+                .into_values()
+            {
+                if let Some(previous) = event["worker"]
+                    .as_str()
+                    .filter(|v| *v != "unknown" && *v != label)
+                {
+                    return Err(format!(
+                        "batch {} was dispatched with worker {previous}; rerun with that worker",
+                        self.id
+                    ));
+                }
+            }
+        }
+        let tasks: Vec<_> = batch
+            .tasks
+            .iter()
+            .map(|task| NewTask {
+                cwd: self.cwd.into(),
+                queue: self.queue(),
+                batch_id: Some(self.id.into()),
+                dedupe_key: Some(task.key.clone()),
+                spec_json: task.spec.get().into(),
+                max_attempts: task.max_attempts.or(batch.max_attempts).unwrap_or(3),
+            })
+            .collect();
+        Ledger::new(db, &SystemClock).submit_batch(&tasks, "orchestrate").map_err(|e| {
+            match &e {
+                LedgerError::Batch { index, source } if matches!(**source, LedgerError::DedupeConflict { .. }) => {
+                    let key = &batch.tasks[*index].key;
+                    format!("task {key}: spec, max_attempts or batch differs from the recorded batch (byte comparison); use a new batch_id")
+                }
+                _ => e.to_string(),
+            }
+        })?;
+        if self.keys(&self.rows(db)?).as_ref() != Some(&keys) {
+            return Err(format!(
+                "batch {} was modified concurrently; not driving",
+                self.id
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Counts {
+    done: usize,
+    failed: usize,
+    cancelled: usize,
+    waiting: usize,
+    stuck: usize,
+    active: usize,
+    queued: usize,
+}
+
+impl Counts {
+    #[rustfmt::skip]
+    fn progress(self, id: &str, total: usize, err: &mut dyn Write) {
+        let Self { done, failed, cancelled, waiting, stuck, active, queued } = self;
+        let _ = writeln!(err, "[chela] orchestrate {id}: {done}/{total} done · {failed} failed · {cancelled} cancelled · {waiting} waiting · {stuck} stuck · {active} active · {queued} queued");
+    }
+
+    fn settled(self) -> Option<ExitCode> {
+        (self.active == 0 && self.queued == 0).then_some(if self.waiting > 0 {
+            ExitCode::Blocked
+        } else if self.stuck + self.failed + self.cancelled > 0 {
+            ExitCode::TaskFailed
+        } else {
+            ExitCode::Clean
+        })
+    }
+}
+
+struct Snapshot {
+    tasks: Vec<(TaskRow, &'static str, Option<Value>)>,
+    counts: Counts,
+}
+
+impl Snapshot {
+    fn read(scope: &Scope<'_>, db: &Connection) -> Result<Self, String> {
+        let mut counts = Counts::default();
+        let mut tasks = Vec::new();
+        for task in scope.rows(db)? {
+            let request = if task.status == TaskStatus::Blocked {
+                gate_request(db, &task).map_err(|e| e.to_string())?
+            } else {
+                None
+            };
+            let (status, count) = match task.status {
+                TaskStatus::Done => ("done", &mut counts.done),
+                TaskStatus::Failed => ("failed", &mut counts.failed),
+                TaskStatus::Cancelled => ("cancelled", &mut counts.cancelled),
+                TaskStatus::Leased | TaskStatus::Running => ("active", &mut counts.active),
+                TaskStatus::Blocked if request.is_some() => ("waiting", &mut counts.waiting),
+                TaskStatus::Queued if task.attempt < task.max_attempts => {
+                    ("queued", &mut counts.queued)
+                }
+                TaskStatus::Queued | TaskStatus::Blocked => ("stuck", &mut counts.stuck),
+            };
+            *count += 1;
+            tasks.push((task, status, request));
+        }
+        Ok(Self { tasks, counts })
+    }
+}
+
+struct Observer {
+    batch: Batch,
+    path: PathBuf,
+    cwd: String,
+    quiet: bool,
+    db: Option<Connection>,
+    redactor: SecretRedactor,
+    previous: Option<Counts>,
+    failures: u8,
+    report: Option<BatchReport>,
+}
+
+impl LoopHooks for Observer {
+    fn before_loop(
+        &mut self,
+        writer: &mut Connection,
+        cwd: &str,
+        label: &str,
+        r: &SecretRedactor,
+        err: &mut dyn Write,
+    ) -> Result<(), SupervisorExit> {
+        let id = &self.batch.batch_id;
+        let scope = Scope { cwd, id };
+        let db =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e.to_string()))?;
+        scope
+            .submit(writer, &self.batch, label)
+            .map_err(|e| diagnostic(err, r, ExitCode::PolicyBlock, &e))?;
+        self.redactor = r.clone();
+        self.cwd = cwd.into();
+        self.db = Some(db);
+        let _ = writeln!(
+            err,
+            "[chela] orchestrate {id}: worker {label} — gate scope: {}",
+            gate_scope(label)
+        );
+        self.after_tick(&TickOutcome::Waiting, err)
+            .map_or(Ok(()), Err)
+    }
+
+    fn after_tick(&mut self, outcome: &TickOutcome, err: &mut dyn Write) -> Option<SupervisorExit> {
+        let id = &self.batch.batch_id;
+        let db = self.db.as_ref()?;
+        let scope = Scope { cwd: &self.cwd, id };
+        let read = || {
+            let txn = db.unchecked_transaction().map_err(|e| e.to_string())?;
+            let snapshot = Snapshot::read(&scope, &txn)?;
+            let exit = matches!(outcome, TickOutcome::Idle)
+                .then(|| snapshot.counts.settled())
+                .flatten();
+            let report = if exit.is_some() && !snapshot.tasks.is_empty() {
+                Some(
+                    BatchReport::read(&txn, id, &snapshot, &self.redactor)
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+            Ok::<_, String>((snapshot, exit, report))
+        };
+        let (snapshot, exit, report) = match read() {
+            Ok(data) => data,
+            Err(e) => {
+                self.failures += 1;
+                let _ = writeln!(
+                    err,
+                    "[chela] orchestrate {id}: status read failed: {}",
+                    safe_reason(&self.redactor, &e)
+                );
+                return (self.failures >= 5).then_some(SupervisorExit::Code(ExitCode::Internal));
+            }
+        };
+        self.failures = 0;
+        if snapshot.tasks.is_empty() {
+            return Some(diagnostic(
+                err,
+                &self.redactor,
+                ExitCode::Internal,
+                &format!("batch {id} is empty after intake"),
+            ));
+        }
+        if !self.quiet && (self.previous != Some(snapshot.counts) || exit.is_some()) {
+            snapshot.counts.progress(id, snapshot.tasks.len(), err);
+        }
+        self.previous = Some(snapshot.counts);
+        if let Some(code) = exit {
+            if code != ExitCode::Blocked {
+                for (task, status, _) in snapshot
+                    .tasks
+                    .iter()
+                    .filter(|(_, status, _)| *status == "stuck")
+                {
+                    let reason = safe_reason(
+                        &self.redactor,
+                        task.reason.as_deref().unwrap_or("attempts exhausted"),
+                    );
+                    let state = if task.status == TaskStatus::Blocked {
+                        "blocked"
+                    } else {
+                        status
+                    };
+                    let _ = writeln!(err, "orchestrate {id}: stuck: task {} {state} ({reason}) and no gate approval can resolve it", task.id);
+                }
+            }
+            self.report = report;
+            return Some(SupervisorExit::Code(code));
+        }
+        None
+    }
+}
+
+fn safe_reason(r: &SecretRedactor, s: &str) -> String {
+    sanitize_reason(&r.one_line_safe(s))
+}
+
+fn diagnostic(
+    err: &mut dyn Write,
+    r: &SecretRedactor,
+    code: ExitCode,
+    msg: &str,
+) -> SupervisorExit {
+    let _ = writeln!(err, "chela orchestrate: {}", safe_reason(r, msg));
+    SupervisorExit::Code(code)
+}
+
+fn gate_scope(label: &str) -> &'static str {
+    if label.starts_with("exec-claude") {
+        FOREIGN_SCOPE
+    } else {
+        NATIVE_SCOPE
+    }
+}
+
+fn payloads(
+    db: &Connection,
+    id: i64,
+    kind: EventKind,
+) -> Result<std::collections::BTreeMap<i64, Value>, LedgerError> {
+    Ok(ledger::events_of_kind(db, id, kind)?
+        .into_iter()
+        .map(|e| {
+            (
+                e.id,
+                serde_json::from_str(&e.payload_json).unwrap_or_default(),
+            )
+        })
+        .collect())
+}
+
+struct BatchReport {
+    id: String,
+    tasks: Vec<Value>,
+    counts: Counts,
+    elapsed_ms: Option<i64>,
+    usd: Option<f64>,
+    partial: bool,
+    foreign: bool,
+    native: bool,
+}
+
+impl BatchReport {
+    fn read(
+        db: &Connection,
+        id: &str,
+        snapshot: &Snapshot,
+        r: &SecretRedactor,
+    ) -> Result<Self, LedgerError> {
+        let mut report = Self {
+            id: r.one_line_safe(id),
+            tasks: Vec::new(),
+            counts: snapshot.counts,
+            elapsed_ms: None,
+            usd: None,
+            partial: false,
+            foreign: false,
+            native: false,
+        };
+        let tasks = &snapshot.tasks;
+        if let Some(last) = tasks
+            .iter()
+            .map(|(task, _, _)| task.terminal_ms)
+            .try_fold(0, |max, ms| ms.map(|ms| max.max(ms)))
+        {
+            report.elapsed_ms = tasks
+                .iter()
+                .map(|(task, _, _)| task.created_ms)
+                .min()
+                .map(|first| last.saturating_sub(first));
+        }
+        for (task, status, request) in tasks {
+            let pick = |p: &Value, key| r.one_line_safe(p[key].as_str().unwrap_or("unknown"));
+            let events = ledger::events(db, task.id)?;
+            let starts = payloads(db, task.id, EventKind::DispatchStarted)?;
+            let budgets = payloads(db, task.id, EventKind::BudgetObservation)?;
+            let rows = ledger::events_of_kind(db, task.id, EventKind::GateDecision)?;
+            let gates: HashMap<_, Value> = rows
+                .iter()
+                .map(|e| {
+                    (
+                        e.id,
+                        serde_json::from_str(&e.payload_json).unwrap_or_default(),
+                    )
+                })
+                .collect();
+            // Preserve raw IDs for joins; sanitize only when projecting to the view.
+            let mut dispatches = Vec::<(&str, Option<&Value>, Vec<Value>, Vec<Value>)>::new();
+            for e in &events {
+                let gate = gates.get(&e.id);
+                let human = gate.is_some_and(|p| p["human"] == true);
+                let attributed = if human {
+                    gate.and_then(|p| p["approves_dispatch_id"].as_str())
+                } else {
+                    e.dispatch_id.as_deref()
+                };
+                let (start, budget) = (starts.get(&e.id), budgets.get(&e.id));
+                if start.is_none() && gate.is_none() && budget.is_none() {
+                    continue;
+                }
+                let d = attributed.unwrap_or("unknown");
+                let idx = dispatches
+                    .iter()
+                    .position(|(id, ..)| *id == d)
+                    .unwrap_or(dispatches.len());
+                if idx == dispatches.len() {
+                    dispatches.push((d, None, Vec::new(), Vec::new()));
+                }
+                let (_, started, decisions, observations) = &mut dispatches[idx];
+                if start.is_some() {
+                    *started = start;
+                }
+                if let Some(p) = gate {
+                    decisions.push(json!({"event_id": e.id, "point": pick(p, "point"), "decision": pick(p, "decision"), "by": pick(p, "by"),
+                        "actor": r.one_line_safe(&e.actor), "human": human, "reason": safe_reason(r, p["reason"].as_str().unwrap_or("unknown")),
+                        "consumed_human_event": p["consumed_human_event"].as_i64(), "approves_dispatch_id": p["approves_dispatch_id"].as_str().map(|s| r.one_line_safe(s)),
+                        "action": p["action"].as_str().map(|s| r.one_line_safe(s)), "command": p["command"].as_str().map(|s| r.one_line_safe(s)), "command_sha256": p["command_sha256"].as_str().map(|s| r.one_line_safe(s))}));
+                }
+                if let Some(p) = budget {
+                    observations.push(json!({"event_id": e.id, "phase": pick(p, "phase"), "carved_micros": p["carved_micros"].as_u64(),
+                        "reported_actual_micros": p["reported_actual_micros"].as_u64(), "partial": p["partial"].as_bool(), "overrun_micros": p["overrun_micros"].as_u64()}));
+                }
+            }
+            let dispatches: Vec<_> = dispatches.into_iter().map(|(id, start, decisions, observations)| {
+                let worker = start.map_or_else(|| "unknown".into(), |p| worker_label(p, r));
+                let foreign = worker.starts_with("exec-claude");
+                report.foreign |= foreign;
+                report.native |= matches!(worker.as_str(), "in-process" | "inproc");
+                let budget = if foreign { "n/a (foreign)" } else if observations.is_empty() { "not recorded" } else { "reported" };
+                json!({"id": r.one_line_safe(id), "attempt": start.and_then(|p| p["attempt"].as_u64()), "worker": worker,
+                    "launched": start.is_some(), "gate_decisions": decisions, "budget": budget, "budget_observations": observations})
+            }).collect();
+            let cost = task
+                .result_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|mut v| serde_json::from_value::<CostSummary>(v["cost"].take()).ok());
+            let partial = cost.as_ref().is_none_or(|c| {
+                c.usd.is_none() || c.unpriced_calls > 0 || c.usage_missing_calls > 0
+            });
+            report.partial |= partial;
+            if let Some(usd) = cost.as_ref().and_then(|c| c.usd) {
+                report.usd = Some(report.usd.unwrap_or_default() + usd);
+            }
+            let approval = request.as_ref().map(|p| {
+                let command = p["command"].as_str().map(|s| r.one_line_safe(s));
+                let irreversible = p["point"] == "irreversible";
+                let not_approvable = irreversible.then(|| irreversible_approval_check(p, command.as_deref()).err()).flatten().map(|s| safe_reason(r, s));
+                let repeat = irreversible && not_approvable.is_none() && irreversible_repeat(&events, &rows, p);
+                let id = task.id;
+                json!({"review": format!("chela tasks show {id}"), "deny": format!("chela tasks deny {id} --reason \"<why>\""),
+                    "approve": not_approvable.is_none().then(|| format!("chela tasks approve {id}{}", if repeat { " --repeat" } else { "" })),
+                    "not_approvable": not_approvable})
+            });
+            report.tasks.push(json!({"id": task.id, "key": r.one_line_safe(task.dedupe_key.as_deref().unwrap_or("unknown")), "status": status,
+                "attempt": task.attempt, "max_attempts": task.max_attempts, "dispatches": dispatches, "approval": approval,
+                "latest_reason": task.reason.as_deref().map(|s| safe_reason(r, s)), "latest_reported_cost": cost, "cost_partial": partial}));
+        }
+        Ok(report)
+    }
+
+    #[rustfmt::skip] // Keep the formatting calls together within the LOC budget.
+    fn render(&self, out: &mut dyn Write) -> std::io::Result<()> {
+        writeln!(out, "== report {} ==", self.id)?;
+        fn text(v: &Value) -> &str { v.as_str().unwrap_or("unknown") }
+        fn number(v: &Value) -> String { v.as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()) }
+        fn items(v: &Value) -> impl Iterator<Item = &Value> { v.as_array().into_iter().flatten() }
+        for t in &self.tasks {
+            writeln!(out, "{} #{} {} attempts {}/{}", text(&t["key"]), t["id"], text(&t["status"]), t["attempt"], t["max_attempts"])?;
+            for d in items(&t["dispatches"]) {
+                let worker = if d["launched"] == true { text(&d["worker"]) } else { "not launched" };
+                writeln!(out, "  dispatch {} ({worker}) attempt {} · budget: {}", text(&d["id"]), number(&d["attempt"]), text(&d["budget"]))?;
+                for g in items(&d["gate_decisions"]) {
+                    writeln!(out, "    gate {} {} (by {})", text(&g["point"]), text(&g["decision"]), text(&g["by"]))?;
+                    if let Some(command) = g["command"].as_str() {
+                        writeln!(out, "      irreversible {} {command} (sha256 {})", text(&g["action"]), text(&g["command_sha256"]))?;
+                    }
+                    if let Some(event) = g["consumed_human_event"].as_i64() {
+                        writeln!(out, "      consumed human event {event}")?;
+                    }
+                }
+                for b in items(&d["budget_observations"]) {
+                    writeln!(out, "    budget observation {}: reported actual micros {}", text(&b["phase"]), number(&b["reported_actual_micros"]))?;
+                }
+            }
+            if let Some(reason) = t["latest_reason"].as_str() { writeln!(out, "  latest reason: {reason}")?; }
+            let cost = &t["latest_reported_cost"];
+            if !cost.is_null() {
+                writeln!(out, "  latest cost (reported): {} · tokens {}/{}{}", usd(cost["usd"].as_f64()), cost["input_tokens"], cost["output_tokens"], partial(t["cost_partial"] == true))?;
+            }
+            let a = &t["approval"];
+            if !a.is_null() {
+                writeln!(out, "  review: {}", text(&a["review"]))?;
+                if let Some(cmd) = a["approve"].as_str() { writeln!(out, "  approve: {cmd}")?; }
+                else { writeln!(out, "  (not approvable: {})", text(&a["not_approvable"]))?; }
+                writeln!(out, "  deny: {}", text(&a["deny"]))?;
+            }
+        }
+        let Counts { done, failed, cancelled, waiting, stuck, active, queued } = self.counts;
+        let elapsed = self.elapsed_ms.map_or_else(|| "n/a (unsettled)".into(), |ms| format!("{ms} ms (ledger span)"));
+        writeln!(out, "totals: {done} done · {failed} failed · {cancelled} cancelled · {waiting} waiting · {stuck} stuck · {active} active · {queued} queued · reported usd {}{} · elapsed {elapsed}", usd(self.usd), partial(self.partial))?;
+        if self.native { writeln!(out, "gate scope (in-process): {NATIVE_SCOPE}")?; }
+        if self.foreign { writeln!(out, "gate scope (exec-claude): {FOREIGN_SCOPE}")?; }
+        writeln!(out, "{MAIL}")
+    }
+}
+
+fn usd(n: Option<f64>) -> String {
+    n.map_or_else(
+        || "unknown".into(),
+        |n| {
+            format!("{n:.6}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .into()
+        },
+    )
+}
+fn partial(yes: bool) -> &'static str {
+    if yes {
+        " (partial)"
+    } else {
+        ""
+    }
+}
+
+pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
+    let mut err = std::io::stderr();
+    let mut out = std::io::stdout().lock();
+    let pattern = SecretRedactor::new(&HashMap::new());
+    let (report, exit, redactor) = match options {
+        OrchestrateOptions::Batch {
+            path,
+            worker,
+            bin,
+            quiet,
+        } => {
+            let batch = match load_batch(&path, &worker) {
+                Ok(batch) => batch,
+                Err(e) => {
+                    return diagnostic(
+                        &mut err,
+                        &pattern,
+                        ExitCode::PolicyBlock,
+                        &format!("{}: {e}", path.display()),
+                    )
+                }
+            };
+            let options = SupervisorCliOptions::for_batch(&batch.batch_id, worker, bin);
+            let mut hooks = Observer {
+                batch,
+                path: SessionStore::default_path(),
+                cwd: String::new(),
+                quiet,
+                db: None,
+                redactor: pattern,
+                previous: None,
+                failures: 0,
+                report: None,
+            };
+            let exit = supervisor_cli::run_hooked(options, &mut hooks);
+            if exit == SupervisorExit::Signal {
+                return exit;
+            }
+            (hooks.report, exit, hooks.redactor)
+        }
+        OrchestrateOptions::Report { id } => {
+            let r = chela_kernel::secrets::load_secrets(None).map_or(pattern, |s| s.redactor);
+            let report = report_only(&SessionStore::default_path(), &id, &r);
+            match report {
+                Ok(report) => (Some(report), SupervisorExit::Code(ExitCode::Clean), r),
+                Err(error) => return diagnostic(&mut err, &r, ExitCode::TaskFailed, &error),
+            }
+        }
+    };
+    if let Some(report) = report {
+        if let Err(e) = report.render(&mut out) {
+            return diagnostic(&mut err, &redactor, ExitCode::Internal, &e.to_string());
+        }
+    }
+    exit
+}
+
+fn report_only(path: &Path, id: &str, r: &SecretRedactor) -> Result<BatchReport, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cwd = ledger::canonical_cwd(&cwd).map_err(|e| e.to_string())?;
+    let scope = Scope {
+        cwd: cwd.as_str(),
+        id,
+    };
+    if !path.is_file() {
+        return Err(format!("no session store at {}", path.display()));
+    }
+    let db = open_read_only(path).map_err(|e| e.to_string())?;
+    let txn = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    if !ledger::tables_present(&txn).map_err(|e| e.to_string())? {
+        return Err(format!("no complete task ledger in {}", path.display()));
+    }
+    let snapshot = Snapshot::read(&scope, &txn)?;
+    if snapshot.tasks.is_empty() {
+        return Err(format!("no such batch {id} in this cwd"));
+    }
+    BatchReport::read(&txn, id, &snapshot, r).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chela_kernel::{
+        capability::{Capabilities, Ceiling, Enforces, Granted, PolicyLevel},
+        interrupt::CancellationToken,
+        supervisor::SupervisorConfig,
+        worker::{Collected, InstantClock, Job, Liveness, Worker, WorkerError},
+    };
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        time::{Duration, Instant},
+    };
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        cwd: String,
+        dispatches: AtomicUsize,
+        granted: AtomicBool,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap().to_str().unwrap().into();
+            let this = Self {
+                dir,
+                cwd,
+                dispatches: AtomicUsize::new(0),
+                granted: AtomicBool::new(false),
+            };
+            chela_context::store::ensure_schema(&this.db()).unwrap();
+            this
+        }
+        fn path(&self) -> PathBuf {
+            self.dir.path().join("db")
+        }
+        fn db(&self) -> Connection {
+            Connection::open(self.path()).unwrap()
+        }
+        fn scope(&self) -> Scope<'_> {
+            Scope {
+                cwd: &self.cwd,
+                id: "batch",
+            }
+        }
+        fn observer(&self) -> Observer {
+            Observer {
+                batch: serde_json::from_str(
+                    r#"{"batch_id":"batch", "tasks":[{"key":"a", "spec":{}}]}"#,
+                )
+                .unwrap(),
+                path: self.path(),
+                cwd: self.cwd.clone(),
+                quiet: false,
+                db: None,
+                redactor: SecretRedactor::new(&HashMap::new()),
+                previous: None,
+                failures: 0,
+                report: None,
+            }
+        }
+        fn drive(&self, mode: &'static str) -> (SupervisorExit, String, String) {
+            let mut observer = self.observer();
+            let mut writer = self.db();
+            let mut err = Vec::new();
+            let r = observer.redactor.clone();
+            observer
+                .before_loop(&mut writer, &self.cwd, "in-process", &r, &mut err)
+                .unwrap();
+            let opts = SupervisorCliOptions::for_batch("batch", WorkerChoice::InProcess, None);
+            let cfg = SupervisorConfig {
+                cwd: self.cwd.clone(),
+                queue: self.scope().queue(),
+                owner: "test".into(),
+                lease_ttl_ms: 3000,
+                heartbeat_every_ms: 1000,
+            };
+            let ceiling = Ceiling::new(
+                Capabilities {
+                    tools: Default::default(),
+                    policy: PolicyLevel::AllowAll,
+                    policy_explicit: true,
+                    profile: None,
+                    trusted_paths: vec![],
+                    task_state_root: None,
+                    ping_reply_root: None,
+                    sandbox: None,
+                    gh_flags: vec![],
+                    tmux_flags: vec![],
+                    approval_tools: Default::default(),
+                    attended: false,
+                    subscription_auth: false,
+                    session_id: None,
+                },
+                str::to_owned,
+            );
+            let cadence = InstantClock::new();
+            let token = CancellationToken::new();
+            let exit = supervisor_cli::run_loop(
+                &opts,
+                writer,
+                &ceiling,
+                Injected { fx: self, mode },
+                cfg,
+                &cadence,
+                &token,
+                &cadence,
+                Duration::from_secs(1),
+                &r,
+                &mut err,
+                Some("in-process".into()),
+                &mut observer,
+            );
+            let mut out = Vec::new();
+            observer.report.unwrap().render(&mut out).unwrap();
+            (
+                exit,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        }
+        fn verdict(&self, allow: bool) {
+            let args = if allow {
+                vec!["approve", "1"]
+            } else {
+                vec!["deny", "1", "--reason", "no"]
+            };
+            let opts = crate::tasks_cli::TasksOptions::parse(
+                &args.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            assert_eq!(
+                crate::tasks_cli::run_with(
+                    &opts,
+                    &self.path(),
+                    &self.cwd,
+                    &self.observer().redactor,
+                    &mut Vec::new(),
+                    &mut Vec::new()
+                ),
+                ExitCode::Clean
+            );
+        }
+    }
+
+    struct Injected<'a> {
+        fx: &'a Fixture,
+        mode: &'static str,
+    }
+    impl Worker for Injected<'_> {
+        type Handle = ();
+        fn kind(&self) -> &'static str {
+            "inproc"
+        }
+        fn enforces(&self) -> Enforces {
+            Enforces::ALL
+        }
+        fn dispatch(&mut self, job: &Job, _: Granted) -> Result<(), WorkerError> {
+            self.fx.dispatches.fetch_add(1, SeqCst);
+            self.fx
+                .granted
+                .store(job.irreversible_grant.is_some(), SeqCst);
+            Ok(())
+        }
+        fn heartbeat(&mut self, _: &()) -> Liveness {
+            Liveness::Exited
+        }
+        fn cancel(&mut self, _: &()) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn collect(&mut self, _: &()) -> Collected {
+            let requests = if matches!(self.mode, "gate" | "unapprovable")
+                && !self.fx.granted.load(SeqCst)
+            {
+                vec![
+                    json!({"tool":"bash", "action":"git_push", "command":"git push origin topic", "approvable": self.mode == "gate"}),
+                ]
+            } else {
+                vec![]
+            };
+            let (status, reason, code) = if self.mode == "generic" {
+                ("blocked", "awaiting_approval:7", 7)
+            } else {
+                ("completed", "done", 0)
+            };
+            Collected::Result(serde_json::from_value(json!({ "schema": 1, "task_id":"1", "status":status,
+                "exit_reason":reason, "exit_code":code, "summary":"ok", "artifacts":[], "decisions":[], "pending":[],
+                "chain_depth":0, "context_pct_at_exit":0, "cost":CostSummary::ZERO, "duration_secs":0,
+                "truncated":false, "persisted":false, "irreversible_requests":requests })).unwrap())
+        }
+    }
+
+    #[test]
+    fn gate_wait_exit_7() {
+        for mode in ["gate", "unapprovable"] {
+            let f = Fixture::new();
+            let (code, report, err) = f.drive(mode);
+            assert_eq!(code, SupervisorExit::Code(ExitCode::Blocked));
+            assert!(err.contains(NATIVE_SCOPE));
+            assert!(report.contains("deny: chela tasks deny 1 --reason \"<why>\""));
+            assert!(report.contains("review: chela tasks show 1"));
+            assert_eq!(
+                report.contains("approve: chela tasks approve 1"),
+                mode == "gate"
+            );
+            if mode == "unapprovable" {
+                assert!(
+                    report.contains("not approvable: child_did_not_mark_approvable"),
+                    "{report}"
+                );
+            }
+            let row = ledger::get(&f.db(), 1).unwrap().unwrap();
+            assert!(row
+                .reason
+                .as_deref()
+                .unwrap()
+                .starts_with("awaiting_approval:gate:irreversible:"));
+            assert!(gate_request(&f.db(), &row).unwrap().is_some());
+            assert_eq!(f.dispatches.load(SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn deny_resume_terminal_no_relaunch() {
+        let f = Fixture::new();
+        assert_eq!(f.drive("gate").0, SupervisorExit::Code(ExitCode::Blocked));
+        let before = ledger::events(&f.db(), 1).unwrap();
+        let started = before
+            .iter()
+            .find(|e| e.kind.as_deref() == Some("dispatch_started"))
+            .unwrap();
+        f.verdict(false);
+        assert_eq!(
+            f.drive("gate").0,
+            SupervisorExit::Code(ExitCode::TaskFailed)
+        );
+        assert_eq!(f.dispatches.load(SeqCst), 1);
+        let row = ledger::get(&f.db(), 1).unwrap().unwrap();
+        assert!(row.reason.unwrap().starts_with("gate_denied:"));
+        assert_eq!(
+            ledger::events(&f.db(), 1)
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind.is_none() && e.to_status.is_terminal())
+                .count(),
+            1
+        );
+        assert_eq!(
+            ledger::events_of_kind(&f.db(), 1, EventKind::DispatchStarted)
+                .unwrap()
+                .len(),
+            1
+        );
+        let gates = payloads(&f.db(), 1, EventKind::GateDecision).unwrap();
+        let verdict = gates.values().find(|v| v["human"] == true).unwrap();
+        assert_eq!(
+            verdict["approves_dispatch_id"].as_str(),
+            started.dispatch_id.as_deref()
+        );
+    }
+
+    #[test]
+    fn approve_resume_done_with_grant() {
+        let f = Fixture::new();
+        assert_eq!(f.drive("gate").0, SupervisorExit::Code(ExitCode::Blocked));
+        f.verdict(true);
+        assert_eq!(f.drive("gate").0, SupervisorExit::Code(ExitCode::Clean));
+        assert_eq!(f.dispatches.load(SeqCst), 2);
+        assert!(f.granted.load(SeqCst));
+    }
+
+    #[test]
+    fn generic_block_is_stuck() {
+        let f = Fixture::new();
+        let (code, report, err) = f.drive("generic");
+        assert_eq!(code, SupervisorExit::Code(ExitCode::TaskFailed));
+        assert!(err.contains("orchestrate batch: stuck: task 1 blocked (awaiting_approval:7) and no gate approval can resolve it"));
+        assert!(report.contains("a #1 stuck"));
+        assert_eq!(
+            ledger::get(&f.db(), 1).unwrap().unwrap().status,
+            TaskStatus::Blocked
+        );
+    }
+
+    #[test]
+    fn mixed_precedence() {
+        let mut counts = Counts {
+            done: 1,
+            failed: 1,
+            waiting: 1,
+            ..Counts::default()
+        };
+        assert_eq!(counts.settled(), Some(ExitCode::Blocked));
+        counts.waiting = 0;
+        assert_eq!(counts.settled(), Some(ExitCode::TaskFailed));
+    }
+
+    #[test]
+    fn peer_lease_not_settled() {
+        let f = Fixture::new();
+        let mut db = f.db();
+        f.scope()
+            .submit(&mut db, &f.observer().batch, "in-process")
+            .unwrap();
+        let start = Instant::now();
+        Ledger::new(&mut db, &SystemClock)
+            .lease_next(&f.cwd, &f.scope().queue(), "peer", 1500)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.drive("done").0, SupervisorExit::Code(ExitCode::Clean));
+        assert!(start.elapsed() >= Duration::from_millis(1400));
+        assert_eq!(f.dispatches.load(SeqCst), 1);
+        assert_eq!(ledger::get(&db, 1).unwrap().unwrap().attempt, 2);
+    }
+
+    #[test]
+    fn signal_precedence() {
+        struct CancelOnIdle<'a>(&'a CancellationToken);
+        impl LoopHooks for CancelOnIdle<'_> {
+            fn after_tick(
+                &mut self,
+                tick: &TickOutcome,
+                _: &mut dyn Write,
+            ) -> Option<SupervisorExit> {
+                assert!(matches!(tick, TickOutcome::Idle));
+                self.0.cancel();
+                Some(SupervisorExit::Code(ExitCode::Clean))
+            }
+        }
+        let f = Fixture::new();
+        let clock = InstantClock::new();
+        let token = CancellationToken::new();
+        let cfg = SupervisorConfig {
+            cwd: f.cwd.clone(),
+            queue: f.scope().queue(),
+            owner: "test".into(),
+            lease_ttl_ms: 3000,
+            heartbeat_every_ms: 1000,
+        };
+        let ceiling =
+            crate::foreign_supervisor_ceiling(&std::env::current_exe().unwrap(), false).unwrap();
+        let exit = supervisor_cli::run_loop(
+            &SupervisorCliOptions::for_batch("batch", WorkerChoice::InProcess, None),
+            f.db(),
+            &ceiling,
+            Injected {
+                fx: &f,
+                mode: "done",
+            },
+            cfg,
+            &clock,
+            &token,
+            &clock,
+            Duration::ZERO,
+            &f.observer().redactor,
+            &mut Vec::new(),
+            None,
+            &mut CancelOnIdle(&token),
+        );
+        assert_eq!(exit, SupervisorExit::Signal);
+    }
+
+    #[test]
+    fn snapshot_read_errors() {
+        let f = Fixture::new();
+        f.drive("done");
+        let mut observer = f.observer();
+        let mut err = Vec::new();
+        let bad = || Connection::open_in_memory().unwrap();
+        observer.db = Some(bad());
+        for _ in 0..2 {
+            assert_eq!(observer.after_tick(&TickOutcome::Idle, &mut err), None);
+        }
+        observer.db = Some(f.db());
+        assert_eq!(
+            observer.after_tick(&TickOutcome::Idle, &mut err),
+            Some(SupervisorExit::Code(ExitCode::Clean))
+        );
+        observer.db = Some(bad());
+        for _ in 0..4 {
+            assert_eq!(observer.after_tick(&TickOutcome::Idle, &mut err), None);
+        }
+        assert_eq!(
+            observer.after_tick(&TickOutcome::Idle, &mut err),
+            Some(SupervisorExit::Code(ExitCode::Internal))
+        );
+        assert_eq!(
+            String::from_utf8(err)
+                .unwrap()
+                .matches("status read failed:")
+                .count(),
+            7
+        );
+    }
+}
