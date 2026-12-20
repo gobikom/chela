@@ -280,6 +280,7 @@ traceability.
 | crates/chela/src/outcome.rs | Single-word one-shot outcome arbitration (chela#999 PR-6a.0). Written fresh. No claw-code counterpart |
 | crates/chela/src/outcome/spec_tests.rs | Exhaustive differential transition checker (chela#999 PR-6a.0 v2). Written fresh. No claw-code counterpart |
 | crates/chela/src/orchestrate_cli.rs | chela orchestrate --batch/--report (chela#43 P7): batch intake, settle observer over the supervisor loop, ledger-only report. Written fresh. No claw-code counterpart |
+| crates/chela/src/orchestrate_issues.rs | chela orchestrate --issues: gh-based issue fetch, untrusted-text fencing and prompt/spec builder (chela#253). Written fresh. No claw-code counterpart |
 | crates/chela/src/tasks_cli.rs | `chela tasks list/show` (chela#1388 P1-b): read-only task ledger view, cwd-scoped unless `--all-cwd`, redacted output, never a lease token or event payload. Written fresh. No claw-code counterpart |
 | crates/chela/src/batch_lock.rs | Advisory per-batch driver lock for `chela orchestrate --batch` (chela#256): OS flock under `<home>/orchestrate-locks/`, held for the process life, no stale lock after a crash. Written fresh. No claw-code counterpart |
 | crates/chela/src/supervisor_cli.rs | `chela supervisor run` (chela#43 P4-w): the production loop driving `Supervisor::tick` with `InProcessWorker` under the same `Ceiling` the subagent path computes; flag parsing, the generic `run_with`, the signal/grace exit (130), idle poll and ledger-error backoff. Written fresh. No claw-code counterpart |

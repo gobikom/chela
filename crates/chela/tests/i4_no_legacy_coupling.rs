@@ -18,6 +18,7 @@ fn i4_no_legacy_coupling() {
         "chela-tools/src/worker_inproc.rs",
         "chela/src/supervisor_cli.rs",
         "chela/src/orchestrate_cli.rs",
+        "chela/src/orchestrate_issues.rs",
         "chela/src/tasks_cli.rs",
     ] {
         let path = crates.join(file);

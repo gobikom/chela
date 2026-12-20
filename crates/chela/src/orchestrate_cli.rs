@@ -18,6 +18,7 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 
+use crate::orchestrate_issues;
 use crate::supervisor_cli::{
     self, LoopHooks, SupervisorCliOptions, SupervisorExit, WorkerChoice, ORCHESTRATE_PREFIX,
 };
@@ -39,10 +40,28 @@ fn mail_line(rows: Option<usize>) -> String {
 const FOREIGN_SCOPE: &str = "chela gates dispatch and result acceptance only; tool calls inside the Claude harness are not gated by chela";
 const NATIVE_SCOPE: &str = "chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in bash/monitor_start (a command-text check); it checks agent launches lexically in bash, monitor_start, and skill run, and refuses native delegation tools in supervised children (see README \"Irreversible actions in supervised children\")";
 
+/// Where a batch comes from: a JSON file, or GitHub issues fetched through `--gh-bin` (#253).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Source {
+    File(PathBuf),
+    Issues(Issues),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Issues {
+    numbers: Vec<u64>,
+    repo: String,
+    batch_id: String,
+    gh_bin: PathBuf,
+    /// The subagent type for the in-process worker; foreign workers take none.
+    agent: Option<String>,
+    allow_external: bool,
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum OrchestrateOptions {
     Batch {
-        path: PathBuf,
+        source: Source,
         worker: WorkerChoice,
         bin: Option<PathBuf>,
         quiet: bool,
@@ -60,8 +79,9 @@ impl OrchestrateOptions {
         let mut args = args.iter().map(String::as_str);
         while let Some(flag) = args.next() {
             let value = match flag {
-                "--quiet" | "--json" => "",
-                "--batch" | "--report" | "--worker" | "--claude-bin" | "--gate-file" => args
+                "--quiet" | "--json" | "--allow-external-author" => "",
+                "--batch" | "--report" | "--worker" | "--claude-bin" | "--gate-file"
+                | "--issues" | "--repo" | "--batch-id" | "--gh-bin" | "--agent" => args
                     .next()
                     .filter(|v| !v.is_empty() && (flag == "--report" || !v.starts_with("--")))
                     .ok_or_else(|| format!("chela orchestrate: {flag} requires a value"))?,
@@ -71,33 +91,90 @@ impl OrchestrateOptions {
                 return Err(format!("chela orchestrate: duplicate flag {flag}"));
             }
         }
-        let parsed = match (flags.remove("--batch"), flags.remove("--report")) {
-            (Some(path), None) => {
-                let worker = flags
-                    .remove("--worker")
-                    .map_or(WorkerChoice::InProcess, WorkerChoice::from_name);
-                let usage = |e| format!("chela orchestrate: {e}");
-                let bin = flags.remove("--claude-bin").map(WorkerChoice::parse_bin);
-                let bin = bin.transpose().map_err(usage)?;
-                worker.validate_bin(bin.is_some()).map_err(usage)?;
-                Self::Batch {
-                    path: path.into(),
-                    worker,
-                    bin,
-                    quiet: flags.remove("--quiet").is_some(),
-                    gate_file: flags.remove("--gate-file").map(PathBuf::from),
+        let usage = |e: String| format!("chela orchestrate: {e}");
+        let mode = (
+            flags.remove("--batch"),
+            flags.remove("--report"),
+            flags.remove("--issues"),
+        );
+        let parsed =
+            match mode {
+                (Some(_), None, None) | (None, None, Some(_)) => {
+                    let worker = flags
+                        .remove("--worker")
+                        .map_or(WorkerChoice::InProcess, WorkerChoice::from_name);
+                    let bin = flags.remove("--claude-bin").map(WorkerChoice::parse_bin);
+                    let bin = bin.transpose().map_err(usage)?;
+                    worker.validate_bin(bin.is_some()).map_err(usage)?;
+                    let source = match mode {
+                        (Some(path), ..) => Source::File(path.into()),
+                        (_, _, Some(list)) => {
+                            Source::Issues(Self::issues(list, &mut flags, &worker).map_err(usage)?)
+                        }
+                        _ => unreachable!(),
+                    };
+                    Self::Batch {
+                        source,
+                        worker,
+                        bin,
+                        quiet: flags.remove("--quiet").is_some(),
+                        gate_file: flags.remove("--gate-file").map(PathBuf::from),
+                    }
                 }
-            }
-            (None, Some(id)) if valid_id(id) => Self::Report {
-                id: id.into(),
-                json: flags.remove("--json").is_some(),
-            },
-            _ => return Err("chela orchestrate: specify --batch FILE or --report BATCH_ID".into()),
-        };
+                (None, Some(id), None) if valid_id(id) => Self::Report {
+                    id: id.into(),
+                    json: flags.remove("--json").is_some(),
+                },
+                _ => return Err(
+                    "chela orchestrate: specify --batch FILE, --issues N,... or --report BATCH_ID"
+                        .into(),
+                ),
+            };
         if !flags.is_empty() {
             return Err("chela orchestrate: flags do not match the selected mode".into());
         }
         Ok(parsed)
+    }
+
+    fn issues(
+        list: &str,
+        flags: &mut HashMap<&str, &str>,
+        worker: &WorkerChoice,
+    ) -> Result<Issues, String> {
+        let mut need = |flag: &str| {
+            flags
+                .remove(flag)
+                .ok_or_else(|| format!("--issues requires {flag}"))
+        };
+        let repo = need("--repo")?.to_string();
+        let batch_id = need("--batch-id")?.to_string();
+        let gh_bin = orchestrate_issues::parse_gh_bin(need("--gh-bin")?)?;
+        if !orchestrate_issues::valid_repo(&repo) {
+            return Err("--repo must be OWNER/NAME".into());
+        }
+        if !valid_id(&batch_id) {
+            return Err("--batch-id must match [A-Za-z0-9._-]{1,64}".into());
+        }
+        let agent = flags.remove("--agent").map(str::to_string);
+        match (worker, &agent) {
+            (WorkerChoice::InProcess, None) => {
+                return Err("the in-process worker needs --agent NAME (the subagent type)".into())
+            }
+            (WorkerChoice::InProcess, Some(a)) if !valid_id(a) => {
+                return Err("--agent must match [A-Za-z0-9._-]{1,64}".into())
+            }
+            (WorkerChoice::InProcess, _) => {}
+            (_, Some(_)) => return Err("--agent applies only to the in-process worker".into()),
+            _ => {}
+        }
+        Ok(Issues {
+            numbers: orchestrate_issues::parse_numbers(list)?,
+            repo,
+            batch_id,
+            gh_bin,
+            agent,
+            allow_external: flags.remove("--allow-external-author").is_some(),
+        })
     }
 }
 
@@ -148,6 +225,11 @@ fn load_batch(path: &Path, worker: &WorkerChoice) -> Result<Batch, String> {
         return Err("batch must be a JSON object".into());
     }
     let batch: Batch = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    validate_batch(batch, worker)
+}
+
+/// The checks every batch passes, whether it came from a file or from issues.
+fn validate_batch(batch: Batch, worker: &WorkerChoice) -> Result<Batch, String> {
     if !valid_id(&batch.batch_id) {
         return Err("batch_id must match [A-Za-z0-9._-]{1,64}".into());
     }
@@ -183,6 +265,112 @@ fn load_batch(path: &Path, worker: &WorkerChoice) -> Result<Batch, String> {
         validate(task.spec.get()).map_err(|e| error(&e))?;
     }
     Ok(batch)
+}
+
+/// #253: the batch for `--issues`. A batch already recorded in the ledger is rebuilt from its
+/// stored specs without any fetch; otherwise each issue is fetched, checked and fenced, and
+/// nothing is returned unless every one passed (all or nothing, before any ledger write).
+fn intake(
+    i: &Issues,
+    worker: &WorkerChoice,
+    gate_file: Option<&Path>,
+    r: &SecretRedactor,
+    err: &mut dyn Write,
+) -> Result<Batch, String> {
+    // An unloadable gate file refuses the run before any `gh` call (I3-orch c).
+    if let Some(Err(e)) = gate_file.map(chela_kernel::gate_rules::load_rules) {
+        return Err(e);
+    }
+    let id = &i.batch_id;
+    let wanted: BTreeSet<String> = i.numbers.iter().map(|n| format!("issue-{n}")).collect();
+    let raw = |spec: String| RawValue::from_string(spec).map_err(|e| e.to_string());
+    let tasks = if let Some(rows) = recorded_rows(id)? {
+        let have: BTreeSet<String> = rows
+            .iter()
+            .filter_map(|row| row.dedupe_key.clone())
+            .collect();
+        if have != wanted {
+            let join = |a: &BTreeSet<String>, b: &BTreeSet<String>| {
+                a.difference(b).cloned().collect::<Vec<_>>().join(",")
+            };
+            return Err(format!(
+                "batch {id} membership changed (added: {}; removed: {}); use a new batch_id",
+                join(&wanted, &have),
+                join(&have, &wanted)
+            ));
+        }
+        let _ = writeln!(
+            err,
+            "[chela] orchestrate {id}: using recorded snapshot (no fetch)"
+        );
+        rows.into_iter()
+            .map(|row| {
+                Ok(BatchTask {
+                    key: row.dedupe_key.unwrap_or_default(),
+                    spec: raw(row.spec_json)?,
+                    max_attempts: Some(row.max_attempts),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        let mut tasks = Vec::new();
+        for &n in &i.numbers {
+            let issue = orchestrate_issues::fetch(&i.gh_bin, &i.repo, n, i.allow_external)?;
+            let prompt = orchestrate_issues::prompt(&i.repo, &issue)?;
+            let spec = orchestrate_issues::spec(i.agent.as_deref(), n, &prompt);
+            let title = safe_reason(r, &orchestrate_issues::clean_title(&issue.title));
+            let _ = writeln!(
+                err,
+                "[chela] orchestrate {id}: fetched #{n} \"{title}\" ({} bytes, author {})",
+                issue.body.len(),
+                safe_reason(r, &issue.association)
+            );
+            tasks.push(BatchTask {
+                key: format!("issue-{n}"),
+                spec: raw(spec)?,
+                max_attempts: None,
+            });
+        }
+        tasks
+    };
+    validate_batch(
+        Batch {
+            batch_id: id.clone(),
+            max_attempts: None,
+            tasks,
+        },
+        worker,
+    )
+}
+
+/// The tasks already recorded for batch `id` in this cwd, in ledger order; `None` when there
+/// is no store, no ledger or no row, so the caller fetches.
+fn recorded_rows(id: &str) -> Result<Option<Vec<TaskRow>>, String> {
+    let path = SessionStore::default_path();
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cwd = ledger::canonical_cwd(&cwd).map_err(|e| e.to_string())?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let db = open_read_only(&path).map_err(|e| e.to_string())?;
+    if !ledger::tables_present(&db).map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    let scope = Scope {
+        cwd: cwd.as_str(),
+        id,
+    };
+    let rows = scope.rows(&db)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    scope.keys(&rows).ok_or_else(|| {
+        format!(
+            "queue {} holds rows that are not in this batch",
+            scope.queue()
+        )
+    })?;
+    Ok(Some(rows))
 }
 
 struct Scope<'a> {
@@ -737,19 +925,21 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
     let pattern = SecretRedactor::new(&HashMap::new());
     let (report, exit, redactor, json) = match options {
         OrchestrateOptions::Batch {
-            path,
+            source,
             worker,
             bin,
             quiet,
             gate_file,
         } => {
-            let batch = match load_batch(&path, &worker) {
-                Ok(batch) => batch,
-                Err(e) => {
-                    let path = path.display();
-                    let msg = format!("{path}: {e}");
-                    return diagnostic(&mut err, &pattern, ExitCode::PolicyBlock, &msg);
+            let batch = match &source {
+                Source::File(path) => {
+                    load_batch(path, &worker).map_err(|e| format!("{}: {e}", path.display()))
                 }
+                Source::Issues(i) => intake(i, &worker, gate_file.as_deref(), &pattern, &mut err),
+            };
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(msg) => return diagnostic(&mut err, &pattern, ExitCode::PolicyBlock, &msg),
             };
             let mut options = SupervisorCliOptions::for_batch(&batch.batch_id, worker, bin);
             let id = &batch.batch_id;

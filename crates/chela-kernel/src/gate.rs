@@ -326,17 +326,25 @@ fn sanitize_decision(decision: GateDecision) -> GateDecision {
 /// base without gaining a space), and the cap never splits a UTF-8 character. Public so
 /// the human approval CLI sanitizes its actor and reason with the same rule.
 pub fn sanitize_reason(reason: &str) -> String {
+    sanitize_text(reason, REASON_MAX_BYTES).replace(['\n', '\t'], " ")
+}
+
+/// Untrusted multi-line text made safe to display or embed (#253): control characters (NUL, ESC,
+/// C1) and invisible or bidi format characters become spaces, variation selectors are removed,
+/// `\n` and `\t` are kept, and the cap never splits a UTF-8 character.
+pub fn sanitize_text(text: &str, max_bytes: usize) -> String {
     let mut out = String::new();
-    for ch in reason.chars() {
+    for ch in text.chars() {
         if is_variation_selector(ch) {
             continue;
         }
-        let ch = if ch.is_control() || is_invisible_format(ch) {
+        let blank = ch.is_control() && !matches!(ch, '\n' | '\t');
+        let ch = if blank || is_invisible_format(ch) {
             ' '
         } else {
             ch
         };
-        if out.len() + ch.len_utf8() > REASON_MAX_BYTES {
+        if out.len() + ch.len_utf8() > max_bytes {
             break;
         }
         out.push(ch);
@@ -442,6 +450,16 @@ fn is_invisible_format(ch: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sanitize_text_keeps_layout_and_blanks_hostile_chars() {
+        let hostile = "a\u{1b}b\0c\u{202e}d\u{feff}e\u{85}f\r\n\tg\u{fe0f}";
+        assert_eq!(sanitize_text(hostile, 100), "a b c d e f \n\tg");
+        // The cap lands on a character boundary.
+        assert_eq!(sanitize_text("ééé", 5), "éé");
+        assert_eq!(sanitize_text("x\ny", 2), "x\n");
+        assert_eq!(sanitize_reason("x\ny\tz"), "x y z");
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
