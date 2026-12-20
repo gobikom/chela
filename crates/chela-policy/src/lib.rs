@@ -2495,6 +2495,9 @@ fn agent_launcher(program: &str) -> bool {
 struct ShellArgs {
     payload: Payload,
     reads_stdin: bool,
+    // Words before this index are options or option arguments, never shell words that
+    // start their own scan; the operand (or the first ambiguous word) is at this index.
+    walked: usize,
 }
 
 enum Payload {
@@ -2505,7 +2508,8 @@ enum Payload {
 }
 
 // Option letters shell_args recognises; any other letter, digit or symbol is ambiguous.
-const SHELL_OPTION_LETTERS: &str = "abcefhiklmnoprstuvxBCDEHIOPTV";
+// A letter that takes an argument in some shell (mksh -T tty, ksh93 -R file) must stay out.
+const SHELL_OPTION_LETTERS: &str = "abcefhiklmnoprstuvxBCDEHIOPV";
 const SHELL_LONG_OPTIONS: &[&str] = &[
     "--norc",
     "--noprofile",
@@ -2546,6 +2550,7 @@ fn shell_args(shell: &str, args: &[AgentWord]) -> ShellArgs {
     let ambiguous = |at| ShellArgs {
         payload: Payload::From(at),
         reads_stdin: true,
+        walked: at,
     };
     let (mut c, mut s, mut ended) = (false, false, false);
     let mut pending = std::collections::VecDeque::<bool>::new(); // true: a path argument
@@ -2594,6 +2599,7 @@ fn shell_args(shell: &str, args: &[AgentWord]) -> ShellArgs {
             return ShellArgs {
                 payload: Payload::Word((c || ksh).then_some(i)),
                 reads_stdin: s,
+                walked: i,
             };
         } else {
             return ambiguous(i);
@@ -2603,6 +2609,7 @@ fn shell_args(shell: &str, args: &[AgentWord]) -> ShellArgs {
         ShellArgs {
             payload: Payload::Word(None),
             reads_stdin: s || !c,
+            walked: args.len(),
         }
     } else {
         ambiguous(args.len())
@@ -2648,8 +2655,13 @@ fn launcher_agent_evidence(program: &str, argv: &[AgentWord], force_package: boo
         words: vec![false; argv.len()],
         from: None,
     };
+    // Shell words before this index were consumed by an earlier walk (`-o sh`): skipping
+    // them keeps every word walked at most once.
+    let mut walked_until = 0;
     if shell_word(program) {
-        command_strings.arm(0, shell_args(program, argv));
+        let walk = shell_args(program, argv);
+        walked_until = walk.walked;
+        command_strings.arm(0, walk);
     }
     for (i, (arg, normalized)) in argv.iter().zip(&normalized).enumerate() {
         if (arg.glob && agent_glob(&arg.text))
@@ -2661,8 +2673,10 @@ fn launcher_agent_evidence(program: &str, argv: &[AgentWord], force_package: boo
         {
             return true;
         }
-        if shell_word(&arg.text) {
-            command_strings.arm(i + 1, shell_args(&arg.text, &argv[i + 1..]));
+        if i >= walked_until && shell_word(&arg.text) {
+            let walk = shell_args(&arg.text, &argv[i + 1..]);
+            walked_until = i + 1 + walk.walked;
+            command_strings.arm(i + 1, walk);
         }
     }
     payloads().any(|w| has_agent_token(w) || (package && agent_tokens(w).any(agent_package)))
@@ -4857,6 +4871,40 @@ mod tests {
         ]);
     }
 
+    const ALPHABET: [&str; 31] = [
+        "-c",
+        "-o",
+        "-O",
+        "+o",
+        "+O",
+        "-",
+        "--",
+        "+",
+        "-x",
+        "-xc",
+        "-cx",
+        "-oc",
+        "-co",
+        "-Oc",
+        "-cO",
+        "--rcfile",
+        "--init-file",
+        "pipefail",
+        "./x.sh",
+        "-s",
+        "-i",
+        "-c1",
+        "-l",
+        "-lc",
+        "-e",
+        "+x",
+        "+c",
+        "-sc",
+        "-O1",
+        "--norc",
+        "x1",
+    ];
+
     #[test]
     fn fu_244_ambiguous_prefix_keeps_scanning() {
         // Real shells run the payload in each of these; main flagged them.
@@ -4891,6 +4939,62 @@ mod tests {
             "bash ~/x.sh -lc 'ch?la -p x'",
             "bash - -c 'ch?la -p x'",
         ]);
+    }
+
+    #[test]
+    fn fu_244_letters_that_take_arguments_are_ambiguous() {
+        // mksh -T takes a tty, ksh93 -R takes a file: neither may be skipped as a plain option.
+        p5d_expect_unproven(&[
+            "mksh -T x -c 'ch?la -p x'",
+            "mksh -T x 'ch?la -p x'",
+            "ksh -R x -c 'ch?la -p x'",
+            "ksh -R a 'ch?la -p x'",
+            "bash -T x -c 'ch?la -p x'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_expansions_in_option_slots_stay_ambiguous() {
+        p5d_expect_unproven(&[
+            "bash \"`echo -c`\" 'ch?la -p x'",
+            "bash --rcfile $F 'ch?la -p x'",
+            "bash --rcfile $F -c 'ch?la -p x'",
+            "bash --rcfile ./x* -c 'ch?la -p x'",
+            // An early ambiguity must not be lost to a later, narrower one.
+            "bash $A 'ch?la -p x' sh $B",
+            "bash $A 'ch?la -p x' sh -x $B",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_scan_stays_linear() {
+        // A shell word that is an option argument must not start its own walk over
+        // the rest of the line (it used to: quadratic).
+        use std::time::{Duration, Instant};
+        let n = 10_000;
+        let cases = [
+            format!("bash{}", " -o sh".repeat(n)),
+            format!("bash{}", " -o bash".repeat(n)),
+            format!("bash{}", " --rcfile sh".repeat(n)),
+            format!("sh{}", " sh".repeat(n * 2)),
+            format!("sh{}", " -x sh".repeat(n)),
+            format!("bash{}", " -O sh".repeat(n)),
+            format!("bash{} ./x.sh", " -o sh".repeat(n)),
+            format!("bash{} -c x", " --rcfile sh".repeat(n)),
+            format!("bash{} $X", " -o sh".repeat(n)),
+            format!("bash -c x{}", " bash -c x".repeat(n)),
+        ];
+        for command in cases {
+            let start = Instant::now();
+            let _ = super::irreversible_action("bash", &serde_json::json!({ "command": command }));
+            let took = start.elapsed();
+            assert!(
+                took < Duration::from_secs(2),
+                "{took:?} for a {} byte command starting {:?}",
+                command.len(),
+                &command[..24]
+            );
+        }
     }
 
     #[test]
@@ -4935,39 +5039,6 @@ mod tests {
     // payload positional; nothing may ever be approvable.
     #[test]
     fn fu_244_exhaustive_prefix_enumeration() {
-        const ALPHABET: [&str; 31] = [
-            "-c",
-            "-o",
-            "-O",
-            "+o",
-            "+O",
-            "-",
-            "--",
-            "+",
-            "-x",
-            "-xc",
-            "-cx",
-            "-oc",
-            "-co",
-            "-Oc",
-            "-cO",
-            "--rcfile",
-            "--init-file",
-            "pipefail",
-            "./x.sh",
-            "-s",
-            "-i",
-            "-c1",
-            "-l",
-            "-lc",
-            "-e",
-            "+x",
-            "+c",
-            "-sc",
-            "-O1",
-            "--norc",
-            "x1",
-        ];
         const PAYLOAD: &str = "'ch?la -p x'";
         // Some(true) when the payload is provably not a command string.
         fn positional(shell: &str, seq: &[&str]) -> bool {
@@ -5062,6 +5133,69 @@ mod tests {
             failures.len(),
             failures[..failures.len().min(20)].join("\n")
         );
+    }
+
+    // Manual cross-check against the shells installed on this machine:
+    //   cargo test -p chela-policy fu_244_real_shells -- --ignored --nocapture
+    // Every sequence (0 to 2 words from ALPHABET, then `echo MARK`) that really prints
+    // MARK must not be None for the same sequence with the glob payload.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "runs real shells found on PATH"]
+    fn fu_244_real_shells_agree_with_the_policy() {
+        use std::process::{Command, Stdio};
+        let dir = std::env::temp_dir().join(format!("chela-policy-shells-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["x.sh", "pipefail"] {
+            std::fs::write(dir.join(file), "echo SCRIPT\n").unwrap();
+        }
+        let mut seqs: Vec<Vec<&str>> = vec![vec![]];
+        for &a in &ALPHABET {
+            seqs.push(vec![a]);
+            seqs.extend(ALPHABET.iter().map(|&b| vec![a, b]));
+        }
+        let (mut ran, mut checked, mut misses) = (0_usize, 0_usize, Vec::new());
+        for shell in ["bash", "sh", "dash", "zsh", "ksh", "mksh", "/bin/bash"] {
+            let probe = Command::new(shell)
+                .arg("-c")
+                .arg("echo MARK")
+                .stdin(Stdio::null())
+                .output();
+            if !probe.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "MARK") {
+                eprintln!("skipping {shell}: not installed");
+                continue;
+            }
+            for seq in &seqs {
+                let out = Command::new(shell)
+                    .args(seq)
+                    .arg("echo MARK")
+                    .current_dir(&dir)
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .unwrap();
+                checked += 1;
+                if !String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .any(|l| l == "MARK")
+                {
+                    continue;
+                }
+                ran += 1;
+                let command = format!("{shell} {} 'ch?la -p x'", seq.join(" "));
+                let got =
+                    super::irreversible_action("bash", &serde_json::json!({"command": command}));
+                if got.is_none() {
+                    misses.push(command);
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        eprintln!(
+            "real shells: {checked} runs, {ran} executed the payload, {} missed",
+            misses.len()
+        );
+        assert!(misses.is_empty(), "{:#?}", &misses[..misses.len().min(30)]);
     }
 
     #[test]

@@ -1039,7 +1039,8 @@ Unproven shapes include path-qualified and mixed-case launches, assignment prefi
 command lists, quoted or escaped command names, and agent names passed to recognized
 launchers in the same simple command (such as `env`, `bash -c`, `time`, `timeout`,
 `xargs`, `npx`, `caffeinate`, `script`, `gtimeout`, `unbuffer`, `ionice`, `chrt`,
-`taskset`, `flock`, `arch` or `systemd-run`), and to `cargo run|r`, `npm exec|x`,
+`taskset`, `flock`, `arch` or `systemd-run`), and to `cargo run|r` (flagged on purpose, including `cargo run -p chela -- --help`,
+because it launches the agent binary), `npm exec|x`,
 `pnpm exec|dlx`, `yarn exec|dlx`, `bun x` or `pipx run`. Like `time` and `nice`, these
 launchers scan every argument, so `caffeinate -i cargo test -p chela` is unproven too. Also unproven: an agent name in
 one stage of a pipeline whose later stage is a shell reading commands from stdin
@@ -1051,15 +1052,18 @@ scanning is switched off for later words only when the whole prefix is unambiguo
 clusters of known letters (no digits), `-o`/`+o` (and `-O`/`+O`, except in zsh where they
 take none) followed by an option name (`[A-Za-z0-9_][A-Za-z0-9_.-]*`),
 `--rcfile`/`--init-file` followed by a plain path that does not start with `-` or `+`, a few
-known long options (`--norc`, `--posix`, …), or a lone `--`, followed by a plain operand
-(no `$`, backtick, glob or brace). Then the operand is the command string under `-c` (and
+known long options (`--norc`, `--posix`, …), or a lone `--`, followed by a plain operand. A
+plain word has no `$` or backtick, and an unquoted one only uses `[A-Za-z0-9_./:@%+,=-]`, so
+a quoted glob is accepted as a literal file name while an unquoted `*`, `?`, `{`, `~` or `\`
+makes the word ambiguous. Option letters that take an argument in some shell (mksh `-T`,
+ksh93 `-R`) are not known letters. Then the operand is the command string under `-c` (and
 for `ksh`, whose ksh93 runs it, always) and every later word, such as a `-lc` after a script
 operand, after `--` or after the command string, is positional and not scanned. Any other
 word before that point makes the prefix ambiguous: a lone `-` or `+`, digits in a cluster,
 an unknown letter or long option, an option without a name or with a dash-led argument, an
 empty or expanded word. Every word from the first ambiguous one on is then scanned as a
-command string, so these shapes stay unproven as before, or
-stricter. The evidence
+command string, and a pipeline stage that is such a shell is assumed to read stdin, so
+these shapes stay unproven as before, or stricter. The evidence
 check also covers package names, bounded literal and brace expansions, and possible
 glob matches in command words or launcher arguments. Unsupported grammar (including
 unquoted `${…}`) uses a conservative line-wide check. Inert arguments on simple
