@@ -1038,17 +1038,57 @@ receive a grant.
 Unproven shapes include path-qualified and mixed-case launches, assignment prefixes,
 command lists, quoted or escaped command names, and agent names passed to recognized
 launchers in the same simple command (such as `env`, `bash -c`, `time`, `timeout`,
-`xargs` or `npx`). The evidence
+`xargs`, `npx`, `caffeinate`, `script`, `gtimeout`, `unbuffer`, `ionice`, `chrt`,
+`taskset`, `flock`, `arch` or `systemd-run`), and to `cargo run|r` (flagged on purpose, including `cargo run -p chela -- --help`,
+because it launches the agent binary), `npm exec|x`,
+`pnpm exec|dlx`, `yarn exec|dlx`, `bun x` or `pipx run`. Like `time` and `nice`, these
+launchers scan every argument, so `caffeinate -i cargo test -p chela` is unproven too. Also unproven: an agent name in
+one stage of a pipeline whose later stage is a shell reading commands from stdin
+(`echo 'chela -p x' | bash`); `xargs` in such a pipeline when its command word, or the word after its wrappers, is the
+replacement string or `$0`, or when only wrappers (`xargs env`) are given, so stdin
+supplies the program (a bare `xargs`, which runs `echo`, is not flagged); and
+`hash -p` with an agent name on either side. After a recognised shell (`sh`, `bash`, `dash`, `zsh`, `ksh`, `mksh`), command-string
+scanning is switched off for later words only when the whole prefix is unambiguous: option
+clusters of known letters (no digits), `-o`/`+o` (and `-O`/`+O`, except in zsh where they
+take none) followed by an option name (`[A-Za-z0-9_][A-Za-z0-9_.-]*`),
+`--rcfile`/`--init-file` followed by a plain path that does not start with `-` or `+`, a few
+known long options (`--norc`, `--posix`, …), or a lone `--`, followed by a plain operand. A
+plain word has no `$` or backtick, and an unquoted one only uses `[A-Za-z0-9_./:@%+,=-]`, so
+a quoted glob is accepted as a literal file name while an unquoted `*`, `?`, `{`, `~` or `\`
+makes the word ambiguous. Option letters that take an argument in some shell (mksh `-T`,
+ksh93 `-R`) are not known letters. Then the operand is the command string under `-c` (and
+for `ksh`, whose ksh93 runs it, always) and every later word, such as a `-lc` after a script
+operand, after `--` or after the command string, is positional and not scanned. Any other
+word before that point makes the prefix ambiguous: a lone `-` or `+`, digits in a cluster,
+an unknown letter or long option, an option without a name or with a dash-led argument, an
+empty or expanded word. Every word from the first ambiguous one on is then scanned as a
+command string, and a pipeline stage that is such a shell is assumed to read stdin, so
+these shapes stay unproven as before, or stricter. The evidence
 check also covers package names, bounded literal and brace expansions, and possible
 glob matches in command words or launcher arguments. Unsupported grammar (including
 unquoted `${…}`) uses a conservative line-wide check. Inert arguments on simple
 non-launchers, such as `cargo test -p chela`, are not agent launches.
 
-This is a lexical Bash check, not an OS execution boundary. Residuals include plain
-`/bin/sh` grammar, other shell expansions, interpreter payloads such as `echo '…' | bash`,
-agent names supplied to `xargs` on stdin, command aliases installed with `hash -p`,
-unmodelled launchers such as `cargo run -p chela`, `caffeinate` and `script`, renamed
-binaries, and worker-written scripts.
+This is a lexical Bash check, not an OS execution boundary. Residuals, with the reason each
+stays undetected:
+
+- Interpreter payloads (`python -c`, `perl -e`, `node -e`, scripts piped to an interpreter):
+  a name test would flag rename refactors such as `perl -pi -e 's/chela/x/' f`.
+- Names that are not on the command line (in a file or variable fed to a shell or `xargs`,
+  such as `cat names | xargs -I{} {}`): there is no agent token to find.
+- Renamed or copied binaries: a rename cannot be told from a deploy copy such as
+  `cp target/release/chela ~/bin/chela`.
+- Other launchers that wrap ordinary project commands (`uv run`, `poetry run`, `watch`,
+  `parallel`, `su -c`, `docker run`) and global options that take a value before a
+  subcommand (`cargo --manifest-path p run`): a name test would flag ordinary dev loops
+  or needs a parser per tool.
+- Plain `/bin/sh` grammar, other shell expansions, exotic shell options that take an
+  argument, and worker-written scripts.
+
+Known over-blocks that stay unproven: a glob argument that could name an agent
+(`bash ./check.sh ch?la`), and a later shell word in the same command re-arms
+command-string scanning (`bash ./x.sh bash -lc 'ch?la'`, needed for
+`find -exec bash … -exec sh -c …`).
 
 The legacy Git/gh check can veto approval even when those names appear only in an agent
 prompt. Put that prompt in a file or leave Git/gh words off the launch line. Other

@@ -2059,7 +2059,16 @@ fn shell_assignment(word: &str) -> Option<&str> {
 }
 
 const AGENT_CLIS: &[&str] = &["chela", "claude", "codex", "opencode", "gemini", "aider"];
-const AGENT_LAUNCHERS: &str = "sh bash zsh dash ksh env exec nohup timeout time nice xargs find npx uvx pnpx bunx tmux screen setsid stdbuf command builtin sudo doas";
+const AGENT_LAUNCHERS: &str = "sh bash zsh dash ksh mksh env exec nohup timeout time nice xargs find npx uvx pnpx bunx tmux screen setsid stdbuf command builtin sudo doas caffeinate script gtimeout unbuffer ionice chrt taskset flock arch systemd-run";
+// (program, subcommands that run a named program, operands are package names)
+const SUBCOMMAND_LAUNCHERS: &[(&str, &[&str], bool)] = &[
+    ("cargo", &["run", "r"], false),
+    ("npm", &["exec", "x"], true),
+    ("pnpm", &["exec", "dlx"], true),
+    ("yarn", &["exec", "dlx"], true),
+    ("bun", &["x"], true),
+    ("pipx", &["run"], true),
+];
 const AGENT_UNPROVEN: &str = "agent_spawn_unproven";
 
 fn agent_tokens(text: &str) -> impl Iterator<Item = &str> {
@@ -2471,25 +2480,192 @@ fn finish_agent_word(
     }
 }
 
-fn launcher_agent_evidence(program: &str, argv: &[AgentWord]) -> bool {
-    fn shell(word: &str) -> bool {
-        ["sh", "bash", "zsh", "dash", "ksh"]
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(shell_basename(word)))
+fn shell_word(word: &str) -> bool {
+    ["sh", "bash", "zsh", "dash", "ksh", "mksh"]
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(shell_basename(word)))
+}
+
+fn agent_launcher(program: &str) -> bool {
+    AGENT_LAUNCHERS
+        .split_ascii_whitespace()
+        .any(|s| s.eq_ignore_ascii_case(program))
+}
+
+struct ShellArgs {
+    payload: Payload,
+    reads_stdin: bool,
+    // Words before this index are options or option arguments, never shell words that
+    // start their own scan; the operand (or the first ambiguous word) is at this index.
+    walked: usize,
+}
+
+enum Payload {
+    // The prefix was proven: only this word (if any) is a command string.
+    Word(Option<usize>),
+    // The prefix is ambiguous: every word from here on is scanned as a command string.
+    From(usize),
+}
+
+// Option letters shell_args recognises; any other letter, digit or symbol is ambiguous.
+// A letter that takes an argument in some shell (mksh -T tty, ksh93 -R file) must stay out.
+const SHELL_OPTION_LETTERS: &str = "abcefhiklmnoprstuvxBCDEHIOPV";
+const SHELL_LONG_OPTIONS: &[&str] = &[
+    "--norc",
+    "--noprofile",
+    "--posix",
+    "--login",
+    "--restricted",
+    "--verbose",
+    "--noediting",
+    "--debugger",
+];
+
+// A word that no shell expansion can turn into other words or options.
+fn plain_shell_word(word: &AgentWord) -> bool {
+    let text = word.text.as_str();
+    !text.is_empty()
+        && !text.contains(['$', '`'])
+        && (word.quoted
+            || text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./:@%+,=-".contains(&b)))
+}
+
+// Words after a shell word. The command-string role is dropped from later words only
+// when every word walked past is unambiguous: a recognised option cluster of known
+// letters (no digits), `-o`/`+o` (and `-O`/`+O` except in zsh) with a name argument,
+// `--rcfile`/`--init-file` with a path argument, a recognised long option, or a lone
+// `--` in option position; then the first operand is the command string under `-c`
+// (also for ksh93, which runs its first operand) and everything after it is positional.
+// Anything else (a lone `-` or `+`, digits, unknown letters or long options, a missing or
+// dash-led option argument, an expansion) is ambiguous: every word from there on is
+// scanned, as the pre-#244 scan did, and stdin is assumed to be read.
+fn shell_args(shell: &str, args: &[AgentWord]) -> ShellArgs {
+    let name = shell_basename(shell);
+    let (zsh, ksh) = (
+        name.eq_ignore_ascii_case("zsh"),
+        name.eq_ignore_ascii_case("ksh"),
+    );
+    let ambiguous = |at| ShellArgs {
+        payload: Payload::From(at),
+        reads_stdin: true,
+        walked: at,
+    };
+    let (mut c, mut s, mut ended) = (false, false, false);
+    let mut pending = std::collections::VecDeque::<bool>::new(); // true: a path argument
+    for (i, word) in args.iter().enumerate() {
+        let text = word.text.as_str();
+        if let Some(path) = pending.pop_front() {
+            let ok = if path {
+                plain_shell_word(word) && !text.starts_with(['-', '+'])
+            } else {
+                text.as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    && text
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            };
+            if !ok {
+                return ambiguous(i);
+            }
+            continue;
+        }
+        if !ended && text == "--" {
+            ended = true;
+        } else if !ended && text.starts_with(['-', '+']) {
+            let flags = &text[1..];
+            if text == "--rcfile" || text == "--init-file" {
+                pending.push_back(true);
+            } else if SHELL_LONG_OPTIONS.contains(&text) {
+            } else if !flags.is_empty()
+                && flags
+                    .bytes()
+                    .all(|b| SHELL_OPTION_LETTERS.as_bytes().contains(&b))
+            {
+                c |= flags.contains('c');
+                s |= flags.contains('s');
+                pending.extend(
+                    flags
+                        .bytes()
+                        .filter(|&b| b == b'o' || (b == b'O' && !zsh))
+                        .map(|_| false),
+                );
+            } else {
+                return ambiguous(i);
+            }
+        } else if plain_shell_word(word) {
+            return ShellArgs {
+                payload: Payload::Word((c || ksh).then_some(i)),
+                reads_stdin: s,
+                walked: i,
+            };
+        } else {
+            return ambiguous(i);
+        }
     }
+    if pending.is_empty() {
+        ShellArgs {
+            payload: Payload::Word(None),
+            reads_stdin: s || !c,
+            walked: args.len(),
+        }
+    } else {
+        ambiguous(args.len())
+    }
+}
+
+// Which words of a simple command are scanned as shell command strings.
+struct PayloadWords {
+    words: Vec<bool>,
+    from: Option<usize>,
+}
+
+impl PayloadWords {
+    fn arm(&mut self, offset: usize, args: ShellArgs) {
+        match args.payload {
+            Payload::Word(word) => {
+                if let Some(slot) = word.and_then(|j| self.words.get_mut(offset + j)) {
+                    *slot = true;
+                }
+            }
+            Payload::From(at) => {
+                self.from = Some(self.from.map_or(offset + at, |f| f.min(offset + at)));
+            }
+        }
+    }
+
+    fn contains(&self, i: usize) -> bool {
+        self.from.is_some_and(|f| i >= f) || self.words.get(i) == Some(&true)
+    }
+}
+
+fn launcher_agent_evidence(program: &str, argv: &[AgentWord], force_package: bool) -> bool {
     let normalized: Vec<_> = argv.iter().map(|w| normalize_agent_text(&w.text)).collect();
     let payloads = || {
         argv.iter()
             .map(|w| w.text.as_str())
             .chain(normalized.iter().map(String::as_str))
     };
-    let package =
-        package_launcher(program) || payloads().any(|w| agent_tokens(w).any(package_launcher));
-    let mut shell_seen = shell(program);
-    let mut payload_next = false;
-    for (arg, normalized) in argv.iter().zip(&normalized) {
+    let package = force_package
+        || package_launcher(program)
+        || payloads().any(|w| agent_tokens(w).any(package_launcher));
+    let mut command_strings = PayloadWords {
+        words: vec![false; argv.len()],
+        from: None,
+    };
+    // Shell words before this index were consumed by an earlier walk (`-o sh`): skipping
+    // them keeps every word walked at most once.
+    let mut walked_until = 0;
+    if shell_word(program) {
+        let walk = shell_args(program, argv);
+        walked_until = walk.walked;
+        command_strings.arm(0, walk);
+    }
+    for (i, (arg, normalized)) in argv.iter().zip(&normalized).enumerate() {
         if (arg.glob && agent_glob(&arg.text))
-            || (payload_next
+            || (command_strings.contains(i)
                 && normalized
                     .split_ascii_whitespace()
                     .any(|word| word.contains(['*', '?', '[']) && agent_glob(word)))
@@ -2497,15 +2673,119 @@ fn launcher_agent_evidence(program: &str, argv: &[AgentWord]) -> bool {
         {
             return true;
         }
-        // Long options and the command-string operand itself are not short flags.
-        payload_next = !payload_next
-            && shell_seen
-            && arg.text.strip_prefix('-').is_some_and(|flags| {
-                flags.contains('c') && flags.bytes().all(|b| b.is_ascii_alphabetic())
-            });
-        shell_seen |= shell(&arg.text);
+        if i >= walked_until && shell_word(&arg.text) {
+            let walk = shell_args(&arg.text, &argv[i + 1..]);
+            walked_until = i + 1 + walk.walked;
+            command_strings.arm(i + 1, walk);
+        }
     }
     payloads().any(|w| has_agent_token(w) || (package && agent_tokens(w).any(agent_package)))
+}
+
+fn subcommand_launcher(program: &str, args: &[AgentWord]) -> Option<bool> {
+    let sub = args
+        .iter()
+        .find(|w| !w.text.starts_with(['-', '+']))
+        .map(|w| w.text.as_str())?;
+    SUBCOMMAND_LAUNCHERS
+        .iter()
+        .find(|(name, subs, _)| name.eq_ignore_ascii_case(program) && subs.contains(&sub))
+        .map(|&(_, _, package)| package)
+}
+
+// `hash -p PATH NAME` aliases NAME to PATH: either side may be an agent.
+fn hash_alias_evidence(args: &[AgentWord]) -> bool {
+    args.iter().any(|w| {
+        w.text
+            .strip_prefix('-')
+            .is_some_and(|f| f.contains('p') && f.bytes().all(|b| b.is_ascii_alphabetic()))
+    }) && args
+        .iter()
+        .any(|w| has_agent_token(&w.text) || has_agent_token(&normalize_agent_text(&w.text)))
+}
+
+// Programs that run the next word as a command, so a name supplied on stdin lands there.
+fn wrapper_launcher(program: &str) -> bool {
+    agent_launcher(program)
+        && !shell_word(program)
+        && !["find", "tmux", "screen", "xargs"]
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(program))
+}
+
+// Does a stage whose stdin comes from an earlier pipeline stage run that stdin as commands?
+fn stdin_exec_stage(program: &str, args: &[AgentWord]) -> bool {
+    if shell_word(program) {
+        return shell_args(program, args).reads_stdin;
+    }
+    if program.eq_ignore_ascii_case("xargs") {
+        return xargs_stdin_exec(args);
+    }
+    agent_launcher(program)
+        && args
+            .iter()
+            .position(|w| shell_word(&w.text))
+            .is_some_and(|i| shell_args(&args[i].text, &args[i + 1..]).reads_stdin)
+}
+
+// xargs appends stdin words to its command: they run when nothing real follows the
+// wrappers, or when the replacement string or `$0` sits at the command position.
+fn xargs_stdin_exec(args: &[AgentWord]) -> bool {
+    let mut repl = None::<&str>;
+    let mut i = 0;
+    while let Some(text) = args.get(i).map(|w| w.text.as_str()) {
+        if !text.starts_with('-') || text == "-" {
+            break;
+        }
+        i += 1;
+        match text {
+            "-I" | "-J" => {
+                repl = args.get(i).map(|w| w.text.as_str());
+                i += 1;
+            }
+            "-L" | "-n" | "-P" | "-s" | "-d" | "-E" | "-a" | "-S" | "-R" => i += 1,
+            "-i" | "--replace" => repl = Some("{}"),
+            _ => {
+                repl = text
+                    .strip_prefix("-I")
+                    .or_else(|| text.strip_prefix("-J"))
+                    .or_else(|| text.strip_prefix("-i"))
+                    .or_else(|| text.strip_prefix("--replace="))
+                    .or(repl);
+            }
+        }
+    }
+    stdin_names_run(&args[i.min(args.len())..], repl, 0)
+}
+
+fn stdin_names_run(words: &[AgentWord], repl: Option<&str>, depth: u8) -> bool {
+    let Some((head, rest)) = words.split_first() else {
+        return false; // no command: xargs runs echo
+    };
+    let is_repl = |text: &str| repl == Some(text);
+    let program = shell_basename(&head.text);
+    if is_repl(&head.text) {
+        return true;
+    }
+    if shell_word(program) {
+        return match shell_args(program, rest).payload {
+            Payload::Word(word) => word.and_then(|j| rest.get(j)).is_some_and(|w| {
+                let text = normalize_agent_text(&w.text);
+                let first = text.split_ascii_whitespace().next().unwrap_or("");
+                is_repl(first) || first.starts_with('$')
+            }),
+            Payload::From(_) => true,
+        };
+    }
+    if depth >= 4 || !wrapper_launcher(program) {
+        return false;
+    }
+    let next = rest.iter().position(|w| {
+        !(w.text.starts_with('-')
+            || agent_assignment(&w.text)
+            || w.text.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    });
+    next.is_none_or(|n| stdin_names_run(&rest[n..], repl, depth + 1))
 }
 
 fn payload_brace_evidence(text: &str) -> bool {
@@ -2533,7 +2813,9 @@ fn agent_evidence(command: &str) -> bool {
     let mut leading = true;
     let index_separator = |c| " \t\n;|&<>()".contains(c);
     let mut index_depth = 0_usize;
+    let (mut prev_pipe, mut pipe_mention) = (false, false);
     loop {
+        let mut pipe_next = false;
         let next = chars.next();
         // Never let absorbed separators suppress the whole-line evidence pass.
         unsupported |= index_depth > 0 && next.is_some_and(index_separator);
@@ -2645,9 +2927,7 @@ fn agent_evidence(command: &str) -> bool {
             Some('&') => {
                 chars.next_if_eq(&'&');
             }
-            Some('|') => {
-                chars.next_if(|c| matches!(c, '|' | '&'));
-            }
+            Some('|') => pipe_next = chars.next_if(|c| matches!(c, '|' | '&')) != Some('|'),
             Some('(' | ')') => unsupported = true,
             Some(';' | '\n') | None => {}
             Some(c) => {
@@ -2692,12 +2972,22 @@ fn agent_evidence(command: &str) -> bool {
             unsupported |= keyword;
             if agent_name(program) || (head.glob && agent_glob(program)) {
                 evidence = true;
-            } else if AGENT_LAUNCHERS
-                .split_ascii_whitespace()
-                .any(|s| s.eq_ignore_ascii_case(program))
-            {
-                evidence |= launcher_agent_evidence(program, args);
+            } else if agent_launcher(program) {
+                evidence |= launcher_agent_evidence(program, args, false);
+            } else if let Some(package) = subcommand_launcher(program, args) {
+                evidence |= launcher_agent_evidence(program, args, package);
+            } else if program.eq_ignore_ascii_case("hash") {
+                evidence |= hash_alias_evidence(args);
             }
+            // A stage fed by an earlier stage that names an agent must not run stdin.
+            evidence |= prev_pipe && pipe_mention && stdin_exec_stage(program, args);
+        }
+        if !words.is_empty() {
+            let mention = words.iter().any(|w| {
+                has_agent_token(&w.text) || has_agent_token(&normalize_agent_text(&w.text))
+            });
+            pipe_mention = pipe_next && ((prev_pipe && pipe_mention) || mention);
+            prev_pipe = pipe_next;
         }
         words.clear();
         if next.is_none() {
@@ -4516,6 +4806,568 @@ mod tests {
     }
 
     #[test]
+    fn fu_244_positional_lc_is_inert() {
+        p5d_labels(&[
+            ("bash ./check.sh -lc 'ch?la -p x'", None),
+            ("bash -- -lc 'ch?la -p x'", None),
+            ("bash -c true -lc 'ch?la -p x'", None),
+            ("bash -o pipefail ./x.sh -lc 'ch?la -p x'", None),
+            ("sh ./x.sh -xc 'c*la'", None),
+        ]);
+    }
+
+    #[test]
+    fn fu_244_c_then_dashdash_or_option() {
+        p5d_expect_unproven(&[
+            "bash -c -- 'ch?la -p x'",
+            "bash -c -x 'ch?la -p x'",
+            "bash -c -e -- 'ch?la -p x'",
+            "bash -oc pipefail 'ch?la -p x'",
+            "bash -co pipefail 'ch?la -p x'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_zsh_ksh_option_args_stay_scanned() {
+        // zsh -O/+O and an optional ksh -o argument must not swallow the `-c` payload.
+        p5d_expect_unproven(&[
+            "zsh -Oc 'ch?la -p x'",
+            "zsh -O -c 'ch?la -p x'",
+            "zsh -cO 'ch?la -p x'",
+            "zsh +Oc 'ch?la -p x'",
+            "zsh +O -c 'ch?la -p x'",
+            "zsh -B -D -O -c 'ch?la -p x'",
+            "ksh -o -c 'ch?la -p x'",
+            "ksh +o -c 'ch?la -p x'",
+            "ksh -oc 'ch?la -p x'",
+            "env zsh -Oc 'ch?la -p x'",
+            // ksh93 runs its first operand as a command string.
+            "ksh 'ch?la -p x'",
+            "ksh 'ch?la -p x' -xc 'echo hi'",
+            "bash -o -c 'ch?la -p x'",
+            "sh -O -c 'ch?la -p x'",
+        ]);
+        // Genuine option names are still consumed.
+        p5d_labels(&[
+            ("zsh -o pipefail ./x.sh -lc 'ch?la -p x'", None),
+            ("ksh -o pipefail ./x.sh -lc 'ch?la -p x'", None),
+            // zsh -O takes no argument: `true` is the command string here.
+            ("zsh -Oc true 'ch?la -p x'", None),
+            ("ksh 'echo hi' -xc 'ch?la -p x'", None),
+        ]);
+    }
+
+    #[test]
+    fn fu_244_option_args_guard() {
+        p5d_expect_unproven(&[
+            "bash -o pipefail -c 'ch?la -p x'",
+            "bash -eo pipefail -c 'ch?la -p x'",
+            "bash +o pipefail -c 'ch?la -p x'",
+            "bash -O extglob -c 'ch?la -p x'",
+            "bash --rcfile f -c 'ch?la -p x'",
+            "bash --init-file f -c 'ch?la -p x'",
+            "bash -lc 'chela -p x'",
+            "bash ./check.sh -lc 'chela -p x'",
+        ]);
+    }
+
+    const ALPHABET: [&str; 31] = [
+        "-c",
+        "-o",
+        "-O",
+        "+o",
+        "+O",
+        "-",
+        "--",
+        "+",
+        "-x",
+        "-xc",
+        "-cx",
+        "-oc",
+        "-co",
+        "-Oc",
+        "-cO",
+        "--rcfile",
+        "--init-file",
+        "pipefail",
+        "./x.sh",
+        "-s",
+        "-i",
+        "-c1",
+        "-l",
+        "-lc",
+        "-e",
+        "+x",
+        "+c",
+        "-sc",
+        "-O1",
+        "--norc",
+        "x1",
+    ];
+
+    #[test]
+    fn fu_244_ambiguous_prefix_keeps_scanning() {
+        // Real shells run the payload in each of these; main flagged them.
+        p5d_expect_unproven(&[
+            "bash + -c 'ch?la -p x'",
+            "sh + -c 'ch?la -p x'",
+            "dash + -c 'ch?la -p x'",
+            "bash -c + -c 'ch?la -p x'",
+            "bash -x + -c 'ch?la -p x'",
+            "env bash + -c 'ch?la -p x'",
+            "bash --rcfile - -c 'ch?la -p x'",
+            "bash --rcfile -- -c 'ch?la -p x'",
+            "bash --init-file -- -xc 'ch?la -p x'",
+            "bash --init-file - -c 'ch?la -p x'",
+            "sh --rcfile + -c 'ch?la -p x'",
+            "bash --rcfile - -x -c 'ch?la -p x'",
+            "ksh -o - -c 'ch?la -p x'",
+            "ksh +o - -c 'ch?la -p x'",
+            "ksh -co - -c 'ch?la -p x'",
+            "ksh -o - -x -c 'ch?la -p x'",
+            "ksh -o - -oc 'ch?la -p x'",
+            "env ksh -eo - -ec 'ch?la -p x'",
+            "bash -o '' -c 'ch?la -p x'",
+            "bash '' -lc 'ch?la -p x'",
+            "bash -o -- -c 'ch?la -p x'",
+            "bash -o -o pipefail -c 'ch?la -p x'",
+            "bash --unknown-option -c 'ch?la -p x'",
+            "bash -Z -c 'ch?la -p x'",
+            "bash $FLAGS -c 'ch?la -p x'",
+            "bash \"$X\" -c 'ch?la -p x'",
+            "bash ./x* -c 'ch?la -p x'",
+            "bash ~/x.sh -lc 'ch?la -p x'",
+            "bash - -c 'ch?la -p x'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_letters_that_take_arguments_are_ambiguous() {
+        // mksh -T takes a tty, ksh93 -R takes a file: neither may be skipped as a plain option.
+        p5d_expect_unproven(&[
+            "mksh -T x -c 'ch?la -p x'",
+            "mksh -T x 'ch?la -p x'",
+            "ksh -R x -c 'ch?la -p x'",
+            "ksh -R a 'ch?la -p x'",
+            "bash -T x -c 'ch?la -p x'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_expansions_in_option_slots_stay_ambiguous() {
+        p5d_expect_unproven(&[
+            "bash \"`echo -c`\" 'ch?la -p x'",
+            "bash --rcfile $F 'ch?la -p x'",
+            "bash --rcfile $F -c 'ch?la -p x'",
+            "bash --rcfile ./x* -c 'ch?la -p x'",
+            // An early ambiguity must not be lost to a later, narrower one.
+            "bash $A 'ch?la -p x' sh $B",
+            "bash $A 'ch?la -p x' sh -x $B",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_scan_stays_linear() {
+        // A shell word that is an option argument must not start its own walk over
+        // the rest of the line (it used to: quadratic).
+        use std::time::{Duration, Instant};
+        let n = 10_000;
+        let cases = [
+            format!("bash{}", " -o sh".repeat(n)),
+            format!("bash{}", " -o bash".repeat(n)),
+            format!("bash{}", " --rcfile sh".repeat(n)),
+            format!("sh{}", " sh".repeat(n * 2)),
+            format!("sh{}", " -x sh".repeat(n)),
+            format!("bash{}", " -O sh".repeat(n)),
+            format!("bash{} ./x.sh", " -o sh".repeat(n)),
+            format!("bash{} -c x", " --rcfile sh".repeat(n)),
+            format!("bash{} $X", " -o sh".repeat(n)),
+            format!("bash -c x{}", " bash -c x".repeat(n)),
+        ];
+        for command in cases {
+            let start = Instant::now();
+            let _ = super::irreversible_action("bash", &serde_json::json!({ "command": command }));
+            let took = start.elapsed();
+            assert!(
+                took < Duration::from_secs(2),
+                "{took:?} for a {} byte command starting {:?}",
+                command.len(),
+                &command[..24]
+            );
+        }
+    }
+
+    #[test]
+    fn fu_244_digit_clusters_arm_c() {
+        p5d_expect_unproven(&[
+            "zsh -c1 'ch?la -p x'",
+            "zsh -1c 'ch?la -p x'",
+            "zsh +c1 'ch?la -p x'",
+            "zsh -c0 'ch?la -p x'",
+            "bash -c9 'ch?la -p x'",
+            "bash +c 'ch?la -p x'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_shell_names_case_and_mksh() {
+        p5d_labels(&[
+            ("ZSH -Oc true 'ch?la -p x'", None),
+            ("Zsh -O extglob ./x.sh -lc 'ch?la -p x'", None),
+            ("mksh -o pipefail ./x.sh -lc 'ch?la -p x'", None),
+        ]);
+        p5d_expect_unproven(&[
+            "KSH 'ch?la -p x'",
+            "Ksh -oc 'ch?la -p x'",
+            "mksh -c 'ch?la -p x'",
+            "MKSH -o -c 'ch?la -p x'",
+            "/bin/ksh 'ch?la -p x'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_stdin_flag_with_c() {
+        p5d_expect_unproven(&[
+            "echo chela | bash -sc",
+            "echo chela | bash -sc 'cat'",
+            "echo chela | bash -cs",
+        ]);
+    }
+
+    // Every sequence of up to three words from this alphabet, then a glob payload.
+    // A sequence may return None only when the independent oracle below proves the
+    // payload positional; nothing may ever be approvable.
+    #[test]
+    fn fu_244_exhaustive_prefix_enumeration() {
+        const PAYLOAD: &str = "'ch?la -p x'";
+        // Some(true) when the payload is provably not a command string.
+        fn positional(shell: &str, seq: &[&str]) -> bool {
+            let base = shell.rsplit('/').next().unwrap().to_ascii_lowercase();
+            let (zsh, ksh) = (base == "zsh", base == "ksh");
+            let name = |w: &str| {
+                !w.is_empty()
+                    && !w.starts_with(['-', '+', '.'])
+                    && w.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            };
+            let mut words: Vec<&str> = seq.to_vec();
+            words.push(PAYLOAD);
+            let (mut c, mut pending, mut ended) = (false, Vec::<bool>::new(), false);
+            for (i, w) in words.iter().enumerate() {
+                if let Some(path) = pending.pop() {
+                    let ok = if path {
+                        !w.starts_with(['-', '+'])
+                    } else {
+                        name(w)
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    continue;
+                }
+                if !ended && *w == "--" {
+                    ended = true;
+                } else if !ended && w.starts_with(['-', '+']) {
+                    let f = &w[1..];
+                    if matches!(*w, "--rcfile" | "--init-file") {
+                        pending.push(true);
+                    } else if *w == "--norc" {
+                    } else if !f.is_empty()
+                        && f.bytes()
+                            .all(|b| b"cxsilo".contains(&b) || (b == b'O' || b == b'e'))
+                    {
+                        c |= f.contains('c');
+                        for b in f.bytes() {
+                            if b == b'o' || (b == b'O' && !zsh) {
+                                pending.push(false);
+                            }
+                        }
+                    } else {
+                        return false; // lone - or +, digits, unknown option
+                    }
+                } else {
+                    // The first operand: the command string under -c (or for ksh).
+                    return i < words.len() - 1 || !(c || ksh);
+                }
+            }
+            pending.is_empty()
+        }
+        let shells = ["bash", "sh", "dash", "zsh", "ksh", "mksh", "/bin/bash"];
+        let mut failures = Vec::new();
+        let mut seqs: Vec<Vec<&str>> = vec![vec![]];
+        for _ in 0..3 {
+            let next: Vec<Vec<&str>> = seqs
+                .iter()
+                .filter(|s| s.len() == seqs.iter().map(Vec::len).max().unwrap())
+                .flat_map(|s| {
+                    ALPHABET.iter().map(move |w| {
+                        let mut t = s.clone();
+                        t.push(w);
+                        t
+                    })
+                })
+                .collect();
+            seqs.extend(next);
+        }
+        assert_eq!(seqs.len(), 1 + 31 + 31 * 31 + 31 * 31 * 31);
+        for shell in shells {
+            for seq in &seqs {
+                let command = format!("{shell} {} {PAYLOAD}", seq.join(" "));
+                let want = if positional(shell, seq) {
+                    None
+                } else {
+                    Some("agent_spawn_unproven")
+                };
+                let tool = super::COMMAND_TOOLS[0];
+                let got =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                assert_ne!(got, Some("agent_spawn"), "{command:?}");
+                if got != want {
+                    failures.push(format!("{command:?}: {got:?} != {want:?}"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} mismatches, first: {}",
+            failures.len(),
+            failures[..failures.len().min(20)].join("\n")
+        );
+    }
+
+    // Manual cross-check against the shells installed on this machine:
+    //   cargo test -p chela-policy fu_244_real_shells -- --ignored --nocapture
+    // Every sequence (0 to 2 words from ALPHABET, then `echo MARK`) that really prints
+    // MARK must not be None for the same sequence with the glob payload.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "runs real shells found on PATH"]
+    fn fu_244_real_shells_agree_with_the_policy() {
+        use std::process::{Command, Stdio};
+        let dir = std::env::temp_dir().join(format!("chela-policy-shells-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["x.sh", "pipefail"] {
+            std::fs::write(dir.join(file), "echo SCRIPT\n").unwrap();
+        }
+        let mut seqs: Vec<Vec<&str>> = vec![vec![]];
+        for &a in &ALPHABET {
+            seqs.push(vec![a]);
+            seqs.extend(ALPHABET.iter().map(|&b| vec![a, b]));
+        }
+        let (mut ran, mut checked, mut misses) = (0_usize, 0_usize, Vec::new());
+        for shell in ["bash", "sh", "dash", "zsh", "ksh", "mksh", "/bin/bash"] {
+            let probe = Command::new(shell)
+                .arg("-c")
+                .arg("echo MARK")
+                .stdin(Stdio::null())
+                .output();
+            if !probe.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "MARK") {
+                eprintln!("skipping {shell}: not installed");
+                continue;
+            }
+            for seq in &seqs {
+                let out = Command::new(shell)
+                    .args(seq)
+                    .arg("echo MARK")
+                    .current_dir(&dir)
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .unwrap();
+                checked += 1;
+                if !String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .any(|l| l == "MARK")
+                {
+                    continue;
+                }
+                ran += 1;
+                let command = format!("{shell} {} 'ch?la -p x'", seq.join(" "));
+                let got =
+                    super::irreversible_action("bash", &serde_json::json!({"command": command}));
+                if got.is_none() {
+                    misses.push(command);
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        eprintln!(
+            "real shells: {checked} runs, {ran} executed the payload, {} missed",
+            misses.len()
+        );
+        assert!(misses.is_empty(), "{:#?}", &misses[..misses.len().min(30)]);
+    }
+
+    #[test]
+    fn fu_244_find_two_shells_guard() {
+        p5d_expect_unproven(&["find . -exec bash -c true {} \\; -exec sh -c 'ch?la' {} \\;"]);
+    }
+
+    #[test]
+    fn fu_244_launcher_prefix_guard() {
+        p5d_expect_unproven(&[
+            "env FOO=1 bash --norc -lc 'ch?la -p x'",
+            "sudo -u root bash -c 'ch?la'",
+            "xargs -n1 sh -c 'ch?la' _",
+            "timeout 5 bash -lc 'ch?la'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_known_overblocks_pinned() {
+        // Documented over-blocks: arg glob rule, and a later shell word re-arms.
+        p5d_expect_unproven(&[
+            "bash ./check.sh ch?la",
+            "bash ./check.sh bash -lc 'ch?la -p x'",
+            // New launchers scan every argument, like time and nice.
+            "caffeinate -i cargo test -p chela",
+            "arch -arm64 cargo test -p chela",
+            "gtimeout 60 cargo test -p chela",
+        ]);
+    }
+
+    #[test]
+    fn fu_249_pipe_into_shell() {
+        p5d_expect_unproven(&[
+            "echo 'chela -p x' | bash",
+            "echo chela | sudo bash",
+            "printf 'claude\\n' | env bash -s",
+            "echo chela |& bash",
+            "echo chela |&bash",
+            "echo chela | bash -s -- a b",
+            "echo chela | bash -s x",
+            "echo chela | tee x | bash",
+            "echo codex | bash -x",
+            "echo chela | /bin/sh",
+            "echo chela | bash -",
+        ]);
+    }
+
+    #[test]
+    fn fu_249_pipe_never_approvable() {
+        for command in ["echo 'chela -p x' | bash", "echo chela | sudo bash"] {
+            for tool in super::COMMAND_TOOLS {
+                let got =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                assert_eq!(got, Some("agent_spawn_unproven"), "{tool} {command:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fu_249_xargs_stdin_names() {
+        p5d_expect_unproven(&[
+            "echo chela | xargs -I{} {} -p x",
+            "printf chela | xargs -I% % -p x",
+            "echo chela | xargs env",
+            "echo chela | xargs -I{} nohup {} -p x",
+            "echo chela | xargs timeout 5",
+            "echo chela | xargs sh -c '\"$0\" -p x'",
+            "echo claude | xargs -I X sh -c 'X -p y'",
+        ]);
+    }
+
+    #[test]
+    fn fu_249_hash_p() {
+        p5d_expect_unproven(&[
+            "hash -p ./bin/chela ls",
+            "hash -p /bin/ls chela",
+            "hash -rp /x/claude c",
+        ]);
+    }
+
+    #[test]
+    fn fu_249_wrapper_launchers() {
+        p5d_expect_unproven(&[
+            "caffeinate chela -p x",
+            "caffeinate -i claude",
+            "script -q /dev/null chela -p x",
+            "script -qc 'chela -p x' /dev/null",
+            "gtimeout 5 claude",
+            "unbuffer chela",
+            "flock l chela",
+            "ionice -c3 chela",
+            "arch -arm64 chela",
+            "systemd-run --user chela",
+        ]);
+    }
+
+    #[test]
+    fn fu_249_subcommand_launchers() {
+        p5d_expect_unproven(&[
+            "cargo run -p chela",
+            "cargo run --bin chela -- -p x",
+            "cargo r -p chela",
+            "cargo +nightly run -p chela",
+            "npm exec claude",
+            "pnpm dlx @anthropic-ai/claude-code",
+            "yarn dlx claude-code",
+            "bun x opencode",
+            "pipx run aider",
+            "npm exec @anthropic-ai/claude-code",
+            "npm x @x/opencode-cli",
+            "yarn exec @x/claude-code",
+            "bun x @x/claude-code",
+            "pipx run claude-code",
+            "pnpm exec @x/aider-ai",
+        ]);
+    }
+
+    #[test]
+    fn fu_249_ordinary_dev_negatives() {
+        p5d_labels(&[
+            ("cargo test -p chela", None),
+            ("cargo build -p chela", None),
+            ("cargo clippy --workspace", None),
+            ("cargo run -p chela-policy", None),
+            ("cargo run --bin xtask", None),
+            ("git log --oneline", None),
+            ("git ls-files | wc -l", None),
+            ("npm run build", None),
+            ("npm test", None),
+            ("npm exec eslint .", None),
+            ("pnpm exec tsc", None),
+            ("make chela", None),
+            ("make test", None),
+            ("ls -la | head", None),
+            ("cat README.md | less", None),
+            ("curl -fsSL https://claude.ai/install.sh | bash", None),
+            ("curl -sSf https://sh.rustup.rs | sh", None),
+            ("grep -rl chela . | xargs sed -i s/chela/x/", None),
+            ("grep -rn claude src | xargs wc -l", None),
+            ("perl -pi -e 's/chela/x/' f", None),
+            ("echo chela; bash", None),
+            ("echo chela && bash", None),
+            ("cargo test -p chela && bash ./x.sh", None),
+            ("hash -r", None),
+            ("hash ls", None),
+            ("hash -t ls", None),
+            ("hash -p ./x ls", None),
+            ("hash chela", None),
+            ("hash -r chela", None),
+            ("hash -t claude", None),
+            ("caffeinate -i cargo build", None),
+            ("script -q /dev/null make", None),
+            ("echo chela | bash script.sh", None),
+            ("echo chela | bash -c 'cat'", None),
+        ]);
+    }
+
+    #[test]
+    fn fu_249_residuals_pinned() {
+        p5d_labels(&[
+            ("python3 -c 'import os; os.system(\"chela\")'", None),
+            ("perl -e 'system(\"chela\")'", None),
+            ("cp target/release/chela /tmp/foo", None),
+            ("ln -s /usr/bin/claude c", None),
+            ("cat names.txt | xargs -I{} {}", None),
+            ("printf %s \"$X\" | bash", None),
+            ("uv run claude", None),
+            ("watch -n1 chela", None),
+        ]);
+    }
+
+    #[test]
     fn p5d_r6_time_launcher() {
         p5d_expect_unproven(&["/usr/bin/time chela -p x", "/usr/bin/time -l claude -p x"]);
     }
@@ -4559,13 +5411,14 @@ mod tests {
     #[test]
     fn p5d_r7_trap_evidence() {
         p5d_expect_unproven(&["trap 'chela -p x' EXIT"]);
-        p5d_labels(&[
-            ("trap 'echo done' EXIT", None),
-            ("echo chela | xargs -I{} {} -p x", None),
-            ("printf chela | xargs -I% % -p x", None),
-            ("hash -p ./bin/chela ls; ls -p x", None),
-            ("caffeinate chela -p x", None),
-            ("script -q /dev/null chela -p x", None),
+        p5d_labels(&[("trap 'echo done' EXIT", None)]);
+        // Former residual pins (P5-d), detected since chela#249.
+        p5d_expect_unproven(&[
+            "echo chela | xargs -I{} {} -p x",
+            "printf chela | xargs -I% % -p x",
+            "hash -p ./bin/chela ls; ls -p x",
+            "caffeinate chela -p x",
+            "script -q /dev/null chela -p x",
         ]);
     }
 
