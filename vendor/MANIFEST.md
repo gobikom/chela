@@ -279,6 +279,7 @@ traceability.
 | crates/chela/src/lifetime.rs | Proactive one-shot watchdog and terminal publication (chela#999 PR-6a.1). Written fresh. No claw-code counterpart |
 | crates/chela/src/outcome.rs | Single-word one-shot outcome arbitration (chela#999 PR-6a.0). Written fresh. No claw-code counterpart |
 | crates/chela/src/outcome/spec_tests.rs | Exhaustive differential transition checker (chela#999 PR-6a.0 v2). Written fresh. No claw-code counterpart |
+| crates/chela/src/orchestrate_cli.rs | chela orchestrate --batch/--report (chela#43 P7): batch intake, settle observer over the supervisor loop, ledger-only report. Written fresh. No claw-code counterpart |
 | crates/chela/src/tasks_cli.rs | `chela tasks list/show` (chela#1388 P1-b): read-only task ledger view, cwd-scoped unless `--all-cwd`, redacted output, never a lease token or event payload. Written fresh. No claw-code counterpart |
 | crates/chela/src/supervisor_cli.rs | `chela supervisor run` (chela#43 P4-w): the production loop driving `Supervisor::tick` with `InProcessWorker` under the same `Ceiling` the subagent path computes; flag parsing, the generic `run_with`, the signal/grace exit (130), idle poll and ledger-error backoff. Written fresh. No claw-code counterpart |
 | crates/chela/src/msg.rs | `chela msg send/list/show/cancel` (chela#43 P2-c1): operator mailbox CLI; list/show read-only and cwd-scoped unless `--all-cwd` (a hidden id reads as absent), body only in `show` and redacted, send/cancel only through the mailbox API. Written fresh. No claw-code counterpart |

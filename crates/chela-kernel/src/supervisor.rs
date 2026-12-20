@@ -320,6 +320,7 @@ pub struct Supervisor<'a, W: Worker> {
     ledger: Ledger<'a>,
     ceiling: &'a Ceiling,
     worker: W,
+    worker_label: Option<String>,
     cfg: SupervisorConfig,
     cadence: &'a dyn CadenceClock,
     gate: Composed,
@@ -514,6 +515,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             ledger,
             ceiling,
             worker,
+            worker_label: None,
             cfg,
             cadence,
             gate: Composed::new(Vec::new()),
@@ -524,6 +526,13 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             #[cfg(test)]
             observation_stderr: None,
         })
+    }
+
+    /// Label the selected worker in the dispatch audit event (not proof of spawn).
+    #[must_use]
+    pub fn with_worker_label(mut self, label: String) -> Self {
+        self.worker_label = Some(label);
+        self
     }
 
     /// Install the `gate` consulted at the Dispatch and Accept points.
@@ -820,6 +829,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             "task_id": task_id,
             "attempt": attempt,
             "dispatch_id": dispatch_id.as_str(),
+            "worker": self.worker_label.as_deref().unwrap_or_else(|| self.worker.kind()),
         })
         .to_string();
         let key = format!("dispatch_started:{}", dispatch_id.as_str());
@@ -2330,6 +2340,47 @@ pub(crate) mod tests {
         assert_eq!(collects(&sup.worker), 1);
         assert_eq!(dispatches(&sup.worker), 1);
         assert_eq!(cancels(&sup.worker), 0);
+    }
+
+    #[test]
+    fn dispatch_started_records_worker_kind() {
+        assert_dispatch_worker(None, "fake");
+    }
+
+    #[test]
+    fn dispatch_started_records_worker_label() {
+        assert_dispatch_worker(Some("exec-claude:review"), "exec-claude:review");
+    }
+
+    fn assert_dispatch_worker(label: Option<&str>, expected: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut db = open(&path);
+        let clock = TestClock::new(1000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            result(WorkerStatus::Completed, "done", "ok"),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        if let Some(label) = label {
+            sup = sup.with_worker_label(label.into());
+        }
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let entries = ledger::events_of_kind(&open(&path), id, EventKind::DispatchStarted).unwrap();
+        assert_eq!(entries.len(), 1);
+        let p: serde_json::Value = serde_json::from_str(&entries[0].payload_json).unwrap();
+        assert_eq!(p["worker"], expected);
     }
 
     // ---- L3 ----

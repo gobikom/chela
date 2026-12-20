@@ -289,40 +289,34 @@ fn resolve_actor(arg: Option<&str>, redactor: &SecretRedactor) -> String {
     }
 }
 
-/// The decision recorded on an existing human verdict event for this exact point and blocked
-/// dispatch (`allow`, `deny` or `malformed`), or `None` when none exists. A read error is
-/// returned, never read as "no verdict".
-fn existing_human_decision(
-    ledger: &Ledger<'_>,
-    task_id: i64,
+/// First human verdict for the exact point and dispatch; rows are in ledger order.
+pub(crate) fn first_human_decision(
+    rows: &[ledger::PayloadEventRow],
     point: &str,
     dispatch_id: &str,
-) -> Result<Option<String>, LedgerError> {
-    let rows = ledger.events_for(task_id, EventKind::GateDecision)?;
-    Ok(rows.iter().find_map(|row| {
-        let payload = serde_json::from_str::<Value>(&row.payload_json).ok()?;
-        (payload.get("human").and_then(Value::as_bool) == Some(true)
-            && payload.get("point").and_then(Value::as_str) == Some(point)
-            && payload.get("approves_dispatch_id").and_then(Value::as_str) == Some(dispatch_id))
-        .then(|| {
-            match payload.get("decision").and_then(Value::as_str) {
+) -> Option<&'static str> {
+    rows.iter().find_map(|row| {
+        let p: Value = serde_json::from_str(&row.payload_json).ok()?;
+        (p["human"] == true && p["point"] == point && p["approves_dispatch_id"] == dispatch_id)
+            .then(|| match p["decision"].as_str() {
                 Some("allow") => "allow",
                 Some("deny") => "deny",
                 _ => "malformed",
-            }
-            .to_owned()
-        })
-    }))
+            })
+    })
 }
 
 /// Find the supervisor's `need_human` row for the exact point and dispatch.
-fn gate_asked_human(
-    ledger: &Ledger<'_>,
-    task_id: i64,
-    point: &str,
-    dispatch_id: &str,
+pub(crate) fn gate_request(
+    db: &rusqlite::Connection,
+    task: &TaskRow,
 ) -> Result<Option<Value>, LedgerError> {
-    let rows = ledger.events_for(task_id, EventKind::GateDecision)?;
+    let (point, dispatch_id) = match parse_gate_block(task.reason.as_deref().unwrap_or("")) {
+        GateBlock::Point { point, dispatch_id } => (point, dispatch_id),
+        GateBlock::Irreversible(dispatch_id) => ("irreversible", dispatch_id),
+        GateBlock::Other => return Ok(None),
+    };
+    let rows = ledger::events_of_kind(db, task.id, EventKind::GateDecision)?;
     Ok(rows.iter().rev().find_map(|row| {
         let p: Value = serde_json::from_str(&row.payload_json).ok()?;
         (p["human"] != true
@@ -335,7 +329,7 @@ fn gate_asked_human(
 
 /// A grant is recorded before launch. Require a later dispatch-start fact as well;
 /// the ledger cannot prove that the child actually ran the command.
-fn irreversible_repeat(
+pub(crate) fn irreversible_repeat(
     events: &[ledger::EventRow],
     rows: &[ledger::PayloadEventRow],
     request: &Value,
@@ -379,7 +373,7 @@ fn irreversible_repeat(
     })
 }
 
-fn irreversible_approval_check<'a>(
+pub(crate) fn irreversible_approval_check<'a>(
     request: &'a Value,
     visible_command: Option<&str>,
 ) -> Result<(), &'a str> {
@@ -526,9 +520,8 @@ fn run_decision(
     let reason = reason_arg
         .map(|s| sanitize_reason(&redactor.one_line_safe(&sanitize_reason(s))))
         .unwrap_or_default();
-    let mut ledger = Ledger::new(&mut db, &SystemClock);
     let decision = if allow { "allow" } else { "deny" };
-    let asked = match gate_asked_human(&ledger, id, point, dispatch_id) {
+    let asked = match gate_request(&db, &row) {
         Ok(Some(asked)) => asked,
         Ok(None) => {
             say(
@@ -563,7 +556,13 @@ fn run_decision(
             return ExitCode::TaskFailed;
         }
     }
-    let existing = match existing_human_decision(&ledger, id, point, dispatch_id) {
+    let mut ledger = Ledger::new(&mut db, &SystemClock);
+    let read_verdict = |ledger: &Ledger<'_>| {
+        ledger
+            .events_for(id, EventKind::GateDecision)
+            .map(|rows| first_human_decision(&rows, point, dispatch_id))
+    };
+    let existing = match read_verdict(&ledger) {
         Ok(existing) => existing,
         Err(e) => {
             say(
@@ -639,7 +638,7 @@ fn run_decision(
             Ok(ledger::Appended::Appended { .. }) => {}
             Ok(ledger::Appended::Duplicate { .. }) => {
                 // A concurrent command won the key: the first verdict wins too.
-                let recorded = match existing_human_decision(&ledger, id, point, dispatch_id) {
+                let recorded = match read_verdict(&ledger) {
                     Ok(recorded) => recorded,
                     Err(e) => {
                         say(
@@ -649,7 +648,7 @@ fn run_decision(
                         return ExitCode::TaskFailed;
                     }
                 };
-                let recorded = recorded.as_deref().unwrap_or("malformed");
+                let recorded = recorded.unwrap_or("malformed");
                 if recorded != decision {
                     say(
                         err,
@@ -854,23 +853,10 @@ fn show_text(
 ) -> Result<String, ledger::LedgerError> {
     let events = ledger::events(db, t.id)?;
     let irreversible = if t.status == TaskStatus::Blocked {
-        if let GateBlock::Irreversible(dispatch) =
-            parse_gate_block(t.reason.as_deref().unwrap_or(""))
-        {
+        if let Some(p) = gate_request(db, t)?.filter(|p| p["point"] == "irreversible") {
             let rows = ledger::events_of_kind(db, t.id, EventKind::GateDecision)?;
-            rows.iter()
-                .rev()
-                .filter_map(|row| serde_json::from_str::<Value>(&row.payload_json).ok())
-                .find(|p| {
-                    p["point"] == "irreversible"
-                        && p["decision"] == "need_human"
-                        && p["dispatch_id"] == dispatch
-                        && p["human"] != true
-                })
-                .map(|p| {
-                    let repeat = p["approvable"] == true && irreversible_repeat(&events, &rows, &p);
-                    (p, repeat)
-                })
+            let repeat = p["approvable"] == true && irreversible_repeat(&events, &rows, &p);
+            Some((p, repeat))
         } else {
             None
         }
@@ -958,6 +944,12 @@ fn show_text(
         ));
     }
     Ok(lines.join("\n"))
+}
+
+pub(crate) fn worker_label(payload: &Value, r: &SecretRedactor) -> String {
+    let mut label = r.one_line_safe(payload["worker"].as_str().unwrap_or("unknown"));
+    label.truncate(label.floor_char_boundary(64));
+    label
 }
 
 /// Never includes `lease_token`; `spec_json`/`result_json` only when `detail` (`show`).

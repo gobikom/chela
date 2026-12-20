@@ -760,7 +760,7 @@ fn p4c3_t10_exec_claude_completes_queued_task() {
     assert_eq!(out.status.code(), Some(0), "stderr: {err}");
     assert_no_legacy_roots(&sb, &out);
     assert!(
-        err.contains(&format!("task {id} completed")),
+        err.contains(&format!("task {id} finished")),
         "stderr: {err}"
     );
     let row = task_row(&sb, id);
@@ -1096,7 +1096,7 @@ fn p4c3_t17_require_confinement_spellings_match_the_canonical_switch() {
             "{value:?} must proceed; stderr: {err}"
         );
         assert!(
-            err.contains(&format!("task {id} completed")),
+            err.contains(&format!("task {id} finished")),
             "{value:?}: stderr: {err}"
         );
         assert_eq!(
