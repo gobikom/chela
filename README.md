@@ -700,6 +700,7 @@ chela sessions show <id> [--all-cwd] [--full]
 ```bash
 chela tasks list [--status S] [--batch B] [--queue Q] [--limit 1..1000] [--all-cwd] [--json]
 chela tasks show <id> [--all-cwd] [--json]
+chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]
 ```
 
 `chela tasks list` and `chela tasks show` read the task ledger in `sessions.db` read-only
@@ -731,6 +732,18 @@ A denial of the latest gate block fails the task
 with `gate_denied:human:<reason>` without launching a worker. Any other status or blocked
 reason is refused with no write. Irreversible approval authorizes one exact command in a later dispatch.
 
+`chela tasks cancel <id>` recovers a task stuck in a non-terminal state. It records one
+`X -> cancelled` ledger transition with its event (actor `human:<actor>`, defaulting as for
+`approve`; the sanitized, redacted `--reason`, default `cancelled by human`, is also the task's
+`reason`). `queued` and `blocked` tasks are always cancellable. A `leased` or `running` task is
+cancelled only when its lease has expired, or with `--force` (a lease with no recorded expiry
+also needs `--force`); a live lease is refused with exit 1 and no write. A forced cancel does
+not kill the worker: the supervisor sees the lost lease at its next heartbeat or completion,
+cancels the worker and discards its result. `done` and `failed` tasks are refused (exit 1);
+cancelling a `cancelled` task is a no-op (exit 0). The same cwd scope as `approve` applies.
+The liveness check and the cancel are separate statements, so a heartbeat in between makes the
+cancel behave like `--force`. Usage errors exit 10 like the other `tasks` commands.
+
 ภาษาไทย — `chela tasks list` และ `show` อ่าน task ledger ใน `sessions.db` แบบอ่านอย่างเดียว (ไม่สร้าง ไม่เขียน
 ไม่ล็อก) `list` แสดงงานละบรรทัด ใหม่สุดก่อน (ค่าเริ่มต้น 50) `show` เพิ่ม spec ผลลัพธ์ และ event
 เห็นเฉพาะงานที่ส่งจากไดเรกทอรีนี้เว้นแต่ใส่ `--all-cwd` ไม่พิมพ์ lease token หรือ payload ของ event
@@ -745,6 +758,7 @@ verdict แรกชนะ verdict ที่ขัดแย้งถูกปฏ
 ของ block ล่าสุดจากทุก gate สำหรับ Dispatch และ Accept ส่วน Irreversible ใช้ block ล่าสุดของ gate นั้น
 เช่น Dispatch block ที่มาทีหลังไม่ลบล้างการอนุมัติ Irreversible การอนุมัติ Accept ใช้ได้เฉพาะผลที่บันทึกไว้
 ของ dispatch ที่อนุมัติโดยไม่รัน worker ซ้ำ การปฏิเสธ block ล่าสุดทำให้งานล้มเหลวโดยไม่เปิด worker
+ส่วน `cancel` ยกเลิกงานที่ค้างอยู่: `queued`/`blocked` ยกเลิกได้เสมอ ส่วน `leased`/`running` ต้อง lease หมดอายุแล้วหรือใส่ `--force` (บันทึกเป็น event โดยมี actor `human:<actor>`)
 
 ## Orchestrator mode
 
@@ -770,8 +784,12 @@ Rerun the same file with the same worker to resume a batch. Changing membership,
 attempt limits or even whitespace inside a recorded spec requires a new batch ID.
 Worker binding checks dispatch history only: the worker can change before the first
 dispatch, and editing a named worker's binary or model affects undispatched work.
-Dispatch is one at a time **per process**; concurrent drivers of one batch are unsupported,
-not rejected. Exactly-once evidence concerns terminal **ledger transitions**, not external
+Dispatch is one at a time **per process**. A second `chela orchestrate --batch` on the same
+batch (canonical directory and `batch_id`) is refused before intake with exit `2` and
+`another chela orchestrate is driving batch ID (lock PATH); not driving`. The guard is an
+advisory `flock` on `orchestrate-locks/` next to `sessions.db`, held for the life of the
+process and released by the OS on exit or crash, so no lock goes stale. It assumes a local
+filesystem; other batches and `--report` are not affected. Exactly-once evidence concerns terminal **ledger transitions**, not external
 effects: reclaiming an expired lease can run the worker again.
 
 The batch emits progress on stderr, and a ledger report on stdout when settled.
@@ -781,7 +799,7 @@ work. Batch exit codes, in order of precedence where conditions overlap:
 | Exit | Meaning |
 | --- | --- |
 | `130` | Interrupted by a terminal signal. |
-| `2` | Usage/input error, membership/spec/worker mismatch, or unknown named worker. |
+| `2` | Usage/input error, membership/spec/worker mismatch, unknown named worker, or another driver already holds the batch lock. |
 | `1` | Startup failure or foreign-worker preflight refusal (before intake). |
 | `10` | Internal error, including five consecutive status read failures or an empty scope after intake. A report write or render failure after settlement also returns `10`, overriding the settled exit code. |
 | `7` | Settled with a gate waiting for a human, even if another task failed or is stuck. |
@@ -793,7 +811,8 @@ hint: `chela tasks approve ID` (add `--repeat` when requested) or
 `chela tasks deny ID --reason "why"`. The first recorded verdict wins; if it's already
 recorded but requeue did not finish, retry that verdict, not the opposite. Rerun the same
 batch file to resume. `stuck` means no actionable gate or no runnable attempts left;
-it is not a terminal transition and this release provides no CLI recovery.
+it is not a terminal transition; recover it with `chela tasks cancel ID`, then rerun the batch
+(the report counts it as `cancelled`, exit `1`).
 
 `chela orchestrate --report BATCH_ID [--json]` reads the same ledger projection without
 starting workers; it can show active work too. Exit `0` means rendered, `1` means missing
@@ -890,8 +909,10 @@ The default worker is `in-process`; `--claude-bin` is required for the built-in 
 worker and not allowed with other choices.
 
 `chela supervisor run` drives `Supervisor::tick` and leases tasks from the task ledger
-(`sessions.db`) for `--cwd` (canonicalized and made the process cwd and session root before
-children, sandbox and ledger resolve) and `--queue` (default `default`; 1..=256 bytes).
+(`sessions.db`) for `--cwd` (canonicalized and made the process cwd before children and the ledger
+resolve; with `in-process` the session root is pinned at the same point, before the sandbox
+resolves, while `exec-claude` and named workers resolve confinement first and pin the session
+root afterwards) and `--queue` (default `default`; 1..=256 bytes).
 With `in-process`, it uses `InProcessWorker` and the same `SubagentContext`/ceiling the
 interactive path computes for subagents. `exec-claude` and named workers use the foreign
 worker path. The command exits 0 on a normal exit, 130 on a terminal signal (SIGTERM/SIGINT;
