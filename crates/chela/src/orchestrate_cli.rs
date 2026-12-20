@@ -37,6 +37,7 @@ pub(crate) enum OrchestrateOptions {
         worker: WorkerChoice,
         bin: Option<PathBuf>,
         quiet: bool,
+        gate_file: Option<PathBuf>,
     },
     Report {
         id: String,
@@ -51,7 +52,7 @@ impl OrchestrateOptions {
         while let Some(flag) = args.next() {
             let value = match flag {
                 "--quiet" | "--json" => "",
-                "--batch" | "--report" | "--worker" | "--claude-bin" => args
+                "--batch" | "--report" | "--worker" | "--claude-bin" | "--gate-file" => args
                     .next()
                     .filter(|v| !v.is_empty() && (flag == "--report" || !v.starts_with("--")))
                     .ok_or_else(|| format!("chela orchestrate: {flag} requires a value"))?,
@@ -75,6 +76,7 @@ impl OrchestrateOptions {
                     worker,
                     bin,
                     quiet: flags.remove("--quiet").is_some(),
+                    gate_file: flags.remove("--gate-file").map(PathBuf::from),
                 }
             }
             (None, Some(id)) if valid_id(id) => Self::Report {
@@ -695,6 +697,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
             worker,
             bin,
             quiet,
+            gate_file,
         } => {
             let batch = match load_batch(&path, &worker) {
                 Ok(batch) => batch,
@@ -704,7 +707,32 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                     return diagnostic(&mut err, &pattern, ExitCode::PolicyBlock, &msg);
                 }
             };
-            let options = SupervisorCliOptions::for_batch(&batch.batch_id, worker, bin);
+            let mut options = SupervisorCliOptions::for_batch(&batch.batch_id, worker, bin);
+            let id = &batch.batch_id;
+            match gate_file
+                .as_deref()
+                .map(chela_kernel::gate_rules::load_rules)
+            {
+                None => {
+                    let _ = writeln!(
+                        err,
+                        "[chela] orchestrate {id}: gate: default (no --gate-file)"
+                    );
+                }
+                Some(Ok(rules)) => {
+                    let (n, id_str) = (
+                        rules.len(),
+                        chela_kernel::gate::Gate::id(&rules).to_string(),
+                    );
+                    let plural = if n == 1 { "" } else { "s" };
+                    let _ = writeln!(
+                        err,
+                        "[chela] orchestrate {id}: gate {id_str} ({n} rule{plural})"
+                    );
+                    options = options.with_gate(rules);
+                }
+                Some(Err(e)) => return diagnostic(&mut err, &pattern, ExitCode::PolicyBlock, &e),
+            }
             let mut hooks = Observer {
                 batch,
                 path: SessionStore::default_path(),

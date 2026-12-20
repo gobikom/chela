@@ -17,6 +17,7 @@ use chela_context::ledger::{Ledger, SystemClock};
 use chela_context::redactor::SecretRedactor;
 use chela_context::SessionStore;
 use chela_kernel::capability::{Ceiling, Enforces, Granted, Request};
+use chela_kernel::gate::Composed;
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::supervisor::{
     NudgePolicy, Supervisor, SupervisorConfig, SupervisorError, TickOutcome,
@@ -76,7 +77,7 @@ pub(crate) enum WorkerChoice {
 /// The parsed `chela supervisor run` flags.
 #[derive(Debug, PartialEq, Clone)]
 #[rustfmt::skip] // compact: chela crate LOC budget
-pub(crate) struct SupervisorCliOptions { cwd: Option<String>, queue: String, worker: WorkerChoice, claude_bin: Option<PathBuf>, once: bool, max_tasks: Option<u32>, idle_exit_secs: Option<u64>, poll_ms: u64, nudge_after_secs: Option<u64>, nudge_max: Option<u32> }
+pub(crate) struct SupervisorCliOptions { cwd: Option<String>, queue: String, worker: WorkerChoice, claude_bin: Option<PathBuf>, once: bool, max_tasks: Option<u32>, idle_exit_secs: Option<u64>, poll_ms: u64, nudge_after_secs: Option<u64>, nudge_max: Option<u32>, gate: Option<chela_kernel::gate_rules::RuleGate> }
 
 #[rustfmt::skip] // compact: chela crate LOC budget
 impl SupervisorCliOptions {
@@ -118,11 +119,13 @@ impl SupervisorCliOptions {
         if nudge_after_secs.is_some() != nudge_max.is_some() { return Err("--nudge-after-secs and --nudge-max must be given together".to_string()); }
         if queue.starts_with(ORCHESTRATE_PREFIX) { return Err("chela supervisor: queue prefix orchestrate: is reserved for chela orchestrate".into()); }
         worker.validate_bin(claude_bin.is_some())?;
-        Ok(Self { cwd, queue, worker, claude_bin, once, max_tasks, idle_exit_secs, poll_ms, nudge_after_secs, nudge_max })
+        Ok(Self { cwd, queue, worker, claude_bin, once, max_tasks, idle_exit_secs, poll_ms, nudge_after_secs, nudge_max, gate: None })
     }
 
+    pub(crate) fn with_gate(mut self, rules: chela_kernel::gate_rules::RuleGate) -> Self { self.gate = Some(rules); self }
+
     pub(crate) fn for_batch(id: &str, worker: WorkerChoice, claude_bin: Option<PathBuf>) -> Self {
-        Self { cwd: None, queue: format!("{ORCHESTRATE_PREFIX}{id}"), worker, claude_bin, once: false, max_tasks: None, idle_exit_secs: None, poll_ms: DEFAULT_POLL_MS, nudge_after_secs: None, nudge_max: None }
+        Self { cwd: None, queue: format!("{ORCHESTRATE_PREFIX}{id}"), worker, claude_bin, once: false, max_tasks: None, idle_exit_secs: None, poll_ms: DEFAULT_POLL_MS, nudge_after_secs: None, nudge_max: None, gate: None }
     }
 }
 
@@ -651,6 +654,7 @@ pub(crate) fn run_loop<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
         Err(error) => { say(stderr, redactor, &format!("chela supervisor: {error}")); return exit_for(token, SupervisorExit::Code(ExitCode::Internal)); }
     };
     if let Some(label) = label { supervisor = supervisor.with_worker_label(label); }
+    if let Some(rules) = &options.gate { supervisor = supervisor.with_gate(Composed::new(vec![Box::new(rules.clone())])); }
     if let (Some(secs), Some(max)) = (options.nudge_after_secs, options.nudge_max) {
         match NudgePolicy::new(secs.saturating_mul(1000), max) {
             Ok(policy) => supervisor = supervisor.with_nudge(policy),
@@ -1114,6 +1118,7 @@ mod tests {
                 poll_ms: 500,
                 nudge_after_secs: None,
                 nudge_max: None,
+                gate: None,
             }
         );
         let o = parse_line(
@@ -1133,6 +1138,7 @@ mod tests {
                 poll_ms: 250,
                 nudge_after_secs: None,
                 nudge_max: None,
+                gate: None,
             }
         );
         assert_eq!(parse_line("run --queue q1").unwrap().queue, "q1");

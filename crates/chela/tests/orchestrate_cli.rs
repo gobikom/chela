@@ -435,13 +435,12 @@ fn orchestrate_acceptance_trace() {
     no_legacy_roots(&sb, &err);
 }
 
-#[test]
-fn orchestrate_acceptance_native() {
+/// Native in-process fixture: a mock provider asks for an inert `git push`; `extra` is appended to the command.
+fn native_run(sb: &Sandbox, extra: &[&str]) -> ((i32, String, String), Vec<String>) {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let sb = Sandbox::new();
     let defs = sb.cwd.join(".claude/agents");
     fs::create_dir_all(&defs).unwrap();
     fs::write(defs.join("writer.md"), "---\nname: writer\ndescription: Writer fixture\ntools: Bash, done\nmodel: sonnet\n---\nUse the fixture tool only.\n").unwrap();
@@ -461,7 +460,7 @@ fn orchestrate_acceptance_native() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let stop = AtomicBool::new(false);
     let deadline = Instant::now() + Duration::from_secs(60);
-    let ((code, out, err), bodies) = std::thread::scope(|scope| {
+    let (result, bodies) = std::thread::scope(|scope| {
         let server = scope.spawn(|| {
             let mut bodies = Vec::new();
             while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
@@ -503,10 +502,11 @@ fn orchestrate_acceptance_native() {
             bodies
         });
         let run = Driver::spawn(
-            &sb,
+            sb,
             sb.command()
                 .args(["orchestrate", "--batch"])
                 .arg(&sb.batch)
+                .args(extra)
                 .env("CHELA_MODEL", "claude-opus-5")
                 .env("CLAUDE_CONFIG_HOME", sb.path("no-claude-store"))
                 .env("ANTHROPIC_BASE_URL", url)
@@ -517,6 +517,13 @@ fn orchestrate_acceptance_native() {
         stop.store(true, Ordering::Relaxed);
         (run, server.join().unwrap())
     });
+    (result, bodies)
+}
+
+#[test]
+fn orchestrate_acceptance_native() {
+    let sb = Sandbox::new();
+    let ((code, out, err), bodies) = native_run(&sb, &[]);
     assert!(!sb.cwd.join("ran.txt").exists());
     assert_eq!(
         code,
@@ -1388,4 +1395,322 @@ fn orchestrate_report_restart_safe() {
     line(&err, "chela orchestrate: no such batch unknown in this cwd");
     assert_eq!(code, 1);
     assert!(out.is_empty());
+}
+
+// ---- #257: operator gate file (`--gate-file`) ---------------------------------------------
+
+fn gate_file(sb: &Sandbox, body: &str) -> PathBuf {
+    let path = sb.path("rel.gate.toml");
+    fs::write(&path, body).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    path
+}
+
+const DENY_DISPATCH: &str =
+    "[[rule]]\npoint = \"dispatch\"\ndecision = \"deny\"\nreason = \"no dispatch today\"\n";
+
+fn gated(sb: &Sandbox, path: &Path) -> (i32, String, String) {
+    sb.drive(&["--gate-file", path.to_str().unwrap()])
+}
+
+/// Every `gate_decision` payload recorded for the sandbox ledger.
+fn gate_payloads(sb: &Sandbox) -> Vec<serde_json::Value> {
+    let db = sb.db();
+    let mut out = Vec::new();
+    for row in sb.rows() {
+        for event in ledger::events_of_kind(&db, row.id, EventKind::GateDecision).unwrap() {
+            out.push(serde_json::from_str(&event.payload_json).unwrap());
+        }
+    }
+    out
+}
+
+fn gate_id(stderr: &str) -> String {
+    let marker = "gate rules:";
+    let at = stderr
+        .find(marker)
+        .unwrap_or_else(|| panic!("no gate line: {stderr}"));
+    let id = stderr[at + 5..].split_whitespace().next().unwrap();
+    id.to_string()
+}
+
+#[test]
+fn orchestrate_gate_default_start_line_and_root_chain() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    let (code, _, err) = sb.drive(&[]);
+    assert_eq!(code, 0, "{err}");
+    line(
+        &err,
+        "[chela] orchestrate rel: gate: default (no --gate-file)",
+    );
+    let payloads = gate_payloads(&sb);
+    assert!(!payloads.is_empty());
+    assert!(payloads
+        .iter()
+        .all(|p| p["chain"] == serde_json::json!([]) && p["by"] == "default"));
+}
+
+#[test]
+fn orchestrate_gate_file_refusals_leave_no_trace() {
+    let long = "x".repeat(70 * 1024);
+    let many = "[[rule]]\npoint = \"dispatch\"\ndecision = \"allow\"\n".repeat(257);
+    // (label, contents, expected "line N" or None)
+    let cases: Vec<(&str, Vec<u8>, Option<&str>)> = vec![
+        ("bad toml", b"[[rule]\n".to_vec(), Some("line 1")),
+        (
+            "unknown key",
+            b"[[rule]]\npoint = \"dispatch\"\ndecision = \"deny\"\nwhen = \"x\"\n".to_vec(),
+            Some("line 4"),
+        ),
+        (
+            "unknown top key",
+            b"mode = \"strict\"\n".to_vec(),
+            Some("line 1"),
+        ),
+        (
+            "unknown point",
+            b"\n[[rule]]\npoint = \"launch\"\ndecision = \"deny\"\n".to_vec(),
+            Some("line 3"),
+        ),
+        (
+            "unknown decision",
+            b"[[rule]]\npoint = \"dispatch\"\ndecision = \"maybe\"\n".to_vec(),
+            Some("line 3"),
+        ),
+        (
+            "unknown action",
+            b"[[rule]]\npoint = \"irreversible\"\naction = \"git_pushh\"\ndecision = \"deny\"\n"
+                .to_vec(),
+            Some("line 3"),
+        ),
+        (
+            "action on dispatch",
+            b"[[rule]]\npoint = \"dispatch\"\naction = \"git_push\"\ndecision = \"deny\"\n"
+                .to_vec(),
+            Some("line 3"),
+        ),
+        (
+            "missing decision",
+            b"[[rule]]\npoint = \"dispatch\"\n".to_vec(),
+            Some("line 1"),
+        ),
+        ("no rules", b"# nothing\n".to_vec(), Some("line 1")),
+        ("too many rules", many.into_bytes(), None),
+        ("too big", long.into_bytes(), None),
+        ("not utf8", vec![0xff, 0xfe, b'\n'], None),
+    ];
+    for (label, body, wanted) in cases {
+        let sb = Sandbox::new();
+        sb.file(A);
+        let path = sb.path("rel.gate.toml");
+        fs::write(&path, &body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (code, out, err) = gated(&sb, &path);
+        assert_eq!(code, 2, "{label}: {out}{err}");
+        assert!(
+            err.contains("chela orchestrate: gate file"),
+            "{label}: {err}"
+        );
+        if let Some(wanted) = wanted {
+            assert!(err.contains(wanted), "{label}: wanted {wanted}: {err}");
+        }
+        assert!(
+            !sb.db_path().exists() && !sb.path("spawned").exists(),
+            "{label}: left a trace"
+        );
+    }
+}
+
+#[test]
+fn orchestrate_gate_file_refuses_unsafe_paths() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    let good = gate_file(&sb, DENY_DISPATCH);
+    let target = sb.path("target.toml");
+    fs::rename(&good, &target).unwrap();
+    let link = sb.path("link.toml");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let loose = sb.path("loose.toml");
+    fs::write(&loose, DENY_DISPATCH).unwrap();
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o666)).unwrap();
+    fs::create_dir(sb.path("dir.toml")).unwrap();
+    for (label, arg) in [
+        ("symlink", link.display().to_string()),
+        ("group/world writable", loose.display().to_string()),
+        ("directory", sb.path("dir.toml").display().to_string()),
+        ("missing", sb.path("absent.toml").display().to_string()),
+        ("relative", "rel.gate.toml".to_string()),
+    ] {
+        let (code, out, err) = sb.drive(&["--gate-file", &arg]);
+        assert_eq!(code, 2, "{label}: {out}{err}");
+        assert!(
+            err.contains("chela orchestrate: gate file") || err.contains("--gate-file"),
+            "{label}: {err}"
+        );
+        assert!(
+            !sb.db_path().exists() && !sb.path("spawned").exists(),
+            "{label}: left a trace"
+        );
+    }
+}
+
+#[test]
+fn orchestrate_gate_dispatch_deny_refuses_before_spawn() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    let path = gate_file(&sb, DENY_DISPATCH);
+    let (code, out, err) = gated(&sb, &path);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(!sb.path("spawned").exists(), "worker must not start");
+    let id = gate_id(&err);
+    assert!(
+        out.contains(&format!("gate dispatch deny (by {id})")),
+        "{out}"
+    );
+    assert!(gate_payloads(&sb)
+        .iter()
+        .all(|p| p["by"] == id.as_str() && p["chain"] == serde_json::json!([])));
+}
+
+#[test]
+fn orchestrate_gate_most_restrictive_rule_wins() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    let rules = "[[rule]]\npoint = \"dispatch\"\ndecision = \"allow\"\n[[rule]]\npoint = \"dispatch\"\ndecision = \"need_human\"\n[[rule]]\npoint = \"dispatch\"\ndecision = \"deny\"\n[[rule]]\npoint = \"dispatch\"\ndecision = \"allow\"\n";
+    let path = gate_file(&sb, rules);
+    let (code, out, err) = gated(&sb, &path);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(out.contains("gate dispatch deny"), "{out}");
+    assert!(!sb.path("spawned").exists());
+}
+
+#[test]
+fn orchestrate_gate_accept_need_human_waits_then_approve_resumes() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    let path = gate_file(
+        &sb,
+        "[[rule]]\npoint = \"accept\"\ndecision = \"need_human\"\nreason = \"review results\"\n",
+    );
+    let (code, out, err) = gated(&sb, &path);
+    assert_eq!(code, 7, "{out}{err}");
+    assert!(out.contains("gate accept need_human"), "{out}");
+    let id = sb.rows()[0].id.to_string();
+    assert!(out.contains(&format!("chela tasks approve {id}")), "{out}");
+    let (code, _, err) = sb.run(&["tasks", "approve", &id]);
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = gated(&sb, &path);
+    assert_eq!(code, 0, "{out}{err}");
+}
+
+#[test]
+fn orchestrate_gate_unmatched_rules_keep_default_and_name_the_file() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    let path = gate_file(
+        &sb,
+        "[[rule]]\npoint = \"irreversible\"\naction = \"git_push\"\ndecision = \"deny\"\n",
+    );
+    let (code, out, err) = gated(&sb, &path);
+    assert_eq!(code, 0, "{out}{err}");
+    let id = gate_id(&err);
+    assert!(
+        id.starts_with("rules:") && id.len() == "rules:".len() + 8,
+        "{id}"
+    );
+    assert!(err.contains(&format!("gate {id} (1 rule)")), "{err}");
+    line(
+        &err,
+        &format!("[chela] orchestrate rel: worker exec-claude — gate scope: {SCOPE}"),
+    );
+    let payloads = gate_payloads(&sb);
+    assert!(!payloads.is_empty());
+    assert!(payloads
+        .iter()
+        .all(|p| p["by"] == id.as_str() && p["chain"] == serde_json::json!([])));
+}
+
+#[test]
+fn orchestrate_gate_file_swap_applies_to_new_dispatches_only() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    let path = gate_file(
+        &sb,
+        "[[rule]]\npoint = \"irreversible\"\naction = \"git_push\"\ndecision = \"deny\"\n",
+    );
+    let (code, _, err) = gated(&sb, &path);
+    assert_eq!(code, 0, "{err}");
+    let first = gate_id(&err);
+    gate_file(&sb, DENY_DISPATCH);
+    fs::write(
+        &sb.batch,
+        r#"{"batch_id":"two","tasks":[{"key":"z","spec":{"prompt":"z"}}]}"#,
+    )
+    .unwrap();
+    let (code, out, err) = gated(&sb, &path);
+    assert_eq!(code, 1, "{out}{err}");
+    let second = gate_id(&err);
+    assert_ne!(first, second);
+    let by: std::collections::BTreeSet<_> = gate_payloads(&sb)
+        .iter()
+        .map(|p| p["by"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(by, [first, second].into_iter().collect());
+}
+
+#[test]
+fn orchestrate_gate_file_is_batch_mode_only() {
+    let sb = Sandbox::new();
+    let path = gate_file(&sb, DENY_DISPATCH);
+    let (code, out, err) = sb.run(&[
+        "orchestrate",
+        "--report",
+        "rel",
+        "--gate-file",
+        path.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(
+        err.contains("flags do not match the selected mode"),
+        "{err}"
+    );
+}
+
+#[test]
+fn orchestrate_gate_native_deny_rule_restricts_beyond_default() {
+    let sb = Sandbox::new();
+    let path = gate_file(&sb, "[[rule]]\npoint = \"irreversible\"\naction = \"git_push\"\ndecision = \"deny\"\nreason = \"no pushes\"\n");
+    let ((code, out, err), _) = native_run(&sb, &["--gate-file", path.to_str().unwrap()]);
+    assert_eq!(
+        code, 1,
+        "default would wait (exit 7); the rule denies\n{out}\n{err}"
+    );
+    assert!(!sb.cwd.join("ran.txt").exists());
+    assert!(out.contains("irreversible git_push"), "{out}");
+    assert!(out.contains("deny"), "{out}");
+}
+
+#[test]
+fn orchestrate_gate_native_allow_rule_cannot_relax_irreversible() {
+    let sb = Sandbox::new();
+    let path = gate_file(
+        &sb,
+        "[[rule]]\npoint = \"irreversible\"\naction = \"git_push\"\ndecision = \"allow\"\n",
+    );
+    let ((code, out, err), _) = native_run(&sb, &["--gate-file", path.to_str().unwrap()]);
+    assert_eq!(
+        code, 7,
+        "an allow rule must still wait for a human\n{out}\n{err}"
+    );
+    assert!(!sb.cwd.join("ran.txt").exists());
+    // The rule gate is not an approver: the recorded irreversible verdict is the default one.
+    let irreversible: Vec<_> = gate_payloads(&sb)
+        .into_iter()
+        .filter(|p| p["point"] == "irreversible")
+        .collect();
+    assert!(
+        !irreversible.is_empty() && irreversible.iter().all(|p| p["by"] == "default"),
+        "{irreversible:?}"
+    );
 }

@@ -826,6 +826,27 @@ JSON fields (optional values are `null`):
 
 **Gate scope.** For `in-process`, chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in `bash`/`monitor_start` (a command-text check); it checks agent launches lexically in `bash`, `monitor_start`, and skill `run`, and refuses native delegation tools in supervised children (see [Irreversible actions in supervised children](#irreversible-actions-in-supervised-children)). For `exec-claude` and named foreign workers, chela gates dispatch and result acceptance only, not tool calls inside Claude.
 
+### Operator gate file
+
+`chela orchestrate --batch FILE --gate-file /absolute/path/rules.toml` adds your own rules to
+the gates. It is optional: without the flag the default policy applies, exactly as before. Rules
+can only **restrict**: dispatch and accept default to allow, and an irreversible action always
+needs a human `chela tasks approve`, even when a rule says `allow`.
+
+```toml
+[[rule]]
+point = "irreversible"          # dispatch | accept | irreversible
+action = "git_push"             # optional; irreversible only (git_push, gh_pr_merge, ...)
+decision = "deny"               # allow | need_human | deny
+reason = "no pushes from batches"
+```
+
+The most severe matching rule wins; matching is exact. The file is strict: unknown keys,
+points, actions or decisions, a symlink, another owner, a group- or world-writable file, more
+than 64 KiB or 256 rules are refused with exit 2 and a `line N` message before any task is
+submitted. Gate decisions in the ledger and report name the file as `rules:<8 hex of its
+sha256>`, and `chain` stays `[]` because orchestrate is the root of the gate chain.
+
 ### Approved PRD amendments and sampled evidence
 
 Items 1–5 and 7–11 are **amended (approved 2026-12-20, see [#219](https://github.com/gobikom/chela/issues/219))**. Approval records the revised scope; it does not close the linked follow-ups.
@@ -839,7 +860,7 @@ Items 1–5 and 7–11 are **amended (approved 2026-12-20, see [#219](https://gi
 7. There is no CLI recovery for `stuck`, and no `tasks cancel` command. Follow-up: [#255](https://github.com/gobikom/chela/issues/255).
 8. Concurrent drivers of one batch are unsupported, not rejected. Follow-up: [#256](https://github.com/gobikom/chela/issues/256).
 9. Worker binding uses dispatch history only; catalog edits affect undispatched work.
-10. I3 parent-chain and custom-gate behavior are not re-proven; custom-gate wiring is not built here. Follow-up: [#257](https://github.com/gobikom/chela/issues/257).
+10. Custom-gate wiring is built as an operator rule file ([Operator gate file](#operator-gate-file)) and I3 composition is re-proven through `chela orchestrate` (`orchestrate_gate_*`). Orchestrate is the root of the chain (`chain` is `[]`); nested supervised trees and parent-supplied gates remain unsupported. Tracked in [#257](https://github.com/gobikom/chela/issues/257).
 11. I5 is inherited only; mail is a notification channel, not task state.
 
 Other limits: no TUI, task-follow mode, parallel dispatch within a driver, or `tasks submit`.
@@ -856,7 +877,7 @@ The process tests sample behavior; this is not a full I1–I6 acceptance claim.
 | --- | --- |
 | I1 | `orchestrate_acceptance_five_tasks_kill_restart`: five inert tasks, with SIGKILL and reclaim/re-lease of task 3; one terminal transition per task. `orchestrate_report_restart_safe` is the amended ledger-only restart test. |
 | I2 | `p4c3_t6_paid_budget_config_refuses_exec_claude`, `p4c3_t7_host_policy_paid_budget_refuses_exec_claude`, `p4c3_t8_budget_env_key_refuses_exec_claude`, `p4c3_t9_confinement_required_refuses_exec_claude`, `p4c3_t15_config_task_budget_usd_refuses_exec_claude`, `p4c3_t16_config_budget_max_output_tokens_refuses_exec_claude`; capability tests `p4c1_t5_foreign_restricted_tools_narrowed`, `p4c1_t16_narrow_tools_call_refuses_foreign`, `p4c1_t18_foreign_run_budget_env_refused`. |
-| I3 | `t03_one_deny_wins`, `t04_deny_beats_need_human`, `t05_need_human_beats_allow`, `t06_error_is_deny_with_gate_id`, `t07_panic_is_deny_and_does_not_unwind`, `p5b_t9_panicking_gate_refuses`; the separate conversation approval timeout is covered by `an_undecided_plan_times_out_unapproved`. `gate_wait_exit_7`, `deny_resume_terminal_no_relaunch`, `approve_resume_done_with_grant` use an injected worker. `orchestrate_acceptance_native` is the separate B3 loopback sample of the gate-wait branch (item 6, not an amendment). P5-d is merged separately from the P7-a evidence pin; parent-chain/custom-gate behavior is not re-proven (item 10, [#257](https://github.com/gobikom/chela/issues/257)). |
+| I3 | `t03_one_deny_wins`, `t04_deny_beats_need_human`, `t05_need_human_beats_allow`, `t06_error_is_deny_with_gate_id`, `t07_panic_is_deny_and_does_not_unwind`, `p5b_t9_panicking_gate_refuses`; the separate conversation approval timeout is covered by `an_undecided_plan_times_out_unapproved`. `gate_wait_exit_7`, `deny_resume_terminal_no_relaunch`, `approve_resume_done_with_grant` use an injected worker. `orchestrate_acceptance_native` is the separate B3 loopback sample of the gate-wait branch (item 6, not an amendment). P5-d is merged separately from the P7-a evidence pin; custom-gate wiring and I3 composition through the CLI: `orchestrate_gate_dispatch_deny_refuses_before_spawn`, `orchestrate_gate_most_restrictive_rule_wins`, `orchestrate_gate_accept_need_human_waits_then_approve_resumes`, `orchestrate_gate_native_deny_rule_restricts_beyond_default`, `orchestrate_gate_native_allow_rule_cannot_relax_irreversible`, `orchestrate_gate_file_refusals_leave_no_trace` (item 10, [#257](https://github.com/gobikom/chela/issues/257)); nested parent chains stay unsupported. |
 | I4 | `orchestrate_acceptance_five_tasks_kill_restart` checks absence of legacy roots in a fresh sandbox. `orchestrate_acceptance_trace` is a manual Linux check requiring `strace`; Linux trace evidence is still outstanding. The static guard is `crates/chela/tests/i4_no_legacy_coupling.rs`. |
 | I5 | Inherited: `send_duplicate_reuses`, `crash_points`, `b10_failed_turn_no_ack_then_next_turn_delivers`, `b31_b32_b33_compaction_drop_or_keep`. |
 | I6 | `orchestrate_scope_line_and_labels`, `orchestrate_quiet_keeps_scope`, `dispatch_started_records_worker_kind`, `dispatch_started_records_worker_label`. Labels describe selected workers; scope messages do not prove every tool call is gated. |

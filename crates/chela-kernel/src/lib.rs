@@ -22,6 +22,7 @@ pub mod compact_transcript;
 pub mod config;
 pub mod conversation;
 pub mod gate;
+pub mod gate_rules;
 pub mod interrupt;
 pub mod permissions;
 pub mod plan;
