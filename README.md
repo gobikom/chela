@@ -810,7 +810,7 @@ reach GitHub without those names (`hub`, `curl` to the API). It does not detect 
 in the repository, or one created earlier or by a `git clone` in the same line, that is shaped
 like a Git directory (`HEAD`, `objects/`, `refs/`, `config`): Git treats it as a repository,
 and its configuration runs on `git -C <dir> fetch` or `ls-remote`. A follow-up change
-hardens the Git environment of supervised children against these configuration paths.
+hardens the Git environment of supervised children against these configuration paths (#233).
 Ordinary sessions, non-command tools, and foreign workers (`exec-claude`) are not covered.
 Supervisor approval for these actions comes in P5-c2b.
 
