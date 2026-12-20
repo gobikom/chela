@@ -469,7 +469,8 @@
 # PR 235 initial reporting adds 244 lines; round one keeps the blocked result on human deny, adding 28.
 # PR 235 round two adds 5 lines for printable ASCII approval and the classifier re-check.
 # P5-c2b-2b adds 168 lines for holder-guarded consumption and exact child grants.
-chela-kernel = 20289
+# PR 239 round two retains granted results for Accept and limits Bash grant input keys.
+chela-kernel = 20416
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -2500,10 +2501,11 @@ chela = 22263
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 [total]
-# PR 239 fix round 1: total 112662 to 112677, measured by scripts/loc-gate.sh.
-max = 112677
+# PR 239 fix round 2: total 112677 to 112804, measured by scripts/loc-gate.sh.
+max = 112804
 
 [production_budget_history]
+# PR 239 fix round 1: total 112662 to 112677, measured by scripts/loc-gate.sh.
 # sync main d3f9a17 merged with origin/main d3f9a178: total 112438 to 112662, this PR adds 224 over its base 112250. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # P5-c2b-2b adds 224 production lines for irreversible approvals, 112250 to 112474.
 # sync main 2e46bcb merged with origin/main 2e46bcb0: total 112250 to 112438, this PR adds 188 over its base 111814. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

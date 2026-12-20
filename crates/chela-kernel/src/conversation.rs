@@ -3920,6 +3920,11 @@ where
                         crate::gate::sanitize_irreversible_request(&mut request, &redactor);
                         use sha2::{Digest, Sha256};
                         if request.approvable
+                            // Only ordinary Bash input may accompany the approved text.
+                            && parsed.as_object().is_some_and(|fields| {
+                                fields.keys().all(|key| matches!(key.as_str(),
+                                    "command" | "timeout" | "description" | "run_in_background"))
+                            })
                             && self.irreversible_grant.as_ref().is_some_and(|grant| {
                                 grant.tool == tool_name
                                     && grant.action == action
@@ -22217,6 +22222,34 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 ..policy_denied
             };
             assert!(read(Some("toolu-child"), &nonledger.render()).is_none());
+        }
+
+        #[test]
+        fn p5c2b2b_child_rejects_extra_bash_grant_keys() {
+            let grant = crate::supervisor::tests::issued_test_grant(PUSH);
+            let mut runtime = gate_runtime(vec![], true);
+            runtime.irreversible_grant = Some(grant.clone());
+            let mut input = serde_json::json!({
+                "command": PUSH, "timeout": 1000, "description": "approved", "run_in_background": false,
+            });
+            input["namespaceRestrictions"] = serde_json::json!(true);
+            assert_irreversible(
+                runtime
+                    .decide_with_approval("bash", input.to_string(), None)
+                    .0,
+            );
+            assert_eq!(runtime.irreversible_grant, Some(grant));
+            input
+                .as_object_mut()
+                .unwrap()
+                .remove("namespaceRestrictions");
+            assert!(matches!(
+                runtime
+                    .decide_with_approval("bash", input.to_string(), None)
+                    .0,
+                PolicyDecision::Allow
+            ));
+            assert!(runtime.irreversible_grant.is_none());
         }
 
         #[test]
