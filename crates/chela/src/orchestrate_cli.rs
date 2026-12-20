@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use chela_context::ledger::{
     self, EventKind, Ledger, LedgerError, ListFilter, NewTask, SystemClock, TaskRow, TaskStatus,
 };
+use chela_context::mailbox;
 use chela_context::redactor::SecretRedactor;
 use chela_context::worker_result::CostSummary;
 use chela_context::{open_read_only, SessionStore};
@@ -26,7 +27,15 @@ use crate::tasks_cli::{
 };
 
 const FILE_MAX: u64 = 1024 * 1024;
-const MAIL: &str = "mail: not joined (no dispatch-correlated mail in this release)";
+/// #254: the report's mail line. Rows are joined by dispatch id from the `mail_dispatch` side
+/// table; the only producer is the supervisor nudge, and the inbound adapter bridge is not built.
+fn mail_line(rows: Option<usize>) -> String {
+    match rows {
+        None => "mail: not available (store predates dispatch-correlated mail)".into(),
+        Some(0) => "mail: 0 rows joined by dispatch id (producer: supervisor nudge only; inbound adapter bridge not built)".into(),
+        Some(n) => format!("mail: {n} rows joined by dispatch id (bodies not shown)"),
+    }
+}
 const FOREIGN_SCOPE: &str = "chela gates dispatch and result acceptance only; tool calls inside the Claude harness are not gated by chela";
 const NATIVE_SCOPE: &str = "chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in bash/monitor_start (a command-text check); it checks agent launches lexically in bash, monitor_start, and skill run, and refuses native delegation tools in supervised children (see README \"Irreversible actions in supervised children\")";
 
@@ -495,6 +504,8 @@ struct BatchReport {
     partial: bool,
     foreign: bool,
     native: bool,
+    /// Rows joined by dispatch id; `None` when the store has no `mail_dispatch` table.
+    mail: Option<usize>,
 }
 
 impl BatchReport {
@@ -513,6 +524,7 @@ impl BatchReport {
             partial: false,
             foreign: false,
             native: false,
+            mail: None,
         };
         let tasks = &snapshot.tasks;
         let first = tasks.iter().map(|(task, _, _)| task.created_ms).min();
@@ -567,6 +579,15 @@ impl BatchReport {
                         "reported_actual_micros": p["reported_actual_micros"].as_u64(), "partial": p["partial"].as_bool(), "overrun_micros": p["overrun_micros"].as_u64()}));
                 }
             }
+            let ids: Vec<&str> = dispatches.iter().map(|(id, ..)| *id).collect();
+            let mail = mailbox::dispatch_mail(db, &ids).map_err(|e| match e {
+                mailbox::MailError::Store(s) => LedgerError::Store(s),
+                _ => LedgerError::InvalidSpec("mail join failed".into()),
+            })?;
+            report.mail = report
+                .mail
+                .or(mail.as_ref().map(|_| 0))
+                .map(|n| n + mail.as_ref().map_or(0, Vec::len));
             let dispatches: Vec<_> = dispatches.into_iter().map(|(id, start, decisions, observations)| {
                 let worker = start.map_or_else(|| "unknown".into(), |p| worker_label(p, r));
                 let foreign = worker.starts_with("exec-claude");
@@ -574,7 +595,9 @@ impl BatchReport {
                 report.native |= matches!(worker.as_str(), "in-process" | "inproc");
                 let budget = if foreign { "n/a (foreign)" } else if observations.is_empty() { "not recorded" } else { "reported" };
                 json!({"id": r.one_line_safe(id), "attempt": start.and_then(|p| p["attempt"].as_u64()), "worker": worker,
-                    "launched": start.is_some(), "gate_decisions": decisions, "budget": budget, "budget_observations": observations})
+                    "launched": start.is_some(), "gate_decisions": decisions, "budget": budget, "budget_observations": observations,
+                    "mail": mail.iter().flatten().filter(|m| m.dispatch_id == id).map(|m| json!({"id": m.mail_id, "seq": m.seq,
+                        "sender": r.one_line_safe(&m.sender), "state": r.one_line_safe(&m.state)})).collect::<Vec<_>>()})
             }).collect();
             let cost = task
                 .result_json
@@ -633,7 +656,7 @@ impl BatchReport {
         } = self.counts;
         let view = json!({
             "batch_id": self.id, "tasks": self.tasks, "elapsed_ms": self.elapsed_ms,
-            "mail": MAIL, "gate_scope": scope,
+            "mail": mail_line(self.mail), "gate_scope": scope,
             "totals": {"done":done, "failed":failed, "cancelled":cancelled, "waiting":waiting,
                 "stuck":stuck, "active":active, "queued":queued,
                 "reported_usd":self.usd, "cost_partial":self.partial},
@@ -664,6 +687,9 @@ impl BatchReport {
                         writeln!(out, "      consumed human event {event}")?;
                     }
                 }
+                for m in items(&d["mail"]) {
+                    writeln!(out, "    mail #{} seq {} from {} ({})", m["id"], m["seq"], text(&m["sender"]), text(&m["state"]))?;
+                }
                 for b in items(&d["budget_observations"]) {
                     writeln!(out, "    budget observation {}: reported actual micros {}", text(&b["phase"]), number(&b["reported_actual_micros"]))?;
                 }
@@ -689,7 +715,7 @@ impl BatchReport {
         writeln!(out, "totals: {done} done · {failed} failed · {cancelled} cancelled · {waiting} waiting · {stuck} stuck · {active} active · {queued} queued · reported usd {}{} · elapsed {elapsed}", usd(self.usd), partial(self.partial))?;
         if self.native { writeln!(out, "gate scope (in-process): {NATIVE_SCOPE}")?; }
         if self.foreign { writeln!(out, "gate scope (exec-claude): {FOREIGN_SCOPE}")?; }
-        writeln!(out, "{MAIL}")
+        writeln!(out, "{}", mail_line(self.mail))
     }
 }
 

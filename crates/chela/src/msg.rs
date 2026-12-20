@@ -190,6 +190,7 @@ fn command_text(
                 cross_cwd: o.all_cwd,
                 dedupe_key: key.clone(),
                 body: body.clone().map_or_else(|| read_body(stdin), Ok)?,
+                dispatch: None,
             };
             let sent = mailbox::send(writer()?.conn(), &SystemClock, &mail);
             let sent = sent.map_err(|e| format!("chela msg: send: {e}"))?;

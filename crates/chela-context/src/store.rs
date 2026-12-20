@@ -2812,6 +2812,16 @@ fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Led
 /// text together, with a migration: an existing table is never rebuilt in place.
 const MAIL_TABLE_VERSION: u32 = 1;
 
+/// #254: the side table that correlates a mail row with the supervisor dispatch that caused it.
+/// It is a separate table, not a `mail_messages` column, because `mail_drift` compares that
+/// table's full SQL, so a new column would make every older binary refuse the store. Rows are
+/// written only by `mailbox::send` (never by `chela msg send`); it is created idempotently.
+pub(crate) const MAIL_DISPATCH_TABLE: &str = "CREATE TABLE IF NOT EXISTS mail_dispatch (
+  mail_id INTEGER PRIMARY KEY,
+  dispatch_id TEXT NOT NULL CHECK (length(dispatch_id) BETWEEN 1 AND 64),
+  seq INTEGER NOT NULL CHECK (seq >= 0)
+)";
+
 /// chela#1388 P2 (I5-store, `mailbox.rs`): the mailbox table, never committed without its guards.
 const MAIL_TABLE: &str = "CREATE TABLE IF NOT EXISTS mail_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2941,6 +2951,8 @@ pub(crate) fn install_mailbox_locked(db: &Connection) -> Result<Vec<String>> {
     check_mail_objects(db)?;
     db.execute_batch(MAIL_TABLE)
         .map_err(|e| mail_err("create table", &e))?;
+    db.execute_batch(MAIL_DISPATCH_TABLE)
+        .map_err(|e| mail_err("create table mail_dispatch", &e))?;
     let mut notes = Vec::new();
     for (name, kind, sql) in stale {
         // Dropping the table drops its guards, so a fresh table (no notes) has none to repair.
@@ -3049,7 +3061,10 @@ pub(crate) fn mail_drift(db: &Connection) -> Result<Option<MailDrift>> {
             })
         })
         .collect();
-    Ok((table.is_none() || !stale.is_empty()).then_some((table.is_some(), stale)))
+    let side = rows
+        .iter()
+        .any(|(t, n, _)| t == "table" && n.eq_ignore_ascii_case("mail_dispatch"));
+    Ok((table.is_none() || !side || !stale.is_empty()).then_some((table.is_some(), stale)))
 }
 
 /// A transaction that takes the write lock at `BEGIN IMMEDIATE`, under the busy timeout.

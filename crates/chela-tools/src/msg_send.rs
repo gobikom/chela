@@ -139,6 +139,7 @@ impl MailboxSender {
             cross_cwd: false,
             dedupe_key: tag.map(|t| dedupe_key(&self.parent_call_id, &t)),
             body: input.body,
+            dispatch: None,
         };
         // `open_writer` would create a missing DB; a missing one is unreachable (B11). Any other
         // stat failure is a store fault, not a missing parent. `metadata` follows a symlink:

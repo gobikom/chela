@@ -80,6 +80,17 @@ pub struct NewMail {
     pub cross_cwd: bool,
     pub dedupe_key: Option<String>,
     pub body: String,
+    /// #254: the supervisor dispatch that caused this mail, stamped in the `mail_dispatch` side
+    /// table in the same transaction. Set only by in-process producers (the nudge); no CLI or
+    /// tool input reaches it, so a caller cannot forge a dispatch correlation.
+    pub dispatch: Option<DispatchRef>,
+}
+
+/// The dispatch a mail row belongs to: its id and the producer's sequence within it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchRef {
+    pub dispatch_id: String,
+    pub seq: u32,
 }
 
 /// The row a send wrote (`created`) or reused (a byte-equal retry of the same dedupe key).
@@ -902,8 +913,63 @@ pub fn send(
         return prior(&tx, mail, &sender)?.ok_or_else(|| e.into());
     }
     let id = tx.last_insert_rowid();
+    if let Some(d) = &mail.dispatch {
+        tx.execute(
+            "INSERT INTO mail_dispatch (mail_id, dispatch_id, seq) VALUES (?1, ?2, ?3)",
+            params![id, d.dispatch_id, d.seq],
+        )?;
+    }
     tx.commit()?;
     Ok(Sent { id, created: true })
+}
+
+/// One mail row correlated with a dispatch (#254). No body and no dedupe key: the report that
+/// reads this must never print message content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchMail {
+    pub mail_id: i64,
+    pub dispatch_id: String,
+    pub seq: i64,
+    pub sender: String,
+    pub state: String,
+}
+
+/// The mail rows stamped with any of `dispatch_ids`, oldest first. A read only: a store that
+/// predates the side table (or a read-only connection on one) yields `None`, not an error.
+pub fn dispatch_mail(
+    db: &Connection,
+    dispatch_ids: &[&str],
+) -> Result<Option<Vec<DispatchMail>>, MailError> {
+    let q = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mail_dispatch'";
+    if db.query_row(q, [], |_| Ok(())).optional()?.is_none() {
+        return Ok(None);
+    }
+    let q = "SELECT m.id, d.dispatch_id, d.seq, m.sender, m.state FROM mail_dispatch d \
+             JOIN mail_messages m ON m.id = d.mail_id ORDER BY m.id";
+    let mut stmt = db.prepare(q)?;
+    let all = stmt.query_map([], |r| {
+        Ok(DispatchMail {
+            mail_id: r.get(0)?,
+            dispatch_id: r.get(1)?,
+            seq: r.get(2)?,
+            sender: r.get(3)?,
+            state: r.get(4)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in all {
+        let row = row?;
+        if dispatch_ids.contains(&row.dispatch_id.as_str()) {
+            out.push(row);
+        }
+    }
+    Ok(Some(out))
+}
+
+fn key_ok_64(k: &str) -> bool {
+    (1..=64).contains(&k.len())
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
 }
 
 /// Pure checks before any SQL; returns the cleaned sender. Messages name the rule, never content.
@@ -922,6 +988,13 @@ fn validate(mail: &NewMail) -> Result<String, MailError> {
     }
     if mail.cwd.is_empty() {
         return bad("cwd must not be empty");
+    }
+    if !mail
+        .dispatch
+        .as_ref()
+        .is_none_or(|d| key_ok_64(&d.dispatch_id))
+    {
+        return bad("dispatch_id must match [A-Za-z0-9._:-]{1,64}");
     }
     let sender = clean_sender(&mail.sender);
     if sender.is_empty() {
@@ -1539,6 +1612,7 @@ NN state='bogus'";
             cross_cwd: false,
             dedupe_key: key.map(Into::into),
             body: body.into(),
+            dispatch: None,
         }
     }
 
@@ -1549,6 +1623,108 @@ NN state='bogus'";
 
     fn sent(id: i64, created: bool) -> Sent {
         Sent { id, created }
+    }
+
+    fn stamped(to: &str, key: Option<&str>, dispatch: &str, seq: u32) -> NewMail {
+        let mut m = mail(to, key, "body-text-must-not-leak");
+        m.dispatch = Some(DispatchRef {
+            dispatch_id: dispatch.into(),
+            seq,
+        });
+        m
+    }
+
+    fn side_rows(db: &Connection) -> i64 {
+        db.query_row("SELECT COUNT(*) FROM mail_dispatch", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// #254 M-1: the side table is created idempotently, on a fresh store and on a v1 mailbox
+    /// that predates it, and `mail_messages` keeps its exact v1 SQL (older binaries still open it).
+    #[test]
+    fn mail_dispatch_table_installed_idempotently() {
+        let db = mem();
+        let v1 = object_sql(&db, "mail_messages");
+        assert_eq!(side_rows(&db), 0);
+        batch(&db, "DROP TABLE mail_dispatch");
+        assert!(
+            mail_drift(&db).unwrap().is_some(),
+            "a missing side table is drift"
+        );
+        install_mailbox(&db).unwrap();
+        install_mailbox(&db).unwrap();
+        assert!(mail_drift(&db).unwrap().is_none());
+        assert_eq!(side_rows(&db), 0);
+        assert_eq!(object_sql(&db, "mail_messages"), v1);
+        assert!(!v1.contains("dispatch"), "{v1}");
+    }
+
+    /// #254 M-2: the side row is written in the send transaction; a dedupe reuse, a refused
+    /// send and an invalid dispatch id leave no extra row.
+    #[test]
+    fn send_with_dispatch_stamps_side_row_in_same_txn() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1));
+        let first = send(
+            &mut db,
+            &clock,
+            &stamped("s1", Some("nudge:d-1:1"), "d-1", 1),
+        )
+        .unwrap();
+        assert!(first.created);
+        assert_eq!(side_rows(&db), 1);
+        let again = send(
+            &mut db,
+            &clock,
+            &stamped("s1", Some("nudge:d-1:1"), "d-1", 1),
+        )
+        .unwrap();
+        assert_eq!(again, sent(first.id, false));
+        assert_eq!((rows(&db), side_rows(&db)), (1, 1));
+        let q = "SELECT dispatch_id, seq FROM mail_dispatch WHERE mail_id=?1";
+        let got: (String, i64) = db
+            .query_row(q, [first.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(got, ("d-1".to_string(), 1));
+        let e = send(&mut db, &clock, &stamped("nope", None, "d-2", 1));
+        assert!(matches!(e, Err(MailError::UnknownRecipient)), "{e:?}");
+        for bad in ["", "has space", "x'; --", &"d".repeat(65)] {
+            let e = send(&mut db, &clock, &stamped("s1", None, bad, 1));
+            assert!(
+                matches!(e, Err(MailError::InvalidMessage(_))),
+                "{bad}: {e:?}"
+            );
+        }
+        assert_eq!((rows(&db), side_rows(&db)), (1, 1));
+        // A plain send never stamps.
+        send(&mut db, &clock, &mail("s1", None, "plain")).unwrap();
+        assert_eq!((rows(&db), side_rows(&db)), (2, 1));
+    }
+
+    /// #254 M-3: the reader selects by dispatch id, returns no body or dedupe key, and returns
+    /// `None` (not an error) on a store without the side table.
+    #[test]
+    fn dispatch_mail_lists_by_dispatch_ids_without_bodies() {
+        let (mut db, clock) = (sdb(), FakeClock::new(1));
+        let a = send(&mut db, &clock, &stamped("s1", None, "d-a", 2))
+            .unwrap()
+            .id;
+        send(&mut db, &clock, &stamped("s1", None, "d-other", 1)).unwrap();
+        send(&mut db, &clock, &mail("s1", None, "unstamped")).unwrap();
+        let got = dispatch_mail(&db, &["d-a", "d-missing"]).unwrap().unwrap();
+        assert_eq!(
+            got,
+            [DispatchMail {
+                mail_id: a,
+                dispatch_id: "d-a".into(),
+                seq: 2,
+                sender: "kid".into(),
+                state: "pending".into(),
+            }]
+        );
+        assert!(!format!("{got:?}").contains("body-text-must-not-leak"));
+        assert_eq!(dispatch_mail(&db, &[]).unwrap(), Some(vec![]));
+        batch(&db, "DROP TABLE mail_dispatch");
+        assert_eq!(dispatch_mail(&db, &["d-a"]).unwrap(), None);
     }
 
     /// B1: no such session, with or without `cross_cwd`.

@@ -4,6 +4,7 @@
 use chela_context::ledger::{
     self, EventKind, Ledger, ListFilter, NewTask, SystemClock, TaskStatus,
 };
+use chela_context::mailbox::{self, DispatchRef, NewMail};
 use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -463,9 +464,12 @@ fn native_run(sb: &Sandbox, extra: &[&str]) -> ((i32, String, String), Vec<Strin
     let stop = AtomicBool::new(false);
     let deadline = Instant::now() + Duration::from_secs(60);
     let (result, bodies) = std::thread::scope(|scope| {
-        let server = scope.spawn(|| {
+        let stop_ref = &stop;
+        // The thread owns the listener, so a failure drops it and the provider is refused at once.
+        let server = scope.spawn(move || {
             let mut bodies = Vec::new();
-            while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+            let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            while !stop_ref.load(Ordering::Relaxed) && Instant::now() < deadline {
                 let (mut stream, _) = match listener.accept() {
                     Ok(conn) => conn,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -474,6 +478,8 @@ fn native_run(sb: &Sandbox, extra: &[&str]) -> ((i32, String, String), Vec<Strin
                     }
                     Err(e) => panic!("mock accept: {e}"),
                 };
+                // An accepted socket can inherit O_NONBLOCK (macOS); reads must block.
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut reader = BufReader::new(&mut stream);
@@ -501,7 +507,11 @@ fn native_run(sb: &Sandbox, extra: &[&str]) -> ((i32, String, String), Vec<Strin
                 let sse = format!("event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"mock\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mock\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{block}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{delta}}}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{reason}\",\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n");
                 write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{sse}").unwrap();
             }
-            bodies
+            }));
+            let failure = served.err().map(|p| {
+                p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|m| (*m).to_string())).unwrap_or_else(|| "server thread panicked".into())
+            });
+            (bodies, failure)
         });
         let run = Driver::spawn(
             sb,
@@ -517,7 +527,11 @@ fn native_run(sb: &Sandbox, extra: &[&str]) -> ((i32, String, String), Vec<Strin
         )
         .finish(deadline);
         stop.store(true, Ordering::Relaxed);
-        (run, server.join().unwrap())
+        let (bodies, failure) = server.join().unwrap();
+        if let Some(failure) = failure {
+            panic!("mock provider server failed: {failure}\nchild: {run:?}");
+        }
+        (run, bodies)
     });
     (result, bodies)
 }
@@ -1259,7 +1273,7 @@ fn orchestrate_report_ignores_non_object_results() {
 }
 
 #[test]
-fn orchestrate_report_restart_safe() {
+fn orchestrate_report_restart_x7_contract() {
     let sb = Sandbox::new();
     let (code, out, err) = sb.run(&["orchestrate", "--report", "rel"]);
     line(
@@ -1318,6 +1332,50 @@ fn orchestrate_report_restart_safe() {
         r#"{"point":"irreversible","decision":"need_human","command":"hostile\u001b\u202esk-ant-0123456789abcdefghijklmnopqrstuvwxyz"}"#,
         Some("d-review"), "hostile", "test").unwrap();
     sb.seed(&sb.cwd, "unrelated", "rel");
+    // #254 X7: mail rows stamped with a dispatch id, written through the production send path.
+    let mail_db = &mut sb.db();
+    let cwd = sb.cwd.to_str().unwrap();
+    let q = "INSERT INTO sessions (id, created_at, updated_at, model, cwd) VALUES ('parent', 't', 't', 'm', ?1)";
+    mail_db.execute(q, [cwd]).unwrap();
+    let stamp = |sender: &str, key: &str, d: &str, seq, body: &str| NewMail {
+        addressed_session_id: "parent".into(),
+        sender: sender.into(),
+        cwd: cwd.into(),
+        cross_cwd: false,
+        dedupe_key: Some(key.into()),
+        body: body.into(),
+        dispatch: Some(DispatchRef {
+            dispatch_id: d.into(),
+            seq,
+        }),
+    };
+    let hostile = "evil\u{1b}\u{202e}sk-ant-0123456789abcdefghijklmnopqrstuvwxyz";
+    for m in [
+        stamp(
+            "supervisor",
+            "nudge:a:1",
+            &dispatch,
+            1,
+            "distractor body one",
+        ),
+        stamp(
+            "supervisor",
+            "nudge:a:2",
+            &dispatch,
+            2,
+            "distractor body two",
+        ),
+        stamp(hostile, "hostile:1", "d-review", 1, "distractor"),
+        stamp(
+            "supervisor",
+            "other:1",
+            "d-not-in-this-batch",
+            1,
+            "distractor",
+        ),
+    ] {
+        mailbox::send(mail_db, &SystemClock, &m).unwrap();
+    }
     let (code, fresh, err) = sb.run(&["orchestrate", "--report", "rel"]);
     assert_eq!(code, 0, "{err}");
     let (first, second) = fresh
@@ -1337,7 +1395,23 @@ fn orchestrate_report_restart_safe() {
     line(second, &format!("      consumed human event {approved}"));
     assert_eq!(second.matches("consumed human event ").count(), 1);
     assert!(!second.contains("dispatch d-other"));
-    assert!(second.contains("mail: not joined (no dispatch-correlated mail in this release)"));
+    assert!(
+        first.contains("mail #1 seq 1 from supervisor (pending)"),
+        "{first}"
+    );
+    assert!(
+        first.contains("mail #2 seq 2 from supervisor (pending)"),
+        "{first}"
+    );
+    assert!(second.contains("seq 1 from evil"), "{second}");
+    assert!(!fresh.contains("not joined") && !fresh.contains("d-not-in-this-batch"));
+    assert!(
+        fresh.contains("mail: 3 rows joined by dispatch id (bodies not shown)"),
+        "{fresh}"
+    );
+    let (code, again, err) = sb.run(&["orchestrate", "--report", "rel"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(again, fresh, "a fresh process renders the same report");
     assert!(second.contains("irreversible unknown hostile"));
     assert!(
         !fresh.contains(['\u{1b}', '\u{202e}'])
@@ -1359,10 +1433,17 @@ fn orchestrate_report_restart_safe() {
     );
     assert_eq!(
         view["mail"],
-        "mail: not joined (no dispatch-correlated mail in this release)"
+        "mail: 3 rows joined by dispatch id (bodies not shown)"
     );
     let first = &tasks[0]["dispatches"][0];
     assert_eq!(first["id"], dispatch);
+    assert_eq!(
+        first["mail"],
+        serde_json::json!([
+            {"id": 1, "seq": 1, "sender": "supervisor", "state": "pending"},
+            {"id": 2, "seq": 2, "sender": "supervisor", "state": "pending"}
+        ])
+    );
     assert_eq!(
         first["budget_observations"][0]["reported_actual_micros"],
         40000
@@ -1397,6 +1478,30 @@ fn orchestrate_report_restart_safe() {
     line(&err, "chela orchestrate: no such batch unknown in this cwd");
     assert_eq!(code, 1);
     assert!(out.is_empty());
+}
+
+/// #254 X7b: a store that predates the `mail_dispatch` table reports the join as not available
+/// (read-only, nothing created), never as zero rows and never as an error.
+#[test]
+fn orchestrate_report_mail_absent_on_old_store() {
+    let sb = Sandbox::new();
+    sb.file(&format!("{A},{B}"));
+    let (code, _, err) = sb.drive(&[]);
+    assert_eq!(code, 0, "{err}");
+    sb.db().execute_batch("DROP TABLE mail_dispatch").unwrap();
+    let (code, out, err) = sb.run(&["orchestrate", "--report", "rel"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("mail: not available (store predates dispatch-correlated mail)"),
+        "{out}"
+    );
+    let (code, raw, err) = sb.run(&["orchestrate", "--report", "rel", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        view["mail"],
+        "mail: not available (store predates dispatch-correlated mail)"
+    );
 }
 
 // ---- #257: operator gate file (`--gate-file`) ---------------------------------------------
