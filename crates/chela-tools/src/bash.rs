@@ -1860,7 +1860,7 @@ fn supervised_git_env(
         ("core.hooksPath", "/dev/null"),
         ("core.attributesFile", "/dev/null"),
         ("core.pager", "cat"),
-        ("interactive.diffFilter", ""),
+        ("interactive.diffFilter", "cat"),
         ("core.editor", "true"),
         ("sequence.editor", "true"),
         ("credential.helper", ""),
@@ -2677,6 +2677,21 @@ mod tests {
                         "confined: {key}"
                     );
                 }
+                for (name, value) in supervised.get_envs() {
+                    let name = name.to_str().unwrap();
+                    if name == "GIT_CONFIG_COUNT"
+                        || name.starts_with("GIT_CONFIG_KEY_")
+                        || name.starts_with("GIT_CONFIG_VALUE_")
+                    {
+                        if let Some(value) = value {
+                            assert_eq!(
+                                effective(&confined, &format!("CHELA_INNER_{name}")),
+                                Some(Some(value.to_string_lossy().into_owned())),
+                                "confined: {name}"
+                            );
+                        }
+                    }
+                }
                 for key in removed {
                     assert_eq!(effective(&confined, key), None, "confined host: {key}");
                     assert_eq!(
@@ -2709,6 +2724,8 @@ mod tests {
                 ("core.hooksPath", "/dev/null"),
                 ("core.attributesFile", "/dev/null"),
                 ("core.pager", "cat"),
+                ("interactive.diffFilter", "cat"),
+                ("gpg.ssh.defaultKeyCommand", ""),
                 ("core.editor", "true"),
                 ("sequence.editor", "true"),
                 ("core.askPass", ""),
@@ -3244,9 +3261,97 @@ mod tests {
         assert_eq!(ordinary.stdout, "fixture-diff-filter\n");
         assert!(supervised.ok, "{}", supervised.stderr);
         assert_eq!(
-            supervised.stdout, "\n",
-            "supervised diff filter must be pinned empty"
+            supervised.stdout, "cat\n",
+            "supervised diff filter must be a pass-through"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e233_color_patch_staging() {
+        for preset in [None, Some(SandboxPreset::WorkspaceWrite)] {
+            for (mode, call_id) in [
+                ("ordinary", ORDINARY_FIXTURE),
+                ("supervised", LEDGER_FIXTURE),
+            ] {
+                supervised_fixture(|cwd| {
+                    let status = super::preset_sandbox_status(cwd, preset);
+                    if preset.is_some() && !status.filesystem_active {
+                        eprintln!(
+                            "patch staging confinement unavailable: {:?}",
+                            status.fallback_reason
+                        );
+                        return;
+                    }
+                    fixture_repo(cwd);
+                    fixture_git(cwd, &["config", "color.ui", "always"]);
+                    let extra =
+                        std::collections::HashMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+                    let git = "/usr/bin/git";
+                    // The macOS system Git shim depends on Xcode outside the sandbox.
+                    // Copy the resolved executable into this scratch workspace for the test.
+                    #[cfg(target_os = "macos")]
+                    let git = if preset.is_some() {
+                        let resolved = std::process::Command::new("/usr/bin/xcrun")
+                            .args(["--find", "git"])
+                            .output()
+                            .unwrap();
+                        assert!(
+                            resolved.status.success(),
+                            "{}",
+                            String::from_utf8_lossy(&resolved.stderr)
+                        );
+                        std::fs::copy(
+                            std::str::from_utf8(&resolved.stdout).unwrap().trim_end(),
+                            cwd.join("fixture-git"),
+                        )
+                        .unwrap();
+                        "./fixture-git"
+                    } else {
+                        git
+                    };
+                    let out = super::prepare_command_with_env(
+                        &format!("printf 'y\\n' | {git} add -p -- f"),
+                        cwd,
+                        &status,
+                        true,
+                        Some(&extra),
+                        &mut Vec::new(),
+                        None,
+                        None,
+                        &[
+                            call_id,
+                            ("GIT_CONFIG_GLOBAL", Some("/dev/null")),
+                            ("GIT_CONFIG_NOSYSTEM", Some("1")),
+                            ("GIT_CONFIG_COUNT", None),
+                            ("GIT_CONFIG_PARAMETERS", None),
+                        ],
+                    )
+                    .output()
+                    .unwrap();
+                    assert!(
+                        out.status.success(),
+                        "{mode} {preset:?} ({:?}): {}",
+                        out.status.code(),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let indexed = std::process::Command::new("/usr/bin/git")
+                        .env_clear()
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .current_dir(cwd)
+                        .args(["show", ":f"])
+                        .output()
+                        .unwrap();
+                    assert!(
+                        indexed.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&indexed.stderr)
+                    );
+                    assert_eq!(indexed.stdout, b"two\n", "{mode} {preset:?}: indexed bytes");
+                });
+            }
+        }
     }
 
     #[cfg(unix)]

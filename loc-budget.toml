@@ -2498,11 +2498,11 @@ chela = 22234
 [total]
 # sync main 2e46bcb merged with origin/main 2e46bcb0: total 112250 to 112438, this PR adds 188 over its base 111814. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 max = 112438
-# PR #236 round three adds 46 production lines for the launcher env overlay and interactive diff pin.
-# PR 235 round two adds 14 production lines, bringing the total from 112236 to 112250.
 
 [production_budget_history]
 # Earlier production budget notes.
+# PR #236 round three adds 46 production lines for the launcher env overlay and interactive diff pin.
+# PR 235 round two adds 14 production lines, bringing the total from 112236 to 112250.
 # P5-c2b-2a adds irreversible request reporting and denial, 111814 to 112166.
 # sync main 94ad9a2 merged with origin/main 94ad9a22: total 111365 to 111790, this PR adds 425 over its base 111115. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # sync main 9a240f9 merged with origin/main 9a240f99: total 111115 to 111503, this PR adds 388 over its base 111063. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

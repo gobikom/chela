@@ -821,13 +821,15 @@ Supervisor approval for these actions comes in P5-c2b.
 
 `bash` and `monitor_start` skip login profiles and remove relative and empty `PATH` entries
 for ledger-supervised children. Git 2.38 or later is required for the complete hardening,
-including refusal of implicit bare-repository discovery. Chela warns once if it cannot verify
-that version for system Git; any Git selected through `PATH` must also meet the minimum.
+including refusal of implicit bare-repository discovery. If Chela cannot verify that version
+for system Git, it attaches a one-time launch note that may not be delivered if launch fails.
+Any Git selected through `PATH` must also meet the minimum.
 Chela disables filesystem hooks via `core.hooksPath` and overrides fsmonitor, pager, editor,
 SSH, and credential helper settings. It disables automatic signing (`commit.gpgsign`,
 `tag.gpgsign`, `push.gpgSign`), pins `gpg.program`, `gpg.openpgp.program`, `gpg.ssh.program`,
-and `gpg.x509.program`, and sets `gpg.ssh.defaultKeyCommand` and `interactive.diffFilter`
-to empty values.
+and `gpg.x509.program`, and sets `gpg.ssh.defaultKeyCommand` to an empty value. The
+`interactive.diffFilter` setting is pinned to the pass-through `cat` so `git add -p` still works
+with color enabled.
 The classifier refuses `--separate-git-dir` for `git init` and `git clone`.
 Local file and plain-path transports, `git://`, and `ext` are refused; only HTTPS, HTTP,
 and SSH transports are allowed. No operator Git identity is imported: Git still needs an
