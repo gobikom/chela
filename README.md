@@ -996,17 +996,41 @@ receive a grant.
 Unproven shapes include path-qualified and mixed-case launches, assignment prefixes,
 command lists, quoted or escaped command names, and agent names passed to recognized
 launchers in the same simple command (such as `env`, `bash -c`, `time`, `timeout`,
-`xargs` or `npx`). The evidence
+`xargs`, `npx`, `caffeinate`, `script`, `gtimeout`, `unbuffer`, `ionice`, `chrt`,
+`taskset`, `flock`, `arch` or `systemd-run`), and to `cargo run`, `npm exec`,
+`pnpm exec|dlx`, `yarn exec|dlx`, `bun x` or `pipx run`. Also unproven: an agent name in
+one stage of a pipeline whose later stage is a shell reading commands from stdin
+(`echo 'chela -p x' | bash`); `xargs` in such a pipeline when the replacement string,
+`$0` or nothing at all follows its wrappers, so stdin supplies the program; and
+`hash -p` with an agent name on either side. An exact shell option grammar decides what
+a recognised shell treats as its command string: option arguments (`-o`, `-O`,
+`--rcfile`, `--init-file`) are skipped, and a later `-lc` after the script operand, after
+`--` or after the command string is positional and not scanned. The evidence
 check also covers package names, bounded literal and brace expansions, and possible
 glob matches in command words or launcher arguments. Unsupported grammar (including
 unquoted `${…}`) uses a conservative line-wide check. Inert arguments on simple
 non-launchers, such as `cargo test -p chela`, are not agent launches.
 
-This is a lexical Bash check, not an OS execution boundary. Residuals include plain
-`/bin/sh` grammar, other shell expansions, interpreter payloads such as `echo '…' | bash`,
-agent names supplied to `xargs` on stdin, command aliases installed with `hash -p`,
-unmodelled launchers such as `cargo run -p chela`, `caffeinate` and `script`, renamed
-binaries, and worker-written scripts.
+This is a lexical Bash check, not an OS execution boundary. Residuals, with the reason each
+stays undetected:
+
+- Interpreter payloads (`python -c`, `perl -e`, `node -e`, scripts piped to an interpreter):
+  a name test would flag rename refactors such as `perl -pi -e 's/chela/x/' f`.
+- Names that are not on the command line (in a file or variable fed to a shell or `xargs`,
+  such as `cat names | xargs -I{} {}`): there is no agent token to find.
+- Renamed or copied binaries: a rename cannot be told from a deploy copy such as
+  `cp target/release/chela ~/bin/chela`.
+- Other launchers that wrap ordinary project commands (`uv run`, `poetry run`, `watch`,
+  `parallel`, `su -c`, `docker run`) and global options that take a value before a
+  subcommand (`cargo --manifest-path p run`): a name test would flag ordinary dev loops
+  or needs a parser per tool.
+- Plain `/bin/sh` grammar, other shell expansions, exotic shell options that take an
+  argument, and worker-written scripts.
+
+Known over-blocks that stay unproven: a glob argument that could name an agent
+(`bash ./check.sh ch?la`), and a later shell word in the same command re-arms
+command-string scanning (`bash ./x.sh bash -lc 'ch?la'`, needed for
+`find -exec bash … -exec sh -c …`).
 
 The legacy Git/gh check can veto approval even when those names appear only in an agent
 prompt. Put that prompt in a file or leave Git/gh words off the launch line. Other
