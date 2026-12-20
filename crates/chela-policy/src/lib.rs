@@ -2067,12 +2067,35 @@ fn agent_tokens(text: &str) -> impl Iterator<Item = &str> {
         .map(shell_basename)
 }
 
+fn normalize_agent_text(text: &str) -> String {
+    text.replace("\\\n", "").replace(['\'', '"', '\\'], "")
+}
+
+fn has_agent_token(text: &str) -> bool {
+    agent_tokens(text).any(|t| AGENT_CLIS.contains(&t))
+}
+
+fn agent_assignment(word: &str) -> bool {
+    shell_assignment(word).is_some()
+        || word.split_once("+=").is_some_and(|(name, _)| {
+            let mut chars = name.chars();
+            chars
+                .next()
+                .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+                && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+        })
+}
+
+fn package_launcher(word: &str) -> bool {
+    matches!(word, "npx" | "uvx" | "pnpx" | "bunx")
+}
+
 fn agent_package(word: &str) -> bool {
     let name = shell_basename(word);
     let name = name.split_once('@').map_or(name, |(name, _)| name);
-    let name = name
-        .strip_suffix("-code")
-        .or_else(|| name.strip_suffix("-cli"))
+    let name = ["-code", "-cli", "-ai", "-chat"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
         .unwrap_or(name);
     AGENT_CLIS.contains(&name)
 }
@@ -2081,6 +2104,7 @@ fn agent_package(word: &str) -> bool {
 struct AgentWord {
     text: String,
     quoted: bool,
+    joined: bool,
 }
 
 fn finish_agent_word(
@@ -2106,9 +2130,14 @@ fn agent_scan(command: &str) -> Option<&'static str> {
     let mut unsupported = false;
     let mut direct = false;
     let mut unproven = false;
+    let mut list_direct = false;
+    let mut continued = false;
+    let mut normalized_direct = false;
+    let mut ambiguous_brace = false;
     loop {
         let next = chars.next();
         let mut background = false;
+        let mut list_end = true;
         match next {
             Some('\\') if quote != Some('\'') => {
                 let Some(escaped) = chars.next() else {
@@ -2116,6 +2145,9 @@ fn agent_scan(command: &str) -> Option<&'static str> {
                     break;
                 };
                 if escaped == '\n' {
+                    if let Some(word) = &mut word {
+                        word.joined = true;
+                    }
                     continue;
                 }
                 let word = word.get_or_insert_with(AgentWord::default);
@@ -2132,6 +2164,7 @@ fn agent_scan(command: &str) -> Option<&'static str> {
                 } else {
                     unsupported |= quote == Some('"')
                         && (c == '`' || (c == '$' && chars.peek() == Some(&'(')));
+                    ambiguous_brace |= quote == Some('"') && c == '$' && chars.peek() == Some(&'{');
                     word.get_or_insert_with(AgentWord::default).text.push(c);
                 }
                 continue;
@@ -2161,65 +2194,93 @@ fn agent_scan(command: &str) -> Option<&'static str> {
                 finish_agent_word(&mut word, &mut words, &mut redirect);
                 unsupported |= redirect;
                 if c == '<' {
-                    unsupported |= chars.next_if_eq(&'<').is_some();
+                    if chars.next_if_eq(&'<').is_some() {
+                        unsupported = true;
+                    } else {
+                        chars.next_if(|c| matches!(c, '&' | '>'));
+                    }
                 } else if c == '&' {
                     chars.next(); // &>
                     chars.next_if_eq(&'>');
-                } else if chars.next_if_eq(&'>').is_none() {
-                    chars.next_if_eq(&'&'); // >& with a descriptor operand
+                } else {
+                    chars.next_if(|c| matches!(c, '>' | '&' | '|'));
                 }
                 redirect = true;
                 continue;
             }
-            Some('&') => background = chars.next_if_eq(&'&').is_none(),
-            Some('|') => {
-                chars.next_if_eq(&'|');
+            Some('&') => {
+                background = chars.next_if_eq(&'&').is_none();
+                list_end = background;
             }
+            Some('|') => {
+                chars.next_if(|c| matches!(c, '|' | '&'));
+                list_end = false;
+            }
+            Some('(' | ')') => unsupported = true,
+            Some('\n') if continued && words.is_empty() && word.is_none() => continue,
             Some(';' | '\n') | None => {}
             Some(c) => {
-                unsupported |= matches!(c, '(' | ')' | '{' | '}' | '`' | '\0');
+                unsupported |= matches!(c, '`' | '\0')
+                    || (c == '$' && chars.peek().is_some_and(|c| matches!(c, '(' | '\'' | '"')));
+                ambiguous_brace |= c == '$' && chars.peek() == Some(&'{');
                 word.get_or_insert_with(AgentWord::default).text.push(c);
                 continue;
             }
         }
         finish_agent_word(&mut word, &mut words, &mut redirect);
         unsupported |= std::mem::take(&mut redirect);
-        let mut argv = words
-            .iter()
-            .skip_while(|w| shell_assignment(&w.text).is_some());
+        let mut argv = words.iter().skip_while(|w| agent_assignment(&w.text));
         if let Some(head) = argv.next() {
             let program = shell_basename(&head.text);
-            let keyword = "if then else elif fi for while until do done case esac function select"
+            let keyword = "if then else elif fi for while until do done case esac function select ! time coproc { }"
                 .split_ascii_whitespace()
                 .any(|s| s == head.text);
             unsupported |=
                 matches!(head.text.as_str(), "eval" | "source" | ".") || (!head.quoted && keyword);
+            ambiguous_brace |= argv
+                .clone()
+                .any(|w| !w.quoted && matches!(w.text.as_str(), "{" | "}"));
             if AGENT_CLIS.contains(&program) {
-                if background || head.text.contains('/') || direct {
+                normalized_direct |= head.quoted || head.joined;
+                if head.text.contains('/') || list_direct || direct {
                     unproven = true;
                 } else {
-                    direct = true;
+                    list_direct = true;
                 }
             } else if AGENT_LAUNCHERS
                 .split_ascii_whitespace()
                 .any(|s| s == program)
             {
-                let package = matches!(program, "npx" | "uvx" | "pnpx" | "bunx");
-                unproven |= argv.any(|w| {
-                    agent_tokens(&w.text).any(|t| AGENT_CLIS.contains(&t))
-                        || (package && agent_package(&w.text))
-                });
+                let payloads: Vec<_> = argv.map(|w| normalize_agent_text(&w.text)).collect();
+                let package = package_launcher(program)
+                    || payloads
+                        .iter()
+                        .any(|w| agent_tokens(w).any(package_launcher));
+                unproven |= payloads
+                    .iter()
+                    .any(|w| has_agent_token(w) || (package && agent_tokens(w).any(agent_package)));
             }
+        }
+        continued = !list_end;
+        if list_end && std::mem::take(&mut list_direct) {
+            unproven |= background;
+            direct |= !background;
         }
         words.clear();
         if next.is_none() {
             break;
         }
     }
+    // Brace text alone is not unsupported grammar. For R3's composed cases,
+    // keep normalized direct evidence but do not make it eligible beside brace text.
+    unproven |= normalized_direct && ambiguous_brace;
     if unsupported || quote.is_some() {
-        return agent_tokens(command)
-            .any(|t| AGENT_CLIS.contains(&t))
-            .then_some(AGENT_UNPROVEN);
+        return (unproven
+            || direct
+            || list_direct
+            || has_agent_token(command)
+            || has_agent_token(&normalize_agent_text(command)))
+        .then_some(AGENT_UNPROVEN);
     }
     if unproven {
         Some(AGENT_UNPROVEN)
@@ -3767,31 +3828,110 @@ mod tests {
     }
 
     #[test]
-    fn p5c2b1_round_four() {
-        let cases = [
-            ("git clone SRC r && r/git status", true),
-            ("./git status", true),
-            ("git clone SRC r && ./r/cat x", true),
-            ("git clone SRC r && cd r && ./git status", true),
-            ("/usr/bin/git status", true),
-            ("git status; ./r/ls", true),
-            ("/usr/bin/gh pr view 1", true),
-            ("git status", false),
-            ("git status; cat x", false),
-            ("cat x", false),
-            ("./r/cat x", false),
+    fn p5d_r3_async_lists() {
+        let direct = Some("agent_spawn");
+        let unproven = Some("agent_spawn_unproven");
+        p5d_labels(&[
+            ("chela -p x | cat", direct),
+            ("chela -p x | cat &", unproven),
+            ("chela -p x |& cat &", unproven),
+            ("chela -p x && true", direct),
+            ("chela -p x && true &", unproven),
+            ("chela -p x || true &", unproven),
+            ("chela -p x; sleep 1 &", direct),
+            ("chela -p x\nsleep 1 &", direct),
+        ]);
+    }
+
+    #[test]
+    fn p5d_r3_monotonic_fallback() {
+        let commands = [
+            r"c\hela -p ${PROMPT}",
+            "c''hela -p x; echo }",
+            r#"c""laude -p "$X" ; echo ${HOME}"#,
+            "che\\\nla -p x; echo }",
+            "ch''ela -p x (",
+            "./c''hela -p x ${Y}",
+            "c''hela -p x & echo ${Y}",
+            "env c''hela ${Y}",
+            "bash -c 'x' cl''aude ${Z}",
+            "npx @x/claude-code; (true)",
+            "(npx @x/claude-code)",
+            "ch''ela -p 'x",
         ];
-        let mut failures = Vec::new();
-        for (command, expect_denied) in cases {
-            for tool in super::COMMAND_TOOLS {
-                let result =
-                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
-                if result.is_some() != expect_denied {
-                    failures.push(format!("R4: {tool} {command:?}: {result:?}"));
-                }
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        p5d_labels(&commands.map(|command| (command, Some("agent_spawn_unproven"))));
+    }
+
+    #[test]
+    fn p5d_r3_braces_and_redirects() {
+        p5d_labels(&[
+            ("grep -E chela{1} README.md", None),
+            ("grep -F 'chela' README.md; echo ${HOME}", None),
+            ("git log --author=codex; echo ${HOME}", Some("git_unproven")),
+            ("{ chela -p x; }", Some("agent_spawn_unproven")),
+            ("cargo build -p chela >| build.log", None),
+            ("grep chela 0<&3", None),
+            ("grep chela <> f", None),
+            ("chela -p x <&3", Some("agent_spawn")),
+            ("chela -p x <&-", Some("agent_spawn")),
+            ("chela -p x >&-", Some("agent_spawn")),
+            ("chela -p x <> f", Some("agent_spawn")),
+            ("chela -p x >| out", Some("agent_spawn")),
+        ]);
+    }
+
+    #[test]
+    fn p5d_r3_extended_launch_shapes() {
+        let commands = [
+            "A+=1 bash -c chela",
+            "$'chela' -p x",
+            "$\"chela\" -p x",
+            r#"bash -c 'ch""ela -p x'"#,
+            r"bash -c 'c\hela'",
+            "! chela -p x",
+            "time chela -p x",
+            "coproc chela -p x",
+            "env npx claude@latest",
+            "timeout 60 npx @anthropic-ai/claude-code",
+            "bash -c 'npx claude-code'",
+            "npx opencode-ai",
+            "uvx aider-chat",
+        ];
+        p5d_labels(&commands.map(|command| (command, Some("agent_spawn_unproven"))));
+        p5d_labels(&[("A+=b chela -p x", Some("agent_spawn"))]);
+    }
+
+    #[test]
+    fn p5d_r3_accepted_false_positives() {
+        p5d_labels(&[
+            (
+                "chela -p 'review git push flow'",
+                Some("agent_spawn_unproven"),
+            ),
+            (
+                "timeout 600 cargo test -p chela",
+                Some("agent_spawn_unproven"),
+            ),
+            ("command -v claude", Some("agent_spawn_unproven")),
+        ]);
+    }
+
+    #[test]
+    fn p5c2b1_round_four() {
+        let git = Some("git_unproven");
+        p5d_labels(&[
+            ("git clone SRC r && r/git status", git),
+            ("./git status", git),
+            ("git clone SRC r && ./r/cat x", git),
+            ("git clone SRC r && cd r && ./git status", git),
+            ("/usr/bin/git status", git),
+            ("git status; ./r/ls", git),
+            ("/usr/bin/gh pr view 1", Some("gh_unproven")),
+            ("git status", None),
+            ("git status; cat x", None),
+            ("cat x", None),
+            ("./r/cat x", None),
+        ]);
     }
 
     #[test]

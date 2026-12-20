@@ -852,6 +852,10 @@ multiple direct launches, or an agent name as an argument to a recognized launch
 So are listed unsupported shell forms with an agent token and lines with both an
 agent signal and a Git/gh action. Inert arguments on non-launchers, such as
 `cargo test -p chela`, are not agent launches. `monitor_start` cannot receive a grant.
+The legacy Git/gh check can veto approval even when those names appear only in an agent
+prompt. Put that prompt in a file or leave Git/gh words off the launch line. The launcher
+check is conservative: `timeout 600 cargo test -p chela` and `command -v claude` are
+both unproven even though neither command launches an agent.
 
 An approved nested agent runs **unsupervised**. Foreign workers are gated only at
 Dispatch and Accept (I6). Human-approved proposal replay and operator-configured MCP

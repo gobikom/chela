@@ -22121,22 +22121,36 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 vec!["agent"],
                 vec!["agent_send"],
                 vec!["msg_send"],
-                vec!["agent", "agent"],
+                vec!["agent", "agent", "read_file"],
             ] {
-                let tools = ["one", "two"]
-                    .into_iter()
+                let batch = names.len() > 1;
+                let ids = &(["one", "two", "read"])[..names.len()];
+                let tools = ids
+                    .iter()
+                    .copied()
                     .zip(names)
                     .map(|(id, name)| (id, name, "{}".into()))
                     .collect();
                 let mut runtime = gate_runtime(tools, true)
                     .with_policy_engine(Box::new(chela_policy::AllowAllPolicy));
                 let result = runtime.run_turn("go").unwrap();
-                assert!(
-                    runtime.tool_executor.ran.is_empty(),
+                assert_eq!(result.tool_results.len(), ids.len());
+                assert_eq!(runtime.tool_executor.batches, usize::from(batch));
+                assert_eq!(
+                    runtime.tool_executor.ran,
+                    if batch { &["read_file:{}"][..] } else { &[] },
                     "native delegation reached executor"
                 );
-                assert!(result.tool_results.iter().all(|r| matches!(&r.blocks[0],
-                    ContentBlock::ToolResult { is_error: true, output, .. } if output == "nested_agent_supervised")));
+                for (result, &id) in result.tool_results.iter().zip(ids) {
+                    assert!(
+                        matches!(&result.blocks[..],
+                        [ContentBlock::ToolResult { tool_use_id, is_error, output, .. }]
+                        if tool_use_id == id && if id == "read" { !is_error && output == "ran" }
+                        else { *is_error && output == "nested_agent_supervised" }),
+                        "unexpected result for {id}: {:?}",
+                        result.blocks
+                    );
+                }
                 assert!(
                     matches!(runtime.decide_with_approval("agent", "{}".into(), None).0,
                     PolicyDecision::Deny { policy_id, reason } if policy_id == "supervised_nested_agent" && reason == "nested_agent_supervised")
