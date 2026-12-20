@@ -179,6 +179,69 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[header_end..]).into_owned())
 }
 
+#[test]
+fn p5c2b2a_one_shot_writer_saves_supervised_policy_report() {
+    // The command runs from an empty temp dir with no repository or configured remote.
+    let command = "git push local-fixture topic";
+    for supervised in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let result = dir.join("worker-result.json");
+        let bodies = Arc::default();
+        let url = mock_provider_with(bash_call_sse(command), Arc::clone(&bodies));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_chela"));
+        child
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &dir)
+            .env("CHELA_HOME", dir.join("chela-home"))
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("ANTHROPIC_BASE_URL", url)
+            .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap())
+            .args([
+                "-p",
+                "writer fixture",
+                "--model",
+                "claude-opus-5",
+                "--tools",
+                "bash",
+                "--policy",
+                "allow-all",
+                "--result",
+            ])
+            .arg(&result);
+        if supervised {
+            child.env("CHELA_PARENT_CALL_ID", "ledger-1-fixture");
+        }
+        let output = child.stdin(Stdio::null()).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|body| body.contains("tool_result")));
+        let saved: Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
+        if supervised {
+            // The fake provider ends with text and never invokes done.
+            assert_eq!(saved["status"], "stopped");
+            assert_eq!(
+                saved["irreversible_requests"],
+                json!([{
+                    "tool":"bash", "action":"git_push", "command":command,
+                    "approvable":true, "unapprovable_reason":null
+                }])
+            );
+        } else {
+            assert_eq!(saved["irreversible_requests"], json!([]));
+        }
+    }
+}
+
 /// The mock with `first` as the reply to a request without a tool_result; every
 /// request body is kept in `bodies`. `first` may script several replies joined by
 /// `\u{1e}`: request n (n tool_results so far) gets reply n, later ones text.

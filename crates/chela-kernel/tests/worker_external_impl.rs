@@ -21,6 +21,7 @@ fn sample_result() -> WorkerResult {
         summary: "external ok".into(),
         artifacts: Vec::new(),
         decisions: Vec::new(),
+        irreversible_requests: Vec::new(),
         pending: Vec::new(),
         git: None,
         chain_depth: 0,

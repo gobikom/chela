@@ -2930,6 +2930,7 @@ pub struct ConversationRuntime<C, T> {
     tool_executor: T,
     policy_engine: Box<dyn PolicyEngine>,
     ledger_supervised: bool,
+    irreversible_requests: Vec<chela_context::worker_result::IrreversibleRequest>,
     /// chela#651 P1b: the human channel, shared with the `agent/` bridge. Empty
     /// (every mode but `--approval-channel`) it is `PolicyEngine::check` — never wait.
     approvals: std::sync::Arc<ApprovalChannel>,
@@ -3242,6 +3243,7 @@ where
             api_client,
             tool_executor,
             policy_engine: policy_engine.into(),
+            irreversible_requests: Vec::new(),
             ledger_supervised: ledger_supervised(
                 std::env::var_os("CHELA_PARENT_CALL_ID").as_deref(),
             ),
@@ -3867,11 +3869,15 @@ where
         result
     }
 
-    /// chela#651 P1a-int: run a model-requested tool with it recorded on the
-    /// interrupt token, so an interrupt can report `interrupt_pending` for a
-    /// tool it cannot pre-empt (the record clears when the tool returns).
-    /// chela#651 P1b: the per-call decision through the shared approval channel
-    /// (see [`ApprovalChannel::decide`]); requests are announced to the observer.
+    /// Drain denials for the supervised child's result file.
+    pub fn take_irreversible_requests(
+        &mut self,
+    ) -> Vec<chela_context::worker_result::IrreversibleRequest> {
+        std::mem::take(&mut self.irreversible_requests)
+    }
+
+    /// Per-call policy decision through the shared approval channel; requests are
+    /// announced to the observer before the ledger child's irreversible check.
     fn decide_with_approval(
         &mut self,
         tool_name: &str,
@@ -3893,6 +3899,28 @@ where
         {
             if let Ok(parsed) = serde_json::from_str(&input) {
                 if let Some(action) = chela_policy::irreversible_action(tool_name, &parsed) {
+                    use chela_context::worker_result::{
+                        IrreversibleRequest, IRREVERSIBLE_REQUEST_MAX,
+                    };
+                    if self.irreversible_requests.len() < IRREVERSIBLE_REQUEST_MAX {
+                        if let Some(command) =
+                            parsed.get("command").and_then(serde_json::Value::as_str)
+                        {
+                            let mut request = IrreversibleRequest {
+                                tool: tool_name.into(),
+                                action: action.into(),
+                                command: command.into(),
+                                approvable: true,
+                                unapprovable_reason: None,
+                            };
+                            let redactor = self.tool_executor.display_redactor()
+                                .unwrap_or_else(|| chela_context::redactor::SecretRedactor::new(&Default::default()));
+                            crate::gate::sanitize_irreversible_request(&mut request, &redactor);
+                            if !self.irreversible_requests.contains(&request) {
+                                self.irreversible_requests.push(request);
+                            }
+                        }
+                    }
                     return (
                         PolicyDecision::Deny {
                             policy_id: "gate.irreversible".into(),
@@ -8388,7 +8416,10 @@ fn apply_task_phase(
 }
 
 fn ledger_supervised(call_id: Option<&std::ffi::OsStr>) -> bool {
-    call_id.is_some_and(|id| id.as_encoded_bytes().starts_with(b"ledger-"))
+    call_id.is_some_and(|id| {
+        id.as_encoded_bytes()
+            .starts_with(crate::worker::LEDGER_CALL_ID_PREFIX.as_bytes())
+    })
 }
 
 /// chela#1432: the `policy_evaluated` input summary. The registered values are masked
@@ -22026,6 +22057,65 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 if policy_id == IRREVERSIBLE && reason == "irreversible_requires_human:git_push"),
                 "{d:?}"
             );
+        }
+
+        #[test]
+        fn p5c2b2a_child_report_only_records_safe_policy_denials() {
+            let mut runtime = gate_runtime(vec![], true);
+            for (tool, command) in [
+                ("bash", PUSH.to_owned()),
+                ("bash", PUSH.to_owned()),
+                (
+                    "monitor_start",
+                    format!("git push https://user:{CANARY}@example.invalid/r"),
+                ),
+                ("bash", format!("{PUSH}\n")),
+                ("bash", format!("{PUSH}\u{200b}")),
+                ("bash", format!("{PUSH} {}", "é".repeat(260))),
+                ("bash", "gh pr merge 1".to_owned()),
+            ] {
+                assert!(matches!(
+                    runtime.decide_with_approval(tool, bash(&command), None).0,
+                    PolicyDecision::Deny { .. }
+                ));
+            }
+            let reports = runtime.take_irreversible_requests();
+            assert_eq!(reports.len(), 5);
+            assert_eq!(reports[0].command, PUSH);
+            assert!(reports[0].approvable);
+            assert_eq!(reports[1].tool, "monitor_start");
+            assert!(!reports[1].command.contains(CANARY));
+            assert!(reports[1..]
+                .iter()
+                .all(|r| !r.approvable && r.command.len() <= 512));
+            let mut unsupervised = gate_runtime(vec![], false);
+            unsupervised.decide_with_approval("bash", bash(PUSH), None);
+            assert!(unsupervised.take_irreversible_requests().is_empty());
+        }
+
+        #[test]
+        fn p5c2b2a_child_capture_keeps_first_eight_distinct_denials() {
+            let commands: Vec<_> = (0..9)
+                .map(|n| format!("git push origin topic-{n}"))
+                .collect();
+            let ids = ["a", "dup", "b", "c", "d", "e", "f", "g", "h", "i"];
+            let inputs = std::iter::once(&commands[0]).chain(&commands);
+            let tools = ids
+                .into_iter()
+                .zip(inputs)
+                .map(|(id, command)| (id, "bash", bash(command)))
+                .collect();
+            let mut runtime = gate_runtime(tools, true);
+            let result = runtime.run_turn("go").unwrap();
+            assert!(runtime.tool_executor.ran.is_empty());
+            assert_eq!(result.tool_results.len(), ids.len());
+            assert!(result.tool_results.iter().all(|r| matches!(
+                &r.blocks[0], ContentBlock::ToolResult { is_error: true, output, .. }
+                if output == "irreversible_requires_human:git_push"
+            )));
+            let reports = runtime.take_irreversible_requests();
+            let captured: Vec<_> = reports.iter().map(|r| r.command.as_str()).collect();
+            assert_eq!(captured, commands[..8]);
         }
 
         #[test]
