@@ -845,20 +845,28 @@ scripts, aliases or variables). The single-use guarantee assumes operator-config
 
 For an otherwise policy-allowed model tool call at the `bash`, `monitor_start` or skill-`run` boundary of a ledger-supervised worker, chela detects the lexical agent-launch shapes listed in R2-2 and turns them into an Irreversible request. Only the single bare direct shape is approvable. Shapes not listed in R2-2 are residuals, even when an agent name is visible: other shell grammar, expansions, interpreter payloads, unmodelled launchers, renamed binaries and worker-written scripts. An approval lets one eligible `bash` invocation run whose command text, tool and action match exactly. It does not bind other JSON fields such as timeout or description, the binary's identity, or the number of processes. The native delegation tools `agent`, `agent_send` and `msg_send` are refused for supervised workers.
 
-`agent_spawn` requires a single command with a bare lowercase name (`chela`, `claude`,
-`codex`, `opencode`, `gemini` or `aider`). Tokens are separated by ASCII spaces. Arguments
-must be plain words or printable ASCII single-quoted literals; leading assignments must
-be plain `NAME=value` tokens. Redirects must be self-contained literal tokens, such as
-`<in`, `<&3`, `>out`, `>>out`, `2>&1` or `3>log`. Lists, double quotes, comments and
-fd-qualified input redirects are never eligible. `monitor_start` cannot receive a grant.
+**Detected shapes (R2-2, as updated by later hardening):**
 
-Path-qualified launches and agent names in arguments to recognized launchers (such as
-`env`, `bash -c`, `timeout`, `xargs` or `npx`) are unproven. In general, a launcher-led or
-unsupported-grammar line that names an agent anywhere is blocked for a human. Unsupported
-grammar (including unquoted `${…}`) uses a line-wide evidence check, including normalized
-package names. Inert arguments on simple non-launchers, such as `cargo test -p chela`, are
-not agent launches. The recognizer models Bash, not plain `/bin/sh` grammar; it is not an
-OS execution boundary. `cargo run -p chela` is an example of an unmodelled launcher.
+`agent_spawn` requires a single command starting with a bare lowercase name (`chela`,
+`claude`, `codex`, `opencode`, `gemini` or `aider`), with no leading assignments or
+redirects. Tokens are separated by ASCII spaces. Arguments must be plain words or
+printable ASCII single-quoted literals. Redirects must be self-contained literal tokens,
+such as `<in`, `<&3`, `>out`, `>>out`, `2>&1` or `3>log`. Lists, double quotes,
+comments and fd-qualified input redirects are never eligible. `monitor_start` cannot
+receive a grant.
+
+Unproven shapes include path-qualified and mixed-case launches, assignment prefixes,
+command lists, quoted or escaped command names, and agent names passed to recognized
+launchers in the same simple command (such as `env`, `bash -c`, `time`, `timeout`,
+`xargs` or `npx`). The evidence
+check also covers package names, bounded literal and brace expansions, and possible
+glob matches in command words or launcher arguments. Unsupported grammar (including
+unquoted `${…}`) uses a conservative line-wide check. Inert arguments on simple
+non-launchers, such as `cargo test -p chela`, are not agent launches.
+
+This is a lexical Bash check, not an OS execution boundary. Residuals include plain
+`/bin/sh` grammar, other shell expansions, interpreter payloads such as `echo '…' | bash`,
+unmodelled launchers such as `cargo run -p chela`, renamed binaries and worker-written scripts.
 
 The legacy Git/gh check can veto approval even when those names appear only in an agent
 prompt. Put that prompt in a file or leave Git/gh words off the launch line. Other

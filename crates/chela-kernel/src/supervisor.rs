@@ -5907,12 +5907,17 @@ pub(crate) mod tests {
                 .count(),
             1
         );
-        assert_eq!(
-            payloads
-                .iter()
-                .filter(|p| p["point"] == "accept" && p["consumed_human_event"] == human)
-                .count(),
-            1
+        let mut retained = payloads.iter().filter(|p| {
+            p["point"] == "accept"
+                && p["dispatch_id"] == accept
+                && p["retained_accept_dispatch_id"] == accept
+                && p["consumed_human_event"] == human
+        });
+        let row = retained.next().expect("missing retained Accept audit row");
+        assert!(row.get("chain").is_none(), "unexpected chain: {row}");
+        assert!(
+            retained.next().is_none(),
+            "duplicate retained Accept audit row"
         );
     }
 
