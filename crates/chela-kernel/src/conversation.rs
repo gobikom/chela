@@ -3890,6 +3890,17 @@ where
         input: String,
         ctx: Option<&PolicyContext>,
     ) -> (PolicyDecision, String) {
+        // Model calls converge here; replay of an approved proposal is a separate
+        // human-entry path, not an approval route exposed to a supervised child.
+        if self.ledger_supervised && matches!(tool_name, "agent" | "agent_send" | "msg_send") {
+            return (
+                PolicyDecision::Deny {
+                    policy_id: "supervised_nested_agent".into(),
+                    reason: "nested_agent_supervised".into(),
+                },
+                input,
+            );
+        }
         let observer = &mut self.observer;
         let (decision, input) = self.approvals.decide(
             self.policy_engine.as_ref(),
@@ -22021,10 +22032,24 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         struct GateExec {
             ran: Vec<String>,
             batches: usize,
+            skill_agent_fixture: bool,
+            stub_path: Option<std::path::PathBuf>,
         }
         impl ToolExecutor for GateExec {
             fn execute(&mut self, tool: &str, input: &str) -> Result<String, ToolError> {
                 self.ran.push(format!("{tool}:{input}"));
+                if let Some(dir) = &self.stub_path {
+                    assert_eq!(tool, "bash");
+                    let value: serde_json::Value = serde_json::from_str(input).unwrap();
+                    let status = std::process::Command::new("/bin/bash")
+                        .args(["-c", value["command"].as_str().unwrap()])
+                        .current_dir(dir)
+                        .env_clear()
+                        .env("PATH", dir)
+                        .status()
+                        .unwrap();
+                    assert!(status.success(), "inert stub did not run");
+                }
                 Ok("ran".into())
             }
             fn batches(&self, _: &str) -> bool {
@@ -22045,11 +22070,19 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         }
         impl SkillPreparer for GateExec {
             fn prepare_skill(&self, _: &str) -> Result<SkillExecution, ToolError> {
-                let raw_content = format!("```bash run\n{PUSH}\n```\n");
+                let (code, args) = if self.skill_agent_fixture {
+                    (
+                        "chela -p $topic",
+                        BTreeMap::from([("topic".into(), "x".into())]),
+                    )
+                } else {
+                    (PUSH, BTreeMap::new())
+                };
+                let raw_content = format!("```bash run\n{code}\n```\n");
                 Ok(SkillExecution {
                     steps: crate::skill_engine::parse_skill(&raw_content),
                     raw_content,
-                    args: BTreeMap::new(),
+                    args,
                     has_bash_steps: true,
                 })
             }
@@ -22078,6 +22111,158 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 if policy_id == IRREVERSIBLE && reason == "irreversible_requires_human:git_push"),
                 "{d:?}"
             );
+        }
+
+        const AGENT_CMD: &str = "chela -p x";
+
+        #[test]
+        fn p5d_t2_native_serial_and_batch() {
+            for names in [
+                vec!["agent"],
+                vec!["agent_send"],
+                vec!["msg_send"],
+                vec!["agent", "agent", "read_file"],
+            ] {
+                let batch = names.len() > 1;
+                let ids = &(["one", "two", "read"])[..names.len()];
+                let tools = ids
+                    .iter()
+                    .copied()
+                    .zip(names)
+                    .map(|(id, name)| (id, name, "{}".into()))
+                    .collect();
+                let mut runtime = gate_runtime(tools, true)
+                    .with_policy_engine(Box::new(chela_policy::AllowAllPolicy));
+                let result = runtime.run_turn("go").unwrap();
+                assert_eq!(result.tool_results.len(), ids.len());
+                assert_eq!(runtime.tool_executor.batches, usize::from(batch));
+                assert_eq!(
+                    runtime.tool_executor.ran,
+                    if batch { &["read_file:{}"][..] } else { &[] },
+                    "native delegation reached executor"
+                );
+                for (result, &id) in result.tool_results.iter().zip(ids) {
+                    assert!(
+                        matches!(&result.blocks[..],
+                        [ContentBlock::ToolResult { tool_use_id, is_error, output, .. }]
+                        if tool_use_id == id && if id == "read" { !is_error && output == "ran" }
+                        else { *is_error && output == "nested_agent_supervised" }),
+                        "unexpected result for {id}: {:?}",
+                        result.blocks
+                    );
+                }
+                assert!(
+                    matches!(runtime.decide_with_approval("agent", "{}".into(), None).0,
+                    PolicyDecision::Deny { policy_id, reason } if policy_id == "supervised_nested_agent" && reason == "nested_agent_supervised")
+                );
+            }
+        }
+
+        fn p5d_child(tool: &'static str, command: &str, action: &str, reason: Option<&str>) {
+            let mut runtime = gate_runtime(vec![("one", tool, bash(command))], true);
+            runtime.run_turn("go").unwrap();
+            let reports = runtime.take_irreversible_requests();
+            assert_eq!(reports.len(), 1, "child did not report {command}");
+            let report = &reports[0];
+            assert_eq!(
+                (&*report.tool, &*report.command, &*report.action),
+                (tool, command, action)
+            );
+            assert_eq!(report.approvable, reason.is_none());
+            assert_eq!(report.unapprovable_reason.as_deref(), reason);
+            assert!(runtime.tool_executor.ran.is_empty());
+        }
+
+        #[test]
+        fn p5d_t3_child_direct() {
+            p5d_child("bash", AGENT_CMD, "agent_spawn", None);
+        }
+
+        #[test]
+        fn p5d_t3b_skill() {
+            let mut runtime =
+                gate_runtime(vec![("one", "skill", r#"{"skill":"demo"}"#.into())], true);
+            runtime.tool_executor.skill_agent_fixture = true;
+            runtime.run_turn("go").unwrap();
+            let reports = runtime.take_irreversible_requests();
+            assert_eq!(reports.len(), 1, "skill Bash did not report");
+            assert_eq!(
+                (&*reports[0].tool, &*reports[0].action, &*reports[0].command),
+                ("bash", "agent_spawn", "chela -p 'x'")
+            );
+            assert!(runtime.tool_executor.ran.is_empty());
+        }
+
+        #[test]
+        fn p5d_t6_unsupervised() {
+            let mut runtime = gate_runtime(vec![("one", "bash", bash(AGENT_CMD))], false);
+            runtime.run_turn("go").unwrap();
+            assert!(runtime.take_irreversible_requests().is_empty());
+            assert_eq!(
+                runtime.tool_executor.ran,
+                [format!("bash:{}", bash(AGENT_CMD))]
+            );
+        }
+
+        #[test]
+        fn p5d_t11_child_unproven() {
+            p5d_child(
+                "bash",
+                "timeout 5 chela -p x",
+                "agent_spawn_unproven",
+                Some("unproven_action"),
+            );
+        }
+
+        #[test]
+        fn p5d_t11_monitor_unsupported() {
+            p5d_child(
+                "monitor_start",
+                AGENT_CMD,
+                "agent_spawn",
+                Some("unsupported_tool"),
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn p5d_t7b_child_exact_once() {
+            use sha2::{Digest, Sha256};
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let stub = dir.path().join("chela");
+            let marker = dir.path().join("runs");
+            std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> runs\n").unwrap();
+            std::fs::set_permissions(stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut runtime = gate_runtime(vec![], true);
+            runtime.tool_executor.stub_path = Some(dir.path().to_owned());
+            let grant = crate::worker::IrreversibleGrant {
+                v: 1,
+                call_id: "ledger-1-d".into(),
+                tool: "bash".into(),
+                action: "agent_spawn".into(),
+                sha256: format!("{:x}", Sha256::digest(AGENT_CMD.as_bytes())),
+            };
+            runtime.irreversible_grant = Some(grant.clone());
+            for (id, command, allowed) in [
+                ("changed", "chela -p changed", false),
+                ("exact", AGENT_CMD, true),
+                ("repeat", AGENT_CMD, false),
+            ] {
+                let client = runtime.api_client_mut();
+                client.calls = 0;
+                client.tools = vec![(id, "bash", bash(command))];
+                let turn = runtime.run_turn(id).unwrap();
+                if id == "changed" {
+                    assert!(!marker.exists(), "changed command executed");
+                    assert_eq!(runtime.irreversible_grant.as_ref(), Some(&grant));
+                }
+                assert!(
+                    matches!(&turn.tool_results[0].blocks[0], ContentBlock::ToolResult { is_error, .. } if *is_error != allowed),
+                    "{id} returned the wrong decision"
+                );
+            }
+            assert_eq!(std::fs::read_to_string(marker).unwrap(), "-p x\n");
         }
 
         #[test]

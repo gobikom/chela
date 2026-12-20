@@ -966,10 +966,50 @@ approval is still spent because the child takes it before running the command.
 
 A crash or launch failure after consumption burns the approval; a child that exits before
 writing a result can lose its report. Exact text does not bind command effects (for example,
-scripts, aliases or variables). Agent-tool grandchildren, nested chela launched from shell,
-and foreign workers do not participate in this approval protocol. The single-use guarantee
-assumes operator-configured launchers (such as hooks, MCP or LSP servers) do not forward the
-approval context to another Chela process.
+scripts, aliases or variables). The single-use guarantee assumes operator-configured launchers
+(such as hooks, MCP or LSP servers) do not forward the approval context to another Chela process.
+
+#### Agent launches in supervised children
+
+For an otherwise policy-allowed model tool call at the `bash`, `monitor_start` or skill-`run` boundary of a ledger-supervised worker, chela detects the lexical agent-launch shapes listed in R2-2 and turns them into an Irreversible request. Only the single bare direct shape is approvable. Shapes not listed in R2-2 are residuals, even when an agent name is visible: other shell grammar, expansions, interpreter payloads, unmodelled launchers, renamed binaries and worker-written scripts. An approval lets one eligible `bash` invocation run whose command text, tool and action match exactly. It does not bind other JSON fields such as timeout or description, the binary's identity, or the number of processes. The native delegation tools `agent`, `agent_send` and `msg_send` are refused for supervised workers.
+
+**Detected shapes (R2-2, as updated by later hardening):**
+
+`agent_spawn` requires a single command starting with a bare lowercase name (`chela`,
+`claude`, `codex`, `opencode`, `gemini` or `aider`), with no leading assignments or
+redirects. Tokens are separated by ASCII spaces. Arguments must be plain words or
+printable ASCII single-quoted literals. Redirects must be self-contained literal tokens,
+such as `<in`, `<&3`, `>out`, `>>out`, `2>&1` or `3>log`. Lists, double quotes,
+comments and fd-qualified input redirects are never eligible. `monitor_start` cannot
+receive a grant.
+
+Unproven shapes include path-qualified and mixed-case launches, assignment prefixes,
+command lists, quoted or escaped command names, and agent names passed to recognized
+launchers in the same simple command (such as `env`, `bash -c`, `time`, `timeout`,
+`xargs` or `npx`). The evidence
+check also covers package names, bounded literal and brace expansions, and possible
+glob matches in command words or launcher arguments. Unsupported grammar (including
+unquoted `${…}`) uses a conservative line-wide check. Inert arguments on simple
+non-launchers, such as `cargo test -p chela`, are not agent launches.
+
+This is a lexical Bash check, not an OS execution boundary. Residuals include plain
+`/bin/sh` grammar, other shell expansions, interpreter payloads such as `echo '…' | bash`,
+agent names supplied to `xargs` on stdin, command aliases installed with `hash -p`,
+unmodelled launchers such as `cargo run -p chela`, `caffeinate` and `script`, renamed
+binaries, and worker-written scripts.
+
+The legacy Git/gh check can veto approval even when those names appear only in an agent
+prompt. Put that prompt in a file or leave Git/gh words off the launch line. Other
+accepted conservative cases include `timeout 600 cargo test -p chela`, `command -v claude`,
+`time cargo test -p chela`, `grep $'chela\t' f`, `echo $'chela\n'`,
+`find ./chela -name x`, and `grep -F ${PATTERN:-foo; claude is a label} README.md`:
+these are unproven even though they do not launch an agent.
+
+An approved nested agent runs **unsupervised**. Foreign workers are gated only at
+Dispatch and Accept (I6). Human-approved proposal replay and operator-configured MCP
+server startup or explicitly allowed MCP tools are outside this check. Root gate audit
+rows emitted by `record_gate` include `chain: []`; older rows missing the key can be
+interpreted the same way. Nested supervised trees and parent gate routing are not supported.
 
 ### Git environment for supervised commands
 

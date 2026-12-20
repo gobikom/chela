@@ -59,7 +59,8 @@ pub struct GateCtx<'a> {
     pub dispatch_id: Option<&'a str>,
     /// Short stable token, e.g. `"dispatch"`, `"accept"`, `"git_push"`.
     pub action: &'a str,
-    /// Parent gate chain ids, outermost first (P5-c fills it).
+    /// Parent gate IDs, outermost first; empty at the root supervisor.
+    /// Nested supervised trees are not supported.
     pub chain: &'a [&'a str],
 }
 
@@ -354,7 +355,7 @@ pub(crate) fn sanitize_irreversible_request(
     if request.approvable {
         let reason = match (request.tool.as_str(), request.action.as_str()) {
             ("monitor_start", _) => "unsupported_tool",
-            (_, "git_unproven" | "gh_unproven") => "unproven_action",
+            (_, "git_unproven" | "gh_unproven" | "agent_spawn_unproven") => "unproven_action",
             (_, "gh_pr_merge") => "policy_denied",
             _ => return,
         };
