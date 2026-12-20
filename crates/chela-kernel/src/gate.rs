@@ -332,24 +332,20 @@ pub(crate) fn sanitize_irreversible_request(
     request: &mut chela_context::worker_result::IrreversibleRequest,
     redactor: &chela_context::redactor::SecretRedactor,
 ) {
-    let unsafe_chars = request
-        .command
-        .chars()
-        .any(|ch| ch.is_control() || is_invisible_format(ch) || is_variation_selector(ch));
+    // R1-3: only printable ASCII is eligible, so printable Unicode lookalikes cannot
+    // make an approvable command appear to contain different text. Still redact for display.
+    let non_ascii = !request.command.bytes().all(|b| (0x20..=0x7e).contains(&b));
     let displayed = redactor.one_line_safe(&request.command);
-    let reason = if unsafe_chars {
-        Some("command_has_invisible_or_control_characters")
-    } else if displayed != request.command {
-        Some("command_redacted_or_normalized")
-    } else {
-        None
-    };
-    if let Some(reason) = reason {
-        request.command = displayed;
+    let changed = displayed != request.command;
+    request.command = displayed;
+    let capped = request.cap_command();
+    if non_ascii {
         request.approvable = false;
-        request.unapprovable_reason = Some(reason.into());
+        request.unapprovable_reason = Some("non_ascii".into());
+    } else if changed && !capped {
+        request.approvable = false;
+        request.unapprovable_reason = Some("command_redacted_or_normalized".into());
     }
-    request.cap_command();
 }
 
 /// Variation selectors are removed rather than spaced, preserving the base and other

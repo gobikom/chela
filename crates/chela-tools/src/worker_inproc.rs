@@ -699,14 +699,47 @@ JSON
         for n in 0..8 {
             reports.push(serde_json::json!({"tool":"bash", "action":"git_push", "command":format!("git push local topic-{n}")}));
         }
-        for (child_status, exit_code, has_report, blocked) in [
-            ("blocked", chela_transport::ExitCode::Blocked, true, true),
-            ("error", chela_transport::ExitCode::Blocked, true, false),
-            ("blocked", chela_transport::ExitCode::Internal, true, false),
-            ("blocked", chela_transport::ExitCode::Blocked, false, false),
+        let single = &reports[..1];
+        for (child_status, exit_code, sent, expected) in [
+            (
+                "stopped",
+                chela_transport::ExitCode::Clean,
+                single,
+                WorkerStatus::Stopped,
+            ),
+            (
+                "completed",
+                chela_transport::ExitCode::Clean,
+                single,
+                WorkerStatus::Completed,
+            ),
+            (
+                "blocked",
+                chela_transport::ExitCode::Blocked,
+                reports.as_slice(),
+                WorkerStatus::Blocked,
+            ),
+            (
+                "error",
+                chela_transport::ExitCode::Blocked,
+                reports.as_slice(),
+                WorkerStatus::Error,
+            ),
+            (
+                "blocked",
+                chela_transport::ExitCode::Internal,
+                reports.as_slice(),
+                WorkerStatus::Error,
+            ),
+            (
+                "blocked",
+                chela_transport::ExitCode::Blocked,
+                &[],
+                WorkerStatus::Error,
+            ),
         ] {
             let wire = serde_json::json!({"status":child_status, "exit_reason":"no_progress", "summary":"test child",
-                "irreversible_requests": if has_report { reports.as_slice() } else { &[] }});
+                "irreversible_requests": sent});
             let fixture = Fixture::new(
                 "p5c2b2a-inproc-blocked",
                 &format!(
@@ -763,13 +796,27 @@ JSON
             let row = get(&db, task_id).unwrap().unwrap();
             let saved: WorkerResult =
                 serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
-            if blocked {
-                assert_eq!(outcome, TickOutcome::Blocked(task_id));
+            let blocks = matches!(expected, WorkerStatus::Blocked | WorkerStatus::Completed);
+            assert_eq!(
+                outcome,
+                if blocks {
+                    TickOutcome::Blocked(task_id)
+                } else {
+                    TickOutcome::Completed(task_id)
+                },
+                "child status: {child_status}"
+            );
+            assert_eq!(saved.status, expected);
+            if blocks {
+                assert_eq!(row.status, TaskStatus::Blocked);
                 assert!(row
                     .reason
                     .unwrap()
                     .starts_with("awaiting_approval:gate:irreversible:"));
-                assert_eq!(saved.status, WorkerStatus::Blocked);
+            } else {
+                assert_eq!(row.status, TaskStatus::Failed);
+            }
+            if expected == WorkerStatus::Blocked {
                 assert_eq!(saved.irreversible_requests.len(), 8);
                 assert!(saved.truncated);
                 let redacted = &saved.irreversible_requests[1];
@@ -782,10 +829,29 @@ JSON
                     saved.irreversible_requests[7].command,
                     "git push local topic-5"
                 );
-            } else {
-                assert_eq!(outcome, TickOutcome::Completed(task_id));
-                assert_eq!(row.status, TaskStatus::Failed);
-                assert_eq!(saved.status, WorkerStatus::Error);
+            } else if expected != WorkerStatus::Error {
+                use chela_context::ledger::{events_of_kind, EventKind};
+                assert_eq!(saved.exit_code, 0);
+                assert_eq!(
+                    serde_json::to_value(saved.irreversible_requests).unwrap(),
+                    serde_json::json!(single
+                        .iter()
+                        .map(|report| {
+                            let mut report = report.clone();
+                            report["unapprovable_reason"] = serde_json::Value::Null;
+                            report
+                        })
+                        .collect::<Vec<_>>())
+                );
+                let irreversible = events_of_kind(&db, task_id, EventKind::GateDecision)
+                    .unwrap()
+                    .iter()
+                    .any(|event| {
+                        serde_json::from_str::<serde_json::Value>(&event.payload_json).unwrap()
+                            ["point"]
+                            == "irreversible"
+                    });
+                assert_eq!(irreversible, blocks);
             }
         }
     }

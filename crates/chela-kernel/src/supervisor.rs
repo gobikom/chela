@@ -431,13 +431,20 @@ fn validate_irreversible_requests(result: &mut WorkerResult) -> bool {
         // Never store arbitrary child-supplied reason text.
         request.unapprovable_reason = match request.unapprovable_reason.as_deref() {
             Some(
-                reason @ ("command_too_long"
-                | "command_has_invisible_or_control_characters"
-                | "command_redacted_or_normalized"),
+                reason @ ("command_too_long" | "non_ascii" | "command_redacted_or_normalized"),
             ) if !request.approvable => Some(reason.into()),
             _ => (!request.approvable).then(|| "child_did_not_mark_approvable".into()),
         };
         crate::gate::sanitize_irreversible_request(&mut request, &redactor);
+        if request.approvable
+            && chela_policy::irreversible_action(
+                &request.tool,
+                &serde_json::json!({ "command": request.command }),
+            ) != Some(request.action.as_str())
+        {
+            request.approvable = false;
+            request.unapprovable_reason = Some("action_mismatch".into());
+        }
         if let Some(prior) = kept.iter_mut().find(|r| {
             r.tool == request.tool && r.action == request.action && r.command == request.command
         }) {
@@ -1101,6 +1108,8 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                 let observation =
                     Self::budget_observation(active, "end", Some(&result.cost), false);
                 let invalid = validate_irreversible_requests(&mut result);
+                // R1-8: only Completed or Blocked may ask; other statuses keep the
+                // validated reports in the result without entering the irreversible gate.
                 let pending = if matches!(
                     result.status,
                     WorkerStatus::Completed | WorkerStatus::Blocked
@@ -5272,7 +5281,7 @@ mod tests {
         let mut wire =
             serde_json::to_value(result(WorkerStatus::Blocked, "worker reason", "ok")).unwrap();
         wire["irreversible_requests"] = serde_json::json!([
-            {"tool":"bash", "action":"git_push", "command":"git push origin topic\n"}
+            {"tool":"bash", "action":"git_push", "command":"git push origin topic"}
         ]);
         let mut worker = FakeWorker::new("fake");
         for _ in 0..4 {
@@ -5314,9 +5323,9 @@ mod tests {
             .filter(|p| p["point"] == "irreversible")
             .collect();
         assert_eq!(asks.len(), 4);
-        assert!(asks[..3]
-            .iter()
-            .all(|p| p["decision"] == "need_human" && p["approvable"] == false));
+        assert!(asks[..3].iter().all(|p| p["decision"] == "need_human"
+            && p["approvable"] == false
+            && p["unapprovable_reason"] == "child_did_not_mark_approvable"));
         assert_eq!(asks[3]["decision"], "deny");
     }
 

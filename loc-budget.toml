@@ -466,7 +466,8 @@
 # 19506 -> 19642 (P4-e, Refs #43): carve view and bounded, terminal-first budget observation retries.
 # #226 R1: shared ledger call-ID prefix and formatted dispatch ID constructor (+5).
 # PR 235 initial reporting adds 244 lines; round one keeps the blocked result on human deny, adding 28.
-chela-kernel = 20114
+# PR 235 round two adds 5 lines for printable ASCII approval and the classifier re-check.
+chela-kernel = 20119
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -889,7 +890,8 @@ chela-kernel = 20114
 # PR #212 round 3: 24256 to 24266 for the fixed end offset on the final drain.
 # PR #213 round 4: exact merged production count, seven below the prior cap.
 # PR 235 initial transport adds 13 lines; round one preserves typed blocks and bounds result files, adding 42.
-chela-tools = 24314
+# PR 235 round two adds 9 lines to preserve stopped status for reporting children.
+chela-tools = 24323
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2488,9 +2490,13 @@ chela = 22234
 # PR #229 round two: total 111503 to 111540, all 37 lines in chela-policy.
 # PR #229 round three: total 111790 to 111811, all 21 lines in chela-policy.
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
-[total]
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
-max = 112236
+[total]
+# PR 235 round two adds 14 production lines, bringing the total from 112236 to 112250.
+max = 112250
+
+[production_budget_history]
+# Earlier production budget notes.
 # P5-c2b-2a adds irreversible request reporting and denial, 111814 to 112166.
 # sync main 94ad9a2 merged with origin/main 94ad9a22: total 111365 to 111790, this PR adds 425 over its base 111115. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # sync main 9a240f9 merged with origin/main 9a240f99: total 111115 to 111503, this PR adds 388 over its base 111063. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

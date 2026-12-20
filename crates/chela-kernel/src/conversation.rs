@@ -22094,6 +22094,31 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         }
 
         #[test]
+        fn p5c2b2a_child_capture_keeps_first_eight_distinct_denials() {
+            let commands: Vec<_> = (0..9)
+                .map(|n| format!("git push origin topic-{n}"))
+                .collect();
+            let ids = ["a", "dup", "b", "c", "d", "e", "f", "g", "h", "i"];
+            let inputs = std::iter::once(&commands[0]).chain(&commands);
+            let tools = ids
+                .into_iter()
+                .zip(inputs)
+                .map(|(id, command)| (id, "bash", bash(command)))
+                .collect();
+            let mut runtime = gate_runtime(tools, true);
+            let result = runtime.run_turn("go").unwrap();
+            assert!(runtime.tool_executor.ran.is_empty());
+            assert_eq!(result.tool_results.len(), ids.len());
+            assert!(result.tool_results.iter().all(|r| matches!(
+                &r.blocks[0], ContentBlock::ToolResult { is_error: true, output, .. }
+                if output == "irreversible_requires_human:git_push"
+            )));
+            let reports = runtime.take_irreversible_requests();
+            let captured: Vec<_> = reports.iter().map(|r| r.command.as_str()).collect();
+            assert_eq!(captured, commands[..8]);
+        }
+
+        #[test]
         fn p5c2a_t3_supervised_push_denied() {
             let mut runtime = gate_runtime(vec![("one", "bash", bash(PUSH))], true);
             let result = runtime.run_turn("go").unwrap();

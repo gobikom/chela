@@ -227,6 +227,8 @@ fn p5c2b2a_one_shot_writer_saves_supervised_policy_report() {
             .any(|body| body.contains("tool_result")));
         let saved: Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
         if supervised {
+            // The fake provider ends with text and never invokes done.
+            assert_eq!(saved["status"], "stopped");
             assert_eq!(
                 saved["irreversible_requests"],
                 json!([{

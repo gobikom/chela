@@ -1860,6 +1860,7 @@ impl SubagentContext {
         };
         // The ledger path's grant is the supervisor's sealed admit (one admit, one carve);
         // the agent-tool path admits here, as before.
+        let supervised = grant.is_some();
         let grant = match grant {
             Some(grant) => grant,
             None => match self.ceiling.admit(&Request::default()) {
@@ -2446,11 +2447,19 @@ impl SubagentContext {
         }
         out.push('\n');
         out.push_str(summary.trim());
-        // Exited normally (the plan's P3-d1 table): `Completed`, the child's own exit
-        // reason when it gave one (else "done"), full text in `artifacts`.
+        // R1-8: a zero-exit ledger child can stop without completing. Keep the
+        // legacy success mapping for ordinary subagents and results without reports.
+        let status = if supervised
+            && !irreversible_requests.is_empty()
+            && result.status.as_deref() == Some(WorkerStatus::Stopped.as_str())
+        {
+            WorkerStatus::Stopped
+        } else {
+            WorkerStatus::Completed
+        };
         ran_out(
             Ok(out),
-            WorkerStatus::Completed,
+            status,
             result
                 .exit_reason
                 .filter(|r| !r.is_empty())

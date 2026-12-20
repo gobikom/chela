@@ -1900,26 +1900,64 @@ mod tests {
             ("git push origin  topic".into(), None),
             (
                 format!("git push origin {}", "界".repeat(200)),
+                Some("non_ascii"),
+            ),
+            ("git push origin\ntopic".into(), Some("non_ascii")),
+            ("git push origin to\u{200b}pic".into(), Some("non_ascii")),
+            (
+                "git push origin ".to_owned() + &"a".repeat(512),
                 Some("command_too_long"),
-            ),
-            (
-                "git push origin\ntopic".into(),
-                Some("command_has_invisible_or_control_characters"),
-            ),
-            (
-                "git push origin to\u{200b}pic".into(),
-                Some("command_has_invisible_or_control_characters"),
             ),
             (
                 "git push https://user:R1-canary@example.invalid topic".into(),
                 Some("command_redacted_or_normalized"),
             ),
         ] {
-            cli_deny_then_refuse(Some((&command, reason)));
+            cli_deny_then_refuse(Some((report_request("git_push", &command, None), reason)));
         }
     }
 
-    fn cli_deny_then_refuse(report: Option<(&str, Option<&str>)>) {
+    #[test]
+    fn p5c2b2a_cli_rejects_non_ascii_approval_text() {
+        for command in [
+            "git push origin\u{a0}topic",
+            "git push \u{3bf}rigin topic",
+            "git push origin\u{3000}topic",
+            "git push origin to\u{336}pic",
+        ] {
+            cli_deny_then_refuse(Some((
+                report_request("git_push", command, None),
+                Some("non_ascii"),
+            )));
+        }
+    }
+
+    #[test]
+    fn p5c2b2a_cli_rejects_mismatched_action() {
+        for (action, command) in [("gh_release", "git push origin topic"), ("git_push", "")] {
+            cli_deny_then_refuse(Some((
+                report_request(action, command, None),
+                Some("action_mismatch"),
+            )));
+        }
+    }
+
+    #[test]
+    fn p5c2b2a_cli_discards_child_reason_text() {
+        let request = report_request(
+            "git_push",
+            "git push origin topic",
+            Some("child-reason-canary"),
+        );
+        cli_deny_then_refuse(Some((request, Some("child_did_not_mark_approvable"))));
+    }
+
+    fn report_request(action: &str, command: &str, child_reason: Option<&str>) -> Value {
+        json!({"tool":"bash", "action":action, "command":command,
+            "approvable":child_reason.is_none(), "unapprovable_reason":child_reason})
+    }
+
+    fn cli_deny_then_refuse(report: Option<(Value, Option<&str>)>) {
         use chela_kernel::capability::{Capabilities, Ceiling, Enforces, Granted, PolicyLevel};
         use chela_kernel::gate::{Composed, Gate, GateCtx, GateDecision, GateError, GatePoint};
         use chela_kernel::supervisor::{Supervisor, SupervisorConfig, TickOutcome};
@@ -1950,11 +1988,11 @@ mod tests {
                 })
             }
         }
-        struct E2eWorker<'a> {
-            command: Option<&'a str>,
+        struct E2eWorker {
+            request: Option<Value>,
             dispatches: Arc<AtomicUsize>,
         }
-        impl Worker for E2eWorker<'_> {
+        impl Worker for E2eWorker {
             type Handle = ();
             fn kind(&self) -> &'static str {
                 "e2e"
@@ -1978,8 +2016,8 @@ mod tests {
                     "exit_code": 0, "summary": "ok", "artifacts": [], "decisions": [], "pending": [],
                     "chain_depth": 0, "context_pct_at_exit": 0, "cost": chela_context::worker_result::CostSummary::ZERO,
                     "duration_secs": 0.0, "truncated": false, "persisted": false,
-                    "irreversible_requests": self.command.into_iter().flat_map(|command| [
-                        json!({"tool":"bash", "action":"git_push", "command":command, "approvable":true}),
+                    "irreversible_requests": self.request.iter().flat_map(|request| [
+                        request.clone(),
                         json!({"tool":"monitor_start", "action":"git_push", "command":"git push origin second", "approvable":true}),
                     ]).collect::<Vec<_>>()
                 })).unwrap())
@@ -2038,7 +2076,7 @@ mod tests {
             calls: Arc::clone(&gate_calls),
         };
         let worker = E2eWorker {
-            command: report.map(|(command, _)| command),
+            request: report.as_ref().map(|(request, _)| request.clone()),
             dispatches: Arc::clone(&dispatches),
         };
         let cadence = ZeroCadence;
@@ -2067,8 +2105,11 @@ mod tests {
             .unwrap()
             .starts_with(&format!("awaiting_approval:gate:{point}:")));
         let saved = row.result_json;
-        if let Some((command, reason)) = report {
+        if let Some((request, reason)) = &report {
             use sha2::{Digest, Sha256};
+            let reason = *reason;
+            let command = request["command"].as_str().unwrap();
+            let action = request["action"].as_str().unwrap();
             let saved_json: Value = serde_json::from_str(saved.as_deref().unwrap()).unwrap();
             let requests = saved_json["irreversible_requests"].as_array().unwrap();
             assert_eq!(requests.len(), 2);
@@ -2104,11 +2145,14 @@ mod tests {
             assert_eq!(code, ExitCode::Clean, "{err}");
             assert!(
                 out.contains(&format!(
-                    "irreversible request: git_push {retained} ({suffix})"
+                    "irreversible request: {action} {retained} ({suffix})"
                 )),
                 "{out}"
             );
             assert!(!out.contains("R1-canary"));
+            if let Some(child_reason) = request["unapprovable_reason"].as_str() {
+                assert!(!out.contains(child_reason), "{out}");
+            }
             let (code, _, err) = run_args(&dbp, &cwd, &format!("approve {id} --actor alice"));
             assert_ne!(code, ExitCode::Clean);
             assert!(
