@@ -22157,34 +22157,33 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             );
         }
 
-        #[test]
-        fn p5c2a_t9_observer_redacted() {
-            #[derive(Default)]
-            struct Events(RefCell<Vec<(String, String, String)>>);
-            impl TurnObserver for Rc<Events> {
-                fn on_policy_evaluated(
-                    &mut self,
-                    tool: &str,
-                    verdict: &str,
-                    id: &str,
-                    _: Option<&str>,
-                    summary: Option<&str>,
-                ) {
-                    if tool == "bash" {
-                        self.0.borrow_mut().push((
-                            verdict.into(),
-                            id.into(),
-                            summary.unwrap_or_default().into(),
-                        ));
-                    }
+        #[derive(Default)]
+        struct IrreversibleEvents(RefCell<Vec<(String, String, String)>>);
+
+        impl TurnObserver for Rc<IrreversibleEvents> {
+            fn on_policy_evaluated(
+                &mut self,
+                tool: &str,
+                verdict: &str,
+                id: &str,
+                _: Option<&str>,
+                summary: Option<&str>,
+            ) {
+                if matches!(tool, "bash" | "monitor_start") {
+                    self.0.borrow_mut().push((
+                        verdict.into(),
+                        id.into(),
+                        summary.unwrap_or_default().into(),
+                    ));
                 }
             }
-            let events = Rc::new(Events::default());
-            let mut runtime = gate_runtime(
-                vec![("one", "bash", bash(&format!("{PUSH} {CANARY}")))],
-                true,
-            )
-            .with_observer(Box::new(events.clone()));
+        }
+
+        fn assert_irreversible_observer_redacted(tool: &'static str) {
+            let events = Rc::new(IrreversibleEvents::default());
+            let mut runtime =
+                gate_runtime(vec![("one", tool, bash(&format!("{PUSH} {CANARY}")))], true)
+                    .with_observer(Box::new(events.clone()));
             runtime.run_turn("go").unwrap();
             let events = events.0.borrow();
             assert_eq!(events.len(), 1);
@@ -22194,6 +22193,16 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 !summary.contains(CANARY) && summary.contains("REDACTED"),
                 "{summary}"
             );
+        }
+
+        #[test]
+        fn p5c2a_t9_observer_redacted() {
+            assert_irreversible_observer_redacted("bash");
+        }
+
+        #[test]
+        fn p5c2a_t9b_monitor_observer_redacted() {
+            assert_irreversible_observer_redacted("monitor_start");
         }
 
         struct Run {
