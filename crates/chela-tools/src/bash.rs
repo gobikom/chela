@@ -1853,6 +1853,7 @@ fn supervised_git_env(
     extra: Option<&HashMap<String, String>>,
 ) {
     const CONFIG: &[(&str, &str)] = &[
+        ("safe.bareRepository", "explicit"),
         ("core.fsmonitor", "false"),
         ("core.hooksPath", "/dev/null"),
         ("core.attributesFile", "/dev/null"),
@@ -2551,6 +2552,7 @@ mod tests {
                 })
                 .collect();
             for (key, val) in [
+                ("safe.bareRepository", "explicit"),
                 ("core.fsmonitor", "false"),
                 ("core.hooksPath", "/dev/null"),
                 ("core.attributesFile", "/dev/null"),
@@ -2570,8 +2572,30 @@ mod tests {
             ] {
                 assert_eq!(config.get(key).map(String::as_str), Some(val), "{key}");
             }
+            let effective_env = |cmd: &std::process::Command| {
+                let mut env: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+                for (key, value) in cmd.get_envs() {
+                    if let Some(value) = value {
+                        env.insert(key.to_owned(), value.to_owned());
+                    } else {
+                        env.remove(key);
+                    }
+                }
+                env
+            };
+            std::env::remove_var("CHELA_PARENT_CALL_ID");
+            let baseline = prepare();
+            let baseline_env = effective_env(&baseline);
             std::env::set_var("CHELA_PARENT_CALL_ID", "ordinary-1-test");
             let ordinary = prepare();
+            assert!(
+                effective_env(&ordinary) == baseline_env,
+                "ordinary child environment changed"
+            );
+            assert_eq!(
+                ordinary.get_args().collect::<Vec<_>>(),
+                baseline.get_args().collect::<Vec<_>>()
+            );
             assert_eq!(
                 effective(&ordinary, "GIT_CONFIG_GLOBAL"),
                 Some(Some("fixture".into()))
@@ -2633,7 +2657,27 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            assert!(String::from_utf8_lossy(&out.stdout).contains("+sample\n"));
+
+            let indexed = command("git cat-file blob :sample.txt").output().unwrap();
+            assert!(
+                indexed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&indexed.stderr)
+            );
+            assert_eq!(indexed.stdout, b"sample\n", "indexed blob must use LF");
+
+            std::fs::write(cwd.join("sample.txt"), b"changed\r\n").unwrap();
+            let diff = command("git diff").output().unwrap();
+            assert!(
+                diff.status.success(),
+                "{}",
+                String::from_utf8_lossy(&diff.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&diff.stdout).contains("@@ -1 +1 @@\n-sample\n+changed\n"),
+                "{}",
+                String::from_utf8_lossy(&diff.stdout)
+            );
 
             let confined = super::preset_sandbox_status(cwd, Some(SandboxPreset::WorkspaceWrite));
             if confined.filesystem_active {

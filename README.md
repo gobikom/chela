@@ -822,15 +822,19 @@ Supervisor approval for these actions comes in P5-c2b.
 `bash` and `monitor_start` skip login profiles and remove relative and empty `PATH` entries
 for ledger-supervised children. Git 2.32 or later is required for the system and global
 configuration overrides. Chela warns once if it cannot verify that version for system Git;
-any Git selected through `PATH` must also meet the minimum. The tool environment overrides
-hook, fsmonitor, pager, editor, SSH, and signing settings and disables credential helpers.
+any Git selected through `PATH` must also meet the minimum. Chela disables filesystem hooks
+via `core.hooksPath` and overrides fsmonitor, pager, editor, SSH, signing, and credential
+helper settings. Supervised Git refuses implicit bare-repository discovery, and the
+classifier refuses `--separate-git-dir` for `git init` and `git clone`.
 Local file and plain-path transports, `git://`, and `ext` are refused; only HTTPS, HTTP,
 and SSH transports are allowed. No operator Git identity is imported: Git still needs an
 identity supplied by the repository or environment for commits.
 
-This is defense in depth, not a Git sandbox. In-tree attributes are honored, and metadata
-such as `.git/info/attributes` and repo-local external diff, textconv, filter, merge driver,
-submodule update, and alias settings are not neutralized by these environment overrides.
+This is defense in depth, not a Git sandbox. In-tree attributes are honored. The environment
+overrides do not neutralize `.git/info/attributes` or repo-local external diff, textconv,
+filter, merge driver, submodule update, and alias settings. Repo-local config-based hooks
+(`hook.<name>.command`), help viewers (`man.<tool>.cmd` and `browser.<tool>.cmd`), and
+archive format commands (`tar.<fmt>.command`) also remain in effect.
 The command-text classifier remains responsible for rejecting Git config overrides on the
 command line. Tools that do not invoke Git are outside this hardening.
 
