@@ -1,0 +1,268 @@
+//! `chela tasks cancel` (chela#255): states, live-lease refusal, audit event, scope.
+use chela_context::ledger::{self, Ledger, NewTask, SystemClock, TaskRow, TaskStatus};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+struct Sandbox {
+    root: tempfile::TempDir,
+    cwd: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        for name in ["home", "chela-home", "tmp", "cwd", "other"] {
+            fs::create_dir_all(path.join(name)).unwrap();
+        }
+        let cwd = path.join("cwd");
+        Self { root, cwd }
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().canonicalize().unwrap().join(name)
+    }
+    fn db_path(&self) -> PathBuf {
+        self.path("chela-home/sessions.db")
+    }
+    fn db(&self) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open(self.db_path()).unwrap();
+        chela_context::store::ensure_schema(&db).unwrap();
+        db
+    }
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.path("home"))
+            .env("CHELA_HOME", self.path("chela-home"))
+            .env("TMPDIR", self.path("tmp"))
+            .current_dir(&self.cwd)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stdout).into(),
+            String::from_utf8_lossy(&out.stderr).into(),
+        )
+    }
+    fn submit_in(&self, cwd: &std::path::Path) -> i64 {
+        Ledger::new(&mut self.db(), &SystemClock)
+            .submit(
+                &NewTask {
+                    cwd: cwd.to_str().unwrap().into(),
+                    queue: "q".into(),
+                    batch_id: None,
+                    dedupe_key: None,
+                    spec_json: r#"{"prompt":"x"}"#.into(),
+                    max_attempts: 3,
+                },
+                "test",
+            )
+            .unwrap()
+            .id
+    }
+    fn submit(&self) -> i64 {
+        self.submit_in(&self.cwd)
+    }
+    /// Leased and started (running) with a lease of `ttl_ms`.
+    fn running(&self, ttl_ms: i64) -> (i64, ledger::Lease) {
+        let id = self.submit();
+        let mut db = self.db();
+        let mut ledger = Ledger::new(&mut db, &SystemClock);
+        let leased = ledger
+            .lease_next(self.cwd.to_str().unwrap(), "q", "owner", ttl_ms)
+            .unwrap()
+            .unwrap();
+        ledger.start(&leased.lease).unwrap();
+        (id, leased.lease)
+    }
+    fn row(&self, id: i64) -> TaskRow {
+        ledger::get(&self.db(), id).unwrap().unwrap()
+    }
+    fn events(&self, id: i64) -> usize {
+        ledger::events(&self.db(), id).unwrap().len()
+    }
+}
+
+#[test]
+fn cancel_queued_task_records_event() {
+    let sb = Sandbox::new();
+    let id = sb.submit();
+    let before = sb.events(id);
+    let (code, out, err) = sb.run(&[
+        "tasks",
+        "cancel",
+        &id.to_string(),
+        "--reason",
+        "why",
+        "--actor",
+        "op",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(&format!("cancelled task {id} (was queued)")),
+        "{out}"
+    );
+    let row = sb.row(id);
+    assert_eq!(row.status, TaskStatus::Cancelled);
+    assert!(row.terminal_ms.is_some());
+    assert_eq!(row.reason.as_deref(), Some("why"));
+    let events = ledger::events(&sb.db(), id).unwrap();
+    assert_eq!(events.len(), before + 1);
+    let last = events.last().unwrap();
+    assert_eq!(last.to_status, TaskStatus::Cancelled);
+    assert_eq!(last.actor, "human:op");
+    assert_eq!(last.detail.as_deref(), Some("why"));
+}
+
+#[test]
+fn cancel_blocked_gate_task_then_approve_refused() {
+    let sb = Sandbox::new();
+    let (id, lease) = sb.running(60_000);
+    Ledger::new(&mut sb.db(), &SystemClock)
+        .block(&lease, "awaiting_approval:gate:dispatch:d1")
+        .unwrap();
+    let (code, _, err) = sb.run(&["tasks", "cancel", &id.to_string()]);
+    assert_eq!(code, 0, "{err}");
+    let row = sb.row(id);
+    assert_eq!(row.status, TaskStatus::Cancelled);
+    assert!(row.lease_token.is_none() && row.lease_expires_ms.is_none());
+    let events = sb.events(id);
+    let (code, _, err) = sb.run(&["tasks", "approve", &id.to_string()]);
+    assert_eq!(code, 1);
+    assert!(err.contains("not blocked on a gate approval"), "{err}");
+    assert_eq!(sb.events(id), events);
+}
+
+#[test]
+fn cancel_live_lease_needs_force() {
+    let sb = Sandbox::new();
+    let (id, lease) = sb.running(60_000);
+    let (before_row, before_events) = (sb.row(id), sb.events(id));
+    let (code, _, err) = sb.run(&["tasks", "cancel", &id.to_string()]);
+    assert_eq!(code, 1);
+    assert!(err.contains("--force"), "{err}");
+    assert_eq!((sb.row(id), sb.events(id)), (before_row, before_events));
+    let (code, out, err) = sb.run(&["tasks", "cancel", &id.to_string(), "--force"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("forced"), "{out}");
+    assert_eq!(sb.row(id).status, TaskStatus::Cancelled);
+    let events = ledger::events(&sb.db(), id).unwrap();
+    assert!(events
+        .last()
+        .unwrap()
+        .detail
+        .as_deref()
+        .unwrap()
+        .starts_with("forced"));
+    // The old holder loses ownership on its next step.
+    let late = Ledger::new(&mut sb.db(), &SystemClock).heartbeat(&lease, 1_000);
+    assert!(late.is_err());
+}
+
+#[test]
+fn cancel_expired_lease_without_force() {
+    let sb = Sandbox::new();
+    let (id, _) = sb.running(60_000);
+    sb.db()
+        .execute(
+            "UPDATE ledger_tasks SET lease_expires_ms=1 WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+    let (code, _, err) = sb.run(&["tasks", "cancel", &id.to_string()]);
+    assert_eq!(code, 0, "{err}");
+    let events = ledger::events(&sb.db(), id).unwrap();
+    assert!(!events
+        .last()
+        .unwrap()
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains("forced"));
+    assert_eq!(sb.row(id).status, TaskStatus::Cancelled);
+}
+
+#[test]
+fn cancel_running_without_expiry_requires_force() {
+    let sb = Sandbox::new();
+    let (id, _) = sb.running(60_000);
+    sb.db()
+        .execute(
+            "UPDATE ledger_tasks SET lease_expires_ms=NULL WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+    let (code, _, err) = sb.run(&["tasks", "cancel", &id.to_string()]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(sb.row(id).status, TaskStatus::Running);
+    let (code, _, err) = sb.run(&["tasks", "cancel", &id.to_string(), "--force"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(sb.row(id).status, TaskStatus::Cancelled);
+}
+
+#[test]
+fn cancel_terminal_states() {
+    let sb = Sandbox::new();
+    let done = sb.submit();
+    sb.db()
+        .execute("UPDATE ledger_tasks SET status='done' WHERE id=?1", [done])
+        .unwrap();
+    let failed = sb.submit();
+    sb.db()
+        .execute(
+            "UPDATE ledger_tasks SET status='failed' WHERE id=?1",
+            [failed],
+        )
+        .unwrap();
+    for id in [done, failed] {
+        let (row, events) = (sb.row(id), sb.events(id));
+        let (code, _, err) = sb.run(&["tasks", "cancel", &id.to_string()]);
+        assert_eq!(code, 1);
+        assert!(err.contains("nothing to cancel"), "{err}");
+        assert_eq!((sb.row(id), sb.events(id)), (row, events));
+    }
+    let id = sb.submit();
+    assert_eq!(sb.run(&["tasks", "cancel", &id.to_string()]).0, 0);
+    let events = sb.events(id);
+    let (code, out, _) = sb.run(&["tasks", "cancel", &id.to_string()]);
+    assert_eq!(code, 0);
+    assert!(out.contains("already cancelled"), "{out}");
+    assert_eq!(sb.events(id), events);
+}
+
+#[test]
+fn cancel_scope_and_unknown_id() {
+    let sb = Sandbox::new();
+    let id = sb.submit_in(&sb.path("other"));
+    let (code, _, err) = sb.run(&["tasks", "cancel", &id.to_string()]);
+    assert_eq!(code, 1);
+    assert!(err.contains("--all-cwd"), "{err}");
+    assert_eq!(sb.row(id).status, TaskStatus::Queued);
+    assert_eq!(
+        sb.run(&["tasks", "cancel", &id.to_string(), "--all-cwd"]).0,
+        0
+    );
+    assert_eq!(sb.row(id).status, TaskStatus::Cancelled);
+    assert_eq!(sb.run(&["tasks", "cancel", "9999"]).0, 1);
+    let empty = Sandbox::new();
+    assert_eq!(empty.run(&["tasks", "cancel", "1"]).0, 1);
+    assert!(!empty.db_path().exists());
+}
+
+#[test]
+fn cancel_redacts_reason() {
+    let sb = Sandbox::new();
+    let id = sb.submit();
+    let secret = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    let (code, out, err) = sb.run(&["tasks", "cancel", &id.to_string(), "--reason", &secret]);
+    assert_eq!(code, 0, "{err}");
+    let events = ledger::events(&sb.db(), id).unwrap();
+    let detail = events.last().unwrap().detail.clone().unwrap();
+    assert!(
+        !detail.contains(&secret) && !out.contains(&secret),
+        "{detail}"
+    );
+}
